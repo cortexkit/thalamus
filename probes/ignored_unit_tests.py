@@ -155,6 +155,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_an_undo_is_confirmed_by_id_before_history_is_rewritten",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_an_undo_on_a_long_session_is_cut_in_place_and_the_next_turn_follows",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_streamed_text_starts_no_pass",
+    # The same server: a session's window as the host keeps it is the window the server
+    # lists, through turns, new views, an undo, a reconnected event stream and an
+    # eviction, and a read of a kept window asks the server nothing.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_kept_windows_are_the_windows_the_server_lists",
     # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.318, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module
     # starts each session's headless Claude Code with a private HOME and config folder and
@@ -262,6 +266,9 @@ LOCAL_BENCHMARKS = {
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_at_1k_and_150k_messages",
     # Whether an OpenCode 2 turn costs more after many turns: an aged and a fresh head, interleaved.
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_by_turns_taken",
+    # How much memory a kept OpenCode 2 transcript takes per byte of its JSON, and against
+    # the estimate its budget counts, read from the process's resident memory on Linux.
+    "thalamus-harness-module opencode2::tests::kept_transcript_memory_per_json_byte",
     # Where a model request's compaction step spends its time, phase by phase, over a
     # 500-message window of OpenCode 2 and Pi rows on an in-memory host, in release mode
     # with --nocapture.

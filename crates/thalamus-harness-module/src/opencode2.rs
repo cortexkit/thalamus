@@ -90,6 +90,12 @@ pub struct Running {
 }
 
 impl Running {
+    /// The host this module start brought up.
+    #[cfg(test)]
+    pub(crate) fn host(&self) -> &Arc<Opencode2Host> {
+        &self.host
+    }
+
     /// Stop the shared server.
     pub async fn shutdown(&self) {
         self.host.shutdown().await;
@@ -284,36 +290,53 @@ const TRANSCRIPT_PAGE: u32 = 200;
 /// them. A window larger than this keeps only its newest messages, and a read reaching
 /// further back reads the server again.
 const TRANSCRIPT_BYTES: usize = 32 << 20;
-/// The most every session's kept transcripts take together. Past it, the transcript read
-/// longest ago goes.
-const TRANSCRIPTS_BYTES: usize = 128 << 20;
+/// The most memory every session's kept transcripts take together, as [`heap_size`]
+/// estimates it. Messages take about 2.4 times their JSON's size once parsed (each small
+/// object of a tool call costs more than its text), so this holds 100 sessions each with
+/// 4 MiB of window JSON. Past it, the transcript read longest ago goes. That costs memory
+/// and time, never correctness: the session it belonged to reads its window from the
+/// server once, at its next read, as after a module restart.
+const TRANSCRIPTS_HEAP_BYTES: usize = 1 << 30;
 
-/// A session's finished messages the host keeps between reads, oldest first: the whole
-/// session (`whole`), or from the start of the runner's window on, so what a step reads
-/// stays bounded by the window.
+/// A session's finished messages the host keeps, oldest first: the whole session
+/// (`whole`), or from the start of the runner's window on, so what a step reads stays
+/// bounded by the window. Read from the server once, then kept current by the driver
+/// ([`Opencode2Host::passed`]).
 struct Held {
     rows: Vec<Value>,
-    /// Each row's size, as [`json_size`] counts it, and their sum.
-    sizes: Vec<usize>,
+    /// Each row's size, as [`json_size`] counts its JSON and as [`heap_size`] estimates
+    /// its memory, and their sums.
+    sizes: Vec<(usize, usize)>,
     bytes: usize,
+    heap: usize,
     whole: bool,
+    /// The event stream's connection it was read under ([`Transcripts::epoch`]).
+    epoch: u64,
 }
 
 impl Held {
     fn new(rows: Vec<Value>, whole: bool) -> Self {
-        let sizes: Vec<usize> = rows.iter().map(json_size).collect();
-        Self {
-            bytes: sizes.iter().sum(),
-            rows,
-            sizes,
+        let mut held = Self {
+            rows: Vec::with_capacity(rows.len()),
+            sizes: Vec::with_capacity(rows.len()),
+            bytes: 0,
+            heap: 0,
             whole,
-        }
+            epoch: 0,
+        };
+        held.extend(rows);
+        held
     }
 
     fn extend(&mut self, rows: Vec<Value>) {
         for row in rows {
-            let size = json_size(&row);
-            self.bytes += size;
+            // The row's own `Value` sits in `rows`.
+            let size = (
+                json_size(&row),
+                heap_size(&row) + std::mem::size_of::<Value>(),
+            );
+            self.bytes += size.0;
+            self.heap += size.1;
             self.sizes.push(size);
             self.rows.push(row);
         }
@@ -324,15 +347,106 @@ impl Held {
         if start == 0 {
             return;
         }
-        self.bytes -= self.sizes[..start].iter().sum::<usize>();
+        for (bytes, heap) in self.sizes.drain(..start) {
+            self.bytes -= bytes;
+            self.heap -= heap;
+        }
         self.rows.drain(..start);
-        self.sizes.drain(..start);
         self.whole = false;
+    }
+
+    /// Take what a driver pass read: `fresh`, every message the server lists after
+    /// `survivor` (the newest message the runner stores), oldest first. The rows held
+    /// after `survivor` are replaced by `fresh`'s finished ones, which is what reading the
+    /// server again would hold: new messages are added, a message newer than the survivor
+    /// that changed (one the runner doesn't store) is taken as it is now, and messages an
+    /// undo removed go. `false` when no row held is `survivor`.
+    fn passed(&mut self, survivor: &str, fresh: &[Value]) -> bool {
+        let Some(at) = self
+            .rows
+            .iter()
+            .rposition(|row| row["id"].as_str() == Some(survivor))
+        else {
+            return false;
+        };
+        for (bytes, heap) in self.sizes.drain(at + 1..) {
+            self.bytes -= bytes;
+            self.heap -= heap;
+        }
+        self.rows.truncate(at + 1);
+        let end = fresh.iter().position(writing).unwrap_or(fresh.len());
+        self.extend(fresh[..end].to_vec());
+        true
+    }
+
+    /// Take `row`, message `mid` as the server serves it after OpenCode rewrote it, in
+    /// place of the one held. `false` when the server holds no such message or is writing
+    /// it again: what is held no longer matches the session. A message not held needs
+    /// nothing.
+    fn rewrite(&mut self, mid: &str, row: Option<&Value>) -> bool {
+        let Some(at) = self
+            .rows
+            .iter()
+            .position(|held| held["id"].as_str() == Some(mid))
+        else {
+            return true;
+        };
+        let Some(row) = row.filter(|row| !writing(row)) else {
+            return false;
+        };
+        let size = (
+            json_size(row),
+            heap_size(row) + std::mem::size_of::<Value>(),
+        );
+        let (bytes, heap) = std::mem::replace(&mut self.sizes[at], size);
+        self.bytes = self.bytes - bytes + size.0;
+        self.heap = self.heap - heap + size.1;
+        self.rows[at] = row.clone();
+        true
     }
 }
 
-/// About how many bytes `value` takes as JSON, counted without encoding it: what a kept
-/// transcript is budgeted by.
+/// About how much memory `value` takes once parsed, beyond the `Value` itself, which its
+/// parent holds: each string's and array's allocation as the allocator rounds it, and
+/// each object's B-tree nodes (serde_json keeps an object as a `BTreeMap`, each of whose
+/// nodes has room for eleven entries however few it holds). A parsed message takes about
+/// 2.4 times its JSON's size, mostly in those nodes.
+fn heap_size(value: &Value) -> usize {
+    /// What an allocation of `bytes` takes: a header, rounded up to 16 bytes.
+    fn allocation(bytes: usize) -> usize {
+        if bytes == 0 {
+            0
+        } else {
+            (bytes + 8).next_multiple_of(16).max(32)
+        }
+    }
+    const VALUE: usize = std::mem::size_of::<Value>();
+    // A B-tree node: its parent link, two lengths, and eleven keys and values.
+    const NODE: usize = 16 + 11 * (std::mem::size_of::<String>() + VALUE);
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        Value::String(text) => allocation(text.len()),
+        Value::Array(items) => {
+            allocation(items.len() * VALUE) + items.iter().map(heap_size).sum::<usize>()
+        }
+        Value::Object(fields) => {
+            // A tree of more than one node fills each about two thirds, with a node above.
+            let nodes = match fields.len() {
+                0 => 0,
+                1..=11 => 1,
+                many => many.div_ceil(8) + 1,
+            };
+            nodes * allocation(NODE)
+                + fields
+                    .iter()
+                    .map(|(key, value)| allocation(key.len()) + heap_size(value))
+                    .sum::<usize>()
+        }
+    }
+}
+
+/// About how many bytes `value` takes as JSON, counted without encoding it: what one
+/// session's kept transcript is budgeted by.
 fn json_size(value: &Value) -> usize {
     match value {
         Value::Null | Value::Bool(_) => 5,
@@ -349,34 +463,50 @@ fn json_size(value: &Value) -> usize {
     }
 }
 
-/// Every session's kept transcript, each within `per_session` bytes and all within
-/// `total` ([`TRANSCRIPT_BYTES`] and [`TRANSCRIPTS_BYTES`]).
+/// Every session's kept transcript, each within `per_session` bytes of JSON and all
+/// within `total` bytes of memory ([`TRANSCRIPT_BYTES`] and [`TRANSCRIPTS_HEAP_BYTES`]).
 struct Transcripts {
     /// Each session's transcript, with when it was last kept.
     held: BTreeMap<String, (Held, u64)>,
-    bytes: usize,
+    /// The memory they take together, by [`heap_size`].
+    heap: usize,
     clock: u64,
     per_session: usize,
     total: usize,
+    /// One lock per session that a read of its transcript holds from start to end, so a
+    /// read that overlaps another waits for what that one keeps, rather than finding
+    /// nothing kept while the other has it out and reading the server all over again.
+    /// The driver holds it too while it brings the transcript up to date.
+    reading: BTreeMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// How many times the driver's event stream has connected. A transcript read under
+    /// an earlier connection isn't trusted ([`Opencode2Host::events_connected`]).
+    epoch: u64,
 }
 
 impl Default for Transcripts {
     fn default() -> Self {
         Self {
             held: BTreeMap::new(),
-            bytes: 0,
+            heap: 0,
             clock: 0,
             per_session: TRANSCRIPT_BYTES,
-            total: TRANSCRIPTS_BYTES,
+            total: TRANSCRIPTS_HEAP_BYTES,
+            reading: BTreeMap::new(),
+            epoch: 0,
         }
     }
 }
 
 impl Transcripts {
+    /// The lock reads of `native`'s transcript hold ([`Self::reading`]).
+    fn reading(&mut self, native: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.reading.entry(native.to_owned()).or_default().clone()
+    }
+
     /// Take `native`'s kept transcript out, to read and keep again.
     fn take(&mut self, native: &str) -> Option<Held> {
         let (held, _) = self.held.remove(native)?;
-        self.bytes -= held.bytes;
+        self.heap -= held.heap;
         Some(held)
     }
 
@@ -387,11 +517,11 @@ impl Transcripts {
         let mut start = 0;
         let mut dropped = 0;
         while held.bytes - dropped > self.per_session {
-            dropped += held.sizes[start];
+            dropped += held.sizes[start].0;
             start += 1;
         }
         held.drop_front(start);
-        while self.bytes + held.bytes > self.total {
+        while self.heap + held.heap > self.total {
             let Some(oldest) = self
                 .held
                 .iter()
@@ -403,7 +533,7 @@ impl Transcripts {
             self.take(&oldest);
         }
         self.clock += 1;
-        self.bytes += held.bytes;
+        self.heap += held.heap;
         self.held.insert(native.to_owned(), (held, self.clock));
     }
 }
@@ -411,12 +541,20 @@ impl Transcripts {
 /// The finished prefix of `rows`, the session's messages oldest first: everything before
 /// the first assistant message still being written, as the runner stores them.
 fn finished(rows: Vec<Value>) -> Vec<Value> {
-    let end = rows
-        .iter()
-        .position(|row| row["type"] == "assistant" && !row["time"]["completed"].is_number())
-        .unwrap_or(rows.len());
+    let end = rows.iter().position(writing).unwrap_or(rows.len());
     rows.into_iter().take(end).collect()
 }
+
+/// Whether `row` is an assistant message the server is still writing.
+fn writing(row: &Value) -> bool {
+    row["type"] == "assistant" && !row["time"]["completed"].is_number()
+}
+
+/// For tests of what a read costs: by OpenCode's session id, how many requests to the
+/// server reads of each session's window made, and how many messages they took.
+#[cfg(test)]
+pub(crate) static WINDOW_READS: Mutex<BTreeMap<String, (usize, usize)>> =
+    Mutex::new(BTreeMap::new());
 
 fn refusal(code: &str, message: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": code, "message": message.to_string()})
@@ -520,52 +658,87 @@ impl Opencode2Host {
     }
 
     /// `native`'s finished messages after message `after`, oldest first (all of them when
-    /// `after` is `None`); `None` when `after` isn't in the session any more. The host keeps
-    /// what it read, from `after` on, so a later read fetches only messages newer than the
-    /// newest it holds. Reading from `after` the first time pages newest first back to it,
-    /// never through the session's older history.
+    /// `after` is `None`); `None` when `after` isn't in the session any more.
+    ///
+    /// The first read pages the server newest first back to `after`, never through the
+    /// session's older history, and keeps what it read. From then on the driver keeps it
+    /// current from the messages each of its passes reads ([`Self::passed`]), so a read
+    /// whose `after` is kept asks the server nothing. The server is read again only when
+    /// nothing is kept (after a module restart, or when the memory budget dropped it),
+    /// when the driver's event stream connected again since it was read
+    /// ([`Self::events_connected`]), when the read reaches before what is kept, and on a
+    /// host whose driver isn't running, where nothing keeps it current.
     pub(crate) async fn finished_messages_after(
         &self,
         native: &str,
         after: Option<&str>,
     ) -> Result<Option<Vec<Value>>, ReadError> {
-        if let Some(mut held) = self.held_messages(native).await? {
-            let covers = match after {
-                None => held.whole,
+        let reading = self.transcripts.lock().await.reading(native);
+        let _reading = reading.lock().await;
+        let (kept, epoch) = {
+            let mut transcripts = self.transcripts.lock().await;
+            (transcripts.take(native), transcripts.epoch)
+        };
+        let fed = self
+            .driver
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some();
+        if let Some(mut held) = kept.filter(|held| fed && held.epoch == epoch) {
+            let start = match after {
+                None => held.whole.then_some(0),
                 Some(after) => held
                     .rows
                     .iter()
-                    .any(|row| row["id"].as_str() == Some(after)),
+                    .position(|row| row["id"].as_str() == Some(after)),
             };
-            if covers {
+            if let Some(start) = start {
                 let rows = crate::runner::store::harness_content::rows_after(&held.rows, after);
                 // What's before `after` is never read again for this window.
-                let start = after
-                    .and_then(|after| {
-                        held.rows
-                            .iter()
-                            .position(|row| row["id"].as_str() == Some(after))
-                    })
-                    .unwrap_or(0);
                 held.drop_front(start);
                 self.transcripts.lock().await.keep(native, held);
                 return Ok(rows);
             }
         }
+        // Boxed: a read can run on a caller's stack (a driver pass's undo, a step), and the
+        // paged read's future is large in a debug build.
+        let (mut held, _requests) = Box::pin(self.read_from_server(native, after)).await?;
+        #[cfg(test)]
+        {
+            let mut reads = WINDOW_READS.lock().unwrap();
+            let counts = reads.entry(native.to_owned()).or_default();
+            counts.0 += _requests;
+            counts.1 += held.rows.len();
+        }
+        held.epoch = epoch;
+        let rows = crate::runner::store::harness_content::rows_after(&held.rows, after);
+        self.transcripts.lock().await.keep(native, held);
+        Ok(rows)
+    }
+
+    /// `native`'s finished messages from `after` on, read from the server: newest first
+    /// back to `after`, or the whole session, oldest first, when `after` is `None` or is
+    /// no longer in the session. Also answers how many requests the read took.
+    async fn read_from_server(
+        &self,
+        native: &str,
+        after: Option<&str>,
+    ) -> Result<(Held, usize), ReadError> {
         let client = self
             .client()
             .await
             .map_err(|_| ReadError::TransportUnavailable)?;
-        // Newest first back to `after`, or the whole session.
         let mut fresh = Vec::new();
         let mut cursor: Option<String> = None;
         let mut found = None;
+        let mut requests = 0;
         loop {
             let order = if after.is_some() { "desc" } else { "asc" };
             let (rows, cursors) = client
                 .messages(native, order, cursor.as_deref(), TRANSCRIPT_PAGE)
                 .await
                 .map_err(|_| ReadError::TransportUnavailable)?;
+            requests += 1;
             for row in rows {
                 if after.is_some() && row["id"].as_str() == after {
                     found = Some(row);
@@ -592,56 +765,75 @@ impl Opencode2Host {
                 Held::new(finished(fresh), true)
             }
         };
-        let rows = crate::runner::store::harness_content::rows_after(&held.rows, after);
-        self.transcripts.lock().await.keep(native, held);
-        Ok(rows)
+        Ok((held, requests))
     }
 
-    /// The messages held for `native`, brought up to date: newest first back to the last
-    /// one held. `None` when none are held, or the last one held is gone (a revert),
-    /// which drops what was held.
-    async fn held_messages(&self, native: &str) -> Result<Option<Held>, ReadError> {
-        let Some(mut held) = self.transcripts.lock().await.take(native) else {
-            return Ok(None);
+    /// `native`'s finished messages after `after` as the server lists them now, read
+    /// without the kept transcript and keeping nothing: what tests compare the kept
+    /// transcript's answers with.
+    #[cfg(test)]
+    pub(crate) async fn server_messages_after(
+        &self,
+        native: &str,
+        after: Option<&str>,
+    ) -> Result<Option<Vec<Value>>, ReadError> {
+        let (held, _) = self.read_from_server(native, after).await?;
+        Ok(crate::runner::store::harness_content::rows_after(
+            &held.rows, after,
+        ))
+    }
+
+    /// Drop `native`'s kept transcript, as the memory budget does when it runs out.
+    #[cfg(test)]
+    pub(crate) async fn evict_transcript(&self, native: &str) {
+        self.transcripts.lock().await.take(native);
+    }
+
+    /// The driver's pass over `native` read `fresh`: every message the server lists after
+    /// `survivor`, the newest message the runner stores, oldest first (`None` when the
+    /// pass met no stored message). `rewritten` are the messages OpenCode rewrote since
+    /// the pass before, as the server serves them now (`None` when they couldn't be read).
+    /// The kept transcript takes them ([`Held::rewrite`], [`Held::passed`]), and stays
+    /// what reading the server would answer. One that can't take them (it doesn't hold
+    /// `survivor`, a rewritten message is gone or unfinished, or it was read before the
+    /// event stream last connected) is dropped instead, and read from the server when
+    /// next needed.
+    pub(crate) async fn passed(
+        &self,
+        native: &str,
+        survivor: Option<&str>,
+        fresh: &[Value],
+        rewritten: Option<&[(String, Option<Value>)]>,
+    ) {
+        let reading = self.transcripts.lock().await.reading(native);
+        let _reading = reading.lock().await;
+        let mut transcripts = self.transcripts.lock().await;
+        let Some(mut held) = transcripts.take(native) else {
+            return;
         };
-        let Some(last) = held
-            .rows
-            .last()
-            .and_then(|row| row["id"].as_str())
-            .map(str::to_owned)
-        else {
-            return Ok(None);
-        };
-        let client = self
-            .client()
-            .await
-            .map_err(|_| ReadError::TransportUnavailable)?;
-        let mut fresh = Vec::new();
-        let mut found = false;
-        let mut cursor: Option<String> = None;
-        loop {
-            let (rows, cursors) = client
-                .messages(native, "desc", cursor.as_deref(), TRANSCRIPT_PAGE)
-                .await
-                .map_err(|_| ReadError::TransportUnavailable)?;
-            for row in rows {
-                if row["id"].as_str() == Some(last.as_str()) {
-                    found = true;
-                    break;
-                }
-                fresh.push(row);
-            }
-            match cursors["next"].as_str() {
-                Some(next) if !found => cursor = Some(next.to_owned()),
-                _ => break,
-            }
+        let current = held.epoch == transcripts.epoch
+            && rewritten.is_some_and(|rewritten| {
+                rewritten
+                    .iter()
+                    .all(|(mid, row)| held.rewrite(mid, row.as_ref()))
+            })
+            && survivor.is_some_and(|survivor| held.passed(survivor, fresh));
+        if current {
+            transcripts.keep(native, held);
         }
-        if !found {
-            return Ok(None);
+    }
+
+    /// The driver's event stream connected, at the start or again after it dropped. The
+    /// server's changes while it was down may include ones no pass reads (a stored
+    /// message rewritten), so every kept transcript is dropped, and each session's next
+    /// read reads its window from the server again.
+    pub(crate) async fn events_connected(&self) {
+        let mut transcripts = self.transcripts.lock().await;
+        transcripts.epoch += 1;
+        let natives: Vec<String> = transcripts.held.keys().cloned().collect();
+        for native in natives {
+            transcripts.take(&native);
         }
-        fresh.reverse();
-        held.extend(finished(fresh));
-        Ok(Some(held))
     }
 
     /// End the attachment `key` holds, and forget the session it held (`session` when it
@@ -655,7 +847,11 @@ impl Opencode2Host {
     /// Drop what the host and its driver keep in memory for `native`, which is no longer
     /// attached here: its transcript, its pass schedule and its live queue.
     async fn forget(&self, native: &str) {
-        self.transcripts.lock().await.take(native);
+        {
+            let mut transcripts = self.transcripts.lock().await;
+            transcripts.take(native);
+            transcripts.reading.remove(native);
+        }
         if let Some(driver) = self.driver.get().and_then(std::sync::Weak::upgrade) {
             driver.forget(native);
         }
@@ -670,10 +866,20 @@ impl Opencode2Host {
     /// counts on the stored transcript (a run's completed steps) asks first. Nothing to do
     /// before the driver starts.
     pub(crate) async fn bring_in(&self, native: &str) -> Result<(), crate::Error> {
-        match self.driver.get().and_then(std::sync::Weak::upgrade) {
-            Some(driver) => driver.bring_in(native).await,
-            None => Ok(()),
-        }
+        let Some(driver) = self.driver.get().and_then(std::sync::Weak::upgrade) else {
+            return Ok(());
+        };
+        // The pass runs as a task of its own, on a fresh stack: a pass is deep (it also
+        // stores what it read, and keeps the kept transcript current), and its callers
+        // are deep already (a runner operation, a plugin's step), so on the caller's own
+        // stack a debug build can overflow it. A caller that stops waiting leaves the pass
+        // to finish, as the driver's own passes do.
+        let native = native.to_owned();
+        tokio::spawn(async move { driver.bring_in(&native).await })
+            .await
+            .map_err(|error| -> crate::Error {
+                format!("the pass didn't finish: {error}").into()
+            })?
     }
 
     pub fn set_link(&self, link: PluginLink) {
@@ -1561,14 +1767,17 @@ mod tests {
         }
     }
 
-    /// A kept transcript over its own budget keeps only its newest rows, and when every
-    /// kept transcript together is over the total, the one kept longest ago goes.
+    /// A kept transcript over its own budget of JSON keeps only its newest rows, and when
+    /// every kept transcript together takes more memory than the total, the one kept
+    /// longest ago goes.
     #[test]
     fn kept_transcripts_stay_within_their_budgets() {
-        let size = json_size(&row("msg_a00", &"x".repeat(80)));
+        let one = row("msg_a00", &"x".repeat(80));
+        let size = json_size(&one);
+        let heap = heap_size(&one) + std::mem::size_of::<Value>();
         let mut transcripts = Transcripts {
             per_session: size * 4,
-            total: size * 10,
+            total: heap * 10,
             ..Transcripts::default()
         };
         let rows = |session: &str, count: usize| {
@@ -1585,6 +1794,7 @@ mod tests {
             "a cut transcript is no longer the whole session"
         );
         assert_eq!(held.bytes, size * 4);
+        assert_eq!(held.heap, heap * 4);
         transcripts.keep("ses_a", held);
         transcripts.keep("ses_b", Held::new(rows("b", 4), false));
         // Reading `ses_a` again makes `ses_b` the one kept longest ago.
@@ -1594,8 +1804,138 @@ mod tests {
         assert!(transcripts.held.contains_key("ses_a"));
         assert!(!transcripts.held.contains_key("ses_b"));
         assert!(transcripts.held.contains_key("ses_c"));
-        assert_eq!(transcripts.bytes, size * 8);
-        assert!(transcripts.bytes <= transcripts.total);
+        assert_eq!(transcripts.heap, heap * 8);
+        assert!(transcripts.heap <= transcripts.total);
+    }
+
+    /// A driver pass's messages become the kept transcript's newest rows: everything after
+    /// the survivor is replaced by the pass's finished messages, so new messages are
+    /// added, a message the runner doesn't store is taken as the server serves it now,
+    /// messages an undo removed go, and a reply still being written waits. A transcript
+    /// that doesn't hold the survivor can't take them. A message OpenCode rewrote is taken
+    /// in place. Each time the sizes add up.
+    #[test]
+    fn a_kept_transcript_takes_what_a_pass_read() {
+        let kept = || {
+            Held::new(
+                (0..4).map(|n| row(&format!("msg_{n}"), "text")).collect(),
+                false,
+            )
+        };
+        let ids = |held: &Held| -> Vec<String> {
+            held.rows
+                .iter()
+                .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let sums_hold = |held: &Held| {
+            assert_eq!(held.sizes.len(), held.rows.len());
+            assert_eq!(held.bytes, held.rows.iter().map(json_size).sum::<usize>());
+            let heap: usize = held
+                .rows
+                .iter()
+                .map(|row| heap_size(row) + std::mem::size_of::<Value>())
+                .sum();
+            assert_eq!(held.heap, heap);
+        };
+        let idle = json!({"id": "msg_3", "type": "idle", "outcome": "done"});
+        // Appended after the survivor, the newest row a non-model row the pass reads again.
+        let mut held = kept();
+        let fresh = [idle.clone(), row("msg_4", "new"), row("msg_5", "newer")];
+        assert!(held.passed("msg_2", &fresh));
+        assert_eq!(
+            ids(&held),
+            ["msg_0", "msg_1", "msg_2", "msg_3", "msg_4", "msg_5"]
+        );
+        assert_eq!(held.rows[3], idle);
+        sums_hold(&held);
+        // An undo removed the newest two; the survivor is the oldest of them and the next
+        // turn's prompt follows it.
+        assert!(held.passed("msg_1", &[row("msg_6", "after the undo")]));
+        assert_eq!(ids(&held), ["msg_0", "msg_1", "msg_6"]);
+        sums_hold(&held);
+        // A reply still being written waits, and so does everything after it.
+        let writing = json!({"id": "msg_7", "type": "assistant", "time": {"created": 1}});
+        assert!(held.passed("msg_6", &[writing, row("msg_8", "later")]));
+        assert_eq!(ids(&held), ["msg_0", "msg_1", "msg_6"]);
+        sums_hold(&held);
+        // Nothing new.
+        assert!(held.passed("msg_6", &[]));
+        assert_eq!(ids(&held), ["msg_0", "msg_1", "msg_6"]);
+        // The survivor is before what is kept (an undo reached past the window's start).
+        let mut held = kept();
+        assert!(!held.passed("msg_older", &[row("msg_4", "new")]));
+        // A rewritten message is replaced in place; one gone or being written again can't
+        // be; one not held needs nothing.
+        let mut held = kept();
+        assert!(held.rewrite("msg_1", Some(&row("msg_1", "a longer rewritten text"))));
+        assert_eq!(held.rows[1], row("msg_1", "a longer rewritten text"));
+        sums_hold(&held);
+        assert!(held.rewrite("msg_9", None));
+        assert!(!held.rewrite("msg_2", None));
+        let writing = json!({"id": "msg_3", "type": "assistant", "time": {"created": 1}});
+        assert!(!held.rewrite("msg_3", Some(&writing)));
+    }
+
+    /// What a pass read reaches the kept transcript only when it was read under the
+    /// event stream's current connection; once the stream connects again, nothing kept
+    /// before is trusted, fed or not.
+    #[tokio::test]
+    async fn a_reconnected_event_stream_drops_every_kept_transcript() {
+        let root = crate::tests::scratch::scratch("opencode2-reconnect");
+        let (_store, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = Opencode2Host::new(
+            ledger,
+            Config {
+                executable: root.join("opencode"),
+                plugin: root.join("plugin"),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            &root,
+        );
+        let kept = || {
+            Held::new(
+                (0..3).map(|n| row(&format!("msg_{n}"), "text")).collect(),
+                false,
+            )
+        };
+        host.transcripts.lock().await.keep("ses_a", kept());
+        host.passed("ses_a", Some("msg_2"), &[row("msg_3", "new")], Some(&[]))
+            .await;
+        assert_eq!(host.transcripts.lock().await.held["ses_a"].0.rows.len(), 4);
+        // A rewritten message is taken as the server serves it now.
+        let rewritten = [("msg_1".to_owned(), Some(row("msg_1", "rewritten")))];
+        host.passed("ses_a", Some("msg_3"), &[], Some(&rewritten))
+            .await;
+        assert_eq!(
+            host.transcripts.lock().await.held["ses_a"].0.rows[1],
+            row("msg_1", "rewritten")
+        );
+        // One that couldn't be read drops what is kept.
+        host.passed("ses_a", Some("msg_3"), &[], None).await;
+        assert!(host.transcripts.lock().await.held.is_empty());
+        // So does a pass that met no stored message: it can't place what it read.
+        host.transcripts.lock().await.keep("ses_a", kept());
+        host.passed("ses_a", None, &[row("msg_4", "new")], Some(&[]))
+            .await;
+        assert!(host.transcripts.lock().await.held.is_empty());
+        host.transcripts.lock().await.keep("ses_a", kept());
+        host.transcripts.lock().await.keep("ses_b", kept());
+        host.events_connected().await;
+        let transcripts = host.transcripts.lock().await;
+        assert!(transcripts.held.is_empty());
+        assert_eq!(transcripts.heap, 0);
+        assert_eq!(transcripts.epoch, 1);
+        drop(transcripts);
+        // One read under the connection before (taken out while the stream connected)
+        // isn't fed when it comes back.
+        let mut stale = kept();
+        stale.epoch = 0;
+        host.transcripts.lock().await.keep("ses_a", stale);
+        host.passed("ses_a", Some("msg_2"), &[row("msg_3", "new")], Some(&[]))
+            .await;
+        assert!(host.transcripts.lock().await.held.is_empty());
     }
 
     /// Stopping or deleting a session drops the transcript the host kept for it.
@@ -1635,6 +1975,138 @@ mod tests {
         Host::delete(&host, "key_delete", &SessionId("ses_deleted".into())).await;
         let transcripts = host.transcripts.lock().await;
         assert!(transcripts.held.is_empty(), "{:?}", transcripts.held.keys());
-        assert_eq!(transcripts.bytes, 0);
+        assert_eq!(transcripts.heap, 0);
+    }
+
+    /// A window of a coding session as OpenCode 2.2.3 stores it, about `bytes` of JSON:
+    /// turns of a prompt and four model steps, each step with reasoning, a short text and
+    /// one tool call whose output runs from a line to a long file read. Every text is
+    /// `shorter` times shorter than a coding session's.
+    fn coding_window(bytes: usize, shorter: usize) -> Vec<String> {
+        let prose = |seed: usize, len: usize| -> String {
+            let words = [
+                "the ", "runner ", "reads ", "a ", "file ", "then ", "edits ", "it ",
+            ];
+            (0..)
+                .map(|n| words[(seed + n * 7) % words.len()])
+                .flat_map(str::chars)
+                .take(len / shorter)
+                .collect()
+        };
+        let outputs = [150, 800, 3_000, 12_000, 400, 25_000, 1_500, 200];
+        let mut rows = Vec::new();
+        let mut total = 0;
+        let mut n = 0usize;
+        while total < bytes {
+            let row = if n.is_multiple_of(5) {
+                json!({"id": format!("msg_{n:026}"), "type": "user",
+                    "metadata": {"cortexkit_delivery": {"delivery_id": format!("llmr:{n:064}"),
+                        "mode": "idle_start"}},
+                    "text": prose(n, 200 + n % 7 * 300), "time": {"created": 1_793_716_614_039u64 + n as u64}})
+            } else {
+                json!({"agent": "build", "cost": 0.0123, "finish": "tool-calls",
+                "id": format!("msg_{n:026}"), "type": "assistant", "rawFinish": "tool_calls",
+                "model": {"id": "claude-sonnet-5", "providerID": "anthropic", "variant": "default"},
+                "time": {"completed": 1_793_716_614_084u64 + n as u64, "created": 1_793_716_614_064u64,
+                    "streamed": 1_793_716_614_077u64},
+                "tokens": {"cache": {"read": 120_000, "write": 1_000}, "input": 2_000,
+                    "output": 300, "reasoning": 120},
+                "content": [
+                    {"type": "reasoning", "text": prose(n + 1, 300 + n % 5 * 400),
+                        "time": {"created": 1_793_716_614_065u64, "completed": 1_793_716_614_066u64}},
+                    {"type": "text", "text": prose(n + 2, 100 + n % 3 * 350)},
+                    {"type": "tool", "executed": true, "id": format!("toolu_{n:024}"), "name": "read",
+                        "state": {"status": "completed",
+                            "input": {"filePath": format!("/project/src/module_{n}.rs"), "offset": 1, "limit": 400},
+                            "content": [{"type": "text", "text": prose(n + 3, outputs[n % outputs.len()])}],
+                            "metadata": {"truncated": false, "preview": prose(n + 4, 120)},
+                            "title": format!("src/module_{n}.rs")},
+                        "time": {"completed": 1_793_716_614_082u64, "created": 1_793_716_614_072u64,
+                            "ran": 1_793_716_614_076u64}},
+                ]})
+            };
+            let text = row.to_string();
+            total += text.len();
+            rows.push(text);
+            n += 1;
+        }
+        rows
+    }
+
+    /// The test process's resident memory, in bytes, as Linux reports it.
+    fn resident_bytes() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let kib: usize = status
+            .lines()
+            .find(|line| line.starts_with("VmRSS"))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap()
+            .parse()
+            .unwrap();
+        kib << 10
+    }
+
+    /// How much memory a kept transcript really takes, per byte of its JSON and against
+    /// [`heap_size`]'s estimate: a session's window, parsed as a page from the server is,
+    /// held 16 times over, against the process's resident memory before and after. Two
+    /// windows: a coding session's, and one of short messages, whose small objects weigh
+    /// more against their text. Run alone (Linux, release mode, `--nocapture`): it starts
+    /// a process of its own, where no other test allocates meanwhile.
+    #[test]
+    #[ignore = "a measurement: Linux, release mode, --nocapture"]
+    fn kept_transcript_memory_per_json_byte() {
+        const ISOLATED: &str = "THALAMUS_TRANSCRIPT_MEMORY_ISOLATED";
+        const TEST: &str = "opencode2::tests::kept_transcript_memory_per_json_byte";
+        if std::env::var_os(ISOLATED).is_none() {
+            for shape in ["coding", "short"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        TEST,
+                        "--nocapture",
+                        "--ignored",
+                        "--test-threads=1",
+                    ])
+                    .env(ISOLATED, shape)
+                    .output()
+                    .unwrap();
+                println!("{}", String::from_utf8_lossy(&output.stdout));
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        }
+        const COPIES: usize = 16;
+        let shape = std::env::var(ISOLATED).unwrap();
+        let texts = coding_window(4 << 20, if shape == "coding" { 1 } else { 20 });
+        let encoded: usize = texts.iter().map(String::len).sum();
+        let page = format!("{{\"data\":[{}]}}", texts.join(","));
+        drop(texts);
+        let before = resident_bytes();
+        let mut held = Vec::with_capacity(COPIES);
+        let (mut counted, mut estimated) = (0, 0);
+        for _ in 0..COPIES {
+            // As the client reads a page: the reply parsed, its rows cloned out of it.
+            let reply: Value = serde_json::from_str(&page).unwrap();
+            let rows = reply["data"].as_array().cloned().unwrap();
+            drop(reply);
+            let kept = Held::new(rows, false);
+            counted += kept.bytes;
+            estimated += kept.heap;
+            held.push(kept);
+        }
+        let grown = resident_bytes().saturating_sub(before);
+        println!(
+            "kept transcript memory: shape={shape} messages={} json_bytes={encoded} json_size={} heap_estimate={} copies={COPIES} resident_growth={grown} ratio_to_json_size={:.2} ratio_to_json_bytes={:.2} ratio_to_estimate={:.2}",
+            held[0].rows.len(),
+            held[0].bytes,
+            held[0].heap,
+            grown as f64 / counted as f64,
+            grown as f64 / (encoded * COPIES) as f64,
+            grown as f64 / estimated as f64,
+        );
     }
 }
