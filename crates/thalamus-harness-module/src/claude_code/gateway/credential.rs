@@ -1,0 +1,384 @@
+//! The account a request is sent with, and the token read for it.
+//!
+//! Claude Code holds only a placeholder key; the gateway sends every request with a
+//! Claude subscription (an Anthropic OAuth login) read from the vault. Never an API key:
+//! a roster row that isn't a subscription is never offered, whichever way it was chosen.
+//!
+//! Routing picks the account, as it does for the other hosts' auth plugins: the gateway
+//! asks the module (`account_for`) for the session's active run, and reports back what
+//! the provider said about that account (`report`), in the same relay shape the plugins
+//! use. When routing gives no choice (no router, or no active run), the gateway keeps the
+//! account it used last for the session, or takes the first subscription the vault
+//! lists, as an auth plugin keeps its own choice then.
+
+use super::{GatewaySessions, Refusal};
+use cortexkit_claustrum_client::{
+    CredentialErrorClass, CredentialResolver, CredentialResolverError, ListedCredential,
+};
+use hyper::HeaderMap;
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// How long one vault call may take before the request is refused as unavailable.
+const VAULT_BUDGET: Duration = Duration::from_secs(5);
+
+/// How long a listing of the vault's subscriptions is reused.
+const ROSTER_TTL: Duration = Duration::from_secs(60);
+
+/// How long a token read from the vault is reused before it is read again, so a token the
+/// vault refreshed or revoked is picked up within this time.
+const LEASE_REUSE: Duration = Duration::from_secs(60);
+
+/// The least lifetime a served token must have left. The request's headers go out at
+/// once, but a routing hold and a slow provider can delay that by minutes.
+const MIN_TTL_MS: u64 = 10 * 60 * 1000;
+
+/// The longest the gateway holds a request while routing keeps the session on a blocked
+/// account. Claude Code gives up on a request that has no response headers after about
+/// six minutes; this hold plus the provider's own header timeout stays inside that.
+pub(super) const HOLD_WAIT_MAX: Duration = Duration::from_secs(200);
+
+/// One subscription the vault lets the module read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Account {
+    pub credential_id: String,
+    pub account_id: String,
+}
+
+/// An access token. Never printed; its bytes are overwritten when it is dropped.
+#[derive(Clone)]
+pub(super) struct Token(Box<[u8]>);
+
+impl Token {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token([redacted])")
+    }
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&mut self.0);
+    }
+}
+
+/// A token read for one account, with the vault's version of it.
+#[derive(Clone, Debug)]
+pub(super) struct Lease {
+    pub account: Account,
+    pub record_version: u64,
+    pub token: Token,
+    expires_at_ms: Option<i64>,
+}
+
+/// The subscriptions and tokens the gateway reads from the vault (Claustrum).
+pub struct Vault {
+    resolver: Arc<dyn CredentialResolver>,
+    roster: Mutex<Option<(Instant, Vec<Account>)>>,
+    leases: Mutex<HashMap<String, (Instant, Lease)>>,
+    /// The account each session last used when routing gave no choice.
+    own: Mutex<HashMap<String, String>>,
+}
+
+impl Vault {
+    pub fn new(resolver: Arc<dyn CredentialResolver>) -> Self {
+        Self {
+            resolver,
+            roster: Mutex::new(None),
+            leases: Mutex::new(HashMap::new()),
+            own: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The vault the module reaches over its subc connection, as `module_id`. The vault
+    /// decides which credentials that module may list and read.
+    pub fn claustrum(connection_file: std::path::PathBuf, module_id: &str) -> Self {
+        Self::new(Arc::new(
+            cortexkit_claustrum_client::ClaustrumCredentialResolver::new(
+                connection_file,
+                module_id,
+            ),
+        ))
+    }
+
+    /// The subscriptions the vault lists for the module, in credential id order.
+    async fn roster(&self) -> Result<Vec<Account>, Refusal> {
+        if let Some((read, accounts)) = &*self.roster.lock().unwrap_or_else(|p| p.into_inner()) {
+            if read.elapsed() < ROSTER_TTL {
+                return Ok(accounts.clone());
+            }
+        }
+        let listing = tokio::time::timeout(VAULT_BUDGET, self.resolver.list_scoped())
+            .await
+            .map_err(|_| Refusal::vault_unavailable("listing the accounts timed out"))?
+            .map_err(|error| vault_refusal(&error, "listing the accounts"))?;
+        let mut accounts: Vec<Account> = listing
+            .credentials
+            .into_iter()
+            .filter_map(subscription)
+            .collect();
+        accounts.sort_by(|a, b| a.credential_id.cmp(&b.credential_id));
+        *self.roster.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((Instant::now(), accounts.clone()));
+        Ok(accounts)
+    }
+
+    /// The token for `account`, reused when it was read less than a minute ago and
+    /// `fresh` isn't asked for.
+    pub(super) async fn lease(&self, account: &Account, fresh: bool) -> Result<Lease, Refusal> {
+        let now_ms = now_ms();
+        if !fresh {
+            if let Some((read, lease)) = self
+                .leases
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&account.credential_id)
+            {
+                let lasting = lease
+                    .expires_at_ms
+                    .is_none_or(|at| at > now_ms.saturating_add(MIN_TTL_MS as i64 / 2));
+                if read.elapsed() < LEASE_REUSE && lasting && lease.account == *account {
+                    return Ok(lease.clone());
+                }
+            }
+        }
+        let read = tokio::time::timeout(
+            VAULT_BUDGET,
+            self.resolver
+                .get_scoped_with_min_ttl(&account.credential_id, MIN_TTL_MS),
+        )
+        .await
+        .map_err(|_| Refusal::vault_unavailable("reading the account's token timed out"))?
+        .map_err(|error| vault_refusal(&error, "reading the account's token"))?;
+        if read.account_id.as_deref() != Some(account.account_id.as_str()) {
+            return Err(Refusal::credential(
+                "the vault's token belongs to another account than the one chosen",
+            ));
+        }
+        let record_version = read
+            .record_version
+            .parse()
+            .map_err(|_| Refusal::credential("the vault's token record has no usable version"))?;
+        let token = read.expose();
+        if token.is_empty() || !token.iter().all(u8::is_ascii_graphic) {
+            return Err(Refusal::credential(
+                "the vault's token can't be sent in a header",
+            ));
+        }
+        let lease = Lease {
+            account: account.clone(),
+            record_version,
+            token: Token(token.into()),
+            expires_at_ms: read.expires_at_ms,
+        };
+        self.leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                account.credential_id.clone(),
+                (Instant::now(), lease.clone()),
+            );
+        Ok(lease)
+    }
+
+    /// Tell the vault the provider refused this token (401 or 403), and stop reusing it.
+    pub(super) async fn report_auth_failure(&self, lease: &Lease, status: u16) {
+        self.leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&lease.account.credential_id);
+        let report = self.resolver.report_auth_failure(
+            &lease.account.credential_id,
+            lease.record_version,
+            status,
+        );
+        if !matches!(tokio::time::timeout(VAULT_BUDGET, report).await, Ok(Ok(_))) {
+            tracing::warn!(target: "claude_code", credential = %lease.account.credential_id, status,
+                "the vault did not take the provider's refusal of a token");
+        }
+    }
+}
+
+/// A listed row the gateway may send with: an active Anthropic OAuth subscription the
+/// module may read, naming its account. API keys never qualify.
+fn subscription(row: ListedCredential) -> Option<Account> {
+    let usable = row.auth_method.as_deref() == Some("oauth")
+        && row.categories.iter().any(|c| c == "anthropic-native")
+        && row.refresh_adapter.as_deref() == Some("anthropic")
+        && row.state == "active"
+        && row.operations.iter().any(|op| op == "read")
+        && !row.id.is_empty();
+    let account_id = row.account_id.filter(|id| !id.is_empty())?;
+    usable.then_some(Account {
+        credential_id: row.id,
+        account_id,
+    })
+}
+
+fn vault_refusal(error: &CredentialResolverError, doing: &str) -> Refusal {
+    match error.class {
+        CredentialErrorClass::Transport
+        | CredentialErrorClass::Transient
+        | CredentialErrorClass::Unavailable => {
+            Refusal::vault_unavailable(&format!("{doing} failed: {}", error.code()))
+        }
+        CredentialErrorClass::AuthRequired => {
+            Refusal::credential("the account must be signed in again before it can be used")
+        }
+        _ => Refusal::credential(&format!("the vault refused {doing}: {}", error.code())),
+    }
+}
+
+/// The account one request goes out with.
+pub(super) struct Chosen {
+    pub lease: Lease,
+    /// Whether routing chose it, so the provider's answer is reported back.
+    pub routed: bool,
+}
+
+/// Routing's choice in the relay's shape: an account id, maybe a credential id, and
+/// maybe a hold to wait out on that account first.
+struct Routed {
+    account_id: String,
+    credential_id: Option<String>,
+    hold_ms: Option<u64>,
+}
+
+fn routed(answer: &Value) -> Option<Routed> {
+    let account_id = answer.get("account_id")?.as_str()?.to_owned();
+    let credential_id = match answer.get("credential_id") {
+        None | Some(Value::Null) => None,
+        Some(id) => Some(id.as_str()?.to_owned()),
+    };
+    let hold_ms = match answer.get("hold") {
+        None | Some(Value::Null) => None,
+        Some(hold) => Some(hold.get("retry_after_ms")?.as_f64()?.max(0.0) as u64),
+    };
+    Some(Routed {
+        account_id,
+        credential_id,
+        hold_ms,
+    })
+}
+
+/// Choose the account for one model request of `session_ref`.
+pub(super) async fn choose(
+    sessions: &dyn GatewaySessions,
+    vault: &Vault,
+    session_ref: &str,
+    model: &str,
+) -> Result<Chosen, Refusal> {
+    let answer = sessions
+        .route_account(
+            session_ref,
+            json!({"op": "account_for", "provider": "anthropic", "model": model,
+                   "hold_wait_max_s": HOLD_WAIT_MAX.as_secs()}),
+        )
+        .await;
+    if let Some(choice) = routed(&answer) {
+        if let Some(hold) = choice.hold_ms {
+            tokio::time::sleep(Duration::from_millis(hold).min(HOLD_WAIT_MAX)).await;
+        }
+        let roster = vault.roster().await?;
+        let account = roster
+            .iter()
+            .find(|account| {
+                account.account_id == choice.account_id
+                    && choice
+                        .credential_id
+                        .as_ref()
+                        .is_none_or(|id| *id == account.credential_id)
+            })
+            .ok_or_else(|| {
+                Refusal::credential(
+                    "routing chose an account that isn't a Claude subscription the module can read",
+                )
+            })?;
+        return Ok(Chosen {
+            lease: vault.lease(account, false).await?,
+            routed: true,
+        });
+    }
+    let roster = vault.roster().await?;
+    let kept = vault
+        .own
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(session_ref)
+        .cloned();
+    let account = kept
+        .and_then(|id| roster.iter().find(|account| account.credential_id == id))
+        .or_else(|| roster.first())
+        .ok_or_else(|| {
+            Refusal::credential("the vault lists no Claude subscription the module can read")
+        })?
+        .clone();
+    vault
+        .own
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(session_ref.to_owned(), account.credential_id.clone());
+    Ok(Chosen {
+        lease: vault.lease(&account, false).await?,
+        routed: false,
+    })
+}
+
+/// What the provider's answer says about a routed account, in the relay's report shape:
+/// `served` with its quota headers, or `exhausted` when it names a spent subscription
+/// window. Anything else tells routing nothing and is not reported.
+pub(super) fn report(account: &Account, status: u16, headers: &HeaderMap) -> Option<Value> {
+    let pairs = || {
+        headers
+            .iter()
+            .filter_map(|(name, value)| value.to_str().ok().map(|v| (name.as_str(), v)))
+    };
+    if (200..300).contains(&status) {
+        // Only the subscription quota headers: they are what routing reads, and no
+        // other provider header can carry anything routing should keep.
+        let quota = cortexkit_anthropic_policy::collect_unified_quota_headers(
+            headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_bytes())),
+        );
+        return Some(
+            json!({"account_id": account.account_id, "credential_id": account.credential_id,
+                           "outcome": "served", "headers": quota}),
+        );
+    }
+    let limit = cortexkit_anthropic_policy::classify_account_limit_exhausted(
+        status,
+        pairs(),
+        "",
+        SystemTime::now(),
+    )?;
+    let window = match limit.limit_window.as_deref()? {
+        "five_hour" | "5h" => "5h",
+        "seven_day" | "7d" => "7d",
+        _ => return None,
+    };
+    let mut report = json!({"account_id": account.account_id, "credential_id": account.credential_id,
+                            "outcome": "exhausted", "window": window});
+    if let Some(resets_at) = limit.resets_at_ms {
+        report["resets_at"] = json!(resets_at);
+    }
+    Some(report)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
+}
