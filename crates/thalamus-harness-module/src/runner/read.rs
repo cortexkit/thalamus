@@ -817,9 +817,15 @@ impl Runner {
         let mut deliveries = BTreeMap::new();
         for send in sends {
             if let Some(landing) = send.ordered.as_ref().and_then(|o| o.tool_result.as_ref()) {
+                // A turn note keeps a landing record as a ride does, under its own mode.
+                let mode = send
+                    .ordered
+                    .as_ref()
+                    .and_then(|o| o.landed_as)
+                    .unwrap_or(Mode::ToolResult);
                 deliveries.insert(
                     landing.entry_mid.clone(),
-                    encoded(&EntryDelivery::new(Mode::ToolResult).with_call_key(&landing.call_key)),
+                    encoded(&EntryDelivery::new(mode).with_call_key(&landing.call_key)),
                 );
                 continue;
             }

@@ -17,7 +17,9 @@
 //! tool call it follows, its exact text and when it landed, with `landed_as:
 //! "turn_system"`. It writes no transcript entry, and its record is never changed
 //! afterwards, so every later request lists the same note after the same call with the
-//! same bytes, which keeps the provider's prompt cache and signed thinking valid. Readers
+//! same bytes. The earlier part of each request then stays byte for byte what the
+//! provider already saw, which its prompt cache, and the signatures it puts on a model's
+//! reasoning, both depend on. Readers
 //! see it as a notice on that call and the compaction provider in the call's `delivered`
 //! list, as for a ride; only the form it went out in differs.
 //!
