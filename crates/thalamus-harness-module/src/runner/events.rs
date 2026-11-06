@@ -1117,6 +1117,10 @@ impl Runner {
             )
             .await?;
         }
+        // A user turn stored while a delivery was out with no entry named yet may now be
+        // known as that delivery's, or, once none is out, as a person's: give it its run
+        // before the runs below are read.
+        self.settle_deferred_turns(session_ref, &session)?;
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
         // Confirm handed-off inputs before choosing modes for older queued sends.
         // A newly landed owner input can open the run those sends must join.

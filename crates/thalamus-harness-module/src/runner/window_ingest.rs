@@ -215,6 +215,19 @@ impl Runner {
             }
             return Err("invalid_message");
         }
+        // A turn stored earlier without an owner may have one by now. Settle it first, so
+        // the entries below follow its run.
+        self.settle_deferred_turns(session_ref, &session)
+            .map_err(unreadable!())?;
+        // Whether a delivery handed to the host may yet turn out to be one of this batch's
+        // user entries. Read before the receipts below: a delivery that lands after this
+        // read is bound by the time they are read, so an entry is taken for a person's turn
+        // only when no delivery could still name it.
+        let awaiting = session.head
+            && self
+                .store
+                .snapshot(session_ref, |tx| tx.delivery_awaiting_binding())
+                .map_err(unreadable!())?;
         let mut sends: Vec<super::SendRecord> = self
             .store
             .read(session_ref, |tx| tx.live_sends())
@@ -323,13 +336,20 @@ impl Runner {
         // typed before it completed was folded into the running loop and joins it.
         let mut latest_user: Option<String> = None;
         let mut loop_ended_at: Option<i64> = None;
+        // Whether the newest user turn came after the loop before it ended.
+        let mut new_loop = false;
+        // Turns that would start or join a person's run while a delivery handed to the host
+        // isn't yet bound to the entry it was stored as. Any of them may be that delivery,
+        // so they are stored with no run and settled once the host says which entry the
+        // delivery is, or the delivery settles unsent (`settle_deferred_turns`).
+        let mut deferred: Vec<Value> = Vec::new();
         for (m, entry) in batch.messages.iter().zip(&decoded) {
             let info = &m.message["info"];
             if entry.role == Some("user") && entry.turn {
                 let created = info["time"]["created"].as_i64();
-                if session.head
-                    && loop_ended_at.is_some_and(|ended| created.is_some_and(|at| at >= ended))
-                {
+                new_loop = session.head
+                    && loop_ended_at.is_some_and(|ended| created.is_some_and(|at| at >= ended));
+                if new_loop {
                     active_run = None;
                 }
                 loop_ended_at = None;
@@ -360,20 +380,18 @@ impl Runner {
                         .hosted_since
                         .is_none_or(|since| entry.created >= since)
                 {
-                    let run_id = active_run.clone().unwrap_or_else(|| {
-                        let run_id = format!(
-                            "run_{}",
-                            super::send::short(&format!(
-                                "{session_ref}:{}:person:{}",
-                                session.lineage, m.mid
-                            ))
-                        );
-                        person_runs.push((run_id.clone(), m.mid.clone()));
-                        run_id
-                    });
-                    active_run = Some(run_id.clone());
-                    messages.insert(m.mid.clone(), run_id.clone());
-                    owner = Some(run_id);
+                    if awaiting {
+                        deferred.push(json!({"mid": m.mid, "new_loop": new_loop}));
+                    } else {
+                        let run_id = active_run.clone().unwrap_or_else(|| {
+                            let run_id = person_run_id(session_ref, &session.lineage, &m.mid);
+                            person_runs.push((run_id.clone(), m.mid.clone()));
+                            run_id
+                        });
+                        active_run = Some(run_id.clone());
+                        messages.insert(m.mid.clone(), run_id.clone());
+                        owner = Some(run_id);
+                    }
                 }
                 if fresh_users.contains(&m.mid) {
                     current = owner.clone();
@@ -458,36 +476,7 @@ impl Runner {
                 }
                 for (run_id, mid) in &person_runs {
                     if tx.run_state::<super::RunRecord>(run_id)?.is_none() {
-                        tx.put_run(
-                            run_id,
-                            &super::RunRecord {
-                                held_calls: Vec::new(),
-                                tag_rendered: session.render_tags,
-                                directives: Vec::new(),
-                                run_id: run_id.clone(),
-                                lineage: session.lineage.clone(),
-                                send_id: String::new(),
-                                state: "active".into(),
-                                reason: None,
-                                error: None,
-                                end_detail: None,
-                                context_ceiling: None,
-                                calls: vec![],
-                                call_cursors: std::collections::BTreeMap::new(),
-                                calls_lineage_changed: false,
-                                start_message: Some(mid.clone()),
-                                steers: vec![],
-                                cancel_requested: false,
-                                started_at: Some(now),
-                                ended_at: None,
-                                structured_output: None,
-                                rich_ui: super::rich_ui::of_frozen(&session.frozen),
-                                // A run the person started in the host carries no decision,
-                                // and runs under whatever model the host has in use.
-                                route_decision_id: None,
-                                model: None,
-                            },
-                        )?;
+                        tx.put_run(run_id, &person_run(&session, run_id, mid, now))?;
                         tx.event(super::rich_ui::run_started(
                             run_id,
                             super::rich_ui::of_frozen(&session.frozen).as_ref(),
@@ -554,6 +543,30 @@ impl Runner {
                     } else {
                         tx.note_pending_native(&message.mid, &message.message)?;
                     }
+                }
+                // Only a turn this write stored waits for its owner; one left unstored is
+                // weighed again when the host sends it next.
+                let stored: Vec<_> = deferred
+                    .iter()
+                    .filter(|turn| {
+                        assigned
+                            .iter()
+                            .any(|entry| turn["mid"] == entry.mid.as_str())
+                    })
+                    .collect();
+                if !stored.is_empty() {
+                    let (_, mut state) = tx.transport()?;
+                    let mut waiting = state[DEFERRED_TURNS]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    for turn in stored {
+                        if !waiting.iter().any(|known| known["mid"] == turn["mid"]) {
+                            waiting.push(turn.clone());
+                        }
+                    }
+                    state[DEFERRED_TURNS] = json!(waiting);
+                    tx.put_transport(&state)?;
                 }
                 if batch
                     .messages
@@ -866,6 +879,202 @@ impl Runner {
             seq: Some(commit_seq),
             cut_ready,
         })
+    }
+
+    /// Give each user turn the ingest stored without an owner ([`DEFERRED_TURNS`]) its
+    /// run, once whose turn it is can be known. A turn the host stored as a runner
+    /// delivery goes to that send's run, as soon as the delivery's receipt names its
+    /// entry. Any other turn waits while a delivery handed to the host isn't yet bound to
+    /// the entry it was stored as, since it may be that delivery's; once none is (each
+    /// landed, or settled unsent), it is a person's turn, decided as the ingest decides
+    /// one: it joins the head's active run, or starts a run of its own. The replies the
+    /// turn's host stored with no owner move with it (`Tx::attribute_turn`).
+    ///
+    /// A turn whose entry is gone from the current history line (it moved on) is dropped.
+    pub(super) fn settle_deferred_turns(
+        &self,
+        session_ref: &str,
+        session: &super::SessionRecord,
+    ) -> Result<(), super::Error> {
+        let deferred = self.store.snapshot(session_ref, |tx| {
+            Ok(tx.transport()?.1[DEFERRED_TURNS]
+                .as_array()
+                .cloned()
+                .unwrap_or_default())
+        })?;
+        if deferred.is_empty() {
+            return Ok(());
+        }
+        let codec = store::entry_codec::for_session(session)?;
+        let now = self.now();
+        let settled = self.store.write(session_ref, |tx| {
+            // One transaction holds the receipts still and reads them all: a delivery that
+            // isn't awaiting its binding here has its entry named below, if it has one.
+            let awaiting = tx.delivery_awaiting_binding()?;
+            let mut active = tx
+                .live_runs::<super::RunRecord>()?
+                .into_iter()
+                .rev()
+                .find(|run| run.state == "active")
+                .map(|run| run.run_id);
+            let mut waiting = Vec::new();
+            let mut settled = false;
+            for turn in &deferred {
+                let Some(mid) = turn["mid"].as_str() else {
+                    continue;
+                };
+                let Some(entry) = tx.entry_index_by_mid(&session.lineage, mid)? else {
+                    continue;
+                };
+                let (owner, started) = match tx.delivered_run(mid)?.or(entry.run_id) {
+                    Some(owner) => (owner, false),
+                    None if awaiting => {
+                        waiting.push(turn.clone());
+                        continue;
+                    }
+                    None => {
+                        // A turn typed after the loop before it ended starts a new run.
+                        let joined = active.clone().filter(|_| turn["new_loop"] != true);
+                        let started = joined.is_none();
+                        let run_id = joined
+                            .unwrap_or_else(|| person_run_id(session_ref, &session.lineage, mid));
+                        if started && tx.run_state::<super::RunRecord>(&run_id)?.is_none() {
+                            tx.put_run(&run_id, &person_run(session, &run_id, mid, now))?;
+                            tx.event(super::rich_ui::run_started(
+                                &run_id,
+                                super::rich_ui::of_frozen(&session.frozen).as_ref(),
+                            ));
+                        }
+                        active = Some(run_id.clone());
+                        (run_id, started)
+                    }
+                };
+                let moved = tx.attribute_turn(&session.lineage, mid, &owner, codec)?;
+                // The calls of replies stored with no owner were recorded for no run.
+                if tx
+                    .run_state::<super::RunRecord>(&owner)?
+                    .is_some_and(|run| !run.calls_lineage_changed)
+                {
+                    for entry in &moved {
+                        let message: Value = serde_json::from_str(&entry.raw)
+                            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                        for call in super::tool_calls::calls(
+                            codec,
+                            &message,
+                            entry.ordinal,
+                            &session.registrations,
+                        ) {
+                            tx.upsert_call(&owner, &entry.mid, &call)?;
+                        }
+                    }
+                }
+                // No send's limits bind a person's own turn.
+                let (_, mut state) = tx.transport()?;
+                if state["last_native_user_mid"] == mid {
+                    state["native_unlimited"] = json!(started);
+                    tx.put_transport(&state)?;
+                }
+                settled = true;
+            }
+            let (_, mut state) = tx.transport()?;
+            if waiting.is_empty() {
+                if let Some(state) = state.as_object_mut() {
+                    state.remove(DEFERRED_TURNS);
+                }
+            } else {
+                state[DEFERRED_TURNS] = json!(waiting);
+            }
+            tx.put_transport(&state)?;
+            Ok(settled)
+        })?;
+        if settled {
+            self.store.window_changed(session_ref);
+        }
+        Ok(())
+    }
+}
+
+/// Where a session's transport state keeps the user turns the ingest stored without an
+/// owner, in the order it stored them, each `{mid, new_loop}`: `new_loop` says the turn
+/// came after the loop before it ended, so it joins no run already active.
+const DEFERRED_TURNS: &str = "deferred_turns";
+
+/// The run a person's turn starting at `mid` gets on a head: named from the message, so
+/// the same turn always names the same run.
+fn person_run_id(session_ref: &str, lineage: &str, mid: &str) -> String {
+    format!(
+        "run_{}",
+        super::send::short(&format!("{session_ref}:{lineage}:person:{mid}"))
+    )
+}
+
+/// The record of `run_id`, a run the person started on the head by typing `mid`, as it
+/// starts at `now`.
+fn person_run(
+    session: &super::SessionRecord,
+    run_id: &str,
+    mid: &str,
+    now: u64,
+) -> super::RunRecord {
+    super::RunRecord {
+        held_calls: Vec::new(),
+        tag_rendered: session.render_tags,
+        directives: Vec::new(),
+        run_id: run_id.to_owned(),
+        lineage: session.lineage.clone(),
+        send_id: String::new(),
+        state: "active".into(),
+        reason: None,
+        error: None,
+        end_detail: None,
+        context_ceiling: None,
+        calls: vec![],
+        call_cursors: std::collections::BTreeMap::new(),
+        calls_lineage_changed: false,
+        start_message: Some(mid.to_owned()),
+        steers: vec![],
+        cancel_requested: false,
+        started_at: Some(now),
+        ended_at: None,
+        structured_output: None,
+        rich_ui: super::rich_ui::of_frozen(&session.frozen),
+        // A run the person started in the host carries no decision, and runs under
+        // whatever model the host has in use.
+        route_decision_id: None,
+        model: None,
+    }
+}
+
+#[cfg(test)]
+impl Runner {
+    /// Each entry of `session_ref`'s current history line with the run it belongs to,
+    /// oldest first.
+    pub(crate) fn entry_runs(&self, session_ref: &str) -> Vec<(String, Option<String>)> {
+        let lineage = self.session(session_ref).unwrap().unwrap().lineage;
+        self.store
+            .snapshot(session_ref, |tx| {
+                Ok(tx
+                    .full_entry_index(&lineage)?
+                    .entries
+                    .into_iter()
+                    .map(|entry| (entry.mid, entry.run_id))
+                    .collect())
+            })
+            .unwrap()
+    }
+
+    /// Run `run_id`'s send (empty for a run a person started) and state, if it exists.
+    pub(crate) fn run_origin(&self, session_ref: &str, run_id: &str) -> Option<(String, String)> {
+        self.store
+            .snapshot(session_ref, |tx| tx.run_state::<super::RunRecord>(run_id))
+            .unwrap()
+            .map(|run| (run.send_id, run.state))
+    }
+
+    /// The run a person's turn starting at `mid` gets on the head `session_ref`.
+    pub(crate) fn person_run_of(&self, session_ref: &str, mid: &str) -> String {
+        let lineage = self.session(session_ref).unwrap().unwrap().lineage;
+        person_run_id(session_ref, &lineage, mid)
     }
 }
 
