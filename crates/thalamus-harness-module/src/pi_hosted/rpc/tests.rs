@@ -11,6 +11,10 @@ pub(crate) struct FakeState {
     pub model: (String, String),
     /// The models `set_model` takes and `get_available_models` lists.
     pub models: Vec<Value>,
+    /// Keep the answer to commands of this type back until [`FakePi::release_held`]; the
+    /// events the command writes (Pi settling, for `abort`) still go out at once. Real
+    /// Pi can answer `abort` well after it settled.
+    pub hold: Option<&'static str>,
 }
 
 /// A stand-in for Pi's RPC mode on an in-memory pipe: it records every command the
@@ -21,6 +25,8 @@ pub(crate) struct FakePi {
     pub commands: Arc<Mutex<Vec<Value>>>,
     pub state: Arc<Mutex<FakeState>>,
     out: tokio::sync::mpsc::UnboundedSender<Value>,
+    /// The answers held back while `hold` names their command.
+    held: Arc<Mutex<Vec<Value>>>,
 }
 
 pub(crate) fn model(provider: &str, id: &str) -> Value {
@@ -49,8 +55,11 @@ impl FakePi {
             streaming: false,
             model: ("test".into(), "pi-model".into()),
             models: vec![model("test", "pi-model"), model("test", "other-model")],
+            hold: None,
         }));
-        let (seen, answers, replies) = (commands.clone(), state.clone(), out.clone());
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let (seen, answers, replies, holding) =
+            (commands.clone(), state.clone(), out.clone(), held.clone());
         tokio::spawn(async move {
             let mut reader = tokio::io::BufReader::new(pi_in);
             let mut line = Vec::new();
@@ -59,8 +68,17 @@ impl FakePi {
                     continue;
                 };
                 seen.lock().unwrap().push(command.clone());
+                let hold = answers
+                    .lock()
+                    .unwrap()
+                    .hold
+                    .is_some_and(|kind| command["type"] == kind);
                 for record in answer(&command, &answers) {
-                    let _ = replies.send(record);
+                    if hold && record["type"] == "response" {
+                        holding.lock().unwrap().push(record);
+                    } else {
+                        let _ = replies.send(record);
+                    }
                 }
             }
         });
@@ -69,6 +87,20 @@ impl FakePi {
             commands,
             state,
             out,
+            held,
+        }
+    }
+
+    /// Write the answers held back by `hold`, once there is one, and hold no more.
+    pub async fn release_held(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while self.held.lock().unwrap().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "no answer was held");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.state.lock().unwrap().hold = None;
+        for record in std::mem::take(&mut *self.held.lock().unwrap()) {
+            self.out.send(record).unwrap();
         }
     }
 

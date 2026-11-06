@@ -72,9 +72,7 @@ type Timing = { wait_ms: number; view_version: number | null };
 
 // The messages a render hands back to OpenCode: OpenCode's own message objects, copies of
 // them with parts replaced, and inserted text messages, all in the shapes OpenCode itself
-// builds, apart from a failed call's result restored below a compaction marker
-// (render.ts `RestoredErrorResult`). So OpenCode's own message type is asserted here
-// rather than checked.
+// builds. So OpenCode's own message type is asserted here rather than checked.
 function asRequestMessages(messages: readonly Message[]): SessionContext["messages"] {
   return messages as SessionContext["messages"];
 }

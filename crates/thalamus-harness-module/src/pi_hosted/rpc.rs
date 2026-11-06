@@ -217,12 +217,16 @@ impl PiRpc {
     }
 
     /// Stop Pi's turn: queued messages are removed first, so Pi doesn't run them once
-    /// the turn stops, then the turn is aborted. Answers once Pi is idle.
-    pub async fn stop_turn(&self) -> Result<(), RpcError> {
+    /// the turn stops, then the turn is aborted. Answers once Pi is idle, with what
+    /// `cleared` returned: it is called once Pi has answered the clear and before the
+    /// abort, so the caller can note what was handed to Pi by then, which is everything
+    /// the clear can have removed.
+    pub async fn stop_turn<T>(&self, cleared: impl FnOnce() -> T) -> Result<T, RpcError> {
         self.call(json!({"type": "clear_queue"}), COMMAND_DEADLINE)
             .await?;
+        let noted = cleared();
         self.call(json!({"type": "abort"}), ABORT_DEADLINE).await?;
-        Ok(())
+        Ok(noted)
     }
 
     /// Switch Pi to `provider`/`id`. Pi then applies the thinking level its settings give

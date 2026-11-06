@@ -37,8 +37,10 @@ import type { HostPlan, PlanInsert, PlanItem, PlanPart, Ride } from "./wire.ts";
 // A text item of a tool result's content.
 type ToolTextContent = Extract<Extract<ToolResultValue, { type: "content" }>["value"][number], { type: "text" }>;
 
-// A failed call's result in the shape restore.ts gives rows it rebuilds below a
-// compaction marker: `{error, content}`, with no `type`.
+// A failed call's result as `{error, content}`, with no `type`. restore.ts used to
+// rebuild failed calls below a compaction marker in this shape, but OpenCode refuses a
+// request carrying it, so restore.ts now gives OpenCode's own form. The branches below
+// that read this shape stay until the gap that follows is fixed, which rewrites them.
 //
 // Known gap: OpenCode 2.2.3 builds its own failed results in another shape,
 // `{type: "error", value: {error, content}}` (to-llm-message.ts passes `{error, content}`
@@ -46,8 +48,9 @@ type ToolTextContent = Extract<Extract<ToolResultValue, { type: "content" }>["va
 // packages/ai/src/schema/messages.ts wraps it). That shape is the `type: "error"` member
 // of `ToolResultValue`, and the rendering below handles it as it always has: an output
 // replacement turns it into a text result, it takes no number prefix, and the sends
-// riding it are dropped. Handling it changes the bytes of requests heads have already
-// sent, so it waits for a new render-plan version rather than riding a type change.
+// riding it are dropped. Handling it would change the bytes of requests already sent to
+// the model, which would break their prompt cache, so the fix may apply only from a
+// session's next compaction view, never to a view already being served.
 export type RestoredErrorResult = { readonly type?: undefined; readonly error: unknown; readonly content?: unknown };
 export type ResultValue = ToolResultValue | RestoredErrorResult;
 // restore.ts also marks a restored failed call's result part `resultType: "error"`.

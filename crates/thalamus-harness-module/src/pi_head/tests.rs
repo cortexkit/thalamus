@@ -574,6 +574,107 @@ async fn a_stop_clears_pis_queue_aborts_and_records_what_pi_never_stored() {
     ));
 }
 
+/// Pi answers `abort` only once the turn it stops has settled, and that answer can come
+/// well after Pi is idle again. A delivery handed to the idle Pi in between was never in
+/// the queue the stop cleared, and Pi runs it: the stop leaves it handed, so it lands
+/// when Pi stores it. One handed before the stop and never stored is still recorded as
+/// cleared.
+#[tokio::test]
+async fn a_late_abort_answer_leaves_a_delivery_handed_after_the_stop_began() {
+    let f = fixture().await;
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    f.host
+        .deliver(KEY, request(&f.session, "queued"))
+        .await
+        .unwrap();
+    assert_eq!(
+        f.host.confirm_push(KEY, &f.session, "queued").unwrap(),
+        Claim::Handed
+    );
+    f.pi.state.lock().unwrap().hold = Some("abort");
+    let stop = f.host.interrupt(KEY, &f.session);
+    let meanwhile = async {
+        // Pi settles at once, but its answer to `abort` is held back.
+        f.pi.until_busy(Some(false)).await;
+        f.host
+            .deliver(KEY, request(&f.session, "next"))
+            .await
+            .unwrap();
+        assert_eq!(
+            f.host.confirm_push(KEY, &f.session, "next").unwrap(),
+            Claim::Handed
+        );
+        f.pi.release_held().await;
+    };
+    let (stopped, ()) = tokio::join!(stop, meanwhile);
+    stopped.unwrap();
+    assert_eq!(f.pi.kinds(), ["get_state", "clear_queue", "abort"]);
+    assert_eq!(
+        receipt(&f, "queued").state,
+        ReceiptState::NotSent {
+            reason: NotSentReason::WithdrawnByInterrupt
+        }
+    );
+    assert_eq!(receipt(&f, "next").state, ReceiptState::HandedToHost);
+    assert_eq!(
+        f.host.watch_snapshot(KEY, &f.session).unwrap().fields[CLEARED],
+        json!(["queued"])
+    );
+    // Pi runs it, and it lands as any other delivery does.
+    f.pi.emit(json!({"type": "message_end", "message": {"role": "user", "content": "next"}}));
+    f.host
+        .land_push(KEY, &f.session, "next", "entry-next")
+        .unwrap();
+    assert!(matches!(
+        receipt(&f, "next").state,
+        ReceiptState::Landed { .. }
+    ));
+}
+
+/// A delivery handed to Pi after the stop began but before Pi answered the clear may
+/// have been in the queue Pi cleared. When Pi never stores it, it is recorded as
+/// cleared like any other, so the extension, which hands Pi nothing more while one waits
+/// to be stored, is told and goes on.
+#[tokio::test]
+async fn a_delivery_handed_before_pi_answers_the_clear_can_be_cleared() {
+    let f = fixture().await;
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    f.host
+        .deliver(KEY, request(&f.session, "racing"))
+        .await
+        .unwrap();
+    f.pi.state.lock().unwrap().hold = Some("clear_queue");
+    let stop = f.host.interrupt(KEY, &f.session);
+    let meanwhile = async {
+        // The clear is on its way to Pi, which hasn't answered it yet.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !f.pi.kinds().iter().any(|kind| kind == "clear_queue") {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            f.host.confirm_push(KEY, &f.session, "racing").unwrap(),
+            Claim::Handed
+        );
+        f.pi.release_held().await;
+    };
+    let (stopped, ()) = tokio::join!(stop, meanwhile);
+    stopped.unwrap();
+    assert_eq!(f.pi.kinds(), ["get_state", "clear_queue", "abort"]);
+    assert_eq!(
+        receipt(&f, "racing").state,
+        ReceiptState::NotSent {
+            reason: NotSentReason::WithdrawnByInterrupt
+        }
+    );
+    assert_eq!(
+        f.host.watch_snapshot(KEY, &f.session).unwrap().fields[CLEARED],
+        json!(["racing"])
+    );
+}
+
 /// A run-starting delivery has Pi run its run's model before it goes out: `set_model`
 /// for another model, `set_thinking_level` for a variant, `set_model` again to bring
 /// back Pi's own level after a run that named one, and nothing when Pi runs it already.

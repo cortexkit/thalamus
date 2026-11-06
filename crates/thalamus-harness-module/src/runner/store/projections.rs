@@ -74,6 +74,14 @@ pub(super) fn unowned_answer_sql() -> String {
     )
 }
 
+/// [`Tx::delivered_run`]'s query. `CROSS JOIN` and `+d.id` keep the delivery as the
+/// outer loop, as in [`super::records::MESSAGE_SEND_FACTS`].
+const DELIVERED_RUN: &str = "SELECT json_extract(s.record,'$.run_id') \
+     FROM harness_delivery d INDEXED BY harness_delivery_message \
+     CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
+     WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
+     AND s.session_ref=?1 AND json_extract(s.record,'$.delivery_id')=+d.id LIMIT 1";
+
 /// [`Tx::latest_native_user_mid`]'s query.
 const LATEST_NATIVE_USER: &str =
     "SELECT mid FROM harness_runner_entry INDEXED BY harness_runner_entry_run \
@@ -120,6 +128,66 @@ impl Tx<'_> {
             .query_map(params![self.session_ref, lineage, mid], extract)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let entries = self.hydrate(entries)?;
+        self.attribute_entries(lineage, run, &entries, Some((mid, delivered)))
+    }
+
+    /// Give a user turn stored without an owner to `run`, once whose turn it was is known:
+    /// the entry `mid` and every unattributed entry after it, up to the next turn. The
+    /// replies of a host whose rows don't name the prompt they answer (Pi, OpenCode 2)
+    /// were stored with the owner of the turn before them, and this turn had none, so
+    /// they wait unattributed with it. An entry already attributed keeps its run, and a
+    /// turn opened by a user entry `codec` reads as no turn (a host's own note) doesn't
+    /// end the range. Answers the entries that moved, oldest first, with their bodies.
+    pub(crate) fn attribute_turn(
+        &self,
+        lineage: &str,
+        mid: &str,
+        run: &str,
+        codec: &dyn super::entry_codec::EntryCodec,
+    ) -> rusqlite::Result<Vec<Entry>> {
+        self.bind_mid_owner(mid, run, None)?;
+        let Some(start) = self.entry_ordinal(lineage, mid)? else {
+            return Ok(Vec::new());
+        };
+        let tail = self
+            .tx
+            .prepare(&format!(
+                "SELECT {COLUMNS} FROM harness_runner_entry \
+                 WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal"
+            ))?
+            .query_map(params![self.session_ref, lineage, start], extract)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut turn = Vec::new();
+        for entry in tail {
+            if entry.ordinal > start && entry.role == "user" && entry.origin == "host" {
+                let Some(entry) = self.hydrate_one(Some(entry))? else {
+                    continue;
+                };
+                if codec.decode(&parse(&entry.raw)?).turn {
+                    break;
+                }
+                if entry.run_id.is_none() {
+                    turn.push(entry);
+                }
+            } else if entry.run_id.is_none() {
+                turn.push(entry);
+            }
+        }
+        let turn = self.hydrate(turn)?;
+        self.attribute_entries(lineage, run, &turn, None)?;
+        Ok(turn)
+    }
+
+    /// Move unattributed `entries` (oldest first, with their bodies) to `run`, and bring
+    /// that run's summary and the line's newest attributed run up to date. `delivered`
+    /// names an input among them and how it was delivered, which its row records too.
+    fn attribute_entries(
+        &self,
+        lineage: &str,
+        run: &str,
+        entries: &[Entry],
+        delivered: Option<(&str, Option<&str>)>,
+    ) -> rusqlite::Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -127,8 +195,11 @@ impl Tx<'_> {
         let rebuild = summary
             .through
             .is_some_and(|through| entries[0].ordinal <= through);
-        for entry in &entries {
-            self.tx.execute("UPDATE harness_runner_entry SET run_id=?4,delivered_as=CASE WHEN mid=?3 THEN ?5 ELSE delivered_as END WHERE session_ref=?1 AND lineage=?2 AND ordinal=?6", params![self.session_ref,lineage,mid,run,delivered,entry.ordinal])?;
+        for entry in entries {
+            match delivered {
+                Some((mid, delivered)) => self.tx.execute("UPDATE harness_runner_entry SET run_id=?4,delivered_as=CASE WHEN mid=?3 THEN ?5 ELSE delivered_as END WHERE session_ref=?1 AND lineage=?2 AND ordinal=?6", params![self.session_ref,lineage,mid,run,delivered,entry.ordinal])?,
+                None => self.tx.execute("UPDATE harness_runner_entry SET run_id=?3 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?4", params![self.session_ref,lineage,run,entry.ordinal])?,
+            };
             self.count_step(&entry.mid, run, &entry.raw)?;
             summary.fold(entry.ordinal, facts(&parse(&entry.raw)?));
         }
@@ -139,6 +210,16 @@ impl Tx<'_> {
         }
         self.tx.execute("UPDATE harness_runner_lineage SET latest_attributed_run=(SELECT run_id FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id IS NOT NULL ORDER BY ordinal DESC LIMIT 1) WHERE session_ref=?1 AND lineage=?2",params![self.session_ref,lineage])?;
         Ok(())
+    }
+
+    /// The run of the send whose delivery the host stored as `mid`, once its receipt
+    /// names that message. Read from the delivery, as [`Tx::message_send_facts`] is.
+    pub(crate) fn delivered_run(&self, mid: &str) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .query_row(DELIVERED_RUN, params![self.session_ref, mid], |row| {
+                row.get(0)
+            })
+            .optional()
     }
 
     pub(crate) fn run_facts(

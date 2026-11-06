@@ -3536,7 +3536,7 @@ async fn real_opencode2_records_run_endings() {
 /// T3), and the next notice reports it. From then on OpenCode builds requests only from
 /// the marker on, and the plugin rebuilds the kept messages below it from their stored
 /// rows: the next request starts with exactly the messages the last one before the
-/// marker had, tool call and result included.
+/// marker had, tool calls and results included, a failed call's too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_messages() {
@@ -3550,6 +3550,10 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
     for (index, (prompt, send)) in [
         ("First turn.", json!({"model": model(), "plan": managed})),
         ("TOOL_TURN in the second turn.", json!({})),
+        // The model calls a tool the session doesn't offer, so OpenCode stores the call as
+        // failed. The plugin rebuilds that row below the marker too, and OpenCode refuses a
+        // whole request whose failed result isn't in its own form.
+        ("ABSENT_TOOL_PROBE in a turn of its own.", json!({})),
         ("Third turn.", json!({})),
     ]
     .into_iter()
@@ -3716,11 +3720,38 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
         after.len() > before.len(),
         "the request after the marker is shorter: {after:?}"
     );
-    assert_eq!(
-        after[..before.len()],
-        before[..],
-        "the request after the marker changed the messages before it"
-    );
+    // A tool result whose text is a JSON object (a failed call's `{error, content}`) can
+    // come back with its keys in another order: the module hands the plugin rows it has
+    // parsed, which keeps no key order. The request carries the same values, so that one
+    // difference is let through here; every other message must match byte for byte.
+    let same_values = |after: &Value, before: &Value| {
+        let parsed = |message: &Value| {
+            (message["role"] == "tool")
+                .then(|| serde_json::from_str::<Value>(message["content"].as_str()?).ok())
+                .flatten()
+        };
+        let mut after = after.clone();
+        let mut before = before.clone();
+        match (parsed(&after), parsed(&before)) {
+            (Some(a), Some(b)) if a.is_object() && a == b => {
+                after["content"] = Value::Null;
+                before["content"] = Value::Null;
+                after == before
+            }
+            _ => false,
+        }
+    };
+    // Name the first message that changed: the requests are long.
+    if let Some(at) = (0..before.len())
+        .find(|&at| after[at] != before[at] && !same_values(&after[at], &before[at]))
+    {
+        panic!(
+            "the request after the marker changed message {at} of {}:\n after: {}\nbefore: {}",
+            before.len(),
+            after[at],
+            before[at]
+        );
+    }
     // The next notice reports the marker.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     while !mc
@@ -3757,6 +3788,26 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
     assert!(
         rows.iter().any(|row| row["type"] == "compaction"),
         "{rows:?}"
+    );
+    // The failed call the requests above carried, rebuilt below the marker.
+    let marker_at = rows
+        .iter()
+        .rposition(|row| row["type"] == "compaction")
+        .unwrap();
+    assert!(
+        rows[..marker_at]
+            .iter()
+            .any(|row| row["content"].as_array().is_some_and(|items| items
+                .iter()
+                .any(|item| item["type"] == "tool" && item["state"]["status"] == "error"))),
+        "no failed tool call below the marker: {:?}",
+        rows.iter()
+            .map(|row| json!({"type": row["type"], "text": row["text"],
+                "items": row["content"].as_array().map(|items| items.iter()
+                    .map(|item| json!([item["type"], item["name"], item["state"]["status"],
+                        item["state"]["error"]]))
+                    .collect::<Vec<_>>())}))
+            .collect::<Vec<_>>()
     );
     let moved_id = "ses_markermoved";
     let mut copied = Value::Array(rows.clone());
