@@ -719,10 +719,23 @@ impl PiHeadHost {
             .map(|current| (current.reference.clone(), current.rpc()))
     }
 
+    /// The deliveries of attached session `key` handed to Pi and not yet landed.
+    fn handed_now(&self, key: &str) -> std::collections::BTreeSet<String> {
+        self.attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|current| current.handed.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// After a stop: each delivery handed to Pi that Pi never stored was still in its
     /// queue, which the stop cleared, so it is recorded as not delivered. One Pi stored
-    /// stays handed: it lands with the next model step that carries it.
-    fn record_cleared(&self, key: &str, rpc: &PiRpc) {
+    /// stays handed: it lands with the next model step that carries it. `before` holds
+    /// the deliveries handed when Pi answered the clear, the only ones the queue it
+    /// cleared can have held; one handed later, for example to a Pi that had settled
+    /// while the answer to `abort` was still on its way, is one Pi runs.
+    fn record_cleared(&self, key: &str, rpc: &PiRpc, before: &std::collections::BTreeSet<String>) {
         let stored = rpc.stored();
         let (cleared, reference) = {
             let mut attached = self.attached.lock().unwrap();
@@ -732,7 +745,7 @@ impl PiHeadHost {
             let cleared: Vec<String> = current
                 .handed
                 .iter()
-                .filter(|(_, handed_at)| **handed_at == stored)
+                .filter(|(id, handed_at)| before.contains(*id) && **handed_at == stored)
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in &cleared {
@@ -1089,16 +1102,24 @@ impl Host for PiHeadHost {
     /// Stop Pi's turn over RPC: `clear_queue`, so Pi doesn't run what was queued once
     /// the turn stops, then `abort`, whose answer comes once Pi is idle. Deliveries the
     /// clear removed are recorded as not delivered.
+    ///
+    /// Only a delivery handed to Pi by the time Pi answered the clear can have been in
+    /// the queue it cleared, so those are noted then. The answer to `abort` can come well
+    /// after Pi settled, and a delivery handed to the idle Pi in between is one Pi runs:
+    /// it is left handed, so its run ends from what Pi stores.
     async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError> {
         let (reference, rpc) = self
             .bound(key, session)
             .ok_or(InterruptError::SessionGone)?;
         let rpc = rpc.ok_or(InterruptError::TransportUnavailable)?;
-        if let Err(error) = rpc.stop_turn().await {
-            tracing::warn!(target: "pi_head", session = %reference, %error, "Pi's turn could not be stopped");
-            return Err(InterruptError::TransportUnavailable);
-        }
-        self.record_cleared(key, &rpc);
+        let before = match rpc.stop_turn(|| self.handed_now(key)).await {
+            Ok(before) => before,
+            Err(error) => {
+                tracing::warn!(target: "pi_head", session = %reference, %error, "Pi's turn could not be stopped");
+                return Err(InterruptError::TransportUnavailable);
+            }
+        };
+        self.record_cleared(key, &rpc, &before);
         Ok(())
     }
 
