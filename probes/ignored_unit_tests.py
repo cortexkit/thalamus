@@ -107,6 +107,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sessions_each_get_their_own_plan_tools",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_starts_without_a_turn_and_takes_its_first_send",
+    # A head moved in with a long history is adopted within a few seconds while its
+    # history is still being taken in, and the history then arrives whole and in order.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_adopt_answers_while_a_long_history_is_taken_in",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_plan_change_applies_at_the_next_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_the_pages_apps_read",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_run_endings",
@@ -262,6 +265,9 @@ LOCAL_BENCHMARKS = {
     "thalamus-harness-module pi_head::open::tests::pi_step_cost_at_1k_and_150k_entries",
     # How the module's memory and time grow as a long Pi history is handed over in batches.
     "thalamus-harness-module pi_head::open::tests::pi_history_handover_memory",
+    # How long session.adopt takes on a Pi head while a 117,000-entry journal is handed
+    # over in batches, against the longest batch and the whole handover.
+    "thalamus-harness-module runner::tests_adopt_speed::pi_adopt_during_a_long_journal_handover",
     # The same per-turn cost for an OpenCode 2 head, with OpenCode 2.2.3 in
     # THALAMUS_OPENCODE2_BIN and the history imported through the server's import route.
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_at_1k_and_150k_messages",

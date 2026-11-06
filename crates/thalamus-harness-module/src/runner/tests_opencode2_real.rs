@@ -4725,6 +4725,223 @@ async fn opencode2_turn_cost_at_1k_and_150k_messages() {
     }
 }
 
+/// The ids of session `id`'s messages in the rig's OpenCode 2 store, in the order the
+/// server keeps them: the history a runner that took it all in holds, entry for entry.
+fn server_message_ids(rig: &Rig, id: &str) -> Vec<String> {
+    let database = rig.root.join("opencode2-server/data/opencode/opencode.db");
+    let db = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(30)).unwrap();
+    let mut query = db
+        .prepare("SELECT id FROM session_message WHERE session_id=?1 ORDER BY seq")
+        .unwrap();
+    let ids = query
+        .query_map([id], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .unwrap();
+    ids
+}
+
+/// Run `call`, checking every 100 ms meanwhile whether `whole` holds, and note in
+/// `whole_at` how long after `since` it first did.
+async fn sampling<T>(
+    call: impl std::future::Future<Output = T>,
+    whole: impl Fn() -> bool,
+    since: std::time::Instant,
+    whole_at: &mut Option<std::time::Duration>,
+) -> T {
+    tokio::pin!(call);
+    loop {
+        tokio::select! {
+            reply = &mut call => return reply,
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                if whole_at.is_none() && whole() {
+                    *whole_at = Some(since.elapsed());
+                }
+            }
+        }
+    }
+}
+
+/// A head moved in with a long history (as a move from OpenCode 1 leaves it): core starts
+/// it with `harness.host_start` and adopts it at once. Adopt answers within a few seconds
+/// while the runner is still taking the history in, instead of after the whole intake,
+/// and the history then arrives whole and in the server's order, numbered from 1. The
+/// operation after adopt (`session.head` here; a send waits the same way) still waits for
+/// the intake and sees the whole history. Each size prints how long host start, adopt, that next
+/// operation and the whole intake took, and how much of the history the runner held when
+/// adopt answered. `THALAMUS_ADOPT_SIZES` (comma-separated) picks the sizes, 1,000 and
+/// 60,000 messages by default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_adopt_answers_while_a_long_history_is_taken_in() {
+    // Core waits 120 s for a head call; a few seconds leaves it a wide margin.
+    const ADOPT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+    let sizes: Vec<usize> = std::env::var("THALAMUS_ADOPT_SIZES")
+        .map(|sizes| {
+            sizes
+                .split(',')
+                .map(|size| size.trim().parse().unwrap())
+                .collect()
+        })
+        .unwrap_or_else(|_| vec![1_000, 60_000]);
+    for size in sizes {
+        let rig = Rig::start(&format!("opencode2-adopt-{size}")).await;
+        let (prompt, reply) = cost_shapes(&rig).await;
+        let id = format!("ses_adopthead{size}");
+        seed_cost_history(&rig, &id, &prompt, &reply, size);
+        let mut rig = rig;
+        rig.restart().await;
+        let binding = rig.binding(&id);
+        let reference = binding.session_ref().unwrap();
+        let head_plan = plan(&["prefrontal-core"]);
+        let started_at = std::time::Instant::now();
+        let started = rig
+            .call(
+                &binding,
+                "harness.host_start",
+                json!({"send_id": "start", "plan": head_plan, "model": model()}),
+            )
+            .await;
+        let host_start = started_at.elapsed();
+        assert_eq!(started["started"], true, "{started}");
+        // How much of the history the runner holds, read from the store, not through
+        // `session.read`: an operation first brings the host's changes in, so a read would
+        // wait for the intake it measures.
+        let holding = || rig.runner.stored_mids(&reference).unwrap();
+        let adopt_at = std::time::Instant::now();
+        // When the runner first held the whole history, sampled while the calls run too.
+        let mut whole_at = None;
+        let adopted = sampling(
+            rig.call(
+                &binding,
+                "session.adopt",
+                json!({"send_id": "adopt", "plan": head_plan}),
+            ),
+            || holding().len() >= size,
+            adopt_at,
+            &mut whole_at,
+        )
+        .await;
+        let adopt = adopt_at.elapsed();
+        let held_at_adopt = holding().len();
+        // An operation after adopt still waits for the host's report, so it reads the
+        // whole history.
+        let head_at = std::time::Instant::now();
+        let head = sampling(
+            rig.call(&binding, "session.head", json!({})),
+            || holding().len() >= size,
+            adopt_at,
+            &mut whole_at,
+        )
+        .await;
+        let head_wait = head_at.elapsed();
+        let deadline = adopt_at + std::time::Duration::from_secs(1_800);
+        let held = loop {
+            let held = holding();
+            if held.len() >= size {
+                break held;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "history not taken in: {} of {size}",
+                held.len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        let intake = whole_at.unwrap_or_else(|| adopt_at.elapsed());
+        eprintln!(
+            "opencode2 adopt: messages={size} host_start_ms={} adopt_ms={} held_at_adopt={held_at_adopt} adopt_last_ordinal={} next_read_ms={} intake_ms={}",
+            host_start.as_millis(),
+            adopt.as_millis(),
+            adopted.get("last_ordinal").unwrap_or(&Value::Null),
+            head_wait.as_millis(),
+            intake.as_millis()
+        );
+        assert!(
+            head["last_ordinal"].as_u64() >= Some(size as u64),
+            "a read after adopt went ahead of the history: {head}"
+        );
+        assert_eq!(
+            adopted["applied_plan_digest"], started["applied_plan_digest"],
+            "{adopted}"
+        );
+        assert!(
+            host_start < ADOPT_BOUND,
+            "host start took {host_start:?} at {size} messages"
+        );
+        assert!(
+            adopt < ADOPT_BOUND,
+            "adopt took {adopt:?} at {size} messages"
+        );
+        // Adopt names the newest entry committed when it answered, never one beyond.
+        let named = adopted["last_ordinal"].as_u64().unwrap_or(0) as usize;
+        assert!(
+            named <= held_at_adopt,
+            "{adopted} with {held_at_adopt} held"
+        );
+        if size >= 10_000 {
+            assert!(
+                held_at_adopt < size,
+                "the whole history was in when adopt answered: the intake didn't outlast it"
+            );
+        }
+        // The history arrives whole, in the server's order, numbered from 1: what a
+        // runner that held adopt until the end of the intake stores. Host start adds
+        // rows of its own after it, which the server lists and the runner stores only
+        // when they are model messages.
+        let listed = server_message_ids(&rig, &id);
+        let first_difference = held.iter().zip(&listed).position(|(a, b)| a != b);
+        assert!(
+            held[..size] == listed[..size],
+            "the runner holds {} entries, the server lists {}; first difference at {first_difference:?}",
+            held.len(),
+            listed.len(),
+        );
+        let mut rest = listed[size..].iter();
+        assert!(
+            held[size..]
+                .iter()
+                .all(|mid| rest.any(|listed| listed == mid)),
+            "the runner's newest entries {:?} are not the server's {:?}, in order",
+            &held[size..],
+            &listed[size..]
+        );
+        let newest = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": size, "limit": 2}),
+            )
+            .await;
+        let rows = newest["messages"].as_array().unwrap();
+        assert_eq!(rows[0]["ordinal"], json!(size), "{newest}");
+        assert_eq!(rows[0]["mid"], json!(held[size - 1]), "{newest}");
+        // A repeat replays the first answer; a new adoption names the whole history.
+        let replay = rig
+            .call(
+                &binding,
+                "session.adopt",
+                json!({"send_id": "adopt", "plan": head_plan}),
+            )
+            .await;
+        assert_eq!(replay, adopted);
+        let again = rig
+            .call(
+                &binding,
+                "session.adopt",
+                json!({"send_id": "adopt-again", "plan": head_plan}),
+            )
+            .await;
+        assert_eq!(again["last_ordinal"], json!(held.len()), "{again}");
+        rig.running.shutdown().await;
+    }
+}
+
 /// Whether an OpenCode 2 turn costs more on a head that has already taken many turns. Two
 /// heads hold the same 1,000-message history; one is first aged by `THALAMUS_COST_AGE`
 /// turns (1,000 by default). Then turns alternate between the two, 200 each, with which
