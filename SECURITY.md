@@ -7,176 +7,121 @@ available for it. Report a vulnerability privately to the maintainer, never in
 an issue, pull request or other shared channel.
 
 Include the affected commit, reproduction steps, expected impact and the
-platform. Remove credentials and conversation content from logs, captures and
-examples. Do not open a public issue for an unpatched vulnerability.
+platform. Remove credentials and conversation content from logs and examples. Do
+not open a public issue for an unpatched vulnerability.
 
 ## Threat model
 
-thalamus runs on one machine, as the user who runs the subconscious daemon. It
-handles that user's conversations and, for sessions it launches, Anthropic
-credentials. Its boundaries are the loopback interface, the daemon's attested
-identities and the file permissions of the user's account. It is not a sandbox
-against a compromised account.
+Thalamus runs on one machine, as the user who runs the subconscious daemon. One
+binary, `ck-thalamus-harness`, runs as two modules: `thalamus-harness`, which hosts
+OpenCode 2 sessions on one shared OpenCode 2 server, and `thalamus-pi`, which runs Pi
+heads headless. They handle that user's conversations. Their boundaries are the
+loopback interface with a token on every endpoint, the identities the daemon attests,
+and the file permissions of the user's account. Thalamus is not a sandbox against a
+compromised account.
 
-### The gateway listener
+### Provider credentials
 
-`ck-thalamus` listens only on loopback. A non-loopback `AIPROXY_LISTEN` address is
-refused at startup (`proxy::tests::parse_listen_rejects_non_loopback`). Loopback is
-not caller authentication: every local process of every user on the machine can
-connect. Any of them can send Anthropic requests through the gateway; for ordinary
-traffic it must supply its own credentials, because the gateway adds none.
+The modules hold no provider credentials. Model requests are made by the hosts
+themselves:
 
-Every request under `/thalamus/v1/` must contain exactly one
-`x-thalamus-plugin-secret` header matching the gateway's startup credential. The
-gateway generates 256 random bits at each startup and publishes their lowercase hex
-encoding to `plugin-auth.secret` under its data directory (`AIPROXY_STATE_DIR`, by
-default `$XDG_DATA_HOME/cortexkit/thalamus/aiproxy-state`, or
-`$HOME/.local/share/cortexkit/thalamus/aiproxy-state`). The directory is 0700 and the
-file is atomically replaced with a fresh 0600 inode. Failure to publish privately
-prevents startup. Equal-length credentials are compared without data-dependent early
-exit. Missing, wrong or duplicate credentials return HTTP 401 with the fixed JSON
-body `{"error":"unauthorized"}`, before body processing or ledger access.
+- The OpenCode 2 server loads the auth plugins that `opencode2.hosts.plugins` names,
+  and those plugins obtain a credential for each request. When routing chooses an
+  account, the module relays only the account and credential ids, never a secret.
+  Whatever the operator puts in `opencode2.hosts.auth` is written as given into the
+  server's private `auth.json`.
+- A Pi head's agent folder must hold only anthropic-auth's vault placeholder in its
+  `auth.json`; `pi-head add` refuses a head whose `auth.json` holds anything else.
 
-The authenticated POST routes are:
+A Claude Code host is in progress. Its loopback gateway would send each model request
+with a subscription credential read from the vault, and its launched `claude` would
+hold only a launch secret. The module does not start it yet.
 
-- `/thalamus/v1/compaction-cut`;
-- `/thalamus/v1/steers/take`;
-- `/thalamus/v1/steers/report`;
-- `/thalamus/v1/steers/unreported`.
+### Loopback endpoints
 
-The three steer routes additionally require exactly one valid `x-ck-instance` header
-matching the launch most recently observed on that session's **parent** native
-`POST /v1/messages` traffic. The launcher mints the token and gives it to Claude Code
-through `CK_INSTANCE_TOKEN` and `ANTHROPIC_CUSTOM_HEADERS`. Plugin requests cannot
-create a session/launch binding. An absent, duplicate, unknown or mismatched launch
-credential returns the same 401 body and has no ledger effect. Session IDs alone are
-not sufficient. Subagent steers use their parent session's launch binding. Bindings
-are memory-only, bounded to 10,000 sessions, and refreshed by parent traffic; after a
-restart or resume, steering waits for a provider request to establish the binding.
-The compaction route requires the owner credential but does not require a launch
-binding; its existing exact-transcript and recorded-conversation checks still apply.
-Malformed authenticated request bodies remain 400s. Unknown authenticated paths or
-methods under `/thalamus/v1/` are 404s and never forwarded.
+Every endpoint binds `127.0.0.1` on a port the system picks. Loopback is not caller
+authentication, since any local process can connect, so each endpoint requires a token
+of its own:
 
-The plugin reads the file through Claude Code's `$.fs.read`, not through settings or
-a provider request. `scripts/ck-claude.sh` passes only its path as
-`CK_THALAMUS_PLUGIN_SECRET_FILE`; redirected gateways must set `AIPROXY_STATE_DIR` or
-that exact path. The plugin re-reads it for each request to survive rotation. If the
-file/path is unavailable or invalid, compaction returns `{skip}` and retains history,
-and steering makes no request or delivery. Gateway refusals likewise fail closed.
-Startup reconciliation retries after a resumed launch is bound.
+| Endpoint | Token |
+|---|---|
+| The `thalamus-harness` endpoint the OpenCode 2 plugin calls (`/oc2/*`) | 32 random bytes, new at each module start, handed to the server's plugin on an inherited pipe (`THALAMUS_BRIDGE_TOKEN_FD`), never in the environment or a file. A wrong token gets `401 {"error":"not_admitted"}`; a session the module does not host gets `{"managed": false}`. |
+| The OpenCode 2 server's own API | A password set at each server start and sent as Basic auth. It is also written, owner-only, to `opencode2-attach.json` in the module's data folder so a person can attach to a session. |
+| The `thalamus-pi` endpoint the Pi extension calls (`/pi/*`) | A boot token, 32 random bytes new at each module start, published with the address in an owner-only discovery file. The boot token can only open a session (`/pi/open`); the reply carries a token for that session alone, which every other route requires. A module restart invalidates them all. |
 
-Local plugin requests and responses are not captured. The plugin credential and
-launch-token headers are stripped before provider forwarding and redacted from
-provider capture metadata if accidentally attached there. Credential files must not
-be included in diagnostic bundles or directory captures. Neither authentication state
-nor secret values are logged.
-
-This boundary excludes other OS users, not other processes running as the gateway's
-OS user. Same-user processes can read the owner-only file and are trusted. These
-credentials do not attest plugin code identity or defend against a compromised user
-account. A fake provider probe on Claude Code 2.1.291 confirmed that sandboxed mods can
-read an owner-only file outside the project and obtain the launch token through
-`$.env.get`; `probes/claude-code/local_hook_auth_probe.mjs` repeats that check.
-
-### The user's own Claude Code
-
-The gateway is **not** a credential boundary for the user's own Claude Code.
-Requests carry the user's own OAuth token or API key, and the gateway forwards
-`authorization` and `x-api-key` to Anthropic unchanged. It does not store them:
-capture files write those headers, and `cookie`, `set-cookie`,
-`proxy-authorization` and `x-ck-instance`, as `<redacted>`
-(`proxy::tests::capture_redacts_authorization_while_upstream_receives_real_value`).
-Request and response bodies are not redacted.
-
-### Sessions the harness module launches
-
-For Claude Code sessions launched by `ck-thalamus-harness`, the gateway supplies
-the Anthropic credential, but only when started with
-`AIPROXY_UPSTREAM_CREDENTIALS=1` and only for launches registered with it.
-
-- The launched Claude Code holds a fixed dummy API key and a random per-launch
-  instance token in `x-ck-instance`, never a provider credential
-  (`claude::tests::open_describe_identity_private_launch_and_close` in
-  `thalamus-harness-module`). Launch credentials stay out of its argv
-  (`host::tests::credentials_are_only_in_private_config_not_argv_or_records` in
-  `thalamus-harness-claude`).
-- Only the daemon-attested `reserved:thalamus-harness` principal may register,
-  renew, report on or unregister a launch. A caller name in a request body grants
-  nothing (`gateway_tests::instance_management_requires_exact_daemon_harness_principal`).
-- A registered request's incoming credential headers, the dummy included, are
-  removed before the gateway's credential is attached
-  (`upstream_credential::tests::registered_oauth_header_rules`). A request with the
-  dummy and no live registration is refused, never forwarded.
-- The gateway keeps only digests of instance tokens. Credential secrets are kept
-  out of `Debug` output, errors and reports
-  (`upstream_credential::tests::sentinel_secret_never_appears_in_debug_errors_or_reports`),
-  and registered exchanges are never captured
-  (`gateway_tests::registered_turn_secret_scan_covers_echo_capture_logs_decisions_and_status`).
-
-**The instance token is a bearer secret** while its registration is live. A local
-process that learns a live token can send requests on the gateway's credential for
-that session. The token lives in the launched Claude Code's private configuration
-and environment under the module's data folder.
+The module compares its tokens without a data-dependent early exit. The Pi endpoint's
+rules are
+proven by `listener_publishes_private_discovery_and_serves_pi_only`,
+`boot_token_cannot_call_non_open_route`,
+`two_sessions_have_distinct_session_scoped_credentials` and
+`restart_invalidates_credentials_and_reopens_without_refetch` in
+`thalamus-harness-module`.
 
 ### Daemon identity and the launch nonce
 
-Each module proves its identity to the daemon with a launch nonce. The daemon
-passes it on an inherited pipe rather than in the environment, and the module
-reads it once at startup through `subc_os::launch_nonce`. Management operations
-that need a specific caller check the principal the daemon stamped on the route,
-never a field in the request: `instance.*` on the gateway accepts only
-`reserved:thalamus-harness`, and the harness module's `agent-data/v1` service
-accepts only `reserved:entorhinal`.
+Each module proves its identity to the daemon with a launch nonce. The daemon passes it
+on an inherited pipe rather than in the environment, and the module reads it once at
+startup through `subc_os::launch_nonce`. The command line, never the environment, picks
+which module the process is, and each module's outgoing routes (to core, routing, tool
+providers and the compaction provider) are attested with its own identity.
 
-On macOS a same-user debugger can attach to a process without hardened runtime
-and read the nonce from memory. Placed binaries must be signed with hardened
-runtime and without `get-task-allow`; `probes/hardened_signing_check.py` checks the
-placed file (see [deploy and roll back](docs/deploy-and-rollback.md)).
+Operations that need a specific caller check the principal and scope stamp the daemon
+put on the route, never a field in the request: a session's owner, the senders and
+readers its plan names, its compaction provider, and who may read an event through
+`events_get`.
+
+On macOS a same-user debugger can attach to a process without hardened runtime and
+read the nonce from memory, so placed binaries should be signed with hardened runtime
+and without `get-task-allow`.
 
 ### Hosted programs
 
-The harness module launches OpenCode, Pi and Claude Code with private home,
-configuration and temporary folders. The bridge credential reaches OpenCode and
-Pi on an inherited pipe, never in an environment the model's shell tool could read
-(`host::tests::bridge_token_reaches_bridge_only_through_inherited_fd` in
-`thalamus-harness-opencode`, `host::tests::bridge_token_is_not_in_child_environment`
-in `thalamus-harness-pi`). Pi's environment is built from scratch, and the Claude
-Code environment is an allow-list that scrubs module variables from tool
-environments (`host::tests::environment_is_built_from_scratch` in
-`thalamus-harness-pi`, `host::tests::private_environment_is_an_allowlist_and_scrubs_tools`
-in `thalamus-harness-claude`). The Claude Code tool server checks its per-session
-bearer on every request (`mcp::tests::bearer_checked_on_every_request` in
-`thalamus-harness-claude`). These measures keep module
-secrets away from tools the model runs; they do not confine what those tools can
-do as the user.
+The OpenCode 2 server runs with a private home, configuration, data and temporary
+folder. Inherited `OPENCODE_*` and `SUBC_*` variables, bridge settings and common
+provider keys are cleared, project configuration and external skills are off, and every
+built-in tool is removed, so the model's tools are the plan's, which the module runs
+through their providers under the session's scope. The plugin token stays out of the
+shell the model's tools run in (`bridge_token_reaches_bridge_only_through_inherited_fd`
+and `real_opencode2_bridge_token_stays_out_of_tool_shell` in
+`thalamus-harness-opencode`), and the server's startup log redacts credentials
+(`startup_log_is_capped_and_redacts_credentials`).
+
+A hosted Pi head's environment is built from nothing
+(`a_hosted_head_resumes_its_session_file_with_a_private_environment` in
+`thalamus-harness-pi`), and its configured `env` may not set the variables the launch
+sets or any module launch variable. Pi's own built-in tools are switched off by the
+extension, and plan tools run in the module.
+
+The module signals only processes whose recorded identity still matches, so a reused
+pid is never signalled (`process_identity::tests::signal_refuses_reused_pid`). These
+measures keep module secrets away from the tools the model runs; they do not confine
+what those tools can do as the user.
 
 ### Files
 
-Gateway folders are created `0700` and files `0600`, whatever the umask, and an
-existing gateway folder that is group- or world-accessible is narrowed to `0700`
-at startup (`private_fs::tests::creates_private_directory_and_file`). The stores are
-owner-only through `cortexkit-store`. This protects against other users; it does
-not protect against processes running as the same user.
+The stores are owner-only through `cortexkit-store`. The discovery file, the attach file
+and the hosted-head records are written owner-only
+(`pi_hosted::tests::add_list_and_remove_manage_owner_only_records`). This protects
+against other users, not against processes running as the same user.
 
-**Capture folders hold whole conversations.** `AIPROXY_CAPTURE_DIR` keeps every
-request and response body, including tool output and any secret that appeared in
-the conversation. `AIPROXY_RESPONSE_DUMP_DIR` keeps the arrays exchanged with Magic
-Context. Both are off by default and never pruned by the gateway. See
-[captures and diagnostics](docs/captures-and-diagnostics.md).
+Conversation content lives in the hosts' stores: the OpenCode 2 server's database under
+`opencode2-server/` in the module's data folder, and each Pi head's session journal. The
+module's own store holds message indexes and digests, uploads, compaction views (which
+include summaries of the conversation) and published event bodies. Keep all of them out
+of diagnostic bundles.
 
 ### What a same-user process can and cannot do
 
-A process running as the same user **can** read every owner-only file: the stores,
-captures, the daemon's connection file and the hosted programs' session files. It
-can alter owner-writable configuration and binaries, inspect process memory where
-the OS permits it, and use the loopback endpoints above, including the plugin
-endpoints, because it can read their owner-only secret.
+A process running as the same user **can** read every owner-only file: the stores, the
+OpenCode 2 database, Pi's session journals, the daemon's connection file, the discovery
+file and the attach file. With those it can open a Pi head session on the `thalamus-pi`
+endpoint and drive the OpenCode 2 server's API. It can alter owner-writable
+configuration and binaries, and inspect process memory where the operating system
+permits it.
 
-It **cannot** act as `reserved:thalamus-harness` or `reserved:entorhinal` merely by
-claiming the name: those principals come from the daemon's check of each module's
-launch nonce. It cannot obtain a credential from the gateway without a live
-instance token.
+It **cannot** act as `thalamus-harness` or `thalamus-pi` towards the daemon merely by
+claiming the name: those identities come from the daemon's check of each module's
+launch nonce. It cannot obtain a provider credential from the modules, which hold none.
 
-Protect the daemon, the module binaries, their data folders and the user account
-as one trust boundary.
+Protect the daemon, the module binary, its data folders and the user account as one
+trust boundary.

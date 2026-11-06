@@ -1,11 +1,10 @@
-//! Pi heads that thalamus-pi runs itself, with no terminal.
+//! Pi heads that thalamus-pi runs itself, headless.
 //!
-//! A person can run a Pi head in a terminal with the Thalamus extension loaded; the
-//! extension attaches the session to this module through the head discovery file. A head
-//! listed here is run the same way by the module instead, and kept running: thalamus-pi
-//! starts `pi --mode rpc --session <file> --no-extensions -e <extension> -e <anthropic-auth>`
-//! for it, and the extension inside that Pi attaches exactly as it does in a terminal, so
-//! attach, adoption and sends take the paths they always do.
+//! Every Pi head runs this way. A head listed here is started by thalamus-pi as
+//! `pi --mode rpc --session <file> --no-extensions -e <extension> -e <anthropic-auth>`,
+//! with no terminal, and kept running; the Thalamus extension inside that Pi attaches
+//! the session to this module through the head discovery file, so attach, adoption and
+//! sends take the paths they always do.
 //!
 //! The list is a folder of owner-only records in the module's data folder, one per head,
 //! managed by `ck-thalamus-harness pi-head add|remove|list --data <thalamus-pi folder>`.
@@ -58,7 +57,7 @@ pub struct HeadRecord {
     pub agent_dir: PathBuf,
 }
 
-/// A head name, as `pi-head.sh` takes one: it is also a folder and a file name.
+/// A head name: it is also a folder and a file name.
 pub fn valid_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
@@ -163,7 +162,7 @@ pub fn check(data: &Path, name: &str, session_file: &Path) -> Result<HeadRecord,
     let agent = agent_folder(data, name);
     if !agent.is_dir() {
         return Err(format!(
-            "no agent folder at {}; make the head's agent folder first (pi-head.sh init {name})",
+            "no agent folder at {}; make it first, with a settings.json that sets \"compaction\": {{\"enabled\": false}} and \"cacheWarming\": \"off\", and an auth.json holding only anthropic-auth's vault placeholder as its anthropic entry",
             agent.display()
         ));
     }

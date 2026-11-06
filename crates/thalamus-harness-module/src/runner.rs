@@ -1,4 +1,5 @@
-//! The module's `llm-runner/v1` surface for OpenCode 1 sessions.
+//! The module's `llm-runner/v1` surface, shared by its hosts: OpenCode 2 sessions in
+//! `thalamus-harness` and Pi heads in `thalamus-pi`.
 //!
 //! Every op is a `{method, params}` request on a session-bound management route; the
 //! session is the route bind's `(harness, project_root, session)`, keyed by its

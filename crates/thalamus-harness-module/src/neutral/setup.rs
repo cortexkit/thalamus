@@ -8,8 +8,9 @@
 //! module's doc says where they are defined.
 //!
 //! A refused Setup never undoes a view: a session already rendering with a view keeps
-//! it and calls Setup again at its next trigger, and only a session with no view runs
-//! without compaction until then.
+//! it and calls Setup again at its next trigger. A session with no view never runs
+//! unmanaged: `runner::steps::compaction_unavailable` ends its turn before any model
+//! call with `compaction_unavailable`, and the next send tries Setup again.
 
 use cortexkit_role_compaction::read::Cursor;
 use cortexkit_role_compaction::rules::ProviderRules;
