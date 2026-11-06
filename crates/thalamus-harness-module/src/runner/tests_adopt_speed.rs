@@ -503,3 +503,139 @@ async fn a_read_or_send_during_the_intake_still_waits_for_it() {
         "{prompt}"
     );
 }
+
+/// A Pi head takes its journal in another way: Pi's extension hands it over in batches on
+/// its own, and Pi's host has no report for an operation to wait for (its `catch_up` does
+/// nothing), so adopt waits at most for the one batch being stored when it arrives. This
+/// measures that on a journal of `THALAMUS_PI_ADOPT_ENTRIES` messages (117,000 by default,
+/// the size of a long production head), handed over in batches of 500 as the extension's
+/// queue sends them, with adopt called a tenth of the way in. It prints adopt's time, the
+/// longest batch and the whole handover's time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement: release mode, --nocapture"]
+async fn pi_adopt_during_a_long_journal_handover() {
+    const PI_BATCH: usize = 500;
+    let entries: usize = std::env::var("THALAMUS_PI_ADOPT_ENTRIES")
+        .ok()
+        .and_then(|entries| entries.parse().ok())
+        .unwrap_or(117_000);
+    // A head as `harness.host_start` records it, awaiting adoption with its plan applied,
+    // moved to a Pi head on a runner serving Pi heads: Pi's attach records the same.
+    let template = super::tests::fixture();
+    template
+        .call(
+            &owner(),
+            HOST_START_EXTENSION,
+            json!({"send_id": "start", "plan": worker_plan(), "model": model()}),
+        )
+        .await
+        .unwrap();
+    let mut record = template
+        .runner
+        .session(&owner().session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(record.awaiting_adopt);
+    drop(template);
+    let mut binding = owner();
+    binding.identity.harness = "pi".into();
+    binding.identity.session = "pi-adopt".into();
+    let reference = binding.session_ref().unwrap();
+    record.harness = "pi".into();
+    record.session = "pi-adopt".into();
+    record.key = "pi-adopt-head".into();
+    record.launch.session_ref = reference.clone();
+    let handle = record.host.as_mut().unwrap();
+    handle.id = SessionId("pi-adopt".into());
+    handle.host.harness = thalamus_harness::contract::HarnessIdentity::Pi;
+    handle.native_id = thalamus_harness::contract::NativeSessionId("pi-adopt".into());
+    record.head = true;
+    record.compaction = None;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("pi.db"));
+    let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone()).unwrap());
+    let runner = Runner::with_mode_and_clock(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        BTreeMap::from([("pi".into(), host.clone() as Arc<dyn host::Host>)]),
+        None,
+        Arc::new(|| 1_000_000),
+        crate::config::ModuleMode::PiHeads,
+    )
+    .unwrap();
+    runner
+        .store
+        .write(&reference, |tx| tx.put_session(&record, runner.now()))
+        .unwrap();
+    host.attach(
+        &record.key,
+        &reference,
+        SessionId("pi-adopt".into()),
+        crate::pi_head::Model {
+            model: OpenModel {
+                provider: "probe".into(),
+                id: "probe".into(),
+            },
+            context_window: 1_000_000,
+            max_output_tokens: Some(4096),
+        },
+    )
+    .unwrap();
+    let held = || runner.stored_mids(&reference).unwrap().len();
+    let handover_at = std::time::Instant::now();
+    let handover = tokio::spawn({
+        let (runner, reference, lineage) =
+            (runner.clone(), reference.clone(), record.lineage.clone());
+        async move {
+            let mut longest = Duration::ZERO;
+            for start in (0..entries).step_by(PI_BATCH) {
+                let messages: Vec<Value> = (start..(start + PI_BATCH).min(entries))
+                    .map(pi_entry)
+                    .collect();
+                let batch: Batch = serde_json::from_value(json!({"lineage": lineage,
+                    "messages": messages, "steps": [], "base": null}))
+                .unwrap();
+                let at = std::time::Instant::now();
+                runner.batch(&reference, batch).await.unwrap();
+                longest = longest.max(at.elapsed());
+            }
+            longest
+        }
+    });
+    while held() < entries / 10 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let adopt_at = std::time::Instant::now();
+    let body = json!({"method": "session.adopt", "params": adopt("adopt")}).to_string();
+    let adopted: Value =
+        serde_json::from_str(&runner.dispatch(&binding, body.as_bytes()).await.unwrap()).unwrap();
+    let adopt = adopt_at.elapsed();
+    let held_at_adopt = held();
+    let longest = handover.await.unwrap();
+    let whole = handover_at.elapsed();
+    eprintln!(
+        "pi adopt: entries={entries} adopt_ms={} held_at_adopt={held_at_adopt} adopt_last_ordinal={} longest_batch_ms={} handover_ms={}",
+        adopt.as_millis(),
+        adopted.get("last_ordinal").unwrap_or(&Value::Null),
+        longest.as_millis(),
+        whole.as_millis()
+    );
+    assert_eq!(adopted["owner_bound"], true, "{adopted}");
+    assert!(adopt < ADOPT_BOUND, "adopt took {adopt:?}");
+    assert!(
+        held_at_adopt < entries,
+        "the handover ended before adopt answered"
+    );
+    assert_eq!(held(), entries);
+}
+
+/// The `n`th entry of a long Pi journal, as the extension hands it over: each message
+/// follows the one before it.
+fn pi_entry(n: usize) -> Value {
+    let parent = (n > 0).then(|| format!("m{:08}", n - 1));
+    let row = json!({"type": "message", "id": format!("m{n:08}"), "parentId": parent,
+        "timestamp": "2026-11-06T00:00:00.000Z",
+        "message": {"role": "user", "content": format!("entry {n}")}});
+    json!({"mid": row["id"], "message": row, "parent_mid": parent, "digest": "0".repeat(64), "tags": []})
+}

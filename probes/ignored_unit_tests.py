@@ -264,6 +264,9 @@ LOCAL_BENCHMARKS = {
     "thalamus-harness-module pi_head::open::tests::pi_step_cost_at_1k_and_150k_entries",
     # How the module's memory and time grow as a long Pi history is handed over in batches.
     "thalamus-harness-module pi_head::open::tests::pi_history_handover_memory",
+    # How long session.adopt takes on a Pi head while a 117,000-entry journal is handed
+    # over in batches, against the longest batch and the whole handover.
+    "thalamus-harness-module runner::tests_adopt_speed::pi_adopt_during_a_long_journal_handover",
     # The same per-turn cost for an OpenCode 2 head, with OpenCode 2.2.3 in
     # THALAMUS_OPENCODE2_BIN and the history imported through the server's import route.
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_at_1k_and_150k_messages",
