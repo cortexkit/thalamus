@@ -95,8 +95,8 @@ pub(crate) enum First {
 }
 
 impl First {
-    /// Whether it names a first item. A host that settles a run's surface before the
-    /// run's prompt is stored (Pi) can see a history with nothing in it yet.
+    /// Whether it names a first item. The Pi host chooses a run's tools and system text
+    /// before Pi stores the run's prompt, so on a new session it can find no history yet.
     pub(crate) fn known(&self) -> bool {
         match self {
             First::Plan { item } => item.is_some(),
