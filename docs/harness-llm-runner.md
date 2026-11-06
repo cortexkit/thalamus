@@ -52,7 +52,8 @@ it end to end; anything else is refused when a send or plan asks for it.
   the role, starts the head for the native session the route is bound to and applies
   its plan. It records the caller as owner, writes no message and starts no run;
   `session.adopt` then confirms the same plan. An exact repeat replays the first reply.
-- **Pi heads.** A head opens its own session from inside Pi (see the
+- **Pi heads.** `thalamus-pi` runs each listed head's Pi headless, and the Thalamus
+  extension in it opens the session (see the
   [architecture](architecture.md#a-pi-head)); the module asks core for its plan then.
   Core adopts it with `session.adopt` and the plan it answered.
 - **Callers.** Session ops are the owner's, except where a frozen plan grants more: the

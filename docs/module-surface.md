@@ -98,22 +98,23 @@ use runner `thalamus-pi` and harness `pi`. Its folder is
 
 The module publishes a discovery file holding its loopback address and a token, owner-only:
 `$THALAMUS_HEAD_DISCOVERY_FILE`, else `$XDG_RUNTIME_DIR/thalamus-pi-heads.json`, else
-`~/.local/share/cortexkit/thalamus-pi-heads.json`. A Pi with the Thalamus extension
-reads it to attach. A head attaches only from Pi 1.3.0, 1.4.0 or 1.5.0, and only with
-Pi's compaction and cache warming switched off.
+`~/.local/share/cortexkit/thalamus-pi-heads.json`. The Thalamus extension in each
+head's Pi reads it to attach. A head attaches only from Pi 1.3.0, 1.4.0 or 1.5.0, and
+only with Pi's compaction and cache warming switched off.
 
 ### 3.2 Hosted heads
 
-A person can run a Pi head in a terminal. A head listed with `pi-head add` is run by
-`thalamus-pi` itself instead, with no terminal, and kept running; attach, adoption and
-sends are the same either way.
+Pi heads run headless under `thalamus-pi`. A head is listed with
+`ck-thalamus-harness pi-head add --data <thalamus-pi folder> --name <head> --session-file <file>`,
+and `thalamus-pi` runs it and keeps it running.
 
 `pi-head add` checks that the session file is a Pi session file whose header names a
-working directory, and that the head's agent folder `heads/<name>/agent/` already
-exists, turns Pi's compaction and cache warming off in its `settings.json`, and holds
-only anthropic-auth's vault placeholder in its `auth.json`. It refuses, naming the file
-and setting, when any of that fails, and also refuses a name already listed or a
-session file another head runs. A name is up to 40 lowercase letters, digits, `-` and
+working directory, and that the head's agent folder `heads/<name>/agent/` exists, with
+a `settings.json` that turns Pi's compaction and cache warming off
+(`"compaction": {"enabled": false}`, `"cacheWarming": "off"`) and an `auth.json` that
+holds only anthropic-auth's vault placeholder as its `anthropic` entry. It refuses,
+naming the file and setting, when any of that fails, and also refuses a name already
+listed or a session file another head runs. A name is up to 40 lowercase letters, digits, `-` and
 `_`, starting with a letter or digit. The command works whether the module runs or
 not; a running module reads the list every two seconds, starts added heads and stops
 removed ones (stdin closed, then SIGTERM, then SIGKILL).
