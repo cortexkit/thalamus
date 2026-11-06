@@ -379,6 +379,40 @@ mod tests {
     }
 
     #[test]
+    fn notes_are_listed_in_landing_order_whatever_order_they_were_accepted_in() {
+        let note = |id: &str, call: &str, at: u64| -> SendRecord {
+            serde_json::from_value(json!({
+                "send_id": id, "lineage": "main", "fields": {}, "delivery": "turn_system",
+                "run_id": "", "delivery_id": "", "state": "accepted", "first": false,
+                "accepted_at": 0,
+                "ordered": {"modes": ["turn_system"], "sender": "notifier", "dedupe_key": null,
+                    "expires_at_ms": null, "landed_as": "turn_system", "template": "reminder",
+                    "tool_result": landing("e1", call, &format!("{id} text"), at)},
+            }))
+            .unwrap()
+        };
+        // Accepted first, but it waited for a later request before it landed.
+        let sends = [note("waited", "toolu_2", 20), note("landed", "toolu_1", 10)];
+        let rendered = std::collections::BTreeSet::from(["waited".to_owned(), "landed".to_owned()]);
+        assert_eq!(
+            listed(&sends, &rendered),
+            [
+                TurnNote {
+                    after_tool_use_id: "toolu_1".into(),
+                    text: "landed text".into()
+                },
+                TurnNote {
+                    after_tool_use_id: "toolu_2".into(),
+                    text: "waited text".into()
+                },
+            ]
+        );
+        // A note the request's plan no longer renders (its turn left the view) is not listed.
+        let only = std::collections::BTreeSet::from(["waited".to_owned()]);
+        assert_eq!(listed(&sends, &only).len(), 1);
+    }
+
+    #[test]
     fn support_counts_only_a_reported_true_answer() {
         let mut support = Support::default();
         assert!(!support.supports(Some("claude-opus-5-5")), "never reported");
