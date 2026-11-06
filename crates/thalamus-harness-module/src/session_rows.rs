@@ -35,7 +35,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
-use thalamus_harness_opencode::{runner::ServerEndpoint, v2::Client};
+use thalamus_harness_opencode::{http::ServerEndpoint, v2::Client};
 
 pub const SUBCOMMAND: &str = "session-rows";
 

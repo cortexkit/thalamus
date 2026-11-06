@@ -235,9 +235,6 @@ impl Tx<'_> {
     }
 }
 
-/// The host reloads file parts at handoff, including after a process restart. The
-/// send record and its upload references commit together before any prompt is sent.
-pub(crate) struct PromptFiles(pub Arc<SqliteStore>);
 impl super::Store {
     pub(crate) fn lose_open_uploads(&self) -> Result<(), Error> {
         self.db.with_conn_fenced(|tx| {
@@ -269,15 +266,7 @@ impl super::Store {
         &self,
         delivery_id: &str,
     ) -> Result<Vec<serde_json::Value>, String> {
-        thalamus_harness_opencode::runner::PromptFiles::files(
-            &PromptFiles(self.db.clone()),
-            delivery_id,
-        )
-    }
-}
-impl thalamus_harness_opencode::runner::PromptFiles for PromptFiles {
-    fn files(&self, delivery_id: &str) -> Result<Vec<serde_json::Value>, String> {
-        self.0
+        self.db
             .with_conn(|conn| delivery_files(conn, delivery_id))
             .map_err(|e| e.to_string())
     }

@@ -367,14 +367,9 @@ impl Runner {
             // A user row nobody took a turn with (a host's own switch note) belongs to the
             // run it happened in, as other rows do.
             let owner = if entry.role == Some("user") && entry.turn {
-                let native = thalamus_harness_opencode::runner::native_run_start(&m.mid);
-                let mut owner = messages
-                    .get(&m.mid)
-                    .cloned()
-                    .or_else(|| (native == Some(false)).then(|| current.clone()).flatten());
+                let mut owner = messages.get(&m.mid).cloned();
                 if owner.is_none()
                     && session.head
-                    && native.is_none()
                     && fresh_users.contains(&m.mid)
                     && session
                         .hosted_since
@@ -591,24 +586,11 @@ impl Runner {
                     for (at, (message, fresh)) in batch.messages.iter().zip(&fresh).enumerate() {
                         if *fresh && message.message["info"]["role"] == "user" {
                             state["last_native_user_mid"] = json!(message.mid);
-                            match thalamus_harness_opencode::runner::native_run_start(&message.mid)
-                            {
-                                Some(true) => state["native_unlimited"] = json!(false),
-                                Some(false) => {
-                                    if state.get("native_unlimited").is_none() {
-                                        state["native_unlimited"] = json!(current.is_none());
-                                    }
-                                }
-                                // No send's limits bind a person's own turn.
-                                None => {
-                                    state["native_unlimited"] = json!(
-                                        owners[at].is_none()
-                                            || person_runs
-                                                .iter()
-                                                .any(|(_, mid)| *mid == message.mid)
-                                    )
-                                }
-                            }
+                            // No send's limits bind a person's own turn.
+                            state["native_unlimited"] = json!(
+                                owners[at].is_none()
+                                    || person_runs.iter().any(|(_, mid)| *mid == message.mid)
+                            );
                         }
                     }
                     tx.put_transport(&state)?;

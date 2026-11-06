@@ -18,10 +18,10 @@ impl Rig {
     async fn new() -> Self {
         // Admission is not part of this probe. Reuse the admitted record shape,
         // then attach a PiHeadHost in a separate store, without launching Pi.
-        let template = tests::fixture();
+        let template = stand_in::fixture();
         template
             .call(
-                &tests::owner(),
+                &stand_in::owner(),
                 "session.send",
                 json!({"prompt":"seed", "send_id":"pi-cost-template"}),
             )
@@ -29,10 +29,10 @@ impl Rig {
             .unwrap();
         let mut record = template
             .runner
-            .session(&tests::owner().session_ref().unwrap())
+            .session(&stand_in::owner().session_ref().unwrap())
             .unwrap()
             .unwrap();
-        let mut binding = tests::owner();
+        let mut binding = stand_in::owner();
         binding.identity.harness = "pi".into();
         binding.identity.session = "pi-cost".into();
         let reference = binding.session_ref().unwrap();

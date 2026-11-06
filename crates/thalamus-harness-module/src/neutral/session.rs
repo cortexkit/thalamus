@@ -3,7 +3,7 @@
 //! plan each step renders from.
 //!
 //! The session's entries come from the caller, mapped from the host's own store
-//! (`super::opencode1`, `super::pi`) and numbered; this module keeps only the provider
+//! (`super::opencode2`, `super::pi`) and numbered; this module keeps only the provider
 //! state (`super::store`).
 //!
 //! No provider call is made while this module holds a session's lock: the provider

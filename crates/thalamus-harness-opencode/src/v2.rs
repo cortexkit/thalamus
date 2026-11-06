@@ -2,8 +2,7 @@
 //! hosts many sessions, so every call names its session. Routes and shapes are read from
 //! OpenCode 2.2.3's `packages/protocol/src/groups/session.ts` and `message.ts`; each
 //! answer arrives as `{data: ...}`.
-use crate::runner::http::{segment, Http};
-use crate::runner::{RunnerError, ServerEndpoint};
+use crate::http::{segment, ClientError, Http, ServerEndpoint};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -19,9 +18,9 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn new(endpoint: ServerEndpoint) -> Result<Self, RunnerError> {
+    pub fn new(endpoint: ServerEndpoint) -> Result<Self, ClientError> {
         Ok(Self {
-            http: Http::new(endpoint, None)?,
+            http: Http::new(endpoint)?,
         })
     }
 
@@ -32,7 +31,7 @@ impl Client {
         id: &str,
         directory: &str,
         model: Option<Value>,
-    ) -> Result<Value, RunnerError> {
+    ) -> Result<Value, ClientError> {
         let mut body = json!({"id": id, "location": {"directory": directory}});
         if let Some(model) = model {
             body["model"] = model;
@@ -41,7 +40,7 @@ impl Client {
     }
 
     /// The session, or `None` when the server holds no session with that id.
-    pub async fn session(&self, id: &str) -> Result<Option<Value>, RunnerError> {
+    pub async fn session(&self, id: &str) -> Result<Option<Value>, ClientError> {
         Ok(self
             .http
             .json(
@@ -56,7 +55,7 @@ impl Client {
 
     /// Admit one input. `body` carries the message `id` the runner chose, the prompt's
     /// `text` and `files`, `metadata`, `delivery` (`steer` or `queue`) and `resume`.
-    pub async fn prompt(&self, session: &str, body: Value) -> Result<Value, RunnerError> {
+    pub async fn prompt(&self, session: &str, body: Value) -> Result<Value, ClientError> {
         self.data(
             "POST",
             &format!("/api/session/{}/prompt", segment(session)),
@@ -67,7 +66,7 @@ impl Client {
 
     /// Ask the session for a compaction, written as message `id` once the session is
     /// idle. A plugin's `compaction` hook supplies its text, so no model call is made.
-    pub async fn compact(&self, session: &str, id: &str) -> Result<Value, RunnerError> {
+    pub async fn compact(&self, session: &str, id: &str) -> Result<Value, ClientError> {
         self.data(
             "POST",
             &format!("/api/session/{}/compact", segment(session)),
@@ -77,7 +76,7 @@ impl Client {
     }
 
     /// Admit a synthetic message (a template send), which the model reads as user text.
-    pub async fn synthetic(&self, session: &str, body: Value) -> Result<Value, RunnerError> {
+    pub async fn synthetic(&self, session: &str, body: Value) -> Result<Value, ClientError> {
         self.data(
             "POST",
             &format!("/api/session/{}/synthetic", segment(session)),
@@ -89,7 +88,7 @@ impl Client {
     /// Switch the model the session's next provider turns use (`session.switchModel`).
     /// `model` is `{providerID, id, variant?}`. The server stores the switch as a
     /// `model-switched` message, and stores nothing when the model is already in use.
-    pub async fn switch_model(&self, session: &str, model: Value) -> Result<(), RunnerError> {
+    pub async fn switch_model(&self, session: &str, model: Value) -> Result<(), ClientError> {
         self.http
             .json(
                 "POST",
@@ -98,13 +97,13 @@ impl Client {
                 BUDGET,
             )
             .await?
-            .ok_or(RunnerError::Gone)
+            .ok_or(ClientError::Gone)
             .map(drop)
     }
 
     /// Switch the agent the session's next provider turns run under
     /// (`session.switchAgent`), stored as an `agent-switched` message.
-    pub async fn switch_agent(&self, session: &str, agent: &str) -> Result<(), RunnerError> {
+    pub async fn switch_agent(&self, session: &str, agent: &str) -> Result<(), ClientError> {
         self.http
             .json(
                 "POST",
@@ -113,12 +112,12 @@ impl Client {
                 BUDGET,
             )
             .await?
-            .ok_or(RunnerError::Gone)
+            .ok_or(ClientError::Gone)
             .map(drop)
     }
 
     /// Stop the session's running execution. `false` when it was already idle.
-    pub async fn interrupt(&self, session: &str) -> Result<bool, RunnerError> {
+    pub async fn interrupt(&self, session: &str) -> Result<bool, ClientError> {
         let reply = self
             .http
             .json(
@@ -128,22 +127,22 @@ impl Client {
                 BUDGET,
             )
             .await?
-            .ok_or(RunnerError::Gone)?;
+            .ok_or(ClientError::Gone)?;
         reply["interrupted"]
             .as_bool()
-            .ok_or(RunnerError::InvalidResponse)
+            .ok_or(ClientError::InvalidResponse)
     }
 
     /// Whether the session is executing now: the server lists only active sessions.
-    pub async fn active(&self, session: &str) -> Result<bool, RunnerError> {
+    pub async fn active(&self, session: &str) -> Result<bool, ClientError> {
         let reply = self
             .http
             .json("GET", "/api/session/active", None, BUDGET)
             .await?
-            .ok_or(RunnerError::InvalidResponse)?;
+            .ok_or(ClientError::InvalidResponse)?;
         let active = reply["data"]
             .as_object()
-            .ok_or(RunnerError::InvalidResponse)?;
+            .ok_or(ClientError::InvalidResponse)?;
         Ok(active.contains_key(session))
     }
 
@@ -158,7 +157,7 @@ impl Client {
     }
 
     /// Remove the session and its history. `true` when it is gone.
-    pub async fn remove(&self, session: &str) -> Result<(), RunnerError> {
+    pub async fn remove(&self, session: &str) -> Result<(), ClientError> {
         self.http
             .json(
                 "DELETE",
@@ -171,7 +170,7 @@ impl Client {
     }
 
     /// One stored message as the server decodes it, or `None` when it holds none by that id.
-    pub async fn message(&self, session: &str, mid: &str) -> Result<Option<Value>, RunnerError> {
+    pub async fn message(&self, session: &str, mid: &str) -> Result<Option<Value>, ClientError> {
         Ok(self
             .http
             .json_capped(
@@ -191,7 +190,7 @@ impl Client {
         order: &str,
         cursor: Option<&str>,
         limit: u32,
-    ) -> Result<(Vec<Value>, Value), RunnerError> {
+    ) -> Result<(Vec<Value>, Value), ClientError> {
         // A page of large messages (long tool outputs) can outgrow what one reply takes:
         // the same page is asked again for fewer messages, down to one, and the cursors
         // carry on from wherever the shorter page ends. Callers follow `next`, never the
@@ -209,38 +208,38 @@ impl Client {
                 PAGE_BYTES
             };
             let reply = match self.http.json_capped(&path, BUDGET, cap).await {
-                Err(RunnerError::TooLarge) if limit > 1 => {
+                Err(ClientError::TooLarge) if limit > 1 => {
                     limit = (limit / 4).max(1);
                     continue;
                 }
-                reply => reply?.ok_or(RunnerError::Gone)?,
+                reply => reply?.ok_or(ClientError::Gone)?,
             };
             let rows = reply["data"]
                 .as_array()
                 .cloned()
-                .ok_or(RunnerError::InvalidResponse)?;
+                .ok_or(ClientError::InvalidResponse)?;
             return Ok((rows, reply["cursor"].clone()));
         }
     }
 
     /// The chat models the server offers sessions in `directory`, as it describes them
     /// (`Model.Info`: `providerID`, `id`, `modelID`, `limit` and the rest).
-    pub async fn models(&self, directory: &str) -> Result<Vec<Value>, RunnerError> {
+    pub async fn models(&self, directory: &str) -> Result<Vec<Value>, ClientError> {
         let path = format!("/api/model?location[directory]={}", segment(directory));
         let reply = self
             .http
             .json("GET", &path, None, BUDGET)
             .await?
-            .ok_or(RunnerError::Gone)?;
+            .ok_or(ClientError::Gone)?;
         reply["data"]
             .as_array()
             .cloned()
-            .ok_or(RunnerError::InvalidResponse)
+            .ok_or(ClientError::InvalidResponse)
     }
 
     /// The server's event stream: one `data:` line per event, each a JSON object with
     /// its `type`. It ends when the server stops.
-    pub async fn events(&self) -> Result<hyper::body::Incoming, RunnerError> {
+    pub async fn events(&self) -> Result<hyper::body::Incoming, ClientError> {
         self.http
             .stream_at("/api/event", Duration::from_secs(10))
             .await
@@ -253,7 +252,7 @@ impl Client {
         method: &str,
         path: &str,
         body: Option<Value>,
-    ) -> Result<Option<Value>, RunnerError> {
+    ) -> Result<Option<Value>, ClientError> {
         Ok(self
             .http
             .json(method, path, body, BUDGET)
@@ -266,12 +265,12 @@ impl Client {
         method: &str,
         path: &str,
         body: Option<Value>,
-    ) -> Result<Value, RunnerError> {
+    ) -> Result<Value, ClientError> {
         let reply = self
             .http
             .json(method, path, body, BUDGET)
             .await?
-            .ok_or(RunnerError::Gone)?;
+            .ok_or(ClientError::Gone)?;
         Ok(reply["data"].clone())
     }
 }

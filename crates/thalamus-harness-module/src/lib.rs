@@ -21,11 +21,6 @@ pub mod logging;
 #[path = "../../../tests/support/tracing.rs"]
 mod test_tracing;
 
-// OpenCode 1's host, its loopback bridge (whose window routes Pi heads also use) and
-// the runner's step hook for that bridge are no longer started by the module; they stay
-// only as the host the shared runner's tests drive, until the OpenCode 2 host replaces
-// them.
-#[allow(dead_code)]
 pub mod bridge;
 pub mod claude_code;
 pub mod cli;
@@ -37,13 +32,10 @@ pub(crate) mod head_tools;
 pub mod health;
 pub mod high_water;
 pub(crate) mod host_db;
-mod lanes;
 pub mod management;
 pub mod moved_view;
 pub mod native_tools;
 pub mod neutral;
-#[allow(dead_code)]
-pub mod opencode;
 pub mod opencode2;
 pub mod pi_head;
 pub mod pi_hosted;

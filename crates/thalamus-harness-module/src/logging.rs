@@ -41,32 +41,6 @@ pub fn install_for(module_id: &str) -> Option<cortexkit_log::Handle> {
     }
 }
 
-/// Only locally constructed management/bridge responses may enter here. Extract
-/// the error tag, not enum contents such as a moving session's holder.
-pub(crate) fn refusal(target: &'static str, body: &serde_json::Value) {
-    if body["decision"] == "deny" {
-        tracing::warn!(target: "admission", component = target, reason = "request_refused", code = body["reason"].as_str().unwrap_or("not_admitted"), "harness admission denied");
-        return;
-    }
-    let Some(error) = body.get("error") else {
-        return;
-    };
-    // UI errors have a separate typed origin; their module code and message are
-    // upstream data, not local admission labels.
-    if error.get("source").is_some() {
-        return;
-    }
-    let code = error
-        .as_str()
-        .or_else(|| {
-            error
-                .as_object()
-                .and_then(|object| object.keys().next().map(String::as_str))
-        })
-        .unwrap_or("request_refused");
-    tracing::warn!(target: "admission", component = target, reason = "request_refused", code, "harness request refused");
-}
-
 pub(crate) fn transition(component: &'static str, was_ready: bool, ready: bool) {
     if was_ready != ready {
         tracing::info!(target: "health", component, ready, reason = "health_transition", "harness component readiness changed");

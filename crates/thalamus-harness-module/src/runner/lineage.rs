@@ -32,18 +32,10 @@ impl Runner {
         let report = batch.resync.as_ref().ok_or("resync_missing")?;
         let staged = report.get("messages").is_none();
         let incoming;
-        let native;
-        // A native resync describes the host's current state. OpenCode's plugin asks the
-        // module to read that state from the host; Pi's extension walks the journal
+        // A resync describes the host's current state: Pi's extension walks the journal
         // itself and stages every entry with the report, since no one else reads Pi's
         // file.
-        let values = if report["native"] == true && session.harness != "pi" {
-            native = self.session_io(session_ref, guard, self.native_window(&session)).await.map_err(|_|"reopen")?.map_err(|error| {
-                tracing::warn!(target: "thalamus-harness.compaction", error = %error.message, "native removal window unavailable");
-                "native_window_unreadable"
-            })?;
-            &native
-        } else if let Some(values) = report["messages"].as_array() {
+        let values = if let Some(values) = report["messages"].as_array() {
             values
         } else {
             let id = report["id"]

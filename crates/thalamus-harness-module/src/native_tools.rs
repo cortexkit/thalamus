@@ -1,5 +1,4 @@
 //! Frozen owner catalogs and the module-owned execution/Push route.
-use crate::lanes::Runner;
 use crate::{management::SharedLedger, Error};
 use async_trait::async_trait;
 use cortexkit_role_tool_provider::{
@@ -33,14 +32,6 @@ pub fn empty_catalog() -> Value {
     json!({"tools":[],"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS,"held_calls":true})
 }
 pub const DISCOVERY_MS: u64 = 30_000;
-
-#[derive(Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Config {
-    pub enabled: bool,
-    pub connection_file: Option<PathBuf>,
-    pub project_root: Option<PathBuf>,
-}
 
 /// The module's nonce proves who forwards a call, not which agent authorized it.
 /// Every route must also carry core's agent scope, checked by the daemon.
@@ -222,35 +213,8 @@ impl SubcProvider {
     pub fn shared(connection_file: PathBuf) -> Arc<dyn Provider> {
         Arc::new(Self { connection_file })
     }
-
-    pub fn from_config(config: &Config) -> Result<Option<Arc<dyn Provider>>, Error> {
-        if !config.enabled {
-            return Ok(None);
-        }
-        let absolute = |path: &Option<PathBuf>| -> Result<PathBuf, Error> {
-            Ok(path
-                .as_ref()
-                .filter(|p| p.is_absolute())
-                .ok_or("native tool paths must be absolute")?
-                .clone())
-        };
-        Ok(Some(Arc::new(Self {
-            connection_file: absolute(&config.connection_file)?,
-        })))
-    }
 }
 mod subc_route;
-/// Build the route-open request sent to a tool provider.
-#[doc(hidden)]
-pub fn route_open_body(
-    module_id: &str,
-    native_session_id: Option<&str>,
-    scope: Option<&crate::management::SessionScope>,
-    identity: ConsumerIdentity,
-) -> Result<Value, Outcome> {
-    let bind = native_session_id.map(|id| subc_protocol::BindIdentity::new(tool_harness(), id));
-    subc_route::open_body(module_id, bind.as_ref(), scope, identity)
-}
 /// The reason a provider's reply holds the call, when the reply is a held reply
 /// this harness should wait on. Only a tool that answers in `tool-result/v1` can
 /// hold a call; a `held` member in any other tool's reply is that tool's own
@@ -342,27 +306,13 @@ impl Provider for SubcProvider {
 /// called the provider that sent it.
 #[derive(Clone)]
 pub enum NoticeTarget {
-    OpenCode(Runner),
     /// A session on a host the runner drives, by the session's host key: a person's own
     /// Pi process attached to the runner, or a session on the module's OpenCode 2 server.
     Host(Arc<dyn crate::runner::host::Host>, String),
 }
-impl From<Runner> for NoticeTarget {
-    fn from(runner: Runner) -> Self {
-        Self::OpenCode(runner)
-    }
-}
-impl From<thalamus_harness_opencode::runner::Runner> for NoticeTarget {
-    fn from(runner: thalamus_harness_opencode::runner::Runner) -> Self {
-        Self::OpenCode(runner.into())
-    }
-}
 impl NoticeTarget {
-    async fn submit(&self, session: &SessionHandle, request: DeliveryRequest) {
+    async fn submit(&self, request: DeliveryRequest) {
         match self {
-            Self::OpenCode(runner) => {
-                let _ = runner.submit(session, request).await;
-            }
             Self::Host(host, key) => {
                 let _ = host.deliver(key, request).await;
             }
@@ -1029,34 +979,6 @@ struct OwnerLane {
     bind: Option<SessionBind>,
 }
 impl Lane {
-    /// Keep the frozen catalog, but retire every old-epoch route and notice subscription.
-    pub(crate) async fn rebind(&self, scope: crate::management::SessionScope) -> Arc<Self> {
-        self.close().await;
-        let calls = Calls::default();
-        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        Arc::new(Self {
-            entries: self
-                .entries
-                .iter()
-                .map(|entry| {
-                    Arc::new(OwnerLane {
-                        held: Default::default(),
-                        tools: entry.tools.clone(),
-                        module_id: entry.module_id.clone(),
-                        preset: entry.preset.clone(),
-                        provider: entry.provider.clone(),
-                        ledger: entry.ledger.clone(),
-                        route: Mutex::new(None),
-                        calls: calls.clone(),
-                        closed: closed.clone(),
-                        scope: scope.clone(),
-                        bind: entry.bind.clone(),
-                    })
-                })
-                .collect(),
-            registrations: self.registrations.clone(),
-        })
-    }
     /// Freeze a session's tools from `selections`. `bind` is the session's own identity,
     /// which every module's tool routes bind with ([`tool_bind`]).
     pub async fn freeze(
@@ -1382,7 +1304,7 @@ impl OwnerLane {
                 if let Some(request) = notice_request(&module_id, &session, &scope, &push) {
                     // Ledger::accept checks the persisted provider/session/scope
                     // tuple, refusing a notice unless this session called the owner.
-                    runner.submit(&session, request).await;
+                    runner.submit(request).await;
                 }
             }
         });

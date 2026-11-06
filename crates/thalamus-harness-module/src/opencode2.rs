@@ -33,7 +33,7 @@ use thalamus_harness::{
     ledger::{DeliveryRequest, HostDeliveryMetadata, LandedEvidence, Receipt, ReceiptState},
     read_surface::{ReadError, Usage},
 };
-use thalamus_harness_opencode::{host as launcher, runner::ServerEndpoint, v2::Client};
+use thalamus_harness_opencode::{host as launcher, http::ServerEndpoint, v2::Client};
 
 pub mod driver;
 pub mod endpoint;
@@ -56,9 +56,27 @@ pub struct Config {
     /// Provider configuration written into the server's own config file.
     #[serde(default = "empty_object")]
     pub providers: Value,
-    /// Auth plugins, their variables and login entries, as for every launched host.
+    /// Auth plugins, their variables and login entries for the server.
     #[serde(default)]
-    pub hosts: crate::opencode::Hosts,
+    pub hosts: Hosts,
+}
+
+/// The server's plugins loaded before the module's own (the person's auth plugins), the
+/// variables those plugins read, and the provider entries OpenCode needs in its own
+/// `auth.json` before it loads them.
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hosts {
+    #[serde(default)]
+    pub plugins: Vec<PathBuf>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub auth: serde_json::Map<String, Value>,
+    /// Unattended logins run before the server first starts, such as an auth plugin's
+    /// vault method.
+    #[serde(default)]
+    pub logins: Vec<thalamus_harness_opencode::host::Login>,
 }
 
 fn empty_object() -> Value {
@@ -889,7 +907,6 @@ impl Opencode2Host {
             executable: self.config.executable.clone(),
             state_dir: self.state_dir.clone(),
             inventory_dir: self.inventory_dir.clone(),
-            head: None,
             plugins: self.config.hosts.plugins.clone(),
             env: self.config.hosts.env.clone(),
             auth: self.config.hosts.auth.clone(),

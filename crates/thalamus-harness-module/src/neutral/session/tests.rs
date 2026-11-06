@@ -13,7 +13,7 @@ use super::{Compaction, Facts};
 use crate::neutral::provider::{CallError, Route};
 use crate::neutral::rides::Before;
 use crate::neutral::store::CompactionStore;
-use crate::neutral::{number, opencode1, Known};
+use crate::neutral::{number, opencode2, Known};
 
 /// A route that answers each method from its own queue, repeating the last answer, and
 /// records every call in order.
@@ -59,14 +59,12 @@ impl Route for Provider {
 
 fn entries() -> Vec<Entry> {
     let messages = vec![
-        json!({"info": {"id": "u1", "role": "user", "time": {"created": 1}},
-               "parts": [{"id": "q1", "type": "text", "text": "hello"}]}),
-        json!({"info": {"id": "a1", "role": "assistant", "time": {"created": 2}, "finish": "stop"},
-               "parts": [{"id": "r1", "type": "text", "text": "hi"}]}),
-        json!({"info": {"id": "u2", "role": "user", "time": {"created": 3}},
-               "parts": [{"id": "q2", "type": "text", "text": "again"}]}),
+        json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "hello"}),
+        json!({"id": "a1", "type": "assistant", "time": {"created": 2},
+               "content": [{"type": "text", "text": "hi"}]}),
+        json!({"id": "u2", "type": "user", "time": {"created": 3}, "text": "again"}),
     ];
-    let mut entries = opencode1::entries(&messages, 1, &Known::default()).unwrap();
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
     number(0, &mut entries);
     entries
 }
@@ -350,8 +348,8 @@ async fn the_next_request_shows_the_numbers_of_the_parts_its_view_keeps() {
         .next_shown("s1", &facts(), &entries(), None)
         .await
         .unwrap();
-    assert_eq!(all.get(&("u1".into(), "q1".into())), Some(&1));
-    assert_eq!(all.get(&("u2".into(), "q2".into())), Some(&3));
+    assert_eq!(all.get(&("u1".into(), "text".into())), Some(&1));
+    assert_eq!(all.get(&("u2".into(), "text".into())), Some(&3));
     compaction
         .serve(
             "s1",
@@ -369,12 +367,12 @@ async fn the_next_request_shows_the_numbers_of_the_parts_its_view_keeps() {
         .await
         .unwrap();
     assert_eq!(
-        kept.get(&("u1".into(), "q1".into())),
+        kept.get(&("u1".into(), "text".into())),
         None,
         "the view drops it"
     );
-    assert_eq!(kept.get(&("a1".into(), "r1".into())), Some(&2));
-    assert_eq!(kept.get(&("u2".into(), "q2".into())), Some(&3));
+    assert_eq!(kept.get(&("a1".into(), "0".into())), Some(&2));
+    assert_eq!(kept.get(&("u2".into(), "text".into())), Some(&3));
     assert!(
         compaction.load("s1").unwrap().views.pending.is_some(),
         "working out the numbers applies nothing"
@@ -700,7 +698,7 @@ async fn a_requests_numbers_and_the_request_are_stored_together() {
         .unwrap();
     assert_eq!(
         compaction.numbered("s1", 1, 1_000).unwrap(),
-        Some(("u1".to_owned(), "q1".to_owned()))
+        Some(("u1".to_owned(), "text".to_owned()))
     );
     assert_eq!(writes(&store), (0, 1));
     compaction
@@ -806,15 +804,13 @@ async fn attributions_stay_out_of_the_state_each_step_loads() {
 async fn notices_and_rides_carry_the_newest_reported_prompt_size() {
     let (_dir, compaction) = compaction();
     let messages = vec![
-        json!({"info": {"id": "u1", "role": "user", "time": {"created": 1}},
-               "parts": [{"id": "q1", "type": "text", "text": "hello"}]}),
-        json!({"info": {"id": "a1", "role": "assistant", "time": {"created": 2}, "finish": "stop",
-                        "tokens": {"input": 100, "output": 5, "cache": {"read": 900, "write": 50}}},
-               "parts": [{"id": "r1", "type": "text", "text": "hi"}]}),
-        json!({"info": {"id": "u2", "role": "user", "time": {"created": 3}},
-               "parts": [{"id": "q2", "type": "text", "text": "again"}]}),
+        json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "hello"}),
+        json!({"id": "a1", "type": "assistant", "time": {"created": 2},
+               "tokens": {"input": 100, "output": 5, "cache": {"read": 900, "write": 50}},
+               "content": [{"type": "text", "text": "hi"}]}),
+        json!({"id": "u2", "type": "user", "time": {"created": 3}, "text": "again"}),
     ];
-    let mut entries = opencode1::entries(&messages, 1, &Known::default()).unwrap();
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
     number(0, &mut entries);
     let provider = Provider::default()
         .answer("compaction.setup", vec![json!({"answer": "ready"})])
@@ -890,20 +886,19 @@ async fn notices_carry_the_surface_counts_and_rides_do_not() {
 #[test]
 fn a_moved_session_reports_no_prompt_size_from_before_its_move() {
     let reply = |id: &str, input: u64| {
-        json!({"info": {"id": id, "role": "assistant", "time": {"created": 2}, "finish": "stop",
-                        "tokens": {"input": input, "output": 5, "cache": {"read": 0, "write": 0}}},
-               "parts": [{"id": format!("r-{id}"), "type": "text", "text": "hi"}]})
+        json!({"id": id, "type": "assistant", "time": {"created": 2},
+               "tokens": {"input": input, "output": 5, "cache": {"read": 0, "write": 0}},
+               "content": [{"type": "text", "text": "hi"}]})
     };
     let question = |id: &str| {
-        json!({"info": {"id": id, "role": "user", "time": {"created": 1}},
-               "parts": [{"id": format!("q-{id}"), "type": "text", "text": "hello"}]})
+        json!({"id": id, "type": "user", "time": {"created": 1}, "text": "hello"})
     };
     let moved = crate::neutral::views::Moved {
         through: "old".into(),
         checkpoint: 0,
     };
     let mut before_move = vec![question("u0"), reply("old", 635_507)];
-    let mut entries = opencode1::entries(&before_move, 1, &Known::default()).unwrap();
+    let mut entries = opencode2::entries(&before_move, 1, &Known::default()).unwrap();
     number(0, &mut entries);
     let conditions = serde_json::to_value(facts().conditions(&entries, Some(&moved))).unwrap();
     assert!(
@@ -911,7 +906,7 @@ fn a_moved_session_reports_no_prompt_size_from_before_its_move() {
         "{conditions}"
     );
     before_move.extend([question("u1"), reply("new", 1_000)]);
-    let mut entries = opencode1::entries(&before_move, 1, &Known::default()).unwrap();
+    let mut entries = opencode2::entries(&before_move, 1, &Known::default()).unwrap();
     number(0, &mut entries);
     let conditions = serde_json::to_value(facts().conditions(&entries, Some(&moved))).unwrap();
     assert_eq!(conditions["last_prompt_tokens"], 1_000, "{conditions}");

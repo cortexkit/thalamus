@@ -88,6 +88,28 @@ impl Drop for RecoveryPass<'_> {
     }
 }
 
+/// Whether `stored`, a file part of a user row in the host's history, is the file the
+/// runner sent as `sent` in that message. A host may re-encode an image before it stores
+/// the message (other bytes, perhaps another image type), so a sent image matches any
+/// image data URL in its place; every other file must be stored exactly as sent.
+fn file_part_matches(stored: &Value, sent: &Value, message_id: &str, native_id: &str) -> bool {
+    let ours = stored["type"] == "file"
+        && stored["messageID"] == message_id
+        && stored["sessionID"] == native_id;
+    let image = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|mime| mime.starts_with("image/"))
+    };
+    if image(&sent["mime"]) && image(&stored["mime"]) {
+        return ours
+            && stored["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("data:image/"));
+    }
+    ours && stored["mime"] == sent["mime"] && stored["url"] == sent["url"]
+}
+
 fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row], files: &[Value]) -> bool {
     let Some(ids) = &receipt.host_metadata else {
         return false;
@@ -104,12 +126,7 @@ fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row], files: &[V
             return false;
         };
         if !parts.iter().skip(1).zip(files).all(|(stored, file)| {
-            thalamus_harness_opencode::runner::file_part_matches(
-                stored,
-                file,
-                &ids.message_id.0,
-                native_id,
-            )
+            file_part_matches(stored, file, &ids.message_id.0, native_id)
         }) {
             return false;
         }

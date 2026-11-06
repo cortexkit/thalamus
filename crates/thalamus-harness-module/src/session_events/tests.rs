@@ -436,33 +436,6 @@ fn session_agent_comes_only_from_matching_authorized_session_scope() {
 }
 
 #[test]
-fn a_relaunch_without_a_route_names_the_agent_recorded_at_admission() {
-    use super::store::event_agent;
-    let mut authorized = stamp(Some("agent-a"), None);
-    authorized.scope_ref = scope().scope_ref;
-    authorized.scope_epoch = scope().epoch;
-    // A relaunch has no route stamp: the agent recorded at admission names the events.
-    assert_eq!(
-        event_agent(Some(&scope()), None, Some("agent-a")),
-        Some("agent-a".into())
-    );
-    // A route's stamp decides alone, even when it names no authorized agent.
-    assert_eq!(
-        event_agent(Some(&scope()), Some(&authorized), Some("agent-b")),
-        Some("agent-a".into())
-    );
-    assert_eq!(
-        event_agent(
-            Some(&scope()),
-            Some(&authorized.clone().with_owner_authorized(false)),
-            Some("agent-a")
-        ),
-        None
-    );
-    assert_eq!(event_agent(Some(&scope()), None, None), None);
-}
-
-#[test]
 fn events_get_is_management_only_and_tool_calls_are_refused() {
     let (_root, _store, publisher) = fixture();
     let n = notice();
@@ -515,8 +488,6 @@ fn events_get_is_management_only_and_tool_calls_are_refused() {
         .unwrap()
         .iter()
         .any(|op| op["name"] == "events_get" && op["kind"] == "query"));
-    let config: crate::opencode::Config = serde_json::from_value(json!({})).unwrap();
-    assert!(!config.session_events);
 }
 
 /// Compaction notices go to the provider on the session's own route
@@ -674,56 +645,6 @@ async fn publication_failure_reports_reason_codes_never_a_body() {
     assert!(!output.contains(&n.body), "a canonical body was logged");
     assert!(!output.contains(&n.session_ref), "session data was logged");
     assert!(!output.contains("agent-a"), "session agent was logged");
-}
-
-/// The OpenCode host driver reports every event as weak, so a turn end publishes only
-/// with the outcome the driver reconciled before ending the turn, which
-/// `host_observation` carries.
-#[tokio::test]
-async fn an_opencode_hosts_weak_turn_end_publishes_with_its_reconciled_outcome() {
-    let (_root, _store, publisher) = fixture();
-    let bus = FakeBus::default();
-    let binding = SessionBinding::new(
-        crate::MODULE_ID,
-        HarnessIdentity::Opencode,
-        "ses_turns",
-        None,
-    );
-    for (sequence, kind) in [
-        AdapterEventKind::TurnStarted {
-            turn_id: TurnId("turn".into()),
-        },
-        AdapterEventKind::TurnEnded {
-            turn_id: TurnId("turn".into()),
-            outcome: TurnOutcome::Succeeded,
-        },
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let event = AdapterEvent {
-            session: SessionId("opencode-module-session".into()),
-            sequence: sequence as u64 + 1,
-            quality: Quality::Weak,
-            source: FactSource::Heuristic,
-            kind,
-        };
-        publisher.observe(
-            binding.as_ref(),
-            None,
-            None,
-            &event,
-            &super::host_observation(&event, 1_000),
-        );
-        publisher.flush_one(&bus).await;
-    }
-    let records = bus.records.lock().unwrap();
-    let names: Vec<String> = records.iter().map(|record| format!("{record:?}")).collect();
-    assert_eq!(records.len(), 2, "{names:?}");
-    assert!(
-        names.iter().any(|record| record.contains("turn_ended")),
-        "{names:?}"
-    );
 }
 
 #[tokio::test]

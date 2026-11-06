@@ -8,7 +8,7 @@ The model is OpenAI-compatible and scripted by markers in the conversation:
 TOKEN_PROBE asks for one shell call that prints the tool's environment and tries to read the
 bridge token descriptor; SLEEP_TOOL asks for one long-running shell call. Anything else, or any
 request that already carries a tool result, is answered with PROBE_DONE. argv[1] names the
-shell tool: `bash` on OpenCode 1.x, `shell` on 2.x.
+shell tool (`shell` on OpenCode 2).
 
 The bridge answers the module routes the plugin calls (admit, hook, observe) with allow, and
 records for each call whether its bearer token matched. GET on either port returns its record.

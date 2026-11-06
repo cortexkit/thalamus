@@ -213,7 +213,7 @@ async fn pi_bad_timestamp_is_refused_as_transcript_unreadable() {
     use crate::runner::{host, store, Runner};
     use std::{collections::BTreeMap, sync::Arc};
 
-    let f = crate::runner::tests::fixture();
+    let f = crate::runner::stand_in::fixture();
     let runner = Runner::with_hosts(
         f.store.clone(),
         crate::high_water::test_handle(&f.store),
@@ -222,7 +222,7 @@ async fn pi_bad_timestamp_is_refused_as_transcript_unreadable() {
         None,
     )
     .unwrap();
-    let mut binding = crate::runner::tests::owner();
+    let mut binding = crate::runner::stand_in::owner();
     binding.identity.harness = "pi".into();
     let request = json!({"method":"session.send", "params":{"prompt":"hello", "send_id":"first",
         "model":{"provider":"anthropic", "model":"claude-opus-5"}}})

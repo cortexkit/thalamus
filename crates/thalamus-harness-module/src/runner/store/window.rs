@@ -262,7 +262,6 @@ impl Tx<'_> {
         }
         for (position, (mid, entry, input)) in messages.iter().enumerate() {
             let mid = mid.as_str();
-            let value = entry.value;
             if crash_edits.iter().any(|edit| edit.mid == mid) {
                 for part in entry.native_parts.iter().flatten() {
                     self.tx.execute("UPDATE harness_runner_crash_edit SET native_position=CASE WHEN content_digest IS NULL OR content_digest=?5 THEN ?4 ELSE NULL END WHERE session_ref=?1 AND native_mid=?2 AND part_key=?3", params![self.session_ref,mid,part.id,part.wire,part.digest])?;
@@ -305,23 +304,6 @@ impl Tx<'_> {
                 self.tx.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,?3) ON CONFLICT(session_ref,lineage) DO UPDATE SET first_ordinal=excluded.first_ordinal", params![self.session_ref,lineage,next])?;
             }
             self.insert_entry(session, entry, input.entry, &crash_edits)?;
-            if let (Some(hints), Some(run_id)) = (&self.step_hints, input.entry.run_id) {
-                let cancelled = self
-                    .run_state::<super::super::RunRecord>(run_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|run| run.cancel_requested);
-                if let Some(hint) = super::super::step_events::notice(
-                    session,
-                    value,
-                    run_id,
-                    next,
-                    input.entry.written_at,
-                    cancelled,
-                ) {
-                    hints.borrow_mut().push(hint);
-                }
-            }
             before.remove(&position);
             unfinished.remove(&position);
             self.forget_pending_native(mid)?;
@@ -576,7 +558,7 @@ mod tests {
             entries::{EntryInput, SourceCheckpoint},
             Store,
         },
-        tests::{fixture, owner, Fixture},
+        stand_in::{fixture, owner, Fixture},
     };
     use serde_json::{json, Value};
 

@@ -27,7 +27,7 @@ fn before_resume() -> String {
 
 struct Rig {
     _dir: tempfile::TempDir,
-    _f: tests::Fixture,
+    _f: stand_in::Fixture,
     runner: Arc<Runner>,
     host: Arc<crate::claude_code::host::ClaudeCodeHost>,
     binding: Binding,
@@ -43,8 +43,8 @@ impl Rig {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
-        let f = tests::fixture();
-        let owner = tests::owner();
+        let f = stand_in::fixture();
+        let owner = stand_in::owner();
         f.call(
             &owner,
             "session.send",
@@ -446,7 +446,7 @@ async fn a_run_ends_as_the_host_reports_its_turn_ended() {
     .unwrap();
     let project = dir.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
-    let mut binding = tests::owner();
+    let mut binding = stand_in::owner();
     binding.identity =
         subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, "reporting-session");
     binding.set_folder(&project);

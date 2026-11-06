@@ -749,7 +749,7 @@ fn reader_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 /// restart).
 fn shared_client(
     server: &str,
-    endpoint: thalamus_harness_opencode::runner::ServerEndpoint,
+    endpoint: thalamus_harness_opencode::http::ServerEndpoint,
 ) -> Result<Arc<thalamus_harness_opencode::v2::Client>, String> {
     type Shared = HashMap<String, (String, Arc<thalamus_harness_opencode::v2::Client>)>;
     static CLIENTS: OnceLock<Mutex<Shared>> = OnceLock::new();
@@ -928,7 +928,7 @@ mod tests {
         let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let port = counting_server(accepted.clone()).await;
         let client = thalamus_harness_opencode::v2::Client::new(
-            thalamus_harness_opencode::runner::ServerEndpoint {
+            thalamus_harness_opencode::http::ServerEndpoint {
                 base_url: format!("http://127.0.0.1:{port}/"),
                 password: "secret".into(),
             },
@@ -949,7 +949,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let port = runtime.block_on(counting_server(accepted.clone()));
-        let endpoint = || thalamus_harness_opencode::runner::ServerEndpoint {
+        let endpoint = || thalamus_harness_opencode::http::ServerEndpoint {
             base_url: format!("http://127.0.0.1:{port}/"),
             password: "secret".into(),
         };

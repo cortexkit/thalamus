@@ -1,15 +1,17 @@
-//! The v3 shim route of a runner-managed OpenCode session: the plugin asks it for the
-//! session's composed system text (`/bridge/v3/shim/system`). Model steps go through the
-//! window routes of the v4 shim (`shim_v4.rs`).
+//! The edits a view applies to a session's stored messages, and the namespace of an earlier
+//! shim's step journal.
 //!
 //! The `harness_shim` namespace is the journal of an earlier step protocol. Nothing
 //! writes it any more; it is still migrated so retention erases the rows older builds
 //! wrote, and so a rollback to such a build still opens the store.
-use super::*;
+use crate::Error;
 use cortexkit_store::{Migration, SqliteStore};
+#[cfg(test)]
+use std::sync::Arc;
 #[cfg(test)]
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const NAMESPACE: &str = "harness_shim";
 pub const MIGRATION_VERSION: u32 = 1;
@@ -17,9 +19,6 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("shim/schema.sql"),
 }];
-/// Shim requests and replies carry this `protocol_version`, separate from the v2 bridge.
-pub const PROTOCOL_VERSION: u64 = 3;
-pub const SYSTEM: &str = "/bridge/v3/shim/system";
 
 /// Which string of a part a text edit changes: a text or reasoning part's `text`, or a
 /// tool part's result text: `state.output`, or for a failed call the string OpenCode
@@ -89,26 +88,6 @@ pub enum Edit {
 pub enum InsertPosition {
     Before,
     After,
-}
-
-/// A view: its version and its edits.
-pub type View = (u64, Arc<Vec<Edit>>);
-
-/// The model-step boundary of a runner-managed session: the runner applies the newest
-/// acceptable view, may hold the step at the context ceiling, and returns the edits the
-/// shim applies. An `Err` names why the step must not be sent.
-#[async_trait::async_trait]
-pub trait StepHook: Send + Sync {
-    /// Whether the hook is the runner's own, which enforces the session's run limits
-    /// (the output cap and the step limit). A hook that keeps the default doesn't, so a
-    /// session with limits must not run on it.
-    fn enforces_run_limits(&self) -> bool {
-        false
-    }
-    /// The only model-input wait: a context-ceiling hold.
-    async fn hold(&self, session_ref: &str) -> Result<View, &'static str>;
-    /// The model's context window and output limit, as OpenCode's system hook saw them.
-    fn limits(&self, session_ref: &str, window: Option<u64>, output: Option<u64>);
 }
 
 /// The newest acknowledged message of a session. `seq` is 0 and the identity fields
@@ -248,147 +227,6 @@ impl Journal {
         })?;
         Ok(committed)
     }
-}
-
-/// The shim's share of the bridge: the store the system text is composed from, and the
-/// runner's step hook.
-pub(crate) struct Shim {
-    store: Option<Arc<SqliteStore>>,
-    steps: std::sync::RwLock<Option<Arc<dyn StepHook>>>,
-    system_store: Mutex<Option<crate::runner::store::Store>>,
-}
-
-impl Shim {
-    #[cfg(test)]
-    pub(crate) fn reopen_system_store(&self) {
-        *self.system_store.lock().unwrap() = None;
-    }
-    pub(crate) fn new(store: Option<Arc<SqliteStore>>) -> Self {
-        Self {
-            store,
-            steps: std::sync::RwLock::new(None),
-            system_store: Mutex::new(None),
-        }
-    }
-
-    pub(crate) fn set_steps(&self, steps: Arc<dyn StepHook>) {
-        *self.steps.write().expect("shim steps") = Some(steps);
-    }
-
-    fn steps(&self) -> Option<Arc<dyn StepHook>> {
-        self.steps.read().expect("shim steps").clone()
-    }
-
-    /// Whether model steps go through a hook that enforces the runner's run limits.
-    pub(crate) fn enforces_run_limits(&self) -> bool {
-        self.steps()
-            .is_some_and(|steps| steps.enforces_run_limits())
-    }
-
-    fn compose_system(
-        &self,
-        session_ref: &str,
-        session: &str,
-        model: &str,
-        host: &str,
-    ) -> Result<String, Error> {
-        let mut store = self
-            .system_store
-            .lock()
-            .map_err(|_| "system store poisoned")?;
-        if store.is_none() {
-            *store = Some(crate::runner::store::Store::open(
-                self.store.clone().ok_or("system store unavailable")?,
-            )?);
-        }
-        store.as_ref().expect("opened system store").compose_system(
-            session_ref,
-            session,
-            model,
-            host,
-        )
-    }
-}
-
-pub(super) async fn exchange(
-    shim: &Arc<Shim>,
-    launch: &Mutex<LaunchState>,
-    path: &str,
-    value: Value,
-) -> Response<Full<Bytes>> {
-    let invalid = || response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
-    if value["protocol_version"] != PROTOCOL_VERSION
-        || !uuid(&value["request_id"])
-        || !valid_id(&value["session_id"])
-    {
-        return invalid();
-    }
-    let session = value["session_id"]
-        .as_str()
-        .expect("validated session")
-        .to_owned();
-    let (session_ref, session_paths) = {
-        let Ok(launch) = launch.lock() else {
-            return response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error":"unavailable"}),
-            );
-        };
-        if !launch.active
-            || !launch.recorded
-            || !launch.runner_managed
-            || launch.session.as_deref() != Some(&session)
-        {
-            return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
-        }
-        (
-            launch.runner_session_ref.clone(),
-            launch.session_paths.clone(),
-        )
-    };
-    let unavailable = || {
-        response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"error":"shim_unavailable"}),
-        )
-    };
-    if path == SYSTEM {
-        let (Some(session_ref), Some(model), Some(host)) = (
-            session_ref,
-            value["model"].as_str(),
-            value["host_system"].as_str(),
-        ) else {
-            return invalid();
-        };
-        if model.is_empty() || host.is_empty() {
-            return invalid();
-        }
-        if let Some(steps) = shim.steps() {
-            let limit = |name: &str| value["limits"][name].as_u64().filter(|n| *n > 0);
-            steps.limits(&session_ref, limit("context"), limit("output"));
-        }
-        let model = model.to_owned();
-        // OpenCode's text names the host's private session folder; the model is given the
-        // plan's root instead, before the text can be frozen, so every later request
-        // replays the same bytes.
-        let host = match &session_paths {
-            Some(paths) => paths.rewrite(host),
-            None => host.to_owned(),
-        };
-        let shim = shim.clone();
-        let composed = tokio::task::spawn_blocking(move || {
-            shim.compose_system(&session_ref, &session, &model, &host)
-        })
-        .await;
-        return match composed {
-            Ok(Ok(system)) => response(
-                StatusCode::OK,
-                json!({"protocol_version":PROTOCOL_VERSION,"request_id":value["request_id"],"system":system}),
-            ),
-            _ => unavailable(),
-        };
-    }
-    response(StatusCode::NOT_FOUND, json!({"error":"unknown_route"}))
 }
 
 #[cfg(test)]

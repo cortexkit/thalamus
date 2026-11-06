@@ -1,12 +1,7 @@
 //! Asynchronous window transport. The ingest owner supplies all durable state;
 //! this layer owns only disposable, bounded chunk staging files.
-pub use super::tool_gate::Lifetime;
-use super::{response, tool_gate, uuid, valid_id, LaunchState};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use bytes::Bytes;
-use http_body_util::Full;
-use hyper::{Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -213,6 +208,46 @@ async fn within_wait<T: Send + 'static>(
         Err(_) if gate.abandon() => Err(STORE_BUSY),
         Err(_) => task.await.map_err(|_| "shim_unavailable")?,
     }
+}
+
+/// The lifetime facts of a runner session record, read without its transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lifetime {
+    pub retired: bool,
+    pub ended: bool,
+    pub parked: bool,
+    /// The native session the record's host is bound to.
+    pub native: Option<String>,
+    /// Tools the host still registers but the owner's pending plan no longer offers,
+    /// after restarting the host on that plan failed: each call is refused until the
+    /// change applies.
+    pub withheld: Vec<String>,
+    /// Tools a pending `notes_until_rebuild` change removes: requests still offer them
+    /// until the change applies, and each call is refused with the contract's removal
+    /// sentence meanwhile.
+    pub removed: Vec<String>,
+}
+
+
+/// A message or session id as the transport takes it: non-blank and bounded.
+fn valid_id(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty() && s.len() <= 512)
+}
+
+/// A request or upload id: a UUID in its hyphenated form.
+fn uuid(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        s.len() == 36
+            && s.bytes().enumerate().all(|(i, b)| {
+                if [8, 13, 18, 23].contains(&i) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+    })
 }
 
 mod drain;
@@ -455,9 +490,6 @@ pub struct Transport {
     activity: drain::Activity,
 }
 impl Transport {
-    pub(super) async fn drain(&self) {
-        self.activity.drain().await;
-    }
     pub fn set_ingest(&self, ingest: Arc<dyn WindowIngest>) {
         *self.ingest.write().expect("window ingest lock") = Some(ingest);
     }
@@ -812,112 +844,6 @@ impl Transport {
     }
 }
 
-pub(super) async fn exchange(
-    transport: &Arc<Transport>,
-    launch: &Mutex<LaunchState>,
-    path: &str,
-    value: Value,
-) -> Response<Full<Bytes>> {
-    if value["protocol_version"] != PROTOCOL_VERSION
-        || !uuid(&value["request_id"])
-        || !valid_id(&value["session_id"])
-    {
-        return response(StatusCode::BAD_REQUEST, json!({"error":"invalid_request"}));
-    }
-    let (session_ref, revoked) = {
-        let Ok(launch) = launch.lock() else {
-            return response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error":"shim_unavailable"}),
-            );
-        };
-        if !launch.active
-            || !launch.recorded
-            || !launch.runner_managed
-            || launch.session.as_deref() != value["session_id"].as_str()
-        {
-            return response(StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
-        }
-        let Some(session) = launch.runner_session_ref.clone() else {
-            return response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error":"shim_unavailable"}),
-            );
-        };
-        (session, launch.gate.changed())
-    };
-    // A revocation answers a pending watch at once, as an unchanged-state reply whose
-    // tool gate record carries the denial, instead of after the long poll's timeout.
-    let revocation = revoked.notified();
-    tokio::pin!(revocation);
-    revocation.as_mut().enable();
-    let woken = path == WATCH && launch.lock().map_or(true, |state| !state.active);
-    let serve = async {
-        if path != WATCH {
-            return transport.request(&session_ref, path, value.clone()).await;
-        }
-        if woken {
-            return Ok(json!({"seq": value["after_seq"]}));
-        }
-        tokio::select! {
-            biased;
-            _ = revocation.as_mut() => Ok(json!({"seq": value["after_seq"]})),
-            result = transport.request(&session_ref, path, value.clone()) => result,
-        }
-    };
-    #[cfg(test)]
-    let result = if path == BATCH {
-        crate::step_cost::record_batch(value.to_string().len(), serve, |reply| {
-            (
-                200,
-                reply.as_ref().map_or(0, |v| v.to_string().len() as u64),
-            )
-        })
-        .await
-    } else {
-        serve.await
-    };
-    #[cfg(not(test))]
-    let result = serve.await;
-    let mut reply = match result {
-        Ok(value) => value,
-        Err(reason) => {
-            // The plugin retries most refusals quietly, so this is the one place a
-            // stalled session shows which request the module keeps refusing, and why.
-            tracing::info!(target: "thalamus-harness.window", session = %session_ref, path,
-                refusal = reason, "bridge request refused");
-            json!({"accepted":false,"reason":reason})
-        }
-    };
-    // Every successful open and watch reply carries the full tool gate record, built
-    // after the reply's state was read, so the plugin always holds the newest facts.
-    if matches!(path, OPEN | WATCH) && reply.get("accepted") != Some(&json!(false)) {
-        let native = value["session_id"].as_str().expect("validated session");
-        reply["tool_gate"] = tool_gate::record(launch, native, || transport.lifetime(&session_ref));
-    }
-    // The private host's catalog is sealed by the admitted plan. Project MCP
-    // servers cannot add tools here, so control pushes describe the whole surface.
-    if let Some(system_digest) = reply
-        .as_object_mut()
-        .and_then(|r| r.remove("system_digest"))
-    {
-        let tools = launch
-            .lock()
-            .ok()
-            .and_then(|s| s.native_tools.as_ref().map(|lane| lane.catalog()))
-            .and_then(|c| c["tools"].as_array().cloned())
-            .unwrap_or_default();
-        let tools: Vec<_> = tools
-            .into_iter()
-            .map(|t| json!({"name":t["name"],"input_schema":t["input_schema"]}))
-            .collect();
-        reply["surface"] = json!({"system_digest":system_digest,"tools":tools});
-    }
-    reply["protocol_version"] = json!(PROTOCOL_VERSION);
-    reply["request_id"] = value["request_id"].clone();
-    response(StatusCode::OK, reply)
-}
-
 // Decode only the small, authenticated watch query. Invalid escapes, duplicate
 // fields and overflowing sequence numbers fail closed instead of changing cursors.
 pub(crate) fn watch_query(query: &str) -> Value {
@@ -1119,56 +1045,6 @@ mod tests {
         let fake = Arc::new(Fake::default());
         transport.set_ingest(fake.clone());
         (transport, fake)
-    }
-
-    #[tokio::test]
-    async fn drain_refuses_new_requests_and_waits_for_an_admitted_ingest() {
-        use std::{future::Future, task::Poll};
-        let (transport, fake) = fixture();
-        fake.hold_open.store(true, Ordering::SeqCst);
-        let request = {
-            let transport = transport.clone();
-            tokio::spawn(async move { transport.request("session", OPEN, json!({})).await })
-        };
-        fake.opening.notified().await;
-        let draining = transport.drain();
-        tokio::pin!(draining);
-        std::future::poll_fn(|cx| {
-            assert!(
-                draining.as_mut().poll(cx).is_pending(),
-                "drain skipped an admitted ingest"
-            );
-            Poll::Ready(())
-        })
-        .await;
-        assert_eq!(
-            transport.request("session", OPEN, json!({})).await,
-            Err("shim_unavailable")
-        );
-        assert_eq!(
-            fake.opens.load(Ordering::SeqCst),
-            1,
-            "a new request reached ingest after the drain"
-        );
-        fake.release_open.notify_one();
-        assert_eq!(request.await.unwrap().unwrap()["lineage"], "lineage");
-        draining.await;
-        transport.drain().await;
-    }
-
-    #[tokio::test]
-    async fn drain_wakes_idle_watches_without_waiting_for_the_long_poll_timeout() {
-        use std::{future::Future, task::Poll};
-        let (transport, _) = fixture();
-        let request = transport.request("session", WATCH, json!({"after_seq":0}));
-        tokio::pin!(request);
-        std::future::poll_fn(|cx| {
-            assert!(request.as_mut().poll(cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        let (reply, ()) = tokio::join!(request, transport.drain());
-        assert_eq!(reply, Err("shim_unavailable"));
     }
     fn chunk(
         id: &str,

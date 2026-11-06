@@ -52,16 +52,6 @@ impl FakeAft {
         })
     }
 }
-pub(crate) fn catalog(budget_ms: u64) -> Value {
-    let tools: Vec<_> = ["read", "edit", "write", "bash", "apply_patch", "outline"].into_iter().map(|name| {
-        let props = if name == "bash" { json!({"command":{"type":"string"},"description":{"type":"string"}}) } else { json!({"filePath":{"type":"string"}}) };
-        let tag = match name { "read" => "code.read/v1", "edit" | "write" | "apply_patch" => "code.edit/v1", "bash" => "shell.exec/v1", _ => "code.outline/v1" };
-        json!({"name":name,"description":format!("AFT OWNER {name}"),"semantics":1,"schema_digest":"a".repeat(64),"capabilities":[tag],
-            "input_schema":{"type":"object","properties":props,"additionalProperties":false},
-            "reply":{"max_ms":budget_ms}})
-    }).collect();
-    json!({"generation":"fake-aft","catalog_digest":"fake-aft","tools":tools})
-}
 #[async_trait]
 impl Provider for FakeAft {
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
@@ -201,6 +191,16 @@ impl Provider for FakeAft {
         });
         Ok(subc_route::start(stream, 7, 1))
     }
+}
+pub(crate) fn catalog(budget_ms: u64) -> Value {
+    let tools: Vec<_> = ["read", "edit", "write", "bash", "apply_patch", "outline"].into_iter().map(|name| {
+        let props = if name == "bash" { json!({"command":{"type":"string"},"description":{"type":"string"}}) } else { json!({"filePath":{"type":"string"}}) };
+        let tag = match name { "read" => "code.read/v1", "edit" | "write" | "apply_patch" => "code.edit/v1", "bash" => "shell.exec/v1", _ => "code.outline/v1" };
+        json!({"name":name,"description":format!("AFT OWNER {name}"),"semantics":1,"schema_digest":"a".repeat(64),"capabilities":[tag],
+            "input_schema":{"type":"object","properties":props,"additionalProperties":false},
+            "reply":{"max_ms":budget_ms}})
+    }).collect();
+    json!({"generation":"fake-aft","catalog_digest":"fake-aft","tools":tools})
 }
 
 pub(crate) fn scope() -> crate::management::SessionScope {
@@ -461,168 +461,6 @@ fn daemon_catalog_selects_only_declared_tool_provider_roles() {
     .unwrap();
     assert_eq!(modules, ["aft", "repository"]);
     assert!(subc_route::provider_modules(&json!({"modules":[{"module_id":"broken"}]})).is_err());
-}
-
-#[tokio::test(start_paused = true)]
-async fn native_execution_uses_the_exact_owner_deadline() {
-    use std::task::Poll;
-    use thalamus_harness_opencode::runner as host_runner;
-
-    struct PendingOwner(Arc<tokio::sync::Notify>);
-    #[async_trait]
-    impl Route for PendingOwner {
-        async fn request(&self, body: Value, budget: Duration) -> Result<Value, Outcome> {
-            if body["name"] == "tool.catalog" {
-                return Ok(catalog(25));
-            }
-            assert_eq!(body["name"], "bash");
-            assert_eq!(body["call_key"], "prt_deadline");
-            assert_eq!(body["tool_call_id"], "call_deadline");
-            assert_eq!(body["schema_pin"], format!("tp1:bash:{}:1", "a".repeat(64)));
-            assert_eq!(budget, Duration::from_millis(25));
-            self.0.notify_one();
-            std::future::pending().await
-        }
-        async fn close(&self) {}
-    }
-    #[async_trait]
-    impl Provider for PendingOwner {
-        async fn modules(&self) -> Result<Vec<String>, Outcome> {
-            Ok(vec!["aft".into()])
-        }
-        async fn open(
-            &self,
-            _: &str,
-            _: Option<&subc_protocol::BindIdentity>,
-            _: Option<&crate::management::SessionScope>,
-        ) -> Result<OpenedRoute, Outcome> {
-            Ok(OpenedRoute {
-                route: Arc::new(Self(self.0.clone())),
-                pushes: mpsc::channel(1).1,
-            })
-        }
-    }
-
-    // No host is contacted: this owner never pushes a notice to the runner.
-    struct UnusedHost;
-    #[async_trait]
-    impl host_runner::Currentness for UnusedHost {
-        async fn still_current(
-            &self,
-            _: &DeliveryId,
-            _: &SessionId,
-            _: DeliveryClass,
-        ) -> Result<bool, host_runner::CurrentnessError> {
-            panic!("a pending owner call must not consult host currentness")
-        }
-    }
-    impl host_runner::Clock for UnusedHost {
-        fn now(&self) -> Timestamp {
-            Timestamp(0)
-        }
-    }
-    fn host<T>(value: T) -> Capability<T> {
-        Capability::Host { value }
-    }
-    let facts = HostFacts {
-        scope: ScopeFacts {
-            scope: ScopeId("scope".into()),
-            authority_owner: "reserved:prefrontal-core".into(),
-            owner_authorized: true,
-            kind: ScopeKind::Head {
-                agent_id: "agent".into(),
-            },
-        },
-        capabilities: Capabilities {
-            runner: host(true),
-            bridge: host(true),
-            steer: host(None),
-            steer_interrupts_tools: host(false),
-            queue: host(None),
-            start_turn_idle: host(true),
-            interrupt: host(true),
-            transcript_pages: host(false),
-            turn_end_quality: host(Quality::Weak),
-            hooks: host(vec![]),
-            tools: host(ToolEntry::Native),
-            replaces_builtins: host(Default::default()),
-            tool_loading: host(ToolLoading {
-                can_defer_definitions: false,
-                module_tools: AlwaysLoaded::Native,
-                mid_session_changes: false,
-            }),
-            system_notice: host(SystemNoticeMode::Unsupported),
-            ui_notice: host(false),
-            wire_only: host(vec![]),
-            emulated_history: host(EmulatedHistory::NoPersistence),
-        },
-    };
-    let (_root, ledger) = freeze_ledger();
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let lane = Lane::freeze(
-        Arc::new(PendingOwner(entered.clone())),
-        ledger.clone(),
-        scope(),
-        &selections(),
-        None,
-    )
-    .await
-    .unwrap();
-    let runner = host_runner::Runner::new(
-        host_runner::ServerEndpoint {
-            base_url: "http://127.0.0.1:1/".into(),
-            password: "unused".into(),
-        },
-        ledger,
-        Arc::new(UnusedHost),
-        Arc::new(UnusedHost),
-        facts,
-        host_runner::RunnerOptions {
-            maintenance_interval: None,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let session = SessionHandle {
-        id: SessionId("deadline".into()),
-        native_id: NativeSessionId("native".into()),
-        host: HostHandle {
-            id: HostId("host".into()),
-            harness: HarnessIdentity::Opencode,
-        },
-    };
-    let recorded = std::sync::Mutex::new(None);
-    let record = |module: &str, pin: &str| {
-        *recorded.lock().unwrap() = Some((module.to_owned(), pin.to_owned()));
-        Ok(())
-    };
-    let execution = lane.execute_identified(
-        runner,
-        session,
-        "bash",
-        CallIdentity {
-            tool_call_id: "call_deadline",
-            call_key: "prt_deadline",
-            record: Some(&record),
-        },
-        json!({"command":"hold","wait":true}),
-    );
-    tokio::pin!(execution);
-    assert!(futures_util::poll!(&mut execution).is_pending());
-    let notified = entered.notified();
-    tokio::pin!(notified);
-    assert_eq!(futures_util::poll!(&mut notified), Poll::Ready(()));
-    assert_eq!(
-        *recorded.lock().unwrap(),
-        Some(("aft".into(), format!("tp1:bash:{}:1", "a".repeat(64))))
-    );
-    tokio::time::advance(Duration::from_millis(24)).await;
-    assert!(futures_util::poll!(&mut execution).is_pending());
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert_eq!(
-        futures_util::poll!(&mut execution),
-        Poll::Ready(Outcome::DeadlineExceeded)
-    );
 }
 
 #[tokio::test]

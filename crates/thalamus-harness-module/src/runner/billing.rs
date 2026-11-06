@@ -97,6 +97,18 @@ impl Document {
 /// Where the shared OpenCode 2 server keeps its store, under the module root.
 const SHARED_STORE: &str = "opencode2-server/data/opencode";
 
+/// The folder the published roots file lives in, created owner-only on first use.
+fn sessions_directory(root: &Path) -> std::io::Result<PathBuf> {
+    let directory = root.join("opencode-sessions");
+    std::fs::create_dir_all(&directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(directory)
+}
+
 pub(crate) struct Billing {
     module_root: PathBuf,
     directory: PathBuf,
@@ -107,7 +119,7 @@ pub(crate) struct Billing {
 
 impl Billing {
     fn open(module_root: &Path, transport: Option<Arc<dyn Transport>>) -> Result<Self, Error> {
-        let directory = crate::opencode::worker_directory(module_root)?;
+        let directory = sessions_directory(module_root)?;
         let directory = directory.canonicalize()?;
         let document = match std::fs::read(directory.join("roots.json")) {
             Ok(bytes) => serde_json::from_slice::<Document>(&bytes)?,

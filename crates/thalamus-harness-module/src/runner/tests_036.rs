@@ -61,28 +61,3 @@ fn undeclared_lists_preserve_the_original_delivery_and_skip_undeclared_members()
         [Mode::ToolResult, Mode::Steer, Mode::IdleStart]
     );
 }
-
-#[tokio::test]
-async fn turn_system_only_is_refused_without_writes_and_mixed_lists_fall_through() {
-    let f = fixture();
-    let mut unsupported = send("system only", "unsupported");
-    unsupported["delivery"] = json!(["turn_system"]);
-    let refusal = f
-        .call(&owner(), "session.send", unsupported)
-        .await
-        .unwrap_err();
-    assert_eq!(refusal.code, "delivery_unsupported");
-    assert_eq!(refusal.detail, Some(json!({"delivery":["turn_system"]})));
-    assert_eq!(f.sessions_written(), 0);
-    assert!(f.host.launches.lock().unwrap().is_empty());
-
-    let mut mixed = send("mixed", "mixed");
-    mixed["delivery"] = json!(["turn_system", "tool_result", "steer", "idle_start"]);
-    let reply = f.call(&owner(), "session.send", mixed).await.unwrap();
-    assert_eq!(reply["state"], "active");
-    assert_eq!(reply["delivered"]["as"], "turn");
-    let page = f.call(&owner(), "session.read", json!({})).await.unwrap();
-    assert_eq!(page["messages"][0]["delivered_as"]["mode"], "idle_start");
-    assert_eq!(page["messages"][0]["role"], "user");
-    assert!(!page.to_string().contains("system only"));
-}

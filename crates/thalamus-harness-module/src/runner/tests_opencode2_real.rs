@@ -69,7 +69,7 @@ impl Rig {
     async fn start_hosting(
         label: &str,
         mc: Option<Arc<super::test_providers::Mc>>,
-        hosts: crate::opencode::Hosts,
+        hosts: crate::opencode2::Hosts,
     ) -> Self {
         Self::start_full(label, mc, hosts, false).await
     }
@@ -85,7 +85,7 @@ impl Rig {
     async fn start_full(
         label: &str,
         mc: Option<Arc<super::test_providers::Mc>>,
-        hosts: crate::opencode::Hosts,
+        hosts: crate::opencode2::Hosts,
         claude: bool,
     ) -> Self {
         // The module's warnings, such as a failed read of the session, print with the
@@ -6840,7 +6840,8 @@ async fn real_opencode2_streamed_text_starts_no_pass() {
 #[tokio::test]
 async fn a_stuck_session_ends_its_turn_as_a_runner_error() {
     use crate::opencode2::driver::{hold_up_run, release_run, STUCK_REASON};
-    let f = super::tests::fixture();
+    use super::stand_in::owner;
+    let f = super::stand_in::fixture();
     let key = owner().session_ref().unwrap();
     let send = |text: &str, id: &str| json!({"prompt": text, "send_id": id, "model": {"provider": "anthropic", "model": "claude-opus-5"}});
     let reply = f
@@ -6855,14 +6856,7 @@ async fn a_stuck_session_ends_its_turn_as_a_runner_error() {
         (run_id.as_str(), STUCK_REASON)
     );
     // The host stops the turn without writing an answer.
-    let native = f.host.only();
-    f.host
-        .sessions
-        .lock()
-        .unwrap()
-        .get_mut(&native)
-        .unwrap()
-        .busy = false;
+    f.host.stop_turn(&f.host.only());
     let status = f
         .call(&owner(), "run.status", json!({"run_id": run_id}))
         .await
@@ -6900,7 +6894,8 @@ async fn a_stuck_session_ends_its_turn_as_a_runner_error() {
 async fn store_contention_never_ends_a_running_turn() {
     use crate::bridge::shim_v4::{with_store_wait_for_test, Batch, WindowIngest, STORE_BUSY};
     use crate::opencode2::driver::TestDriver;
-    let f = super::tests::fixture();
+    use super::stand_in::owner;
+    let f = super::stand_in::fixture();
     let key = owner().session_ref().unwrap();
     let reply = f
         .call(
@@ -6959,7 +6954,7 @@ async fn store_contention_never_ends_a_running_turn() {
     let held_up = f.runner.step_refusal(&key);
     assert_eq!(status().await["state"], "active");
     // The host answers the turn while the driver still can't hand anything over.
-    f.host.answer(&f.host.only(), "the answer", None);
+    f.host.answer(&f.host.only(), "the answer");
     let ended = status().await;
     assert_eq!(
         (held_up, ended["state"].clone()),
@@ -6986,7 +6981,7 @@ async fn store_contention_never_ends_a_running_turn() {
 async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request() {
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let folder = crate::tests::scratch::scratch("real-opencode2-turn-notes-auth");
-    let hosts = crate::opencode::Hosts {
+    let hosts = crate::opencode2::Hosts {
         plugins: vec![repo.join("tests/fixtures/turn-notes-auth-opencode2")],
         env: std::collections::BTreeMap::from([(
             "THALAMUS_TEST_TURN_NOTES".to_owned(),

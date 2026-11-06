@@ -1,15 +1,9 @@
 //! What the runner needs to know about stored OpenCode 1 messages: which are message
 //! rows the contract counts, which are compaction markers, and which are sends the
-//! runner delivered with a tool result.
+//! runner delivered with a tool result. No live host stores this form any more; the
+//! descriptor fallback (`runner::media::describe`) still decodes with the OpenCode 1
+//! codec, and shared readers still test rows for it, which other hosts' rows never match.
 use serde_json::Value;
-
-/// A message OpenCode will not change in a way the model sees: a user message, or an
-/// assistant message whose step has finished.
-pub fn finished(message: &Value) -> bool {
-    message["info"]["role"] == "user"
-        || (message["info"]["role"] == "assistant"
-            && message["info"]["time"]["completed"].is_number())
-}
 
 /// Which of a session's stored OpenCode 1 messages, in host order, are entries the
 /// runner counts and serves (W4.2 in `cortexkit-role-compaction`'s contract): every
@@ -81,83 +75,6 @@ pub const DELIVERED_SEND: &str = "thalamus_delivery";
 /// result (see [`DELIVERED_SEND`]) rather than a host message.
 pub fn delivered_send(message: &Value) -> bool {
     message["info"][DELIVERED_SEND].is_object()
-}
-
-/// Store messages in OpenCode 1.x's own tables the way its projector does: each
-/// message row's `data` is the message without `id` and `sessionID`, and each part
-/// row's `data` the part without `id`, `messageID` and `sessionID`. One transaction,
-/// so OpenCode never reads the compaction message without its summary.
-pub fn store_messages(database: &std::path::Path, messages: &[Value]) -> Result<(), crate::Error> {
-    let mut conn = rusqlite::Connection::open(database)?;
-    conn.busy_timeout(std::time::Duration::from_millis(1500))?;
-    let tx = conn.transaction()?;
-    for message in messages {
-        let info = &message["info"];
-        let mut data = info.clone();
-        let object = data.as_object_mut().ok_or("marker_message")?;
-        let id = object.remove("id").ok_or("marker_message")?;
-        let session = object.remove("sessionID").ok_or("marker_message")?;
-        let created = info["time"]["created"].as_u64().ok_or("marker_message")?;
-        tx.execute(
-            "INSERT OR IGNORE INTO message (id, session_id, time_created, time_updated, data) VALUES (?1,?2,?3,?3,?4)",
-            rusqlite::params![id.as_str(), session.as_str(), created as i64, data.to_string()],
-        )?;
-        for part in message["parts"].as_array().ok_or("marker_message")? {
-            let mut data = part.clone();
-            let object = data.as_object_mut().ok_or("marker_part")?;
-            let part_id = object.remove("id").ok_or("marker_part")?;
-            object.remove("messageID");
-            object.remove("sessionID");
-            tx.execute(
-                "INSERT OR IGNORE INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?1,?2,?3,?4,?4,?5)",
-                rusqlite::params![part_id.as_str(), id.as_str(), session.as_str(), created as i64, data.to_string()],
-            )?;
-        }
-    }
-    tx.commit()?;
-    // Retries keep the same native IDs. An existing row is accepted only after
-    // reading back exactly the marker and summary that the hook will adopt.
-    for message in messages {
-        let mut expected = message["info"].clone();
-        let info = expected.as_object_mut().ok_or("marker_message")?;
-        let id = info.remove("id").ok_or("marker_message")?;
-        let session = info.remove("sessionID").ok_or("marker_message")?;
-        let (stored_session, raw): (String, String) = conn.query_row(
-            "SELECT session_id,data FROM message WHERE id=?1",
-            [id.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if stored_session != session.as_str().ok_or("marker_message")?
-            || serde_json::from_str::<Value>(&raw)? != expected
-        {
-            return Err("marker_readback_mismatch".into());
-        }
-        let parts = message["parts"].as_array().ok_or("marker_message")?;
-        let count: usize = conn.query_row(
-            "SELECT COUNT(*) FROM part WHERE message_id=?1",
-            [id.as_str()],
-            |row| row.get(0),
-        )?;
-        if count != parts.len() {
-            return Err("marker_readback_mismatch".into());
-        }
-        for part in parts {
-            let mut expected = part.clone();
-            let data = expected.as_object_mut().ok_or("marker_part")?;
-            let part_id = data.remove("id").ok_or("marker_part")?;
-            data.remove("messageID");
-            data.remove("sessionID");
-            let raw: String = conn.query_row(
-                "SELECT data FROM part WHERE id=?1 AND message_id=?2 AND session_id=?3",
-                rusqlite::params![part_id.as_str(), id.as_str(), session.as_str()],
-                |row| row.get(0),
-            )?;
-            if serde_json::from_str::<Value>(&raw)? != expected {
-                return Err("marker_readback_mismatch".into());
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

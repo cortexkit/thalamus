@@ -1,19 +1,21 @@
 //! Routes to provider modules, and what the runner reads from each host's stored
-//! messages: OpenCode 1 messages (`opencode`), OpenCode 2 rows (`opencode2`) and Pi
-//! journal rows (`pi`).
+//! messages: OpenCode 2 rows (`opencode2`) and Pi journal rows (`pi`). `opencode` holds
+//! the OpenCode 1 message rules the descriptor fallback still decodes with
+//! (`runner::media::describe`).
 pub mod client;
 pub mod opencode;
 pub(crate) mod pi;
 
-/// A provider binds this harness on runner-role routes, including transcript reads;
-/// the native harness used to compute the session reference remains `opencode`.
+/// The harness the module's shared compaction route binds with: a route shared across
+/// sessions names no host session of its own.
 pub const RUNNER_BIND_HARNESS: &str = "runner";
 
 /// The plan-item param naming the schema of a `session.read` entry's `message`
 /// (llm-runner CONTRACT §4.4), which the runner declares on Setup.
 pub const SERIALIZER_PROFILE_PARAM: &str = "serializer_profile";
-/// An OpenCode session's entries are OpenCode 1 messages as OpenCode stores them, the
-/// profile the step-transform and compaction contracts name `opencode-aisdk`.
+/// OpenCode 1's message form, the profile the step-transform and compaction contracts name
+/// `opencode-aisdk`. No session declares it; only the descriptor fallback
+/// (`runner::media::describe`) still decodes with its codec.
 pub const SERIALIZER_PROFILE: &str = "opencode-aisdk";
 /// A Pi session's entries are Pi's own session-file entries, the profile the contracts
 /// name `pi`.
@@ -30,7 +32,6 @@ pub const ANTHROPIC_SERIALIZER_PROFILE: &str =
 /// stored with the session. None for a harness this runner doesn't serve entries for.
 pub fn serializer_profile(harness: &str) -> Option<&'static str> {
     match harness {
-        "opencode" => Some(SERIALIZER_PROFILE),
         "pi" => Some(PI_SERIALIZER_PROFILE),
         "opencode2" => Some(OPENCODE2_SERIALIZER_PROFILE),
         crate::claude_code::HARNESS => Some(ANTHROPIC_SERIALIZER_PROFILE),

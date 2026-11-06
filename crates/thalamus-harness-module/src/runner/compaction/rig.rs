@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::super::test_providers::{attach_to_runner, Mc};
-use super::super::tests::{fixture, owner, Fixture};
+use super::super::stand_in::{fixture, owner, Fixture};
 use super::super::{Binding, Runner};
 
 /// The model's context window and output limit as the host reports them: large enough

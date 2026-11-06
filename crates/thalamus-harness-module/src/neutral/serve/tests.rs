@@ -8,16 +8,15 @@ use super::{before_window, page_ends_within, selection, serve, Before, Selection
 use crate::neutral::setup::rules;
 use crate::neutral::store::Stored;
 use crate::neutral::views::WindowBase;
-use crate::neutral::{number, opencode1, Known};
+use crate::neutral::{number, opencode2, Known};
 
 fn entries() -> Vec<Entry> {
     let messages = vec![
-        json!({"info": {"id": "u1", "role": "user", "time": {"created": 1}},
-               "parts": [{"id": "q1", "type": "text", "text": "hello"}]}),
-        json!({"info": {"id": "a1", "role": "assistant", "time": {"created": 2}, "finish": "stop"},
-               "parts": [{"id": "r1", "type": "text", "text": "hi"}]}),
+        json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "hello"}),
+        json!({"id": "a1", "type": "assistant", "time": {"created": 2},
+               "content": [{"type": "text", "text": "hi"}]}),
     ];
-    let mut entries = opencode1::entries(&messages, 1, &Known::default()).unwrap();
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
     number(0, &mut entries);
     entries
 }

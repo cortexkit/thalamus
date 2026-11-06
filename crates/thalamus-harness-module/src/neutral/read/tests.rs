@@ -4,23 +4,23 @@ use cortexkit_role_compaction::view::AppliedView;
 use serde_json::json;
 
 use super::read;
-use crate::neutral::{number, opencode1, Known};
+use crate::neutral::{number, opencode2, Known};
 
 fn entries() -> Vec<Entry> {
     let messages: Vec<_> = (1..=4)
         .flat_map(|n| {
             [
-                json!({"info": {"id": format!("u{n}"), "role": "user", "time": {"created": n * 2}},
-                       "parts": [{"id": format!("q{n}"), "type": "text", "text": "x".repeat(200)}]}),
-                json!({"info": {"id": format!("a{n}"), "role": "assistant", "time": {"created": n * 2 + 1}, "finish": "stop"},
-                       "parts": [{"id": format!("r{n}"), "type": "reasoning", "text": "thinking"},
-                                 {"id": format!("t{n}"), "type": "tool", "callID": format!("c{n}"), "tool": "bash",
-                                  "state": {"status": "completed", "input": {}, "output": "y".repeat(200),
-                                            "time": {"start": 1, "end": 2}}}]}),
+                json!({"id": format!("u{n}"), "type": "user", "time": {"created": n * 2},
+                       "text": "x".repeat(200)}),
+                json!({"id": format!("a{n}"), "type": "assistant", "time": {"created": n * 2 + 1},
+                       "content": [{"type": "reasoning", "text": "thinking"},
+                                   {"type": "tool", "id": format!("c{n}"), "name": "bash",
+                                    "state": {"status": "completed", "input": {},
+                                              "content": [{"type": "text", "text": "y".repeat(200)}]}}]}),
             ]
         })
         .collect();
-    let mut entries = opencode1::entries(&messages, 1, &Known::default()).unwrap();
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
     number(0, &mut entries);
     entries
 }

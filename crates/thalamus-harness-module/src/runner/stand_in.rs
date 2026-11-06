@@ -1,0 +1,611 @@
+//! The host stand-in the shared runner's tests drive, in place of a real OpenCode 2
+//! server: each session's messages kept as OpenCode 2 rows, deliveries recorded in the
+//! real receipt ledger, and every finished message the runner doesn't hold yet handed to
+//! it in one batch whenever the runner asks before an operation (`Host::catch_up`), as
+//! the OpenCode 2 driver reports what its server stored. It reports its changes as the
+//! Pi-journal stand-in in `tests_adopt_speed` does, and also runs turns: a prompt landing
+//! at idle starts a turn that stays busy until the test answers it with
+//! [`StandInHost::answer`]; a queued prompt waits in the ledger while a turn runs.
+//!
+//! [`fixture`] wires one to a runner and a fake tool provider the way production wires
+//! the module's OpenCode 2 host.
+use super::*;
+use crate::management::{OpenModel, SharedLedger};
+use crate::native_tools::Registration;
+use host::{HostState, Launch, Launched, RunLimitSupport};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Weak};
+use subc_protocol::scope::ScopeKind;
+use thalamus_harness::{
+    contract::*,
+    ledger::{
+        DeliveryRequest, HostDeliveryMetadata, LandedEvidence, Receipt, ReceiptState, Timestamp,
+    },
+    read_surface::{ReadError, Usage},
+};
+
+pub(crate) use super::tests::fakes::{FakeProvider, ProviderHandle};
+use serde_json::value::RawValue;
+
+/// One host session.
+#[derive(Default)]
+pub(crate) struct StandInSession {
+    pub native: String,
+    pub rows: Vec<Value>,
+    pub busy: bool,
+    pub ended: bool,
+    pub deleted: bool,
+    pub interrupts: u32,
+    pub model: Option<OpenModel>,
+}
+
+pub(crate) struct StandInHost {
+    pub ledger: SharedLedger,
+    pub provider: Option<Arc<FakeProvider>>,
+    pub sessions: Mutex<BTreeMap<String, StandInSession>>,
+    /// Session id per runner key: which host session each runner lineage holds.
+    pub keys: Mutex<BTreeMap<String, String>>,
+    pub launches: Mutex<Vec<Launch>>,
+    /// The reply the next launch refuses with, if any.
+    pub refuse: Mutex<Option<Value>>,
+    /// Handed prompts the host holds to run later without having stored them, as OpenCode
+    /// 2 parks prompts in a session's inbox; `withdraw_unstored` removes them.
+    pub parked: Mutex<BTreeSet<String>>,
+    /// While set, `withdraw_unstored` fails as a host that can't be asked would.
+    pub fail_withdraw: Mutex<bool>,
+    /// Leave the next delivery handed to the host without landing it.
+    pub hold_next_handoff: Mutex<bool>,
+    /// Take the next delivery without storing its message, as a host that parks a prompt
+    /// until it runs it does.
+    pub park_next_delivery: Mutex<bool>,
+    /// Pause one point read so a test can act while the runner waits on the host.
+    pub pause_next_message: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    pub point_reads: std::sync::atomic::AtomicUsize,
+    pub limits: Mutex<Option<(u64, Option<u64>)>>,
+    pub next: Mutex<u64>,
+    /// The runner session each runner key serves.
+    references: Mutex<BTreeMap<String, String>>,
+    runner: Mutex<Option<Weak<Runner>>>,
+}
+
+impl StandInHost {
+    pub fn new(ledger: SharedLedger, provider: Option<Arc<FakeProvider>>) -> Arc<Self> {
+        Arc::new(Self {
+            ledger,
+            provider,
+            sessions: Mutex::default(),
+            keys: Mutex::default(),
+            launches: Mutex::default(),
+            refuse: Mutex::default(),
+            parked: Mutex::default(),
+            fail_withdraw: Mutex::new(false),
+            hold_next_handoff: Mutex::new(false),
+            park_next_delivery: Mutex::new(false),
+            pause_next_message: Mutex::new(None),
+            point_reads: std::sync::atomic::AtomicUsize::new(0),
+            limits: Mutex::new(Some((200_000, Some(32_000)))),
+            next: Mutex::new(0),
+            references: Mutex::default(),
+            runner: Mutex::new(None),
+        })
+    }
+    /// The runner whose sessions this host reports to.
+    pub fn serve(&self, runner: &Arc<Runner>) {
+        *self.runner.lock().unwrap() = Some(Arc::downgrade(runner));
+    }
+    fn tick(&self) -> u64 {
+        let mut next = self.next.lock().unwrap();
+        *next += 1;
+        *next
+    }
+    /// The newest session's id; tests here hold one session at a time.
+    pub fn only(&self) -> String {
+        self.sessions
+            .lock()
+            .unwrap()
+            .keys()
+            .max_by_key(|id| {
+                id.rsplit('-')
+                    .next()
+                    .and_then(|number| number.parse::<u64>().ok())
+                    .unwrap_or(0)
+            })
+            .cloned()
+            .unwrap()
+    }
+    /// Read the newest session. The lock is taken once, so `f` must not call back into
+    /// the host.
+    pub fn session<T>(&self, f: impl FnOnce(&StandInSession) -> T) -> T {
+        let id = self.only();
+        f(&self.sessions.lock().unwrap()[&id])
+    }
+    /// Append a host message exactly as given, as if the host stored it on its own.
+    pub fn push(&self, row: Value) {
+        let id = self.only();
+        self.sessions
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .rows
+            .push(row);
+    }
+    /// End the running turn with a finished assistant message saying `text`.
+    pub fn answer(&self, session: &str, text: &str) {
+        let n = self.tick();
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions.get_mut(session).unwrap();
+        s.rows.push(self.message(&format!("m{n:04}"), "assistant", text, n));
+        s.busy = false;
+    }
+    /// The turn stops without an answer, as when the host's model call fails before
+    /// anything is stored.
+    pub fn stop_turn(&self, session: &str) {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get_mut(session)
+            .unwrap()
+            .busy = false;
+    }
+    /// An OpenCode 2 row: a user prompt, or a finished assistant reply.
+    fn message(&self, id: &str, role: &str, text: &str, n: u64) -> Value {
+        if role == "user" {
+            json!({"id": id, "type": "user", "time": {"created": n}, "text": text})
+        } else {
+            json!({"id": id, "type": "assistant", "time": {"created": n, "completed": n},
+                "finish": "stop", "content": [{"type": "text", "text": text}]})
+        }
+    }
+}
+
+/// Whether the host has finished writing `row`: a user message, or a reply that ended.
+fn finished(row: &Value) -> bool {
+    row["type"] != "assistant" || row["time"]["completed"].is_number()
+}
+
+#[async_trait::async_trait]
+impl host::Host for StandInHost {
+    /// Hand the runner every finished message it doesn't hold, oldest first, up to the
+    /// first unfinished one.
+    async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
+        let Some(runner) = self
+            .runner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+        else {
+            return Ok(());
+        };
+        if self.keys.lock().unwrap().get(key) != Some(&session.0) {
+            return Ok(());
+        }
+        let Some(reference) = self.references.lock().unwrap().get(key).cloned() else {
+            return Ok(());
+        };
+        let rows = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&session.0)
+            .map(|s| s.rows.clone())
+            .unwrap_or_default();
+        let mut fresh = Vec::new();
+        for row in rows.into_iter().take_while(finished) {
+            let mid = row["id"].as_str().unwrap_or_default().to_owned();
+            if !runner.message_stored(&reference, &mid)? {
+                fresh.push(json!({"mid": mid, "message": row, "digest": "0".repeat(64),
+                    "tags": []}));
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let lineage = runner
+            .session(&reference)
+            .map_err(|refusal| refusal.message)?
+            .ok_or("session_missing")?
+            .lineage;
+        let batch: crate::bridge::shim_v4::Batch = serde_json::from_value(
+            json!({"lineage": lineage, "messages": fresh, "steps": [], "base": null}),
+        )?;
+        crate::bridge::shim_v4::WindowIngest::batch(runner.as_ref(), &reference, batch).await?;
+        Ok(())
+    }
+    fn run_limit_support(&self) -> RunLimitSupport {
+        RunLimitSupport {
+            no_tools: true,
+            max_output_tokens: true,
+            max_steps: true,
+        }
+    }
+    async fn launch(
+        &self,
+        key: &str,
+        launch: &Launch,
+        _stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Result<Launched, Value> {
+        if let Some(refusal) = self.refuse.lock().unwrap().take() {
+            return Err(refusal);
+        }
+        self.launches.lock().unwrap().push(launch.clone());
+        let n = self.tick();
+        let id = format!("session:journal-{n}");
+        let native = launch
+            .native_id
+            .as_ref()
+            .map(|n| n.0.clone())
+            .unwrap_or_else(|| format!("journal{n}"));
+        let model = launch.model.clone();
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            // A relaunch resumes the same native history in a new host session.
+            let rows = sessions
+                .values()
+                .filter(|s| s.native == native)
+                .last()
+                .map(|s| s.rows.clone())
+                .unwrap_or_default();
+            sessions.insert(
+                id.clone(),
+                StandInSession {
+                    native: native.clone(),
+                    rows,
+                    model: model.clone(),
+                    ..StandInSession::default()
+                },
+            );
+        }
+        self.keys.lock().unwrap().insert(key.to_owned(), id.clone());
+        self.references
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), launch.session_ref.clone());
+        let registrations = launch
+            .selections
+            .iter()
+            .map(|selection| {
+                let module = selection.module_id.clone();
+                let names: Vec<String> = self
+                    .provider
+                    .as_ref()
+                    .map(|p| p.tools(&module, None).into_iter().map(|(n, _)| n).collect())
+                    .unwrap_or_default();
+                Registration {
+                    module_id: module,
+                    preset: selection.preset.clone(),
+                    names,
+                    dropped: Vec::new(),
+                }
+            })
+            .collect();
+        Ok(Launched {
+            model,
+            content: None,
+            session: SessionHandle {
+                id: SessionId(id),
+                host: HostHandle {
+                    id: HostId(format!("host-{n}")),
+                    harness: HarnessIdentity::Opencode2,
+                },
+                native_id: NativeSessionId(native),
+            },
+            registrations,
+        })
+    }
+    async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
+        if self.keys.lock().unwrap().get(key) != Some(&request.session.0) {
+            return Err(DeliverError::NotAdmitted);
+        }
+        let now = Timestamp(self.tick());
+        let id = request.delivery_id.clone();
+        let receipt = self
+            .ledger
+            .lock()
+            .unwrap()
+            .accept(request.clone(), now)
+            .map_err(|_| DeliverError::TransportUnavailable)?
+            .receipt;
+        if receipt.state != ReceiptState::Accepted {
+            return Ok(receipt);
+        }
+        let n = self.tick();
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions
+            .get_mut(&request.session.0)
+            .ok_or(DeliverError::SessionGone)?;
+        if s.ended {
+            return Err(DeliverError::SessionGone);
+        }
+        if request.class == DeliveryClass::Queue && s.busy {
+            return Ok(receipt);
+        }
+        let metadata = receipt
+            .host_metadata
+            .clone()
+            .unwrap_or_else(|| HostDeliveryMetadata {
+                encoding: "journal".into(),
+                message_id: MessageId(format!("m{n:04}")),
+                part_id: format!("p{n}"),
+            });
+        let message = metadata.message_id.clone();
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.bind_host_metadata(&id, metadata).unwrap();
+        let handed = ledger
+            .transition(&id, ReceiptState::HandedToHost, now)
+            .unwrap();
+        if std::mem::take(&mut *self.park_next_delivery.lock().unwrap()) {
+            self.parked.lock().unwrap().insert(message.0);
+            return Ok(handed);
+        }
+        let landed = if std::mem::take(&mut *self.hold_next_handoff.lock().unwrap()) {
+            handed
+        } else {
+            ledger
+                .transition(
+                    &id,
+                    ReceiptState::Landed {
+                        via: LandedVia::Native,
+                        evidence: LandedEvidence::HostHistory {
+                            message_id: message.clone(),
+                        },
+                    },
+                    now,
+                )
+                .unwrap()
+        };
+        s.rows.push(self.message(&message.0, "user", &request.text, n));
+        s.busy |= request.origin != DeliveryOrigin::SystemNotice;
+        Ok(landed)
+    }
+    async fn prepare_ids(
+        &self,
+        key: &str,
+        request: DeliveryRequest,
+    ) -> Result<Receipt, DeliverError> {
+        if self.keys.lock().unwrap().get(key) != Some(&request.session.0) {
+            return Err(DeliverError::NotAdmitted);
+        }
+        let n = self.tick();
+        let mut ledger = self.ledger.lock().unwrap();
+        let receipt = ledger
+            .accept(request, Timestamp(n))
+            .map_err(|_| DeliverError::TransportUnavailable)?
+            .receipt;
+        if receipt.host_metadata.is_some() || receipt.state != ReceiptState::Accepted {
+            return Ok(receipt);
+        }
+        ledger
+            .bind_host_metadata(
+                &receipt.request.delivery_id,
+                HostDeliveryMetadata {
+                    encoding: "journal".into(),
+                    message_id: MessageId(format!("m{n:04}")),
+                    part_id: format!("p{n}"),
+                },
+            )
+            .map_err(|_| DeliverError::TransportUnavailable)
+    }
+    /// Stop the running turn: its reply ends `aborted`, as Pi stores a stopped turn.
+    async fn interrupt(&self, _key: &str, session: &SessionId) -> Result<(), InterruptError> {
+        let n = self.tick();
+        let mut sessions = self.sessions.lock().unwrap();
+        let s = sessions
+            .get_mut(&session.0)
+            .ok_or(InterruptError::SessionGone)?;
+        s.interrupts += 1;
+        if s.busy {
+            let mut row = self.message(&format!("m{n:04}"), "assistant", "", n);
+            row["finish"] = Value::Null;
+            row["error"] = json!({"type": "aborted"});
+            s.rows.push(row);
+            s.busy = false;
+        }
+        Ok(())
+    }
+    async fn withdraw_unstored(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        message: &str,
+    ) -> Result<(), crate::Error> {
+        if *self.fail_withdraw.lock().unwrap() {
+            return Err("the host could not be asked".into());
+        }
+        self.parked.lock().unwrap().remove(message);
+        Ok(())
+    }
+    async fn newest(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+    ) -> Result<Vec<Box<RawValue>>, ReadError> {
+        Err(ReadError::Unsupported)
+    }
+    /// One message by its id, as the host stores it.
+    async fn message(
+        &self,
+        key: &str,
+        session: &SessionId,
+        mid: &str,
+    ) -> Result<Option<Box<RawValue>>, ReadError> {
+        self.point_reads.fetch_add(1, Ordering::SeqCst);
+        let pause = self.pause_next_message.lock().unwrap().take();
+        if let Some((entered, resume)) = pause {
+            let _ = entered.send(());
+            let _ = resume.await;
+        }
+        if self.keys.lock().unwrap().get(key) != Some(&session.0) {
+            return Err(ReadError::NotAdmitted);
+        }
+        let sessions = self.sessions.lock().unwrap();
+        let s = sessions.get(&session.0).ok_or(ReadError::NotAdmitted)?;
+        Ok(s.rows
+            .iter()
+            .find(|row| row["id"] == mid)
+            .map(|row| RawValue::from_string(row.to_string()).unwrap()))
+    }
+    async fn state(
+        &self,
+        key: &str,
+        session: &SessionId,
+    ) -> Result<(HostState, Option<Usage>), ReadError> {
+        if self.keys.lock().unwrap().get(key) != Some(&session.0) {
+            return Err(ReadError::NotAdmitted);
+        }
+        let sessions = self.sessions.lock().unwrap();
+        let s = sessions.get(&session.0).ok_or(ReadError::NotAdmitted)?;
+        Ok((
+            if s.ended {
+                HostState::Ended
+            } else if s.busy {
+                HostState::Busy
+            } else {
+                HostState::Idle
+            },
+            None,
+        ))
+    }
+    async fn delete(&self, _key: &str, session: &SessionId) -> bool {
+        if let Some(s) = self.sessions.lock().unwrap().get_mut(&session.0) {
+            s.deleted = true;
+            s.rows.clear();
+        }
+        true
+    }
+    async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
+        if let Some(host) = self.sessions.lock().unwrap().get_mut(&session.0) {
+            host.ended = true;
+        }
+        self.keys.lock().unwrap().remove(key);
+        Ok(())
+    }
+    async fn model_limits(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _model: &OpenModel,
+    ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
+        Ok(*self.limits.lock().unwrap())
+    }
+}
+
+
+/// A runner whose OpenCode 2 sessions run on one [`StandInHost`], with the compaction
+/// state production attaches to every runner.
+pub(crate) struct Fixture {
+    pub _dir: tempfile::TempDir,
+    pub runner: Arc<Runner>,
+    pub host: Arc<StandInHost>,
+    pub provider: Arc<FakeProvider>,
+    pub clock: Arc<AtomicU64>,
+    pub store: Arc<cortexkit_store::SqliteStore>,
+    pub ledger: SharedLedger,
+}
+
+pub(crate) fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let provider = FakeProvider::with_modules(&["aft", "prefrontal-core", "magic-context"]);
+    let host = StandInHost::new(ledger.clone(), Some(provider.clone()));
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    Fixture {
+        _dir: dir,
+        runner: runner_on(&store, &ledger, &host, &provider, &clock),
+        host,
+        provider,
+        clock,
+        store,
+        ledger,
+    }
+}
+
+fn runner_on(
+    store: &Arc<cortexkit_store::SqliteStore>,
+    ledger: &SharedLedger,
+    host: &Arc<StandInHost>,
+    provider: &Arc<FakeProvider>,
+    clock: &Arc<AtomicU64>,
+) -> Arc<Runner> {
+    let tick = clock.clone();
+    let runner = Runner::with_hosts_and_clock(
+        store.clone(),
+        crate::high_water::test_handle(store),
+        ledger.clone(),
+        BTreeMap::from([(
+            crate::opencode2::HARNESS.to_owned(),
+            host.clone() as Arc<dyn host::Host>,
+        )]),
+        Some(Arc::new(ProviderHandle(provider.clone()))),
+        Arc::new(move || tick.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    // Production always attaches compaction state (`wire::start_compaction`): it keeps
+    // each session's history-version floor and is erased with the session.
+    super::test_providers::attach_to_runner(
+        &runner,
+        store,
+        &Arc::new(super::test_providers::Mc::default()),
+    );
+    host.serve(&runner);
+    runner
+}
+
+impl Fixture {
+    /// The same store, ledger and host under a new runner, as after a module restart.
+    pub fn restart(&mut self) {
+        self.runner = runner_on(
+            &self.store,
+            &self.ledger,
+            &self.host,
+            &self.provider,
+            &self.clock,
+        );
+    }
+    pub async fn call(
+        &self,
+        binding: &Binding,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Refusal> {
+        let body = json!({"method": method, "params": params}).to_string();
+        self.runner
+            .dispatch(binding, body.as_bytes())
+            .await
+            .map(|text| serde_json::from_str(&text).unwrap())
+    }
+    /// Let the host report what it stored, and the runner act on it.
+    pub async fn observe(&self, session_ref: &str) {
+        self.runner.catch_up(session_ref).await;
+        self.runner.observe(session_ref).await;
+    }
+}
+
+/// The binding of prefrontal-core, the owner, on OpenCode 2 session `s1`.
+pub(crate) fn owner() -> Binding {
+    let principal = |module: &str| subc_protocol::Principal::Reserved {
+        module_id: module.into(),
+    };
+    let mut binding = Binding {
+        identity: BindIdentity::new(crate::opencode2::HARNESS, "s1"),
+        principal: Some(principal("prefrontal-core")),
+        stamp: Some(ScopeStamp::new(
+            principal("prefrontal-core"),
+            "agent-scope",
+            1,
+            ScopeKind::Worker,
+        )),
+        role_versions: None,
+    };
+    binding.set_folder("/tmp/project");
+    binding
+}
+
+pub(crate) use super::tests::send;

@@ -35,21 +35,6 @@ impl Activity {
         }
     }
 
-    /// Close admission, then wait without cancelling admitted requests. OPEN, BATCH,
-    /// and CHUNK have no request timeout; idle WATCH requests wake immediately.
-    pub(super) async fn drain(&self) {
-        self.counts.lock().expect("window activity lock").draining = true;
-        self.stopped.notify_waiters();
-        loop {
-            let idle = self.idle.notified();
-            tokio::pin!(idle);
-            idle.as_mut().enable();
-            if self.counts.lock().expect("window activity lock").active == 0 {
-                return;
-            }
-            idle.await;
-        }
-    }
 }
 
 impl Drop for Request<'_> {

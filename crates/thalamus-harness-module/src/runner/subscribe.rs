@@ -1880,8 +1880,8 @@ mod display_state_tests {
     /// text under the stored id once it's known. Each sees its frames in the order sent.
     #[tokio::test]
     async fn a_live_id_reply_reaches_both_kinds_of_subscriber_in_the_order_sent() {
-        let f = super::super::tests::fixture();
-        let owner = super::super::tests::owner();
+        let f = super::super::stand_in::fixture();
+        let owner = super::super::stand_in::owner();
         f.call(
             &owner,
             "session.send",
@@ -2024,7 +2024,7 @@ mod display_state_tests {
     /// removed source, which leaves no stored body, resets a display that showed it.
     #[tokio::test]
     async fn a_stored_message_never_resets_the_display_and_a_removed_one_does() {
-        let f = crate::runner::tests::fixture();
+        let f = crate::runner::stand_in::fixture();
         let session = "s";
         let mut frames = {
             let mut states = f.runner.live_events.lock().unwrap();

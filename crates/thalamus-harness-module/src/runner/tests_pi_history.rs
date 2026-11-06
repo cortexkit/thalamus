@@ -5,7 +5,7 @@ use std::io::Write;
 
 struct Rig {
     _dir: tempfile::TempDir,
-    _f: tests::Fixture,
+    _f: stand_in::Fixture,
     runner: Arc<Runner>,
     binding: Binding,
 }
@@ -59,8 +59,8 @@ impl Rig {
         }
         drop(out);
 
-        let f = tests::fixture();
-        let owner = tests::owner();
+        let f = stand_in::fixture();
+        let owner = stand_in::owner();
         f.call(
             &owner,
             "session.send",

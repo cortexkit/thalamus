@@ -95,7 +95,7 @@ fn scope(session: &SessionRecord) -> Option<contract::Scope> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{fixture, owner};
+    use super::super::stand_in::{fixture, owner};
     use crate::session_events::Publisher;
     use serde_json::{json, Value};
     use thalamus_harness::contract::HarnessIdentity;

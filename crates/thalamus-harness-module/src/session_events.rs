@@ -20,89 +20,6 @@ use thalamus_harness::{
     session_events::{self as contract, Observation, SessionBinding, SessionEvent},
 };
 
-pub(crate) async fn subscribe(
-    publisher: Arc<Publisher>,
-    runner: &crate::lanes::Runner,
-    session: &thalamus_harness::contract::SessionHandle,
-    scope: Option<&crate::management::SessionScope>,
-    stamp: Option<&subc_protocol::scope::ScopeStamp>,
-    stored_agent: Option<&str>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    use futures_util::StreamExt;
-    use thalamus_harness::contract::Adapter;
-    let mut events = runner.0.events(session).await.ok()?;
-    let contract_scope = scope
-        .map(|scope| {
-            let subc_protocol::Principal::Reserved { module_id } = &scope.owner else {
-                return Err("scope_owner");
-            };
-            contract::Scope::new(
-                &format!("reserved:{module_id}"),
-                &scope.scope_ref,
-                scope.epoch,
-            )
-            .map_err(|_| "scope_shape")
-        })
-        .transpose();
-    let contract_scope = match contract_scope {
-        Ok(scope) => scope,
-        Err(reason) => {
-            tracing::warn!(target: "session_events", reason, "session event unavailable");
-            return None;
-        }
-    };
-    let runner = contract::Harness::for_identity(session.host.harness)
-        .map_or(crate::MODULE_ID, |harness| {
-            crate::runner_module(harness.as_str())
-        });
-    let binding = SessionBinding::new(
-        runner,
-        session.host.harness,
-        &session.native_id.0,
-        contract_scope,
-    );
-    let agent = store::event_agent(scope, stamp, stored_agent);
-    let scope = scope.cloned();
-    Some(tokio::spawn(async move {
-        while let Some(event) = events.next().await {
-            match event {
-                Ok(event) => publisher.observe(
-                    binding.as_ref(),
-                    scope.clone(),
-                    agent.clone(),
-                    &event,
-                    &host_observation(&event, crate::now().0),
-                ),
-                Err(_) => {
-                    tracing::warn!(target: "session_events", reason = "adapter_stream_failed", "session event unavailable")
-                }
-            }
-        }
-    }))
-}
-
-/// What the module knows about an OpenCode host event beyond the event itself. The
-/// OpenCode host driver reports every event as weak, and ends a turn only once it has
-/// reconciled the turn's outcome from the host's state: its status, its stored messages
-/// (an assistant row's finish or error) and any `session.error` it recorded, including
-/// a turn it ends as interrupted because the host went idle with nothing stored for it.
-/// So a turn end's outcome is the reconciled one a weak turn end needs before it can
-/// publish; without it no `turn_ended` would ever publish for an OpenCode session.
-pub(crate) fn host_observation(
-    event: &thalamus_harness::contract::AdapterEvent,
-    at_ms: u64,
-) -> Observation {
-    use thalamus_harness::contract::AdapterEventKind;
-    Observation {
-        at_ms,
-        reconciled_outcome: match &event.kind {
-            AdapterEventKind::TurnEnded { outcome, .. } => Some(*outcome),
-            _ => None,
-        },
-        ..Observation::default()
-    }
-}
-
 pub const EVENT_NAMES: [&str; 4] = ["turn_started", "turn_ended", "idle", "host_exited"];
 /// The events also sent as live hints (`ck.{acct}.live.{module}.{event}.v1`).
 pub(crate) const TURN_EVENTS: [&str; 2] = ["turn_started", "turn_ended"];
@@ -137,26 +54,6 @@ impl Notice {
                 .map(|hint| hint.step_ref())
             })
             .flatten()
-    }
-    pub(crate) fn step_finished(
-        hint: &cortexkit_role_llm_runner::step_events::StepFinished,
-        agent: Option<String>,
-        scope: Option<crate::management::SessionScope>,
-    ) -> Result<Self, Error> {
-        hint.check()?;
-        let body = serde_json::to_string(hint)?;
-        Ok(Self {
-            event_key: format!(
-                "{}:{}:{}:{}",
-                hint.session_ref, STEP_FINISHED, hint.log_incarnation, hint.seq
-            ),
-            event_name: STEP_FINISHED.into(),
-            digest: digest(body.as_bytes()),
-            body,
-            session_ref: hint.session_ref.clone(),
-            agent,
-            scope,
-        })
     }
     pub fn new(
         event: &SessionEvent,

@@ -6,7 +6,7 @@ use cortexkit_role_compaction::view::ViewRefusal;
 use serde_json::json;
 
 use super::{After, Outbox};
-use crate::neutral::{number, opencode1, Known};
+use crate::neutral::{number, opencode2, Known};
 
 fn conditions() -> Conditions {
     Conditions::new(
@@ -20,13 +20,14 @@ fn conditions() -> Conditions {
 fn entries(count: u64, last_output: &str) -> Vec<Entry> {
     let messages: Vec<_> = (1..=count)
         .map(|n| {
-            json!({"info": {"id": format!("m{n}"), "role": "assistant", "time": {"created": n}, "finish": "stop"},
-                   "parts": [{"id": format!("p{n}"), "type": "tool", "callID": format!("c{n}"), "tool": "bash",
-                              "state": {"status": "completed", "input": {}, "time": {"start": 1, "end": 2},
-                                        "output": if n == count { last_output.to_owned() } else { "x".into() }}}]})
+            let output = if n == count { last_output.to_owned() } else { "x".into() };
+            json!({"id": format!("m{n}"), "type": "assistant", "time": {"created": n},
+                   "content": [{"type": "tool", "id": format!("c{n}"), "name": "bash",
+                                "state": {"status": "completed", "input": {},
+                                          "content": [{"type": "text", "text": output}]}}]})
         })
         .collect();
-    let mut entries = opencode1::entries(&messages, 1, &Known::default()).unwrap();
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
     number(0, &mut entries);
     entries
 }

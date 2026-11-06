@@ -6,7 +6,7 @@ use cortexkit_compaction_view::render::PlanItem;
 use cortexkit_compaction_view::PLAN_VERSION;
 
 use super::host_plan;
-use crate::neutral::{number, opencode1, Known};
+use crate::neutral::{number, opencode2, Known};
 
 /// A window numbered above `checkpoint`, after a cut whose message none of these tests'
 /// entries hold.
@@ -20,18 +20,15 @@ fn window(checkpoint: u64) -> crate::neutral::views::WindowBase {
 
 fn entries() -> Vec<cortexkit_role_compaction::read::Entry> {
     let messages = vec![
-        json!({"info": {"id": "u1", "role": "user", "time": {"created": 1}},
-               "parts": [{"id": "t1", "type": "text", "text": "old question"}]}),
-        json!({"info": {"id": "a1", "role": "assistant", "time": {"created": 2}, "finish": "stop"},
-               "parts": [{"id": "x1", "type": "text", "text": "old answer"}]}),
-        json!({"info": {"id": "u2", "role": "user", "time": {"created": 3}},
-               "parts": [{"id": "t2", "type": "text", "text": "keep"},
-                         {"id": "t3", "type": "text", "text": "drop me"}]}),
-        json!({"info": {"id": "a2", "role": "assistant", "time": {"created": 4}, "finish": "stop"},
-               "parts": [{"id": "ss", "type": "step-start"},
-                         {"id": "x2", "type": "text", "text": "answer"}]}),
+        json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "old question"}),
+        json!({"id": "a1", "type": "assistant", "time": {"created": 2},
+               "content": [{"type": "text", "text": "old answer"}]}),
+        json!({"id": "u2", "type": "user", "time": {"created": 3},
+               "skills": [{"text": "keep"}], "text": "drop me"}),
+        json!({"id": "a2", "type": "assistant", "time": {"created": 4},
+               "content": [{"type": "text", "text": "answer"}]}),
     ];
-    let mut entries = opencode1::entries(&messages, 1, &Known::default()).unwrap();
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
     number(20, &mut entries);
     entries
 }
@@ -63,7 +60,7 @@ fn a_view_becomes_items_with_the_parts_it_drops_named() {
                 1,
                 EditOp::Drop {
                     mid: "u2".into(),
-                    part: Some("t3".into()),
+                    part: Some("text".into()),
                 },
             ),
         ],
@@ -83,15 +80,11 @@ fn a_view_becomes_items_with_the_parts_it_drops_named() {
         items,
         [("insert", "head"), ("entry", "u2"), ("entry", "a2")]
     );
-    assert_eq!(
-        wire["drop"],
-        json!({"u2": ["t3"]}),
-        "the step marker isn't named"
-    );
+    assert_eq!(wire["drop"], json!({"u2": ["text"]}));
     assert_eq!(wire["through"], "a2");
     assert_eq!(wire["last_tag"], 25);
     let kept: Vec<Value> = wire["items"][1]["parts"].as_array().unwrap().clone();
-    assert_eq!(kept, [json!({"id": "t2", "tag": 23, "prefix": true})]);
+    assert_eq!(kept, [json!({"id": "skill:0", "tag": 23, "prefix": true})]);
 }
 
 #[test]
@@ -107,12 +100,12 @@ fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoi
             1,
             EditOp::Drop {
                 mid: "a2".into(),
-                part: Some("x2".into()),
+                part: Some("0".into()),
             },
         )],
     );
     let plan = host_plan(&entries, Some(&last), PLAN_VERSION, Some(&window(20))).unwrap();
-    // A message left with no part is left out whole, step marker and all.
+    // A message left with no part is left out whole.
     let named: Vec<&str> = plan
         .items
         .iter()
@@ -129,12 +122,6 @@ fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoi
         (0, None, 7)
     );
 }
-
-/// Where the render vectors live: the plugin's test of `shim/plan.mjs` renders each
-/// case's plan with the view library's WebAssembly build and compares the texts the
-/// model sees with `expected`, which the library's own rendering produced here.
-const RENDER_VECTORS: &str =
-    "crates/thalamus-harness-module/src/neutral/vectors/render-plan-opencode1.json";
 
 fn digest_of(entries: &[cortexkit_role_compaction::read::Entry], mid: &str, part: &str) -> String {
     let entry = entries.iter().find(|entry| entry.mid == mid).unwrap();
@@ -156,102 +143,6 @@ fn tag_of(entries: &[cortexkit_role_compaction::read::Entry], mid: &str, part: &
         .unwrap()
         .tag
         .unwrap()
-}
-
-fn render_case() -> Value {
-    let sign = '\u{a7}';
-    let tool = |id: &str, state: Value| json!({"id": id, "type": "tool", "callID": format!("call_{id}"), "tool": "bash", "state": state});
-    let image = json!({"id": "img", "type": "file", "mime": "image/png", "url": "data:image/png;base64,AAAA"});
-    let messages = vec![
-        json!({"info": {"id": "u0", "role": "user", "time": {"created": 1}},
-               "parts": [{"id": "q0", "type": "text", "text": "first question"}]}),
-        json!({"info": {"id": "a0", "role": "assistant", "time": {"created": 2}, "finish": "stop"},
-               "parts": [{"id": "r0", "type": "text", "text": "first answer"}]}),
-        json!({"info": {"id": "u1", "role": "user", "time": {"created": 3}},
-               "parts": [{"id": "q1", "type": "text", "text": "look at this"}, image.clone()]}),
-        json!({"info": {"id": "a1", "role": "assistant", "time": {"created": 4}, "finish": "tool-calls"},
-        "parts": [
-            {"id": "ss", "type": "step-start"},
-            {"id": "th", "type": "reasoning", "text": "hm", "metadata": {"anthropic": {"signature": "sig"}}},
-            {"id": "sep", "type": "text", "text": ""},
-            {"id": "x1", "type": "text", "text": format!("{sign}9{sign} an answer")},
-            tool("ok", json!({"status": "completed", "input": {"path": "a.rs"}, "output": "fine", "time": {"start": 1, "end": 2}})),
-            tool("err", json!({"status": "error", "input": {}, "error": "boom"})),
-            tool("int", json!({"status": "error", "input": {}, "error": "stopped",
-                               "metadata": {"interrupted": true, "output": "partial"}})),
-            tool("pic", json!({"status": "completed", "input": {}, "output": "", "time": {"start": 1, "end": 2},
-                               "attachments": [image.clone()]})),
-            tool("big", json!({"status": "completed", "input": {}, "output": "a very long output", "time": {"start": 1, "end": 2}})),
-            tool("old", json!({"status": "completed", "input": {}, "output": "pruned", "time": {"start": 1, "end": 2, "compacted": 3}})),
-        ]}),
-        json!({"info": {"id": "u2", "role": "user", "time": {"created": 5}},
-               "parts": [{"id": "k", "type": "text", "text": "keep"}, {"id": "d", "type": "text", "text": "drop me"}]}),
-        json!({"info": {"id": "a2", "role": "assistant", "time": {"created": 6}, "finish": "stop"},
-               "parts": [{"id": "only", "type": "text", "text": format!("{sign}7{sign}")}]}),
-    ];
-    let checkpoint = 30;
-    let mut entries = opencode1::entries(&messages, 1, &Known::default()).unwrap();
-    number(checkpoint, &mut entries);
-    let big = tag_of(&entries, "a1", "big");
-    let view = View::seal(
-        3,
-        vec![
-            Edit::new(
-                1,
-                EditOp::Cut {
-                    through: "a0".into(),
-                },
-            ),
-            Edit::new(
-                1,
-                EditOp::Insert {
-                    at: InsertAt::Start,
-                    message: InsertedMessage::new(
-                        "head",
-                        Role::User,
-                        vec!["what came before".into()],
-                    ),
-                },
-            ),
-            Edit::new(
-                2,
-                EditOp::Drop {
-                    mid: "u2".into(),
-                    part: Some("d".into()),
-                },
-            ),
-            Edit::new(
-                3,
-                EditOp::Replace {
-                    mid: "a1".into(),
-                    part: "big".into(),
-                    field: "output".into(),
-                    value: json!(format!("[dropped {sign}{big}{sign}]")),
-                    expect: digest_of(&entries, "a1", "big"),
-                },
-            ),
-            Edit::new(
-                3,
-                EditOp::Replace {
-                    mid: "a1".into(),
-                    part: "ok".into(),
-                    field: "input.path".into(),
-                    value: json!("[cut]"),
-                    expect: digest_of(&entries, "a1", "ok"),
-                },
-            ),
-        ],
-    );
-    let plan = host_plan(
-        &entries,
-        Some(&view),
-        PLAN_VERSION,
-        Some(&window(checkpoint)),
-    )
-    .unwrap();
-    let expected = expected_texts(&entries, &view);
-    json!({"name": "every_kind_with_a_cut_drops_and_replaces", "messages": messages,
-           "plan": plan, "expected": expected})
 }
 
 /// What the model sees for each message under `view`, as the view library renders it.
@@ -302,11 +193,6 @@ fn check_vector_file(file: &str, current: Value) {
 /// `THALAMUS_WRITE_RENDER_VECTORS=1` to rewrite the files after changing a case.
 #[test]
 fn the_render_vectors_are_what_the_library_renders() {
-    check_render_vectors(
-        RENDER_VECTORS,
-        "OpenCode 1 messages, the render plan the module builds for them under a view, and the texts the model sees as the view library renders them (expected). Generated by neutral::plan::tests::the_render_vectors_are_what_the_library_renders; the plugin's shim/plan.mjs must render the same texts from the plan.",
-        vec![render_case()],
-    );
     let mut pi = vec![pi_render_case()];
     pi.extend(ride_cases(&pi_ride_transcript()));
     check_render_vectors(
@@ -479,18 +365,12 @@ fn pi_render_case() -> Value {
 #[test]
 fn an_estimate_counts_only_what_the_view_renders() {
     let mut messages = vec![
-        json!({"info": {"id": "u0", "role": "user", "time": {"created": 1}},
-        "parts": [{"id": "t0", "type": "text", "text": "x".repeat(40_000)}]}),
+        json!({"id": "u0", "type": "user", "time": {"created": 1}, "text": "x".repeat(40_000)}),
     ];
-    messages.push(
-        json!({"info": {"id": "a0", "role": "assistant", "time": {"created": 2}, "finish": "stop"},
-        "parts": [{"id": "x0", "type": "text", "text": "y".repeat(40_000)}]}),
-    );
-    messages.push(
-        json!({"info": {"id": "u1", "role": "user", "time": {"created": 3}},
-        "parts": [{"id": "t1", "type": "text", "text": "new question"}]}),
-    );
-    let mut entries = opencode1::entries(&messages, 1, &Known::default()).unwrap();
+    messages.push(json!({"id": "a0", "type": "assistant", "time": {"created": 2},
+        "content": [{"type": "text", "text": "y".repeat(40_000)}]}));
+    messages.push(json!({"id": "u1", "type": "user", "time": {"created": 3}, "text": "new question"}));
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
     number(0, &mut entries);
     let whole = super::rendered_tokens(&entries, None, None);
     assert!(whole > 20_000, "{whole}");

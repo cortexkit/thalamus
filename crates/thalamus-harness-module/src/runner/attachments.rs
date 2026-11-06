@@ -301,9 +301,8 @@ impl Runner {
     /// An upload with digest `sha256` that a send named, while the message that send
     /// delivered is in the current lineage.
     ///
-    /// The stored message can hold other bytes than the upload: OpenCode re-encodes an
-    /// image it finds too large before saving it (see
-    /// `thalamus_harness_opencode::runner::file_part_matches`). The message still
+    /// The stored message can hold other bytes than the upload: a host may re-encode an
+    /// image it finds too large before saving it. The message still
     /// references the upload its send named, so the upload's own digest stays readable
     /// exactly as long as that message is in this session's history.
     fn sent_upload(

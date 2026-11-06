@@ -2,16 +2,6 @@ use std::path::Path;
 use thalamus_harness_module::{config::ModuleMode, wire};
 
 #[test]
-fn opencode_describe_unchanged() {
-    assert_eq!(
-        thalamus_harness_module::runner::describe()
-            .to_string()
-            .as_bytes(),
-        include_bytes!("data/opencode-runner-describe.json")
-    );
-}
-
-#[test]
 fn instances_have_separate_data_store_config_and_pin_paths() {
     let root = Path::new("/data/cortexkit");
     let opencode = ModuleMode::OpenCode.paths(root);

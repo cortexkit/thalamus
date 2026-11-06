@@ -4,7 +4,7 @@ use cortexkit_role_compaction::view::{Edit, EditOp, View, ViewRefusal};
 use serde_json::json;
 
 use super::{Fit, Views};
-use crate::neutral::{opencode1, Known};
+use crate::neutral::{opencode2, Known};
 
 fn rules(signed_parts: SignedParts) -> ProviderRules {
     ProviderRules::new(signed_parts, EditCost::Suffix)
@@ -13,16 +13,13 @@ fn rules(signed_parts: SignedParts) -> ProviderRules {
 /// A person's question, a reply with signed thinking, and a second question.
 fn entries() -> Vec<Entry> {
     let messages = vec![
-        json!({"info": {"id": "u1", "role": "user", "time": {"created": 1}},
-               "parts": [{"id": "t1", "type": "text", "text": "first"}]}),
-        json!({"info": {"id": "a1", "role": "assistant", "time": {"created": 2}, "finish": "stop"},
-               "parts": [{"id": "r1", "type": "reasoning", "text": "thinking",
-                          "metadata": {"anthropic": {"signature": "sig"}}},
-                         {"id": "t2", "type": "text", "text": "answer"}]}),
-        json!({"info": {"id": "u2", "role": "user", "time": {"created": 3}},
-               "parts": [{"id": "t3", "type": "text", "text": "second"}]}),
+        json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "first"}),
+        json!({"id": "a1", "type": "assistant", "time": {"created": 2},
+               "content": [{"type": "reasoning", "text": "thinking", "native": {"signature": "sig"}},
+                           {"type": "text", "text": "answer"}]}),
+        json!({"id": "u2", "type": "user", "time": {"created": 3}, "text": "second"}),
     ];
-    opencode1::entries(&messages, 1, &Known::default()).unwrap()
+    opencode2::entries(&messages, 1, &Known::default()).unwrap()
 }
 
 fn drop(since: u64, mid: &str, part: &str) -> Edit {
@@ -39,7 +36,7 @@ fn drop(since: u64, mid: &str, part: &str) -> Edit {
 fn an_accepted_view_waits_for_the_next_step_boundary() {
     let entries = entries();
     let mut views = Views::default();
-    let view = View::seal(1, vec![drop(1, "u2", "t3")]);
+    let view = View::seal(1, vec![drop(1, "u2", "text")]);
     views
         .accept(view.clone(), &entries, None, &rules(SignedParts::None))
         .unwrap();
@@ -65,11 +62,11 @@ fn a_view_renders_at_the_plan_version_it_was_first_rendered_at() {
     let entries = entries();
     let rules = rules(SignedParts::None);
     assert_eq!(Views::default().applied_plan_version(), PLAN_VERSION);
-    let first = View::seal(1, vec![drop(1, "u2", "t3")]);
+    let first = View::seal(1, vec![drop(1, "u2", "text")]);
     let mut older: Views = serde_json::from_value(json!({"applied": first})).unwrap();
     assert_eq!(older.applied_plan_version(), super::UNRECORDED_PLAN_VERSION);
     assert_eq!(older.applied_plan_version(), 2);
-    let next = View::seal(2, vec![drop(1, "u2", "t3"), drop(2, "u1", "t1")]);
+    let next = View::seal(2, vec![drop(1, "u2", "text"), drop(2, "u1", "text")]);
     older.accept(next, &entries, None, &rules).unwrap();
     assert_eq!(
         older.applied_plan_version(),
@@ -93,7 +90,7 @@ fn a_tampered_or_older_view_is_refused_and_changes_nothing() {
     let entries = entries();
     let rules = rules(SignedParts::None);
     let mut views = Views::default();
-    let mut tampered = View::seal(1, vec![drop(1, "u2", "t3")]);
+    let mut tampered = View::seal(1, vec![drop(1, "u2", "text")]);
     tampered.version = 2;
     assert_eq!(
         views.accept(tampered, &entries, None, &rules),
@@ -119,7 +116,7 @@ fn an_edit_backdated_to_an_applied_version_is_refused() {
     let mut views = Views::default();
     views
         .accept(
-            View::seal(1, vec![drop(1, "u1", "t1")]),
+            View::seal(1, vec![drop(1, "u1", "text")]),
             &entries,
             None,
             &rules,
@@ -127,7 +124,7 @@ fn an_edit_backdated_to_an_applied_version_is_refused() {
         .unwrap();
     views.at_step_boundary(&entries, None, &rules);
     // Version 1 never held this edit, so it can't claim to have come with it.
-    let backdated = View::seal(2, vec![drop(1, "u1", "t1"), drop(1, "u2", "t3")]);
+    let backdated = View::seal(2, vec![drop(1, "u1", "text"), drop(1, "u2", "text")]);
     assert_eq!(
         views.accept(backdated, &entries, None, &rules),
         Err(Fit::Refused(ViewRefusal::BadSince))
@@ -153,7 +150,7 @@ fn a_view_naming_what_the_transcript_lacks_or_breaking_signed_thinking_is_refuse
     // thinking was signed after, while the reply stays.
     assert_eq!(
         views.accept(
-            View::seal(1, vec![drop(1, "u1", "t1")]),
+            View::seal(1, vec![drop(1, "u1", "text")]),
             &entries,
             None,
             &rules(SignedParts::Bound)
@@ -161,7 +158,7 @@ fn a_view_naming_what_the_transcript_lacks_or_breaking_signed_thinking_is_refuse
         Err(Fit::Refused(ViewRefusal::Rule(
             RuleBreak::SignedPartInvalid {
                 mid: "a1".into(),
-                part: "r1".into()
+                part: "0".into()
             }
         )))
     );
@@ -179,7 +176,7 @@ fn a_pending_view_that_no_longer_fits_at_the_boundary_is_dropped_and_reported() 
     views.at_step_boundary(&entries, None, &rules);
     views
         .accept(
-            View::seal(2, vec![drop(2, "u2", "t3")]),
+            View::seal(2, vec![drop(2, "u2", "text")]),
             &entries,
             None,
             &rules,
@@ -244,7 +241,7 @@ fn a_window_checks_views_over_what_it_holds_and_moves_with_the_cut() {
     let before = views.clone();
     assert_eq!(
         views.accept(
-            View::seal(2, vec![cut(2, &base.through), drop(2, &base.through, "t1")]),
+            View::seal(2, vec![cut(2, &base.through), drop(2, &base.through, "text")]),
             window,
             Some(&base),
             &rules
@@ -277,7 +274,7 @@ fn a_window_checks_views_over_what_it_holds_and_moves_with_the_cut() {
 
     views.pending = Some(View::seal(
         3,
-        vec![cut(3, later), drop(3, &entries[0].mid, "t1")],
+        vec![cut(3, later), drop(3, &entries[0].mid, "text")],
     ));
     let after = &window[1..];
     assert_eq!(views.at_step_boundary(after, Some(&moved), &rules), None);
@@ -296,18 +293,17 @@ fn a_moved_window_keeps_the_whole_transcripts_numbers_and_marker_checkpoint() {
     let mut rows = Vec::new();
     for n in 0..6 {
         rows.push(
-            json!({"info": {"id": format!("u{n}"), "role": "user", "time": {"created": 2 * n + 1}},
-            "parts": [{"id": format!("t{n}"), "type": "text", "text": "question"},
-                      {"id": format!("x{n}"), "type": "text", "text": "more"}]}),
+            json!({"id": format!("u{n}"), "type": "user", "time": {"created": 2 * n + 1},
+            "skills": [{"text": "question"}], "text": "more"}),
         );
-        rows.push(json!({"info": {"id": format!("a{n}"), "role": "assistant", "time": {"created": 2 * n + 2}, "finish": "stop"},
-            "parts": [{"id": format!("r{n}"), "type": "text", "text": "answer"}]}));
+        rows.push(json!({"id": format!("a{n}"), "type": "assistant", "time": {"created": 2 * n + 2},
+            "content": [{"type": "text", "text": "answer"}]}));
     }
     let moved = super::Moved {
         through: "a2".into(),
         checkpoint: 3,
     };
-    let mut whole = opencode1::entries(&rows, 1, &Known::default()).unwrap();
+    let mut whole = opencode2::entries(&rows, 1, &Known::default()).unwrap();
     crate::neutral::number_session(&mut whole, Some(&moved));
     assert!(
         whole[..6]
@@ -327,7 +323,7 @@ fn a_moved_window_keeps_the_whole_transcripts_numbers_and_marker_checkpoint() {
         ordinal: whole[5].ordinal,
         checkpoint: moved.checkpoint,
     };
-    let mut window = opencode1::entries(&rows[6..], base.ordinal + 1, &Known::default()).unwrap();
+    let mut window = opencode2::entries(&rows[6..], base.ordinal + 1, &Known::default()).unwrap();
     crate::neutral::number(base.checkpoint, &mut window);
     assert_eq!(window, whole[6..].to_vec());
     assert_eq!(

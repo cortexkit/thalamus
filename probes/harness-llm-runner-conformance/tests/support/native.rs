@@ -111,7 +111,7 @@ fn host(root: &Path, name: &str) -> Result<(Client, String), HarnessError> {
             .map_err(|e| error(format!("the server's attach file: {e}")))?,
     )
     .map_err(error)?;
-    let endpoint = thalamus_harness_opencode::runner::ServerEndpoint {
+    let endpoint = thalamus_harness_opencode::http::ServerEndpoint {
         base_url: attach["url"]
             .as_str()
             .ok_or_else(|| error("the attach file names no url"))?

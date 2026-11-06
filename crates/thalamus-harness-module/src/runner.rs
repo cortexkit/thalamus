@@ -31,7 +31,6 @@ mod io_phase;
 mod lifecycle;
 mod lineage;
 pub(crate) mod media;
-mod native_window;
 mod notices;
 mod output_refs;
 pub mod plan;
@@ -54,9 +53,9 @@ pub use store::session_parts::Shared;
 mod structured;
 mod subscribe;
 #[cfg(test)]
-mod system_tests;
-#[cfg(test)]
 pub(crate) mod test_providers;
+#[cfg(test)]
+pub(crate) mod stand_in;
 #[cfg(test)]
 mod tests;
 mod turn_events;
@@ -106,7 +105,7 @@ use store::Store;
 use subc_protocol::{scope::ScopeStamp, BindIdentity, Principal};
 use thalamus_harness::{
     contract::{DeliveryId, SessionHandle},
-    ledger::{DeliveryCaller, Ledger, ReceiptChange},
+    ledger::ReceiptChange,
 };
 
 pub type Error = crate::Error;
@@ -138,28 +137,6 @@ const ADOPT_CATCH_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(
 use cortexkit_role_llm_runner::run::interrupt_reasons::{
     HOST_EXITED, RUNNER_CRASH, RUNNER_SHUTDOWN,
 };
-
-/// Whether a held delivery may still be handed to the host, as the private-host runner
-/// asks just before each handoff.
-///
-/// Every delivery this module makes is one of two kinds, and both stay current until
-/// they are handed over:
-///
-/// - one the runner made for a `session.send`, whose id carries [`DELIVERY_PREFIX`].
-///   A retracted one has already been moved to `not_sent` in the ledger, so it never
-///   reaches this check;
-/// - a tool provider's system notice, which `native_tools::notice_request` builds from
-///   a provider's route push and the ledger records with a provider caller. A provider
-///   that wants to withdraw a notice needs a contract op for that, and none exists yet.
-///
-/// Anything else is unknown to the module (`unknown_effect`): nobody can vouch for it,
-/// so it is not delivered.
-pub(crate) fn still_current(ledger: &Ledger, id: &DeliveryId) -> bool {
-    id.0.starts_with(DELIVERY_PREFIX)
-        || ledger.record(id).ok().flatten().is_some_and(|receipt| {
-            matches!(receipt.request.caller, DeliveryCaller::Provider { .. })
-        })
-}
 
 /// The ledger listener that wakes the runner's watcher when the outcome of one of the
 /// runner's own deliveries is recorded, so it records the change at once instead of
@@ -711,18 +688,6 @@ pub fn describe() -> Value {
     describe_with(host::RunLimitSupport::default())
 }
 
-/// The `role.describe` a running module serves. Its OpenCode host enforces `tools: []`
-/// through the session permission it sets at creation, and the output cap and step
-/// limit through the plugin's step hook, which a running module always installs. An
-/// offline export certifies this answer, since the provider compares it at Setup.
-pub fn served_describe() -> Value {
-    describe_with(host::RunLimitSupport {
-        no_tools: true,
-        max_output_tokens: true,
-        max_steps: true,
-    })
-}
-
 /// `role.describe` for a runner whose host enforces the run limits in `limits`: each of
 /// the `no_tools`, `max_output_tokens` and `max_steps` groups is declared only while the
 /// host enforces it, so an owner never sends a limit that would be refused.
@@ -889,10 +854,8 @@ impl Binding {
     /// The session reference (llm-runner contract §14.1, crate 0.7.0 and later; not
     /// the folder-based `session_ref_v1`): this runner's module id, the harness and the
     /// session, never the project folder, so every spelling of one folder names the
-    /// same session. A compaction provider binds with harness `runner` and the same
-    /// session id, so it gets the same reference: that harness is replaced by
-    /// `opencode`, the harness Setup reports. Pi bindings use the separate Pi module
-    /// identity rather than the OpenCode module's principal.
+    /// same session. Pi bindings use the separate Pi module identity rather than the
+    /// OpenCode module's principal.
     pub fn session_ref(&self) -> Result<String, Refusal> {
         Ok(cortexkit_role_llm_runner::session_ref(
             &cortexkit_role_llm_runner::SessionIdentity {
@@ -903,11 +866,7 @@ impl Binding {
         ))
     }
     fn harness(&self) -> &str {
-        if self.identity.harness == crate::compaction::RUNNER_BIND_HARNESS {
-            "opencode"
-        } else {
-            self.identity.harness.as_str()
-        }
+        self.identity.harness.as_str()
     }
     /// The caller's daemon-attested module identity. A `direct` or unverified caller
     /// has none and can never be a session's owner.
@@ -1449,40 +1408,7 @@ impl Runner {
     /// before it, so the outcome of each of its deliveries wakes its watcher at once. An
     /// outcome recorded while no runner listened (before a restart, say) is picked up by
     /// the watcher's sweep, which reads every outstanding send's receipt from the ledger.
-    pub fn new(
-        store: Arc<cortexkit_store::SqliteStore>,
-        high_water: Arc<thalamus_high_water::HighWater>,
-        ledger: crate::management::SharedLedger,
-        host: Arc<dyn host::Host>,
-        plans: Option<Arc<dyn Provider>>,
-    ) -> Result<Arc<Self>, Error> {
-        Self::with_clock(
-            store,
-            high_water,
-            ledger,
-            host,
-            plans,
-            Arc::new(|| crate::now().0),
-        )
-    }
-    pub fn with_clock(
-        store: Arc<cortexkit_store::SqliteStore>,
-        high_water: Arc<thalamus_high_water::HighWater>,
-        ledger: crate::management::SharedLedger,
-        host: Arc<dyn host::Host>,
-        plans: Option<Arc<dyn Provider>>,
-        clock: Clock,
-    ) -> Result<Arc<Self>, Error> {
-        Self::with_hosts_and_clock(
-            store,
-            high_water,
-            ledger,
-            BTreeMap::from([("opencode".to_owned(), host)]),
-            plans,
-            clock,
-        )
-    }
-
+    ///
     /// Register hosts by harness name. The registry stays fixed for this runner's lifetime.
     pub fn with_hosts(
         store: Arc<cortexkit_store::SqliteStore>,

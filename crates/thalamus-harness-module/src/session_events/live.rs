@@ -352,40 +352,6 @@ mod tests {
         Mutex as StdMutex,
     };
 
-    #[test]
-    fn a_live_step_hint_carries_the_closed_body_and_no_notice_headers() {
-        use cortexkit_role_llm_runner::step_events::{decode_step_finished, StepFinished, StepRef};
-        let hint = StepFinished::new(
-            StepRef::new(crate::MODULE_ID, "session-ref", "lineage", 7),
-            "run",
-            "msg_step",
-            std::num::NonZeroU64::MIN,
-            "completed",
-            "opencode",
-            "session",
-            "provider",
-            "model",
-            10,
-            11,
-        )
-        .with_harness_step_ref("msg_step");
-        let notice = Notice::step_finished(&hint, None, None).unwrap();
-        let (headers, payload) = wire(&notice);
-        assert!(headers.is_empty());
-        assert_eq!(payload.as_ref(), notice.body.as_bytes());
-        assert_eq!(
-            decode_step_finished(&notice.subject("acme").unwrap(), &payload).unwrap(),
-            hint
-        );
-        let mut unclosed: Value = serde_json::from_slice(&payload).unwrap();
-        unclosed["prompt"] = json!("private content");
-        assert!(decode_step_finished(
-            &notice.subject("acme").unwrap(),
-            &serde_json::to_vec(&unclosed).unwrap()
-        )
-        .is_err());
-    }
-
     /// The notice carries no body, only the key, the body's digest and the labels.
     #[test]
     fn a_published_notice_carries_headers_and_no_body() {

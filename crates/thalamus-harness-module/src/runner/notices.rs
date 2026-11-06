@@ -313,8 +313,8 @@ mod tests {
     /// results in the session's current history line are served there.
     #[tokio::test]
     async fn an_opencode2_ride_is_a_notice_on_the_message_holding_its_tool_item() {
-        let f = crate::runner::tests::fixture();
-        let owner = crate::runner::tests::owner();
+        let f = crate::runner::stand_in::fixture();
+        let owner = crate::runner::stand_in::owner();
         f.call(
             &owner,
             "session.send",

@@ -1,4 +1,4 @@
-//! The launch settings the runner hands the private-host manager.
+//! The launch settings a session's host is started with.
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use thalamus_harness::{contract::*, ledger::*};
@@ -11,44 +11,6 @@ pub type SharedLedger = Arc<Mutex<Ledger>>;
 pub struct OpenModel {
     pub id: String,
     pub provider: String,
-}
-
-/// One private-host launch as the runner asks the manager for it. It is serialized only
-/// to compute the launch digest that guards the manager's open idempotency key.
-#[derive(Debug, Serialize)]
-pub struct OpenParams {
-    pub project_root: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<OpenModel>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub native_id: Option<NativeSessionId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scope: Option<SessionScope>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub native_tools: Vec<crate::native_tools::Selection>,
-    pub open_id: uuid::Uuid,
-    #[serde(flatten)]
-    pub bootstrap: Bootstrap,
-    /// The OpenCode 1 model variant every prompt carries, from the first send's
-    /// `model.variant`.
-    #[serde(skip)]
-    pub model_variant: Option<String>,
-    /// The runner session this host serves.
-    #[serde(skip)]
-    pub runner_session_ref: Option<String>,
-    /// Create the native session with every tool denied. This is never taken from a
-    /// request body: the runner sets it when it admits a session whose first send asks
-    /// for no tools (`tools: []`).
-    #[serde(skip)]
-    pub no_tools: bool,
-    /// The runner's `submit_result` definition the host offers, set by the runner for a
-    /// session admitted with `structured_output` in `submit_tool` mode.
-    #[serde(skip)]
-    pub submit: Option<serde_json::Value>,
-    /// The agent the session's published events name when the open has no route stamp
-    /// to read it from, set by the runner from the session's admission.
-    #[serde(skip)]
-    pub agent: Option<String>,
 }
 
 /// Immutable host instructions and native tool policy for a session.
@@ -90,102 +52,6 @@ impl Permissions {
             _ => false,
         })
     }
-
-    pub(crate) fn apply(&self, settings: &mut serde_json::Value) {
-        if settings["permission"] == "deny" {
-            return;
-        }
-        let mut tools = settings["permission"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        if let Some(action) = settings["permission"].as_str() {
-            tools.insert("*".into(), serde_json::json!(action));
-        }
-        for rule in &self.deny {
-            let fragment = match rule {
-                serde_json::Value::String(name) => {
-                    serde_json::Map::from_iter([(name.clone(), serde_json::json!("deny"))])
-                }
-                serde_json::Value::Object(tools) => tools.clone(),
-                _ => unreachable!("permissions validated before launch"),
-            };
-            for (tool, rule) in fragment {
-                if tools.get(&tool).is_some_and(|rule| rule == "deny") {
-                    continue;
-                }
-                if let Some(patterns) = rule.as_object() {
-                    let mut merged = tools
-                        .get(&tool)
-                        .and_then(serde_json::Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Some(action) = tools.get(&tool).and_then(serde_json::Value::as_str) {
-                        merged.insert("*".into(), serde_json::json!(action));
-                    }
-                    merged.extend(patterns.clone());
-                    tools.insert(tool, serde_json::json!(merged));
-                } else {
-                    tools.insert(tool, rule);
-                }
-            }
-        }
-        settings["permission"] = serde_json::json!(tools);
-    }
-}
-
-/// The source of an already-open session's project root.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RootSource {
-    NativeTools,
-    OpenSession,
-}
-
-/// Named launch refusals, sent as `{"ok":false,"error":<name>}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpenRefusal {
-    ProjectRootRelative,
-    ModelInvalid,
-    ProjectRootMismatch(RootSource),
-}
-impl OpenRefusal {
-    pub fn reply(self) -> serde_json::Value {
-        let error = match self {
-            Self::ProjectRootRelative => "project_root_relative",
-            Self::ModelInvalid => "model_invalid",
-            Self::ProjectRootMismatch(source) => {
-                return serde_json::json!({"ok":false,"error":"project_root_mismatch","differs_from":source})
-            }
-        };
-        serde_json::json!({"ok":false,"error":error})
-    }
-}
-
-impl OpenParams {
-    /// Validate what the module can judge without a host, and return the project root.
-    pub fn check(&self) -> Result<std::path::PathBuf, OpenRefusal> {
-        if !std::path::Path::new(&self.project_root).is_absolute() {
-            return Err(OpenRefusal::ProjectRootRelative);
-        }
-        if self
-            .model
-            .as_ref()
-            .is_some_and(|model| model.provider.is_empty() || model.id.is_empty())
-        {
-            return Err(OpenRefusal::ModelInvalid);
-        }
-        Ok(self.project_root.clone().into())
-    }
-}
-
-/// The manager's answer to a successful launch: the session and the native tools the
-/// host registered.
-pub fn open_reply(
-    session: SessionHandle,
-    native_tools: Vec<crate::native_tools::Registration>,
-) -> serde_json::Value {
-    serde_json::json!({"ok":true,"session":session,"native_tools":native_tools})
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

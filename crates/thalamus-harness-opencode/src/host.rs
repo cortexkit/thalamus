@@ -18,42 +18,31 @@ use hyper_util::rt::TokioIo;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod config_dirs;
 mod session_dir;
 pub use session_dir::session_directory;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod bound_port;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod logging;
 pub use identity::ProcessIdentity;
 use thalamus_harness::process_identity as identity;
 
-/// The OpenCode host generation a launch runs. 1.x and 2.x are different hosts with different
-/// routes, readiness, configuration and plugin loaders, so every lane-dependent choice keys on
-/// this rather than on a version string.
+/// The host generation an inventory record names. Only OpenCode 2 hosts are launched, and
+/// every record this module writes says so. A record of an OpenCode 1 host (lane `v1`, or a
+/// schema 1 record without a lane) no longer parses, so the sweep reports it as refused and
+/// never signals the process it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostLane {
-    V1,
     V2,
 }
 
-/// Exact executable versions this module accepts, and the lane each one runs.
-pub const ACCEPTED: &[(&str, HostLane)] = &[
-    ("1.18.35", HostLane::V1),
-    ("2.0.26", HostLane::V2),
-    ("2.2.3", HostLane::V2),
-];
+/// Exact executable versions this module accepts.
+pub const ACCEPTED: &[&str] = &["2.0.26", "2.2.3"];
 
-/// The lane of an exact accepted version. Any other version, including a newer patch, is refused
-/// until its routes, plugin loader and process behaviour have been checked against this module
-/// and it is added to `ACCEPTED`.
-pub fn accepted_lane(version: &str) -> Option<HostLane> {
-    ACCEPTED
-        .iter()
-        .find(|(accepted, _)| *accepted == version)
-        .map(|(_, lane)| *lane)
+/// Whether `version` is exactly an accepted one. Any other version, including a newer patch,
+/// is refused until its routes, plugin loader and process behaviour have been checked against
+/// this module and it is added to `ACCEPTED`.
+pub fn accepted(version: &str) -> bool {
+    ACCEPTED.contains(&version)
 }
 
 pub const STARTUP_BUDGET: Duration = Duration::from_secs(30);
@@ -69,8 +58,6 @@ const PREVIOUS_LOG_FILE: &str = "server.log.previous";
 pub struct ServerEndpoint {
     pub base_url: String,
     pub password: String,
-    /// Selects the readiness route: 1.x serves `/global/health`, 2.x serves `/api/info`.
-    pub lane: HostLane,
 }
 
 impl fmt::Debug for ServerEndpoint {
@@ -78,7 +65,6 @@ impl fmt::Debug for ServerEndpoint {
         f.debug_struct("ServerEndpoint")
             .field("base_url", &self.base_url)
             .field("password", &"[redacted]")
-            .field("lane", &self.lane)
             .finish()
     }
 }
@@ -90,8 +76,6 @@ pub struct HostConfig {
     /// A dedicated directory for this launch, including HOME, XDG roots and working directory.
     pub state_dir: PathBuf,
     pub inventory_dir: PathBuf,
-    /// Set only for a head instance; `None` for every sealed private host.
-    pub head: Option<HeadLaunch>,
     /// OpenCode plugin entry points loaded before the bridge in every host, such as the
     /// person's auth plugins, so the bridge's hooks see what they add. They supply
     /// credentials, never tools: a host's tools still come only from its plan.
@@ -119,17 +103,6 @@ pub struct Login {
 /// How long one unattended login may take before the launch is refused.
 const LOGIN_DEADLINE: Duration = Duration::from_secs(60);
 
-/// A head instance: the private host that serves one person-driven head session, seeded
-/// from the person's own OpenCode database. It keeps the private HOME, XDG roots and
-/// sealing of every launch, with three differences.
-#[derive(Clone, Debug)]
-pub struct HeadLaunch {
-    /// The head's project directory, used as the host's working directory instead of the
-    /// private session folder, so the seeded session stays in the project it was created
-    /// in and OpenCode resolves the same project for it.
-    pub project_root: PathBuf,
-}
-
 #[derive(Clone)]
 pub struct BridgeLaunch {
     /// Re-admit the retained native session when the plugin starts: a GET does not
@@ -137,8 +110,7 @@ pub struct BridgeLaunch {
     pub resume_session: Option<String>,
     /// Appended instruction text, materialized in the private launch directory.
     pub system: Option<String>,
-    /// On V1 the bridge entry file (`index.mjs`); on V2 the bridge directory, because OpenCode 2
-    /// drops a configured plugin that is a plain file.
+    /// The bridge directory: OpenCode 2 drops a configured plugin that is a plain file.
     pub plugin: PathBuf,
     pub url: String,
     pub token: String,
@@ -146,11 +118,11 @@ pub struct BridgeLaunch {
     pub providers: serde_json::Value,
     pub native_tools: bool,
     /// OpenCode 2 built-in plugin ids to remove, such as `opencode.tool.shell`, for built-ins a
-    /// module tool replaces under another name. Must be empty on V1, which has no such switch.
+    /// module tool replaces under another name.
     pub disabled_builtins: Vec<String>,
     /// Set for a runner-managed session, whose history belongs to the runner and its
-    /// compaction provider: the host then writes `compaction.auto=false` (and on V1
-    /// `prune=false`) so OpenCode never compacts behind the owner's back.
+    /// compaction provider: the host then writes `compaction.auto=false` so OpenCode never
+    /// compacts behind the owner's back.
     pub own_compaction: bool,
 }
 
@@ -160,7 +132,6 @@ pub enum HostError {
     UnsupportedPlatform,
     Io(io::Error),
     StartupTimeout,
-    PortNotAdvertised,
     ChildExited,
     AuthenticationRejected,
     Health(String),
@@ -169,7 +140,7 @@ pub enum HostError {
     InvalidRecord(String),
     ShutdownTimeout(u32),
     Worker(String),
-    /// A bridge launch that breaks a lane rule; refused before anything is spawned.
+    /// A bridge launch that breaks a launch rule; refused before anything is spawned.
     InvalidLaunch(String),
     /// OpenCode 2 did not load the bridge plugin as `active`.
     BridgeInactive(String),
@@ -188,10 +159,6 @@ impl fmt::Display for HostError {
             }
             Self::Io(e) => write!(f, "OpenCode host I/O: {e}"),
             Self::StartupTimeout => write!(f, "OpenCode startup exceeded its 30 second budget"),
-            Self::PortNotAdvertised => write!(
-                f,
-                "OpenCode did not advertise its bound loopback port on stdout"
-            ),
             Self::ChildExited => write!(f, "OpenCode exited before admission"),
             Self::AuthenticationRejected => {
                 write!(f, "OpenCode rejected the private server password")
@@ -257,8 +224,8 @@ fn signal_group(group: &identity::OwnedProcessGroup, signal: i32) -> Result<bool
 #[serde(deny_unknown_fields)]
 pub struct HostRecord {
     pub module: String,
-    /// 1: written before lanes existed, always a 1.x host and without `lane`.
-    /// 2: carries `lane`. The sweep reads both so an upgrade still reaps older orphans.
+    /// 2: carries `lane`. Schema 1 records, written before lanes existed, were always of
+    /// OpenCode 1 hosts and are no longer read.
     pub schema: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<HostLane>,
@@ -275,9 +242,6 @@ pub struct HostHandle {
     endpoint: ServerEndpoint,
     version: String,
     process: Option<OwnedProcess>,
-    /// A head instance's project folder, which it serves its head from instead of the
-    /// private folder inside its state directory.
-    head_folder: Option<PathBuf>,
 }
 
 /// A server paused by [`HostHandle::pause`]; it runs again when this drops.
@@ -306,9 +270,6 @@ impl HostHandle {
     pub fn endpoint(&self) -> &ServerEndpoint {
         &self.endpoint
     }
-    pub fn lane(&self) -> HostLane {
-        self.endpoint.lane
-    }
     /// The exact accepted version both the executable and the running server reported.
     pub fn version(&self) -> &str {
         &self.version
@@ -326,16 +287,11 @@ impl HostHandle {
             .map(|p| p.record.state_dir.join(STARTUP_LOG_FILE))
     }
 
-    /// The folder this host serves its sessions from: for a worker host, its own project
-    /// root inside the host's state directory, the same folder on every launch of that
-    /// directory; for a head instance, the head's own project folder.
+    /// The folder this host serves its sessions from: its own project root inside the
+    /// host's state directory, the same folder on every launch of that directory.
     pub fn session_directory(&self) -> Option<PathBuf> {
         let process = self.process.as_ref()?;
-        Some(
-            self.head_folder
-                .clone()
-                .unwrap_or_else(|| session_directory(&process.record.state_dir)),
-        )
+        Some(session_directory(&process.record.state_dir))
     }
 
     /// Pause the server process this handle owns until the returned guard drops, so it
@@ -414,9 +370,9 @@ pub async fn start(config: HostConfig) -> Result<HostHandle, HostError> {
 }
 
 /// Starts the private host with a plugin that refuses unadmitted model/tool steps, passing
-/// its module URL explicitly and its bearer token through an inherited pipe. On V2 the
-/// bridge must also be loaded and `active` before the host is returned, because OpenCode 2
-/// keeps running turns without a plugin that failed to load.
+/// its module URL explicitly and its bearer token through an inherited pipe. The bridge must
+/// also be loaded and `active` before the host is returned, because OpenCode 2 keeps running
+/// turns without a plugin that failed to load.
 pub async fn start_managed(
     config: HostConfig,
     bridge: BridgeLaunch,
@@ -450,9 +406,8 @@ async fn start_managed_mode(
 ) -> Result<HostHandle, HostError> {
     let deadline = tokio::time::Instant::now() + budget;
     let probed = probe_version(&config, deadline).await?;
-    validate_bridge(&bridge, probed.lane)?;
+    validate_bridge(&bridge)?;
     let plugin = fs::canonicalize(&bridge.plugin)?;
-    let lane = probed.lane;
     let spawned = tokio::task::spawn_blocking(move || {
         prepare_spawn_mode(
             config,
@@ -468,45 +423,38 @@ async fn start_managed_mode(
         .map_err(|_| HostError::StartupTimeout)?
         .map_err(|e| HostError::Worker(e.to_string()))??;
     let mut handle = admit(handle, deadline).await?;
-    if lane == HostLane::V2 {
-        if let Err(error) = handle.endpoint.bridge_active(&plugin, deadline).await {
-            let log_path = handle
-                .log_path()
-                .expect("a spawned host has a private log path");
-            let cause = handle.shutdown().await.err().unwrap_or(error);
-            return Err(HostError::ReadinessFailed {
-                cause: Box::new(cause),
-                log_path,
-            });
-        }
+    if let Err(error) = handle.endpoint.bridge_active(&plugin, deadline).await {
+        let log_path = handle
+            .log_path()
+            .expect("a spawned host has a private log path");
+        let cause = handle.shutdown().await.err().unwrap_or(error);
+        return Err(HostError::ReadinessFailed {
+            cause: Box::new(cause),
+            log_path,
+        });
     }
     Ok(handle)
 }
 
-/// The exact executable version and the lane it selects.
+/// The exact executable version.
 #[derive(Clone, Debug)]
 struct Probed {
     version: String,
-    lane: HostLane,
 }
 
-/// 1.x prints the bare version (`1.18.35`); 2.x prints `opencode v2.0.26`. An accepted version
-/// must arrive in its own lane's measured form, so a differently shaped answer, such as a 2.x
-/// build printing a 1.x number, is refused instead of selecting a lane by number alone.
-pub fn parse_version_output(stdout: &str) -> Result<(String, HostLane), HostError> {
+/// OpenCode 2 prints `opencode v2.0.26`. An accepted version must arrive in that measured
+/// form, so a differently shaped answer, such as a bare `2.2.3`, is refused instead of
+/// being taken by number alone.
+pub fn parse_version_output(stdout: &str) -> Result<String, HostError> {
     let line = stdout.trim();
-    let (version, prefixed) = match line.strip_prefix("opencode v") {
-        Some(version) => (version, true),
-        None => (line, false),
-    };
-    match accepted_lane(version) {
-        Some(lane) if prefixed == (lane == HostLane::V2) => Ok((version.to_owned(), lane)),
+    match line.strip_prefix("opencode v") {
+        Some(version) if accepted(version) => Ok(version.to_owned()),
         _ => Err(HostError::VersionRefused(line.to_owned())),
     }
 }
 
 /// Runs `--version` in a throwaway HOME: even this short command must not read the
-/// operator's configuration, and its answer picks the lane before anything is written.
+/// operator's configuration, and its answer is checked before anything is written.
 async fn probe_version(
     config: &HostConfig,
     deadline: tokio::time::Instant,
@@ -551,51 +499,36 @@ async fn probe_version(
     if !output.status.success() {
         return Err(HostError::VersionRefused(stdout.trim().to_owned()));
     }
-    let (version, lane) = parse_version_output(&stdout)?;
-    Ok(Probed { version, lane })
+    let version = parse_version_output(&stdout)?;
+    Ok(Probed { version })
 }
 
-/// Lane rules for the bridge launch, checked before anything is spawned.
-fn validate_bridge(bridge: &BridgeLaunch, lane: HostLane) -> Result<(), HostError> {
-    if lane == HostLane::V2 {
-        if let Some(field) = bridge
-            .providers
-            .get("thalamus_bootstrap_field")
-            .and_then(serde_json::Value::as_str)
-        {
-            return Err(HostError::BootstrapUnsupported(field.into()));
-        }
+/// Rules for the bridge launch, checked before anything is spawned.
+fn validate_bridge(bridge: &BridgeLaunch) -> Result<(), HostError> {
+    if let Some(field) = bridge
+        .providers
+        .get("thalamus_bootstrap_field")
+        .and_then(serde_json::Value::as_str)
+    {
+        return Err(HostError::BootstrapUnsupported(field.into()));
     }
-    let metadata = fs::metadata(&bridge.plugin)?;
-    match lane {
-        HostLane::V1 => {
-            fs::read(&bridge.plugin)?;
-            if !bridge.disabled_builtins.is_empty() {
-                return Err(HostError::InvalidLaunch(
-                    "OpenCode 1.x cannot disable built-in plugins".into(),
-                ));
-            }
-        }
-        HostLane::V2 => {
-            // OpenCode 2 drops a plain-file plugin with only a log warning, then runs turns
-            // without it; refuse here instead of relying on the later plugin-state check.
-            if !metadata.is_dir() {
-                return Err(HostError::InvalidLaunch(
-                    "OpenCode 2 bridge plugin must be a directory".into(),
-                ));
-            }
-            for id in &bridge.disabled_builtins {
-                let name = id.strip_prefix("opencode.tool.").unwrap_or_default();
-                if name.is_empty()
-                    || !name.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-.".contains(&b)
-                    })
-                {
-                    return Err(HostError::InvalidLaunch(format!(
-                        "only opencode.tool.* built-ins may be disabled, not {id:?}"
-                    )));
-                }
-            }
+    // OpenCode 2 drops a plain-file plugin with only a log warning, then runs turns
+    // without it; refuse here instead of relying on the later plugin-state check.
+    if !fs::metadata(&bridge.plugin)?.is_dir() {
+        return Err(HostError::InvalidLaunch(
+            "OpenCode 2 bridge plugin must be a directory".into(),
+        ));
+    }
+    for id in &bridge.disabled_builtins {
+        let name = id.strip_prefix("opencode.tool.").unwrap_or_default();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-.".contains(&b))
+        {
+            return Err(HostError::InvalidLaunch(format!(
+                "only opencode.tool.* built-ins may be disabled, not {id:?}"
+            )));
         }
     }
     Ok(())
@@ -607,13 +540,7 @@ async fn admit(
 ) -> Result<HostHandle, HostError> {
     let admitted = tokio::time::timeout_at(deadline, wait_ready(&mut handle))
         .await
-        .unwrap_or_else(|_| {
-            Err(if handle.record().is_some_and(|record| record.port == 0) {
-                HostError::PortNotAdvertised
-            } else {
-                HostError::StartupTimeout
-            })
-        });
+        .unwrap_or(Err(HostError::StartupTimeout));
     if let Err(error) = admitted {
         let log_path = handle
             .log_path()
@@ -635,21 +562,7 @@ async fn admit(
     Ok(handle)
 }
 
-async fn discover_bound_port(handle: &mut HostHandle) -> Result<(), HostError> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if let Some(process) = handle.process.as_mut() {
-        if let Some(port) = process._log.take_bound_port() {
-            let port = port.await.map_err(|_| HostError::PortNotAdvertised)?;
-            handle.endpoint.base_url = format!("http://127.0.0.1:{port}");
-            process.record.port = port;
-            persist_record(&process.record_path, &process.record)?;
-        }
-    }
-    Ok(())
-}
-
 async fn wait_ready(handle: &mut HostHandle) -> Result<(), HostError> {
-    discover_bound_port(handle).await?;
     loop {
         let process = handle.process.as_mut().ok_or(HostError::ChildExited)?;
         // Observe the exit without reaping, so shutdown can still signal the group.
@@ -681,13 +594,13 @@ async fn wait_ready(handle: &mut HostHandle) -> Result<(), HostError> {
     }
 }
 
-/// The plugin id the 2.x bridge entry declares in its `{id, setup}` default export.
+/// The plugin id the bridge entry declares in its `{id, setup}` default export.
 pub const V2_BRIDGE_PLUGIN_ID: &str = "thalamus";
 
 impl ServerEndpoint {
     /// Authenticated health is authoritative; listening log lines never admit a server.
-    /// 1.x answers `/global/health`; on 2.x that path is the unauthenticated web app, so the
-    /// version comes from authenticated `/api/info`.
+    /// `/global/health` is the unauthenticated web app on OpenCode 2, so the version comes
+    /// from authenticated `/api/info`.
     pub async fn health_version(&self) -> Result<String, HostError> {
         tokio::time::timeout(Duration::from_secs(5), self.read_health())
             .await
@@ -695,30 +608,13 @@ impl ServerEndpoint {
     }
 
     async fn read_health(&self) -> Result<String, HostError> {
-        match self.lane {
-            HostLane::V1 => {
-                #[derive(Deserialize)]
-                struct Health {
-                    healthy: bool,
-                    version: String,
-                }
-                let health: Health = serde_json::from_slice(&self.get("/global/health").await?)
-                    .map_err(|e| HostError::Health(e.to_string()))?;
-                if !health.healthy {
-                    return Err(HostError::Health("server reports unhealthy".into()));
-                }
-                Ok(health.version)
-            }
-            HostLane::V2 => {
-                #[derive(Deserialize)]
-                struct Info {
-                    version: String,
-                }
-                let info: Info = serde_json::from_slice(&self.get("/api/info").await?)
-                    .map_err(|e| HostError::Health(e.to_string()))?;
-                Ok(info.version)
-            }
+        #[derive(Deserialize)]
+        struct Info {
+            version: String,
         }
+        let info: Info = serde_json::from_slice(&self.get("/api/info").await?)
+            .map_err(|e| HostError::Health(e.to_string()))?;
+        Ok(info.version)
     }
 
     /// Polls `GET /api/plugin` until the one plugin loaded from `bridge_dir` is the bridge
@@ -918,8 +814,7 @@ fn login(
         // Without it, OpenCode 2 runs the login through its background service, starting
         // one on a fixed port if none answers: that service outlives the login, keeps
         // the database open, and keeps serving the plugins it started with, so a plugin
-        // added later can never log in. (OpenCode 1 has no background service and ignores
-        // the flag.)
+        // added later can never log in.
         let _ = fs::remove_file(&output_file);
         let output = private_file(&output_file)?;
         let mut command = std::process::Command::new(executable);
@@ -1065,30 +960,20 @@ fn file_uri(path: &Path) -> Result<String, HostError> {
     Ok(format!("file://{encoded}"))
 }
 
-/// The private configuration file for one launch. Both lanes take the legacy 1.x keys
-/// (`plugin`, `provider`, `model`, `enabled_providers`): OpenCode 2 migrates them. Only V2
-/// gets `compaction` and `plugins`, the 2.x switches for host compaction and built-ins.
-fn launch_settings(
-    lane: HostLane,
-    bridge: Option<&BridgeLaunch>,
-) -> Result<serde_json::Value, HostError> {
+/// The private configuration file for one launch. It takes the legacy keys (`plugin`,
+/// `provider`, `model`, `enabled_providers`), which OpenCode 2 migrates, and `compaction`
+/// and `plugins`, its switches for host compaction and built-ins.
+fn launch_settings(bridge: Option<&BridgeLaunch>) -> Result<serde_json::Value, HostError> {
     let mut settings =
         serde_json::json!({"$schema":"https://opencode.ai/config.json","enabled_providers":[]});
     let Some(launch) = bridge else {
         return Ok(settings);
     };
     let plugin = fs::canonicalize(&launch.plugin)?;
-    match lane {
-        HostLane::V1 => {
-            fs::read(&plugin)?;
-        }
-        HostLane::V2 => {
-            if !fs::metadata(&plugin)?.is_dir() {
-                return Err(HostError::InvalidLaunch(
-                    "OpenCode 2 bridge plugin must be a directory".into(),
-                ));
-            }
-        }
+    if !fs::metadata(&plugin)?.is_dir() {
+        return Err(HostError::InvalidLaunch(
+            "OpenCode 2 bridge plugin must be a directory".into(),
+        ));
     }
     if !launch.providers.is_object() {
         return Err(HostError::Health(
@@ -1110,15 +995,9 @@ fn launch_settings(
     }
     settings["plugin"] = serde_json::json!([file_uri(&plugin)?]);
     if launch.own_compaction {
-        // OpenCode 1.x also prunes old tool output when `prune` is on; either would
-        // change history behind its owner's back.
-        settings["compaction"] = if lane == HostLane::V1 {
-            serde_json::json!({"auto": false, "prune": false})
-        } else {
-            serde_json::json!({"auto": false})
-        };
+        settings["compaction"] = serde_json::json!({"auto": false});
     }
-    if lane == HostLane::V2 && !launch.disabled_builtins.is_empty() {
+    if !launch.disabled_builtins.is_empty() {
         let removals: Vec<String> = launch
             .disabled_builtins
             .iter()
@@ -1198,7 +1077,7 @@ fn prepare_spawn_mode(
     {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
-        let Probed { version, lane } = probed;
+        let Probed { version } = probed;
         let owner = read_identity(std::process::id())?.ok_or(HostError::ChildExited)?;
         private_dir(&config.inventory_dir)?;
         sweep_sync(&config.inventory_dir)?;
@@ -1255,18 +1134,12 @@ fn prepare_spawn_mode(
             private_dir(&state_dir.join(name))?;
         }
         // Every session is served from this folder, never from the caller's project; it is
-        // also the host's working directory. A head instance serves its head from the
-        // head's own project instead.
-        let session_folder = match &config.head {
-            Some(head) => fs::canonicalize(&head.project_root)?,
-            None => session_dir::prepare(&state_dir)?,
-        };
-        if lane == HostLane::V2 {
-            private_dir(&state_dir.join("tmp"))?;
-        }
+        // also the host's working directory.
+        let session_folder = session_dir::prepare(&state_dir)?;
+        private_dir(&state_dir.join("tmp"))?;
         let config_path = state_dir.join("opencode.json");
         let mut file = private_file(&config_path)?;
-        let mut settings = launch_settings(lane, bridge.as_ref())?;
+        let mut settings = launch_settings(bridge.as_ref())?;
         if let Some(list) = settings["plugin"].as_array_mut() {
             // OpenCode runs each hook in plugin order. The bridge freezes the system text
             // a model step sends, so it must run after every plugin that adds to it (an
@@ -1302,17 +1175,8 @@ fn prepare_spawn_mode(
             .as_ref()
             .map(|launch| token_pipe(&launch.token))
             .transpose()?;
-        // V1 advertises the port after its own successful bind. Pre-picking one
-        // would let another process claim it between our close and the host bind.
-        // V2's output contract has not been verified, so retain its existing path.
-        let listener = (lane == HostLane::V2)
-            .then(|| std::net::TcpListener::bind(("127.0.0.1", 0)))
-            .transpose()?;
-        let port = listener
-            .as_ref()
-            .map(|listener| listener.local_addr().map(|address| address.port()))
-            .transpose()?
-            .unwrap_or(0);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
         if port == 9999 {
             return Err(HostError::Health("reserved operator port".into()));
         }
@@ -1320,12 +1184,7 @@ fn prepare_spawn_mode(
         let password = random_token();
         let launch = random_token();
         let log_path = state_dir.join(STARTUP_LOG_FILE);
-        let open_log = if lane == HostLane::V1 {
-            logging::StartupLog::open_with_port
-        } else {
-            logging::StartupLog::open
-        };
-        let (log, stdout, stderr) = open_log(
+        let (log, stdout, stderr) = logging::StartupLog::open(
             &log_path,
             &password,
             bridge.as_ref().map(|b| b.token.as_str()),
@@ -1373,40 +1232,19 @@ fn prepare_spawn_mode(
         // plugin code, agents and commands, plus the project's `opencode.json` and its
         // AGENTS.md or CLAUDE.md; and it would scan `.claude/skills` and `.agents/skills`
         // from the project upward. The first flag turns off all project configuration and
-        // instructions, the second the external skill scan. Both lanes are sealed alike.
+        // instructions, the second the external skill scan.
         command
             .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
             .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
-        match lane {
-            HostLane::V1 => {
-                // OpenCode 1.18.35 limits each model reply to min(the model's catalog output
-                // limit, this variable), and without the variable to 32,000 tokens
-                // (packages/opencode/src/provider/transform.ts:18 and :1481-1482, reading
-                // runtime-flags.ts:52). At 128,000 it uses the model's own catalog limit up to
-                // 128,000, which covers today's first-party models. The value from the
-                // operator's shell is removed above along with every other inherited OpenCode
-                // setting, so this one always applies. A session plan's own output limit still
-                // lowers it through the plugin's chat.params hook.
-                // OpenCode 2.0.26 needs no such override: it never reads the variable and asks
-                // for min(the catalog output limit, 256,000) fitted to the context window
-                // (packages/core/src/session/model-request.ts:48-53 and :88-98).
-                command
-                    .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true")
-                    .env("OPENCODE_SERVER_PASSWORD", &password)
-                    .env("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX", "128000");
-            }
-            HostLane::V2 => {
-                // OpenCode 2 roots its temp directory at TMPDIR/opencode, shared machine-wide
-                // without a private TMPDIR; it fetches a model catalogue unless told not to;
-                // and its shell tool runs the inherited SHELL. Each is pinned so the launch
-                // depends only on this config.
-                command
-                    .env("OPENCODE_PASSWORD", &password)
-                    .env("TMPDIR", state_dir.join("tmp"))
-                    .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
-                    .env("SHELL", "/bin/sh");
-            }
-        }
+        // OpenCode 2 roots its temp directory at TMPDIR/opencode, shared machine-wide
+        // without a private TMPDIR; it fetches a model catalogue unless told not to; and its
+        // shell tool runs the inherited SHELL. Each is pinned so the launch depends only on
+        // this config.
+        command
+            .env("OPENCODE_PASSWORD", &password)
+            .env("TMPDIR", state_dir.join("tmp"))
+            .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
+            .env("SHELL", "/bin/sh");
         if let (Some(launch), Some(token_fd)) = (&bridge, &token_fd) {
             if let Some(native) = &launch.resume_session {
                 command.env("THALAMUS_BRIDGE_RESUME_SESSION", native);
@@ -1436,14 +1274,6 @@ fn prepare_spawn_mode(
         }
         for (name, value) in &config.env {
             command.env(name, value);
-        }
-        if lane == HostLane::V1 {
-            // OpenCode 1.x holds plugin loading until a dependency install in each of its
-            // configuration directories finishes, and that install goes to the npm registry
-            // unless the directory is already in its installed state. The directories are read
-            // from the finished command's environment, and only those inside the launch
-            // directory are seeded.
-            config_dirs::seed_owned(&command, &state_dir, &version)?;
         }
         // Logins run before the host serves, under its own private roots and its plugins'
         // variables, so they land in the database it serves from: on a first start, and on
@@ -1494,7 +1324,7 @@ fn prepare_spawn_mode(
         let record = HostRecord {
             module: MODULE.into(),
             schema: RECORD_SCHEMA,
-            lane: Some(lane),
+            lane: Some(HostLane::V2),
             launch,
             process,
             owner,
@@ -1508,7 +1338,6 @@ fn prepare_spawn_mode(
             endpoint: ServerEndpoint {
                 base_url: format!("http://127.0.0.1:{port}"),
                 password,
-                lane,
             },
             version,
             process: Some(OwnedProcess {
@@ -1517,16 +1346,11 @@ fn prepare_spawn_mode(
                 record_path,
                 _log: log,
             }),
-            head_folder: config.head.is_some().then(|| session_folder.clone()),
         };
         let process = handle.process.as_ref().unwrap();
-        // A V1 record is written after stdout supplies its bound port, before
-        // readiness can admit the host. An interrupted launch is still RAII-owned.
-        if let Err(error) = if port == 0 {
-            Ok(())
-        } else {
-            persist_record(&process.record_path, &process.record)
-        } {
+        // The record is written before readiness can admit the host. An interrupted launch
+        // is still RAII-owned.
+        if let Err(error) = persist_record(&process.record_path, &process.record) {
             // An inventory write failure must never admit an untracked host.
             if let Some(process) = handle.process.take() {
                 process.stop()?;
@@ -1684,10 +1508,8 @@ pub async fn sweep(inventory_dir: PathBuf) -> Result<SweepReport, HostError> {
 
 fn is_our_record(path: &Path, record: &HostRecord) -> bool {
     record.module == MODULE
-        && matches!(
-            (record.schema, record.lane),
-            (1, None) | (RECORD_SCHEMA, Some(_))
-        )
+        && record.schema == RECORD_SCHEMA
+        && record.lane == Some(HostLane::V2)
         && record.launch.len() == 64
         && record.launch.bytes().all(|b| b.is_ascii_hexdigit())
         && path.file_name().and_then(|s| s.to_str())
@@ -1700,8 +1522,7 @@ fn is_our_record(path: &Path, record: &HostRecord) -> bool {
         && record.port != 9999
         && record.executable.is_absolute()
         && record.state_dir.is_absolute()
-        && (record.arguments == serve_arguments(record.port)
-            || (record.lane == Some(HostLane::V1) && record.arguments == serve_arguments(0)))
+        && record.arguments == serve_arguments(record.port)
 }
 
 fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {

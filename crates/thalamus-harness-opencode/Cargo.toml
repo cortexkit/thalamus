@@ -3,7 +3,7 @@ name = "thalamus-harness-opencode"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "OpenCode adapter for the harness module: host process lifecycle and the v1 runner"
+description = "OpenCode 2 adapter for the harness module: host process lifecycle and the server's HTTP API"
 
 [features]
 # Test-only: lets a test pause the server a handle owns, so it stops answering.
@@ -12,7 +12,6 @@ test-support = []
 
 [dependencies]
 thalamus-harness = { path = "../thalamus-harness" }
-async-trait = { workspace = true }
 base64 = "0.22"
 bytes = { workspace = true }
 http-body-util = { workspace = true }
@@ -21,12 +20,9 @@ hyper-util = { workspace = true }
 libc = "0.2"
 rand = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true, features = ["raw_value"] }
-sha2 = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["process"] }
-tokio-stream = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
 thalamus-harness = { path = "../thalamus-harness", features = ["test-support"] }
-cortexkit-store = { workspace = true }
