@@ -121,6 +121,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_survives_a_module_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_honours_run_limits",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_send_rides_the_next_tool_result",
+    # The same server: a send listing tool_result before steer and idle_start, accepted
+    # while a plan call is held, rides that call's result instead of being steered in,
+    # and a run lists its tool calls from its stored replies.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_send_listing_tool_result_first_rides_the_held_calls_result",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_runs_tool_calls_are_listed",
     # The same server: rides are served as notices on their carrying message and
     # announced live, and a send's display marks are kept, served and refused before any
     # write.
