@@ -462,7 +462,7 @@ pub(super) fn inline(message: &Value, harness: &str) -> Option<Value> {
     }
     let mut result = message.clone();
     let mut changed = false;
-    for part in result["parts"].as_array_mut().into_iter().flatten() {
+    for part in items_mut(&mut result, "parts") {
         if part["type"] == "file" {
             if let Some(text) = marker(part) {
                 let id = part.get("id").cloned();
@@ -507,6 +507,17 @@ pub(super) fn inline(message: &Value, harness: &str) -> Option<Value> {
     changed.then_some(result)
 }
 
+/// The items of `message`'s array member `key`, none when it has no such member. Indexing
+/// a JSON object mutably with a missing key would add it as `null`, and the served row
+/// must keep exactly the stored row's members.
+fn items_mut<'a>(message: &'a mut Value, key: &str) -> impl Iterator<Item = &'a mut Value> {
+    message
+        .get_mut(key)
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+}
+
 /// [`inline`] for an OpenCode 2 row. A user row's attached file that carries its bytes
 /// becomes a text item holding its marker, in its place among the row's `files`. A tool
 /// result with a byte-backed block becomes the one text block a text-only result is
@@ -525,13 +536,13 @@ fn inline_opencode2(message: &Value) -> Option<Value> {
     };
     let mut result = message.clone();
     let mut changed = false;
-    for file in result["files"].as_array_mut().into_iter().flatten() {
+    for file in items_mut(&mut result, "files") {
         if let Some(text) = marker(file) {
             *file = json!({"type":"text","text":text});
             changed = true;
         }
     }
-    for item in result["content"].as_array_mut().into_iter().flatten() {
+    for item in items_mut(&mut result, "content") {
         if item["type"] != "tool" {
             continue;
         }

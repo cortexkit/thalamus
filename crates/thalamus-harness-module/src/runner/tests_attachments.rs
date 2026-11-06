@@ -512,9 +512,11 @@ fn uploads_interleaved_tool_media_renders_in_stored_order() {
 /// a base64 `data:` URL. A default read serves each as the exact marker: the attached
 /// file as a text item in its place, the tool result as the one text block a text-only
 /// result is stored as, its texts and markers joined in order. The full digest is never
-/// served.
+/// served, and the served row has exactly the stored row's members: a user row has no
+/// `content` and an assistant row no `files`, and neither gains one.
 #[test]
 fn an_opencode2_default_read_serves_markers_for_attached_and_tool_result_media() {
+    let members = |row: &Value| row.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     let bytes = b"abc";
     let data = STANDARD.encode(bytes);
     let marker = "[media not shown: kind=image mime=image/png bytes=3 sha256=ba7816bf8f01 reason=not_requested]";
@@ -523,6 +525,7 @@ fn an_opencode2_default_read_serves_markers_for_attached_and_tool_result_media()
     let rendered = super::super::attachments::inline(&user, crate::opencode2::HARNESS).unwrap();
     assert_eq!(rendered["files"], json!([{"type":"text","text":marker}]));
     assert_eq!(rendered["text"], "Look.");
+    assert_eq!(members(&rendered), members(&user));
     let tool = json!({"id":"msg_a","type":"assistant","time":{"created":2},"content":[
         {"type":"text","text":"looking"},
         {"type":"tool","id":"call_1","name":"shot","state":{"status":"completed","input":{},"content":[
@@ -536,6 +539,7 @@ fn an_opencode2_default_read_serves_markers_for_attached_and_tool_result_media()
     );
     assert_eq!(rendered["content"][0], tool["content"][0]);
     assert_eq!(rendered["content"][1]["id"], "call_1");
+    assert_eq!(members(&rendered), members(&tool));
     let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(bytes);
     assert!(!rendered.to_string().contains(&sha256));
     // A text-only result is served as stored.
