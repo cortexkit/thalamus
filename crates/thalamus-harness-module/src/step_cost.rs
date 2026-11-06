@@ -287,6 +287,39 @@ pub(crate) async fn record_step<T>(
     GLOBAL.record_step(request_bytes, last, serve, answer).await
 }
 
+/// The time spent in each named phase of the compaction steps run since
+/// [`start_phases`], in nanoseconds, in the order the phases first ended; `None` while
+/// nothing records. Spans (`crate::neutral::session::timing`) add to it.
+static PHASES: Mutex<Option<Vec<(&'static str, u64)>>> = Mutex::new(None);
+
+/// Begin recording phase times, forgetting any recorded before.
+pub(crate) fn start_phases() {
+    *PHASES.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+}
+
+/// Stop recording phase times and return them: each phase's total since
+/// [`start_phases`].
+pub(crate) fn finish_phases() -> Vec<(&'static str, u64)> {
+    PHASES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default()
+}
+
+/// Add `elapsed` to phase `name`'s total; does nothing unless a test records phases.
+pub(crate) fn phase(name: &'static str, elapsed: std::time::Duration) {
+    let mut phases = PHASES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(phases) = phases.as_mut() else {
+        return;
+    };
+    let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+    match phases.iter_mut().find(|(phase, _)| *phase == name) {
+        Some((_, total)) => *total += nanos,
+        None => phases.push((name, nanos)),
+    }
+}
+
 /// An asynchronously drained batch records ingest work, not a model-hook wait.
 pub(crate) async fn record_batch<T>(
     request_bytes: usize,

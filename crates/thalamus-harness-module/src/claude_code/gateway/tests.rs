@@ -1,0 +1,914 @@
+//! The gateway end to end: requests captured from Claude Code 2.1.318 (see
+//! `fixtures/README.md`) sent through a running gateway to a stand-in provider, with a
+//! stand-in vault and module.
+
+use super::*;
+use cortexkit_claustrum_client::{
+    CredentialErrorClass, CredentialResolver, CredentialResolverError, CredentialResolverFuture,
+    ListedCredential, ResolvedCredential, ScopedCredentialListing,
+};
+use hyper::Method;
+use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use std::{
+    collections::{HashMap, VecDeque},
+    convert::Infallible,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+const FIXTURE: &str = include_str!("fixtures/claude-code-2.1.318-requests.jsonl");
+
+/// The session id Claude Code used in the capture.
+const SESSION: &str = "7ddacb9a-1002-4a95-ab1d-9032796cb30d";
+const SESSION_REF: &str = "ses_ref_1";
+
+struct Captured {
+    kind: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+fn captured() -> Vec<Captured> {
+    FIXTURE
+        .lines()
+        .map(|line| {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            Captured {
+                kind: entry["kind"].as_str().unwrap().to_owned(),
+                path: entry["path"].as_str().unwrap().to_owned(),
+                headers: entry["headers"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.as_str().unwrap().to_owned()))
+                    .collect(),
+                body: entry["body"].as_str().unwrap().to_owned(),
+            }
+        })
+        .collect()
+}
+
+fn main_requests() -> Vec<Captured> {
+    let main: Vec<_> = captured()
+        .into_iter()
+        .filter(|c| c.kind == "main")
+        .collect();
+    assert_eq!(main.len(), 6);
+    main
+}
+
+fn header<'a>(captured: &'a Captured, name: &str) -> &'a str {
+    &captured.headers.iter().find(|(n, _)| n == name).unwrap().1
+}
+
+/// What the model should see for a captured body, worked out without the gateway's
+/// code: the placeholder tool's bytes cut out, and the MCP prefix dropped from every
+/// name. In these captures every occurrence of the prefix is a tool's name or a tool
+/// call's name, which the count below confirms.
+fn model_view(original: &str) -> String {
+    let value: Value = serde_json::from_str(original).unwrap();
+    let tools = value["tools"].as_array().unwrap().len() - 1;
+    let calls = value["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_use")
+        .count();
+    assert_eq!(original.matches("\"mcp__thalamus__").count(), tools + calls);
+    let start = original
+        .find(r#"{"name":"DeferredToolPlaceholder""#)
+        .unwrap();
+    let next = start + original[start..].find(r#",{"name":"#).unwrap() + 1;
+    format!("{}{}", &original[..start], &original[next..]).replace("\"mcp__thalamus__", "\"")
+}
+
+#[derive(Default)]
+struct Sessions {
+    hosted: Mutex<HashMap<String, HostedSession>>,
+    /// What routing answers `account_for` with.
+    choice: Mutex<Value>,
+    calls: Mutex<Vec<(String, Value)>>,
+    outcomes: Mutex<Vec<(String, ResponseOutcome)>>,
+}
+
+impl Sessions {
+    fn calls(&self, op: &str) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, call)| call["op"] == op)
+            .map(|(_, call)| call.clone())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl GatewaySessions for Sessions {
+    fn session(&self, claude_session_id: &str) -> Option<HostedSession> {
+        self.hosted.lock().unwrap().get(claude_session_id).cloned()
+    }
+
+    async fn route_account(&self, session_ref: &str, request: Value) -> Value {
+        let answer = if request["op"] == "account_for" {
+            self.choice.lock().unwrap().clone()
+        } else {
+            Value::Null
+        };
+        self.calls
+            .lock()
+            .unwrap()
+            .push((session_ref.to_owned(), request));
+        answer
+    }
+
+    fn response_finished(&self, session_ref: &str, outcome: &ResponseOutcome) {
+        self.outcomes
+            .lock()
+            .unwrap()
+            .push((session_ref.to_owned(), outcome.clone()));
+    }
+}
+
+/// A vault holding one API key and two subscriptions. Each credential's reads return
+/// the tokens queued for it in turn, then the last one again.
+struct FakeVault {
+    rows: Vec<ListedCredential>,
+    tokens: Mutex<HashMap<String, VecDeque<(String, u64)>>>,
+    reads: Mutex<Vec<String>>,
+    failures: Mutex<Vec<(String, u64, u16)>>,
+}
+
+fn row(id: &str, account: &str, subscription: bool) -> ListedCredential {
+    ListedCredential {
+        id: id.to_owned(),
+        categories: vec![if subscription {
+            "anthropic-native"
+        } else {
+            "anthropic-platform"
+        }
+        .to_owned()],
+        credential_type: "secret".to_owned(),
+        provider_ids: vec!["anthropic".to_owned()],
+        auth_method: Some(if subscription { "oauth" } else { "apikey" }.to_owned()),
+        refresh_adapter: subscription.then(|| "anthropic".to_owned()),
+        state: "active".to_owned(),
+        record_version: 1,
+        operations: vec!["read".to_owned()],
+        account_id: Some(account.to_owned()),
+        ..ListedCredential::default()
+    }
+}
+
+const API_KEY: &str = "a-key:anthropic:paid";
+const ONE: &str = "oauth:anthropic:one";
+const TWO: &str = "oauth:anthropic:two";
+
+impl FakeVault {
+    fn new() -> Self {
+        let tokens = [
+            (API_KEY, "sk-ant-api-paid"),
+            (ONE, "token-one"),
+            (TWO, "token-two"),
+        ]
+        .into_iter()
+        .map(|(id, token)| (id.to_owned(), VecDeque::from([(token.to_owned(), 1)])))
+        .collect();
+        Self {
+            rows: vec![
+                row(API_KEY, "acct-paid", false),
+                row(TWO, "acct-2", true),
+                row(ONE, "acct-1", true),
+            ],
+            tokens: Mutex::new(tokens),
+            reads: Mutex::default(),
+            failures: Mutex::default(),
+        }
+    }
+}
+
+impl CredentialResolver for FakeVault {
+    fn resolve<'a>(
+        &'a self,
+        _raw_handle: &'a str,
+        _min_ttl_ms: Option<u64>,
+        _force_refresh: bool,
+    ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>> {
+        Box::pin(async { Err(CredentialResolverError::unavailable()) })
+    }
+
+    fn get_scoped<'a>(
+        &'a self,
+        _credential_id: &'a str,
+    ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>> {
+        Box::pin(async { Err(CredentialResolverError::unavailable()) })
+    }
+
+    fn get_scoped_with_min_ttl<'a>(
+        &'a self,
+        credential_id: &'a str,
+        _min_ttl_ms: u64,
+    ) -> CredentialResolverFuture<'a, Result<ResolvedCredential, CredentialResolverError>> {
+        Box::pin(async move {
+            self.reads.lock().unwrap().push(credential_id.to_owned());
+            let row = self
+                .rows
+                .iter()
+                .find(|row| row.id == credential_id)
+                .ok_or_else(|| {
+                    CredentialResolverError::new(CredentialErrorClass::CredentialAbsent, "absent")
+                })?;
+            let mut tokens = self.tokens.lock().unwrap();
+            let queue = tokens.get_mut(credential_id).unwrap();
+            let (token, version) = if queue.len() > 1 {
+                queue.pop_front().unwrap()
+            } else {
+                queue[0].clone()
+            };
+            let mut credential =
+                ResolvedCredential::new(token.into_bytes(), version.to_string(), Some(i64::MAX));
+            credential.account_id = row.account_id.clone();
+            Ok(credential)
+        })
+    }
+
+    fn report_auth_failure<'a>(
+        &'a self,
+        credential_id: &'a str,
+        record_version: u64,
+        provider_status: u16,
+    ) -> CredentialResolverFuture<'a, Result<bool, CredentialResolverError>> {
+        Box::pin(async move {
+            self.failures.lock().unwrap().push((
+                credential_id.to_owned(),
+                record_version,
+                provider_status,
+            ));
+            Ok(true)
+        })
+    }
+
+    fn list_scoped(
+        &self,
+    ) -> CredentialResolverFuture<'_, Result<ScopedCredentialListing, CredentialResolverError>>
+    {
+        Box::pin(async move {
+            Ok(ScopedCredentialListing {
+                credentials: self.rows.clone(),
+                ..ScopedCredentialListing::default()
+            })
+        })
+    }
+}
+
+struct Received {
+    path: String,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+struct Reply {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+/// The stream the stand-in provider answers with unless told otherwise: text, then
+/// calls to two plan tools by the model's names, then a tool Claude Code doesn't offer.
+fn stream_reply() -> String {
+    concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":800,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Calling echo and read_file.\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"echo\",\"input\":{}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"text\\\": \\\"hi\\\"}\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_3\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":50}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    )
+    .to_owned()
+}
+
+fn default_reply() -> Reply {
+    Reply {
+        status: 200,
+        headers: vec![
+            ("content-type", "text/event-stream".to_owned()),
+            ("request-id", "req_standin_1".to_owned()),
+            ("anthropic-ratelimit-unified-status", "allowed".to_owned()),
+            (
+                "anthropic-ratelimit-unified-5h-utilization",
+                "0.25".to_owned(),
+            ),
+        ],
+        body: stream_reply().into_bytes(),
+    }
+}
+
+/// A stand-in for Anthropic's API: records each request and answers from a queue.
+struct Provider {
+    authority: String,
+    received: Arc<Mutex<Vec<Received>>>,
+    replies: Arc<Mutex<VecDeque<Reply>>>,
+}
+
+async fn provider() -> Provider {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let authority = listener.local_addr().unwrap().to_string();
+    let received: Arc<Mutex<Vec<Received>>> = Arc::default();
+    let replies: Arc<Mutex<VecDeque<Reply>>> = Arc::default();
+    let (record, queue) = (received.clone(), replies.clone());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (record, queue) = (record.clone(), queue.clone());
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                    let (record, queue) = (record.clone(), queue.clone());
+                    async move {
+                        let (parts, body) = request.into_parts();
+                        let body = body.collect().await.unwrap().to_bytes().to_vec();
+                        record.lock().unwrap().push(Received {
+                            path: parts.uri.to_string(),
+                            headers: parts.headers,
+                            body,
+                        });
+                        let reply = queue
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .unwrap_or_else(default_reply);
+                        let mut response = Response::new(Full::new(Bytes::from(reply.body)));
+                        *response.status_mut() = StatusCode::from_u16(reply.status).unwrap();
+                        for (name, value) in reply.headers {
+                            response
+                                .headers_mut()
+                                .insert(name, HeaderValue::from_str(&value).unwrap());
+                        }
+                        Ok::<_, Infallible>(response)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    Provider {
+        authority,
+        received,
+        replies,
+    }
+}
+
+struct Rig {
+    gateway: Gateway,
+    provider: Provider,
+    sessions: Arc<Sessions>,
+    vault: Arc<FakeVault>,
+    secret: LaunchSecret,
+}
+
+async fn rig() -> Rig {
+    let provider = provider().await;
+    let sessions = Arc::new(Sessions::default());
+    let secret = LaunchSecret::generate();
+    sessions.hosted.lock().unwrap().insert(
+        SESSION.to_owned(),
+        HostedSession {
+            session_ref: SESSION_REF.to_owned(),
+            launch_secret: secret.clone(),
+        },
+    );
+    *sessions.choice.lock().unwrap() = json!({"account_id": "acct-1", "credential_id": ONE});
+    let vault = Arc::new(FakeVault::new());
+    let gateway = Gateway::start(GatewayConfig {
+        upstream: Upstream::plain_http(&provider.authority).unwrap(),
+        sessions: sessions.clone(),
+        vault: Vault::new(vault.clone()),
+    })
+    .await
+    .unwrap();
+    Rig {
+        gateway,
+        provider,
+        sessions,
+        vault,
+        secret,
+    }
+}
+
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Rig {
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Answer {
+        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.gateway.base_url()));
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let response = client
+            .request(
+                request
+                    .body(Full::new(Bytes::copy_from_slice(body)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (parts, body) = response.into_parts();
+        Answer {
+            status: parts.status,
+            headers: parts.headers,
+            body: body.collect().await.unwrap().to_bytes().to_vec(),
+        }
+    }
+
+    /// The captured request as Claude Code sends it, carrying this launch's secret as
+    /// its key, after `edit` has changed its headers.
+    async fn send_captured(
+        &self,
+        captured: &Captured,
+        edit: impl FnOnce(&mut Vec<(String, String)>),
+    ) -> Answer {
+        let mut headers: Vec<(String, String)> = captured
+            .headers
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "host" | "content-length" | "connection"))
+            .map(|(name, value)| {
+                let value = if name == "x-api-key" {
+                    self.secret.expose().to_owned()
+                } else {
+                    value.clone()
+                };
+                (name.clone(), value)
+            })
+            .collect();
+        edit(&mut headers);
+        self.send(
+            Method::POST,
+            &captured.path,
+            &headers,
+            captured.body.as_bytes(),
+        )
+        .await
+    }
+
+    fn received(&self) -> usize {
+        self.provider.received.lock().unwrap().len()
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+async fn eventually<T>(mut probe: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..500 {
+        if let Some(value) = probe() {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never happened");
+}
+
+#[tokio::test]
+async fn captured_requests_reach_the_provider_renamed_and_otherwise_unchanged() {
+    let rig = rig().await;
+    let requests = main_requests();
+    for (index, captured) in requests.iter().enumerate() {
+        let answer = rig.send_captured(captured, |_| {}).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&answer.body)
+        );
+
+        let received = rig.provider.received.lock().unwrap();
+        assert_eq!(received.len(), index + 1);
+        let got = &received[index];
+        assert_eq!(got.path, captured.path);
+        assert_eq!(
+            String::from_utf8(got.body.clone()).unwrap(),
+            model_view(&captured.body),
+            "request {index}"
+        );
+
+        // The account's credential replaces Claude Code's key, with the OAuth beta and app.
+        let authorization: Vec<_> = got.headers.get_all("authorization").iter().collect();
+        assert_eq!(authorization, ["Bearer token-one"]);
+        assert!(got.headers.get("x-api-key").is_none());
+        assert_eq!(
+            got.headers["anthropic-beta"],
+            format!("{},oauth-2025-04-20", header(captured, "anthropic-beta"))
+        );
+        assert_eq!(got.headers["x-app"], "cli");
+        assert_eq!(got.headers["accept-encoding"], "identity");
+        for name in [
+            "user-agent",
+            SESSION_HEADER,
+            "anthropic-version",
+            "anthropic-dangerous-direct-browser-access",
+            "x-stainless-retry-count",
+            "x-stainless-timeout",
+            "content-type",
+            "accept",
+        ] {
+            assert_eq!(got.headers[name], header(captured, name), "{name}");
+        }
+        let secret = rig.secret.expose().as_bytes();
+        assert!(!contains(&got.body, secret));
+        assert!(got
+            .headers
+            .values()
+            .all(|value| !contains(value.as_bytes(), secret)));
+
+        // The tool calls come back under Claude Code's names, the rest as sent.
+        let expected = stream_reply()
+            .replace("\"name\":\"echo\"", "\"name\":\"mcp__thalamus__echo\"")
+            .replace(
+                "\"name\":\"read_file\"",
+                "\"name\":\"mcp__thalamus__read_file\"",
+            );
+        assert_eq!(String::from_utf8(answer.body).unwrap(), expected);
+        assert_eq!(answer.headers["request-id"], "req_standin_1");
+    }
+
+    // Routing chose the account for each request and heard back that each was served.
+    let asked = rig.sessions.calls("account_for");
+    assert_eq!(asked.len(), requests.len());
+    assert_eq!(
+        asked[0],
+        json!({"op": "account_for", "provider": "anthropic", "model": "claude-haiku-5-5",
+               "hold_wait_max_s": credential::HOLD_WAIT_MAX.as_secs()})
+    );
+    let reports = eventually(|| {
+        let reports = rig.sessions.calls("report");
+        (reports.len() == requests.len()).then_some(reports)
+    })
+    .await;
+    assert_eq!(
+        reports[0]["report"],
+        json!({"account_id": "acct-1", "credential_id": ONE, "outcome": "served",
+               "headers": {"anthropic-ratelimit-unified-5h-utilization": "0.25",
+                           "anthropic-ratelimit-unified-status": "allowed"}})
+    );
+    let mut sequences: Vec<_> = reports
+        .iter()
+        .map(|r| r["sequence"].as_u64().unwrap())
+        .collect();
+    sequences.sort_unstable();
+    sequences.dedup();
+    assert_eq!(sequences.len(), requests.len());
+
+    let outcomes = rig.sessions.outcomes.lock().unwrap();
+    assert_eq!(outcomes.len(), requests.len());
+    assert_eq!(outcomes[0].0, SESSION_REF);
+    assert!(outcomes[0].1.complete);
+    assert_eq!(outcomes[0].1.usage.cache_read_input_tokens, Some(800));
+    assert_eq!(outcomes[0].1.usage.output_tokens, Some(50));
+}
+
+#[tokio::test]
+async fn neither_the_secret_nor_another_key_from_claude_code_is_forwarded() {
+    let rig = rig().await;
+    let captured = &main_requests()[1];
+    // Claude Code's own credential beside the launch key, and the launch key sent as a
+    // bearer token (the form ANTHROPIC_AUTH_TOKEN gives) instead of an API key.
+    let own = "sk-ant-oat01-claude-codes-own-token";
+    let with_own = rig
+        .send_captured(captured, |headers| {
+            headers.push(("authorization".to_owned(), format!("Bearer {own}")));
+        })
+        .await;
+    let secret = rig.secret.expose().to_owned();
+    let as_bearer = rig
+        .send_captured(captured, |headers| {
+            headers.retain(|(name, _)| name != "x-api-key");
+            headers.push(("authorization".to_owned(), format!("Bearer {secret}")));
+        })
+        .await;
+    assert_eq!(with_own.status, StatusCode::OK);
+    assert_eq!(as_bearer.status, StatusCode::OK);
+    for got in rig.provider.received.lock().unwrap().iter() {
+        let authorization: Vec<_> = got.headers.get_all("authorization").iter().collect();
+        assert_eq!(authorization, ["Bearer token-one"]);
+        for value in got.headers.values() {
+            assert!(!contains(value.as_bytes(), own.as_bytes()));
+            assert!(!contains(value.as_bytes(), secret.as_bytes()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn side_requests_are_refused_without_a_retry_and_never_reach_the_provider() {
+    let rig = rig().await;
+    let all = captured();
+    let summary = all.iter().find(|c| c.kind == "compaction-summary").unwrap();
+    let main = &main_requests()[0];
+    let mut answers = vec![
+        (
+            "the compaction summary",
+            rig.send_captured(summary, |_| {}).await,
+        ),
+        (
+            "a subagent's request",
+            rig.send_captured(main, |headers| {
+                headers.push((request::AGENT_HEADER.to_owned(), "agent-1".to_owned()));
+            })
+            .await,
+        ),
+    ];
+    let mut headers = main.headers.clone();
+    headers.retain(|(name, _)| !matches!(name.as_str(), "host" | "content-length" | "connection"));
+    for (name, value) in headers.iter_mut() {
+        if name == "x-api-key" {
+            *value = rig.secret.expose().to_owned();
+        }
+    }
+    answers.push((
+        "token counting",
+        rig.send(
+            Method::POST,
+            "/v1/messages/count_tokens?beta=true",
+            &headers,
+            main.body.as_bytes(),
+        )
+        .await,
+    ));
+    answers.push((
+        "a model listing",
+        rig.send(Method::GET, "/v1/models", &headers, b"").await,
+    ));
+    let mut no_tools: Value = serde_json::from_str(&main.body).unwrap();
+    no_tools.as_object_mut().unwrap().remove("tools");
+    answers.push((
+        "a request offering no tools",
+        rig.send(
+            Method::POST,
+            &main.path,
+            &headers,
+            no_tools.to_string().as_bytes(),
+        )
+        .await,
+    ));
+    for (what, answer) in answers {
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(answer.headers["x-should-retry"], "false", "{what}");
+        let error: Value = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error", "{what}");
+    }
+    assert_eq!(rig.received(), 0);
+    assert!(rig.vault.reads.lock().unwrap().is_empty());
+    assert!(rig.sessions.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_request_without_its_sessions_launch_secret_is_refused() {
+    let rig = rig().await;
+    let other = LaunchSecret::generate();
+    rig.sessions.hosted.lock().unwrap().insert(
+        "another-session".to_owned(),
+        HostedSession {
+            session_ref: "ses_ref_2".to_owned(),
+            launch_secret: other.clone(),
+        },
+    );
+    let main = &main_requests()[0];
+    let set = |name: &'static str, value: Option<String>| {
+        move |headers: &mut Vec<(String, String)>| {
+            headers.retain(|(n, _)| n != name);
+            if let Some(value) = value {
+                headers.push((name.to_owned(), value));
+            }
+        }
+    };
+    let answers = [
+        rig.send_captured(main, set("x-api-key", None)).await,
+        rig.send_captured(
+            main,
+            set("x-api-key", Some("sk-ant-standin-dummy-key".to_owned())),
+        )
+        .await,
+        rig.send_captured(main, set("x-api-key", Some(other.expose().to_owned())))
+            .await,
+        rig.send_captured(main, set(SESSION_HEADER, Some("not-hosted".to_owned())))
+            .await,
+        rig.send_captured(main, set(SESSION_HEADER, None)).await,
+    ];
+    for answer in answers {
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(answer.headers["x-should-retry"], "false");
+    }
+    assert_eq!(rig.received(), 0);
+    assert!(rig.vault.reads.lock().unwrap().is_empty());
+    assert!(rig.sessions.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn without_a_routing_choice_the_session_keeps_one_subscription_and_never_an_api_key() {
+    let rig = rig().await;
+    *rig.sessions.choice.lock().unwrap() = Value::Null;
+    let main = &main_requests()[0];
+    for _ in 0..2 {
+        assert_eq!(rig.send_captured(main, |_| {}).await.status, StatusCode::OK);
+    }
+    for got in rig.provider.received.lock().unwrap().iter() {
+        assert_eq!(got.headers["authorization"], "Bearer token-one");
+    }
+    // An account routing didn't choose is not reported to routing.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(rig.sessions.calls("report").is_empty());
+
+    *rig.sessions.choice.lock().unwrap() =
+        json!({"account_id": "acct-paid", "credential_id": API_KEY});
+    let refused = rig.send_captured(main, |_| {}).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(rig.received(), 2);
+    assert!(!rig
+        .vault
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|id| id == API_KEY));
+}
+
+#[tokio::test]
+async fn routing_holds_then_sends_with_the_account_it_chose() {
+    let rig = rig().await;
+    *rig.sessions.choice.lock().unwrap() =
+        json!({"account_id": "acct-2", "credential_id": TWO, "hold": {"retry_after_ms": 150}});
+    let started = Instant::now();
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert_eq!(
+        rig.provider.received.lock().unwrap()[0].headers["authorization"],
+        "Bearer token-two"
+    );
+}
+
+#[tokio::test]
+async fn a_spent_subscription_window_is_reported_to_routing() {
+    let rig = rig().await;
+    let body = br#"{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}"#;
+    rig.provider.replies.lock().unwrap().push_back(Reply {
+        status: 429,
+        headers: vec![
+            ("content-type", "application/json".to_owned()),
+            ("anthropic-ratelimit-unified-status", "rejected".to_owned()),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "five_hour".to_owned(),
+            ),
+            ("anthropic-ratelimit-unified-reset", "1900000000".to_owned()),
+        ],
+        body: body.to_vec(),
+    });
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(answer.body, body);
+    let report = eventually(|| rig.sessions.calls("report").pop()).await;
+    assert_eq!(
+        report["report"],
+        json!({"account_id": "acct-1", "credential_id": ONE, "outcome": "exhausted",
+               "window": "5h", "resets_at": 1_900_000_000_000u64})
+    );
+    let outcome = eventually(|| rig.sessions.outcomes.lock().unwrap().pop()).await;
+    assert_eq!((outcome.1.status, outcome.1.complete), (429, false));
+}
+
+fn unauthorized_reply() -> Reply {
+    Reply {
+        status: 401,
+        headers: vec![("content-type", "application/json".to_owned())],
+        body: br#"{"type":"error","error":{"type":"authentication_error","message":"expired"}}"#
+            .to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn a_refused_token_is_reported_and_replaced_once_by_a_newer_one() {
+    let rig = rig().await;
+    rig.vault.tokens.lock().unwrap().insert(
+        ONE.to_owned(),
+        VecDeque::from([("token-old".to_owned(), 1), ("token-new".to_owned(), 2)]),
+    );
+    rig.provider
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(unauthorized_reply());
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    let sent: Vec<_> = rig
+        .provider
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|got| got.headers["authorization"].clone())
+        .collect();
+    assert_eq!(sent, ["Bearer token-old", "Bearer token-new"]);
+    assert_eq!(
+        *rig.vault.failures.lock().unwrap(),
+        [(ONE.to_owned(), 1, 401)]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_token_the_vault_has_not_replaced_is_not_sent_again() {
+    let rig = rig().await;
+    rig.provider
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(unauthorized_reply());
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(rig.received(), 1);
+    assert_eq!(
+        *rig.vault.failures.lock().unwrap(),
+        [(ONE.to_owned(), 1, 401)]
+    );
+}
+
+#[tokio::test]
+async fn a_history_the_provider_would_refuse_is_refused_before_an_account_is_used() {
+    let rig = rig().await;
+    let captured = &main_requests()[1];
+    let mut body: Value = serde_json::from_str(&captured.body).unwrap();
+    // Drop the tool results, leaving the tool calls before them unanswered.
+    body["messages"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|message| !message.to_string().contains("tool_result"));
+    let headers: Vec<(String, String)> = captured
+        .headers
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "host" | "content-length" | "connection"))
+        .map(|(name, value)| {
+            let value = if name == "x-api-key" {
+                rig.secret.expose().to_owned()
+            } else {
+                value.clone()
+            };
+            (name.clone(), value)
+        })
+        .collect();
+    let answer = rig
+        .send(
+            Method::POST,
+            &captured.path,
+            &headers,
+            body.to_string().as_bytes(),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&answer.body).contains("does not answer"));
+    assert_eq!(rig.received(), 0);
+    assert!(rig.sessions.calls.lock().unwrap().is_empty());
+    assert!(rig.vault.reads.lock().unwrap().is_empty());
+}
+
+#[test]
+fn launch_secrets_are_random_and_match_only_themselves() {
+    let (a, b) = (LaunchSecret::generate(), LaunchSecret::generate());
+    assert_ne!(a.expose(), b.expose());
+    assert!(a.matches(a.expose().as_bytes()));
+    assert!(!a.matches(b.expose().as_bytes()));
+    assert!(!a.matches(&a.expose().as_bytes()[1..]));
+    assert!(!format!("{a:?}").contains(a.expose()));
+}

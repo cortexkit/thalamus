@@ -1,0 +1,488 @@
+//! A session under the scripted compaction provider on an in-memory host, for the tests
+//! of a request's compaction step: the host lists rows in the shape OpenCode 2 or Pi
+//! stores a coding session in, and the provider's views keep the newest of them.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+
+use super::super::test_providers::{attach_to_runner, Mc};
+use super::super::tests::{fixture, owner, Fixture};
+use super::super::{Binding, Runner};
+
+/// The model's context window and output limit as the host reports them: large enough
+/// that a 500-message window of these rows fits, so no step asks the provider for a view
+/// because the request wouldn't fit, as on a long-lived session between its views.
+const LIMITS: (u64, u64) = (1_000_000, 32_000);
+
+/// The harness whose rows a [`Rig`]'s host lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shape {
+    Opencode2,
+    Pi,
+}
+
+impl Shape {
+    pub fn harness(self) -> &'static str {
+        match self {
+            Shape::Opencode2 => crate::opencode2::HARNESS,
+            Shape::Pi => "pi",
+        }
+    }
+
+    /// A prompt: row `n`, written at `at` milliseconds.
+    pub fn prompt(self, n: usize, at: u64) -> Vec<Value> {
+        let text = prose(n, 300);
+        match self {
+            Shape::Opencode2 => vec![json!({"id": mid(n), "type": "user",
+                "time": {"created": at}, "text": text})],
+            Shape::Pi => vec![pi_row(
+                n,
+                at,
+                json!({"role": "user", "content": [{"type": "text", "text": text}],
+                    "timestamp": at}),
+            )],
+        }
+    }
+
+    /// One model step from row `n` on, written at `at`: reasoning, a short text and one
+    /// finished `bash` call with its output. OpenCode 2 stores it as one row with its
+    /// parts joined in; Pi as the assistant row and a row for the call's result.
+    pub fn step(self, n: usize, at: u64) -> Vec<Value> {
+        let (reasoning, text, output) =
+            (prose(n + 1, 1_500), prose(n + 2, 400), prose(n + 3, 4_000));
+        let command = format!("rg -n 'pattern {n}' src");
+        match self {
+            Shape::Opencode2 => vec![json!({"id": mid(n), "type": "assistant",
+                "time": {"created": at, "completed": at + 1},
+                "content": [
+                    {"type": "reasoning", "text": reasoning},
+                    {"type": "text", "text": text},
+                    {"type": "tool", "id": format!("call_{n}"), "name": "bash",
+                        "state": {"status": "completed",
+                            "input": {"command": command, "description": "Search"},
+                            "content": [{"type": "text", "text": output}]}},
+                ],
+                "tokens": {"input": 2_000, "output": 300, "reasoning": 0,
+                    "cache": {"read": 120_000, "write": 1_000}}})],
+            Shape::Pi => vec![
+                pi_row(
+                    n,
+                    at,
+                    json!({"role": "assistant", "stopReason": "toolUse", "timestamp": at,
+                        "content": [
+                            {"type": "thinking", "thinking": reasoning},
+                            {"type": "text", "text": text},
+                            {"type": "toolCall", "id": format!("call_{n}"), "name": "bash",
+                                "arguments": {"command": command}},
+                        ],
+                        "usage": {"input": 2_000, "output": 300, "cacheRead": 120_000,
+                            "cacheWrite": 1_000}}),
+                ),
+                pi_row(
+                    n + 1,
+                    at + 1,
+                    json!({"role": "toolResult", "toolCallId": format!("call_{n}"),
+                        "toolName": "bash", "content": [{"type": "text", "text": output}],
+                        "isError": false, "timestamp": at + 1}),
+                ),
+            ],
+        }
+    }
+
+    /// `turns` turns from row `first` on, each a prompt and `steps` model steps, written
+    /// a millisecond apart from `at`.
+    pub fn turns(self, first: usize, turns: usize, steps: usize, at: u64) -> Vec<Value> {
+        let mut rows = Vec::new();
+        for _ in 0..turns {
+            let n = first + rows.len();
+            rows.extend(self.prompt(n, at + n as u64));
+            for _ in 0..steps {
+                let n = first + rows.len();
+                rows.extend(self.step(n, at + n as u64));
+            }
+        }
+        rows
+    }
+}
+
+/// Row `n`'s message id.
+pub(super) fn mid(n: usize) -> String {
+    format!("msg_{n:08}")
+}
+
+/// A Pi journal row: row `n`, following row `n - 1`, written at `at` milliseconds past
+/// the journal's first second.
+fn pi_row(n: usize, at: u64, message: Value) -> Value {
+    let (seconds, millis) = (at / 1_000, at % 1_000);
+    let (hours, minutes, seconds) = (seconds / 3_600 % 24, seconds / 60 % 60, seconds % 60);
+    json!({"type": "message", "id": mid(n),
+        "parentId": n.checked_sub(1).map(mid),
+        "timestamp": format!("2026-11-05T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z"),
+        "message": message})
+}
+
+/// `bytes` of filler prose, different for each `seed`, so no two rows are alike.
+pub(super) fn prose(seed: usize, bytes: usize) -> String {
+    let words = [
+        "the", "runner", "reads", "window", "after", "cut", "maps", "each", "message", "into",
+        "entries", "and", "plans", "request", "from", "view", "provider", "keeps",
+    ];
+    let mut text = format!("[{seed}] ");
+    let mut n = seed;
+    while text.len() < bytes {
+        text.push_str(words[n % words.len()]);
+        text.push(' ');
+        n = n.wrapping_mul(31).wrapping_add(7);
+    }
+    text.truncate(bytes);
+    text
+}
+
+/// System text and tool definitions, at sizes like those a production session's
+/// requests carry.
+pub(super) fn surface() -> (String, String) {
+    let system = prose(7, 24_000);
+    let tools: Vec<Value> = (0..40)
+        .map(|n| {
+            json!({"name": format!("tool_{n}"), "description": prose(n * 13, 900),
+                "parameters": {"type": "object", "properties": {
+                    "path": {"type": "string", "description": prose(n * 17, 120)},
+                    "limit": {"type": "integer"}}}})
+        })
+        .collect();
+    (system, serde_json::to_string(&tools).unwrap())
+}
+
+/// A session under the scripted compaction provider, on a [`WindowHost`].
+pub(super) struct Rig {
+    pub shape: Shape,
+    pub runner: Arc<Runner>,
+    pub host: Arc<WindowHost>,
+    pub key: String,
+    /// The provider's binding to the session's `compaction-runner/v1` route.
+    pub provider: Binding,
+    /// The version of the newest view handed over.
+    pub version: u64,
+    /// The host's clock for the next request rendered.
+    pub at_ms: u64,
+    /// Keeps the store's folder for the rig's life.
+    _fixture: Fixture,
+}
+
+impl Rig {
+    pub async fn new(shape: Shape, rows: Vec<Value>) -> Self {
+        let f = fixture();
+        let owner = owner();
+        f.call(
+            &owner,
+            "session.send",
+            json!({"prompt": "hello there", "send_id": "first",
+                "model": {"provider": "anthropic", "model": "claude-opus-5"}}),
+        )
+        .await
+        .unwrap();
+        let mut session = f
+            .runner
+            .session(&owner.session_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        let mut binding = owner;
+        binding.identity.harness = shape.harness().into();
+        let key = binding.session_ref().unwrap();
+        session.harness = shape.harness().into();
+        session.key = "window-host".into();
+        session.lineage_generation = 1;
+        session.lineage = crate::runner::lineage::lineage_id(&key, 1);
+        session.launch.session_ref = key.clone();
+        session.compaction = Some(crate::neutral::session::Item {
+            provider: "magic-context".into(),
+            preset: "head".into(),
+            params: Default::default(),
+            composition: Default::default(),
+        });
+        f.runner
+            .store
+            .write(&key, |tx| tx.put_session(&session, 1_000_000))
+            .unwrap();
+        let host = Arc::new(WindowHost::default());
+        *host.rows.lock().unwrap() = rows;
+        let tick = f.clock.clone();
+        let runner = Runner::with_hosts_and_clock(
+            f.store.clone(),
+            crate::high_water::test_handle(&f.store),
+            f.ledger.clone(),
+            BTreeMap::from([(
+                shape.harness().to_owned(),
+                host.clone() as Arc<dyn crate::runner::host::Host>,
+            )]),
+            None,
+            Arc::new(move || tick.load(Ordering::SeqCst)),
+        )
+        .unwrap();
+        let mc = Arc::new(Mc::default());
+        mc.unrecorded.store(true, Ordering::Relaxed);
+        attach_to_runner(&runner, &f.store, &mc);
+        let mut provider = binding;
+        provider.role_versions = Some(BTreeMap::from([(
+            "compaction-runner".to_owned(),
+            "v1".to_owned(),
+        )]));
+        provider.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "magic-context".into(),
+        });
+        Self {
+            shape,
+            runner,
+            host,
+            key,
+            provider,
+            version: 0,
+            at_ms: 10_000_000,
+            _fixture: f,
+        }
+    }
+
+    /// The session's compaction state.
+    pub fn compaction(&self) -> Arc<crate::runner::Compacting> {
+        self.runner.compaction().unwrap()
+    }
+
+    /// Hand over the provider's next view: a summary at the start and a cut that keeps
+    /// the newest `kept` rows. The next step applies it.
+    pub async fn hand_over(&mut self, kept: usize) {
+        use cortexkit_role_compaction::read::Role;
+        use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+        self.version += 1;
+        let through = {
+            let rows = self.host.rows.lock().unwrap();
+            rows[rows.len() - kept - 1]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let view = View::seal(
+            self.version,
+            vec![
+                Edit::new(
+                    1,
+                    EditOp::Insert {
+                        at: InsertAt::Start,
+                        message: InsertedMessage::new("head", Role::User, vec!["summary".into()]),
+                    },
+                ),
+                Edit::new(self.version, EditOp::Cut { through }),
+            ],
+        );
+        let answer = self
+            .runner
+            .compaction_serve(
+                &self.provider,
+                cortexkit_role_compaction::ops::SESSION_APPLY_VIEW,
+                json!({"view": view}),
+            )
+            .await
+            .unwrap_or_else(|refusal| panic!("apply_view refused: {refusal:?}"));
+        assert_eq!(answer["answer"], "accepted", "{answer}");
+    }
+
+    /// One model step, with the system text and tools given.
+    pub async fn step(&mut self, system: &str, tools: &str) -> crate::neutral::session::StepPlan {
+        self.at_ms += 1_000;
+        let surface =
+            crate::runner::store::transcript::digest(&json!({"system": system, "tools": tools}));
+        self.runner
+            .compaction_step(&self.key, &surface, Some((system, tools)), Some(self.at_ms))
+            .await
+            .unwrap()
+            .expect("the session's plan names a compaction provider")
+    }
+
+    /// Add a prompt to the host's transcript, written after the latest request.
+    pub fn prompt(&self) {
+        let n = self.next();
+        let rows = self.shape.prompt(n, self.at_ms + 1);
+        self.host.rows.lock().unwrap().extend(rows);
+    }
+
+    /// Add a model step's rows to the host's transcript, written after the latest
+    /// request, as its reply.
+    pub fn reply(&self) {
+        let n = self.next();
+        let rows = self.shape.step(n, self.at_ms + 1);
+        self.host.rows.lock().unwrap().extend(rows);
+    }
+
+    /// The number the next row gets.
+    pub fn next(&self) -> usize {
+        self.host.rows.lock().unwrap().len()
+    }
+
+    /// The store's write-ahead log.
+    pub fn wal(&self) -> std::path::PathBuf {
+        self._fixture._dir.path().join("store.db-wal")
+    }
+
+    /// The session's compaction state as stored.
+    pub fn stored(&self) -> crate::neutral::store::Stored {
+        crate::neutral::store::CompactionStore::open(self._fixture.store.clone())
+            .unwrap()
+            .load(&self.key)
+            .unwrap()
+    }
+
+    /// Every part number recorded for the session: `(number, since_ms, mid, part)`.
+    pub fn numbers(&self) -> Vec<(i64, i64, String, String)> {
+        self._fixture
+            .store
+            .with_read(|conn| {
+                conn.prepare(
+                    "SELECT number, since_ms, mid, part FROM runner_part_number \
+                     WHERE session_ref=?1 ORDER BY number, since_ms",
+                )?
+                .query_map([&self.key], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect()
+            })
+            .unwrap()
+    }
+
+    /// Record that send `send_id` rode the result of the call row `n` made, as the
+    /// runner records a tool-result send once it lands.
+    pub fn land_send(&self, send_id: &str, n: usize) {
+        let session = self.runner.session(&self.key).unwrap().unwrap();
+        let call_key = match self.shape {
+            Shape::Opencode2 => format!("{}/call_{n}", mid(n)),
+            Shape::Pi => format!("call_{n}"),
+        };
+        let send = json!({
+            "send_id": send_id, "lineage": session.lineage, "fields": {},
+            "delivery": "tool_result",
+            "ordered": {"modes": [], "sender": "magic-context", "dedupe_key": null,
+                "expires_at_ms": null, "landed_as": null,
+                "tool_result": {"mid": mid(n), "part": 0, "call_key": call_key,
+                    "rendered": format!("note {send_id}"), "entry_mid": format!("entry_{send_id}"),
+                    "entry": "{}", "at": self.at_ms}},
+            "run_id": "run", "delivery_id": format!("delivery_{send_id}"),
+            "state": "accepted", "first": false, "accepted_at": self.at_ms,
+        });
+        self.runner
+            .store
+            .write(&self.key, |tx| tx.put_send(send_id, &send))
+            .unwrap();
+    }
+
+    /// Change the session's record as `change` says, as the runner writes it.
+    pub fn rewrite(&self, change: impl FnOnce(&mut crate::runner::SessionRecord)) {
+        let mut session = self.runner.session(&self.key).unwrap().unwrap();
+        change(&mut session);
+        self.runner
+            .store
+            .write(&self.key, |tx| tx.put_session(&session, 1_000_000))
+            .unwrap();
+    }
+}
+
+/// A host that renders compaction and lists the session's rows, oldest first.
+#[derive(Default)]
+pub(super) struct WindowHost {
+    pub rows: Mutex<Vec<Value>>,
+}
+
+#[async_trait::async_trait]
+impl crate::runner::host::Host for WindowHost {
+    fn renders_compaction(&self) -> bool {
+        true
+    }
+    async fn transcript_after(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+        after: Option<&str>,
+    ) -> Result<Option<Vec<Value>>, thalamus_harness::read_surface::ReadError> {
+        Ok(crate::runner::store::harness_content::rows_after(
+            &self.rows.lock().unwrap(),
+            after,
+        ))
+    }
+    async fn model_limits(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+        _model: &crate::management::OpenModel,
+    ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
+        Ok(Some((LIMITS.0, Some(LIMITS.1))))
+    }
+    async fn launch(
+        &self,
+        _key: &str,
+        _launch: &crate::runner::host::Launch,
+        _stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Result<crate::runner::host::Launched, Value> {
+        unimplemented!("a window host launches nothing")
+    }
+    async fn deliver(
+        &self,
+        _key: &str,
+        _request: thalamus_harness::ledger::DeliveryRequest,
+    ) -> Result<thalamus_harness::ledger::Receipt, thalamus_harness::contract::DeliverError> {
+        unimplemented!("a window host takes no prompt")
+    }
+    async fn prepare_ids(
+        &self,
+        _key: &str,
+        _request: thalamus_harness::ledger::DeliveryRequest,
+    ) -> Result<thalamus_harness::ledger::Receipt, thalamus_harness::contract::DeliverError> {
+        unimplemented!("a window host takes no prompt")
+    }
+    async fn interrupt(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+    ) -> Result<(), thalamus_harness::contract::InterruptError> {
+        unimplemented!("a window host runs nothing")
+    }
+    async fn message(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+        _mid: &str,
+    ) -> Result<Option<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+    {
+        unimplemented!("compaction lists the transcript instead")
+    }
+    async fn newest(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+    ) -> Result<Vec<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+    {
+        unimplemented!("compaction lists the transcript instead")
+    }
+    async fn state(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+    ) -> Result<
+        (
+            crate::runner::host::HostState,
+            Option<thalamus_harness::read_surface::Usage>,
+        ),
+        thalamus_harness::read_surface::ReadError,
+    > {
+        unimplemented!("compaction reads no host state")
+    }
+    async fn delete(&self, _key: &str, _session: &thalamus_harness::contract::SessionId) -> bool {
+        unimplemented!("a window host deletes nothing")
+    }
+    async fn stop(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+    ) -> Result<(), crate::Error> {
+        unimplemented!("a window host stops nothing")
+    }
+}

@@ -35,6 +35,7 @@ use cortexkit_role_compaction::part::{
 use cortexkit_role_compaction::read::{Entry, Role, StepUsage};
 use serde_json::Value;
 
+use super::session::mapped::{tool_parts, InputsRef};
 use super::{Known, Unreadable};
 
 /// The text OpenCode sends for a `location-switched` row, after the new directory.
@@ -50,66 +51,96 @@ pub fn entries(
 ) -> Result<Vec<Entry>, Unreadable> {
     let mut out = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
-        let id = row["id"].as_str().ok_or_else(|| Unreadable {
-            message: format!("#{index}"),
-            reason: "message has no id",
-        })?;
-        let unreadable = |reason| Unreadable {
-            message: id.to_owned(),
-            reason,
-        };
-        let Some(kind) = row["type"].as_str() else {
-            return Err(unreadable("message has no type"));
-        };
-        let (role, parts) = match kind {
-            "compaction" | "idle" | "agent-switched" => continue,
-            "shell" if row["metadata"]["background"] == true => continue,
-            "user" => (Role::User, user_parts(row)),
-            "synthetic" | "skill" => (Role::User, text_part("text", row["text"].as_str())),
-            "system" => (Role::System, text_part("text", row["text"].as_str())),
-            "location-switched" => {
-                let directory = row["location"]["directory"]
-                    .as_str()
-                    .ok_or_else(|| unreadable("location switch has no directory"))?;
-                (
-                    Role::User,
-                    text_part("text", Some(&format!("{LOCATION_PREFIX}{directory}."))),
-                )
-            }
-            "shell" => (Role::User, text_part("text", Some(&shell_text(row)))),
-            "model-switched" => (Role::User, Vec::new()),
-            "assistant" => (Role::Assistant, assistant_parts(row, known)),
-            _ => return Err(unreadable("message type this runner doesn't know")),
-        };
-        let written_at = row["time"]["created"]
-            .as_u64()
-            .ok_or_else(|| unreadable("message has no creation time"))?;
-        let mut entry = Entry::new(
-            first_ordinal + out.len() as u64,
-            id,
-            role,
-            written_at,
-            parts,
-        );
-        match kind {
-            "user" | "synthetic" => {
-                if let Some(notice) = known.notices.get(id) {
-                    entry = entry.with_notice(notice.clone());
-                }
-            }
-            "assistant" => {
-                if let Some(usage) = usage(&row["tokens"]) {
-                    entry = entry.with_usage(usage);
-                }
-                if let Some(view) = known.generated_under.get(id) {
-                    entry = entry.with_generated_under(view.clone());
-                }
-            }
-            _ => {}
+        if let Some(entry) = entry(index, row, first_ordinal + out.len() as u64, known)? {
+            out.push(entry);
         }
-        out.push(entry);
     }
     Ok(out)
+}
+
+/// Map `row`, the session's row at `index` of the rows being mapped, to the entry that
+/// takes ordinal `ordinal`; `None` for a row that is no entry. What it reads besides the
+/// row is what [`inputs`] lists, so an entry kept from an earlier mapping is reused only
+/// while those are unchanged (`super::session::mapped`): a fact read here must be listed
+/// there too.
+pub fn entry(
+    index: usize,
+    row: &Value,
+    ordinal: u64,
+    known: &Known,
+) -> Result<Option<Entry>, Unreadable> {
+    let id = row["id"].as_str().ok_or_else(|| Unreadable {
+        message: format!("#{index}"),
+        reason: "message has no id",
+    })?;
+    let unreadable = |reason| Unreadable {
+        message: id.to_owned(),
+        reason,
+    };
+    let Some(kind) = row["type"].as_str() else {
+        return Err(unreadable("message has no type"));
+    };
+    let (role, parts) = match kind {
+        "compaction" | "idle" | "agent-switched" => return Ok(None),
+        "shell" if row["metadata"]["background"] == true => return Ok(None),
+        "user" => (Role::User, user_parts(row)),
+        "synthetic" | "skill" => (Role::User, text_part("text", row["text"].as_str())),
+        "system" => (Role::System, text_part("text", row["text"].as_str())),
+        "location-switched" => {
+            let directory = row["location"]["directory"]
+                .as_str()
+                .ok_or_else(|| unreadable("location switch has no directory"))?;
+            (
+                Role::User,
+                text_part("text", Some(&format!("{LOCATION_PREFIX}{directory}."))),
+            )
+        }
+        "shell" => (Role::User, text_part("text", Some(&shell_text(row)))),
+        "model-switched" => (Role::User, Vec::new()),
+        "assistant" => (Role::Assistant, assistant_parts(row, known)),
+        _ => return Err(unreadable("message type this runner doesn't know")),
+    };
+    let written_at = row["time"]["created"]
+        .as_u64()
+        .ok_or_else(|| unreadable("message has no creation time"))?;
+    let mut entry = Entry::new(ordinal, id, role, written_at, parts);
+    match kind {
+        "user" | "synthetic" => {
+            if let Some(notice) = known.notices.get(id) {
+                entry = entry.with_notice(notice.clone());
+            }
+        }
+        "assistant" => {
+            if let Some(usage) = usage(&row["tokens"]) {
+                entry = entry.with_usage(usage);
+            }
+            if let Some(view) = known.generated_under.get(id) {
+                entry = entry.with_generated_under(view.clone());
+            }
+        }
+        _ => {}
+    }
+    Ok(Some(entry))
+}
+
+/// What mapping message `mid` to `entry` read from `known`: its notice origin and the
+/// view its reply was written under, and the sends delivered with each tool call's
+/// result, by the key [`tool`] reads them under.
+pub fn inputs<'a>(mid: &str, entry: Option<&Entry>, known: &'a Known) -> InputsRef<'a> {
+    InputsRef {
+        notice: known.notices.get(mid),
+        generated_under: known.generated_under.get(mid),
+        calls: tool_parts(entry)
+            .map(|(_, call_id)| (known.delivered.get(&call_key(mid, call_id)), None))
+            .collect(),
+    }
+}
+
+/// The key a tool call's delivered sends are known under: OpenCode 2 keeps no id of its
+/// own for a call and lets a model reuse a call id in a later step, so the call's
+/// message id goes with it.
+fn call_key(mid: &str, call_id: &str) -> String {
+    format!("{mid}/{call_id}")
 }
 
 /// One text part with id `id`, or none when the text is absent or empty.
@@ -267,7 +298,7 @@ fn seal(native: &Value) -> Seal {
 fn tool(mid: &str, item: &Value, known: &Known) -> ToolPart {
     let state = &item["state"];
     let call_id = item["id"].as_str().unwrap_or_default().to_owned();
-    let call_key = format!("{mid}/{call_id}");
+    let call_key = call_key(mid, &call_id);
     let content = array(&state["content"]);
     let (status, output) = match state["status"].as_str() {
         Some("completed") => (ToolStatus::Completed, Some(content_text(content))),

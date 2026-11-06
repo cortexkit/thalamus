@@ -206,6 +206,13 @@ LOCAL_HOST_BINARY = {
     # probes/claude-code/fake_provider.mjs; a real subagent calls the session's MCP server
     # without spending API quota.
     "thalamus-harness-claude mcp::tests::live::real_claude_subagent_tool_attribution",
+    # THALAMUS_CLAUDE_CODE_BIN: Claude Code 2.1.318 with private HOME, XDG and config folders, a
+    # dummy key, and the spike's stand-in model (probes/claude-code-spike/standin.py, python3):
+    # a plan tool runs through the module's MCP server and tool lane, and every request carries
+    # only the plan's system text and tools; a call held past Claude Code's idle limit is kept
+    # alive by the server's progress, and its long description and result arrive whole.
+    "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_runs_a_plan_tool_and_its_requests_carry_only_the_plan",
+    "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_waits_out_a_held_call_and_reads_its_whole_result",
 }
 
 # Tests that print release-mode timing and write-volume samples, not pass/fail
@@ -222,6 +229,10 @@ LOCAL_BENCHMARKS = {
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_at_1k_and_150k_messages",
     # Whether an OpenCode 2 turn costs more after many turns: an aged and a fresh head, interleaved.
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_by_turns_taken",
+    # Where a model request's compaction step spends its time, phase by phase, over a
+    # 500-message window of OpenCode 2 and Pi rows on an in-memory host, in release mode
+    # with --nocapture.
+    "thalamus-harness-module runner::compaction::cost_tests::a_steps_compaction_time_split_by_phase_on_a_500_message_window",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic

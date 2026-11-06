@@ -9,8 +9,10 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
+pub mod gateway;
 pub mod host;
 pub mod journal;
+pub mod mcp;
 pub mod process;
 pub mod stream;
 pub mod tool_names;

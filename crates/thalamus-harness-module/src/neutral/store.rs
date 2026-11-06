@@ -35,6 +35,7 @@ use cortexkit_store::{Migration, SqliteStore};
 use rusqlite::{params, OptionalExtension};
 
 use super::notices::Outbox;
+use super::session::timing::span;
 use super::views::{Rendered, Views};
 
 /// The chains `--migration-chains` reports, so the deploy check sees these tables.
@@ -285,18 +286,33 @@ impl CompactionStore {
     /// the outbox, the Setup status or the requests did, or when an older build's row
     /// still holds them. Saving a state that didn't change writes nothing.
     pub fn save(&self, session_ref: &str, loaded: &mut Loaded) -> Result<(), crate::Error> {
+        self.save_with_numbers(session_ref, loaded, 0, &[])
+    }
+
+    /// [`Self::save`], and in the same transaction [`Self::record_numbers`] of `numbers`,
+    /// shown at `at_ms`. Writes nothing when neither the state nor the numbers hold
+    /// anything to write.
+    pub fn save_with_numbers(
+        &self,
+        session_ref: &str,
+        loaded: &mut Loaded,
+        at_ms: u64,
+        numbers: &[(u64, String, String)],
+    ) -> Result<(), crate::Error> {
         let views_changed = loaded.stored.views != loaded.saved_views;
         let state_changed = loaded
             .saved_state
             .as_ref()
             .is_none_or(|saved| !saved.holds(&loaded.stored));
-        if !views_changed && !state_changed {
+        if !views_changed && !state_changed && numbers.is_empty() {
             return Ok(());
         }
         self.write(
             session_ref,
             views_changed.then_some(&loaded.stored.views),
             state_changed.then_some(&loaded.stored),
+            at_ms,
+            numbers,
         )?;
         if views_changed {
             loaded.saved_views = loaded.stored.views.clone();
@@ -311,16 +327,19 @@ impl CompactionStore {
     /// state.
     #[cfg(test)]
     pub fn put(&self, session_ref: &str, stored: &Stored) -> Result<(), crate::Error> {
-        self.write(session_ref, Some(&stored.views), Some(stored))
+        self.write(session_ref, Some(&stored.views), Some(stored), 0, &[])
     }
 
-    /// Write `views` to the views' row and the outbox, Setup status and requests of
-    /// `state` to the progress row, each when given, in one transaction.
+    /// Write `views` to the views' row, the outbox, Setup status and requests of `state`
+    /// to the progress row, each when given, and `numbers` shown at `at_ms`
+    /// ([`Self::record_numbers`]), in one transaction.
     fn write(
         &self,
         session_ref: &str,
         views: Option<&Views>,
         state: Option<&Stored>,
+        at_ms: u64,
+        numbers: &[(u64, String, String)],
     ) -> Result<(), crate::Error> {
         let views = views.map(serde_json::to_string).transpose()?;
         let state = state
@@ -337,8 +356,11 @@ impl CompactionStore {
         // outbox and an unanswered Setup there, so an older build calls Setup first.
         let empty_outbox = serde_json::to_string(&Outbox::default())?;
         let empty_setup = serde_json::to_string(&SetupState::default())?;
+        let waiting = span("store/wait");
         self.0.with_conn(|conn| {
+            drop(waiting);
             let tx = conn.unchecked_transaction()?;
+            insert_numbers(&tx, session_ref, at_ms, numbers)?;
             if let Some(views) = &views {
                 tx.execute(
                     "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES(?1,?2,?3,?4) \
@@ -354,6 +376,7 @@ impl CompactionStore {
                     params![session_ref, outbox, setup, requests],
                 )?;
             }
+            let _span = span("store/commit");
             tx.commit()
         })?;
         Ok(())
@@ -491,34 +514,7 @@ impl CompactionStore {
         at_ms: u64,
         numbers: &[(u64, String, String)],
     ) -> Result<(), crate::Error> {
-        let at_ms = i64::try_from(at_ms).unwrap_or(i64::MAX);
-        self.0.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            {
-                let mut latest = tx.prepare_cached(
-                    "SELECT mid,part FROM runner_part_number \
-                     WHERE session_ref=?1 AND number=?2 ORDER BY since_ms DESC LIMIT 1",
-                )?;
-                let mut insert = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO runner_part_number(session_ref,number,since_ms,mid,part) \
-                     VALUES(?1,?2,?3,?4,?5)",
-                )?;
-                for (number, mid, part) in numbers {
-                    let number = i64::try_from(*number).unwrap_or(i64::MAX);
-                    let current: Option<(String, String)> = latest
-                        .query_row(params![session_ref, number], |row| {
-                            Ok((row.get(0)?, row.get(1)?))
-                        })
-                        .optional()?;
-                    if current.as_ref() == Some(&(mid.clone(), part.clone())) {
-                        continue;
-                    }
-                    insert.execute(params![session_ref, number, at_ms, mid, part])?;
-                }
-            }
-            tx.commit()
-        })?;
-        Ok(())
+        self.write(session_ref, None, None, at_ms, numbers)
     }
 
     /// The message and part `number` named for a request rendered at `at_ms`: the
@@ -573,3 +569,38 @@ impl CompactionStore {
 
 #[cfg(test)]
 mod tests;
+
+/// Record in `tx` that each `(number, mid, part)` of `numbers` was shown at `at_ms`, as
+/// [`CompactionStore::record_numbers`] says.
+fn insert_numbers(
+    tx: &rusqlite::Transaction<'_>,
+    session_ref: &str,
+    at_ms: u64,
+    numbers: &[(u64, String, String)],
+) -> rusqlite::Result<()> {
+    if numbers.is_empty() {
+        return Ok(());
+    }
+    let at_ms = i64::try_from(at_ms).unwrap_or(i64::MAX);
+    let mut latest = tx.prepare_cached(
+        "SELECT mid,part FROM runner_part_number \
+         WHERE session_ref=?1 AND number=?2 ORDER BY since_ms DESC LIMIT 1",
+    )?;
+    let mut insert = tx.prepare_cached(
+        "INSERT OR IGNORE INTO runner_part_number(session_ref,number,since_ms,mid,part) \
+         VALUES(?1,?2,?3,?4,?5)",
+    )?;
+    for (number, mid, part) in numbers {
+        let number = i64::try_from(*number).unwrap_or(i64::MAX);
+        let current: Option<(String, String)> = latest
+            .query_row(params![session_ref, number], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        if current.as_ref() == Some(&(mid.clone(), part.clone())) {
+            continue;
+        }
+        insert.execute(params![session_ref, number, at_ms, mid, part])?;
+    }
+    Ok(())
+}

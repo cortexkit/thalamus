@@ -1,0 +1,932 @@
+//! The MCP server over its loopback listener, as Claude Code reaches it: the session
+//! token, the protocol, the tool list, calls with their progress, cancellation and the
+//! closing of a call's stream. A scripted [`Fake`] stands in for the tool lane, except in
+//! the tests that run a call through the module's own lane.
+use super::*;
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use std::time::Instant;
+
+mod real;
+
+/// Short enough that a test sees several progress notifications in well under a second.
+const TEST_KEEPALIVE: Duration = Duration::from_millis(25);
+
+/// A scripted tool lane: its tools, and for each call a number of steps that answer
+/// `pending` before the call settles with `answer` (never, when `held` is `None`).
+struct Fake {
+    tools: Vec<Value>,
+    held: Option<usize>,
+    answer: Value,
+    steps: Mutex<Vec<(CallStep, Value)>>,
+    lists: AtomicU64,
+}
+
+impl Fake {
+    fn new(tools: Vec<Value>, held: Option<usize>, answer: Value) -> Arc<Self> {
+        Arc::new(Self {
+            tools,
+            held,
+            answer,
+            steps: Mutex::default(),
+            lists: AtomicU64::new(0),
+        })
+    }
+    fn steps(&self) -> Vec<(CallStep, Value)> {
+        self.steps.lock().unwrap().clone()
+    }
+    fn kinds(&self) -> Vec<CallStep> {
+        self.steps().into_iter().map(|(step, _)| step).collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl PlanTools for Fake {
+    async fn list(&self) -> Result<Vec<Value>, &'static str> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        Ok(self.tools.clone())
+    }
+    async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str> {
+        let earlier = {
+            let mut steps = self.steps.lock().unwrap();
+            let earlier = steps
+                .iter()
+                .filter(|(kind, _)| *kind != CallStep::Stop)
+                .count();
+            steps.push((step, call.clone()));
+            earlier
+        };
+        if step == CallStep::Stop {
+            return Ok(json!({"accepted": true}));
+        }
+        // Each step waits a while before it answers, as the lane's own does.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        match self.held {
+            Some(pending) if earlier >= pending => Ok(self.answer.clone()),
+            _ => Ok(json!({"pending": true})),
+        }
+    }
+}
+
+fn echo_tool() -> Value {
+    json!({"name": "echo", "module_id": "aft", "description": "Echo the given text back.",
+        "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}})
+}
+
+fn completed(text: &str) -> Value {
+    json!({"result": {"outcome": "completed", "result": {"content": [{"type": "text", "text": text}]}}})
+}
+
+struct Served {
+    server: Arc<Server>,
+    listener: Listener,
+}
+
+async fn serve() -> Served {
+    set_keepalive_for_test(TEST_KEEPALIVE);
+    let server = Server::new();
+    let listener = listen(server.clone()).await.unwrap();
+    Served { server, listener }
+}
+
+/// A request to the server, with the token header when one is given.
+fn request(method: Method, token: Option<&str>, body: &Value) -> Request<Full<Bytes>> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(PATH)
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    if let Some(token) = token {
+        builder = builder.header(TOKEN_HEADER, token);
+    }
+    builder
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap()
+}
+
+/// Send `request` on a connection of its own; the connection's task is answered too, so a
+/// test can close the connection under a response.
+async fn send(
+    url: &str,
+    request: Request<Full<Bytes>>,
+) -> (Response<Incoming>, tokio::task::JoinHandle<()>) {
+    let stream = tokio::net::TcpStream::connect(url.strip_prefix("http://").unwrap())
+        .await
+        .unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    let connection = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    (sender.send_request(request).await.unwrap(), connection)
+}
+
+async fn exchange(url: &str, request: Request<Full<Bytes>>) -> (StatusCode, String, String) {
+    let (response, _connection) = send(url, request).await;
+    let status = response.status();
+    let kind = response
+        .headers()
+        .get("content-type")
+        .map(|value| value.to_str().unwrap().to_owned())
+        .unwrap_or_default();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, kind, String::from_utf8(body.to_vec()).unwrap())
+}
+
+fn message(method: &str, id: Value, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+async fn rpc(url: &str, token: &str, method: &str, params: Value) -> Value {
+    let (status, kind, body) = exchange(
+        url,
+        request(
+            Method::POST,
+            Some(token),
+            &message(method, json!(1), params),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(kind, "application/json");
+    serde_json::from_str(&body).unwrap()
+}
+
+fn call_params(name: &str, tool_use: Option<&str>, progress: Option<Value>) -> Value {
+    let mut meta = serde_json::Map::new();
+    if let Some(id) = tool_use {
+        meta.insert(TOOL_USE_ID.into(), json!(id));
+    }
+    if let Some(token) = progress {
+        meta.insert("progressToken".into(), token);
+    }
+    json!({"name": name, "arguments": {"text": "hello"}, "_meta": meta})
+}
+
+/// The JSON-RPC messages in a stream's text, in order; comments are left out.
+fn events(text: &str) -> Vec<Value> {
+    text.split("\n\n")
+        .filter_map(|event| {
+            let data: Vec<&str> = event
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .collect();
+            (!data.is_empty()).then(|| serde_json::from_str(&data.join("\n")).unwrap())
+        })
+        .collect()
+}
+
+/// Read a stream until `done` holds for its text, or it ends; answers the text and
+/// whether it ended.
+async fn read_until(body: &mut Incoming, done: impl Fn(&str) -> bool) -> (String, bool) {
+    let mut text = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done(&text) {
+        assert!(Instant::now() < deadline, "the stream stalled: {text}");
+        match tokio::time::timeout(Duration::from_secs(10), body.frame())
+            .await
+            .unwrap()
+        {
+            Some(frame) => {
+                if let Ok(data) = frame.unwrap().into_data() {
+                    text.push_str(std::str::from_utf8(&data).unwrap());
+                }
+            }
+            None => return (text, true),
+        }
+    }
+    (text, false)
+}
+
+async fn eventually(what: &str, check: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !check() {
+        assert!(Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn the_config_names_the_server_its_address_and_the_session_token() {
+    let config = config_for("http://127.0.0.1:4100", "abc");
+    assert_eq!(
+        config,
+        json!({"mcpServers": {"thalamus": {"type": "http", "url": "http://127.0.0.1:4100/mcp",
+            "headers": {TOKEN_HEADER: "abc"}, "alwaysLoad": true}}})
+    );
+    // Claude Code prefixes the tools by this server name, as the tool-name rule says.
+    assert_eq!(
+        crate::claude_code::tool_names::model_name(&crate::claude_code::tool_names::claude_name(
+            "echo"
+        )),
+        Some("echo")
+    );
+    assert!(config["mcpServers"]
+        .as_object()
+        .unwrap()
+        .contains_key(crate::claude_code::tool_names::SERVER));
+}
+
+#[tokio::test]
+async fn initialize_answers_a_revision_claude_code_speaks() {
+    let served = serve().await;
+    let token = served
+        .server
+        .admit("s1", Fake::new(vec![], None, json!({})));
+    let url = &served.listener.url;
+    for (asked, answered) in [
+        ("2025-11-25", "2025-11-25"),
+        ("2025-06-18", "2025-06-18"),
+        ("2025-03-26", "2025-03-26"),
+        ("2099-01-01", "2025-11-25"),
+    ] {
+        let reply = rpc(
+            url,
+            &token,
+            "initialize",
+            json!({"protocolVersion": asked, "capabilities": {},
+            "clientInfo": {"name": "claude-code", "version": "2.1.318"}}),
+        )
+        .await;
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["result"]["protocolVersion"], answered, "{asked}");
+        assert_eq!(
+            reply["result"]["capabilities"],
+            json!({"tools": {"listChanged": false}})
+        );
+        assert_eq!(reply["result"]["serverInfo"]["name"], "thalamus");
+        // No instructions: Claude Code would put them in front of the model.
+        assert!(reply["result"].get("instructions").is_none());
+    }
+    assert_eq!(
+        rpc(url, &token, "ping", json!({})).await["result"],
+        json!({})
+    );
+    // The later revision's discovery is not answered, so Claude Code speaks an earlier one.
+    let discover = rpc(url, &token, "server/discover", json!({})).await;
+    assert_eq!(discover["error"]["code"], METHOD_NOT_FOUND);
+    assert_eq!(
+        rpc(url, &token, "resources/list", json!({})).await["error"]["code"],
+        METHOD_NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn the_plans_tools_are_listed_under_their_own_names_and_schemas() {
+    let served = serve().await;
+    let bare = json!({"name": "note", "description": "Take a note."});
+    let token = served.server.admit(
+        "s1",
+        Fake::new(
+            vec![echo_tool(), bare, json!({"description": "no name"})],
+            None,
+            json!({}),
+        ),
+    );
+    let reply = rpc(&served.listener.url, &token, "tools/list", json!({})).await;
+    assert_eq!(
+        reply["result"]["tools"],
+        json!([
+            {"name": "echo", "description": "Echo the given text back.",
+             "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+             "_meta": {"anthropic/maxResultSizeChars": RESULT_CHARS}},
+            {"name": "note", "description": "Take a note.", "inputSchema": {"type": "object", "properties": {}},
+             "_meta": {"anthropic/maxResultSizeChars": RESULT_CHARS}},
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_request_without_the_sessions_token_is_refused_before_any_work() {
+    let served = serve().await;
+    let fake = Fake::new(vec![echo_tool()], Some(0), completed("ran"));
+    let token = served.server.admit("s1", fake.clone());
+    let url = &served.listener.url;
+    let list = message("tools/list", json!(1), json!({}));
+    let call = message(
+        "tools/call",
+        json!(2),
+        call_params("echo", Some("toolu_1"), None),
+    );
+    for body in [&list, &call] {
+        for token in [None, Some("wrong"), Some(&token[1..])] {
+            let (status, _, _) = exchange(url, request(Method::POST, token, body)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{token:?}");
+        }
+        // The token twice.
+        let mut twice = request(Method::POST, Some(&token), body);
+        twice
+            .headers_mut()
+            .append(TOKEN_HEADER, token.parse().unwrap());
+        assert_eq!(exchange(url, twice).await.0, StatusCode::FORBIDDEN);
+        // From a browser page.
+        let mut page = request(Method::POST, Some(&token), body);
+        page.headers_mut()
+            .insert("origin", "http://example.com".parse().unwrap());
+        assert_eq!(exchange(url, page).await.0, StatusCode::FORBIDDEN);
+        // Elsewhere on the port.
+        let mut elsewhere = request(Method::POST, Some(&token), body);
+        *elsewhere.uri_mut() = "/other".parse().unwrap();
+        assert_eq!(exchange(url, elsewhere).await.0, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(fake.lists.load(Ordering::SeqCst), 0);
+    assert!(fake.steps().is_empty());
+    // No stream of the server's own, and no session to end.
+    for method in [Method::GET, Method::DELETE] {
+        let (status, _, _) = exchange(url, request(method, Some(&token), &json!({}))).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    }
+    // A released session's token is refused from then on.
+    served.server.release("s1");
+    assert_eq!(
+        exchange(url, request(Method::POST, Some(&token), &list))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn each_token_reaches_its_own_sessions_tools_only() {
+    let served = serve().await;
+    let one = Fake::new(vec![echo_tool()], Some(0), completed("from one"));
+    let two = Fake::new(
+        vec![
+            json!({"name": "other", "description": "", "input_schema": {"type": "object", "properties": {}}}),
+        ],
+        Some(0),
+        completed("from two"),
+    );
+    let first = served.server.admit("s1", one.clone());
+    let second = served.server.admit("s2", two.clone());
+    assert_ne!(first, second);
+    let url = &served.listener.url;
+    assert_eq!(
+        rpc(url, &first, "tools/list", json!({})).await["result"]["tools"][0]["name"],
+        "echo"
+    );
+    assert_eq!(
+        rpc(url, &second, "tools/list", json!({})).await["result"]["tools"][0]["name"],
+        "other"
+    );
+    // Session two's plan has no `echo`: the call never reaches a lane.
+    let (_, kind, body) = exchange(
+        url,
+        request(
+            Method::POST,
+            Some(&second),
+            &message(
+                "tools/call",
+                json!(5),
+                call_params("echo", Some("toolu_x"), None),
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(kind, "application/json");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["result"], reply::refusal("tool_not_selected"));
+    assert!(one.steps().is_empty() && two.steps().is_empty());
+    // Admitting a session again replaces its token.
+    let renewed = served.server.admit("s1", one.clone());
+    assert_eq!(
+        exchange(
+            url,
+            request(
+                Method::POST,
+                Some(&first),
+                &message("ping", json!(1), json!({}))
+            )
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        rpc(url, &renewed, "ping", json!({})).await["result"],
+        json!({})
+    );
+}
+
+#[tokio::test]
+async fn a_call_runs_in_the_lane_and_answers_its_result_on_the_stream() {
+    let served = serve().await;
+    let fake = Fake::new(vec![echo_tool()], Some(0), completed("echo: hello"));
+    let token = served.server.admit("s1", fake.clone());
+    let (status, kind, body) = exchange(
+        &served.listener.url,
+        request(
+            Method::POST,
+            Some(&token),
+            &message(
+                "tools/call",
+                json!("call-7"),
+                call_params("echo", Some("toolu_standin_0001_0"), Some(json!(3))),
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(kind, "text/event-stream");
+    let events = events(&body);
+    assert_eq!(
+        events.last().unwrap(),
+        &json!({"jsonrpc": "2.0", "id": "call-7", "result": {"content": [{"type": "text", "text": "echo: hello"}]}})
+    );
+    // The lane is handed the model's call id, the plan's tool name and the arguments.
+    assert_eq!(
+        fake.steps(),
+        vec![(
+            CallStep::Start,
+            json!({"call_id": "toolu_standin_0001_0", "tool": "echo", "args": {"text": "hello"}})
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_held_call_sends_progress_until_it_settles() {
+    let served = serve().await;
+    // Pending for four steps of 40 ms each: several keepalives pass meanwhile.
+    let fake = Fake::new(vec![echo_tool()], Some(4), completed("settled"));
+    let token = served.server.admit("s1", fake.clone());
+    let (_, _, body) = exchange(
+        &served.listener.url,
+        request(
+            Method::POST,
+            Some(&token),
+            &message(
+                "tools/call",
+                json!(9),
+                call_params("echo", Some("toolu_held"), Some(json!("tok-1"))),
+            ),
+        ),
+    )
+    .await;
+    let events = events(&body);
+    let (last, progress) = events.split_last().unwrap();
+    assert_eq!(last["id"], 9);
+    assert_eq!(last["result"]["content"][0]["text"], "settled");
+    assert!(progress.len() >= 2, "{body}");
+    for (n, notification) in progress.iter().enumerate() {
+        assert_eq!(notification["method"], "notifications/progress");
+        assert_eq!(notification["params"]["progressToken"], "tok-1");
+        // Progress only grows, as MCP requires.
+        assert_eq!(notification["params"]["progress"], n as u64 + 1);
+    }
+    assert_eq!(
+        fake.kinds(),
+        vec![
+            CallStep::Start,
+            CallStep::Wait,
+            CallStep::Wait,
+            CallStep::Wait,
+            CallStep::Wait
+        ]
+    );
+    // Every step names the same call.
+    assert!(fake
+        .steps()
+        .iter()
+        .all(|(_, call)| call["call_id"] == "toolu_held"));
+}
+
+#[tokio::test]
+async fn without_a_progress_token_a_held_call_keeps_its_stream_moving_with_comments() {
+    let served = serve().await;
+    let fake = Fake::new(vec![echo_tool()], Some(4), completed("settled"));
+    let token = served.server.admit("s1", fake.clone());
+    let (_, _, body) = exchange(
+        &served.listener.url,
+        request(
+            Method::POST,
+            Some(&token),
+            &message(
+                "tools/call",
+                json!(9),
+                call_params("echo", Some("toolu_held"), None),
+            ),
+        ),
+    )
+    .await;
+    let events = events(&body);
+    assert_eq!(events.len(), 1, "{body}");
+    assert_eq!(events[0]["result"]["content"][0]["text"], "settled");
+    assert!(body.matches(": running\n\n").count() >= 3, "{body}");
+}
+
+#[tokio::test]
+async fn claude_codes_cancel_stops_the_call_in_the_lane() {
+    let served = serve().await;
+    let fake = Fake::new(vec![echo_tool()], None, json!({}));
+    let token = served.server.admit("s1", fake.clone());
+    let url = served.listener.url.clone();
+    let (response, _connection) = send(
+        &url,
+        request(
+            Method::POST,
+            Some(&token),
+            &message(
+                "tools/call",
+                json!(4),
+                call_params("echo", Some("toolu_cancel"), Some(json!(1))),
+            ),
+        ),
+    )
+    .await;
+    let mut body = response.into_body();
+    let (text, ended) = read_until(&mut body, |text| text.contains("notifications/progress")).await;
+    assert!(!ended, "{text}");
+    // A cancel for another request id stops nothing.
+    let other =
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 5}});
+    assert_eq!(
+        exchange(&url, request(Method::POST, Some(&token), &other))
+            .await
+            .0,
+        StatusCode::ACCEPTED
+    );
+    let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 4, "reason": "The user interrupted"}});
+    assert_eq!(
+        exchange(&url, request(Method::POST, Some(&token), &cancel))
+            .await
+            .0,
+        StatusCode::ACCEPTED
+    );
+    // The stream ends without an answer, which MCP says a cancelled request gets none of.
+    let (rest, ended) = read_until(&mut body, |_| false).await;
+    assert!(ended);
+    assert!(events(&format!("{text}{rest}"))
+        .iter()
+        .all(|event| event.get("id").is_none()));
+    assert_eq!(
+        fake.steps().last().unwrap(),
+        &(
+            CallStep::Stop,
+            json!({"call_id": "toolu_cancel", "tool": "echo", "args": {"text": "hello"}})
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_stream_closed_under_a_call_stops_it() {
+    let served = serve().await;
+    let fake = Fake::new(vec![echo_tool()], None, json!({}));
+    let token = served.server.admit("s1", fake.clone());
+    let (response, connection) = send(
+        &served.listener.url,
+        request(
+            Method::POST,
+            Some(&token),
+            &message(
+                "tools/call",
+                json!(4),
+                call_params("echo", Some("toolu_gone"), Some(json!(1))),
+            ),
+        ),
+    )
+    .await;
+    let mut body = response.into_body();
+    read_until(&mut body, |text| text.contains("notifications/progress")).await;
+    connection.abort();
+    drop(body);
+    eventually("the call is stopped", || {
+        fake.kinds().contains(&CallStep::Stop)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn releasing_a_session_stops_its_running_calls() {
+    let served = serve().await;
+    let fake = Fake::new(vec![echo_tool()], None, json!({}));
+    let token = served.server.admit("s1", fake.clone());
+    let (response, _connection) = send(
+        &served.listener.url,
+        request(
+            Method::POST,
+            Some(&token),
+            &message(
+                "tools/call",
+                json!(4),
+                call_params("echo", Some("toolu_released"), Some(json!(1))),
+            ),
+        ),
+    )
+    .await;
+    let mut body = response.into_body();
+    read_until(&mut body, |text| text.contains("notifications/progress")).await;
+    served.server.release("s1");
+    let (_, ended) = read_until(&mut body, |_| false).await;
+    assert!(ended);
+    eventually("the call is stopped", || {
+        fake.kinds().contains(&CallStep::Stop)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_call_the_plan_does_not_name_or_without_the_models_call_id_is_not_run() {
+    let served = serve().await;
+    let fake = Fake::new(vec![echo_tool()], Some(0), completed("ran"));
+    let token = served.server.admit("s1", fake.clone());
+    let url = &served.listener.url;
+    let unnamed = rpc(
+        url,
+        &token,
+        "tools/call",
+        call_params("Bash", Some("toolu_1"), None),
+    )
+    .await;
+    assert_eq!(unnamed["result"], reply::refusal("tool_not_selected"));
+    let unattributed = rpc(url, &token, "tools/call", call_params("echo", None, None)).await;
+    assert_eq!(
+        unattributed["result"],
+        reply::refusal("unattributable_tool_call")
+    );
+    let bad = rpc(
+        url,
+        &token,
+        "tools/call",
+        json!({"name": "echo", "arguments": [1], "_meta": {TOOL_USE_ID: "toolu_2"}}),
+    )
+    .await;
+    assert_eq!(bad["error"]["code"], INVALID_PARAMS);
+    assert!(fake.steps().is_empty());
+}
+
+#[tokio::test]
+async fn messages_that_are_not_requests_get_no_answer() {
+    let served = serve().await;
+    let token = served
+        .server
+        .admit("s1", Fake::new(vec![], None, json!({})));
+    let url = &served.listener.url;
+    for body in [
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 3, "result": {}}),
+    ] {
+        let (status, _, text) = exchange(url, request(Method::POST, Some(&token), &body)).await;
+        assert_eq!((status, text.as_str()), (StatusCode::ACCEPTED, ""));
+    }
+    for (body, code) in [
+        (
+            json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]),
+            INVALID_REQUEST,
+        ),
+        (json!({"id": 1, "method": "ping"}), INVALID_REQUEST),
+        (
+            json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+            INVALID_REQUEST,
+        ),
+        (
+            json!({"jsonrpc": "2.0", "id": 1.5, "method": "ping"}),
+            INVALID_REQUEST,
+        ),
+    ] {
+        let (_, _, text) = exchange(url, request(Method::POST, Some(&token), &body)).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["error"]["code"],
+            code,
+            "{body}"
+        );
+    }
+    let mut broken = request(Method::POST, Some(&token), &json!({}));
+    *broken.body_mut() = Full::new(Bytes::from_static(b"{"));
+    let (_, _, text) = exchange(url, broken).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["error"]["code"],
+        PARSE_ERROR
+    );
+}
+
+#[test]
+fn a_call_is_bounded_as_the_other_hosts_bound_it() {
+    let args = json!({"wait_ms": 5_000});
+    let margin = REPLY_MARGIN;
+    assert_eq!(
+        reply::bound(&json!({}), &args),
+        Duration::from_millis(600_000) + margin
+    );
+    assert_eq!(
+        reply::bound(&json!({"reply": {"max_ms": 90_000}}), &args),
+        Duration::from_millis(90_000) + margin
+    );
+    let held = json!({"reply": {"max_ms": 60_000, "hold_argument": {"name": "wait_ms", "default_ms": 20_000, "grace_ms": 1_000}}});
+    assert_eq!(
+        reply::bound(&held, &args),
+        Duration::from_millis(6_000) + margin
+    );
+    assert_eq!(
+        reply::bound(&held, &json!({})),
+        Duration::from_millis(21_000) + margin
+    );
+    assert_eq!(
+        reply::bound(&held, &json!({"wait_ms": 0})),
+        Duration::from_millis(21_000) + margin
+    );
+    assert_eq!(
+        reply::bound(&held, &json!({"wait_ms": 600_000})),
+        Duration::from_millis(60_000) + margin
+    );
+}
+
+const REPLY_MARGIN: Duration = Duration::from_millis(30_000);
+
+#[test]
+fn a_lane_reply_becomes_the_tool_result_the_model_reads() {
+    let tool = echo_tool();
+    let done = |result: Value| json!({"result": {"outcome": "completed", "result": result}});
+    assert_eq!(
+        reply::result(&done(json!("plain")), &tool),
+        json!({"content": [{"type": "text", "text": "plain"}]})
+    );
+    assert_eq!(
+        reply::result(&done(json!({"output": "out"})), &tool),
+        json!({"content": [{"type": "text", "text": "out"}]})
+    );
+    assert_eq!(
+        reply::result(
+            &done(json!({"content": [
+            {"type": "text", "text": "a"}, {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+            {"type": "audio", "data": "x"}, {"type": "text", "text": "b"}],
+            "structuredContent": {"n": 1}})),
+            &tool
+        ),
+        json!({"content": [{"type": "text", "text": "a"}, {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+            {"type": "text", "text": "b"}], "structuredContent": {"n": 1}})
+    );
+    assert_eq!(
+        reply::result(&done(json!({"n": 2})), &tool),
+        json!({"content": [{"type": "text", "text": "{\"n\":2}"}]})
+    );
+    assert_eq!(
+        reply::result(
+            &json!({"result": {"outcome": "provider_unavailable", "provider": "daemon", "message": "x"}}),
+            &tool
+        ),
+        reply::refusal("provider_unavailable: aft")
+    );
+    let error = json!({"outcome": "provider_error", "code": "tool_not_selected", "message": "m", "detail": null});
+    assert_eq!(
+        reply::result(&json!({"result": error}), &tool),
+        reply::refusal(&error.to_string())
+    );
+    assert_eq!(
+        reply::result(
+            &json!({"accepted": false, "reason": "session_not_served"}),
+            &tool
+        ),
+        reply::refusal("session_not_served")
+    );
+    assert_eq!(
+        reply::result(&json!({}), &tool),
+        reply::refusal("{\"outcome\":\"invalid_reply\"}")
+    );
+}
+
+/// A session the module hosts, with its plan's tools served by the fake provider the
+/// runner tests use. No Claude Code host exists yet to open one, so the session is opened
+/// the way a person's own Pi process attaches to the module (a "Pi head",
+/// `Runner::open_pi_head`): what the server serves (the record's plan tools, the lane its
+/// calls run in) is the same for every host that serves the plan's tools from the module.
+pub(super) struct Hosted {
+    _dir: tempfile::TempDir,
+    pub(super) runner: Arc<crate::runner::Runner>,
+    pub(super) provider: Arc<crate::runner::test_fakes::FakeProvider>,
+    pub(super) lane: Arc<ModuleLane>,
+    pub(super) host: Arc<dyn crate::runner::host::Host>,
+    pub(super) reference: String,
+    pub(super) session: String,
+}
+
+pub(super) async fn hosted(session: &str) -> Hosted {
+    use crate::runner::plan::{HeadPlan, HeadPlanSource};
+    use crate::runner::test_fakes::{FakeProvider, ProviderHandle};
+    struct Source;
+    #[async_trait::async_trait]
+    impl HeadPlanSource for Source {
+        async fn plan(
+            &self,
+            _request: &crate::pi_head::OpenRequest,
+        ) -> Result<HeadPlan, crate::runner::Refusal> {
+            let plan = crate::pi_head::open::tests::head_plan(false, false, false);
+            Ok(HeadPlan {
+                plan: plan.as_object().unwrap().clone(),
+                scope: crate::management::SessionScope {
+                    owner: subc_protocol::Principal::Reserved {
+                        module_id: "core".into(),
+                    },
+                    scope_ref: "claude-code-mcp-test".into(),
+                    epoch: 1,
+                    project_id: None,
+                },
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone()).unwrap());
+    let provider = FakeProvider::with_modules(&["aft", "prefrontal-core"]);
+    let runner = crate::runner::Runner::pi_heads_with(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger.clone(),
+        host.clone(),
+        Some(Arc::new(ProviderHandle(provider.clone()))),
+    )
+    .unwrap();
+    let request: crate::pi_head::OpenRequest = serde_json::from_value(json!({
+        "session_id": session, "session_file": "/must-not-be-opened/session.jsonl", "cwd": "/project",
+        "pi_version": "1.4.0",
+        "model": {"provider": "test", "id": "test-model", "context_window": 1000, "max_output_tokens": 200}}))
+    .unwrap();
+    let (reference, _) = runner.open_pi_head(&host, &Source, &request).await.unwrap();
+    let lane = ModuleLane::new(runner.clone(), ledger);
+    Hosted {
+        _dir: dir,
+        runner,
+        provider,
+        lane,
+        host,
+        reference,
+        session: session.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_hosted_sessions_plan_tools_are_listed_and_run_in_the_modules_lane() {
+    let hosted = hosted("claude-session-1").await;
+    hosted.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PLAN_TOOL_RAN"}]}),
+    );
+    let served = serve().await;
+    let token = served.server.admit(
+        &hosted.session,
+        hosted
+            .lane
+            .session(&hosted.reference, &hosted.session, hosted.host.clone()),
+    );
+    let url = &served.listener.url;
+    // Exactly the plan's tools, as its record holds them.
+    let plan = hosted
+        .runner
+        .surface_in_effect(&hosted.reference)
+        .await
+        .unwrap();
+    let plan = plan["tools"].as_array().unwrap();
+    assert!(plan.iter().any(|tool| tool["name"] == "bash"), "{plan:?}");
+    let listed = rpc(url, &token, "tools/list", json!({})).await;
+    let listed = listed["result"]["tools"].as_array().unwrap().clone();
+    assert_eq!(listed.len(), plan.len());
+    for (listed, tool) in listed.iter().zip(plan) {
+        assert_eq!(listed["name"], tool["name"]);
+        assert_eq!(listed["description"], tool["description"]);
+        assert_eq!(listed["inputSchema"], tool["input_schema"]);
+    }
+    // A call runs through the lane to the plan's provider, under the model's call id.
+    let (_, kind, body) = exchange(
+        url,
+        request(
+            Method::POST,
+            Some(&token),
+            &message(
+                "tools/call",
+                json!(1),
+                json!({"name": "bash", "arguments": {"command": "true"},
+            "_meta": {TOOL_USE_ID: "toolu_module_1", "progressToken": 1}}),
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(kind, "text/event-stream");
+    let answer = events(&body).pop().unwrap();
+    assert_eq!(
+        answer["result"],
+        json!({"content": [{"type": "text", "text": "PLAN_TOOL_RAN"}]}),
+        "{body}"
+    );
+    let requests = hosted.provider.requests.lock().unwrap().clone();
+    let (module, call) = requests
+        .iter()
+        .rev()
+        .find(|(_, body)| body["name"] == "bash")
+        .unwrap();
+    assert_eq!(module, "aft");
+    assert_eq!(call["tool_call_id"], "toolu_module_1");
+    assert_eq!(call["arguments"], json!({"command": "true"}));
+    // A tool outside the plan never reaches the provider.
+    let unnamed = rpc(
+        url,
+        &token,
+        "tools/call",
+        json!({"name": "Bash", "arguments": {},
+        "_meta": {TOOL_USE_ID: "toolu_module_2"}}),
+    )
+    .await;
+    assert_eq!(unnamed["result"], reply::refusal("tool_not_selected"));
+}

@@ -1,0 +1,276 @@
+//! A kept window gives the entries mapping the whole window gives, mapping only what
+//! changed. Rows have OpenCode 2's shape (`crate::neutral::opencode2`) and Pi's
+//! (`crate::neutral::pi`).
+
+use std::cell::Cell;
+
+use cortexkit_role_compaction::part::Delivered;
+use cortexkit_role_compaction::read::{Entry, NoticeOrigin};
+use cortexkit_role_compaction::view::AppliedView;
+use serde_json::{json, Value};
+
+use super::{MappedWindows, Scope};
+use crate::neutral::views::WindowBase;
+use crate::neutral::{number, opencode2, pi, Known};
+
+fn user(id: &str, text: &str) -> Value {
+    json!({"id": id, "type": "user", "time": {"created": 1}, "text": text})
+}
+
+/// A model step with a text and one finished call of `bash`.
+fn step(id: &str, text: &str) -> Value {
+    json!({"id": id, "type": "assistant", "time": {"created": 2, "completed": 3},
+        "content": [
+            {"type": "text", "text": text},
+            {"type": "tool", "id": "call", "name": "bash",
+                "state": {"status": "completed", "input": {"command": "ls"},
+                    "content": [{"type": "text", "text": format!("output of {id}")}]}},
+        ],
+        "tokens": {"input": 10, "output": 5, "cache": {"read": 0, "write": 0}}})
+}
+
+fn rows() -> Vec<Value> {
+    vec![
+        user("m1", "first"),
+        step("m2", "looking"),
+        json!({"id": "m3", "type": "idle", "time": {"created": 4}}),
+        user("m4", "second"),
+        step("m5", "done"),
+    ]
+}
+
+fn scope() -> Scope {
+    Scope {
+        harness: crate::opencode2::HARNESS.into(),
+        lineage: "lineage".into(),
+        history_version: 1,
+        model: Some(("anthropic".into(), "claude".into())),
+        base: WindowBase {
+            through: "m0".into(),
+            ordinal: 7,
+            checkpoint: 20,
+        },
+        view: Some(AppliedView::new(1, "checksum")),
+    }
+}
+
+/// The window's entries as mapping it whole gives them.
+fn afresh(rows: &[Value], known: &Known) -> Vec<Entry> {
+    let mut entries = opencode2::entries(rows, 8, known).unwrap();
+    number(20, &mut entries);
+    entries
+}
+
+/// The window's entries through `kept`, and how many rows were mapped.
+fn through(
+    kept: &MappedWindows,
+    scope: &Scope,
+    rows: &[Value],
+    known: &Known,
+) -> (Vec<Entry>, usize) {
+    let mapped = Cell::new(0);
+    let entries = kept
+        .entries(
+            "s1",
+            scope,
+            rows,
+            8,
+            20,
+            |mid, entry| opencode2::inputs(mid, entry, known),
+            |index, row, ordinal| {
+                mapped.set(mapped.get() + 1);
+                opencode2::entry(index, row, ordinal, known)
+            },
+        )
+        .unwrap();
+    (entries, mapped.get())
+}
+
+#[test]
+fn a_window_read_again_maps_only_its_new_rows() {
+    let kept = MappedWindows::default();
+    let known = Known::default();
+    let mut rows = rows();
+    let (first, mapped) = through(&kept, &scope(), &rows, &known);
+    assert_eq!(first, afresh(&rows, &known));
+    assert_eq!(mapped, rows.len());
+    rows.push(user("m6", "third"));
+    rows.push(step("m7", "again"));
+    let (second, mapped) = through(&kept, &scope(), &rows, &known);
+    assert_eq!(second, afresh(&rows, &known));
+    assert_eq!(mapped, 2, "rows mapped before were mapped again");
+}
+
+#[test]
+fn a_changed_row_is_mapped_again() {
+    let kept = MappedWindows::default();
+    let known = Known::default();
+    let mut rows = rows();
+    through(&kept, &scope(), &rows, &known);
+    // The same message id, with other text: a host edit, or a revert that gave the id to
+    // another message.
+    rows[1] = step("m2", "looking elsewhere");
+    let (entries, mapped) = through(&kept, &scope(), &rows, &known);
+    assert_eq!(entries, afresh(&rows, &known));
+    assert_eq!(mapped, 1);
+}
+
+#[test]
+fn a_changed_fact_about_a_row_maps_it_again() {
+    let kept = MappedWindows::default();
+    let mut known = Known::default();
+    let rows = rows();
+    through(&kept, &scope(), &rows, &known);
+    known
+        .notices
+        .insert("m4".into(), NoticeOrigin::new("magic-context"));
+    let (entries, mapped) = through(&kept, &scope(), &rows, &known);
+    assert_eq!(entries, afresh(&rows, &known));
+    assert_eq!(mapped, 1, "the notice's message alone is mapped again");
+    known
+        .generated_under
+        .insert("m5".into(), AppliedView::new(2, "other"));
+    let (entries, mapped) = through(&kept, &scope(), &rows, &known);
+    assert_eq!(entries, afresh(&rows, &known));
+    assert_eq!(mapped, 1, "the reply alone is mapped again");
+    known.delivered.insert(
+        "m2/call".into(),
+        vec![Delivered::new("magic-context", "note")],
+    );
+    let (entries, mapped) = through(&kept, &scope(), &rows, &known);
+    assert_eq!(entries, afresh(&rows, &known));
+    assert_eq!(mapped, 1, "the call's message alone is mapped again");
+}
+
+#[test]
+fn entries_whose_numbers_start_elsewhere_now_are_numbered_again() {
+    let kept = MappedWindows::default();
+    let known = Known::default();
+    let mut rows = rows();
+    through(&kept, &scope(), &rows, &known);
+    // An earlier message now carries one part fewer, so every later number moves down.
+    rows[1]["content"].as_array_mut().unwrap().remove(0);
+    let (entries, mapped) = through(&kept, &scope(), &rows, &known);
+    assert_eq!(entries, afresh(&rows, &known));
+    assert_eq!(mapped, 1, "only the changed message is mapped again");
+}
+
+#[test]
+fn a_window_read_another_way_reuses_nothing() {
+    let kept = MappedWindows::default();
+    let known = Known::default();
+    let rows = rows();
+    through(&kept, &scope(), &rows, &known);
+    let changes: [fn(&mut Scope); 5] = [
+        |scope| scope.history_version += 1,
+        |scope| scope.lineage = "replaced".into(),
+        |scope| scope.model = Some(("openai".into(), "gpt".into())),
+        |scope| scope.view = Some(AppliedView::new(2, "next")),
+        |scope| scope.base.through = "m00".into(),
+    ];
+    for change in changes {
+        let mut other = scope();
+        change(&mut other);
+        let (_, mapped) = through(&kept, &other, &rows, &known);
+        assert_eq!(mapped, rows.len(), "{other:?}");
+        // Back to the first reading, which the other one replaced.
+        let (_, mapped) = through(&kept, &scope(), &rows, &known);
+        assert_eq!(mapped, rows.len());
+    }
+    kept.forget("s1");
+    assert_eq!(kept.kept(), (0, 0));
+}
+
+#[test]
+fn kept_windows_stay_within_their_bounds() {
+    let known = Known::default();
+    let rows = rows();
+    let bytes: usize = rows
+        .iter()
+        .map(|row| 2 * super::approximate_bytes(row))
+        .sum();
+    // A window larger than a session may keep is mapped afresh each time.
+    let small = MappedWindows::with_limits(bytes - 1, bytes * 10);
+    through(&small, &scope(), &rows, &known);
+    assert_eq!(small.kept(), (0, 0));
+    let (_, mapped) = through(&small, &scope(), &rows, &known);
+    assert_eq!(mapped, rows.len());
+    // Two sessions' windows fit together, a third's pushes out the one read longest ago.
+    let kept = MappedWindows::with_limits(bytes, bytes * 2);
+    for session in ["a", "b", "c"] {
+        kept.entries(
+            session,
+            &scope(),
+            &rows,
+            8,
+            20,
+            |mid, entry| opencode2::inputs(mid, entry, &known),
+            |index, row, ordinal| opencode2::entry(index, row, ordinal, &known),
+        )
+        .unwrap();
+    }
+    assert_eq!(kept.kept(), (bytes * 2, 2));
+    let windows = kept.kept.lock().unwrap();
+    assert!(
+        !windows.windows.contains_key("a"),
+        "the oldest window stayed"
+    );
+}
+
+/// A Pi row at second `at`.
+fn pi_row(id: &str, at: u32, message: Value) -> Value {
+    json!({"type": "message", "id": id, "parentId": null,
+        "timestamp": format!("2026-11-05T10:00:{at:02}.000Z"), "message": message})
+}
+
+/// Pi stores a tool's result in a row of its own after the call: the call's entry is
+/// mapped again when its result arrives, though its own row didn't change.
+#[test]
+fn a_pi_call_is_mapped_again_when_its_result_arrives() {
+    let kept = MappedWindows::default();
+    let known = Known::default();
+    let mut rows = vec![
+        pi_row(
+            "e1",
+            1,
+            json!({"role": "user", "content": [{"type": "text", "text": "go"}]}),
+        ),
+        pi_row(
+            "e2",
+            2,
+            json!({"role": "assistant", "stopReason": "toolUse", "content": [
+                {"type": "toolCall", "id": "call_1", "name": "bash", "arguments": {"command": "ls"}}]}),
+        ),
+    ];
+    let read = |rows: &[Value]| {
+        let results = pi::results(rows);
+        let mapped = Cell::new(0);
+        let entries = kept
+            .entries(
+                "s1",
+                &scope(),
+                rows,
+                8,
+                20,
+                |mid, entry| pi::inputs(mid, entry, &known, &results),
+                |index, row, ordinal| {
+                    mapped.set(mapped.get() + 1);
+                    pi::entry(index, row, ordinal, &known, &results)
+                },
+            )
+            .unwrap();
+        let mut whole = pi::entries(rows, 8, &known).unwrap();
+        number(20, &mut whole);
+        assert_eq!(entries, whole);
+        mapped.get()
+    };
+    assert_eq!(read(&rows), 2);
+    rows.push(pi_row(
+        "e3",
+        3,
+        json!({"role": "toolResult", "toolCallId": "call_1", "toolName": "bash",
+            "content": [{"type": "text", "text": "a.txt"}], "isError": false}),
+    ));
+    assert_eq!(read(&rows), 2, "the call and its result are mapped");
+    assert_eq!(read(&rows), 0);
+}

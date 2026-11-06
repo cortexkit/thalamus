@@ -1,0 +1,506 @@
+//! The loopback gateway every model request of a hosted Claude Code session goes through.
+//!
+//! Claude Code is launched with `ANTHROPIC_BASE_URL` set to this gateway and a launch
+//! secret as its API key, so each model request it makes arrives here first. For each
+//! request the gateway:
+//! 1. takes it only from this machine, and only with the launch secret of the session it
+//!    names in `x-claude-code-session-id`, a session the module hosts;
+//! 2. serves only the session's main-thread model requests, refusing Claude Code's side
+//!    requests with an error it doesn't retry (`request.rs`);
+//! 3. shows the model the plan's tool names instead of Claude Code's MCP names, changing
+//!    only those bytes (`request.rs`), and checks the result meets the provider's rules
+//!    (`outbound.rs`);
+//! 4. sends it with a Claude subscription routing chose, read from the vault, never with
+//!    Claude Code's key or the launch secret (`credential.rs`, `forward.rs`);
+//! 5. streams the response back with tool calls renamed to Claude Code's names, reading
+//!    the usage it reports (`stream.rs`).
+//!
+//! The module tells the gateway about its sessions through [`GatewaySessions`].
+
+mod credential;
+mod forward;
+mod outbound;
+mod request;
+mod scan;
+mod stream;
+#[cfg(test)]
+mod tests;
+
+pub use credential::Vault;
+pub use forward::Upstream;
+pub use stream::{ResponseOutcome, Usage};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
+use hyper::{
+    body::Incoming,
+    header::{HeaderValue, CONTENT_TYPE},
+    HeaderMap, Request, Response, StatusCode,
+};
+use serde_json::{json, Value};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+use tokio::{net::TcpListener, sync::Semaphore};
+
+/// The header Claude Code names its session with on every model request. It equals the
+/// session id the host launched or resumed Claude Code with.
+pub const SESSION_HEADER: &str = "x-claude-code-session-id";
+
+/// The most connections served at once, as a guard against a runaway local client.
+const MAX_CONNECTIONS: usize = 256;
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The body of every response the gateway gives Claude Code.
+type GatewayBody = UnsyncBoxBody<Bytes, BoxError>;
+
+/// The key one launch of Claude Code is given as its API key, so the gateway can tell
+/// that launch's requests from any other local caller's. It is never sent upstream.
+#[derive(Clone)]
+pub struct LaunchSecret(String);
+
+impl LaunchSecret {
+    /// A fresh random secret.
+    pub fn generate() -> Self {
+        use rand::RngCore;
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        Self(format!("thalamus-launch-{hex}"))
+    }
+
+    /// The secret as Claude Code is given it (`ANTHROPIC_API_KEY`).
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `presented` is this secret, compared in time that doesn't depend on
+    /// where the two first differ.
+    fn matches(&self, presented: &[u8]) -> bool {
+        let expected = self.0.as_bytes();
+        presented.len() == expected.len()
+            && presented
+                .iter()
+                .zip(expected)
+                .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+                == 0
+    }
+}
+
+impl std::fmt::Debug for LaunchSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LaunchSecret([redacted])")
+    }
+}
+
+/// A Claude Code session the module hosts, as the gateway needs to know it.
+#[derive(Clone, Debug)]
+pub struct HostedSession {
+    /// The module's reference for the session; routing calls and reports name it.
+    pub session_ref: String,
+    /// The secret the session's running Claude Code was launched with.
+    pub launch_secret: LaunchSecret,
+}
+
+/// A main-thread request as the model will see it, for the session's render plan.
+pub struct MainRequest<'a> {
+    pub model: &'a str,
+    /// The body that would be sent, plan tools already renamed.
+    pub body: &'a [u8],
+}
+
+/// How the session wants one request's messages rendered. Every request is sent as
+/// Claude Code wrote it for now (apart from tool names); the module's per-request
+/// render of its compaction view will be another plan here.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RenderPlan {
+    AsWritten,
+}
+
+/// What the gateway asks the module about the sessions it serves.
+#[async_trait]
+pub trait GatewaySessions: Send + Sync {
+    /// The hosted session Claude Code names `claude_session_id`, or `None` when the
+    /// module hosts no such session (its requests are then refused).
+    fn session(&self, claude_session_id: &str) -> Option<HostedSession>;
+
+    /// One routing call for the session, in the relay shape the hosts' auth plugins use:
+    /// `{"op":"account_for","provider","model","hold_wait_max_s"}`, answered with the
+    /// account choice (`{"account_id","credential_id","hold"?}`) or `null`, and
+    /// `{"op":"report","sequence","report"}`, whose answer is ignored. The module answers
+    /// both as it answers the plugins, for the session's active run.
+    async fn route_account(&self, session_ref: &str, request: Value) -> Value;
+
+    /// The render plan for one main-thread request. Asked before the credential is
+    /// chosen, so a refusal costs no account.
+    async fn render_plan(&self, _session_ref: &str, _request: &MainRequest<'_>) -> RenderPlan {
+        RenderPlan::AsWritten
+    }
+
+    /// How a forwarded request's response ended, once it has (or Claude Code stopped
+    /// reading it).
+    fn response_finished(&self, _session_ref: &str, _outcome: &ResponseOutcome) {}
+}
+
+/// What the gateway is started with.
+pub struct GatewayConfig {
+    pub upstream: Upstream,
+    pub sessions: Arc<dyn GatewaySessions>,
+    pub vault: Vault,
+}
+
+/// The running gateway. Dropping it stops taking new connections.
+pub struct Gateway {
+    address: SocketAddr,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl Gateway {
+    /// Listen on a free loopback port.
+    pub async fn start(config: GatewayConfig) -> std::io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let state = Arc::new(State {
+            sessions: config.sessions,
+            vault: config.vault,
+            sender: forward::Sender::new(config.upstream)?,
+            sequence: AtomicU64::new(0),
+        });
+        let accept = tokio::spawn(accept(listener, state));
+        Ok(Self { address, accept })
+    }
+
+    /// The address to give Claude Code as `ANTHROPIC_BASE_URL`.
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.address)
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+struct State {
+    sessions: Arc<dyn GatewaySessions>,
+    vault: Vault,
+    sender: forward::Sender,
+    /// Numbers routing reports, which routing tells apart by it.
+    sequence: AtomicU64,
+}
+
+async fn accept(listener: TcpListener, state: Arc<State>) {
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                tracing::warn!(target: "claude_code", %error, "the gateway could not accept a connection");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        // The listener is bound to loopback; this holds even if that ever changes.
+        if !peer.ip().is_loopback() {
+            continue;
+        }
+        let Ok(permit) = permits.clone().acquire_owned().await else {
+            return;
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let service = hyper::service::service_fn(move |request| {
+                let state = state.clone();
+                async move { Ok::<_, std::convert::Infallible>(handle(state, request).await) }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}
+
+async fn handle(state: Arc<State>, request: Request<Incoming>) -> Response<GatewayBody> {
+    let (parts, body) = request.into_parts();
+    let hosted = match authenticate(&*state.sessions, &parts.headers) {
+        Ok(hosted) => hosted,
+        Err(refusal) => {
+            // Read the upload before answering, so the client gets the answer rather
+            // than a connection closed under it.
+            let _ = forward::collect(body).await;
+            return refusal.response();
+        }
+    };
+    let result = match forward::collect(body).await {
+        Ok(body) => serve(&state, &hosted, &parts, body).await,
+        Err(refusal) => Err(refusal),
+    };
+    result.unwrap_or_else(|refusal| {
+        tracing::info!(target: "claude_code", session = %hosted.session_ref,
+            status = refusal.status.as_u16(), reason = %refusal.message, "the gateway refused a request");
+        refusal.response()
+    })
+}
+
+/// The hosted session a request comes from, if it carries that session's launch secret.
+fn authenticate(
+    sessions: &dyn GatewaySessions,
+    headers: &HeaderMap,
+) -> Result<HostedSession, Refusal> {
+    let claude_session = headers
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| Refusal::unauthorized("the request names no Claude Code session"))?;
+    let hosted = sessions
+        .session(claude_session)
+        .ok_or_else(|| Refusal::unauthorized("the session is not hosted by this module"))?;
+    let presented = headers
+        .get("x-api-key")
+        .map(HeaderValue::as_bytes)
+        .or_else(|| {
+            headers
+                .get("authorization")
+                .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
+        });
+    if !presented.is_some_and(|key| hosted.launch_secret.matches(key)) {
+        return Err(Refusal::unauthorized(
+            "the request does not carry the session's launch key",
+        ));
+    }
+    Ok(hosted)
+}
+
+async fn serve(
+    state: &State,
+    hosted: &HostedSession,
+    parts: &hyper::http::request::Parts,
+    body: Bytes,
+) -> Result<Response<GatewayBody>, Refusal> {
+    let value: Value = if parts.method == hyper::Method::POST {
+        serde_json::from_slice(&body)
+            .map_err(|_| Refusal::invalid("the request body is not JSON"))?
+    } else {
+        Value::Null
+    };
+    request::main_thread(parts, &value).map_err(Refusal::not_served)?;
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Refusal::invalid("the request names no model"))?;
+    let request = request::to_model_names(&body).map_err(|error| Refusal::invalid(&error))?;
+    let RenderPlan::AsWritten = state
+        .sessions
+        .render_plan(
+            &hosted.session_ref,
+            &MainRequest {
+                model,
+                body: &request.body,
+            },
+        )
+        .await;
+    outbound::check(&request.body).map_err(|error| Refusal::invalid(&error))?;
+
+    let mut chosen =
+        credential::choose(&*state.sessions, &state.vault, &hosted.session_ref, model).await?;
+    let path = parts
+        .uri
+        .path_and_query()
+        .map_or("/v1/messages", |path| path.as_str());
+    let outbound = Bytes::from(request.body);
+    let mut renewed = false;
+    let response = loop {
+        let headers = forward::upstream_headers(&parts.headers, &chosen.lease.token)?;
+        let response = state.sender.send(path, headers, outbound.clone()).await?;
+        let status = response.status().as_u16();
+        if matches!(status, 401 | 403) {
+            state.vault.report_auth_failure(&chosen.lease, status).await;
+        }
+        // A token the provider refused may already have been replaced in the vault; the
+        // request is sent once more with a newer token, never again with the same one.
+        if status == 401 && !renewed {
+            renewed = true;
+            if let Ok(fresh) = state.vault.lease(&chosen.lease.account, true).await {
+                if fresh.record_version > chosen.lease.record_version {
+                    chosen.lease = fresh;
+                    continue;
+                }
+            }
+        }
+        break response;
+    };
+
+    let status = response.status();
+    if chosen.routed {
+        if let Some(report) =
+            credential::report(&chosen.lease.account, status.as_u16(), response.headers())
+        {
+            let sequence = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+            let sessions = state.sessions.clone();
+            let session_ref = hosted.session_ref.clone();
+            tokio::spawn(async move {
+                sessions
+                    .route_account(
+                        &session_ref,
+                        json!({"op": "report", "sequence": sequence, "report": report}),
+                    )
+                    .await;
+            });
+        }
+    }
+    let encoded = response
+        .headers()
+        .get("content-encoding")
+        .is_some_and(|coding| coding.as_bytes() != b"identity");
+    if status == StatusCode::OK && encoded {
+        return Err(Refusal::upstream(
+            "the provider's response came compressed, so its tool calls can't be renamed",
+        ));
+    }
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|kind| kind.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let headers = forward::response_headers(response.headers());
+    let sessions = state.sessions.clone();
+    let session_ref = hosted.session_ref.clone();
+    let tee = stream::Tee::new(
+        response.into_body(),
+        status.as_u16(),
+        &content_type,
+        Arc::new(request.offered),
+        Box::new(move |outcome| sessions.response_finished(&session_ref, &outcome)),
+    );
+    let mut answer = Response::new(UnsyncBoxBody::new(tee));
+    *answer.status_mut() = status;
+    *answer.headers_mut() = headers;
+    Ok(answer)
+}
+
+/// A request the gateway answers itself, with an Anthropic-shaped error Claude Code
+/// shows as the request's failure.
+#[derive(Debug)]
+struct Refusal {
+    status: StatusCode,
+    /// The Anthropic error type Claude Code reads.
+    kind: &'static str,
+    message: String,
+    /// Whether Claude Code may send the request again. When it may not, the response
+    /// says so (`x-should-retry: false`), which Claude Code's client honours.
+    retry: bool,
+}
+
+impl Refusal {
+    fn new(status: StatusCode, kind: &'static str, message: &str, retry: bool) -> Self {
+        Self {
+            status,
+            kind,
+            message: message.to_owned(),
+            retry,
+        }
+    }
+
+    fn unauthorized(message: &str) -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            message,
+            false,
+        )
+    }
+
+    /// A request that isn't the session's main thread. Not retried: sending it again
+    /// can't change the answer.
+    fn not_served(message: &str) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            false,
+        )
+    }
+
+    fn invalid(message: &str) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            false,
+        )
+    }
+
+    fn too_large() -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_too_large",
+            &format!(
+                "the request body is larger than {} bytes",
+                forward::MAX_REQUEST_BODY
+            ),
+            false,
+        )
+    }
+
+    /// No account could be used for a reason that waiting won't fix.
+    fn credential(message: &str) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            false,
+        )
+    }
+
+    /// The vault couldn't be reached; Claude Code may try again after its backoff.
+    fn vault_unavailable(message: &str) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            message,
+            true,
+        )
+    }
+
+    fn upstream(message: &str) -> Self {
+        Self::new(StatusCode::BAD_GATEWAY, "api_error", message, true)
+    }
+
+    fn upstream_timeout() -> Self {
+        Self::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "api_error",
+            "the provider sent no response headers in time",
+            true,
+        )
+    }
+
+    fn response(&self) -> Response<GatewayBody> {
+        let body = json!({"type": "error", "error": {"type": self.kind,
+            "message": format!("thalamus gateway: {}", self.message)}});
+        let mut response = Response::new(
+            Full::new(Bytes::from(body.to_string()))
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        );
+        *response.status_mut() = self.status;
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        if !self.retry {
+            response
+                .headers_mut()
+                .insert("x-should-retry", HeaderValue::from_static("false"));
+        }
+        response
+    }
+}
