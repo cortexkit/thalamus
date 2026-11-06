@@ -1476,6 +1476,19 @@ async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point(
         .unwrap()
         .insert("prefrontal-core".into(), "Changed OpenCode 2 system".into());
     let changed = without_tool(plan(&["aft", "prefrontal-core"]), "bash");
+    // The owner's note is required exactly when the system text changes.
+    let refused = rig
+        .runner
+        .dispatch(
+            &binding,
+            json!({"method": "session.refresh", "params": {"plan": changed,
+                "policy": "notes_until_rebuild", "generation": 1}})
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .expect_err("a system-text change without a note was accepted");
+    assert_eq!(refused.detail.unwrap()["field"], "system_note");
     let reply = rig
         .call(
             &binding,
@@ -1590,6 +1603,17 @@ async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point(
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
     assert!(baseline["baseline"].get("pending").is_none(), "{baseline}");
+    // Nor does a later run list the note again.
+    let status = rig
+        .turn(&binding, json!({"prompt": "Sixth turn.", "send_id": "sixth"}))
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let sixth = claude_requests(&rig)
+        .into_iter()
+        .rfind(|request| request.to_string().contains("Sixth turn."))
+        .unwrap();
+    assert!(holding(&sixth, SYSTEM_NOTE).is_empty(), "a note outlived the apply: {sixth}");
+    assert_eq!(sixth["system"], fifth["system"], "{sixth}");
     rig.running.shutdown().await;
 }
 
@@ -1613,8 +1637,21 @@ async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_
     assert_eq!(status["state"], "completed", "{status}");
     let first = claude_requests(&rig).last().cloned().expect("no Claude request");
 
-    // Tools only: bash goes, the system text stays.
+    // Tools only: bash goes, the system text stays, so the owner sends no note: one
+    // would be refused.
     let tools_only = without_tool(plan(&["aft", "prefrontal-core"]), "bash");
+    let refused = rig
+        .runner
+        .dispatch(
+            &binding,
+            json!({"method": "session.refresh", "params": {"plan": tools_only,
+                "policy": "notes_until_rebuild", "generation": 1, "system_note": SYSTEM_NOTE}})
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .expect_err("a note for an unchanged system text was accepted");
+    assert_eq!(refused.detail.unwrap()["field"], "system_note");
     let reply = rig
         .call(
             &binding,

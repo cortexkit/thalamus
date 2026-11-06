@@ -103,10 +103,11 @@ test("a_runs_start_names_its_provider_and_model", async () => {
   await r.run();
   assert.deepEqual(asked, [{ provider: "anthropic", model: "claude-opus-5-5" }]);
   // A context without a model asks with an empty body, as before.
-  const bare = rig({ surface: (request) => { asked.push(request); return effective; }, confirm: () => effective });
+  const bareAsked: SurfaceBody[] = [];
+  const bare = rig({ surface: (request) => { bareAsked.push(request); return effective; }, confirm: () => effective });
   await bare.start();
   await bare.run();
-  assert.deepEqual(asked.at(-1), {});
+  assert.deepEqual(bareAsked, [{}]);
 });
 
 test("an_install_another_extension_overrode_is_reported_and_put_back", async () => {
