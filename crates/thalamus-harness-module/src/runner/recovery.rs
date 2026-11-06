@@ -355,24 +355,31 @@ impl Runner {
         }
         // A cut rewrites the lineage: every kept entry moves to a new lineage and the
         // stored tool-call positions are remapped against both. That exceptional rewrite
-        // reads the whole lineage once; recovery without a cut never reads it.
-        let mut snapshot = self.store.snapshot_reading_bodies(session_ref, |tx| {
-            let page = tx.full_entry_snapshot(&session.lineage)?;
-            Ok(super::store::transcript::FullSnapshot {
-                cut: tx.window_cut(&session.lineage)?,
-                history: page.entries.iter().map(|e| e.raw.clone()).collect(),
-                // Crash recovery rewrites OpenCode 1 messages, which name their own ids.
-                mids: Vec::new(),
-                written_at: page.entries.iter().map(|e| e.written_at).collect(),
-                entries: page.entries,
-                lineage: session.lineage.clone(),
+        // reads the whole lineage once; recovery without a cut never reads it. The bodies
+        // are read from the harness with no store connection held, each checked against
+        // the digest its index row took at intake; the session's lock keeps the lineage
+        // from changing meanwhile.
+        let (cut, entries) = self
+            .store
+            .entries_later(session_ref, false, |tx| {
+                let page = tx.full_entry_index(&session.lineage)?;
+                Ok((tx.window_cut(&session.lineage)?, page.entries))
             })
-        })?;
+            .await?;
+        let mut snapshot = super::store::transcript::FullSnapshot {
+            cut,
+            history: entries.iter().map(|e| e.raw.clone()).collect(),
+            // Crash recovery rewrites OpenCode 1 messages, which name their own ids.
+            mids: Vec::new(),
+            written_at: entries.iter().map(|e| e.written_at).collect(),
+            entries,
+            lineage: session.lineage.clone(),
+        };
         let pending_mids: std::collections::BTreeSet<_> =
             dropped.iter().map(|edit| edit.mid.as_str()).collect();
         let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
         let messages = {
-            let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+            let ledger = &self.receipts;
             let mut messages = BTreeMap::new();
             for send in &sends {
                 if let Some(metadata) = ledger

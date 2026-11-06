@@ -66,10 +66,12 @@ pub(super) fn last_assistant_of_run_sql() -> String {
 }
 
 impl Tx<'_> {
-    /// The newest assistant entry of `run`. The run index reads only that run's
-    /// entries; left to itself SQLite walks the history line back from its newest entry,
-    /// which reads the whole line for a run that has no assistant entry yet.
-    pub(crate) fn last_assistant_of_run(
+    /// The newest assistant entry of `run`, as its index row: its body is there only when
+    /// the runner holds it, and the caller reads the rest back from the harness after its
+    /// transaction. The run index reads only that run's entries; left to itself SQLite
+    /// walks the history line back from its newest entry, which reads the whole line for
+    /// a run that has no assistant entry yet.
+    pub(crate) fn last_assistant_index_of_run(
         &self,
         lineage: &str,
         run: &str,
@@ -81,7 +83,6 @@ impl Tx<'_> {
                 super::entries::extract,
             )
             .optional()
-            .and_then(|e| self.hydrate_one(e))
     }
     pub(crate) fn window_is_open(&self) -> rusqlite::Result<bool> {
         self.tx.query_row(

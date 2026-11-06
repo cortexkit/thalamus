@@ -1078,10 +1078,11 @@ pub(crate) struct SessionRecord {
     /// before any model request. A relaunch that succeeds clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaunch_failure: Option<String>,
-    /// The host message whose tool results a model request last carried for the first
-    /// time, on a host whose plugin asks for each request's surface
-    /// (`land_request_rides`): a later request carrying the same results sends them again,
-    /// so no `tool_result` send lands on them then.
+    /// The host message whose tool results a model request last carried `tool_result`
+    /// sends on, on a host whose plugin asks the module for each model request's tools,
+    /// system text and rides before sending it (`land_request_rides`): a later request
+    /// carrying the same results sends them again, so no other send lands on them then. A
+    /// request that carried no send records nothing, so it costs no write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_result_step: Option<String>,
     /// A head started by `harness.host_start`: a person drives it through `opencode
@@ -1242,6 +1243,9 @@ pub struct Runner {
     self_ref: std::sync::Weak<Runner>,
     store: Store,
     ledger: crate::management::SharedLedger,
+    /// Delivery receipts, read without holding `ledger` or the store's writer: a plain
+    /// read of a receipt needs neither.
+    receipts: thalamus_harness::ledger::Receipts,
     hosts: BTreeMap<String, Arc<dyn host::Host>>,
     plans: Option<Arc<dyn Provider>>,
     billing: std::sync::RwLock<Option<Arc<billing::Billing>>>,
@@ -1519,10 +1523,11 @@ impl Runner {
             tracing::info!(target: "runner", moved,
                 "moved the plan members of records written before parts into the parts table");
         }
-        ledger
-            .lock()
-            .map_err(|_| "ledger mutex poisoned")?
-            .on_receipt_change(wake_on_outcome(wake.clone()));
+        let receipts = {
+            let mut held = ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+            held.on_receipt_change(wake_on_outcome(wake.clone()));
+            held.receipts()
+        };
         let commands_started = clock();
         let lifecycle = lifecycle::Lifecycle::from_env()?;
         Ok(Arc::new_cyclic(|weak| Self {
@@ -1530,6 +1535,7 @@ impl Runner {
             self_ref: weak.clone(),
             store,
             ledger,
+            receipts,
             hosts,
             plans,
             billing: std::sync::RwLock::new(None),

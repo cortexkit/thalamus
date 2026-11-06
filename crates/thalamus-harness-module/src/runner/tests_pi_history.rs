@@ -302,6 +302,40 @@ async fn tool_step() -> Rig {
     rig
 }
 
+/// A model step that no `tool_result` send waits for writes nothing, even when the reply
+/// whose results it carries asked for tools: only a step that lands a send records that
+/// it carried those results. Nearly every step is such a step.
+#[tokio::test]
+async fn a_model_step_no_send_waits_for_writes_nothing() {
+    let call = |id: &str| json!({"type": "toolCall", "id": id, "name": "read", "arguments": {}});
+    let answer = |id: &str, parent: &str, call: &str, at: &str| {
+        json!({"type": "message", "id": id, "parentId": parent, "timestamp": at,
+            "message": {"role": "toolResult", "toolCallId": call, "toolName": "read",
+                "content": [{"type": "text", "text": format!("{call} output")}], "isError": false}})
+    };
+    // The step about to go out carries the results of e1's two calls.
+    let rows = vec![
+        entry("e0", None, "user", "read both", 0),
+        json!({"type": "message", "id": "e1", "parentId": "e0",
+            "timestamp": "2026-10-31T10:00:01.250Z",
+            "message": {"role": "assistant", "stopReason": "toolUse",
+                "content": [{"type": "text", "text": "reading"}, call("call_0"), call("call_1")]}}),
+        answer("e2", "e1", "call_0", "2026-10-31T10:00:03.500Z"),
+        answer("e3", "e2", "call_1", "2026-10-31T10:00:07.000Z"),
+    ];
+    let rig = Rig::journal(rows, None).await;
+    let reference = rig.binding.session_ref().unwrap();
+    let writes = rig.runner.store.write_sites();
+    rig.runner.land_request_rides(&reference).await.unwrap();
+    assert_eq!(
+        rig.runner.store.write_sites(),
+        writes,
+        "a step no send waited for wrote"
+    );
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(session.tool_result_step, None);
+}
+
 fn by_mid<'a>(page: &'a Value, mid: &str) -> &'a Value {
     page["messages"]
         .as_array()

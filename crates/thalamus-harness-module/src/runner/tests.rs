@@ -6,6 +6,8 @@ mod admission;
 mod app_readers;
 #[path = "tests_attachments.rs"]
 mod attachments;
+#[path = "tests_body_reads.rs"]
+mod body_reads;
 #[path = "tests_compaction.rs"]
 pub(crate) mod compaction_tests;
 #[path = "tests_035.rs"]

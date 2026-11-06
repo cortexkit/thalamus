@@ -186,9 +186,27 @@ impl Runner {
         let messages = if wanted.is_empty() {
             std::collections::HashMap::new()
         } else {
-            self.store.snapshot_reading_bodies(&session_ref, |tx| {
-                tx.call_messages(&session.lineage, &wanted)
-            })?
+            // The messages' index rows first, then their bodies from the harness, all in
+            // one read made with no store connection held. A message the harness no
+            // longer holds, or holds changed, rebuilds to nothing, refused below.
+            let (found, read) = self.store.snapshot(&session_ref, |tx| {
+                let mut found = tx.entry_indexes_by_mid(&session.lineage, &wanted)?;
+                let read = tx.body_read(&mut found)?;
+                Ok((found, read))
+            })?;
+            let mids: Vec<String> = found.iter().map(|entry| entry.mid.clone()).collect();
+            let filled = store::entries::fill_each_later(found, read)
+                .await
+                .map_err(|error| Refusal::from(Box::new(error) as Error))?;
+            let mut messages = std::collections::HashMap::new();
+            for (mid, entry) in mids.into_iter().zip(filled) {
+                let message = entry
+                    .map(|entry| serde_json::from_str::<Value>(&entry.raw))
+                    .transpose()
+                    .map_err(|_| Refusal::transient("a stored message is not JSON"))?;
+                messages.insert(mid, message);
+            }
+            messages
         };
         let codec = store::entry_codec::for_session(&session)
             .map_err(|_| Refusal::transient("the session's harness has no entry codec"))?;

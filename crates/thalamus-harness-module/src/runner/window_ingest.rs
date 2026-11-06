@@ -251,7 +251,7 @@ impl Runner {
             }
         }
         let (mut messages, steer_receipts) = {
-            let ledger = self.ledger.lock().map_err(unreadable!())?;
+            let ledger = &self.receipts;
             let mut messages = std::collections::BTreeMap::new();
             let mut steers = std::collections::BTreeMap::new();
             for send in &sends {

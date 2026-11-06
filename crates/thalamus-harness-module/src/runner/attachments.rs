@@ -264,12 +264,28 @@ impl Runner {
             let end = start.saturating_add(request.length).min(size);
             let bytes = match source {
                 Source::Stored { mid, path } => {
-                    let url = self
-                        .store
-                        .snapshot_reading_bodies(&key, |tx| {
-                            tx.entry_value(&session.lineage, &mid, &path)
-                        })?
-                        .ok_or_else(|| refused(errors::UNKNOWN_MEDIA))?;
+                    let held = self.store.snapshot(&key, |tx| {
+                        tx.held_entry_value(&session.lineage, &mid, &path)
+                    })?;
+                    let url = match held {
+                        Some(value) => value,
+                        // The harness holds the message: its body is read back with no
+                        // store connection held, checked against its intake digest, and
+                        // the one value is taken from it.
+                        None => match self
+                            .store
+                            .entry_later(&key, false, |tx| {
+                                tx.entry_index_by_mid(&session.lineage, &mid)
+                            })
+                            .await?
+                        {
+                            Some(entry) => self
+                                .store
+                                .snapshot(&key, |tx| tx.json_value(&entry.raw, &path))?,
+                            None => None,
+                        },
+                    }
+                    .ok_or_else(|| refused(errors::UNKNOWN_MEDIA))?;
                     data_url_range(&url, start, end)
                         .ok_or_else(|| Refusal::transient("stored media is not base64 data"))?
                 }
@@ -301,9 +317,7 @@ impl Runner {
             .snapshot(key, |tx| tx.sent_uploads_with_digest(sha256))?;
         for (id, delivery_id) in candidates {
             let message = self
-                .ledger
-                .lock()
-                .map_err(|_| Refusal::transient("the delivery ledger is unavailable"))?
+                .receipts
                 .record(&DeliveryId(delivery_id))
                 .ok()
                 .flatten()

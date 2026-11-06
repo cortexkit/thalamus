@@ -277,7 +277,7 @@ impl Runner {
             .read(session_ref, |tx| tx.live_sends())
             .map_err(unreadable!())?;
         let steer_mids = {
-            let ledger = self.ledger.lock().map_err(unreadable!())?;
+            let ledger = &self.receipts;
             let mut mids = std::collections::BTreeMap::new();
             for send in sends.iter().filter(|send| send.delivery == "steer") {
                 if let Some(ids) = ledger

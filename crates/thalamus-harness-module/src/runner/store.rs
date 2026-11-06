@@ -75,6 +75,99 @@ pub(crate) static HOST_BODY_READS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, u64>>,
 > = std::sync::LazyLock::new(Default::default);
 
+/// For tests: calls that read message bodies from the harness, by the store connection
+/// the reading thread held while it waited for the harness's answer. Counted per thread,
+/// since every session test uses the same session reference: a test on a one-thread
+/// runtime reads its own counts.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeldReads {
+    /// With the store's single writer held: every session's store work waited meanwhile.
+    pub writer: u64,
+    /// With one of the store's few pooled read connections held.
+    pub pool: u64,
+    /// With no store connection held.
+    pub free: u64,
+}
+
+#[cfg(test)]
+impl std::ops::Sub for HeldReads {
+    type Output = Self;
+    fn sub(self, before: Self) -> Self {
+        Self {
+            writer: self.writer - before.writer,
+            pool: self.pool - before.pool,
+            free: self.free - before.free,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many writer and pooled store connections the calling thread holds open.
+    static HOLDING: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    static HELD_BODY_READS: std::cell::Cell<HeldReads> = const {
+        std::cell::Cell::new(HeldReads { writer: 0, pool: 0, free: 0 })
+    };
+}
+
+/// For tests: the calling thread's body reads so far ([`HeldReads`]).
+#[cfg(test)]
+pub(crate) fn held_body_reads() -> HeldReads {
+    HELD_BODY_READS.with(std::cell::Cell::get)
+}
+
+/// For tests: marks the calling thread as holding a store connection until dropped, so
+/// [`held_body_reads`] can tell which body reads wait on the harness with one held.
+#[cfg(test)]
+pub(crate) struct Holding {
+    writer: bool,
+}
+
+#[cfg(test)]
+impl Holding {
+    pub(crate) fn writer() -> Self {
+        HOLDING.with(|held| held.set((held.get().0 + 1, held.get().1)));
+        Self { writer: true }
+    }
+    pub(crate) fn pool() -> Self {
+        HOLDING.with(|held| held.set((held.get().0, held.get().1 + 1)));
+        Self { writer: false }
+    }
+}
+
+#[cfg(test)]
+impl Drop for Holding {
+    fn drop(&mut self) {
+        HOLDING.with(|held| {
+            let (writer, pool) = held.get();
+            held.set(if self.writer {
+                (writer - 1, pool)
+            } else {
+                (writer, pool - 1)
+            })
+        });
+    }
+}
+
+/// For tests: count one read of bodies from the harness in [`held_body_reads`], by the
+/// connection the calling thread holds.
+#[cfg(test)]
+pub(crate) fn count_held_body_read() {
+    let (writer, pool) = HOLDING.with(|held| held.get());
+    HELD_BODY_READS.with(|reads| {
+        let mut counted = reads.get();
+        if writer > 0 {
+            counted.writer += 1;
+        } else if pool > 0 {
+            counted.pool += 1;
+        } else {
+            counted.free += 1;
+        }
+        reads.set(counted);
+    });
+}
+
 /// Per session, for tests: whole session records decoded, and their bytes.
 #[cfg(test)]
 pub(crate) static RECORD_DECODES: std::sync::LazyLock<
@@ -908,6 +1001,8 @@ impl Store {
         let (value, appended, finished, hints, turns) = self
             .db
             .with_conn_fenced(|tx| {
+                #[cfg(test)]
+                let _holding = Holding::writer();
                 let mut handle = Tx {
                     tx,
                     session_ref,
@@ -977,6 +1072,8 @@ impl Store {
         let mut out = None;
         self.db
             .remove(kind, ids, |tx, _| {
+                #[cfg(test)]
+                let _holding = Holding::writer();
                 let mut handle = Tx {
                     tx,
                     session_ref,
@@ -1025,6 +1122,7 @@ impl Store {
     /// [`Tx::entry_page`], reading the bodies the runner doesn't hold back from the
     /// harness only after the store's connection is released: that read can be a slow
     /// HTTP request, and every session's store work waits while the connection is held.
+    /// The calling thread waits for the harness; [`Store::entry_page_later`] awaits it.
     pub(crate) fn entry_page_unlocked(
         &self,
         session_ref: &str,
@@ -1042,13 +1140,91 @@ impl Store {
             entries::fill_bodies(page.entries, read).map_err(|error| Box::new(error) as Error)?;
         Ok(page)
     }
+    /// [`Store::entry_page_unlocked`], awaiting the harness's answer instead of blocking
+    /// the calling thread on it.
+    pub(crate) async fn entry_page_later(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        from: entries::PageFrom<'_>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<entries::Page, Error> {
+        let (catalog, entries) = self
+            .entries_later(session_ref, false, |tx| {
+                let page = tx.entry_page_index(lineage, from, limit, max_bytes)?;
+                Ok((page.catalog, page.entries))
+            })
+            .await?;
+        Ok(entries::Page { catalog, entries })
+    }
+    /// Entries with their bodies, read in two steps so no store connection is held while
+    /// the harness answers: `index` picks the entries' index rows on a pooled read
+    /// connection (with any value it also wants from that snapshot), then the bodies the
+    /// runner doesn't hold are read back from the harness, awaited, once the connection
+    /// is released. That read can be a slow HTTP request to a server every session
+    /// shares. Each body read back is checked against the digest its index row took at
+    /// intake ([`entries::fill_bodies`]), so it is the body of exactly the entry the
+    /// snapshot named, or refused by name. With `cached`, bodies read lately are served
+    /// from memory and kept there ([`harness_content::BodyCache`]), for a message reads
+    /// ask for again and again.
+    pub(crate) async fn entries_later<A>(
+        &self,
+        session_ref: &str,
+        cached: bool,
+        index: impl FnOnce(&Tx<'_>) -> rusqlite::Result<(A, Vec<entries::Entry>)>,
+    ) -> Result<(A, Vec<entries::Entry>), Error> {
+        let (first, found, read) = self.snapshot(session_ref, |tx| {
+            let (first, mut found) = index(tx)?;
+            let read = tx.body_read(&mut found)?;
+            Ok((first, found, read))
+        })?;
+        let read = read.map(|read| if cached { read.cached() } else { read });
+        let found = entries::fill_bodies_later(found, read)
+            .await
+            .map_err(|error| Box::new(error) as Error)?;
+        Ok((first, found))
+    }
+    /// [`Store::entries_later`] for a caller that can't await: the calling thread waits
+    /// for the harness, but no store connection is held meanwhile.
+    pub(crate) fn entries_unlocked<A>(
+        &self,
+        session_ref: &str,
+        index: impl FnOnce(&Tx<'_>) -> rusqlite::Result<(A, Vec<entries::Entry>)>,
+    ) -> Result<(A, Vec<entries::Entry>), Error> {
+        let (first, found, read) = self.snapshot(session_ref, |tx| {
+            let (first, mut found) = index(tx)?;
+            let read = tx.body_read(&mut found)?;
+            Ok((first, found, read))
+        })?;
+        let found = entries::fill_bodies(found, read).map_err(|error| Box::new(error) as Error)?;
+        Ok((first, found))
+    }
+    /// One entry the index row `index` picks, its body read back from the harness, if
+    /// the runner doesn't hold it, only after the store's connection is released
+    /// ([`Store::entries_later`]).
+    pub(crate) async fn entry_later(
+        &self,
+        session_ref: &str,
+        cached: bool,
+        index: impl FnOnce(&Tx<'_>) -> rusqlite::Result<Option<entries::Entry>>,
+    ) -> Result<Option<entries::Entry>, Error> {
+        let ((), found) = self
+            .entries_later(session_ref, cached, |tx| {
+                Ok(((), index(tx)?.into_iter().collect()))
+            })
+            .await?;
+        Ok(found.into_iter().next())
+    }
     /// Read a consistent snapshot of what was committed, on one of the store's pooled
     /// read connections rather than the writer: a read neither waits behind a write nor
     /// holds one up. It sees every write that committed before its first query, never
     /// a write still in progress, so a read that must see its own transaction's rows
     /// belongs inside that [`Store::write`]. The snapshot keeps the WAL from being reset
     /// while it is open, and the pool is small, so `f` stays short: it never reads a
-    /// message body from the harness (see [`Store::snapshot_reading_bodies`]).
+    /// message body from the harness. A read that needs bodies picks its entries' index
+    /// rows here and reads the bodies once the connection is released
+    /// ([`Store::entries_later`]).
     pub fn snapshot<T>(
         &self,
         session_ref: &str,
@@ -1057,6 +1233,8 @@ impl Store {
         let changed = std::cell::RefCell::new(None);
         self.db
             .with_read(|connection| {
+                #[cfg(test)]
+                let _holding = Holding::pool();
                 // `with_read` runs this inside a read transaction it opened, but a `Tx`
                 // is built over a `rusqlite::Transaction`, which only opening one yields.
                 // Its transaction has read nothing yet, so it is ended and this one is
@@ -1070,26 +1248,6 @@ impl Store {
                 let value = value?;
                 begun?;
                 Ok(value)
-            })
-            .map_err(|error| typed_store_error(changed.into_inner(), error))
-    }
-    /// [`Store::snapshot`] on the writer connection, for the reads that still fetch
-    /// message bodies from the harness inside their transaction (`Tx::hydrate` and the
-    /// readers built on it). That fetch can be a slow HTTP request, and this holds the
-    /// writer, and with it every session's store work, until it returns. It exists so
-    /// those reads don't occupy the small read pool instead; new code reads bodies after
-    /// its transaction, with [`Tx::body_read`] and [`entries::fill_bodies`], as
-    /// [`Store::entry_page_unlocked`] does.
-    pub fn snapshot_reading_bodies<T>(
-        &self,
-        session_ref: &str,
-        f: impl FnOnce(&Tx<'_>) -> rusqlite::Result<T>,
-    ) -> Result<T, Error> {
-        let changed = std::cell::RefCell::new(None);
-        self.db
-            .with_conn(|connection| {
-                let tx = connection.unchecked_transaction()?;
-                served_change(&changed, f(&self.reading(&tx, session_ref)))
             })
             .map_err(|error| typed_store_error(changed.into_inner(), error))
     }

@@ -420,7 +420,9 @@ impl Runner {
                     continue;
                 };
                 let send_id = sends[index].send_id.clone();
-                let carrier = tx.entry_by_mid(&session.lineage, &applied.mid)?;
+                // Only the carrier's run is wanted: its index row holds it, so no body is
+                // read from the harness in this write.
+                let carrier = tx.entry_index_by_mid(&session.lineage, &applied.mid)?;
                 let owner = carrier
                     .as_ref()
                     .and_then(|entry| entry.run_id.clone())

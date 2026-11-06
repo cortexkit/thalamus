@@ -222,7 +222,9 @@ impl Runner {
             }
         };
         let forward = matches!(span, Span::Forward { .. });
-        let mut entries = self.history_range(reference, &session, from, to, request)?;
+        let mut entries = self
+            .history_range(reference, &session, from, to, request)
+            .await?;
         // The roles the index recorded, for the display rows' run stamps.
         let roles: std::collections::BTreeMap<String, String> = entries
             .iter()
@@ -442,7 +444,7 @@ impl Runner {
 
     /// The entries with ordinals in `from..to`, as `session.read` serves them, each with
     /// the role the index recorded.
-    fn history_range(
+    async fn history_range(
         &self,
         reference: &str,
         session: &SessionRecord,
@@ -457,18 +459,20 @@ impl Runner {
             // between `session.read` and `session.history`. History entries carry no
             // run stamp or display facts, but do carry the sender and display marks of
             // the send that wrote them; a display row takes its run's stamp below.
-            let page = self.page(
-                reference,
-                session,
-                ReadMode::Range { from_ordinal: next },
-                (to - next) as usize,
-                MAX_BYTES_MAXIMUM as usize,
-                request.media.unwrap_or_default(),
-                super::read::ReadOptions {
-                    senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
-                    ..super::read::ReadOptions::default()
-                },
-            )?;
+            let page = self
+                .page(
+                    reference,
+                    session,
+                    ReadMode::Range { from_ordinal: next },
+                    (to - next) as usize,
+                    MAX_BYTES_MAXIMUM as usize,
+                    request.media.unwrap_or_default(),
+                    super::read::ReadOptions {
+                        senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
+                        ..super::read::ReadOptions::default()
+                    },
+                )
+                .await?;
             let page: Value = serde_json::from_str(&page)
                 .map_err(|_| Refusal::transient("history page unavailable"))?;
             let messages = page["messages"].as_array().cloned().unwrap_or_default();

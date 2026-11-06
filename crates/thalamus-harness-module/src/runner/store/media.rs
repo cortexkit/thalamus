@@ -232,15 +232,18 @@ impl Tx<'_> {
 
     /// `ordinal`'s envelope members and descriptor record, or `None` when the entry has
     /// no record (an entry stored before records existed). With `rebuild`, the described
-    /// message is rebuilt from the message (read back from the harness when the runner
-    /// doesn't hold it) and the stored references; without it only the digests and part
-    /// kinds are loaded and `described.base` is null.
+    /// message is rebuilt from the message and the stored references; without it only the
+    /// digests and part kinds are loaded and `described.base` is null. A rebuild uses
+    /// `body`, the entry already read with its body; a read passes it, so that a body the
+    /// harness holds is never read back inside this transaction. Without it the entry is
+    /// read here.
     pub(crate) fn described_entry(
         &self,
         codec: &dyn super::entry_codec::EntryCodec,
         lineage: &str,
         ordinal: u64,
         rebuild: bool,
+        body: Option<&super::entries::Entry>,
     ) -> rusqlite::Result<Option<DescribedEntry>> {
         let record = self
             .tx
@@ -301,8 +304,16 @@ impl Tx<'_> {
                 digest,
             }));
         }
-        let Some(entry) = self.entry_at(lineage, ordinal)? else {
-            return Ok(None);
+        let read;
+        let entry = match body.filter(|entry| entry.ordinal == ordinal && !entry.raw.is_empty()) {
+            Some(entry) => entry,
+            None => {
+                let Some(entry) = self.entry_at(lineage, ordinal)? else {
+                    return Ok(None);
+                };
+                read = entry;
+                &read
+            }
         };
         let message: serde_json::Value =
             serde_json::from_str(&entry.raw).map_err(|e| corrupt(0, e))?;
@@ -322,8 +333,8 @@ impl Tx<'_> {
             return Ok(Some(DescribedEntry {
                 ordinal: entry.ordinal,
                 written_at: entry.written_at,
-                run_id: entry.run_id,
-                delivered_as: entry.delivered_as,
+                run_id: entry.run_id.clone(),
+                delivered_as: entry.delivered_as.clone(),
                 digest: described.digest.clone(),
                 parts,
                 described,
@@ -341,11 +352,25 @@ impl Tx<'_> {
         Ok(Some(DescribedEntry {
             ordinal: entry.ordinal,
             written_at: entry.written_at,
-            run_id: entry.run_id,
-            delivered_as: entry.delivered_as,
+            run_id: entry.run_id.clone(),
+            delivered_as: entry.delivered_as.clone(),
             parts: serde_json::from_str(&parts).map_err(|e| corrupt(4, e))?,
             described,
             digest,
         }))
+    }
+
+    /// Whether the entry at `ordinal` has a descriptor record, without loading it.
+    pub(crate) fn has_entry_description(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+    ) -> rusqlite::Result<bool> {
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_entry_media
+             WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3)",
+            params![self.session_ref, lineage, ordinal],
+            |row| row.get(0),
+        )
     }
 }
