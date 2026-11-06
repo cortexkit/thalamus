@@ -5,7 +5,10 @@ import { createHeadConnector } from "./connect.mjs";
 // The Pi versions a head attaches from: those whose session journal, extension events
 // and exported helpers this extension has been proven against on real Pi. The module
 // keeps the same list (`SUPPORTED_PI_VERSIONS`), and a module test keeps the two equal.
-export const SUPPORTED_VERSIONS = new Set(["1.3.0", "1.4.0", "1.5.0"]);
+// Only 1.5.0: thalamus-pi starts every head from that release, and plan tools check a
+// call's arguments with the schema validator it ships (head/arguments.mjs), which
+// earlier releases don't have.
+export const SUPPORTED_VERSIONS = new Set(["1.5.0"]);
 // The variable the Pi heads module gives a Pi it starts its launch token in
 // (`pi_hosted::LAUNCH_ENV`). The attach names the token, which ties the session to the
 // RPC pipe of that Pi: the module reads from it whether a turn runs, stops turns and
@@ -22,8 +25,8 @@ const MC_PATH = /(?:^|[/\\@])(?:magic-context(?:-pi)?|pi-magic-context)(?:[/\\@.
 // The attach-time version check and renderer share the CLI's package resolution. An
 // extension-local development dependency must not select a different Pi host.
 // The CLI is `dist/cli.js`, or `dist/bundle/cli.js` when run through the package's
-// npm bin (Pi 1.4.0 package.json `bin.pi`). Either way the exported helpers come from
-// the package's own `dist/index.js`.
+// npm bin (Pi 1.5.0 package.json `bin.pi`). Either way the exported helpers come from
+// the package's own `dist/index.js`, and `root` is the package's own folder.
 export async function readPiPackage({ entry = process.argv[1] } = {}) {
   const unknown = () => Object.assign(new Error("unknown_pi_install"), { code: "unknown_pi_install" });
   const cli = await realpath(entry);
@@ -34,7 +37,7 @@ export async function readPiPackage({ entry = process.argv[1] } = {}) {
   if (!dist) throw unknown();
   const pkg = JSON.parse(await readFile(join(dist, "..", "package.json"), "utf8"));
   if (pkg.name !== "@earendil-works/pi-coding-agent") throw unknown();
-  return { version: pkg.version, entry: join(dist, "index.js") };
+  return { version: pkg.version, entry: join(dist, "index.js"), root: dirname(dist) };
 }
 
 export async function readPiVersion(options) {
@@ -115,7 +118,7 @@ export function registerHead(pi, { readVersion = readPiVersion, connect = create
         }
         const version = await readVersion();
         if (!SUPPORTED_VERSIONS.has(version)) {
-          warn(ctx, `Unsupported Pi version ${typeof version === "string" ? version : "unknown"}; use Pi 1.3.0, 1.4.0 or 1.5.0.`);
+          warn(ctx, `Unsupported Pi version ${typeof version === "string" ? version : "unknown"}; use Pi 1.5.0.`);
           return;
         }
         const settings = pi.getSettings();

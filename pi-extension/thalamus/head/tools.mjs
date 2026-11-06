@@ -2,6 +2,7 @@
 // module froze when the head attached. Each plan tool is registered in Pi under its
 // own name and runs in the module, through the provider that serves it. Pi's own
 // built-in tools are switched off: the plan decides the whole tool set.
+import { argumentCheck, loadPiSchema } from "./arguments.mjs";
 
 // A call without a declared reply limit gets this long before the extension gives up
 // on the module's answer. The module enforces each tool's own limit first.
@@ -131,23 +132,48 @@ export function callKey(manager, toolCallId) {
 // and confirmed. The module puts it in effect only once it is verified, and its
 // per-call gate refuses any tool the plan in effect doesn't offer, whatever Pi has
 // active.
-export function registerPlanTools(pi, { session, onError = () => {}, confirmRetryMs = CONFIRM_RETRY_MS }) {
+//
+// Each plan tool checks a call's raw arguments against its schema before Pi validates
+// them (head/arguments.mjs), with pi-schema from the running Pi, which `loadSchema`
+// loads.
+export function registerPlanTools(pi, { session, onError = () => {}, confirmRetryMs = CONFIRM_RETRY_MS,
+  loadSchema = loadPiSchema }) {
   // Each registered tool's definition, so a changed one is registered again (Pi keeps
   // one definition per name for this extension).
   const registered = new Map();
   // Per session, the surface the next run uses.
   const surfaces = new Map();
+  // pi-schema, loaded once when the first plan tool is installed: `{lib}`, or `{error}`
+  // when it couldn't be loaded. Every run's start waits for it, so a call never finds it
+  // still loading.
+  let schema;
+  let schemaLoading;
+  function loadValidator() {
+    schemaLoading ??= Promise.resolve().then(() => loadSchema())
+      .then((lib) => { schema = { lib }; }, (error) => { schema = { error }; });
+    return schemaLoading;
+  }
+  // pi-schema for a call's check. Without it a call fails: Pi would run the tool on its
+  // coerced copy of the arguments.
+  function validator() {
+    if (schema?.lib) return schema.lib;
+    const reason = typeof schema?.error?.message === "string" ? ` (${schema.error.message.slice(0, 300)})` : "";
+    throw new Error(`Thalamus did not run this tool call: its arguments can't be checked against the tool's schema, because Pi's schema validator (@earendil-works/pi-schema) could not be loaded from the running Pi${reason}.`);
+  }
 
   function install(tools) {
+    void loadValidator();
     for (const tool of tools) {
       const definition = JSON.stringify([tool.description ?? "", parameters(tool), tool.reply ?? null, tool.module_id ?? null]);
       if (registered.get(tool.name) === definition) continue;
       registered.set(tool.name, definition);
+      const schemaOf = parameters(tool);
       pi.registerTool({
         name: tool.name,
         label: tool.name,
         description: typeof tool.description === "string" ? tool.description : "",
-        parameters: parameters(tool),
+        parameters: schemaOf,
+        prepareArguments: argumentCheck(tool.name, schemaOf, validator),
         async execute(toolCallId, params, signal, _onUpdate, ctx) {
           const current = session(ctx.sessionManager.getSessionId());
           if (!current) throw new Error("thalamus_session_detached");
@@ -209,6 +235,8 @@ export function registerPlanTools(pi, { session, onError = () => {}, confirmRetr
     const attached = session(id);
     let surface = surfaces.get(id);
     if (!attached || !surface) return undefined;
+    // Never rejects: a pi-schema that couldn't be loaded fails each call instead.
+    await loadValidator();
     try {
       const answered = readSurface(await attached.connection.surface({}));
       if (answered) {
