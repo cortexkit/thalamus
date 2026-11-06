@@ -5191,3 +5191,79 @@ async fn a_stuck_session_ends_its_turn_as_a_runner_error() {
     release_run(&f.runner, &key);
     assert_eq!(f.runner.step_refusal(&key), None);
 }
+
+/// Another session's long hold on the store's single writer is no fault in this session's
+/// messages. While it lasts, the driver's passes over this session are refused
+/// `store_busy`, more times in a row than the identical ingest failures that make a
+/// session stuck, and the running turn goes on: once the host answers, the run ends as
+/// its own messages say, and the driver's next pass gets through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_contention_never_ends_a_running_turn() {
+    use crate::bridge::shim_v4::{with_store_wait_for_test, Batch, WindowIngest, STORE_BUSY};
+    use crate::opencode2::driver::TestDriver;
+    let f = super::tests::fixture();
+    let key = owner().session_ref().unwrap();
+    let reply = f
+        .call(
+            &owner(),
+            "session.send",
+            json!({"prompt": "hello", "send_id": "busy-1",
+                "model": {"provider": "anthropic", "model": "claude-opus-5"}}),
+        )
+        .await
+        .unwrap();
+    let run_id = reply["run_id"].as_str().unwrap().to_owned();
+    let status = || async {
+        f.call(&owner(), "run.status", json!({"run_id": run_id}))
+            .await
+            .unwrap()
+    };
+    assert_eq!(status().await["state"], "active");
+
+    // Another writer holds the store's connection past the runner's wait, so a batch the
+    // driver hands over is refused as it is in production.
+    let (holding, held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let store = f.store.clone();
+    let holder = std::thread::spawn(move || {
+        store
+            .with_conn(|_| {
+                holding.send(()).unwrap();
+                released.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    held.recv().unwrap();
+    let batch = Batch {
+        lineage: f.runner.session(&key).unwrap().unwrap().lineage,
+        base: None,
+        messages: vec![],
+        steps: vec![],
+        refusal: None,
+        resync: None,
+    };
+    let (refused, _) = with_store_wait_for_test(
+        std::time::Duration::from_millis(25),
+        f.runner.batch(&key, batch),
+    )
+    .await;
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    let refusal = refused.err().expect("the held writer refuses the batch");
+    assert_eq!(refusal, STORE_BUSY);
+
+    let driver = TestDriver::hosting(&f.runner, &key);
+    for _ in 0..10 {
+        driver.batch_refused(refusal);
+    }
+    assert_eq!(f.runner.step_refusal(&key), None);
+    assert_eq!(status().await["state"], "active");
+    // The host answers the turn while the driver still can't hand anything over.
+    f.host.answer(&f.host.only(), "the answer", None);
+    let ended = status().await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    driver.pass_succeeded();
+    assert_eq!(f.runner.step_refusal(&key), None);
+    assert_eq!(status().await["state"], "completed");
+}

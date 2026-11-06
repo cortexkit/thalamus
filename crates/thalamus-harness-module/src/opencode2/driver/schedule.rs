@@ -10,7 +10,9 @@
 //! A pass that fails waits a growing backoff before the next one, however many events
 //! arrive meanwhile. A pass that keeps failing the same way at ingest is stuck: the
 //! driver reports that once and keeps retrying at the longest backoff, so a fix (the
-//! person undoing the message, a store that recovers) heals the session.
+//! person undoing the message, a store that recovers) heals the session. A pass that
+//! found the runner too busy to take its messages is only retried: that says nothing
+//! about the messages, so it never makes the session stuck.
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,6 +55,12 @@ pub(crate) enum Failure {
     /// Reading the server failed. The server may answer again shortly, so this never
     /// makes the session stuck.
     Read(String),
+    /// The runner refused the pass's messages unread because other work held the
+    /// session's lock or the store's single writer for longer than the runner waits for
+    /// them (`session_busy`, `store_busy`). Nothing is wrong with the messages and a
+    /// later pass gets them in, so this never makes the session stuck, however often
+    /// it repeats.
+    Busy(String),
     /// The runner could not take in what the server holds. `at` is the oldest message the
     /// pass could not get past, when it got as far as one.
     Ingest { detail: String, at: Option<String> },
@@ -62,6 +70,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Failure::Read(detail) => write!(f, "reading the server failed: {detail}"),
+            Failure::Busy(detail) => write!(f, "the runner was busy with other work: {detail}"),
             Failure::Ingest { detail, .. } => write!(f, "{detail}"),
         }
     }
@@ -105,11 +114,15 @@ impl Failures {
             }
             Err(failure) => failure,
         };
-        if self.last.as_ref() == Some(failure) {
-            self.repeats += 1;
-        } else {
-            self.last = Some(failure.clone());
-            self.repeats = 1;
+        // A pass that found the runner busy learned nothing about the session's messages,
+        // so it neither adds to a run of identical ingest failures nor breaks one.
+        if !matches!(failure, Failure::Busy(_)) {
+            if self.last.as_ref() == Some(failure) {
+                self.repeats += 1;
+            } else {
+                self.last = Some(failure.clone());
+                self.repeats = 1;
+            }
         }
         let doublings = self.count.min(16);
         self.count = self.count.saturating_add(1);
@@ -317,6 +330,42 @@ mod tests {
         assert_eq!(failures.retry_at().unwrap() - now, BACKOFF_MAX);
         assert_eq!(failures.note(&Ok(Activity::Busy), now), Note::Recovered);
         assert_eq!(failures.note(&Ok(Activity::Busy), now), Note::Fine);
+    }
+
+    /// A pass the runner refused because other work held its session lock or store writer
+    /// backs off like any failure but never makes the session stuck, however often it
+    /// repeats. Between identical ingest failures it neither counts toward the five nor
+    /// starts the count again.
+    #[test]
+    fn a_busy_runner_never_makes_the_session_stuck() {
+        let now = Instant::now();
+        let mut failures = Failures::default();
+        for busy in ["store_busy", "session_busy"] {
+            for _ in 0..STUCK_AFTER * 4 {
+                assert_eq!(
+                    failures.note(&Err(Failure::Busy(busy.into())), now),
+                    Note::Failed
+                );
+            }
+        }
+        assert_eq!(failures.retry_at().unwrap() - now, BACKOFF_MAX);
+        assert_eq!(failures.note(&Ok(Activity::Busy), now), Note::Fine);
+        assert_eq!(failures.retry_at(), None);
+
+        for _ in 0..STUCK_AFTER - 1 {
+            assert_eq!(
+                failures.note(&Err(ingest("invalid_message")), now),
+                Note::Failed
+            );
+            assert_eq!(
+                failures.note(&Err(Failure::Busy("store_busy".into())), now),
+                Note::Failed
+            );
+        }
+        assert_eq!(
+            failures.note(&Err(ingest("invalid_message")), now),
+            Note::Stuck { first: true }
+        );
     }
 
     /// A scripted pass: each call answers the next scripted outcome (the last one once

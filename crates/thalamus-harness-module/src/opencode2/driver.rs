@@ -235,7 +235,7 @@ impl Driver {
                 if first {
                     let at = match failure {
                         Failure::Ingest { at, .. } => at.as_deref(),
-                        Failure::Read(_) => None,
+                        Failure::Read(_) | Failure::Busy(_) => None,
                     };
                     tracing::error!(target: "opencode2", session = %native, reference = %reference,
                         message = at.unwrap_or("none"), %failure,
@@ -385,10 +385,7 @@ impl Driver {
             runner
                 .keep_surviving_history(&reference, survivors)
                 .await
-                .map_err(|error| Failure::Ingest {
-                    detail: error.to_string(),
-                    at: survivor.clone(),
-                })?;
+                .map_err(|error| handing_failure(error.to_string(), survivor.clone()))?;
             lineage = runner
                 .session(&reference)
                 .map_err(|refusal| stored(format!("{refusal:?}")))?
@@ -404,10 +401,7 @@ impl Driver {
             host.land(id, mid)
         })
         .await
-        .map_err(|error| Failure::Ingest {
-            detail: error.to_string(),
-            at: oldest,
-        })?;
+        .map_err(|error| handing_failure(error.to_string(), oldest))?;
         self.handed
             .lock()
             .unwrap()
@@ -421,6 +415,22 @@ impl Driver {
             Ok(false) => Activity::Idle,
             Err(_) => Activity::Unknown,
         })
+    }
+}
+
+/// What a pass failed with when the runner refused the messages it handed over with
+/// `detail`. The runner refuses `session_busy` or `store_busy` before reading anything
+/// when other work holds the session's lock or the store's writer past its wait: one
+/// head's long store work then delays another head's messages but is no fault in them,
+/// so it is [`Failure::Busy`], which is retried and never ends the session's turn. Any
+/// other refusal is about the messages themselves: [`Failure::Ingest`], with `at` the
+/// oldest message the pass couldn't get past.
+fn handing_failure(detail: String, at: Option<String>) -> Failure {
+    use crate::bridge::shim_v4::{SESSION_BUSY, STORE_BUSY};
+    if detail == SESSION_BUSY || detail == STORE_BUSY {
+        Failure::Busy(detail)
+    } else {
+        Failure::Ingest { detail, at }
     }
 }
 
@@ -541,6 +551,13 @@ fn event_session(event: &Value) -> Option<&str> {
         .or_else(|| event["sessionID"].as_str())
 }
 
+/// How long the server's event stream may stay silent before the driver takes the
+/// connection for dead and connects again. OpenCode 2.2.3 sends a `: heartbeat` comment on
+/// an idle stream about every 15 s, so a live connection is never this quiet. A half-open
+/// one is (the machine slept, or a stalled server kept the socket open), and without a
+/// new connection an idle session would get no pass until some operation asked for one.
+const EVENTS_IDLE: std::time::Duration = std::time::Duration::from_secs(180);
+
 /// Follow the running server's event stream for as long as the driver lives, handing each
 /// event to the session it names. Once the stream connects (again), every hosted session
 /// gets a pass, which covers the events missed meanwhile.
@@ -554,7 +571,7 @@ async fn follow(driver: Weak<Driver>) {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             continue;
         };
-        let Ok(mut body) = client.events().await else {
+        let Ok(body) = client.events().await else {
             drop(current);
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             continue;
@@ -563,32 +580,75 @@ async fn follow(driver: Weak<Driver>) {
             current.wake(&native);
         }
         drop(current);
-        let mut pending = Vec::new();
-        while let Some(Ok(frame)) = body.frame().await {
-            let Some(bytes) = frame.data_ref() else {
-                continue;
+        let end = read_events(body, EVENTS_IDLE, |event| {
+            let Some(session) = event_session(&event) else {
+                return true;
             };
-            pending.extend_from_slice(bytes);
-            while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-                let line: Vec<u8> = pending.drain(..=end).collect();
-                let Some(data) = line.strip_prefix(b"data:") else {
-                    continue;
-                };
-                let Ok(event) = serde_json::from_slice::<Value>(data) else {
-                    continue;
-                };
-                let Some(session) = event_session(&event) else {
-                    continue;
-                };
-                let Some(current) = driver.upgrade() else {
-                    return;
-                };
-                if current.host.hosted(session).is_some() {
-                    current.event(session, &event);
-                }
+            let Some(current) = driver.upgrade() else {
+                return false;
+            };
+            if current.host.hosted(session).is_some() {
+                current.event(session, &event);
             }
+            true
+        })
+        .await;
+        match end {
+            StreamEnd::Stopped => return,
+            StreamEnd::Silent => {
+                tracing::warn!(target: "opencode2", idle_s = EVENTS_IDLE.as_secs(),
+                "the server's event stream went silent; connecting again")
+            }
+            StreamEnd::Closed => {}
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// How [`read_events`] stopped following a stream.
+#[derive(Debug, PartialEq, Eq)]
+enum StreamEnd {
+    /// The stream ended or failed.
+    Closed,
+    /// Nothing arrived for the idle wait, not even a heartbeat.
+    Silent,
+    /// The handler asked to stop: the driver is gone.
+    Stopped,
+}
+
+/// Read the server-sent event stream `body`, handing each `data:` line's JSON to `event`,
+/// until the stream ends, sends nothing at all for `idle`, or `event` answers `false`.
+async fn read_events<B>(
+    mut body: B,
+    idle: std::time::Duration,
+    mut event: impl FnMut(Value) -> bool,
+) -> StreamEnd
+where
+    B: hyper::body::Body<Data = bytes::Bytes> + Unpin,
+{
+    let mut pending = Vec::new();
+    loop {
+        let frame = match tokio::time::timeout(idle, body.frame()).await {
+            Err(_) => return StreamEnd::Silent,
+            Ok(Some(Ok(frame))) => frame,
+            Ok(_) => return StreamEnd::Closed,
+        };
+        let Some(bytes) = frame.data_ref() else {
+            continue;
+        };
+        pending.extend_from_slice(bytes);
+        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            let Some(data) = line.strip_prefix(b"data:") else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_slice::<Value>(data) else {
+                continue;
+            };
+            if !event(value) {
+                return StreamEnd::Stopped;
+            }
+        }
     }
 }
 
@@ -1166,10 +1226,170 @@ fn row_hash(row: &Value) -> u64 {
     hasher.finish()
 }
 
+/// A driver for tests elsewhere in the crate. It hosts one of a runner's sessions on an
+/// OpenCode 2 host that has no server, so it never runs a pass of its own; a test tells
+/// it how each pass ended, and the driver records and acts on that as on a real pass.
+#[cfg(test)]
+pub(crate) struct TestDriver {
+    driver: Arc<Driver>,
+    native: String,
+    _store: Arc<cortexkit_store::SqliteStore>,
+}
+
+#[cfg(test)]
+impl TestDriver {
+    /// A driver hosting `runner`'s session `reference`.
+    pub(crate) fn hosting(runner: &Arc<Runner>, reference: &str) -> Self {
+        let root = crate::tests::scratch::scratch("opencode2-test-driver");
+        let (store, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = Arc::new(Opencode2Host::new(
+            ledger,
+            super::Config {
+                executable: root.join("opencode"),
+                plugin: root.join("plugin"),
+                providers: serde_json::json!({}),
+                hosts: Default::default(),
+            },
+            &root,
+        ));
+        let native = "ses_test_driver".to_owned();
+        host.attached.lock().unwrap().insert(
+            "test-driver".into(),
+            super::Attached {
+                session: super::SessionId(native.clone()),
+                reference: reference.to_owned(),
+                directory: root.display().to_string(),
+            },
+        );
+        Self {
+            driver: Driver::start(host, Arc::downgrade(runner)),
+            native,
+            _store: store,
+        }
+    }
+
+    /// A pass whose batch the runner refused with `refusal`, recorded as a pass that
+    /// handed the session's messages over records it.
+    pub(crate) fn batch_refused(&self, refusal: &str) {
+        let failure = handing_failure(refusal.to_owned(), Some("msg_oldest".into()));
+        self.driver.note(&self.native, &Err(failure));
+    }
+
+    /// A pass that took the session's messages in, while the session still runs.
+    pub(crate) fn pass_succeeded(&self) {
+        self.driver.note(&self.native, &Ok(Activity::Busy));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The runner's refusals for a session lock or store writer it couldn't get in time are
+    /// contention, which never makes a session stuck; every other refusal of a pass's
+    /// messages is about the messages, at the oldest one the pass couldn't get past.
+    #[test]
+    fn only_refusals_about_the_messages_count_as_ingest_failures() {
+        use crate::bridge::shim_v4::{SESSION_BUSY, STORE_BUSY};
+        for busy in [SESSION_BUSY, STORE_BUSY] {
+            assert_eq!(
+                handing_failure(busy.into(), Some("msg_a".into())),
+                Failure::Busy(busy.into())
+            );
+        }
+        for refusal in ["invalid_message", "window_unreadable", "session_missing"] {
+            assert_eq!(
+                handing_failure(refusal.into(), Some("msg_a".into())),
+                Failure::Ingest {
+                    detail: refusal.into(),
+                    at: Some("msg_a".into())
+                }
+            );
+        }
+    }
+
+    /// A stream body fed by the test: each string sent is one frame, and the stream ends
+    /// once the sender is dropped. No socket is involved, so the tests below can run on
+    /// paused time.
+    fn fed_stream() -> (
+        tokio::sync::mpsc::Sender<&'static str>,
+        impl hyper::body::Body<Data = bytes::Bytes> + Unpin,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::channel::<&'static str>(16);
+        let frames = futures_util::stream::unfold(receiver, |mut receiver| async move {
+            let text = receiver.recv().await?;
+            let frame = hyper::body::Frame::data(bytes::Bytes::from_static(text.as_bytes()));
+            Some((Ok::<_, std::convert::Infallible>(frame), receiver))
+        });
+        (sender, http_body_util::StreamBody::new(Box::pin(frames)))
+    }
+
+    /// A stream that sends nothing at all, not even a heartbeat, for the idle wait is left
+    /// so the driver connects again; heartbeats and events that keep coming keep it
+    /// followed however long it runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_event_stream_is_left_after_the_idle_wait() {
+        let (sender, body) = fed_stream();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let events = seen.clone();
+        let reading = tokio::spawn(read_events(body, EVENTS_IDLE, move |event| {
+            events.lock().unwrap().push(event["type"].clone());
+            true
+        }));
+        sender
+            .send("data: {\"type\":\"server.connected\"}\n\n")
+            .await
+            .unwrap();
+        for _ in 0..20 {
+            tokio::time::sleep(EVENTS_IDLE / 2).await;
+            sender.send(": heartbeat\n\n").await.unwrap();
+        }
+        tokio::time::sleep(EVENTS_IDLE / 2).await;
+        sender
+            .send("data: {\"type\":\"session.idle\"}\n\n")
+            .await
+            .unwrap();
+        let last = tokio::time::Instant::now();
+        let end = tokio::time::timeout(EVENTS_IDLE * 2, reading)
+            .await
+            .expect("a stream silent past the idle wait was still followed")
+            .unwrap();
+        assert_eq!(end, StreamEnd::Silent);
+        assert_eq!(last.elapsed(), EVENTS_IDLE);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [json!("server.connected"), json!("session.idle")]
+        );
+        drop(sender);
+    }
+
+    /// A stream the server ends is closed at once, and a handler that asks to stop (its
+    /// driver is gone) stops the reading.
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_stream_or_a_stopped_handler_ends_the_reading() {
+        let (sender, body) = fed_stream();
+        sender.send("data: {\"type\":\"a\"}\n").await.unwrap();
+        drop(sender);
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            read_events(body, EVENTS_IDLE, |_| true).await,
+            StreamEnd::Closed
+        );
+        assert!(started.elapsed() < EVENTS_IDLE);
+        let (sender, body) = fed_stream();
+        sender
+            .send("data: {\"type\":\"a\"}\ndata: {\"type\":\"b\"}\n")
+            .await
+            .unwrap();
+        let mut handled = 0;
+        let end = read_events(body, EVENTS_IDLE, |_| {
+            handled += 1;
+            false
+        })
+        .await;
+        assert_eq!((end, handled), (StreamEnd::Stopped, 1));
+    }
 
     /// A session that stops being hosted takes its schedule, live queue and handed rows
     /// with it, and its tasks end.
