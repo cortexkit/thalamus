@@ -1079,10 +1079,10 @@ pub(crate) struct SessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaunch_failure: Option<String>,
     /// The host message whose tool results a model request last carried `tool_result`
-    /// sends on, on a host whose plugin asks for each request's surface
-    /// (`land_request_rides`): a later request carrying the same results sends them again,
-    /// so no other send lands on them then. A request that carried no send records
-    /// nothing, so it costs no write.
+    /// sends on, on a host whose plugin asks the module for each model request's tools,
+    /// system text and rides before sending it (`land_request_rides`): a later request
+    /// carrying the same results sends them again, so no other send lands on them then. A
+    /// request that carried no send records nothing, so it costs no write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_result_step: Option<String>,
     /// A head started by `harness.host_start`: a person drives it through `opencode

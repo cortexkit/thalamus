@@ -240,7 +240,8 @@ async fn a_newest_reply_the_harness_cant_serve_yet_holds_up_no_read_and_its_run_
 
 /// The harness changed the session's newest reply after the runner took it in, so it can
 /// never be served under its id again. Reads that don't need it are still served, and
-/// the run it answered ends at the idle backstop instead of waiting for ever.
+/// the run it answered still ends: once its host has stayed idle with nothing new for
+/// the runner's stall limit (the idle backstop), instead of waiting for ever.
 #[tokio::test]
 async fn a_newest_reply_the_harness_changed_still_lets_its_run_end() {
     let f = fixture();
