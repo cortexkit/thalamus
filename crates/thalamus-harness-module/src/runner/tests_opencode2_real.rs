@@ -5428,7 +5428,9 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
         )
         .await;
     assert_eq!(third["state"], "completed", "{third}");
-    // The template reminder went out as a note, the plain one as a ride.
+    // The reminder rendered from a plan template went out as a turn note (turn_system); the
+    // one sent as plain prompt text can't take system authority, so it rode its tool result
+    // (tool_result).
     let sends: Vec<super::SendRecord> = rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
     let how: Vec<(String, String)> = sends
         .iter()
