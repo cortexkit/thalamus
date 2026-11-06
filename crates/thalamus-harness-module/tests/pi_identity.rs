@@ -37,11 +37,13 @@ fn pi_manifest_claims_no_opencode_reserved_capability() {
     assert_eq!(pi.module_id, "thalamus-pi");
     let pi = serde_json::to_value(pi).unwrap();
     let opencode = serde_json::to_value(opencode).unwrap();
-    // Pi claims none of OpenCode's reserved services: it says it reads no project from a
-    // route's binding, and that it serves its sessions' compaction provider.
+    // Pi claims none of OpenCode's reserved services: it takes flow-scoped routes (for
+    // its `events_get` flow operation), reads no project from a route's binding, and
+    // serves its sessions' compaction provider.
     assert_eq!(
         pi["capabilities"]["provides"],
         serde_json::json!([
+            subc_protocol::scope::FLOW_SCOPES_CAPABILITY,
             subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY,
             cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES
         ])

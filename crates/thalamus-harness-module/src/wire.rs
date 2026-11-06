@@ -138,7 +138,11 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
     ModuleManifest::builder(mode.module_id(), env!("CARGO_PKG_VERSION"))
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(CapabilityDeclarations {
+            // `flow-scopes/v1`: flows may call `events_get`, the one flow operation below,
+            // for a Pi turn event's body. A route a flow carries is never a session's owner
+            // here (`runner::Owner`), so a flow gets only what a plan grants it by name.
             provides: vec![
+                subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
                 cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES.into(),
             ],

@@ -281,6 +281,7 @@ LINUX_ONLY_MODULES = (
     "thalamus-harness-claude mcp::tests::live::",
     "thalamus-harness-codex host::tests::",
     "thalamus-harness-codex mcp::tests::live_tests::",
+    "thalamus-harness-module pi_hosted::tests::real::",
     "thalamus-harness-opencode host::tests::",
     "thalamus-harness-pi host::tests::",
 )
