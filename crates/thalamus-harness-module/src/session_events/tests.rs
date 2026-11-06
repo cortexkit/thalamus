@@ -59,6 +59,7 @@ fn stamp(agent: Option<&str>, flow: Option<&str>) -> ScopeStamp {
 }
 pub(super) fn notice() -> Notice {
     let binding = SessionBinding::new(
+        crate::MODULE_ID,
         HarnessIdentity::Pi,
         "native-session",
         Some(contract::Scope::new("reserved:prefrontal-core", "session", 3).unwrap()),
@@ -117,6 +118,7 @@ async fn fake_bus_publishes_v1_vectors_byte_for_byte() {
     let mut published = 0;
     for vector in vectors["vectors"].as_array().unwrap() {
         let binding = SessionBinding::new(
+            crate::MODULE_ID,
             serde_json::from_value(vector["bind"]["harness"].clone()).unwrap(),
             vector["bind"]["session"].as_str().unwrap(),
             serde_json::from_value(vector["bind"]["scope"].clone()).unwrap(),
@@ -253,7 +255,12 @@ async fn outage_drops_oldest_and_never_blocks_adapter_observation() {
     tokio::time::timeout(Duration::from_secs(2), entered.notified())
         .await
         .expect("fake bus was not reached");
-    let binding = SessionBinding::new(HarnessIdentity::Pi, "native-session", None);
+    let binding = SessionBinding::new(
+        crate::MODULE_ID,
+        HarnessIdentity::Pi,
+        "native-session",
+        None,
+    );
     let started = std::time::Instant::now();
     tokio::time::timeout(Duration::from_millis(200), async {
         for sequence in 2..=4 {
@@ -676,7 +683,12 @@ async fn publication_failure_reports_reason_codes_never_a_body() {
 async fn an_opencode_hosts_weak_turn_end_publishes_with_its_reconciled_outcome() {
     let (_root, _store, publisher) = fixture();
     let bus = FakeBus::default();
-    let binding = SessionBinding::new(HarnessIdentity::Opencode, "ses_turns", None);
+    let binding = SessionBinding::new(
+        crate::MODULE_ID,
+        HarnessIdentity::Opencode,
+        "ses_turns",
+        None,
+    );
     for (sequence, kind) in [
         AdapterEventKind::TurnStarted {
             turn_id: TurnId("turn".into()),
@@ -718,7 +730,7 @@ async fn an_opencode_hosts_weak_turn_end_publishes_with_its_reconciled_outcome()
 async fn omp_binding_publishes_no_v1_event() {
     let (_root, _store, publisher) = fixture();
     let bus = FakeBus::default();
-    let binding = SessionBinding::new(HarnessIdentity::Omp, "omp-session", None);
+    let binding = SessionBinding::new(crate::MODULE_ID, HarnessIdentity::Omp, "omp-session", None);
     for (sequence, kind) in [
         AdapterEventKind::TurnStarted {
             turn_id: TurnId("turn".into()),
@@ -755,7 +767,7 @@ async fn omp_binding_publishes_no_v1_event() {
     assert_eq!(publisher.snapshot()["published"], 0);
 
     // The same publisher and bus still publish a supported v1 identity.
-    let pi = SessionBinding::new(HarnessIdentity::Pi, "pi-session", None);
+    let pi = SessionBinding::new(crate::MODULE_ID, HarnessIdentity::Pi, "pi-session", None);
     publisher.observe(
         pi.as_ref(),
         None,

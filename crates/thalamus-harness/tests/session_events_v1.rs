@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use thalamus_harness::session_events::{
     from_adapter_event, stream, subject, Detail, Ending, ErrorClass, EventKind, ExitReason,
     Observation, Outcome, Scope, ScopeOwner, ScopeRef, SessionBinding, SessionEvent, SessionRef,
-    Source, TurnEnded, TurnToken,
+    Source, TurnEnded, TurnToken, MODULE_ID,
 };
 use thalamus_harness::{
     AdapterEvent, AdapterEventKind, DeliveryId, FactSource, HarnessIdentity, MessageId,
@@ -91,7 +91,7 @@ fn load() -> File {
 }
 
 fn binding(bind: &Bind) -> SessionBinding {
-    SessionBinding::new(bind.harness, &bind.session, bind.scope.clone())
+    SessionBinding::new(MODULE_ID, bind.harness, &bind.session, bind.scope.clone())
         .expect("v1 fixture identity")
 }
 
@@ -164,7 +164,7 @@ fn vectors_cover_every_kind_and_the_edge_cases() {
 
 #[test]
 fn mapper_copies_each_host_exit_reason() {
-    let binding = SessionBinding::new(HarnessIdentity::Pi, "pi-session-42", None)
+    let binding = SessionBinding::new(MODULE_ID, HarnessIdentity::Pi, "pi-session-42", None)
         .expect("v1 fixture identity");
     for reason in [
         ExitReason::Exited,
@@ -308,8 +308,13 @@ fn no_payload_carries_a_planted_secret_text_or_path() {
     // including the turn id. The scope holds sentinel tokens, which are allowed on the wire.
     let leak = format!("{} {} {}", planted.text, planted.path, planted.secret);
     let scope = Scope::new("reserved:sentinel-owner", "sentinel-ref.01", 9).unwrap();
-    let binding = SessionBinding::new(HarnessIdentity::Opencode, &planted.secret, Some(scope))
-        .expect("v1 fixture identity");
+    let binding = SessionBinding::new(
+        MODULE_ID,
+        HarnessIdentity::Opencode,
+        &planted.secret,
+        Some(scope),
+    )
+    .expect("v1 fixture identity");
     let kinds = [
         AdapterEventKind::TurnStarted {
             turn_id: TurnId(leak.clone()),
@@ -412,9 +417,9 @@ fn no_payload_carries_a_planted_secret_text_or_path() {
 /// token, other turns and other sessions get different ones, and the host's id is not in it.
 #[test]
 fn turn_id_pairs_start_and_end_of_one_turn_and_hides_the_host_id() {
-    let session = SessionBinding::new(HarnessIdentity::Pi, "pi-session-42", None)
+    let session = SessionBinding::new(MODULE_ID, HarnessIdentity::Pi, "pi-session-42", None)
         .expect("v1 fixture identity");
-    let other_session = SessionBinding::new(HarnessIdentity::Pi, "pi-session-43", None)
+    let other_session = SessionBinding::new(MODULE_ID, HarnessIdentity::Pi, "pi-session-43", None)
         .expect("v1 fixture identity");
     let event = |binding: &SessionBinding, turn: &str, end: bool| {
         let kind = if end {
@@ -458,7 +463,11 @@ fn turn_id_pairs_start_and_end_of_one_turn_and_hides_the_host_id() {
 /// failed, a detail only when failed) holds for everything that can be built and encoded.
 #[test]
 fn every_encodable_turn_end_satisfies_the_failure_rule_and_decodes() {
-    let session_ref = SessionRef::of(thalamus_harness::session_events::Harness::Codex, "n");
+    let session_ref = SessionRef::of(
+        MODULE_ID,
+        thalamus_harness::session_events::Harness::Codex,
+        "n",
+    );
     let endings = [
         Ending::Completed,
         Ending::Stopped,
@@ -504,8 +513,8 @@ fn every_encodable_turn_end_satisfies_the_failure_rule_and_decodes() {
 /// the outcome field the weak event happens to carry.
 #[test]
 fn weak_turn_end_never_invents_an_outcome() {
-    let binding =
-        SessionBinding::new(HarnessIdentity::ClaudeCode, "s", None).expect("v1 fixture identity");
+    let binding = SessionBinding::new(MODULE_ID, HarnessIdentity::ClaudeCode, "s", None)
+        .expect("v1 fixture identity");
     for quality in [Quality::Weak, Quality::None] {
         for guessed in [
             TurnOutcome::Succeeded,
@@ -585,7 +594,7 @@ fn session_ref_is_the_llm_runner_reference_over_the_exact_inputs() {
                 session: "native-1",
             });
         assert_eq!(
-            SessionBinding::new(identity, "native-1", None)
+            SessionBinding::new(MODULE_ID, identity, "native-1", None)
                 .expect("v1 fixture identity")
                 .session_ref
                 .as_str(),
@@ -599,7 +608,7 @@ fn session_ref_is_the_llm_runner_reference_over_the_exact_inputs() {
     // The publishing module's id is an input: another runner's session with the same
     // harness and session value has a different reference.
     assert_ne!(
-        SessionBinding::new(HarnessIdentity::Pi, "n", None)
+        SessionBinding::new(MODULE_ID, HarnessIdentity::Pi, "n", None)
             .unwrap()
             .session_ref
             .as_str(),
@@ -687,7 +696,7 @@ fn v1_harness_mapping_refuses_omp_and_preserves_published_values() {
     use thalamus_harness::session_events::Harness;
     assert_eq!(Harness::for_identity(HarnessIdentity::Omp), None);
     assert_eq!(
-        SessionBinding::new(HarnessIdentity::Omp, "omp-session", None),
+        SessionBinding::new(MODULE_ID, HarnessIdentity::Omp, "omp-session", None),
         None
     );
     for (identity, harness, name) in [
@@ -738,4 +747,24 @@ fn v1_decoder_refuses_omp_for_every_event_kind() {
             .map(|kind| kind.as_str())
             .collect()
     );
+}
+
+/// A session's reference is computed over the runner that hosts it, so a Pi head hosted
+/// by `thalamus-pi` gets the same reference the runner and every reader give that session,
+/// not one computed over `thalamus-harness`.
+#[test]
+fn a_session_ref_names_the_runner_hosting_the_session() {
+    let pi = SessionBinding::new("thalamus-pi", HarnessIdentity::Pi, "pi-session-42", None)
+        .expect("v1 fixture identity");
+    assert_eq!(
+        pi.session_ref.as_str(),
+        cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+            runner: "thalamus-pi",
+            harness: "pi",
+            session: "pi-session-42",
+        })
+    );
+    let other = SessionBinding::new(MODULE_ID, HarnessIdentity::Pi, "pi-session-42", None)
+        .expect("v1 fixture identity");
+    assert_ne!(pi.session_ref, other.session_ref);
 }

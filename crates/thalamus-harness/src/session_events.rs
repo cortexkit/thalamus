@@ -200,8 +200,8 @@ token!(
     /// The session's correlation key: 32 lowercase hex characters.
     ///
     /// A publisher builds one only with `SessionRef::of`, which calls
-    /// `cortexkit_role_llm_runner::session_ref` with runner [`MODULE_ID`], so every module that
-    /// hashes the same session inputs gets the same value. Decoding (`TryFrom<String>`)
+    /// `cortexkit_role_llm_runner::session_ref` with the runner that hosts the session, so
+    /// every module that hashes the same session inputs gets the same value. Decoding (`TryFrom<String>`)
     /// accepts any well-shaped value: it cannot tell whether the hash came from real
     /// inputs. A reference is a correlation key, not proof of identity.
     SessionRef,
@@ -209,14 +209,15 @@ token!(
     "session_ref must be 32 lowercase hex characters"
 );
 impl SessionRef {
-    /// The llm-runner session reference (llm-runner contract §14.1) over [`MODULE_ID`]
-    /// (`thalamus-harness`),
-    /// `harness`'s wire name and `session`, the host's native session id. The project
-    /// folder is not an input, so every spelling of one folder names the same session.
-    pub fn of(harness: Harness, session: &str) -> Self {
+    /// The llm-runner session reference (llm-runner contract §14.1) over `runner`, the
+    /// module id of the runner that hosts the session (the same one every other module
+    /// uses to name that session: `thalamus-harness` or `thalamus-pi`), `harness`'s wire
+    /// name and `session`, the host's native session id. The project folder is not an
+    /// input, so every spelling of one folder names the same session.
+    pub fn of(runner: &str, harness: Harness, session: &str) -> Self {
         Self(cortexkit_role_llm_runner::session_ref(
             &cortexkit_role_llm_runner::SessionIdentity {
-                runner: MODULE_ID,
+                runner,
                 harness: harness.as_str(),
                 session,
             },
@@ -634,12 +635,18 @@ pub struct SessionBinding {
     pub harness: Harness,
 }
 impl SessionBinding {
-    /// `session` is the host's native session id; only its hash leaves this function.
+    /// `runner` is the module id of the runner hosting the session ([`SessionRef::of`]);
+    /// `session` is the host's native session id, and only its hash leaves this function.
     /// Identities without a v1 wire value cannot bind and return `None`.
-    pub fn new(harness: HarnessIdentity, session: &str, scope: Option<Scope>) -> Option<Self> {
+    pub fn new(
+        runner: &str,
+        harness: HarnessIdentity,
+        session: &str,
+        scope: Option<Scope>,
+    ) -> Option<Self> {
         let harness = Harness::for_identity(harness)?;
         Some(Self {
-            session_ref: SessionRef::of(harness, session),
+            session_ref: SessionRef::of(runner, harness, session),
             scope,
             harness,
         })

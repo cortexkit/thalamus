@@ -52,14 +52,15 @@ pub(super) fn notice(
     } else {
         "completed"
     };
+    let runner = crate::runner_module(&session.harness);
     let session_ref = cortexkit_role_llm_runner::session_ref(&SessionIdentity {
-        runner: crate::MODULE_ID,
+        runner,
         harness: &session.harness,
         session: &session.session,
     });
     // This is the committed native entry's position, not a subscription sequence.
     // User and tool entries share this log, so gaps between step hints are normal.
-    let position = StepRef::new(crate::MODULE_ID, session_ref, &session.lineage, seq);
+    let position = StepRef::new(runner, session_ref, &session.lineage, seq);
     let mut hint = StepFinished::new(
         position,
         run_id,

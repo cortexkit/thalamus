@@ -22,8 +22,12 @@ pub(super) fn notices(
     let Some(host) = &session.host else {
         return Vec::new();
     };
-    let Some(binding) = SessionBinding::new(host.host.harness, &host.native_id.0, scope(session))
-    else {
+    let Some(binding) = SessionBinding::new(
+        crate::runner_module(&session.harness),
+        host.host.harness,
+        &host.native_id.0,
+        scope(session),
+    ) else {
         return Vec::new();
     };
     events
@@ -161,6 +165,25 @@ mod tests {
         assert_eq!(body(&notices[0])["harness"], "opencode2");
         let omp = session(HarnessIdentity::Omp).await;
         assert!(super::notices(&omp, &events, 7, 1_000).is_empty());
+    }
+
+    /// A Pi head's turn events carry the session reference every reader computes for it,
+    /// over the runner that hosts it (`thalamus-pi`), not one over `thalamus-harness`.
+    #[tokio::test]
+    async fn a_pi_heads_turn_events_name_it_by_its_own_runner() {
+        let mut pi = session(HarnessIdentity::Pi).await;
+        pi.harness = "pi".into();
+        let events = [json!({"event": "run_started", "run_id": "run_a"})];
+        let notices = super::notices(&pi, &events, 7, 1_000);
+        let native = &pi.host.as_ref().unwrap().native_id.0;
+        assert_eq!(
+            notices[0].session_ref,
+            cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+                runner: crate::PI_MODULE_ID,
+                harness: "pi",
+                session: native,
+            })
+        );
     }
 
     /// The runner's own writes queue the turn's start on the publisher once the run is

@@ -866,11 +866,7 @@ impl Binding {
     pub fn session_ref(&self) -> Result<String, Refusal> {
         Ok(cortexkit_role_llm_runner::session_ref(
             &cortexkit_role_llm_runner::SessionIdentity {
-                runner: if self.harness() == "pi" {
-                    crate::PI_MODULE_ID
-                } else {
-                    crate::MODULE_ID
-                },
+                runner: crate::runner_module(self.harness()),
                 harness: self.harness(),
                 session: &self.identity.session,
             },

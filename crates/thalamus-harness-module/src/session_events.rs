@@ -51,7 +51,16 @@ pub(crate) async fn subscribe(
             return None;
         }
     };
-    let binding = SessionBinding::new(session.host.harness, &session.native_id.0, contract_scope);
+    let runner = contract::Harness::for_identity(session.host.harness)
+        .map_or(crate::MODULE_ID, |harness| {
+            crate::runner_module(harness.as_str())
+        });
+    let binding = SessionBinding::new(
+        runner,
+        session.host.harness,
+        &session.native_id.0,
+        contract_scope,
+    );
     let agent = store::event_agent(scope, stamp, stored_agent);
     let scope = scope.cloned();
     Some(tokio::spawn(async move {
