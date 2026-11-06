@@ -279,6 +279,20 @@ pub(super) fn message_id<'a>(harness: &str, message: &'a Value) -> Option<&'a st
 }
 
 /// Host creation time when present; otherwise the durable observation time.
+/// Refuse `media: "media_refs"` before any read work when the session's runner doesn't
+/// declare the `media_refs` group (Pi, Claude Code and the OpenCode 1 stand-in), as
+/// `invalid_params {field: "media"}`. Other modes are left to the read itself: a
+/// `blocks` read on a runner without `attachments` was served before this check existed,
+/// and this check doesn't change that.
+pub(super) fn check_media_refs(media: Option<MediaMode>, declared: &[&str]) -> Result<(), Refusal> {
+    match media {
+        Some(MediaMode::MediaRefs) => MediaMode::MediaRefs
+            .check_declared(declared)
+            .map_err(Refusal::invalid),
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn written_at(time: &Value, observed_at: u64) -> u64 {
     time["created"].as_u64().unwrap_or(observed_at)
 }
@@ -893,9 +907,11 @@ impl Runner {
                 "include_display_facts",
             ],
         )?;
+        let declared = super::groups_for_harness(self.mode, binding.harness());
         request
-            .check_display_facts(super::groups_for_harness(self.mode, binding.harness()))
+            .check_display_facts(declared)
             .map_err(Refusal::invalid)?;
+        check_media_refs(request.media, declared)?;
         let mode = request.mode().map_err(Refusal::invalid)?;
         let session_ref = binding.session_ref()?;
         let mut _guard = Some(self.lock(&session_ref).await);
@@ -1070,10 +1086,25 @@ impl Runner {
             // message, so the read feeding them keeps it. (An OpenCode 1 session's display
             // rows are projected from the rendered message, as they always were.)
             let keep_media = options.display_rows && session.harness == crate::opencode2::HARNESS;
-            let rendered = if media == MediaMode::Inline && !keep_media {
-                super::attachments::inline(&message, &session.harness)
-            } else {
-                None
+            let rendered = match media {
+                MediaMode::Inline if !keep_media => {
+                    super::attachments::inline(&message, &session.harness)
+                }
+                // Each media payload's reference comes from the entry's descriptor record,
+                // the one a descriptors read serves it from, so the two reads agree byte
+                // for byte and no payload is decoded or hashed here.
+                MediaMode::MediaRefs => {
+                    let found = self.stored_description(session_ref, session, stored, true)?;
+                    Some(
+                        super::attachments::media_refs(
+                            &message,
+                            &session.harness,
+                            &found.described.forced,
+                        )
+                        .map_err(|_| unreadable(index, "media_refs_unplaced"))?,
+                    )
+                }
+                _ => None,
             };
             let exposed = rendered
                 .map(|rendered| {
@@ -1350,8 +1381,8 @@ impl Runner {
     /// The entry at `index` with its body, for a page that serves bodies (not
     /// descriptors): from the page's batch (`prefetched`) when it holds the entry, else
     /// read on its own, with no store connection held while the harness answers. An entry
-    /// too large for one transport frame is refused, unless an inline page can serve it
-    /// with its media replaced by markers.
+    /// too large for one transport frame is refused, unless an inline or media_refs page
+    /// can serve it with its media replaced by markers or references.
     async fn fetch(
         &self,
         session_ref: &str,
@@ -1372,11 +1403,11 @@ impl Runner {
             .ok_or_else(|| unreadable("entry_missing"))?;
         let mut entry = prefetched.remove(&index);
         if size as u64 + FRAME_HEADER > FRAME_LIMIT {
-            // A marker read is bounded by the rendered bytes, not a photo's stored data
-            // URL. The descriptor record identifies those rows without loading an
-            // oversized text-only body just to reject it. Legacy rows without a record
-            // must be rendered to learn their size.
-            let marker_read = media == MediaMode::Inline
+            // A marker read, and a media_refs read, is bounded by the rendered bytes, not a
+            // photo's stored data URL. The descriptor record identifies those rows without
+            // loading an oversized text-only body just to reject it. Legacy rows without a
+            // record must be rendered to learn their size.
+            let marker_read = matches!(media, MediaMode::Inline | MediaMode::MediaRefs)
                 && if self.store.snapshot(session_ref, |tx| {
                     tx.has_entry_description(&session.lineage, index as u64)
                 })? {

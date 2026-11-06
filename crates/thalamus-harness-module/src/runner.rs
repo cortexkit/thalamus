@@ -437,6 +437,12 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // A send may carry uploads and no prompt; OpenCode 2 stores the message with its
     // files and no text.
     groups::MEDIA_ONLY_SEND,
+    // `media: "media_refs"` reads (`session.read` and raw `session.history`) serve each
+    // message as an inline read does, except that a photo or file carrying its bytes
+    // becomes, in place, the `media_ref` a descriptors read serves for it, taken from the
+    // same record made when the message was stored (`attachments::media_refs`). Readers
+    // fetch the bytes with `session.media_read`.
+    groups::MEDIA_REFS,
     // A reply's output references resolve once it is stored, against the part numbers
     // its own request showed the model, recorded when each part was first numbered.
     groups::OUTPUT_REFS,

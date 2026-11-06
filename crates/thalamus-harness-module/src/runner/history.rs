@@ -105,6 +105,10 @@ impl Runner {
             ],
         )?;
         request.mode().map_err(Refusal::invalid)?;
+        super::read::check_media_refs(
+            request.media,
+            super::groups_for_harness(self.mode, binding.harness()),
+        )?;
         let reference = binding.session_ref()?;
         let mut guard = Some(self.lock(&reference).await);
         for attempt in 0..=HISTORY_RETRIES {
@@ -317,14 +321,19 @@ impl Runner {
                 .map_err(|_| Refusal::transient("history reply unavailable"))?
                 .len() as u64
                 + FRAME_HEADER;
-            if encoded.len() <= cap && framed <= FRAME_LIMIT {
+            // `max_bytes` is soft for one entry, as on `session.read` (llm-runner §4.2; §4.6
+            // gives history the read's oversize and `reply_too_large` rules): an entry over
+            // the cap is served alone. Only the transport frame is hard.
+            if framed <= FRAME_LIMIT && (encoded.len() <= cap || entries.len() <= 1) {
                 return Ok(encoded);
             }
             if entries.len() <= 1 {
+                let ordinal = entries.first().map_or(from, |entry| entry.ordinal);
                 return Err(Refusal::new(
                     errors::REPLY_TOO_LARGE,
-                    "history entry exceeds the reply byte limit",
-                    None,
+                    "the message does not fit one transport frame",
+                    Some(json!({"bytes": framed, "limit": FRAME_LIMIT,
+                        "subject": {"kind": "message", "session": reference, "ordinal": ordinal}})),
                 ));
             }
             // Keep the entries nearest the page's bound: a forward page keeps its
@@ -807,6 +816,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ordinals(&next), [6, 7]);
+    }
+
+    /// `max_bytes` is soft for one entry, as on `session.read`: an entry larger than the
+    /// cap is served alone, with a cursor to the entries past it, forward and backward. An
+    /// entry too large for one transport frame is still refused `reply_too_large`, and the
+    /// refusal names it.
+    #[tokio::test]
+    async fn an_entry_over_the_byte_cap_is_served_alone_but_one_over_the_frame_is_refused() {
+        let f = seeded(10).await;
+        let forward = history(&f, json!({"from_ordinal": 5, "limit": 5, "max_bytes": 1}))
+            .await
+            .unwrap();
+        assert_eq!(ordinals(&forward), [5]);
+        let next = history(&f, json!({"cursor": forward["newer"], "limit": 2}))
+            .await
+            .unwrap();
+        assert_eq!(ordinals(&next), [6, 7]);
+        let newest = history(&f, json!({"limit": 5, "max_bytes": 1}))
+            .await
+            .unwrap();
+        assert_eq!(ordinals(&newest), [10]);
+        let older = history(&f, json!({"cursor": newest["older"], "limit": 2}))
+            .await
+            .unwrap();
+        assert_eq!(ordinals(&older), [8, 9]);
+
+        let key = owner().session_ref().unwrap();
+        let session = f.runner.session(&key).unwrap().unwrap();
+        let raw = json!({"info":{"id":"seed-huge","role":"assistant","time":{"created":11,"completed":11},"finish":"stop"},
+            "parts":[{"id":"part-huge","type":"text","text":"x".repeat(FRAME_LIMIT as usize)}]})
+        .to_string();
+        f.runner
+            .store
+            .write(&key, |tx| {
+                tx.append_entries(
+                    &session.lineage,
+                    &[EntryInput {
+                        mid: "seed-huge",
+                        raw: &raw,
+                        written_at: 11,
+                        role: "assistant",
+                        parent_mid: None,
+                        origin: "host",
+                        host_semantic_digest: "seed",
+                        entry_digest: "digest-huge",
+                        run_id: None,
+                        delivered_as: None,
+                        anchor_mid: None,
+                        tag_rendered: false,
+                    }],
+                    SourceCheckpoint::default(),
+                )
+            })
+            .unwrap();
+        f.host.push_raw(&raw);
+        let refused = history(&f, json!({"from_ordinal": 11, "limit": 1}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, errors::REPLY_TOO_LARGE);
+        let detail = refused.detail.unwrap();
+        assert_eq!(detail["limit"], FRAME_LIMIT);
+        assert_eq!(detail["subject"]["ordinal"], 11, "{detail}");
     }
 
     /// A cursor survives appends and a rewrite that leaves its entry untouched, and
