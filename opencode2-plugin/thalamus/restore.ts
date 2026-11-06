@@ -41,11 +41,15 @@ export type Media = {
 };
 
 // From OpenCode 2.0.15 a media part carries the host's own `Media.Asset` (host-media.ts).
-// When none can be built, the attachment becomes a fixed note, so the row's text still
-// reaches the model and the host doesn't reject the request.
+// When none can be built, the request is refused and says why. A stand-in note would
+// change what the model sees for a message it saw before, and the plugin's own check of
+// each rebuilt message against its stored row refuses that note anyway, with a reason
+// that names only a part position.
 const hostMedia: Media = {
   asset: (data, mediaType) => hostMediaAsset(data, mediaType),
-  unavailable: () => {},
+  unavailable: ({ mediaType, reason }) => {
+    throw Object.assign(new Error(`plan_stale: an attachment (${mediaType}) kept below the compaction marker could not be rebuilt: ${reason}`), { code: "plan_stale" });
+  },
 };
 
 function attachmentParts(files: readonly FileAttachment[], media: Media): Part[] {

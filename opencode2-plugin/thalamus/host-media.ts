@@ -13,6 +13,8 @@
 //    "media" member, its `media` field (`Media.AssetSchema`), and that field's decode
 //    transformation, which is OpenCode's `new Asset(encoded)`. It depends on Effect
 //    Schema internals, so every step is checked and any mismatch counts as unavailable.
+// The first way works only once some request in this server process carried an image,
+// so after a server restart the second is what rebuilds a restored row's images.
 // Follows Magic Context's standalone OpenCode 2 plugin (`fold/host-media.ts`).
 import type { MediaAsset, RequestMessage } from "./host.ts";
 
@@ -67,10 +69,19 @@ function decodeThroughHostSchema(encoded: EncodedAsset): MediaAsset | string {
   const mediaPart: SchemaInternals = members.find((member: SchemaInternals) => member?.fields?.type?.ast?.literal === "media");
   const encoding: SchemaInternals = mediaPart?.fields?.media?.ast?.encoding;
   const decode: SchemaInternals = Array.isArray(encoding) ? encoding[0]?.transformation?.decode : undefined;
-  if (typeof decode?.run !== "function") return "host media schema has no decode transformation";
-  const result: SchemaInternals = decode.run.call(decode, { _tag: "Some", value: encoded }, {});
-  const option: SchemaInternals = result?._tag === "Success" ? result.value : undefined;
-  const asset: SchemaInternals = option?._tag === "Some" ? option.value : undefined;
+  // The decode step is OpenCode's `new Asset(encoded)`. Effect's getter for it is called
+  // two ways: OpenCode 2.2.3's takes the encoded value and returns the asset
+  // (`transform`); older builds wrap both in an option and a result (`run`).
+  let asset: SchemaInternals;
+  if (typeof decode?.transform === "function") {
+    asset = decode.transform.call(decode, encoded);
+  } else if (typeof decode?.run === "function") {
+    const result: SchemaInternals = decode.run.call(decode, { _tag: "Some", value: encoded }, {});
+    const option: SchemaInternals = result?._tag === "Success" ? result.value : undefined;
+    asset = option?._tag === "Some" ? option.value : undefined;
+  } else {
+    return "host media schema has no decode transformation";
+  }
   if (!isClassInstance(asset) || asset.source !== encoded.source) {
     return "host media schema decode did not return an asset";
   }
