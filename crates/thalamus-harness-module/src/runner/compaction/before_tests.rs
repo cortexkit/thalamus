@@ -85,11 +85,32 @@ async fn served(rig: &Rig, params: &Value) -> (Value, usize) {
         .await
         .unwrap_or_else(|refusal| panic!("{params} refused: {refusal:?}"));
     let (whole_after, _, messages_after) = rig.host.reads();
-    assert_eq!(
-        whole_after, whole_before,
-        "{params} read the whole transcript"
-    );
+    if whole_after != whole_before {
+        let why = why_whole(rig, params).await;
+        panic!("{params} read the whole transcript: {why:?}");
+    }
     (answer, messages_after - messages_before)
+}
+
+/// Why reading only the entries `params` needs before the window can't answer it, when
+/// it can't: the reason the runner logs as it reads the whole transcript instead.
+async fn why_whole(rig: &Rig, params: &Value) -> Option<&'static str> {
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let (rows, entries, base) = rig
+        .runner
+        .compaction_transcript_as(&rig.key, &session, super::Read::Window(None))
+        .await
+        .unwrap();
+    let base = base.expect("the session reads a window");
+    let window = super::before::Window {
+        entries: &entries,
+        rows: &rows,
+        base: &base,
+    };
+    rig.runner
+        .read_before_window(&rig.key, &session, params, &window)
+        .await
+        .err()
 }
 
 /// The session's entries as the whole transcript maps them.
@@ -285,10 +306,20 @@ async fn cut_at(rig: &mut Rig, before: usize) -> usize {
 /// cut, and the window keeps about the newest `kept` rows after it. Answers the rig and
 /// the two cuts' rows, oldest first.
 async fn cut_twice(shape: Shape, kept: usize) -> (Rig, usize, usize) {
+    cut_twice_recorded(shape, kept, true).await
+}
+
+/// [`cut_twice`]. Unless `recorded`, every request up to the second cut's window renders
+/// as a build that recorded no part numbers did, and the requests after it record only
+/// the window's numbers, since a request records the newest messages no earlier request
+/// recorded: no message up to the second cut has its numbers recorded.
+async fn cut_twice_recorded(shape: Shape, kept: usize, recorded: bool) -> (Rig, usize, usize) {
     let (system, tools) = surface();
     let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
+    rig.records = recorded;
     rig.index();
-    // Setup: the first request numbers every part, and records the numbers.
+    // Setup: the first request numbers every part, and records the numbers if it records
+    // any.
     rig.step(&system, &tools).await;
     let middle = rig.next() / 2;
     let first = cut_at(&mut rig, middle).await;
@@ -304,6 +335,10 @@ async fn cut_twice(shape: Shape, kept: usize) -> (Rig, usize, usize) {
     let newest = rig.next() - kept;
     let second = cut_at(&mut rig, newest).await;
     rig.step(&system, &tools).await;
+    if !recorded {
+        rig.records = true;
+        rig.step(&system, &tools).await;
+    }
     (rig, first, second)
 }
 
@@ -439,6 +474,253 @@ async fn opencode2_a_page_from_the_cut_on_costs_the_cut_message_and_the_window()
 #[tokio::test]
 async fn pi_a_page_from_the_cut_on_costs_the_cut_message_and_the_window() {
     a_page_from_the_cut_on_costs_the_cut_message_and_the_window(Shape::Pi).await;
+}
+
+/// The number of entries in the session's window after `base`'s cut.
+async fn window_len(rig: &Rig, base: &crate::neutral::views::WindowBase) -> usize {
+    entries(rig)
+        .await
+        .into_iter()
+        .filter(|entry| entry.ordinal > base.ordinal)
+        .count()
+}
+
+/// The highest part number `answer`'s entry of message `mid` carries.
+fn highest_number(answer: &Value, mid: &str) -> u64 {
+    answer["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == mid)
+        .unwrap_or_else(|| panic!("{mid} isn't in {answer}"))["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|part| part["tag"].as_u64())
+        .max()
+        .unwrap_or_else(|| panic!("{mid} carries no number: {answer}"))
+}
+
+/// A provider's setup reads at the cut of a session no request of which recorded the
+/// cut message's numbers: its history was rendered by a build that recorded none, and
+/// since the cut its requests show only the window. The cut's numbered parts are the
+/// last before the window, so they end at the window's checkpoint. Each read takes the
+/// cut's message and nothing else beside the window, with the whole transcript's bytes.
+/// A page from earlier on reads the entries from there up to the cut and numbers them
+/// down from it. A walk back to an older summary's end, which no read reaching the cut
+/// takes in, isn't numbered by guess: the whole transcript answers it.
+async fn the_cut_message_without_recorded_numbers_costs_one_message_read(shape: Shape) {
+    let (rig, first, second) = cut_twice_recorded(shape, 40, false).await;
+    let base = window_of(&rig, second);
+    let numbers = rig.numbers();
+    assert!(!numbers.is_empty(), "the window's numbers aren't recorded");
+    assert!(
+        numbers
+            .iter()
+            .all(|(number, ..)| *number > base.checkpoint as i64),
+        "a number up to the cut is recorded: {base:?} {numbers:?}"
+    );
+    let window = window_len(&rig, &base).await;
+
+    for compact in [true, false] {
+        let cut = params(mids(&[&mid(second)]), compact, None);
+        let (answer, messages) = served_beside_the_window(&rig, second, &cut).await;
+        assert_eq!(messages, 1, "the cut message took {messages} message reads");
+        assert_eq!(answer["entries"].as_array().unwrap().len(), 1, "{answer}");
+        assert_eq!(highest_number(&answer, &mid(second)), base.checkpoint);
+        same_bytes("the cut message", &answer, &whole(&rig, &cut).await);
+    }
+
+    let setup = params(after(Some(base.ordinal - 1), None), true, Some(512 << 10));
+    let (answer, messages) = served_beside_the_window(&rig, second, &setup).await;
+    assert_eq!(messages, 1, "the page took {messages} message reads");
+    let entries = answer["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["mid"], mid(second).as_str(), "{answer}");
+    assert_eq!(
+        entries.len(),
+        1 + window,
+        "the cut's entry and the window's"
+    );
+    same_bytes(
+        "a page from the cut on",
+        &answer,
+        &whole(&rig, &setup).await,
+    );
+
+    for (label, read) in [
+        (
+            "a page across the cut",
+            params(after(Some(base.ordinal - 4), Some(6)), false, None),
+        ),
+        (
+            "a page from the first entry",
+            params(after(None, Some(4)), true, None),
+        ),
+    ] {
+        let (answer, _) = served_beside_the_window(&rig, second, &read).await;
+        same_bytes(label, &answer, &whole(&rig, &read).await);
+    }
+
+    let walk = params(mids(&[&mid(second), &mid(first)]), true, None);
+    assert_eq!(
+        why_whole(&rig, &walk).await,
+        Some("no request recorded the numbers of a message before the window")
+    );
+    let answer = rig
+        .runner
+        .compaction_serve(&rig.provider, "session.entries", walk.clone())
+        .await
+        .unwrap();
+    same_bytes(
+        "a walk back to the first cut",
+        &answer,
+        &whole(&rig, &walk).await,
+    );
+}
+
+#[tokio::test]
+async fn opencode2_the_cut_message_without_recorded_numbers_costs_one_message_read() {
+    the_cut_message_without_recorded_numbers_costs_one_message_read(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_the_cut_message_without_recorded_numbers_costs_one_message_read() {
+    the_cut_message_without_recorded_numbers_costs_one_message_read(Shape::Pi).await;
+}
+
+/// A session moved here from another host, whose first request here rendered its whole
+/// history, numbered by position, before its provider's first view arrived; that view
+/// cuts at the history's newest model step, with a numbering checkpoint `above` the
+/// cut's highest positional number. The window after the cut is numbered from the
+/// checkpoint, while the cut's message keeps its positional numbers, which only that
+/// first request recorded. Three turns follow. Answers the rig, the cut's row and that
+/// highest positional number.
+async fn moved_session(shape: Shape, above: u64) -> (Rig, usize, u64) {
+    let (system, tools) = surface();
+    let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
+    rig.index();
+    rig.step(&system, &tools).await;
+    let rows = rig.host.rows.lock().unwrap().clone();
+    let cut = step_row(&rows, rows.len());
+    let positional = entries(&rig)
+        .await
+        .iter()
+        .find(|entry| entry.mid == mid(cut))
+        .and_then(super::tagged)
+        .map(|(_, high)| high)
+        .unwrap();
+    rig.move_in(cut, positional + above);
+    rig.prompt();
+    rig.step(&system, &tools).await;
+    for _ in 0..3 {
+        rig.prompt();
+        for _ in 0..3 {
+            rig.step(&system, &tools).await;
+            rig.reply();
+        }
+    }
+    rig.index();
+    (rig, cut, positional)
+}
+
+/// A provider's setup reads at a moved session's cut, as when a session's history was
+/// moved in from another host: the cut's message keeps its positional numbers, far below
+/// the window's checkpoint when the provider's numbering ran ahead of the runner's, as
+/// on production.
+/// Each read takes the cut's message and nothing else beside the window, with the whole
+/// transcript's bytes; a page from a few entries before the cut takes the moved history's
+/// recorded numbers. After the provider's next view cuts inside the window, the new cut's
+/// numbers end at its checkpoint, and reads walking back to the move's cut, or paging
+/// across it, still answer as the whole transcript does.
+async fn a_moved_sessions_cut_message_costs_one_message_read(shape: Shape) {
+    let (system, tools) = surface();
+    let results_apart = usize::from(shape == Shape::Pi);
+    for above in [3, 10_000] {
+        let (mut rig, moved, positional) = moved_session(shape, above).await;
+        let base = window_of(&rig, moved);
+        assert_eq!(base.checkpoint, positional + above, "{base:?}");
+        let window = window_len(&rig, &base).await;
+
+        let cut = params(mids(&[&mid(moved)]), true, None);
+        let (answer, messages) = served_beside_the_window(&rig, moved, &cut).await;
+        assert_eq!(messages, 1, "the cut message took {messages} message reads");
+        assert_eq!(highest_number(&answer, &mid(moved)), positional, "{answer}");
+        same_bytes("the move's cut", &answer, &whole(&rig, &cut).await);
+
+        let setup = params(after(Some(base.ordinal - 1), None), true, Some(512 << 10));
+        let (answer, messages) = served_beside_the_window(&rig, moved, &setup).await;
+        assert_eq!(messages, 1, "the page took {messages} message reads");
+        let entries = answer["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["mid"], mid(moved).as_str(), "{answer}");
+        assert_eq!(
+            entries.len(),
+            1 + window,
+            "the cut's entry and the window's"
+        );
+        same_bytes(
+            "a page from the move's cut on",
+            &answer,
+            &whole(&rig, &setup).await,
+        );
+
+        let across = params(after(Some(base.ordinal - 4), Some(6)), false, None);
+        let (answer, _) = served_beside_the_window(&rig, moved, &across).await;
+        same_bytes(
+            "a page across the move's cut",
+            &answer,
+            &whole(&rig, &across).await,
+        );
+
+        let moved_ordinal = base.ordinal;
+        let newest = rig.next() - 6;
+        let second = cut_at(&mut rig, newest).await;
+        rig.step(&system, &tools).await;
+        let base = window_of(&rig, second);
+        assert!(base.checkpoint > positional + above, "{base:?}");
+
+        let cut = params(mids(&[&mid(second)]), true, None);
+        let (answer, messages) = served_beside_the_window(&rig, second, &cut).await;
+        assert_eq!(messages, 1, "the cut message took {messages} message reads");
+        assert_eq!(highest_number(&answer, &mid(second)), base.checkpoint);
+        same_bytes(
+            "the cut after the move's",
+            &answer,
+            &whole(&rig, &cut).await,
+        );
+
+        let setup = params(after(Some(base.ordinal - 1), None), true, Some(512 << 10));
+        let (answer, messages) = served_beside_the_window(&rig, second, &setup).await;
+        assert_eq!(messages, 1, "the page took {messages} message reads");
+        same_bytes(
+            "a page from the cut after the move's on",
+            &answer,
+            &whole(&rig, &setup).await,
+        );
+
+        let ends = params(mids(&[&mid(second), &mid(moved)]), true, None);
+        let (answer, messages) = served_beside_the_window(&rig, second, &ends).await;
+        assert_eq!(messages, 2 + results_apart, "two summaries' ends");
+        assert_eq!(highest_number(&answer, &mid(moved)), positional, "{answer}");
+        same_bytes("two summaries' ends", &answer, &whole(&rig, &ends).await);
+
+        let across = params(after(Some(moved_ordinal - 2), Some(1_000)), true, None);
+        let (answer, _) = served_beside_the_window(&rig, second, &across).await;
+        same_bytes(
+            "a page from before the move's cut to the end",
+            &answer,
+            &whole(&rig, &across).await,
+        );
+    }
+}
+
+#[tokio::test]
+async fn opencode2_a_moved_sessions_cut_message_costs_one_message_read() {
+    a_moved_sessions_cut_message_costs_one_message_read(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_a_moved_sessions_cut_message_costs_one_message_read() {
+    a_moved_sessions_cut_message_costs_one_message_read(Shape::Pi).await;
 }
 
 /// The session behind [`one_message_before_the_window_reads_a_few_messages`]: `rows`
