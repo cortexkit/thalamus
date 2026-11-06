@@ -324,6 +324,15 @@ impl ContentSources {
             .unwrap_or_else(|p| p.into_inner())
             .insert(session_ref.to_owned(), cleans);
     }
+
+    /// Read `session_ref`'s messages from `reader`, a stand-in for its harness.
+    #[cfg(test)]
+    pub(crate) fn install(&self, session_ref: &str, reader: Arc<dyn HarnessContent>) {
+        self.open
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_ref.to_owned(), reader);
+    }
 }
 
 /// How many bodies [`BodyCache`] keeps, across every session.

@@ -1292,6 +1292,11 @@ pub struct Runner {
     /// may try again after a failed batch, so a failure never restarts it from the first
     /// reply on the next sweep.
     resealing: Mutex<std::collections::HashMap<String, Reseal>>,
+    /// Per session, when the media backfill ([`Self::backfill_media`]) may try again after
+    /// a step that couldn't read OpenCode 2; its progress itself is in the store.
+    media_backfill_retry: Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// Set once the media backfill is recorded finished, so later sweeps skip it.
+    media_backfill_done: std::sync::atomic::AtomicBool,
     recovery_priority: tokio::sync::Notify,
     relaunch_slots: tokio::sync::Semaphore,
     command_tasks: user_commands::Tasks,
@@ -1597,6 +1602,8 @@ impl Runner {
             recovery_changed: tokio::sync::Notify::new(),
             released: Default::default(),
             resealing: Default::default(),
+            media_backfill_retry: Default::default(),
+            media_backfill_done: Default::default(),
             recovery_priority: tokio::sync::Notify::new(),
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),

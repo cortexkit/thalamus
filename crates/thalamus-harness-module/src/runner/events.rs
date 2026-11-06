@@ -2627,6 +2627,7 @@ impl Runner {
         let Ok(refs) = self.store.session_refs() else {
             return;
         };
+        self.settle_media_backfill();
         for session_ref in refs {
             let mut _guard = Some(self.lock(&session_ref).await);
             let Ok(Some(session)) = self.session(&session_ref) else {
@@ -2692,6 +2693,7 @@ impl Runner {
             }
             self.release_held(&session_ref, &session);
             self.reseal_replies(&session_ref, &session);
+            self.backfill_media(&session_ref, &session).await;
             if self.cut_work_pending(&session_ref).unwrap_or(false) {
                 drop(_guard.take());
                 let _ = self.prepare_window(&session_ref).await;
@@ -2776,6 +2778,180 @@ impl Runner {
             return;
         }
         tracing::info!(target: "runner", session = session_ref, "every stored reply is on the digest of its cleaned form");
+    }
+
+    /// One step of the media backfill for an OpenCode 2 session that may hold tool-result
+    /// images stored without media records ([`store::media_backfill`]): a page of the
+    /// scan of OpenCode 2's own database, a batch of the messages it named read back from
+    /// the server and described again, or, once none is left, the session's new records
+    /// put in place with one history-version raise. One step per sweep, so a long
+    /// session is checked a bounded step at a time. A step that can't read OpenCode 2
+    /// waits [`MEDIA_BACKFILL_RETRY`] before the session's pass tries again.
+    pub(crate) async fn backfill_media(&self, session_ref: &str, session: &SessionRecord) {
+        use std::sync::atomic::Ordering;
+        use store::media_backfill::Step;
+        if session.harness != crate::opencode2::HARNESS
+            || self.media_backfill_done.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .media_backfill_retry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+            .is_some_and(|at| *at > now)
+        {
+            return;
+        }
+        let step = match self
+            .store
+            .snapshot(session_ref, |tx| tx.media_backfill_step())
+        {
+            Ok(Some(step)) => step,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(target: "runner", session = session_ref, %error, "the media backfill's progress is unreadable; it will retry");
+                return;
+            }
+        };
+        let outcome = match step {
+            Step::Scan { after } => self.scan_media_rows(session_ref, after).await,
+            Step::Read => self.read_media_batch(session_ref, session).await,
+            Step::Finish => {
+                let at = self.now();
+                self.store
+                    .write(session_ref, |tx| tx.finish_media_backfill(at))
+                    .map(|fixed| {
+                        if fixed.messages > 0 {
+                            tracing::info!(target: "runner", session = session_ref, messages = fixed.messages,
+                                media = fixed.media, raised = fixed.sessions > 0,
+                                "tool-result images stored without media records now have them");
+                        }
+                    })
+                    .map_err(|error| error.to_string())
+            }
+        };
+        let mut retry = self
+            .media_backfill_retry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match outcome {
+            Ok(()) => {
+                retry.remove(session_ref);
+            }
+            Err(error) => {
+                tracing::warn!(target: "runner", session = session_ref, %error, "the media backfill will retry in a minute");
+                retry.insert(session_ref.to_owned(), now + MEDIA_BACKFILL_RETRY);
+            }
+        }
+    }
+
+    /// One page of the media backfill's scan of `session_ref`'s rows in OpenCode 2's own
+    /// database, after `seq` `after`. A session whose messages no OpenCode 2 database
+    /// holds is checked from the bodies the runner itself holds alone.
+    async fn scan_media_rows(&self, session_ref: &str, after: Option<i64>) -> Result<(), String> {
+        use crate::opencode2::stored_media;
+        let locator = self
+            .store
+            .snapshot(session_ref, |tx| tx.content_locator())
+            .map_err(|error| error.to_string())?;
+        let page = match locator {
+            Some(store::harness_content::ContentLocator::Opencode2 { session, server }) => {
+                let database = stored_media::database(&server);
+                tokio::task::spawn_blocking(move || {
+                    stored_media::scan(&database, &session, after, stored_media::PAGE_ROWS)
+                })
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?
+            }
+            _ => stored_media::Page {
+                done: true,
+                ..Default::default()
+            },
+        };
+        self.store
+            .write(session_ref, |tx| {
+                tx.media_backfill_scanned(&page.found, page.through, page.done)
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    /// One batch of the media backfill: the next messages its scan named, read back from
+    /// the OpenCode 2 server (a body the runner holds is used as held), described again and
+    /// staged. Before the server runs, the batch waits for it.
+    async fn read_media_batch(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<(), String> {
+        let codec = store::entry_codec::for_session(session).map_err(|error| error.to_string())?;
+        let (batch, reader) = self
+            .store
+            .snapshot(session_ref, |tx| {
+                let batch = tx.media_backfill_batch(MEDIA_BACKFILL_BATCH)?;
+                let reader = if batch.entries.iter().any(|entry| entry.held.is_none()) {
+                    if let Some(store::harness_content::ContentLocator::Opencode2 {
+                        server, ..
+                    }) = tx.content_locator()?
+                    {
+                        if crate::opencode2::server_endpoint(&server).is_none() {
+                            return Ok((batch, None));
+                        }
+                    }
+                    Some(tx.content_reader()?)
+                } else {
+                    None
+                };
+                Ok((batch, Some(reader)))
+            })
+            .map_err(|error| error.to_string())?;
+        let bodies = match reader {
+            // The server isn't running yet: the next sweep tries again.
+            None => return Ok(()),
+            Some(None) => std::collections::HashMap::new(),
+            Some(Some(reader)) => {
+                let mids: std::collections::BTreeSet<String> = batch
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.held.is_none())
+                    .map(|entry| entry.mid.clone())
+                    .collect();
+                reader.messages_later(mids.into_iter().collect()).await?
+            }
+        };
+        self.store
+            .write(session_ref, |tx| {
+                tx.stage_media_records(codec, &batch, &bodies)
+            })
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Once no live session is left on the media backfill's list, record the pass finished
+    /// and report what it fixed, once.
+    fn settle_media_backfill(&self) {
+        use std::sync::atomic::Ordering;
+        if self.media_backfill_done.load(Ordering::Relaxed) {
+            return;
+        }
+        match self.store.settle_media_backfill() {
+            Ok(store::media_backfill::Settled::Pending) => {}
+            Ok(store::media_backfill::Settled::Finished(fixed)) => {
+                tracing::info!(target: "runner", sessions_raised = fixed.sessions, messages = fixed.messages,
+                    media = fixed.media, unread = fixed.unread,
+                    "media backfill finished: OpenCode 2 tool-result images stored without media records");
+                self.media_backfill_done.store(true, Ordering::Relaxed);
+            }
+            Ok(store::media_backfill::Settled::Done) => {
+                self.media_backfill_done.store(true, Ordering::Relaxed);
+            }
+            Err(error) => {
+                tracing::warn!(target: "runner", %error, "the media backfill's state is unreadable; it will retry");
+            }
+        }
     }
 
     /// Once per session and process, once the session's harness store is known: drop
@@ -3139,6 +3315,11 @@ fn relaunch_open_id(
 const RESEAL_BATCH: usize = 64;
 /// How long the reseal pass waits after a failed batch before it tries again.
 const RESEAL_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+/// Messages the media backfill reads back from the OpenCode 2 server in one step, a few
+/// at a time over the reader's pooled connections.
+const MEDIA_BACKFILL_BATCH: usize = 32;
+/// How long a session's media backfill waits after a step that couldn't read OpenCode 2.
+const MEDIA_BACKFILL_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[cfg(test)]
 mod relaunch_open_id_tests {

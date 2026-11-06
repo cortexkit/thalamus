@@ -37,6 +37,7 @@ use thalamus_harness_opencode::{host as launcher, runner::ServerEndpoint, v2::Cl
 
 pub mod driver;
 pub mod endpoint;
+pub(crate) mod stored_media;
 
 /// The harness name OpenCode 2 sessions carry on the wire and in the store.
 pub const HARNESS: &str = "opencode2";
@@ -231,6 +232,13 @@ fn publish_endpoint(server: &str, endpoint: Option<ServerEndpoint>) {
         Some(endpoint) => endpoints.insert(server.to_owned(), endpoint),
         None => endpoints.remove(server),
     };
+}
+
+/// Name `server` as running at `endpoint`, as a started server does, for a test whose
+/// reads go to a stand-in instead.
+#[cfg(test)]
+pub(crate) fn publish_test_endpoint(server: &str, endpoint: Option<ServerEndpoint>) {
+    publish_endpoint(server, endpoint);
 }
 
 pub struct Opencode2Host {
