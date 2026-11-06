@@ -3547,27 +3547,28 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
     let binding = rig.binding("ses_markercut");
     let mut managed = plan(&["aft", "prefrontal-core"]);
     managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
-    for (index, (prompt, send, ends)) in [
-        ("First turn.", json!({"model": model(), "plan": managed}), "completed"),
-        ("TOOL_TURN in the second turn.", json!({}), "completed"),
-        // A run limited to one step: its tool call is refused before it runs, so OpenCode
-        // stores the call as failed. The plugin rebuilds that row below the marker too,
-        // and OpenCode refuses a whole request whose failed result isn't in its own form.
-        (
-            "TOOL_TURN in a turn of one step.",
-            json!({"stop_when": {"max_steps": 1}}),
-            "max_steps",
-        ),
-        ("Third turn.", json!({}), "completed"),
+    for (index, (prompt, send)) in [
+        ("First turn.", json!({"model": model(), "plan": managed})),
+        ("TOOL_TURN in the second turn.", json!({})),
+        // The tool's provider is down for this turn, so its call fails and OpenCode stores
+        // it as failed. The plugin rebuilds that row below the marker too, and OpenCode
+        // refuses a whole request whose failed result isn't in its own form.
+        ("TOOL_TURN with the tool's provider down.", json!({})),
+        ("Third turn.", json!({})),
     ]
     .into_iter()
     .enumerate()
     {
+        let failing = prompt.contains("provider down");
+        if failing {
+            rig.provider.down.lock().unwrap().insert("aft".into());
+        }
         let mut send = send;
         send["prompt"] = json!(prompt);
         send["send_id"] = json!(format!("marker-{index}"));
         let status = rig.turn(&binding, send).await;
-        assert_eq!(status["state"], ends, "{prompt}: {status}");
+        rig.provider.down.lock().unwrap().clear();
+        assert_eq!(status["state"], "completed", "{prompt}: {status}");
     }
 
     // The provider cuts the first turn and puts a summary at the start.
@@ -3765,6 +3766,19 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
     assert!(
         rows.iter().any(|row| row["type"] == "compaction"),
         "{rows:?}"
+    );
+    // The failed call the requests above carried, rebuilt below the marker.
+    let marker_at = rows
+        .iter()
+        .rposition(|row| row["type"] == "compaction")
+        .unwrap();
+    assert!(
+        rows[..marker_at]
+            .iter()
+            .any(|row| row["content"].as_array().is_some_and(|items| items
+                .iter()
+                .any(|item| item["type"] == "tool" && item["state"]["status"] == "error"))),
+        "no failed tool call below the marker: {rows:?}"
     );
     let moved_id = "ses_markermoved";
     let mut copied = Value::Array(rows.clone());
