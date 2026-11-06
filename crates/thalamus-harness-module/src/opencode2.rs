@@ -890,6 +890,22 @@ fn model_ref(model: Option<&OpenModel>, variant: Option<&str>) -> Option<Value> 
     Some(reference)
 }
 
+/// Whether `stored`, the model a session's record holds, is `wanted`, a [`model_ref`].
+/// OpenCode records a model chosen without a variant as variant `default`, and treats the
+/// two alike when it switches models (`Session.switchModel` compares
+/// `variant ?? "default"`, 2.2.3), so they compare alike here too: otherwise a delivery
+/// naming no variant would always look like a model change.
+fn same_model(stored: &Value, wanted: &Value) -> bool {
+    fn variant(model: &Value) -> Option<&str> {
+        model["variant"]
+            .as_str()
+            .filter(|variant| *variant != "default")
+    }
+    stored["providerID"] == wanted["providerID"]
+        && stored["id"] == wanted["id"]
+        && variant(stored) == variant(wanted)
+}
+
 /// Record in `ledger` that the server stored delivery `id` as message `message`: its
 /// receipt lands, as the runner's reconciliation expects. A delivery whose post got no
 /// answer is settled this way too, from the message the server holds.
@@ -1223,7 +1239,7 @@ impl Host for Opencode2Host {
                         .await
                         .map_err(|error| refusal("host_unavailable", error))?;
                 }
-                if let Some(model) = model.filter(|model| info["model"] != *model) {
+                if let Some(model) = model.filter(|model| !same_model(&info["model"], model)) {
                     client
                         .switch_model(&native.0, model)
                         .await
@@ -1305,7 +1321,7 @@ impl Host for Opencode2Host {
                 .await
                 .map_err(|_| DeliverError::TransportUnavailable)?
                 .ok_or(DeliverError::SessionGone)?;
-            if current["model"] != reference {
+            if !same_model(&current["model"], &reference) {
                 let busy = client
                     .active(&session.0)
                     .await
@@ -1499,6 +1515,50 @@ mod tests {
 
     fn row(id: &str, text: &str) -> Value {
         json!({"id": id, "type": "user", "text": text})
+    }
+
+    /// A session OpenCode 2.2.3 put on a model with no variant reports it as variant
+    /// `default`: that is the model a delivery naming no variant asks for, so nothing is
+    /// switched and a busy session doesn't hold the delivery back. Any other difference
+    /// is a change.
+    #[test]
+    fn the_default_variant_is_the_model_without_one() {
+        let model = |id: &str| OpenModel {
+            provider: "probe".into(),
+            id: id.into(),
+        };
+        let stored = |id: &str, variant: Option<&str>| {
+            let mut stored = json!({"providerID": "probe", "id": id});
+            if let Some(variant) = variant {
+                stored["variant"] = json!(variant);
+            }
+            stored
+        };
+        let wanted =
+            |id: &str, variant: Option<&str>| model_ref(Some(&model(id)), variant).unwrap();
+        for (on, asked) in [
+            (stored("blind", Some("default")), wanted("blind", None)),
+            (stored("blind", None), wanted("blind", Some("default"))),
+            (stored("blind", None), wanted("blind", None)),
+            (stored("blind", Some("high")), wanted("blind", Some("high"))),
+        ] {
+            assert!(same_model(&on, &asked), "{on} and {asked} are one model");
+        }
+        for (on, asked) in [
+            (stored("blind", Some("high")), wanted("blind", None)),
+            (
+                stored("blind", Some("default")),
+                wanted("blind", Some("high")),
+            ),
+            (stored("probe", Some("default")), wanted("blind", None)),
+            (
+                json!({"providerID": "other", "id": "blind", "variant": "default"}),
+                wanted("blind", None),
+            ),
+            (Value::Null, wanted("blind", None)),
+        ] {
+            assert!(!same_model(&on, &asked), "{on} and {asked} differ");
+        }
     }
 
     /// A kept transcript over its own budget keeps only its newest rows, and when every
