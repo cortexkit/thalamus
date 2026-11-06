@@ -1906,35 +1906,25 @@ async fn a_plan_named_sender_stops_a_running_pi_turn() {
         stopped_at.elapsed()
     );
 
-    // Pi takes core's next turn normally.
-    let next = call_as(
+    // Pi takes core's next turn normally. The send's first answer may not name its run:
+    // the run starts only once the extension has claimed the prompt from the module, and
+    // right after a stopped turn that often hasn't happened yet when the send answers.
+    // Until then the send answers `pending` with its submission id and no run id, as
+    // llm-runner's queued-send rule has it (a send not yet started stays withdrawable),
+    // and a `run.status` without a run id would answer for the session instead. So the
+    // send is re-sent until it names its run, as the first send above is.
+    let next = went_out(
         &runner,
         &core,
-        "session.send",
-        json!({"send_id": "after-stop", "prompt": "AFTER_STOP",
+        &json!({"send_id": "after-stop", "prompt": "AFTER_STOP",
             "model": {"provider": "probe", "model": "probe"}}),
     )
-    .await
-    .unwrap_or_else(|refusal| panic!("the next send refused: {refusal:?}"));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        let status = call_as(
-            &runner,
-            &core,
-            "run.status",
-            json!({"run_id": next["run_id"]}),
-        )
-        .await
-        .unwrap();
-        if status["state"] != "active" && status["state"] != "pending" {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the next turn never ended: {status}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    .await;
+    assert!(
+        next["run_id"].is_string(),
+        "the next send named no run: {next}"
+    );
+    let status = run_end(&runner, &core, &next["run_id"]).await;
     assert_eq!(status["state"], "completed", "{status}");
 }
 
