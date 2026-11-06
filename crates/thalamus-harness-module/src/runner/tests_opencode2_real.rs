@@ -910,12 +910,12 @@ async fn real_opencode2_reads_before_the_window_answer_as_the_whole_transcript()
         read_as_the_whole_transcript(&rig, &provider, label, params).await;
     }
 
-    // A head moved in from another host: this session's messages, imported as a new
+    // A session moved in from another host: this session's messages, imported as a new
     // session whose first turn here renders its whole history numbered by position, and
     // records those numbers. Then its provider's first view arrives, cutting through the
     // moved history's newest reply with a numbering checkpoint far above its positional
-    // numbers, as on a production head. The provider's setup reads at that cut answer as
-    // the whole transcript does, beside the window's own read.
+    // numbers, as on production. The provider's setup reads at that cut answer as the
+    // whole transcript does, beside the window's own read.
     let native = rig
         .runner
         .session(&reference)

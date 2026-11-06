@@ -623,9 +623,10 @@ async fn moved_session(shape: Shape, above: u64) -> (Rig, usize, u64) {
     (rig, cut, positional)
 }
 
-/// A provider's setup reads at a moved session's cut, as on a head whose history was
-/// moved in: the cut's message keeps its positional numbers, far below the window's
-/// checkpoint when the provider's numbering ran ahead of the runner's, as on production.
+/// A provider's setup reads at a moved session's cut, as when a session's history was
+/// moved in from another host: the cut's message keeps its positional numbers, far below
+/// the window's checkpoint when the provider's numbering ran ahead of the runner's, as
+/// on production.
 /// Each read takes the cut's message and nothing else beside the window, with the whole
 /// transcript's bytes; a page from a few entries before the cut takes the moved history's
 /// recorded numbers. After the provider's next view cuts inside the window, the new cut's
