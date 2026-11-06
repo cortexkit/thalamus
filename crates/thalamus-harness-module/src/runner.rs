@@ -60,6 +60,8 @@ mod turn_events;
 #[cfg(test)]
 pub(crate) use tests::fakes as test_fakes;
 #[cfg(test)]
+mod tests_claude_code;
+#[cfg(test)]
 mod tests_message_marks;
 #[cfg(test)]
 mod tests_opencode2_real;

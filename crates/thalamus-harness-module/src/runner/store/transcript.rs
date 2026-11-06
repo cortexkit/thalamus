@@ -168,7 +168,7 @@ impl Tx<'_> {
         let crash_edits = self.crash_edits()?;
         let codec = super::entry_codec::for_session(session)?;
         for (position, raw) in snapshot.history.iter().enumerate().skip(start) {
-            let value = stored_entry(raw).map_err(|problem| {
+            let value = stored_entry(raw, codec.ids_from_index()).map_err(|problem| {
                 rusqlite::Error::InvalidParameterName(format!(
                     "unreadable entry at {position}: {problem}"
                 ))
@@ -425,9 +425,20 @@ impl Tx<'_> {
 }
 
 /// A stored host message as JSON, with the members every reader relies on: a Pi
-/// journal row's top-level id, or an OpenCode message's id, role and parts.
-pub(crate) fn stored_entry(text: &str) -> Result<Value, &'static str> {
+/// journal row's top-level id, or an OpenCode message's id, role and parts. A body that
+/// names no id of its own (`ids_from_index`: a Messages API message, whose id is the
+/// index's) needs only its role and content.
+pub(crate) fn stored_entry(text: &str, ids_from_index: bool) -> Result<Value, &'static str> {
     let message: Value = serde_json::from_str(text).map_err(|_| "not_json")?;
+    if ids_from_index {
+        if !message["role"].is_string() {
+            return Err("role_missing");
+        }
+        if !(message["content"].is_string() || message["content"].is_array()) {
+            return Err("content_missing");
+        }
+        return Ok(message);
+    }
     if crate::compaction::pi::is_row(&message) {
         if message["id"].as_str().is_none_or(str::is_empty) {
             return Err("message_id_missing");
