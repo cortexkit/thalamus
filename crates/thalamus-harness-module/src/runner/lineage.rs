@@ -333,6 +333,8 @@ impl Runner {
                 .map(|row| super::read::written_at(&row["info"]["time"], now))
                 .collect(),
             history: raws,
+            // OpenCode 1 rows name their own ids.
+            mids: Vec::new(),
             entries,
             lineage: old_lineage.clone(),
         };
@@ -509,6 +511,13 @@ impl Runner {
     }
 }
 
+/// The messages that survived a host's rewrite of a session's history: the rows the host
+/// still holds, or the session's first so many entries as the runner holds them.
+enum Survivors {
+    Rows(Vec<Value>),
+    Prefix(usize),
+}
+
 impl Runner {
     /// The host removed messages the runner held (a person undid turns), and `rows` are
     /// the session's messages that survived, oldest first: each one a message the runner
@@ -522,6 +531,29 @@ impl Runner {
         session_ref: &str,
         rows: Vec<Value>,
     ) -> Result<(), &'static str> {
+        self.keep_survivors(session_ref, Survivors::Rows(rows))
+            .await
+    }
+
+    /// [`Self::keep_surviving_history`] for a host that rewrote its history after the
+    /// session's first `count` entries: those survive, the rest are gone. Claude Code
+    /// does this when it merges an interrupted prompt with the record of the interruption
+    /// into one message. The survivors are the entries the runner holds, read back with
+    /// the ids they are indexed under, so a session whose bodies name no id keeps them.
+    pub(crate) async fn keep_surviving_prefix(
+        &self,
+        session_ref: &str,
+        count: usize,
+    ) -> Result<(), &'static str> {
+        self.keep_survivors(session_ref, Survivors::Prefix(count))
+            .await
+    }
+
+    async fn keep_survivors(
+        &self,
+        session_ref: &str,
+        survivors: Survivors,
+    ) -> Result<(), &'static str> {
         let mut guard = Some(self.bridge_lock(session_ref).await?);
         let mut session = self
             .session(session_ref)
@@ -534,14 +566,52 @@ impl Runner {
                 Ok((tx.full_entry_index(&old)?.entries, tx.window_cut(&old)?))
             })
             .map_err(unreadable!())?;
-        let raws: Vec<String> = rows.iter().map(Value::to_string).collect();
-        let parsed = super::read::parse_rows(
-            raws.iter()
-                .map(|raw| {
-                    serde_json::value::RawValue::from_string(raw.clone()).expect("batch JSON")
-                })
-                .collect(),
-        );
+        let now = self.now();
+        let (raws, mids, written_at): (Vec<String>, Vec<String>, Vec<u64>) = match survivors {
+            Survivors::Rows(rows) => (
+                rows.iter().map(Value::to_string).collect(),
+                Vec::new(),
+                rows.iter()
+                    .map(|row| super::read::written_at(&row["time"], now))
+                    .collect(),
+            ),
+            Survivors::Prefix(count) => {
+                let kept = self
+                    .store
+                    .snapshot_reading_bodies(session_ref, |tx| {
+                        let index = tx.full_entry_index(&old)?.entries;
+                        tx.hydrate(index.into_iter().take(count).collect())
+                    })
+                    .map_err(unreadable!())?;
+                (
+                    kept.iter().map(|entry| entry.raw.clone()).collect(),
+                    kept.iter().map(|entry| entry.mid.clone()).collect(),
+                    kept.iter().map(|entry| entry.written_at).collect(),
+                )
+            }
+        };
+        let parsed = if mids.is_empty() {
+            super::read::parse_rows(
+                raws.iter()
+                    .map(|raw| {
+                        serde_json::value::RawValue::from_string(raw.clone()).expect("batch JSON")
+                    })
+                    .collect(),
+            )
+        } else {
+            super::read::parse_indexed(
+                mids.iter()
+                    .zip(&raws)
+                    .map(|(mid, raw)| {
+                        (
+                            mid.clone(),
+                            serde_json::value::RawValue::from_string(raw.clone())
+                                .expect("stored JSON"),
+                        )
+                    })
+                    .collect(),
+            )
+        };
         // A surviving message keeps the run it belonged to.
         let owners: std::collections::BTreeMap<_, _> = entries
             .iter()
@@ -555,14 +625,11 @@ impl Runner {
             .max(self.store.lineage_floor())
             .saturating_add(1);
         session.lineage = lineage_id(session_ref, session.lineage_generation);
-        let now = self.now();
         let snapshot = store::transcript::FullSnapshot {
             cut,
-            written_at: rows
-                .iter()
-                .map(|row| super::read::written_at(&row["time"], now))
-                .collect(),
+            written_at,
             history: raws,
+            mids,
             entries,
             lineage: old.clone(),
         };

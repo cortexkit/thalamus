@@ -1,0 +1,262 @@
+//! Messages under the `anthropic-messages` serializer profile (llm-runner §4.4): each body
+//! is a message exactly as a client sent it in an Anthropic Messages request, `{role,
+//! content}` and whatever other member the client sent with it, cache markers removed.
+//!
+//! Such a body names no message id, no time and no finish reason. The entry's id is the
+//! one its index row was stored under, which the host chose when it handed the message
+//! over ([`EntryCodec::ids_from_index`]); a step's end is reported by the host itself.
+use super::{DecodedEntry, EntryCodec, NativePart};
+use crate::runner::descriptor::{self as media, Described, Payload};
+use crate::runner::media::{json_path, MediaPart, StoredPart};
+use crate::runner::usage::EntryFacts;
+use cortexkit_role_llm_runner::content_digest::content_digest;
+use cortexkit_role_llm_runner::run::StepUsage;
+use serde_json::Value;
+
+pub(crate) struct Anthropic;
+
+/// A message's content as blocks: a string is the one text block it stands for.
+fn blocks(message: &Value) -> Vec<&Value> {
+    match &message["content"] {
+        Value::Array(blocks) => blocks.iter().collect(),
+        content @ Value::String(_) => vec![content],
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a user message holds a person's (or a sender's) words, not only the results
+/// of the model's tool calls, which the client sends in a user message of their own.
+fn is_turn(message: &Value) -> bool {
+    message["role"] == "user"
+        && blocks(message)
+            .iter()
+            .any(|block| block.is_string() || block["type"] != "tool_result")
+}
+
+impl EntryCodec for Anthropic {
+    fn profile(&self) -> &'static str {
+        crate::compaction::ANTHROPIC_SERIALIZER_PROFILE
+    }
+
+    fn ids_from_index(&self) -> bool {
+        true
+    }
+
+    fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a> {
+        #[cfg(test)]
+        super::DECODES.set(super::DECODES.get() + 1);
+        let role = value["role"].as_str();
+        let assistant = role == Some("assistant");
+        DecodedEntry {
+            codec: &Anthropic,
+            value,
+            // The body has no id; [`super::decode_with_id`] puts the index's id here.
+            mid: None,
+            role,
+            parent_mid: None,
+            origin: "host",
+            semantic_digest: content_digest(value),
+            content_digest: content_digest(value),
+            delivered_as: None,
+            native_parts: Some(
+                parts(value)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(wire, (id, part))| NativePart {
+                        wire,
+                        id,
+                        digest: content_digest(part),
+                    })
+                    .collect(),
+            ),
+            // Every assistant message in a request is a finished model step: a client
+            // sends an answer back only once it ended. How it ended (and what it cost)
+            // isn't in the body, so no finish reason and no usage are claimed.
+            run_facts: EntryFacts {
+                assistant,
+                errored: false,
+                finish: None,
+                step: assistant,
+                completed_step: assistant,
+                provider: String::new(),
+                model: String::new(),
+                variant: None,
+                usage: StepUsage::unreported(),
+            },
+            // No time in the body. Zero also keeps a head's rule for typed turns (only
+            // messages created after the head was hosted count) from taking one of
+            // these for a person's turn: nobody types into a hosted Claude Code session.
+            created: 0,
+            native: true,
+            settled: true,
+            turn: is_turn(value),
+        }
+    }
+
+    /// A `tool_use` block names its call by `id`; the body has no message id to make a
+    /// stable key from, so no key is claimed.
+    fn tool_call(&self, value: &Value, call: &str) -> Option<super::ToolCallRef> {
+        blocks(value)
+            .into_iter()
+            .find(|block| block["type"] == "tool_use" && block["id"] == call)
+            .and_then(tool_ref)
+    }
+
+    fn tool_call_at(&self, value: &Value, position: usize) -> Option<super::ToolCallRef> {
+        blocks(value)
+            .into_iter()
+            .filter(|block| block["type"] == "tool_use")
+            .nth(position)
+            .and_then(tool_ref)
+    }
+
+    fn exposed(&self, value: &Value, _tag_rendered: bool) -> Value {
+        value.clone()
+    }
+
+    fn describe(&self, value: &Value, _tag_rendered: bool) -> super::Description {
+        let parts = parts(value);
+        let payloads = payloads(value);
+        let media = payloads
+            .iter()
+            .filter_map(|payload| match &payload.reference {
+                media::Reference::MediaRef {
+                    mime,
+                    byte_size,
+                    sha256,
+                    ..
+                } => Some(MediaPart {
+                    path: json_path(&payload.pointer),
+                    mime: mime.clone(),
+                    size: *byte_size,
+                    sha256: sha256.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        let described = Described::intake(value, &parts, payloads)?;
+        let stored = described
+            .part_digests
+            .iter()
+            .map(|part| StoredPart {
+                part: part.part.clone(),
+                digest: part.digest.clone(),
+                tag_kind: None,
+            })
+            .collect();
+        Ok((described, stored, media))
+    }
+}
+
+fn tool_ref(block: &Value) -> Option<super::ToolCallRef> {
+    Some(super::ToolCallRef {
+        name: block["name"].as_str()?.to_owned(),
+        input: block.get("input")?.clone(),
+        call_key: None,
+    })
+}
+
+/// A message's top-level parts, keyed by position: its content blocks, or its string
+/// content as one part (`serializer_profile::top_level_part_count`).
+fn parts(message: &Value) -> Vec<(String, &Value)> {
+    blocks(message)
+        .into_iter()
+        .enumerate()
+        .map(|(index, block)| (index.to_string(), block))
+        .collect()
+}
+
+/// Every payload location of a message: inline image and document data, tool inputs,
+/// thinking text, and every other string, each at its JSON pointer.
+fn payloads(message: &Value) -> Vec<Payload> {
+    let mut out = Vec::new();
+    let Some(members) = message.as_object() else {
+        return out;
+    };
+    for (key, value) in members {
+        if key != "content" && !media::STRUCTURAL.contains(&key.as_str()) {
+            media::strings(value, &media::pointer("", key), &|_| false, &mut out);
+        }
+    }
+    match &message["content"] {
+        Value::String(text) => out.push(media::text("/content".into(), None, text)),
+        Value::Array(blocks) => {
+            for (index, block) in blocks.iter().enumerate() {
+                block_payloads(
+                    block,
+                    &media::pointer("/content", &index.to_string()),
+                    &mut out,
+                );
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn block_payloads(block: &Value, at: &str, out: &mut Vec<Payload>) {
+    match block["type"].as_str() {
+        Some("image" | "document") => {
+            source_data(block, at, out);
+            media::strings(block, at, &|key| key == "source", out);
+        }
+        Some("tool_use") => {
+            if let Some(input) = block.get("input") {
+                out.push(media::arguments(
+                    media::pointer(at, "input"),
+                    block["name"].as_str().unwrap_or_default(),
+                    input,
+                ));
+            }
+            media::strings(block, at, &|key| key == "input", out);
+        }
+        Some("thinking") => {
+            if let Some(text) = block["thinking"].as_str() {
+                out.push(media::reasoning(media::pointer(at, "thinking"), text));
+            }
+            media::strings(block, at, &|key| key == "thinking", out);
+        }
+        // Redacted thinking is opaque signed data, not text anyone reads.
+        Some("redacted_thinking") => {}
+        Some("tool_result") => match &block["content"] {
+            Value::Array(nested) => {
+                let content_at = media::pointer(at, "content");
+                for (index, inner) in nested.iter().enumerate() {
+                    block_payloads(inner, &media::pointer(&content_at, &index.to_string()), out);
+                }
+                media::strings(block, at, &|key| key == "content", out);
+            }
+            _ => media::strings(block, at, &|_| false, out),
+        },
+        _ => media::strings(block, at, &|_| false, out),
+    }
+}
+
+/// The media payload of an image or document block sent with its bytes inline
+/// (`source: {type: "base64", media_type, data}`). A block sent by URL stays as it is.
+fn source_data(block: &Value, at: &str, out: &mut Vec<Payload>) {
+    let source = &block["source"];
+    if source["type"] != "base64" {
+        if source.is_object() {
+            media::strings(source, &media::pointer(at, "source"), &|_| false, out);
+        }
+        return;
+    }
+    let source_at = media::pointer(at, "source");
+    if let Some(bytes) = source["data"].as_str().and_then(media::base64_bytes) {
+        let mime = source["media_type"]
+            .as_str()
+            .unwrap_or("application/octet-stream");
+        out.push(media::media(
+            media::pointer(&source_at, "data"),
+            None,
+            mime,
+            &bytes,
+        ));
+    }
+    media::strings(source, &source_at, &|key| key == "data", out);
+}
+
+#[cfg(test)]
+#[path = "anthropic_tests.rs"]
+mod tests;

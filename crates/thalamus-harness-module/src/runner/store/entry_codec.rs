@@ -1,5 +1,6 @@
 //! Harness-specific extraction at the ingest boundary. Stored rows, not codecs, serve
 //! ordinary reads; the decoded facts travel with each new entry through its writers.
+mod anthropic;
 mod opencode;
 pub(crate) mod opencode2;
 pub(crate) mod pi;
@@ -14,6 +15,15 @@ pub(crate) type Description =
 pub(crate) trait EntryCodec: Sync {
     /// The serializer profile whose strip list gives this harness's served form.
     fn profile(&self) -> &'static str;
+    /// Whether this profile's bodies name no message id, so an entry's id is the one its
+    /// index row was stored under (and, before that, the one the batch that brought the
+    /// message gave it). Such a body decodes with no `mid`; every path that turns a
+    /// stored or re-read body into an entry takes the id from the index instead, through
+    /// [`decode_with_id`]. A profile whose bodies carry their id keeps deriving it from
+    /// the body, and a body whose id disagrees with the batch's is refused.
+    fn ids_from_index(&self) -> bool {
+        false
+    }
     fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a>;
     /// The message a read serves before descriptors: tag notation the model wrote taken
     /// out of its replies when its run rendered tags.
@@ -74,6 +84,7 @@ pub(crate) fn for_profile(profile: &str) -> rusqlite::Result<&'static dyn EntryC
         crate::compaction::SERIALIZER_PROFILE => Ok(&opencode::OpenCode),
         crate::compaction::PI_SERIALIZER_PROFILE => Ok(&pi::Pi),
         crate::compaction::OPENCODE2_SERIALIZER_PROFILE => Ok(&opencode2::OpenCode2),
+        crate::compaction::ANTHROPIC_SERIALIZER_PROFILE => Ok(&anthropic::Anthropic),
         _ => Err(rusqlite::Error::InvalidParameterName(
             "unsupported_serializer_profile".into(),
         )),
@@ -93,6 +104,22 @@ pub(crate) fn for_harness(harness: &str) -> rusqlite::Result<&'static dyn EntryC
         rusqlite::Error::InvalidParameterName("unsupported_serializer_profile".into())
     })?;
     for_profile(profile)
+}
+
+/// `value` decoded as an entry stored (or about to be stored) under `mid`. For a profile
+/// whose bodies carry their own id the body's id stands, and a caller compares it with
+/// `mid`; for one whose bodies carry none ([`EntryCodec::ids_from_index`]) the entry takes
+/// `mid`, so every path names the entry by the same id the index holds.
+pub(crate) fn decode_with_id<'a>(
+    codec: &dyn EntryCodec,
+    value: &'a Value,
+    mid: &'a str,
+) -> DecodedEntry<'a> {
+    let mut decoded = codec.decode(value);
+    if codec.ids_from_index() {
+        decoded.mid = Some(mid);
+    }
+    decoded
 }
 
 #[cfg(test)]

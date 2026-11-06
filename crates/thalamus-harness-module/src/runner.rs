@@ -473,6 +473,44 @@ pub const OPS_OPENCODE2: &[&str] = &[
 /// with a tool result nor send turn-scoped system text.
 const OPENCODE2_DELIVERY_MODES: &[&str] = &["tool_result", "steer", "idle_start"];
 
+/// Claude Code's groups: what its host serves end to end for a session it starts as its
+/// own headless `claude` process. Plan tools run through the module's MCP server and the
+/// plan's system text replaces Claude Code's own. A prompt goes in as a stdin line
+/// (`idle_start`), a steer as a stdin line Claude Code folds into the running turn, and a
+/// run is stopped with Claude Code's interrupt. The host reports each turn's end from
+/// Claude Code's `result` event, and reads serve the messages of Claude Code's own model
+/// requests from its session file. Compaction, notices, rides and the plan-change groups
+/// aren't served yet, so they aren't declared.
+pub const GROUPS_CLAUDE_CODE: &[&str] = &[
+    groups::PLANS,
+    groups::QUEUE,
+    groups::STEER,
+    groups::SEND_STATUS,
+    groups::RUN_STATUS,
+    groups::RUN_OPS,
+    groups::RUN_CANCEL,
+    groups::RUN_CANCEL_BY_INTERRUPT,
+    groups::TRANSCRIPT_READS,
+    groups::HOST_HISTORY,
+    groups::HISTORY_DISPLAY,
+];
+pub const OPS_CLAUDE_CODE: &[&str] = &[
+    ops::ROLE_DESCRIBE,
+    ops::SESSION_BASELINE,
+    ops::SESSION_SEND,
+    ops::SESSION_SEND_STATUS,
+    ops::SEND_STATUS,
+    ops::SESSION_READ,
+    ops::SESSION_HISTORY,
+    ops::SESSION_HEAD,
+    ops::RUN_RESULT,
+    ops::RUN_STATUS,
+    ops::RUN_CANCEL,
+];
+/// The delivery modes Claude Code sessions take: a prompt that starts a turn, and a steer
+/// into the running one. Claude Code has no way to carry a send with a tool result.
+const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["steer", "idle_start"];
+
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[(groups::INTERRUPT, "H9a/H14")];
 
@@ -498,6 +536,8 @@ pub(crate) fn groups_for_harness(
         GROUPS_PI
     } else if harness == crate::opencode2::HARNESS {
         GROUPS_OPENCODE2
+    } else if harness == crate::claude_code::HARNESS {
+        GROUPS_CLAUDE_CODE
     } else {
         GROUPS
     }
@@ -508,6 +548,7 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
     match harness {
         "pi" => GROUPS_PI.contains(&group),
         crate::opencode2::HARNESS => GROUPS_OPENCODE2.contains(&group),
+        crate::claude_code::HARNESS => GROUPS_CLAUDE_CODE.contains(&group),
         _ => GROUPS.contains(&group),
     }
 }
@@ -565,6 +606,32 @@ fn describe_pi_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
     .with_delivery_order_modes(PI_DELIVERY_MODES.iter().map(|m| (*m).to_owned()).collect())
 }
 
+/// The `role.describe` of the module serving Claude Code sessions. It calls no step hook:
+/// a prompt reaches Claude Code as written.
+pub fn describe_claude_code() -> Value {
+    serde_json::to_value(describe_claude_code_contract()).expect("role.describe is JSON")
+}
+
+fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
+    cortexkit_role_llm_runner::describe::RoleDescribe::new(
+        vec![Major::new(
+            cortexkit_role_llm_runner::PROVIDES,
+            OPS_CLAUDE_CODE.iter().map(|op| (*op).to_owned()).collect(),
+            "alpha",
+        )],
+        env!("CARGO_PKG_VERSION"),
+    )
+    .with_capabilities(GROUPS_CLAUDE_CODE.iter().map(|g| (*g).to_owned()).collect())
+    .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
+    .with_session_capabilities_from(groups::source::ADMISSION)
+    .with_delivery_order_modes(
+        CLAUDE_CODE_DELIVERY_MODES
+            .iter()
+            .map(|m| (*m).to_owned())
+            .collect(),
+    )
+}
+
 /// The description send admission checks a delivery list against for a session on
 /// `harness` in `mode`: which delivery modes the runner takes.
 pub(crate) fn delivery_describe(
@@ -575,6 +642,8 @@ pub(crate) fn delivery_describe(
         describe_pi_contract()
     } else if harness == crate::opencode2::HARNESS {
         describe_opencode2_contract()
+    } else if harness == crate::claude_code::HARNESS {
+        describe_claude_code_contract()
     } else {
         describe_contract(host::RunLimitSupport::default())
     }
@@ -1684,6 +1753,13 @@ impl Runner {
             ops::ROLE_DESCRIBE => {
                 if self.mode == crate::config::ModuleMode::PiHeads {
                     return text(describe_pi());
+                }
+                // A Claude Code session's caller is told what Claude Code sessions get,
+                // whatever other harness this module also hosts.
+                if binding.harness() == crate::claude_code::HARNESS
+                    && self.hosts.contains_key(crate::claude_code::HARNESS)
+                {
+                    return text(describe_claude_code());
                 }
                 // The module serving OpenCode 2 sessions describes what they get.
                 if self.hosts.contains_key(crate::opencode2::HARNESS) {

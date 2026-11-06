@@ -51,6 +51,9 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
     raw.into_iter()
         .map(|raw| {
             let value: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
+            if anthropic_body(&value) {
+                return anthropic_row(raw, &value, String::new());
+            }
             if value.get("info").is_none() && value["type"].is_string() {
                 // Every Pi journal entry carries its RFC 3339 `timestamp`; an OpenCode 2
                 // row carries `time` in epoch milliseconds instead.
@@ -82,6 +85,63 @@ pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
                     .filter_map(|p| p["callID"].as_str().map(str::to_owned))
                     .collect(),
                 raw,
+            }
+        })
+        .collect()
+}
+
+/// Whether `value` is an `anthropic-messages` body: a bare `{role, content}` message, with
+/// no `info` (OpenCode 1) and no `type` (Pi, OpenCode 2).
+fn anthropic_body(value: &Value) -> bool {
+    value.get("info").is_none() && value.get("type").is_none() && value["role"].is_string()
+}
+
+/// An `anthropic-messages` body as a row. The body names no id, so the row takes `id`,
+/// the one the entry is indexed under (empty when the caller has none). Every message in
+/// a request was finished when it was sent; how a step ended isn't in the body, so no
+/// finish is claimed, and the host reports the run's end itself.
+fn anthropic_row(raw: Box<RawValue>, value: &Value, id: String) -> Row {
+    let blocks: Vec<Value> = match &value["content"] {
+        Value::Array(blocks) => blocks.clone(),
+        Value::String(text) => vec![json!({"type": "text", "text": text})],
+        _ => Vec::new(),
+    };
+    Row {
+        id,
+        role: value["role"].as_str().unwrap_or_default().to_owned(),
+        parent: None,
+        time: Value::Null,
+        finish: None,
+        error: None,
+        completed: true,
+        summary: false,
+        marker: false,
+        text: blocks
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str().map(str::to_owned))
+            .collect(),
+        tool_calls: blocks
+            .iter()
+            .filter(|block| block["type"] == "tool_use")
+            .filter_map(|block| block["id"].as_str().map(str::to_owned))
+            .collect(),
+        raw,
+    }
+}
+
+/// Stored entries as rows, each with the id it is indexed under. A body that names its
+/// own id is read as [`parse_rows`] reads it, so a stored body missing its id still shows
+/// as one; a body that names none (`EntryCodec::ids_from_index`) takes the index's id.
+pub(super) fn parse_indexed(entries: Vec<(String, Box<RawValue>)>) -> Vec<Row> {
+    entries
+        .into_iter()
+        .map(|(mid, raw)| {
+            let value: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
+            if anthropic_body(&value) {
+                anthropic_row(raw, &value, mid)
+            } else {
+                parse_rows(vec![raw]).pop().expect("one row per body")
             }
         })
         .collect()
@@ -952,8 +1012,11 @@ impl Runner {
         };
         let encode = |stored: &super::store::entries::Entry| -> Result<String, Refusal> {
             let index = stored.ordinal as usize;
-            let mut parsed = parse_rows(vec![RawValue::from_string(stored.raw.clone())
-                .map_err(|_| unreadable(index, "not_json"))?]);
+            let mut parsed = parse_indexed(vec![(
+                stored.mid.clone(),
+                RawValue::from_string(stored.raw.clone())
+                    .map_err(|_| unreadable(index, "not_json"))?,
+            )]);
             let row = parsed
                 .pop()
                 .ok_or_else(|| unreadable(index, "not_message"))?;
@@ -1410,6 +1473,7 @@ impl Runner {
             crate::opencode2::HARNESS => {
                 crate::runner::store::entry_codec::opencode2::model_role(base)
             }
+            crate::claude_code::HARNESS => base["role"].as_str(),
             _ => base["info"]["role"].as_str(),
         }
         .unwrap_or_default();
@@ -1426,13 +1490,15 @@ impl Runner {
             options,
         )?;
         // OpenCode 1 keeps a message's time under `info`, OpenCode 2 at the top level; a
-        // Pi entry's is the time Pi wrote it, from its own `timestamp`.
+        // Pi entry's is the time Pi wrote it, from its own `timestamp`. A Messages API
+        // message has none.
         let pi_time = (session.harness == "pi").then(|| {
             pi_entry_time(base).map_or(Value::Null, |created| json!({"created": created}))
         });
         let time = match session.harness.as_str() {
             "pi" => pi_time.as_ref().unwrap_or(&Value::Null),
             crate::opencode2::HARNESS => &base["time"],
+            crate::claude_code::HARNESS => &Value::Null,
             _ => &base["info"]["time"],
         };
         let completed_at = display_facts
@@ -1726,7 +1792,7 @@ impl Runner {
             .ok_or_else(|| Refusal::transient("a transcript entry cannot be read right now"))?;
         let raw = RawValue::from_string(stored.raw)
             .map_err(|_| Refusal::transient("invalid ingested history"))?;
-        parse_rows(vec![raw])
+        parse_indexed(vec![(stored.mid, raw)])
             .pop()
             .ok_or_else(|| Refusal::transient("invalid ingested history"))
     }

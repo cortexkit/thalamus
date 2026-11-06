@@ -31,6 +31,10 @@ pub(crate) struct NewEntry<'a> {
 pub(crate) struct FullSnapshot {
     pub cut: Option<super::window::WindowCut>,
     pub history: Vec<String>,
+    /// The id each `history` body is stored under, position for position, for a session
+    /// whose bodies name no id of their own (`EntryCodec::ids_from_index`). Empty for
+    /// every other session, whose ids come from the bodies.
+    pub mids: Vec<String>,
     pub written_at: Vec<u64>,
     pub entries: Vec<Entry>,
     pub lineage: String,
@@ -85,6 +89,7 @@ impl Tx<'_> {
         Ok(FullSnapshot {
             cut: self.window_cut(lineage)?,
             history: page.entries.iter().map(|e| e.raw.clone()).collect(),
+            mids: page.entries.iter().map(|e| e.mid.clone()).collect(),
             written_at: page.entries.iter().map(|e| e.written_at).collect(),
             entries: page.entries,
             lineage: lineage.into(),
@@ -161,13 +166,22 @@ impl Tx<'_> {
             .map(|entry| (entry.mid.as_str(), entry))
             .collect();
         let crash_edits = self.crash_edits()?;
+        let codec = super::entry_codec::for_session(session)?;
         for (position, raw) in snapshot.history.iter().enumerate().skip(start) {
             let value = stored_entry(raw).map_err(|problem| {
                 rusqlite::Error::InvalidParameterName(format!(
                     "unreadable entry at {position}: {problem}"
                 ))
             })?;
-            let decoded = super::entry_codec::for_session(session)?.decode(&value);
+            let decoded = if codec.ids_from_index() {
+                let mid = snapshot
+                    .mids
+                    .get(position)
+                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                super::entry_codec::decode_with_id(codec, &value, mid)
+            } else {
+                codec.decode(&value)
+            };
             let mid = decoded.mid.ok_or(rusqlite::Error::InvalidQuery)?;
             let run_id = attribution.get(position).and_then(Option::as_deref);
             let prior = prior_entries.get(mid).copied();

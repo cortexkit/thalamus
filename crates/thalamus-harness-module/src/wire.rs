@@ -371,11 +371,12 @@ pub fn open_ledger_for(
 /// Each applies its own migration chains to the store, so a start's chains are the
 /// ones this function and [`open_ledger`] apply together.
 /// What a start opens after the ledger: the runner, its session-event publisher, and the
-/// OpenCode 2 host when the configuration names one.
+/// OpenCode 2 and Claude Code hosts when the configuration names them.
 pub(crate) type OpenedRunner = (
     Arc<crate::runner::Runner>,
     Arc<crate::session_events::Publisher>,
     Option<Arc<crate::opencode2::Opencode2Host>>,
+    Option<Arc<crate::claude_code::host::ClaudeCodeHost>>,
 );
 
 pub(crate) fn open_runner(
@@ -407,6 +408,14 @@ pub(crate) fn open_runner(
         std::collections::BTreeMap::new();
     if let Some(host) = &opencode2 {
         hosts.insert(crate::opencode2::HARNESS.into(), host.clone());
+    }
+    // Claude Code sessions, when the configuration names the pinned Claude Code. Each
+    // session's process starts with its first delivery, once the gateway and the MCP
+    // server are wired in (`ClaudeCodeHost::set_gateway`, `set_tools`).
+    let claude_code = crate::claude_code::configured(root)?
+        .map(|config| crate::claude_code::host::ClaudeCodeHost::new(ledger.clone(), config, root));
+    if let Some(host) = &claude_code {
+        hosts.insert(crate::claude_code::HARNESS.into(), host.clone());
     }
     let runner = crate::runner::Runner::with_hosts(
         store.clone(),
@@ -440,7 +449,10 @@ pub(crate) fn open_runner(
         crate::MODULE_ID,
         root,
     )?;
-    Ok((runner, events, opencode2))
+    if let Some(host) = &claude_code {
+        host.attach_runner(&runner);
+    }
+    Ok((runner, events, opencode2, claude_code))
 }
 
 pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
@@ -631,7 +643,9 @@ async fn run_inner(
             // wrote one is absent from every backup. The write is best effort, so its
             // failure is reported on health and the module keeps serving.
             health.engram_catalog(crate::engram_catalog::write_at_start_in(&root));
-            let (runner, events, opencode2) = open_runner(
+            // The Claude Code host (when configured) is registered with the runner here;
+            // its gateway address and MCP server are wired in where those start.
+            let (runner, events, opencode2, _claude_code) = open_runner(
                 &store,
                 &ledger,
                 &root,

@@ -1193,12 +1193,15 @@ impl Runner {
         // Receipt reconciliation reads only the message named by an uncertain handoff.
         // A failed point read is not evidence that the handoff did not land.
         let mut point_read = false;
-        let live_rows = Some(parse_rows(
+        let live_rows = Some(super::read::parse_indexed(
             self.store
                 .snapshot_reading_bodies(session_ref, |tx| tx.newest_assistant(&session.lineage))?
                 .into_iter()
                 .map(|entry| {
-                    serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON")
+                    (
+                        entry.mid,
+                        serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON"),
+                    )
                 })
                 .collect(),
         ));
@@ -1911,10 +1914,11 @@ impl Runner {
                                 submitted_bodies.insert(run.run_id.clone(), body);
                             }
                         }
-                        let mut parsed = parse_rows(vec![serde_json::value::RawValue::from_string(
-                            entry.raw,
-                        )
-                        .expect("stored JSON")]);
+                        let mut parsed = super::read::parse_indexed(vec![(
+                            entry.mid,
+                            serde_json::value::RawValue::from_string(entry.raw)
+                                .expect("stored JSON"),
+                        )]);
                         if !super::read::rows_name_their_prompt(&session.harness) {
                             // A Pi entry links to the previous journal entry and an
                             // OpenCode 2 row to nothing, not to the user message they
@@ -2007,6 +2011,34 @@ impl Runner {
             changed_runs.insert(run.run_id.clone());
             session.last_activity = now;
             events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+        }
+        // How the host's own turn ended for each active run, from a host whose stored
+        // messages don't say how a step ended but which reports each turn's end itself
+        // (`Host::turn_ending`). Asked with every delivery the run's sends handed over.
+        let mut host_endings = BTreeMap::new();
+        for run in runs
+            .iter()
+            .filter(|r| r.lineage == session.lineage && r.state == "active")
+        {
+            let deliveries: Vec<DeliveryId> = sends
+                .iter()
+                .filter(|send| send.run_id == run.run_id && !send.delivery_id.is_empty())
+                .map(|send| DeliveryId(send.delivery_id.clone()))
+                .collect();
+            if deliveries.is_empty() {
+                continue;
+            }
+            let ending = self
+                .session_io_host(
+                    session_ref,
+                    guard,
+                    self.host_for(&session)?
+                        .turn_ending(&session.key, &host.id, &deliveries),
+                )
+                .await?;
+            if let Some(ending) = ending {
+                host_endings.insert(run.run_id.clone(), ending);
+            }
         }
         for run in runs
             .iter_mut()
@@ -2113,6 +2145,16 @@ impl Runner {
                                 "error".to_owned(),
                                 refusal_error.as_ref().map(|(_, error)| error.clone()),
                             ))
+                        }
+                        // The host reported how the run's turn ended.
+                        None if host_endings.contains_key(&run.run_id) => {
+                            Some(match &host_endings[&run.run_id] {
+                                host::TurnEnding::Completed => ("completed".to_owned(), None),
+                                host::TurnEnding::Interrupted => ("interrupted".to_owned(), None),
+                                host::TurnEnding::Failed(error) => {
+                                    ("error".to_owned(), Some(error.clone()))
+                                }
+                            })
                         }
                         None if recovering
                             && state == host::HostState::Idle
