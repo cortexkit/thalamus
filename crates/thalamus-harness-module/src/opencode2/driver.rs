@@ -16,12 +16,13 @@
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::runner::store::entry_codec::opencode2::model_role;
-use crate::runner::Runner;
+use crate::runner::{Runner, Undo, UndoWitness};
 use http_body_util::BodyExt;
 use schedule::{Activity, Failure, Note, Schedule};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
+use thalamus_harness_opencode::v2::Client;
 
 mod schedule;
 
@@ -285,6 +286,10 @@ impl Driver {
             .map_err(|error| stored(error.to_string()))?;
         let mut fresh = Vec::new();
         let mut survivor = None;
+        // What the server lists just older than the survivor: the rest of the page it was
+        // met on, and where the list goes on from there. An undo checks its cut on them.
+        let mut older: Vec<String> = Vec::new();
+        let mut older_next: Option<String> = None;
         let mut cursor: Option<String> = None;
         'pages: loop {
             let size = if cursor.is_none() { FIRST_PAGE } else { PAGE };
@@ -301,15 +306,21 @@ impl Driver {
                     .or_default()
                     .1 += rows.len() as u64;
             }
-            for row in rows {
-                let id = row["id"]
-                    .as_str()
+            let ids: Vec<Option<String>> = rows
+                .iter()
+                .map(|row| row["id"].as_str().map(str::to_owned))
+                .collect();
+            for (at, row) in rows.into_iter().enumerate() {
+                let id = ids[at]
+                    .as_deref()
                     .ok_or_else(|| stored("message without an id".into()))?;
                 if runner
                     .message_stored(&reference, id)
                     .map_err(|error| stored(error.to_string()))?
                 {
                     survivor = Some(id.to_owned());
+                    older = ids[at + 1..].iter().flatten().cloned().collect();
+                    older_next = cursors["next"].as_str().map(str::to_owned);
                     break 'pages;
                 }
                 fresh.push(row);
@@ -358,34 +369,33 @@ impl Driver {
                 .0 += 1;
         }
         let mut lineage = record.lineage;
-        // The runner keeps only the messages that survived the undo.
+        // The runner keeps only the messages that survived the undo: in place, cutting the
+        // removed ones from the end of its history line, when the server confirms they
+        // are exactly its newest entries; else by copying the survivors to a new line.
         if removed {
-            let survivors: Vec<Value> = match &survivor {
-                Some(id) => {
-                    let rows = self
-                        .host
-                        .finished_messages(native)
-                        .await
-                        .map_err(|error| Failure::Read(format!("{error:?}")))?;
-                    let through = rows
-                        .iter()
-                        .position(|row| row["id"].as_str() == Some(id.as_str()))
-                        .ok_or_else(|| Failure::Ingest {
-                            detail: "the surviving message is missing from the transcript".into(),
-                            at: Some(id.clone()),
-                        })?;
-                    rows.into_iter()
-                        .take(through + 1)
-                        .filter(|row| model_role(row).is_some())
-                        .collect()
-                }
-                None => Vec::new(),
+            let witness = ServerWitness {
+                client: &client,
+                native,
+                older,
+                older_next,
             };
-            tracing::info!(target: "opencode2", session = %native, survivors = survivors.len(), "messages the runner held were removed; keeping the survivors on a new history line");
-            runner
-                .keep_surviving_history(&reference, survivors)
+            let undo = runner
+                .undo_in_place(&reference, survivor.as_deref(), &witness)
                 .await
                 .map_err(|error| handing_failure(error.to_string(), survivor.clone()))?;
+            match undo {
+                Undo::Cut => {
+                    tracing::info!(target: "opencode2", session = %native, survivor = ?survivor,
+                        "messages the runner held were removed; cut them from the end of its history line");
+                }
+                // Another write changed the line while the cut was checked: the next pass
+                // looks again.
+                Undo::Retry => return Err(Failure::Busy("undo_line_changed".into())),
+                Undo::Copy(reason) => {
+                    self.keep_survivors(&runner, native, &reference, survivor.as_deref(), reason)
+                        .await?;
+                }
+            }
             lineage = runner
                 .session(&reference)
                 .map_err(|refusal| stored(format!("{refusal:?}")))?
@@ -415,6 +425,91 @@ impl Driver {
             Ok(false) => Activity::Idle,
             Err(_) => Activity::Unknown,
         })
+    }
+
+    /// Keep an undo's survivors by copying them to a new history line: the whole
+    /// session is read from the server, and every message up to `survivor` is handed to
+    /// [`Runner::keep_surviving_history`]. The undo couldn't be applied in place, for
+    /// `reason`.
+    async fn keep_survivors(
+        &self,
+        runner: &Arc<Runner>,
+        native: &str,
+        reference: &str,
+        survivor: Option<&str>,
+        reason: &str,
+    ) -> Result<(), Failure> {
+        let survivors: Vec<Value> = match survivor {
+            Some(id) => {
+                let rows = self
+                    .host
+                    .finished_messages(native)
+                    .await
+                    .map_err(|error| Failure::Read(format!("{error:?}")))?;
+                let through = rows
+                    .iter()
+                    .position(|row| row["id"].as_str() == Some(id))
+                    .ok_or_else(|| Failure::Ingest {
+                        detail: "the surviving message is missing from the transcript".into(),
+                        at: Some(id.to_owned()),
+                    })?;
+                rows.into_iter()
+                    .take(through + 1)
+                    .filter(|row| model_role(row).is_some())
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        tracing::info!(target: "opencode2", session = %native, survivors = survivors.len(), reason,
+            "messages the runner held were removed; keeping the survivors on a new history line");
+        runner
+            .keep_surviving_history(reference, survivors)
+            .await
+            .map_err(|error| handing_failure(error.to_string(), survivor.map(str::to_owned)))
+    }
+}
+
+/// The server's answers to an undo's checks of its cut ([`UndoWitness`]).
+struct ServerWitness<'a> {
+    client: &'a Client,
+    native: &'a str,
+    /// The ids the pass's last page listed after the survivor, that is, older than it.
+    older: Vec<String>,
+    /// The cursor that goes on from that page, unless it was the list's last.
+    older_next: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl UndoWitness for ServerWitness<'_> {
+    async fn holds(&self, mid: &str) -> Result<bool, String> {
+        Ok(self
+            .client
+            .message(self.native, mid)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some())
+    }
+
+    /// The rest of the survivor's page, topped up with the next page when it holds less
+    /// than a page.
+    async fn listed_older(&self) -> Result<(Vec<String>, bool), String> {
+        let mut ids = self.older.clone();
+        let Some(next) = self.older_next.as_deref() else {
+            return Ok((ids, true));
+        };
+        if ids.len() >= PAGE as usize {
+            return Ok((ids, false));
+        }
+        let (rows, cursors) = self
+            .client
+            .messages(self.native, "desc", Some(next), PAGE)
+            .await
+            .map_err(|error| error.to_string())?;
+        ids.extend(
+            rows.iter()
+                .filter_map(|row| row["id"].as_str().map(str::to_owned)),
+        );
+        Ok((ids, cursors["next"].as_str().is_none()))
     }
 }
 

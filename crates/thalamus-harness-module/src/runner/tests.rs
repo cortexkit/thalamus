@@ -58,6 +58,8 @@ mod subscribe;
 mod tool_gate;
 #[path = "tests_tool_result.rs"]
 mod tool_result_sends;
+#[path = "tests_undo.rs"]
+mod undo;
 #[path = "tests_030.rs"]
 mod upgrade;
 #[path = "tests_usage.rs"]

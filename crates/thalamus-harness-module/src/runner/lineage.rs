@@ -511,6 +511,186 @@ impl Runner {
     }
 }
 
+/// What the host's server says about an undo's candidate cut: the driver answers from the
+/// server's API, a test from its fixture. See [`Runner::undo_in_place`].
+#[async_trait::async_trait]
+pub(crate) trait UndoWitness: Send + Sync {
+    /// Whether the server still holds message `mid`.
+    async fn holds(&self, mid: &str) -> Result<bool, String>;
+    /// The ids the server lists right after the survivor in its newest-first order, that
+    /// is, the messages just older than it: about one page of them. The flag is `true`
+    /// when they run to the session's first message.
+    async fn listed_older(&self) -> Result<(Vec<String>, bool), String>;
+}
+
+/// How [`Runner::undo_in_place`] dealt with an undo.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Undo {
+    /// The removed entries were cut from the end of the session's history line.
+    Cut,
+    /// The line changed while the cut was being checked: a later pass tries again.
+    Retry,
+    /// The cut isn't a clean cut of the line's newest entries, or can't be made in place,
+    /// for the reason named: the survivors are kept by copying them to a new line
+    /// ([`Runner::keep_surviving_history`]).
+    Copy(&'static str),
+}
+
+impl Runner {
+    /// The host removed the session's newest messages (a person undid turns), and
+    /// `survivor` is the first message the runner stored that a walk of the host's
+    /// messages, newest first, met (`None` when the walk met none). When the runner's
+    /// entries after the kept ones are exactly the ones removed, they are cut from the end
+    /// of the session's current history line, with everything stored only about them, and
+    /// the history version rises in place (`store::truncate`). The work is proportional to
+    /// what was removed.
+    ///
+    /// The runner can store messages in another order than the host lists them (a prompt
+    /// delivered while its reply was being written), so the survivor alone doesn't say
+    /// where the removal starts. The cut keeps every entry up to the highest-numbered
+    /// stored message among the survivor and the host's messages just older than it (about
+    /// a page of them, from `witness`), and is then checked against the host: every host
+    /// message the runner numbered after the cut must be gone from the host and the
+    /// survivor still there, and every host message the runner numbered from the lowest
+    /// of those stored messages up to the cut (from the first, when the host's page runs
+    /// to the session's start) must be among them. Anything else is [`Undo::Copy`].
+    pub(crate) async fn undo_in_place(
+        &self,
+        session_ref: &str,
+        survivor: Option<&str>,
+        witness: &dyn UndoWitness,
+    ) -> Result<Undo, &'static str> {
+        let session = self
+            .session(session_ref)
+            .map_err(unreadable!())?
+            .ok_or("session_missing")?;
+        let lineage = session.lineage;
+        let unchecked = |_| "undo_check_unreadable";
+        let plan = match survivor {
+            Some(survivor) => {
+                let (listed, complete) = witness.listed_older().await.map_err(unchecked)?;
+                self.store
+                    .snapshot(session_ref, |tx| {
+                        plan_cut(tx, &lineage, survivor, &listed, complete)
+                    })
+                    .map_err(unreadable!())?
+            }
+            // The walk read the host's whole list and met no message the runner stored:
+            // every entry is gone, which the walk already checked one by one.
+            None => self
+                .store
+                .snapshot(session_ref, |tx| {
+                    let catalog = tx.entry_catalog(&lineage)?;
+                    let keep_end = catalog.first_ordinal;
+                    if keep_end >= catalog.end {
+                        return Ok(Err("nothing_removed"));
+                    }
+                    if let Some(reason) = tx.line_cut_unfit(&lineage, keep_end)? {
+                        return Ok(Err(reason));
+                    }
+                    let cut = store::truncate::LineCut {
+                        lineage: lineage.clone(),
+                        end: catalog.end,
+                        keep_end,
+                    };
+                    Ok(Ok((cut, Vec::new())))
+                })
+                .map_err(unreadable!())?,
+        };
+        let (cut, above) = match plan {
+            Ok(plan) => plan,
+            Err(reason) => return Ok(Undo::Copy(reason)),
+        };
+        if let Some(survivor) = survivor {
+            for entry in above.iter().filter(|entry| entry.host) {
+                if witness.holds(&entry.mid).await.map_err(unchecked)? {
+                    return Ok(Undo::Copy("kept_message_after_cut"));
+                }
+            }
+            // The host has changed again since the walk: the next pass looks again.
+            if !witness.holds(survivor).await.map_err(unchecked)? {
+                return Ok(Undo::Retry);
+            }
+        }
+        let mut guard = Some(self.bridge_lock(session_ref).await?);
+        let now = self.now();
+        let outcome = self
+            .store
+            .write(session_ref, |tx| tx.truncate_line(&cut, now))
+            .map_err(unreadable!())?;
+        match outcome {
+            store::truncate::CutOutcome::Cut(_) => {}
+            store::truncate::CutOutcome::Moved => return Ok(Undo::Retry),
+            store::truncate::CutOutcome::Unfit(reason) => return Ok(Undo::Copy(reason)),
+        }
+        self.observe_locked(session_ref, &mut guard).await;
+        self.store.window_changed(session_ref);
+        Ok(Undo::Cut)
+    }
+}
+
+/// The cut [`Runner::undo_in_place`] makes of `lineage` for `survivor`, and the entries
+/// it removes, or why it can't make one. `listed` are the ids the host lists just older
+/// than the survivor, and `complete` says whether they run to the session's start.
+fn plan_cut(
+    tx: &store::Tx<'_>,
+    lineage: &str,
+    survivor: &str,
+    listed: &[String],
+    complete: bool,
+) -> rusqlite::Result<Result<(store::truncate::LineCut, Vec<store::truncate::LineEntry>), &'static str>>
+{
+    let catalog = tx.entry_catalog(lineage)?;
+    let Some(at) = tx.line_ordinal(lineage, survivor)? else {
+        return Ok(Err("survivor_not_on_line"));
+    };
+    let (mut top, mut lowest, mut stored) = (at, at, 1usize);
+    for mid in listed {
+        if let Some(ordinal) = tx.line_ordinal(lineage, mid)? {
+            top = top.max(ordinal);
+            lowest = lowest.min(ordinal);
+            stored += 1;
+        }
+    }
+    let keep_end = top + 1;
+    if keep_end >= catalog.end {
+        return Ok(Err("nothing_removed"));
+    }
+    if let Some(reason) = tx.line_cut_unfit(lineage, keep_end)? {
+        return Ok(Err(reason));
+    }
+    // Messages the runner and the host order differently sit close together, so the page
+    // just older than the survivor holds every one the cut could split off. A page that
+    // holds no stored message says nothing about them.
+    let from = match (complete, stored) {
+        (true, _) => catalog.first_ordinal,
+        (false, 1) => return Ok(Err("no_stored_message_listed_before_survivor")),
+        (false, _) => lowest,
+    };
+    let kept: std::collections::BTreeSet<&str> = listed
+        .iter()
+        .map(String::as_str)
+        .chain([survivor])
+        .collect();
+    // A host entry numbered in that range but not listed was removed, though the cut
+    // keeps it. More of them than were listed means at least one wasn't.
+    let numbered = tx.host_entries_between(lineage, from, keep_end, kept.len() + 1)?;
+    if numbered.len() > kept.len()
+        || numbered
+            .iter()
+            .any(|entry| !kept.contains(entry.mid.as_str()))
+    {
+        return Ok(Err("stored_message_missing_before_cut"));
+    }
+    let above = tx.line_entries_from(lineage, keep_end)?;
+    let cut = store::truncate::LineCut {
+        lineage: lineage.to_owned(),
+        end: catalog.end,
+        keep_end,
+    };
+    Ok(Ok((cut, above)))
+}
+
 /// The messages that survived a host's rewrite of a session's history: the rows the host
 /// still holds, or the session's first so many entries as the runner holds them.
 enum Survivors {
