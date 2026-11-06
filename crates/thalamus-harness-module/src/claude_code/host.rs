@@ -851,6 +851,7 @@ impl Host for ClaudeCodeHost {
         key: &str,
         session: &SessionId,
         deliveries: &[DeliveryId],
+        _latest_user: Option<&str>,
     ) -> Option<TurnEnding> {
         let found = self.matching(key, session)?;
         let state = found.state.lock().unwrap_or_else(|p| p.into_inner());

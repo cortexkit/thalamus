@@ -440,6 +440,15 @@ impl Driver {
             .first()
             .and_then(|row| row["id"].as_str())
             .map(str::to_owned);
+        // OpenCode records a turn it failed itself (a plugin refused the turn's model
+        // request, say) only on the `idle` row that ends the turn, which the runner never
+        // stores; the host keeps how each turn read here ended, to answer how a run's turn
+        // ended (`Host::turn_ending`). Noted before the rows are handed over, while
+        // `survivor` still ends the turn of the stored messages, and only when the rows
+        // read changed since the last pass handed them over.
+        if !unchanged {
+            self.note_turn_ends(&runner, native, &reference, survivor.as_deref(), &fresh);
+        }
         let host = self.host.clone();
         ingest(&runner, &reference, &lineage, fresh, |id, mid| {
             host.land(id, mid)
@@ -459,6 +468,49 @@ impl Driver {
             Ok(false) => Activity::Idle,
             Err(_) => Activity::Unknown,
         })
+    }
+
+    /// Keep in the host how each turn among `fresh` ended ([`turn_ends`]), each named by
+    /// the ids the runner may read as its run's newest prompt. The turn the stored messages
+    /// end in is named by its run's newest prompt, read from the runner's store through
+    /// `survivor`: a read made only when that turn failed, or when the host keeps a failed
+    /// turn of this session that it may have gone on from.
+    fn note_turn_ends(
+        &self,
+        runner: &Runner,
+        native: &str,
+        reference: &str,
+        survivor: Option<&str>,
+        fresh: &[Value],
+    ) {
+        let mut ends = Vec::new();
+        for end in turn_ends(fresh) {
+            let mut prompts = end.switches;
+            match end.prompt {
+                Some(prompt) => prompts.push(prompt),
+                None => {
+                    if end.failed.is_none() && !self.host.keeps_failed_turns(native) {
+                        continue;
+                    }
+                    let Some(survivor) = survivor else {
+                        continue;
+                    };
+                    match runner.turn_prompt(reference, survivor) {
+                        Ok(Some(prompt)) => prompts.push(prompt),
+                        Ok(None) => continue,
+                        Err(error) => {
+                            tracing::warn!(target: "opencode2", session = %native, %error,
+                                "the prompt of the turn a pass read the end of can't be read; the run ends as its stored messages say");
+                            continue;
+                        }
+                    }
+                }
+            }
+            ends.push((prompts, end.failed));
+        }
+        if !ends.is_empty() {
+            self.host.turns_ended(native, ends);
+        }
     }
 
     /// The messages OpenCode rewrote since `native`'s last pass, each as the server serves
@@ -588,6 +640,64 @@ fn handing_failure(detail: String, at: Option<String>) -> Failure {
     } else {
         Failure::Ingest { detail, at }
     }
+}
+
+/// How one turn ended, as far as the rows a pass read show ([`turn_ends`]).
+#[derive(Debug, PartialEq)]
+pub(crate) struct TurnEnd {
+    /// The row that opened the turn; `None` for the turn the runner's stored messages end
+    /// in, which the rows read go on with.
+    pub prompt: Option<String>,
+    /// The model and folder switch rows written during the turn. The runner stores them
+    /// in the user role, so one of them may be what it reads as the run's newest prompt.
+    pub switches: Vec<String>,
+    /// The error on the failed `idle` row that is the turn's last word, when it is one.
+    pub failed: Option<Value>,
+}
+
+/// How each turn that `fresh` reaches into ended, `fresh` being a session's rows after the
+/// newest one the runner stores, oldest first. A turn runs from the row that opens it (a
+/// prompt, or any other row the model sees in the user role) to the next such row. Its
+/// last word is its newest row other than a model, agent or folder switch: a failed
+/// `idle` row there is a turn OpenCode failed itself, which it records nowhere else. Any
+/// other last word (a reply, a step still being written, the `idle` row of a turn that
+/// succeeded) is a turn that didn't fail that way, or went on after failing. A turn with
+/// no row past its prompt in `fresh` says nothing either way and isn't listed.
+pub(crate) fn turn_ends(fresh: &[Value]) -> Vec<TurnEnd> {
+    let mut ends = Vec::new();
+    let mut turn = TurnEnd {
+        prompt: None,
+        switches: Vec::new(),
+        failed: None,
+    };
+    let mut said = false;
+    for row in fresh {
+        let id = row["id"].as_str().map(str::to_owned);
+        match row["type"].as_str() {
+            Some("model-switched" | "location-switched") => turn.switches.extend(id),
+            Some("agent-switched") => {}
+            _ if model_role(row) == Some("user") => {
+                let next = TurnEnd {
+                    prompt: id,
+                    switches: Vec::new(),
+                    failed: None,
+                };
+                let ended = std::mem::replace(&mut turn, next);
+                if std::mem::take(&mut said) {
+                    ends.push(ended);
+                }
+            }
+            _ => {
+                said = true;
+                turn.failed = (row["type"] == "idle" && row["outcome"] == "failed")
+                    .then(|| row["error"].clone());
+            }
+        }
+    }
+    if said {
+        ends.push(turn);
+    }
+    ends
 }
 
 /// End `reference`'s running turn as one whose transcript the runner can't read: its
@@ -1466,6 +1576,60 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// A failed `idle` row is the failure of the turn it is the last word of, as OpenCode
+    /// 2.2.3 writes it: the turn of the stored messages when no prompt read comes before
+    /// it, else the prompt's. Switch rows neither open a turn nor are its last word, but
+    /// name it too; a turn that goes on after the failed row, or ends with any other row,
+    /// is no failure; a prompt with nothing after it yet says nothing.
+    #[test]
+    fn a_failed_idle_row_is_the_failure_of_the_turn_it_ends() {
+        let error = json!({"type": "unknown", "message": "Cannot send this request"});
+        let row = |id: &str, kind: &str| json!({"id": id, "type": kind, "time": {"created": 1}});
+        let failed = json!({"id": "msg_idle", "type": "idle", "outcome": "failed",
+            "error": error, "time": {"created": 2}});
+        let succeeded = json!({"id": "msg_done", "type": "idle", "outcome": "succeeded"});
+        let end = |prompt: Option<&str>, switches: &[&str], failed: Option<&Value>| TurnEnd {
+            prompt: prompt.map(str::to_owned),
+            switches: switches.iter().map(|id| (*id).to_owned()).collect(),
+            failed: failed.cloned(),
+        };
+        // As read when a queued prompt starts right after the failure: the failed row ends
+        // the stored messages' turn, and the next turn is answered and succeeds.
+        let fresh = [
+            failed.clone(),
+            row("msg_model", "model-switched"),
+            row("msg_agent", "agent-switched"),
+            row("msg_next", "user"),
+            row("msg_answer", "assistant"),
+            succeeded.clone(),
+        ];
+        assert_eq!(
+            turn_ends(&fresh),
+            vec![
+                end(None, &["msg_model"], Some(&error)),
+                end(Some("msg_next"), &[], None)
+            ]
+        );
+        // A turn read from its prompt on, failed after a step, with a switch inside it.
+        let fresh = [
+            row("msg_prompt", "user"),
+            row("msg_step", "assistant"),
+            row("msg_place", "location-switched"),
+            failed.clone(),
+        ];
+        assert_eq!(
+            turn_ends(&fresh),
+            vec![end(Some("msg_prompt"), &["msg_place"], Some(&error))]
+        );
+        // The turn went on after its failed row: no failure.
+        let fresh = [failed.clone(), row("msg_more", "assistant")];
+        assert_eq!(turn_ends(&fresh), vec![end(None, &[], None)]);
+        // A prompt with nothing after it yet: its turn says nothing, and the stored
+        // messages' turn has no row here at all.
+        assert_eq!(turn_ends(&[row("msg_new", "user")]), Vec::new());
+        assert_eq!(turn_ends(&[]), Vec::new());
     }
 
     /// A stream body fed by the test: each string sent is one frame, and the stream ends

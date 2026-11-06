@@ -2197,8 +2197,12 @@ impl Runner {
                 .session_io(
                     session_ref,
                     guard,
-                    self.host_for(&session)?
-                        .turn_ending(&session.key, &host.id, &deliveries),
+                    self.host_for(&session)?.turn_ending(
+                        &session.key,
+                        &host.id,
+                        &deliveries,
+                        latest_users.get(&run.run_id).map(String::as_str),
+                    ),
                 )
                 .await?;
             if let Some(ending) = ending {
@@ -2274,7 +2278,13 @@ impl Runner {
                         Some(found) if state == host::HostState::Idle || later_started => {
                             Some(found)
                         }
-                        None if later_started && !unreadable => {
+                        // A later run's start says only that this run's turn is over, not
+                        // how it ended: a turn the host reports it failed ends with its
+                        // error below, not `interrupted` as if the host had gone away.
+                        None if later_started
+                            && !unreadable
+                            && !host_endings.contains_key(&run.run_id) =>
+                        {
                             Some(("interrupted".to_owned(), None))
                         }
                         // The run's last allowed step asked for no tool call, but OpenCode
@@ -2304,9 +2314,15 @@ impl Runner {
                                     .map(|(_, error)| super::read::host_error(error)),
                             ))
                         }
-                        // The shim refused the model step and the host went idle without
-                        // an answer: the run ends with the refusal, by code.
-                        None if state == host::HostState::Idle
+                        // The shim refused the model step and the host went idle, or
+                        // reported that the turn failed, without an answer: the run ends
+                        // with the refusal, by code, rather than with the host's report of
+                        // the failure the refusal caused.
+                        None if (state == host::HostState::Idle
+                            || matches!(
+                                host_endings.get(&run.run_id),
+                                Some(host::TurnEnding::Failed(_))
+                            ))
                             && refusal_error
                                 .as_ref()
                                 .is_some_and(|(run_id, _)| *run_id == run.run_id) =>
@@ -2317,7 +2333,9 @@ impl Runner {
                                 refusal_error.as_ref().map(|(_, error)| error.clone()),
                             ))
                         }
-                        // The host reported how the run's turn ended.
+                        // The host reported how the run's turn ended: that wins over a
+                        // later run's start (above) and the idle backstop (below), which
+                        // only infer that the turn is over.
                         None if host_endings.contains_key(&run.run_id) => {
                             Some(match &host_endings[&run.run_id] {
                                 host::TurnEnding::Completed => ("completed".to_owned(), None),

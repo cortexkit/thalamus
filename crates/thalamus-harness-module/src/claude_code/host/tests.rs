@@ -145,7 +145,7 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
     let ending = |ids: Vec<DeliveryId>| {
         let host = host.clone();
         let handle = handle.clone();
-        async move { host.turn_ending("key", &handle, &ids).await }
+        async move { host.turn_ending("key", &handle, &ids, None).await }
     };
     assert_eq!(ending(vec![prompt_id.clone()]).await, None);
     apply(
@@ -184,7 +184,7 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
     assert_eq!(ending(vec![unknown]).await, None);
     // Another session's handle is not this one's.
     assert_eq!(
-        host.turn_ending("key", &SessionId("other".into()), &[prompt_id])
+        host.turn_ending("key", &SessionId("other".into()), &[prompt_id], None)
             .await,
         None
     );
