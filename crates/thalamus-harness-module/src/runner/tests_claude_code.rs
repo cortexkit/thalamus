@@ -647,7 +647,8 @@ fn reported_run_state(runner: &Arc<Runner>, reference: &str, run: &str) -> Optio
 /// A turn the host reports it failed ends its run `error` with the host's error. That
 /// holds when the next run's prompt already started, the host busy again (a later run's
 /// start only says the turn is over, not how), and when the idle backstop is due in the
-/// same pass. A run its caller cancelled still ends `cancelled`.
+/// same pass. A run its caller cancelled still ends `cancelled`, and one whose model step
+/// the runner refused ends with that refusal.
 #[tokio::test]
 async fn a_failed_turn_the_host_reports_beats_a_later_start_and_the_idle_backstop() {
     let dir = tempfile::tempdir().unwrap();
@@ -777,4 +778,19 @@ async fn a_failed_turn_the_host_reports_beats_a_later_start_and_the_idle_backsto
     assert_eq!(call("run.cancel", json!({"run_id": third})).await, "ack");
     let status = call("run.status", json!({"run_id": third})).await;
     assert_eq!(status["state"], "cancelled", "{status}");
+
+    // A run whose model step the runner refused ends with that refusal, by code, though
+    // the host reports the failed turn the refusal caused and is busy again.
+    let fourth = send("fourth").await;
+    start_reported_turn(&runner, &reporting, &reference, 3, "m-4", &fourth).await;
+    reporting
+        .by_prompt
+        .lock()
+        .unwrap()
+        .insert("m-4".into(), failed("the refused turn failed"));
+    runner.refuse_step(&reference, "a_test_refusal");
+    runner.observe(&reference).await;
+    let status = call("run.status", json!({"run_id": fourth})).await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["provider_code"], "step_refused", "{status}");
 }
