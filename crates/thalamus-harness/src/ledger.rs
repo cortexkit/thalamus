@@ -324,6 +324,51 @@ impl From<LedgerRefusal> for LedgerError {
 }
 type Result<T> = std::result::Result<T, LedgerError>;
 
+/// Reads of delivery receipts that need neither a hold on the [`Ledger`] nor the store's
+/// writer ([`Ledger::receipts`]). Each runs on one of the store's pooled read
+/// connections and sees every receipt change committed before it began. A caller that
+/// must act on a receipt without another change landing in between holds the ledger and
+/// reads it there.
+#[derive(Clone)]
+pub struct Receipts {
+    store: Arc<SqliteStore>,
+}
+
+impl Receipts {
+    /// The receipt of delivery `id`, as [`Ledger::record`] reads it.
+    pub fn record(&self, id: &DeliveryId) -> Result<Option<Receipt>> {
+        receipt_record(&self.store, id)
+    }
+}
+
+fn read_committed<T>(
+    store: &SqliteStore,
+    operation: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    store.with_read(|connection| Ok(operation(connection)))?
+}
+
+/// The receipt of delivery `id`, or `None` when there is none or its session is being
+/// moved to another holder.
+fn receipt_record(store: &SqliteStore, id: &DeliveryId) -> Result<Option<Receipt>> {
+    read_committed(store, |connection| {
+        let receipt = load_receipt(connection, id)?;
+        match receipt {
+            Some(ref receipt)
+                if matches!(
+                    crate::agent_data::writable(connection, &receipt.request.session),
+                    Err(LedgerError::Refused(LedgerRefusal::SessionMoving {
+                        holder: Some(_)
+                    }))
+                ) =>
+            {
+                Ok(None)
+            }
+            _ => Ok(receipt),
+        }
+    })
+}
+
 /// Every mutation uses an immediate transaction. File selection, lease ownership, and
 /// per-session host locks belong to the caller.
 pub struct Ledger {
@@ -467,9 +512,19 @@ impl Ledger {
         }
     }
 
+    /// A read of committed ledger state on one of the store's pooled read connections, so
+    /// it neither waits behind the store's single writer nor holds it up. Every ledger
+    /// write commits before it returns, so a read sees every one made before it began.
     pub(crate) fn read<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.store
-            .with_conn(|connection| Ok(operation(connection)))?
+        read_committed(&self.store, operation)
+    }
+
+    /// A handle that reads delivery receipts without this ledger: it needs neither the
+    /// caller's exclusive hold on the ledger nor the store's writer.
+    pub fn receipts(&self) -> Receipts {
+        Receipts {
+            store: self.store.clone(),
+        }
     }
 
     pub(crate) fn fenced<T>(
@@ -493,22 +548,7 @@ impl Ledger {
     }
 
     pub fn record(&self, id: &DeliveryId) -> Result<Option<Receipt>> {
-        self.read(|connection| {
-            let receipt = load_receipt(connection, id)?;
-            match receipt {
-                Some(ref receipt)
-                    if matches!(
-                        crate::agent_data::writable(connection, &receipt.request.session),
-                        Err(LedgerError::Refused(LedgerRefusal::SessionMoving {
-                            holder: Some(_)
-                        }))
-                    ) =>
-                {
-                    Ok(None)
-                }
-                _ => Ok(receipt),
-            }
-        })
+        receipt_record(&self.store, id)
     }
 
     pub fn accept(&mut self, request: DeliveryRequest, now: Timestamp) -> Result<Admission> {

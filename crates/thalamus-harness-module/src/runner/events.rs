@@ -971,6 +971,33 @@ impl Runner {
         Ok(())
     }
 
+    /// Whether the lineage's newest reply asked for tool results the host hasn't sent yet
+    /// ([`super::tool_result::due`]). The reply is read from the harness with no store
+    /// connection held, and kept for the next read of it. `None` when the harness can't
+    /// serve it right now: unreachable, or holding a changed copy.
+    async fn newest_reply_due(&self, session_ref: &str, lineage: &str) -> Option<bool> {
+        let newest = self
+            .store
+            .entry_later(session_ref, true, |tx| tx.newest_assistant_index(lineage))
+            .await;
+        match newest {
+            Ok(newest) => Some(super::tool_result::due(&super::read::parse_indexed(
+                newest
+                    .into_iter()
+                    .map(|entry| {
+                        let raw = serde_json::value::RawValue::from_string(entry.raw)
+                            .expect("stored JSON");
+                        (entry.mid, raw)
+                    })
+                    .collect(),
+            ))),
+            Err(error) => {
+                tracing::warn!(target: "runner", session = %session_ref, %error, "the newest reply can't be read from the harness; a send whose delivery depends on it waits");
+                None
+            }
+        }
+    }
+
     /// Answers the host state the observation found, or `Unknown` when it has no usable
     /// one: it did not ask the host, or the host's state could not be read.
     async fn observe_inner(
@@ -1110,11 +1137,7 @@ impl Runner {
             sends.sort_by_key(|send| send.ordered.is_none());
         }
         for send in &sends {
-            let ids = self
-                .ledger
-                .lock()
-                .map_err(|_| "ledger mutex poisoned")?
-                .record(&DeliveryId(send.delivery_id.clone()))?
+            let ids = self.receipts.record(&DeliveryId(send.delivery_id.clone()))?
                 .and_then(|receipt| receipt.host_metadata);
             if let Some(ids) = ids {
                 self.store.write(session_ref, |tx| {
@@ -1193,18 +1216,10 @@ impl Runner {
         // Receipt reconciliation reads only the message named by an uncertain handoff.
         // A failed point read is not evidence that the handoff did not land.
         let mut point_read = false;
-        let live_rows = Some(super::read::parse_indexed(
-            self.store
-                .snapshot_reading_bodies(session_ref, |tx| tx.newest_assistant(&session.lineage))?
-                .into_iter()
-                .map(|entry| {
-                    (
-                        entry.mid,
-                        serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON"),
-                    )
-                })
-                .collect(),
-        ));
+        // Whether the lineage's newest reply asked for tool results not sent yet: read
+        // from the harness only once a send's delivery choice needs it, and at most once
+        // a pass. `Some(None)` when the harness couldn't serve that reply.
+        let mut newest_reply_due: Option<Option<bool>> = None;
         for (index, send) in sends.iter_mut().enumerate() {
             if send.lineage != session.lineage || send.state != SendState::Accepted {
                 continue;
@@ -1240,9 +1255,22 @@ impl Runner {
                 {
                     continue;
                 }
-                let tool_due = busy
-                    && !ordered.tool_result_passed
-                    && (live_rows.as_deref().is_some_and(super::tool_result::due) || open_tools);
+                let tool_due = if !busy || ordered.tool_result_passed {
+                    false
+                } else if open_tools {
+                    true
+                } else {
+                    if newest_reply_due.is_none() {
+                        newest_reply_due =
+                            Some(self.newest_reply_due(session_ref, &session.lineage).await);
+                    }
+                    match newest_reply_due.flatten() {
+                        Some(due) => due,
+                        // Whether a tool result is due is unknown until the harness serves
+                        // the reply again, so the send's delivery isn't chosen yet.
+                        None => continue,
+                    }
+                };
                 let Some(mode) =
                     super::delivery::choose(ordered, busy, tool_due, self.mode, &session.harness)
                 else {
@@ -1330,11 +1358,7 @@ impl Runner {
             // land now: it expires if it carries an expiry, and otherwise returns to the
             // queue for a later run. While the host's state is unknown it waits.
             if send.delivery == "steer" && send.ordered.is_some() {
-                let receipt = self
-                    .ledger
-                    .lock()
-                    .map_err(|_| "ledger mutex poisoned")?
-                    .record(&DeliveryId(send.delivery_id.clone()))?;
+                let receipt = self.receipts.record(&DeliveryId(send.delivery_id.clone()))?;
                 if receipt
                     .as_ref()
                     .is_none_or(|receipt| receipt.state == ReceiptState::Accepted)
@@ -1424,7 +1448,7 @@ impl Runner {
             {
                 let pending: Vec<SendRecord> =
                     self.store.read(session_ref, |tx| tx.live_sends())?;
-                let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+                let ledger = &self.receipts;
                 let waiting = pending
                     .iter()
                     .filter(|pending| {
@@ -1467,11 +1491,7 @@ impl Runner {
                     continue;
                 }
             }
-            let receipt = self
-                .ledger
-                .lock()
-                .map_err(|_| "ledger mutex poisoned")?
-                .record(&DeliveryId(send.delivery_id.clone()))?;
+            let receipt = self.receipts.record(&DeliveryId(send.delivery_id.clone()))?;
             let receipt = match receipt {
                 Some(receipt) => receipt,
                 None => {
@@ -1491,11 +1511,7 @@ impl Runner {
                             )
                             .await?;
                     }
-                    match self
-                        .ledger
-                        .lock()
-                        .map_err(|_| "ledger mutex poisoned")?
-                        .record(&DeliveryId(send.delivery_id.clone()))?
+                    match self.receipts.record(&DeliveryId(send.delivery_id.clone()))?
                     {
                         Some(receipt) => receipt,
                         None => {
@@ -1539,11 +1555,7 @@ impl Runner {
                     )
                     .await?;
             }
-            let mut receipt = self
-                .ledger
-                .lock()
-                .map_err(|_| "ledger mutex poisoned")?
-                .record(&DeliveryId(send.delivery_id.clone()))?
+            let mut receipt = self.receipts.record(&DeliveryId(send.delivery_id.clone()))?
                 .unwrap_or(receipt);
             if let Some(ids) = &receipt.host_metadata {
                 let delivery =
@@ -1589,16 +1601,22 @@ impl Runner {
                 let mut evidence = None;
                 let mut absent = false;
                 if let Some(ids) = &receipt.host_metadata {
-                    evidence = self
+                    // The stored copy, if the runner took the message in; its body is read
+                    // from the harness with no store connection held. A copy the harness
+                    // can't serve right now leaves the handoff unresolved for this pass:
+                    // the message was stored, so the host isn't asked whether it exists.
+                    let stored = self
                         .store
-                        .snapshot_reading_bodies(session_ref, |tx| {
-                            tx.entry_by_mid(&session.lineage, &ids.message_id.0)
-                        })?
-                        .map(|entry| {
-                            serde_json::value::RawValue::from_string(entry.raw)
-                                .expect("stored JSON")
-                        });
-                    if evidence.is_none() && !point_read {
+                        .entry_later(session_ref, false, |tx| {
+                            tx.entry_index_by_mid(&session.lineage, &ids.message_id.0)
+                        })
+                        .await
+                        .inspect_err(|error| tracing::warn!(target: "runner", session = %session_ref, mid = %ids.message_id.0, %error, "a handed message's stored copy can't be read from the harness; its handoff stays unresolved"));
+                    let unreadable = stored.is_err();
+                    evidence = stored.ok().flatten().map(|entry| {
+                        serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON")
+                    });
+                    if evidence.is_none() && !point_read && !unreadable {
                         point_read = true;
                         if let Ok(row) = self
                             .session_io(
@@ -1886,10 +1904,14 @@ impl Runner {
             request.mode == cortexkit_role_llm_runner::structured_output::Mode::SubmitTool
         });
         let mut submitted_bodies: BTreeMap<String, Value> = BTreeMap::new();
-        let (rows, attribution, completed_steps, starts, latest_users) =
-            self.store.snapshot_reading_bodies(session_ref, |tx| {
-                let mut rows = Vec::new();
-                let mut attribution = Vec::new();
+        // Each active run's newest reply is picked from the index here, and its body read
+        // from the harness below, once the store's connection is released. Each body is
+        // checked against the digest its index row took at intake, so it is the reply
+        // this snapshot named.
+        let (replies, entries, read, completed_steps, starts, latest_users) =
+            self.store.snapshot(session_ref, |tx| {
+                let mut replies = Vec::new();
+                let mut entries = Vec::new();
                 let mut steps = BTreeMap::new();
                 let mut starts = Vec::new();
                 let mut latest_users = BTreeMap::new();
@@ -1905,39 +1927,68 @@ impl Runner {
                         continue;
                     }
                     let latest_user = tx.latest_native_user_mid(&session.lineage, &run.run_id)?;
-                    if let Some(mid) = &latest_user {
-                        latest_users.insert(run.run_id.clone(), mid.clone());
+                    let asked = match &latest_user {
+                        Some(mid) => tx.entry_ordinal(&session.lineage, mid)?,
+                        None => None,
+                    };
+                    if let Some(mid) = latest_user {
+                        latest_users.insert(run.run_id.clone(), mid);
                     }
-                    if let Some(entry) = tx.last_assistant_of_run(&session.lineage, &run.run_id)? {
-                        if submit_tool.is_some() {
-                            if let Ok(body) = serde_json::from_str::<Value>(&entry.raw) {
-                                submitted_bodies.insert(run.run_id.clone(), body);
-                            }
-                        }
-                        let mut parsed = super::read::parse_indexed(vec![(
-                            entry.mid,
-                            serde_json::value::RawValue::from_string(entry.raw)
-                                .expect("stored JSON"),
-                        )]);
-                        if !super::read::rows_name_their_prompt(&session.harness) {
-                            // A Pi entry links to the previous journal entry and an
-                            // OpenCode 2 row to nothing, not to the user message they
-                            // answer. The answer follows the run's newest user entry when
-                            // it is numbered after it.
-                            if let (Some(row), Some(user)) = (parsed.first_mut(), &latest_user) {
-                                let answer = tx.entry_ordinal(&session.lineage, &row.id)?;
-                                let asked = tx.entry_ordinal(&session.lineage, user)?;
-                                if matches!((answer, asked), (Some(answer), Some(asked)) if answer > asked) {
-                                    row.parent = Some(user.clone());
-                                }
-                            }
-                        }
-                        rows.extend(parsed);
-                        attribution.push(Some(run.run_id.clone()));
+                    if let Some(entry) =
+                        tx.last_assistant_index_of_run(&session.lineage, &run.run_id)?
+                    {
+                        replies.push((run.run_id.clone(), asked));
+                        entries.push(entry);
                     }
                 }
-                Ok((Some(rows), Some(attribution), steps, starts, latest_users))
+                let read = tx.body_read(&mut entries)?;
+                Ok((replies, entries, read, steps, starts, latest_users))
             })?;
+        let mut rows = Vec::new();
+        let mut attribution = Vec::new();
+        // Runs whose newest reply the harness can't serve right now. Nothing that reply
+        // would show decides how such a run ends this pass: it waits for the harness, or
+        // ends by what the host reports or by the idle backstop.
+        let mut unreadable_runs = BTreeSet::new();
+        for ((run_id, asked), entry) in replies.into_iter().zip(entries) {
+            let ordinal = entry.ordinal;
+            let filled =
+                store::entries::fill_bodies_later(vec![entry], read.clone().map(|r| r.cached()))
+                    .await;
+            let entry = match filled.map(|mut filled| filled.pop()) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(target: "runner", session = %session_ref, run = %run_id, %error, "a run's newest reply can't be read from the harness; the run's end waits for it");
+                    unreadable_runs.insert(run_id);
+                    continue;
+                }
+            };
+            if submit_tool.is_some() {
+                if let Ok(body) = serde_json::from_str::<Value>(&entry.raw) {
+                    submitted_bodies.insert(run_id.clone(), body);
+                }
+            }
+            let mid = entry.mid;
+            let mut parsed = super::read::parse_indexed(vec![(
+                mid.clone(),
+                serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON"),
+            )]);
+            if !super::read::rows_name_their_prompt(&session.harness) {
+                // A Pi entry links to the previous journal entry and an OpenCode 2 row to
+                // nothing, not to the user message they answer. The answer follows the
+                // run's newest user entry when it is numbered after it.
+                if let (Some(row), Some(user)) = (parsed.first_mut(), latest_users.get(&run_id)) {
+                    let answer = (row.id == mid).then_some(ordinal);
+                    if matches!((answer, asked), (Some(answer), Some(asked)) if answer > asked) {
+                        row.parent = Some(user.clone());
+                    }
+                }
+            }
+            rows.extend(parsed);
+            attribution.push(Some(run_id));
+        }
+        let (rows, attribution) = (Some(rows), Some(attribution));
         let max_steps = super::run_params::of_session(&session.frozen).max_steps;
         let held = self
             .session_io(
@@ -1970,11 +2021,7 @@ impl Runner {
                 let Some(send) = sends.iter().find(|send| send.send_id == run.send_id) else {
                     continue;
                 };
-                let receipt = self
-                    .ledger
-                    .lock()
-                    .map_err(|_| "ledger mutex poisoned")?
-                    .record(&DeliveryId(send.delivery_id.clone()))?;
+                let receipt = self.receipts.record(&DeliveryId(send.delivery_id.clone()))?;
                 let Some((message, since)) = receipt
                     .filter(|receipt| receipt.state == ReceiptState::HandedToHost)
                     .and_then(|receipt| {
@@ -2093,6 +2140,9 @@ impl Runner {
                     None,
                 ))
             } else if let (Some(rows), Some(attribution)) = (&rows, &attribution) {
+                // The run's newest reply couldn't be read, so `mine` lacks it: only an
+                // ending that doesn't depend on what that reply says applies.
+                let unreadable = unreadable_runs.contains(&run.run_id);
                 let start = starts
                     .iter()
                     .find(|(id, _)| *id == run.run_id)
@@ -2125,7 +2175,9 @@ impl Runner {
                         Some(found) if state == host::HostState::Idle || later_started => {
                             Some(found)
                         }
-                        None if later_started => Some(("interrupted".to_owned(), None)),
+                        None if later_started && !unreadable => {
+                            Some(("interrupted".to_owned(), None))
+                        }
                         // The run's last allowed step asked for no tool call, but OpenCode
                         // did not record it as a final answer (a provider-reported
                         // `unknown`, say) and will start another step. The run completes
@@ -2141,6 +2193,7 @@ impl Runner {
                         // wrote no answer, so the run ends now with the host's error rather
                         // than waiting for the idle backstop.
                         None if mine.is_empty()
+                            && !unreadable
                             && refused.as_ref().is_some_and(|(parent, _)| {
                                 latest_users.get(&run.run_id) == Some(parent)
                             }) =>
@@ -2176,6 +2229,7 @@ impl Runner {
                             })
                         }
                         None if recovering
+                            && !unreadable
                             && state == host::HostState::Idle
                             && active_before.contains(&run.run_id) =>
                         {
@@ -2295,11 +2349,7 @@ impl Runner {
             {
                 continue;
             }
-            let landed = self
-                .ledger
-                .lock()
-                .map_err(|_| "ledger mutex poisoned")?
-                .record(&DeliveryId(send.delivery_id.clone()))?
+            let landed = self.receipts.record(&DeliveryId(send.delivery_id.clone()))?
                 .is_some_and(|receipt| matches!(receipt.state, ReceiptState::Landed { .. }));
             if landed {
                 send.delivered = Some(Delivered::new("unknown"));
@@ -2418,20 +2468,7 @@ impl Runner {
             .store
             .snapshot(session_ref, |tx| tx.cleanup_started(&session.lineage))?;
         if starting {
-            let reason = if session.ended_reason.as_deref() == Some("deleted") {
-                "deleted"
-            } else {
-                "expired"
-            };
-            let now = self.now();
-            // Journaled before anything is erased, so an older copy of the store that
-            // still holds this lifetime loses it again when it is opened or placed.
-            self.store.remove(
-                session_ref,
-                crate::removals::RUNNER_SESSION,
-                super::retention::removal_ids(session_ref, &session.lineage, expired_at, reason),
-                |tx| super::retention::retire_lifetime(tx, &mut session, expired_at, reason, now),
-            )?;
+            self.retire(session_ref, &mut session, expired_at)?;
             // The tombstone and the content erasure are durable; the host's own copy
             // is not yet deleted.
             #[cfg(feature = "runner-crash-hooks")]
@@ -2439,6 +2476,39 @@ impl Runner {
         }
         self.finish_cleanup(session_ref, &session).await?;
         Ok(())
+    }
+
+    /// Retire `session`'s lifetime as expired at `expired_at`: journal its removal, write
+    /// its tombstone and erase its content, in one transaction. A lifetime whose cleanup
+    /// already started (another caller expired it since `session` was read) is left
+    /// alone: that is checked again inside the removal's own transaction, so two callers
+    /// that both saw the session unexpired never both retire it.
+    pub(super) fn retire(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+        expired_at: u64,
+    ) -> Result<(), Error> {
+        let reason = if session.ended_reason.as_deref() == Some("deleted") {
+            "deleted"
+        } else {
+            "expired"
+        };
+        let now = self.now();
+        // Journaled before anything is erased, so an older copy of the store that still
+        // holds this lifetime loses it again when it is opened or placed. A journal record
+        // whose erase finds the cleanup started is replayed the same way: as a no-op.
+        self.store.remove(
+            session_ref,
+            crate::removals::RUNNER_SESSION,
+            super::retention::removal_ids(session_ref, &session.lineage, expired_at, reason),
+            |tx| {
+                if tx.cleanup_started(&session.lineage)? {
+                    return Ok(());
+                }
+                super::retention::retire_lifetime(tx, session, expired_at, reason, now)
+            },
+        )
     }
 
     /// One pass over every session: refresh the ones with work outstanding, and expire
@@ -2460,6 +2530,18 @@ impl Runner {
             };
             if session.expired_at.is_some() || self.expiry(&session_ref, &session).is_some() {
                 drop(_guard.take());
+                // A send to the session expires it too. Holding the session's send gate
+                // keeps the two from retiring the same lifetime and finishing its cleanup
+                // at once. It is taken without the session's lock, as a send takes it
+                // first, and the session is read again under it: a send that held the
+                // gate meanwhile may have expired it and started a new lifetime.
+                let _gate = self.send_gate(&session_ref).await;
+                let Ok(Some(session)) = self.session(&session_ref) else {
+                    continue;
+                };
+                if session.expired_at.is_none() && self.expiry(&session_ref, &session).is_none() {
+                    continue;
+                }
                 if self.expire(&session_ref, session).await.is_ok() {
                     let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
                     state.pending.remove(&session_ref);
@@ -2863,7 +2945,7 @@ pub(crate) fn carry_concurrent_writes(
         expired_at: _,
         ended_reason: _,
         render_tags: _,
-        // The pass's own.
+        // A send that lands while the pass waits sets it too: the later time is kept.
         last_activity: _,
         // Set when the record is made, and never changed after.
         harness: _,
@@ -2913,6 +2995,9 @@ pub(crate) fn carry_concurrent_writes(
     carry!(awaiting_adopt);
     carry!(parked_recovery);
     carry!(restore_recovery);
+    // Expiry counts from the session's last activity, so the pass never moves it back to
+    // the time it read before a send that landed meanwhile.
+    session.last_activity = session.last_activity.max(stored.last_activity);
     if let (Some(into), Some(from), Some(read)) = (
         session.compaction.as_mut(),
         stored.compaction.as_ref(),

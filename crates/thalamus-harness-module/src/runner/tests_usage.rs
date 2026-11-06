@@ -20,6 +20,7 @@ async fn held_status_omits_empty_and_preserves_legacy_bytes() {
     let before = f
         .runner
         .run_status_of(&key, &session, &run)
+        .await
         .unwrap()
         .to_string();
     assert!(!before.contains("held_calls"));
@@ -27,7 +28,7 @@ async fn held_status_omits_empty_and_preserves_legacy_bytes() {
         .push(cortexkit_role_llm_runner::run::HeldCall::new(
             "call", "read", "aft", "consent", 123,
         ));
-    let status = f.runner.run_status_of(&key, &session, &run).unwrap();
+    let status = f.runner.run_status_of(&key, &session, &run).await.unwrap();
     assert_eq!(
         status["held_calls"],
         json!([{"call_key":"call","tool":"read","provider":"aft","reason":"consent","held_at_ms":123}])
@@ -37,6 +38,7 @@ async fn held_status_omits_empty_and_preserves_legacy_bytes() {
         before,
         f.runner
             .run_status_of(&key, &session, &run)
+            .await
             .unwrap()
             .to_string()
     );

@@ -222,7 +222,9 @@ impl Runner {
             }
         };
         let forward = matches!(span, Span::Forward { .. });
-        let mut entries = self.history_range(reference, &session, from, to, request)?;
+        let mut entries = self
+            .history_range(reference, &session, from, to, request)
+            .await?;
         // The roles the index recorded, for the display rows' run stamps.
         let roles: std::collections::BTreeMap<String, String> = entries
             .iter()
@@ -442,7 +444,7 @@ impl Runner {
 
     /// The entries with ordinals in `from..to`, as `session.read` serves them, each with
     /// the role the index recorded.
-    fn history_range(
+    async fn history_range(
         &self,
         reference: &str,
         session: &SessionRecord,
@@ -468,7 +470,8 @@ impl Runner {
                     senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
                     ..super::read::ReadOptions::default()
                 },
-            )?;
+            )
+            .await?;
             let page: Value = serde_json::from_str(&page)
                 .map_err(|_| Refusal::transient("history page unavailable"))?;
             let messages = page["messages"].as_array().cloned().unwrap_or_default();

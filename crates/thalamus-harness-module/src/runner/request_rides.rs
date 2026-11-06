@@ -186,7 +186,7 @@ impl Runner {
     ) -> Result<(), Error> {
         let landed = {
             let _guard = self.lock(session_ref).await;
-            self.land_request_tool_results(session_ref)?
+            self.land_request_tool_results(session_ref).await?
         };
         if landed {
             self.compaction_wrote(session_ref);
@@ -227,16 +227,57 @@ impl Runner {
 
     /// Lands the waiting `tool_result` sends the request's fresh tool results can carry,
     /// and says whether any landed. Callers hold the session's lock.
-    fn land_request_tool_results(&self, session_ref: &str) -> Result<bool, Error> {
+    ///
+    /// The waiting sends are found first, through their own index: a request with none
+    /// waiting (nearly every one) reads no reply from the harness and writes nothing. So
+    /// such a request doesn't record that it carried its results, and a request sent again
+    /// with the same results (a retry) can still carry a send that arrived in between.
+    async fn land_request_tool_results(&self, session_ref: &str) -> Result<bool, Error> {
         let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
         };
         if session.expired_at.is_some() {
             return Ok(false);
         }
+        let now = self.now();
+        // A model request is going out, so a run is in progress: a list naming `steer`
+        // before `tool_result` was already steered at an earlier boundary.
+        let boundary = Boundary::default()
+            .with_tool_result()
+            .with_run_in_progress();
+        let describe = super::delivery_describe(self.mode, &session.harness);
+        // Only sends still waiting can land.
+        let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
+        let waiting: Vec<usize> = sends
+            .iter()
+            .enumerate()
+            .filter(|(_, send)| {
+                send.lineage == session.lineage
+                    && send.state == SendState::Accepted
+                    && send.delivery.is_empty()
+                    && send.prompt.is_some()
+                    && send.ordered.as_ref().is_some_and(|ordered| {
+                        !ordered.withdraw_requested
+                            && !ordered.expires_at_ms.is_some_and(|at| now >= at)
+                            && cortexkit_role_llm_runner::delivery_order::choose(
+                                &super::delivery::declared_modes(&ordered.modes, &describe),
+                                &boundary,
+                            ) == Some(Mode::ToolResult)
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if waiting.is_empty() {
+            return Ok(false);
+        }
+        // The reply whose results this request carries, read from the harness with no
+        // store connection held, and kept for the next read of it.
         let newest = self
             .store
-            .snapshot_reading_bodies(session_ref, |tx| tx.newest_assistant(&session.lineage))?;
+            .entry_later(session_ref, true, |tx| {
+                tx.newest_assistant_index(&session.lineage)
+            })
+            .await?;
         let Some(message) = newest.and_then(|entry| serde_json::from_str::<Value>(&entry.raw).ok())
         else {
             return Ok(false);
@@ -249,43 +290,20 @@ impl Runner {
         if session.tool_result_step.as_deref() == Some(mid.as_str()) {
             return Ok(false);
         }
-        // Only sends still waiting can land, and only a run in progress carries them:
-        // both are read through their own indexes.
-        let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
+        // Only a run in progress carries them, read through its own index.
         let runs: Vec<super::read::RunMeta> = self.store.read(session_ref, |tx| tx.live_runs())?;
         // The run whose request carries the sends: the lineage's newest run in progress.
         let carrying = runs.iter().rev().find(|r| {
             r.lineage == session.lineage && matches!(r.state.as_str(), "active" | "pending")
         });
-        let now = self.now();
-        // A model request is going out, so a run is in progress: a list naming `steer`
-        // before `tool_result` was already steered at an earlier boundary.
-        let boundary = Boundary::default()
-            .with_tool_result()
-            .with_run_in_progress();
-        let describe = super::delivery_describe(self.mode, &session.harness);
         let mut changed = Vec::new();
         let mut landed: Vec<(Landing, Value)> = Vec::new();
         let mut joined: BTreeMap<String, RunRecord> = BTreeMap::new();
-        for (index, send) in sends.iter_mut().enumerate() {
-            if send.lineage != session.lineage
-                || send.state != SendState::Accepted
-                || !send.delivery.is_empty()
-            {
-                continue;
-            }
+        for index in waiting {
+            let send = &mut sends[index];
             let Some(ordered) = send.ordered.as_mut() else {
                 continue;
             };
-            if ordered.withdraw_requested
-                || ordered.expires_at_ms.is_some_and(|at| now >= at)
-                || cortexkit_role_llm_runner::delivery_order::choose(
-                    &super::delivery::declared_modes(&ordered.modes, &describe),
-                    &boundary,
-                ) != Some(Mode::ToolResult)
-            {
-                continue;
-            }
             let Some(text) = send.prompt.take() else {
                 continue;
             };
@@ -329,15 +347,16 @@ impl Runner {
             ));
             changed.push(index);
         }
+        if changed.is_empty() {
+            return Ok(false);
+        }
         session.tool_result_step = Some(mid.clone());
         session.last_activity = now;
         // Readers hear of each landed send as a notice on the message holding the result
         // it rode (see `notices`): on OpenCode 2 the assistant message whose tool item
         // carried it, on Pi the `toolResult` entry Pi stored for that call, already
         // recorded, since the extension asks only once the session's entries are in.
-        let carrying = if changed.is_empty() {
-            None
-        } else if session.harness == "pi" {
+        let carrying = if session.harness == "pi" {
             let calls = super::call_identity::pi_calls(&message).count();
             let found =
                 self.pi_result_entry(session_ref, &session.lineage, &mid, &call_key, calls)?;
@@ -382,7 +401,7 @@ impl Runner {
             }
             Ok(())
         })?;
-        Ok(!changed.is_empty())
+        Ok(true)
     }
 }
 

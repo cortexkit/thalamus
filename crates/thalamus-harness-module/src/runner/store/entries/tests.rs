@@ -806,6 +806,7 @@ fn record(store: &Store, lineage: &str, ordinal: u64) -> Option<serde_json::Valu
                 lineage,
                 ordinal,
                 true,
+                None,
             )
         })
         .unwrap()

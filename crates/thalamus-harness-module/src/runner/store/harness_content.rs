@@ -57,8 +57,20 @@ impl ContentLocator {
 /// Reads one session's messages from its harness's store.
 pub(crate) trait HarnessContent: Send + Sync {
     /// Each named message as the harness stores it, before the strip list, keyed by
-    /// message id. A message the store doesn't hold is absent from the answer.
+    /// message id. A message the store doesn't hold is absent from the answer. It blocks
+    /// the calling thread until the harness answers; a caller that can wait without
+    /// holding its thread uses [`Self::messages_later`].
     fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String>;
+    /// [`Self::messages`], awaited instead of blocking the calling thread. A harness read
+    /// over HTTP (OpenCode 2's) runs on its own runtime and is awaited here. By default
+    /// the read happens before the answer is returned, which suits a local file read.
+    fn messages_later(
+        &self,
+        mids: Vec<String>,
+    ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
+        let mids: Vec<&str> = mids.iter().map(String::as_str).collect();
+        Box::pin(std::future::ready(self.messages(&mids)))
+    }
     /// The serializer profile whose strip list gives a message's served form.
     fn profile(&self) -> &'static str;
     /// Every entry on the session's active path, oldest first, messages in their served
@@ -176,6 +188,8 @@ pub(crate) struct ContentSources {
     /// Whether each session's model replies are served cleaned
     /// ([`crate::runner::SessionRecord::cleans_replies`]), fixed for the session's life.
     cleans: Mutex<HashMap<String, bool>>,
+    /// Bodies read lately that reads ask for again and again ([`BodyCache`]).
+    pub(crate) bodies: Arc<BodyCache>,
 }
 
 impl ContentSources {
@@ -225,6 +239,7 @@ impl ContentSources {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(session_ref);
+        self.bodies.forget(session_ref);
     }
 
     /// Whether `session_ref` serves its replies cleaned, once known.
@@ -241,6 +256,64 @@ impl ContentSources {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(session_ref.to_owned(), cleans);
+    }
+}
+
+/// How many bodies [`BodyCache`] keeps, across every session.
+const CACHED_BODIES: usize = 32;
+/// The largest body [`BodyCache`] keeps; a larger one (a reply carrying media, say) is
+/// read from the harness each time.
+const CACHED_BODY_BYTES: usize = 256 * 1024;
+
+/// One cached body's key: the session, the message, the digest the read that served the
+/// body checked it against, and whether that read served replies cleaned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BodyKey {
+    pub session_ref: String,
+    pub mid: String,
+    pub digest: String,
+    pub cleans: bool,
+}
+
+/// Served bodies of messages that reads ask for again and again: a session's newest
+/// reply, which every observation pass and every model step of a turn may need, and
+/// which on OpenCode 2 is an HTTP request to the shared server each time. A body is kept
+/// under the digest its read checked it against, so the cache only ever serves the bytes
+/// a read already served under that message id. The least recently used body goes first.
+#[derive(Default)]
+pub(crate) struct BodyCache {
+    bodies: Mutex<std::collections::VecDeque<(BodyKey, String)>>,
+}
+
+impl BodyCache {
+    /// The body cached under `key`, now the most recently used.
+    pub(crate) fn get(&self, key: &BodyKey) -> Option<String> {
+        let mut bodies = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
+        let at = bodies.iter().position(|(cached, _)| cached == key)?;
+        let found = bodies.remove(at)?;
+        let body = found.1.clone();
+        bodies.push_back(found);
+        Some(body)
+    }
+
+    /// Keep `body` under `key`, dropping the least recently used body past the limit.
+    pub(crate) fn put(&self, key: BodyKey, body: &str) {
+        if body.len() > CACHED_BODY_BYTES {
+            return;
+        }
+        let mut bodies = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
+        bodies.retain(|(cached, _)| *cached != key);
+        bodies.push_back((key, body.to_owned()));
+        while bodies.len() > CACHED_BODIES {
+            bodies.pop_front();
+        }
+    }
+
+    fn forget(&self, session_ref: &str) {
+        self.bodies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(cached, _)| cached.session_ref != session_ref);
     }
 }
 
@@ -388,7 +461,7 @@ impl HarnessContent for ClaudeCodeJournal {
 
 /// OpenCode 2: messages as the module's shared server serves them over HTTP, which decodes
 /// its tables (rows, parts and stored media) the way its own readers do. Reads run on
-/// one long-lived runtime over one client per server ([`read_shared`]).
+/// one long-lived runtime over one client per server ([`shared_client`]).
 struct Opencode2 {
     session: String,
     server: String,
@@ -438,16 +511,50 @@ impl HarnessContent for Opencode2 {
         if mids.is_empty() {
             return Ok(HashMap::new());
         }
+        let client = self.client()?;
+        let mids: Vec<String> = mids.iter().map(|mid| (*mid).to_owned()).collect();
+        let session = self.session.clone();
+        let (sent, received) = std::sync::mpsc::channel();
+        reader_runtime()?.spawn(async move {
+            let _ = sent.send(read_messages(&client, &session, &mids).await);
+        });
+        received
+            .recv()
+            .map_err(|_| "harness store unreadable: the read stopped".to_owned())?
+    }
+
+    fn messages_later(
+        &self,
+        mids: Vec<String>,
+    ) -> futures_util::future::BoxFuture<'static, Result<HashMap<String, Value>, String>> {
+        let prepared = (!mids.is_empty())
+            .then(|| Ok::<_, String>((self.client()?, reader_runtime()?)))
+            .transpose();
+        let session = self.session.clone();
+        Box::pin(async move {
+            let Some((client, runtime)) = prepared? else {
+                return Ok(HashMap::new());
+            };
+            runtime
+                .spawn(async move { read_messages(&client, &session, &mids).await })
+                .await
+                .map_err(|_| "harness store unreadable: the read stopped".to_owned())?
+        })
+    }
+}
+
+impl Opencode2 {
+    /// The client every read of this session's server shares ([`shared_client`]).
+    fn client(&self) -> Result<Arc<thalamus_harness_opencode::v2::Client>, String> {
         let endpoint = crate::opencode2::server_endpoint(&self.server)
             .ok_or("harness store unreadable: the OpenCode 2 server isn't running")?;
-        let mids: Vec<String> = mids.iter().map(|mid| (*mid).to_owned()).collect();
-        read_shared(&self.server, endpoint, &self.session, mids)
+        shared_client(&self.server, endpoint)
     }
 }
 
 /// The runtime every OpenCode 2 read runs on, kept for the module's life so the
 /// connections its clients open outlive a read. A store read can run on any thread,
-/// including one already driving a runtime, so it hands the read to this one and waits.
+/// including one already driving a runtime, so the read is handed to this one.
 fn reader_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RUNTIME
@@ -463,46 +570,34 @@ fn reader_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
         .map_err(|error| format!("harness store unreadable: {error}"))
 }
 
-/// `mids` of `session` from the OpenCode 2 server whose state folder is `server`, over
-/// the one client every read of that server shares. A client per read would close its
-/// connections after each read, and each closed connection holds a local port for a
-/// while afterwards (TIME_WAIT), so many reads in a row, such as a restart catching up
-/// every session, could use up the machine's ports. The client is replaced when the
-/// server's address changes (a new server after a restart).
-fn read_shared(
+/// The client every read of the OpenCode 2 server whose state folder is `server` shares.
+/// A client per read would close its connections after each read, and each closed
+/// connection holds a local port for a while afterwards (TIME_WAIT), so many reads in a
+/// row, such as a restart catching up every session, could use up the machine's ports.
+/// The client is replaced when the server's address changes (a new server after a
+/// restart).
+fn shared_client(
     server: &str,
     endpoint: thalamus_harness_opencode::runner::ServerEndpoint,
-    session: &str,
-    mids: Vec<String>,
-) -> Result<HashMap<String, Value>, String> {
+) -> Result<Arc<thalamus_harness_opencode::v2::Client>, String> {
     type Shared = HashMap<String, (String, Arc<thalamus_harness_opencode::v2::Client>)>;
     static CLIENTS: OnceLock<Mutex<Shared>> = OnceLock::new();
     let address = format!("{}#{}", endpoint.base_url, endpoint.password);
-    let client = {
-        let mut clients = CLIENTS
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match clients.get(server) {
-            Some((known, client)) if *known == address => client.clone(),
-            _ => {
-                let client = Arc::new(
-                    thalamus_harness_opencode::v2::Client::new(endpoint)
-                        .map_err(|error| error.to_string())?,
-                );
-                clients.insert(server.to_owned(), (address, client.clone()));
-                client
-            }
+    let mut clients = CLIENTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match clients.get(server) {
+        Some((known, client)) if *known == address => Ok(client.clone()),
+        _ => {
+            let client = Arc::new(
+                thalamus_harness_opencode::v2::Client::new(endpoint)
+                    .map_err(|error| error.to_string())?,
+            );
+            clients.insert(server.to_owned(), (address, client.clone()));
+            Ok(client)
         }
-    };
-    let session = session.to_owned();
-    let (sent, received) = std::sync::mpsc::channel();
-    reader_runtime()?.spawn(async move {
-        let _ = sent.send(read_messages(&client, &session, &mids).await);
-    });
-    received
-        .recv()
-        .map_err(|_| "harness store unreadable: the read stopped".to_owned())?
+    }
 }
 
 impl HarnessContent for PiJournal {
@@ -649,7 +744,8 @@ mod tests {
     }
 
     /// Reads one after another of the same server share their connections: the second
-    /// read opens none of its own.
+    /// read opens none of its own. Each runs as every OpenCode 2 read does, over the
+    /// server's shared client on the reader runtime.
     #[test]
     fn opencode2_reads_one_after_another_share_their_connections() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -662,7 +758,12 @@ mod tests {
         let mids: Vec<String> = (0..16).map(|n| format!("msg_{n}")).collect();
         let server = format!("shared-reads-{port}");
         for _ in 0..2 {
-            let found = read_shared(&server, endpoint(), "ses", mids.clone()).unwrap();
+            let client = shared_client(&server, endpoint()).unwrap();
+            let mids = mids.clone();
+            let read = reader_runtime()
+                .unwrap()
+                .spawn(async move { read_messages(&client, "ses", &mids).await });
+            let found = runtime.block_on(read).unwrap().unwrap();
             assert_eq!(found.len(), 16);
         }
         let opened = accepted.load(std::sync::atomic::Ordering::SeqCst);

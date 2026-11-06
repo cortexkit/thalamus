@@ -176,7 +176,7 @@ impl Runner {
         loop {
             subscription.changes.borrow_and_update();
             let before = subscription.after.clone();
-            let events = self.poll(subscription)?;
+            let events = self.poll_later(subscription).await?;
             if !events.is_empty() {
                 return Ok(events);
             }
@@ -195,8 +195,52 @@ impl Runner {
         self.store.event_reads()
     }
 
-    /// Read the next bounded page and advance the durable position.
+    /// Read the next bounded page and advance the durable position. The calls of the
+    /// page's tool events are read from the harness on the calling thread, with no store
+    /// connection held; [`Self::poll_later`] awaits that read instead.
     pub fn poll(&self, subscription: &mut Subscription) -> Result<Vec<Value>, Error> {
+        let page = match self.poll_events(subscription)? {
+            Ok(page) => page,
+            Err(frames) => return Ok(frames),
+        };
+        let tools = if wanted_tools(&page.events).is_empty() {
+            HashMap::new()
+        } else {
+            let (live, stored) = self.store.entries_unlocked(&subscription.session_ref, |tx| {
+                tool_index(tx, &subscription.lineage, &page.events)
+            })?;
+            tool_sources(&page.harness, &page.events, live, stored)?
+        };
+        self.poll_page(subscription, page, tools)
+    }
+
+    /// [`Self::poll`], awaiting the harness's answer for the page's tool calls instead of
+    /// blocking the calling thread on it.
+    pub async fn poll_later(&self, subscription: &mut Subscription) -> Result<Vec<Value>, Error> {
+        let page = match self.poll_events(subscription)? {
+            Ok(page) => page,
+            Err(frames) => return Ok(frames),
+        };
+        let tools = if wanted_tools(&page.events).is_empty() {
+            HashMap::new()
+        } else {
+            let (live, stored) = self
+                .store
+                .entries_later(&subscription.session_ref, false, |tx| {
+                    tool_index(tx, &subscription.lineage, &page.events)
+                })
+                .await?;
+            tool_sources(&page.harness, &page.events, live, stored)?
+        };
+        self.poll_page(subscription, page, tools)
+    }
+
+    /// The next page's events, or the frames that answer the poll at once: the gap that
+    /// ends a subscription whose session moved to another history line or expired.
+    fn poll_events(
+        &self,
+        subscription: &mut Subscription,
+    ) -> Result<Result<EventPage, Vec<Value>>, Error> {
         if subscription.invalidated {
             return Err("subscription source changed; reattach".into());
         }
@@ -216,28 +260,31 @@ impl Runner {
         }) {
             subscription.invalidated = true;
             subscription.seq += 1;
-            return Ok(vec![
+            return Ok(Err(vec![
                 json!({"kind":"display","seq":subscription.seq,"event":{"type":"display_gap","dropped":1}}),
-            ]);
+            ]));
         }
         let events = self.store.events_after(
             &subscription.session_ref,
             subscription.after.clone(),
             SUBSCRIBE_BATCH,
         )?;
-        // The page's stored tool calls, read in one call to the harness rather than one
-        // per event: a replay from the start walks every call the session ever made.
-        // That read holds the writer while the harness answers, so a page without tool
-        // events, the usual page, doesn't open it at all.
-        let harness = session_harness.unwrap_or_default();
-        let tools = if wanted_tools(&events).is_empty() {
-            HashMap::new()
-        } else {
-            self.store
-                .snapshot_reading_bodies(&subscription.session_ref, |tx| {
-                    hydrate_tools(tx, &subscription.lineage, &harness, &events)
-                })?
-        };
+        Ok(Ok(EventPage {
+            events,
+            harness: session_harness.unwrap_or_default(),
+        }))
+    }
+
+    /// One page's frames from its events and the calls of its tool events (`tools`, read
+    /// in one call to the harness rather than one per event: a replay from the start
+    /// walks every call the session ever made), advancing the durable position.
+    fn poll_page(
+        &self,
+        subscription: &mut Subscription,
+        page: EventPage,
+        tools: ToolSources,
+    ) -> Result<Vec<Value>, Error> {
+        let EventPage { events, harness } = page;
         let mut result = Vec::new();
         let replaying = subscription.replay_through.as_ref().is_some_and(|through| {
             subscription
@@ -886,14 +933,15 @@ struct SessionGlance {
     harness: String,
 }
 
-/// Each tool event's name, input and call key, by `(mid, tool_call_id)`, for the tool
-/// events in `events` a subscriber needs them for. Stored calls are read from their
-/// messages, all in one call to the harness; calls not yet stored, from the live record.
-/// `None` for a call whose message no longer holds it.
+/// One tool event's call name, input and call key ([`tool_sources`]). `None` for a call
+/// whose message no longer holds it.
 type ToolSource = Option<(String, Value, Option<String>)>;
 
+/// The calls of a page's tool events, by `(mid, tool_call_id)`.
+type ToolSources = HashMap<(String, String), ToolSource>;
+
 /// The `(mid, tool_call_id)` of each tool event in `events` that needs its call's name,
-/// input and call key ([`hydrate_tools`]).
+/// input and call key ([`tool_sources`]).
 fn wanted_tools(events: &[(Cursor, Value)]) -> Vec<(&str, &str)> {
     events
         .iter()
@@ -906,17 +954,24 @@ fn wanted_tools(events: &[(Cursor, Value)]) -> Vec<(&str, &str)> {
         .collect()
 }
 
-fn hydrate_tools(
+/// What a subscription page read before the calls of its tool events are read: its
+/// events, and the harness of the session they belong to.
+struct EventPage {
+    events: Vec<(Cursor, Value)>,
+    harness: String,
+}
+
+/// The first half of reading the calls of the tool events in `events` ([`tool_sources`]),
+/// inside the store's transaction: the sources of calls not stored yet, from their live
+/// records, and the index rows of the stored messages holding the others, whose bodies
+/// the caller reads from the harness after the transaction.
+fn tool_index(
     tx: &store::Tx<'_>,
     lineage: &str,
-    harness: &str,
     events: &[(Cursor, Value)],
-) -> rusqlite::Result<HashMap<(String, String), ToolSource>> {
+) -> rusqlite::Result<(ToolSources, Vec<store::entries::Entry>)> {
     let wanted = wanted_tools(events);
-    let mut found = HashMap::new();
-    if wanted.is_empty() {
-        return Ok(found);
-    }
+    let mut live = HashMap::new();
     let mut stored = Vec::new();
     for &(mid, call) in &wanted {
         if tx.message_assignment(mid)?.is_some() {
@@ -924,33 +979,47 @@ fn hydrate_tools(
                 stored.push(mid);
             }
         } else {
-            let live = tx
+            let found = tx
                 .live_tool(mid, call)?
                 .map(|call| (call.name, call.args, call.call_key));
-            found.insert((mid.to_owned(), call.to_owned()), live);
+            live.insert((mid.to_owned(), call.to_owned()), found);
         }
     }
-    if !stored.is_empty() {
-        let codec = store::entry_codec::for_harness(harness)?;
-        let messages: HashMap<String, Value> = tx
-            .entries_by_mid(lineage, &stored)?
-            .into_iter()
-            .map(|entry| {
-                serde_json::from_str(&entry.raw)
-                    .map(|message| (entry.mid, message))
-                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-            })
-            .collect::<rusqlite::Result<_>>()?;
-        for &(mid, call) in &wanted {
-            if let Some(message) = messages.get(mid) {
-                let source = codec
-                    .tool_call(message, call)
-                    .map(|found| (found.name, found.input, found.call_key));
-                found.insert((mid.to_owned(), call.to_owned()), source);
-            }
+    let entries = if stored.is_empty() {
+        Vec::new()
+    } else {
+        tx.entry_indexes_by_mid(lineage, &stored)?
+    };
+    Ok((live, entries))
+}
+
+/// Each tool event's name, input and call key, by `(mid, tool_call_id)`, for the tool
+/// events in `events` a subscriber needs them for: `live` for calls not stored yet, from
+/// their live records, and for stored calls from `stored`, the messages holding them,
+/// read with their bodies in one call to the harness.
+fn tool_sources(
+    harness: &str,
+    events: &[(Cursor, Value)],
+    mut live: ToolSources,
+    stored: Vec<store::entries::Entry>,
+) -> Result<ToolSources, Error> {
+    if stored.is_empty() {
+        return Ok(live);
+    }
+    let codec = store::entry_codec::for_harness(harness)?;
+    let messages: HashMap<String, Value> = stored
+        .into_iter()
+        .map(|entry| serde_json::from_str(&entry.raw).map(|message| (entry.mid, message)))
+        .collect::<Result<_, _>>()?;
+    for (mid, call) in wanted_tools(events) {
+        if let Some(message) = messages.get(mid) {
+            let source = codec
+                .tool_call(message, call)
+                .map(|found| (found.name, found.input, found.call_key));
+            live.insert((mid.to_owned(), call.to_owned()), source);
         }
     }
-    Ok(found)
+    Ok(live)
 }
 
 /// Record one canonical control frame (`{kind: "control", event}`) from a host extension

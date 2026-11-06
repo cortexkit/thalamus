@@ -622,6 +622,30 @@ async fn a_model_selected_during_an_observation_pass_survives_its_write() {
     assert_eq!(pass.last_activity, original.last_activity + 1);
 }
 
+/// The same for the session's last activity, which a send landing while an observation
+/// pass waits on the host sets. The pass's write keeps the later time, so the session's
+/// retention still counts from that send and the session doesn't expire early.
+#[tokio::test]
+async fn a_send_during_an_observation_pass_keeps_its_activity_time() {
+    let (f, reference) = idle_session().await;
+    let original = f.runner.session(&reference).unwrap().unwrap();
+    // A send stored meanwhile.
+    let mut stored = original.clone();
+    stored.last_activity = original.last_activity + 60_000;
+    // The pass ended nothing, so its copy still holds the time it read.
+    let mut pass = original.clone();
+    super::events::carry_concurrent_writes(&original, &stored, &mut pass);
+    assert_eq!(
+        pass.last_activity, stored.last_activity,
+        "the observation pass wrote back the activity time from before the send"
+    );
+    // A pass that set a later time itself (a run it ended) keeps that.
+    let mut pass = original.clone();
+    pass.last_activity = original.last_activity + 90_000;
+    super::events::carry_concurrent_writes(&original, &stored, &mut pass);
+    assert_eq!(pass.last_activity, original.last_activity + 90_000);
+}
+
 /// The same for a head's adoption. `session.adopt` records the head's owner while an
 /// observation pass waits on the host (one starts as soon as the head's Pi reports its
 /// state at attach); the pass's write must not put back the owner from before, which

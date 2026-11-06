@@ -516,10 +516,10 @@ impl Runner {
     /// Whether the send's prompt has left the ledger for the host: handed over, landed
     /// or in doubt. A send the ledger still holds (behind a running turn) has not.
     pub(super) fn handed(&self, send: &SendRecord) -> bool {
-        self.ledger
-            .lock()
+        self.receipts
+            .record(&DeliveryId(send.delivery_id.clone()))
             .ok()
-            .and_then(|ledger| ledger.record(&DeliveryId(send.delivery_id.clone())).ok()?)
+            .flatten()
             .is_some_and(|receipt| {
                 matches!(
                     receipt.state,
@@ -1583,10 +1583,7 @@ impl Runner {
                 // accepted queue entry with no handoff is not enough evidence to join it.
                 let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.sends())?;
                 let starting_runs: std::collections::BTreeSet<String> = {
-                    let ledger = self
-                        .ledger
-                        .lock()
-                        .map_err(|_| Refusal::transient("ledger unavailable"))?;
+                    let ledger = &self.receipts;
                     sends
                         .iter()
                         .filter(|s| s.lineage == session.lineage)

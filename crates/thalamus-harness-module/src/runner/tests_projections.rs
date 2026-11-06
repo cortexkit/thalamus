@@ -432,9 +432,16 @@ fn full_result(f: &Fixture, run_id: &str) -> Value {
     serde_json::to_value(result).unwrap()
 }
 
+/// `future` run to its end at once: the fixture's host keeps its bodies in memory, so a
+/// read the runner awaits never waits on it.
+fn done<T>(future: impl std::future::Future<Output = T>) -> T {
+    futures_util::FutureExt::now_or_never(Box::pin(future))
+        .expect("a read of bodies the fixture holds finishes at once")
+}
+
 fn page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Result<String, Refusal> {
     // Compare stored rows here; default marker rendering has separate coverage.
-    f.runner.page(
+    done(f.runner.page(
         &key(),
         &current(f),
         mode,
@@ -442,7 +449,7 @@ fn page(f: &Fixture, mode: ReadMode<'_>, limit: usize, cap: usize) -> Result<Str
         cap,
         cortexkit_role_llm_runner::read::MediaMode::Blocks,
         super::read::ReadOptions::default(),
-    )
+    ))
 }
 
 fn status(f: &Fixture, run_id: &str) -> Value {
@@ -454,7 +461,7 @@ fn status(f: &Fixture, run_id: &str) -> Value {
         .unwrap()
         .filter(|r| r.lineage == session.lineage && r.state != "retracted")
     {
-        Some(run) => f.runner.run_status_of(&key(), &session, &run).unwrap(),
+        Some(run) => done(f.runner.run_status_of(&key(), &session, &run)).unwrap(),
         None => json!({"state": "unknown"}),
     }
 }
@@ -467,7 +474,7 @@ fn result(f: &Fixture, run_id: &str) -> Value {
         .read(&key(), |tx| tx.run_summary::<RunMeta>(run_id))
         .unwrap()
         .unwrap();
-    f.runner.run_result_of(&key(), &session, &run).unwrap()
+    done(f.runner.run_result_of(&key(), &session, &run)).unwrap()
 }
 
 fn same(new: Result<String, Refusal>, old: Result<String, Refusal>, what: &str) {

@@ -576,12 +576,15 @@ impl Runner {
                     .collect(),
             ),
             Survivors::Prefix(count) => {
-                let kept = self
+                // Read from the harness with no store connection held; each body is
+                // checked against the digest its index row took at intake.
+                let ((), kept) = self
                     .store
-                    .snapshot_reading_bodies(session_ref, |tx| {
+                    .entries_later(session_ref, false, |tx| {
                         let index = tx.full_entry_index(&old)?.entries;
-                        tx.hydrate(index.into_iter().take(count).collect())
+                        Ok(((), index.into_iter().take(count).collect()))
                     })
+                    .await
                     .map_err(unreadable!())?;
                 (
                     kept.iter().map(|entry| entry.raw.clone()).collect(),

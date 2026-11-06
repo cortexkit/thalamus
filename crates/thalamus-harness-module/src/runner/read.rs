@@ -27,6 +27,26 @@ pub(super) const MAX_LIMIT: u64 = 500;
 /// Room a descriptors page keeps for its own members (`history_version`, `head`,
 /// `next_from_ordinal`) beside its entries.
 const PAGE_ENVELOPE_ROOM: usize = 64 * 1024;
+/// The most stored bytes of entry bodies a descriptors page reads from the harness in
+/// one batch, so a page of large entries is never held in memory whole.
+const DESCRIBED_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// The ordinals of a descriptors page's next batch of entries, from `sizes` (each entry's
+/// stored size, in page order): the first, then as many more as fit
+/// [`DESCRIBED_BATCH_BYTES`] together. It stops before an entry the store no longer holds.
+fn described_batch(sizes: &[(u64, Option<usize>)]) -> Vec<u64> {
+    let mut batch = Vec::new();
+    let mut total = 0usize;
+    for &(ordinal, size) in sizes {
+        let Some(size) = size else { break };
+        if !batch.is_empty() && total + size > DESCRIBED_BATCH_BYTES {
+            break;
+        }
+        batch.push(ordinal);
+        total += size;
+    }
+    batch
+}
 
 /// What the runner reads from one host row; the row's bytes are kept beside it.
 #[derive(Clone)]
@@ -793,7 +813,7 @@ impl Runner {
         sends: &[SendRecord],
     ) -> Result<BTreeMap<String, String>, &'static str> {
         use cortexkit_role_llm_runner::delivery_order::{EntryDelivery, Mode};
-        let ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+        let ledger = &self.receipts;
         let mut deliveries = BTreeMap::new();
         for send in sends {
             if let Some(landing) = send.ordered.as_ref().and_then(|o| o.tool_result.as_ref()) {
@@ -922,6 +942,7 @@ impl Runner {
                 senders: false,
             },
         )
+        .await
     }
 
     /// One `session.read` page of the current lineage, after observation. It reads the
@@ -929,10 +950,12 @@ impl Runner {
     /// fit), each entry's stored run and delivery, and for each run on the page its
     /// state and newest ordinal: never the lineage's other entries, sends or runs.
     /// In descriptors mode it reads each served entry's envelope columns and descriptor
-    /// record instead; the body only for an entry with no record yet, to compute and
-    /// store it (see [`Self::described`]).
+    /// record, and its body, which the described form is rebuilt from (see
+    /// [`Self::described`]); an entry with no record yet gets one computed from that body
+    /// and stored. Either way the bodies the runner doesn't hold are read from the
+    /// harness in one batch for the page, with no store connection held while it answers.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn page(
+    pub(super) async fn page(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -957,10 +980,12 @@ impl Runner {
             other => other,
         };
         // A run's entry is marked final when the run has ended and this is the newest
-        // entry it owns. Each run on the page is looked up once.
-        let finals: std::cell::RefCell<BTreeMap<String, Option<u64>>> = Default::default();
+        // entry it owns. Each run on the page is looked up once. The lookups are kept
+        // behind mutexes so the page's future can move between threads while it waits
+        // for the harness.
+        let finals: std::sync::Mutex<BTreeMap<String, Option<u64>>> = Default::default();
         let final_of = |run_id: &str| -> Result<Option<u64>, Refusal> {
-            if let Some(found) = finals.borrow().get(run_id) {
+            if let Some(found) = finals.lock().unwrap_or_else(|p| p.into_inner()).get(run_id) {
                 return Ok(*found);
             }
             let found = self.store.snapshot(session_ref, |tx| {
@@ -972,25 +997,31 @@ impl Runner {
                 }
                 tx.last_run_ordinal(&session.lineage, run_id)
             })?;
-            finals.borrow_mut().insert(run_id.to_owned(), found);
+            finals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(run_id.to_owned(), found);
             Ok(found)
         };
         // Each run's stamp, looked up once per run on the page, and only when asked for.
-        let stamps: std::cell::RefCell<
+        let stamps: std::sync::Mutex<
             BTreeMap<String, Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>>,
         > = Default::default();
         let stamp_of = |run_id: &str| -> Result<
             Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
             Refusal,
         > {
-            if let Some(found) = stamps.borrow().get(run_id) {
+            if let Some(found) = stamps.lock().unwrap_or_else(|p| p.into_inner()).get(run_id) {
                 return Ok(found.clone());
             }
             let found = self
                 .store
                 .snapshot(session_ref, |tx| tx.run_summary::<RunMeta>(run_id))?
                 .and_then(|run| run.rich_ui);
-            stamps.borrow_mut().insert(run_id.to_owned(), found.clone());
+            stamps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(run_id.to_owned(), found.clone());
             Ok(found)
         };
         // Only the replies a stamped run's model wrote carry its stamp.
@@ -1073,7 +1104,7 @@ impl Runner {
             // Blocks identify the stored message and parts with intake-time digests.
             // Inline keeps its existing envelope and does not load descriptor records.
             let found = if media == MediaMode::Blocks {
-                Some(self.stored_description(session_ref, session, stored.ordinal, false)?)
+                Some(self.stored_description(session_ref, session, stored, false)?)
             } else {
                 None
             };
@@ -1135,63 +1166,6 @@ impl Runner {
         };
         let mut picked: Vec<(usize, String)> = Vec::new();
         let mut bytes = 0;
-        // The bodies of the page's entries, read from the harness in one batch before the
-        // loop below (`prefetch`); an entry the batch didn't cover is read on its own.
-        let prefetched: std::cell::RefCell<
-            std::collections::HashMap<usize, super::store::entries::Entry>,
-        > = Default::default();
-        let fetch = |index: usize| -> Result<super::store::entries::Entry, Refusal> {
-            let size = self
-                .store
-                .read(session_ref, |tx| {
-                    tx.entry_size(&session.lineage, index as u64)
-                })?
-                .ok_or_else(|| unreadable(index, "entry_missing"))?;
-            if size as u64 + FRAME_HEADER > FRAME_LIMIT {
-                // A marker read is bounded by the rendered bytes, not a photo's
-                // stored data URL. The descriptor record identifies those rows
-                // without loading an oversized text-only body just to reject it.
-                // Legacy rows without a record must be rendered to learn their size.
-                let marker_read = media == MediaMode::Inline
-                    && self
-                        .store
-                        .snapshot_reading_bodies(session_ref, |tx| {
-                            tx.described_entry(
-                                super::store::entry_codec::for_session(session)?,
-                                &session.lineage,
-                                index as u64,
-                                true,
-                            )
-                        })?
-                        .is_none_or(|entry| {
-                            super::attachments::has_media_refs(&entry.described.base)
-                        });
-                if !marker_read {
-                    return Err(Refusal::new(
-                        errors::REPLY_TOO_LARGE,
-                        "the message does not fit one transport frame",
-                        Some(
-                            json!({"bytes":size as u64 + FRAME_HEADER,"limit":FRAME_LIMIT,"subject":{"kind":"message","session":session_ref,"ordinal":index}}),
-                        ),
-                    ));
-                }
-            }
-            if let Some(entry) = prefetched.borrow_mut().remove(&index) {
-                return Ok(entry);
-            }
-            self.store
-                .entry_page_unlocked(
-                    session_ref,
-                    &session.lineage,
-                    super::store::entries::PageFrom::Range(index as u64),
-                    1,
-                    super::store::entries::MAX_ENTRY_BYTES,
-                )?
-                .entries
-                .into_iter()
-                .next()
-                .ok_or_else(|| unreadable(index, "entry_missing"))
-        };
         let fits =
             |bytes: usize, entry: &String, count: usize| count == 0 || bytes + entry.len() < cap;
         let ordinals = self.store.snapshot(session_ref, |tx| {
@@ -1201,22 +1175,26 @@ impl Runner {
                 limit.saturating_add(1),
             )
         })?;
+        let sizes = self.store.snapshot(session_ref, |tx| {
+            ordinals
+                .iter()
+                .take(limit)
+                .map(|&ordinal| Ok((ordinal, tx.entry_size(&session.lineage, ordinal)?)))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        // The bodies of the page's entries, read from the harness in one batch before the
+        // loop below; an entry the batch didn't cover is read when the loop reaches it.
+        let mut prefetched: std::collections::HashMap<usize, super::store::entries::Entry> =
+            Default::default();
         if media != MediaMode::Descriptors {
             // The entries this page can take, by their stored sizes: up to the limit, and
             // while their sizes fit the byte cap (the first always counts, as below). An
             // entry's served form is a little larger than its stored body, so the loop
             // may stop before the batch's end; it reads an entry past the batch on its
             // own. An entry too large for a frame ends the batch: the loop handles it.
-            let sizes = self.store.snapshot(session_ref, |tx| {
-                ordinals
-                    .iter()
-                    .take(limit)
-                    .map(|&ordinal| Ok((ordinal, tx.entry_size(&session.lineage, ordinal)?)))
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })?;
             let mut planned = Vec::new();
             let mut total = 0usize;
-            for (ordinal, size) in sizes {
+            for &(ordinal, size) in &sizes {
                 let Some(size) = size else { break };
                 if size as u64 + FRAME_HEADER > FRAME_LIMIT
                     || (!planned.is_empty() && total + size > cap)
@@ -1227,39 +1205,62 @@ impl Runner {
                 total += size;
             }
             if let (Some(&low), Some(&high)) = (planned.iter().min(), planned.iter().max()) {
-                let page = self.store.entry_page_unlocked(
-                    session_ref,
-                    &session.lineage,
-                    super::store::entries::PageFrom::Range(low),
-                    (high - low + 1) as usize,
-                    super::store::entries::MAX_ENTRY_BYTES,
-                )?;
-                prefetched.borrow_mut().extend(
+                let page = self
+                    .store
+                    .entry_page_later(
+                        session_ref,
+                        &session.lineage,
+                        super::store::entries::PageFrom::Range(low),
+                        (high - low + 1) as usize,
+                        super::store::entries::MAX_ENTRY_BYTES,
+                    )
+                    .await?;
+                prefetched.extend(
                     page.entries
                         .into_iter()
                         .map(|entry| (entry.ordinal as usize, entry)),
                 );
             }
         }
-        let produce = |index: usize| -> Result<String, Refusal> {
-            match media {
-                MediaMode::Descriptors => self.described(
-                    session_ref,
-                    session,
-                    index as u64,
-                    &final_of,
-                    &entry_stamp,
-                    options,
-                ),
-                _ => encode(&fetch(index)?),
-            }
-        };
-        for index in ordinals {
+        for (position, &index) in ordinals.iter().enumerate() {
             let index = index as usize;
             if picked.len() == limit {
                 break;
             }
-            let entry = match produce(index) {
+            let produced = match media {
+                MediaMode::Descriptors => {
+                    // A described entry is rebuilt from its body, so every entry's body is
+                    // read: the rest of the page's in one batch, as large as
+                    // `DESCRIBED_BATCH_BYTES` of stored bytes allows, when the loop
+                    // reaches one the last batch didn't hold.
+                    if !prefetched.contains_key(&index) {
+                        let batch = described_batch(sizes.get(position..).unwrap_or_default());
+                        prefetched.extend(
+                            self.page_entries_at(session_ref, &session.lineage, &batch)
+                                .await?,
+                        );
+                    }
+                    match prefetched.remove(&index) {
+                        Some(stored) => self.described(
+                            session_ref,
+                            session,
+                            &stored,
+                            &final_of,
+                            &entry_stamp,
+                            options,
+                        ),
+                        None => Err(unreadable(index, "entry_missing")),
+                    }
+                }
+                _ => match self
+                    .fetch(session_ref, session, media, index, &mut prefetched)
+                    .await
+                {
+                    Ok(stored) => encode(&stored),
+                    Err(error) => Err(error),
+                },
+            };
+            let entry = match produced {
                 Ok(entry) => entry,
                 Err(error) if error.code == errors::REPLY_TOO_LARGE && !picked.is_empty() => break,
                 Err(error) => return Err(error),
@@ -1334,35 +1335,163 @@ impl Runner {
         }
     }
 
+    /// The entry at `index` with its body, for a page that serves bodies (not
+    /// descriptors): from the page's batch (`prefetched`) when it holds the entry, else
+    /// read on its own, with no store connection held while the harness answers. An entry
+    /// too large for one transport frame is refused, unless an inline page can serve it
+    /// with its media replaced by markers.
+    async fn fetch(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        media: MediaMode,
+        index: usize,
+        prefetched: &mut std::collections::HashMap<usize, super::store::entries::Entry>,
+    ) -> Result<super::store::entries::Entry, Refusal> {
+        let unreadable = |problem: &str| {
+            tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal = index, problem, "session.read page refused");
+            Refusal::transient("a transcript entry cannot be read right now")
+        };
+        let size = self
+            .store
+            .read(session_ref, |tx| {
+                tx.entry_size(&session.lineage, index as u64)
+            })?
+            .ok_or_else(|| unreadable("entry_missing"))?;
+        let mut entry = prefetched.remove(&index);
+        if size as u64 + FRAME_HEADER > FRAME_LIMIT {
+            // A marker read is bounded by the rendered bytes, not a photo's stored data
+            // URL. The descriptor record identifies those rows without loading an
+            // oversized text-only body just to reject it. Legacy rows without a record
+            // must be rendered to learn their size.
+            let marker_read = media == MediaMode::Inline
+                && if self.store.snapshot(session_ref, |tx| {
+                    tx.has_entry_description(&session.lineage, index as u64)
+                })? {
+                    if entry.is_none() {
+                        entry = self.entry_alone(session_ref, session, index).await?;
+                    }
+                    let stored = entry.as_ref().ok_or_else(|| unreadable("entry_missing"))?;
+                    self.store
+                        .snapshot(session_ref, |tx| {
+                            tx.described_entry(
+                                super::store::entry_codec::for_session(session)?,
+                                &session.lineage,
+                                index as u64,
+                                true,
+                                Some(stored),
+                            )
+                        })?
+                        .is_none_or(|described| {
+                            super::attachments::has_media_refs(&described.described.base)
+                        })
+                } else {
+                    true
+                };
+            if !marker_read {
+                return Err(Refusal::new(
+                    errors::REPLY_TOO_LARGE,
+                    "the message does not fit one transport frame",
+                    Some(
+                        json!({"bytes":size as u64 + FRAME_HEADER,"limit":FRAME_LIMIT,"subject":{"kind":"message","session":session_ref,"ordinal":index}}),
+                    ),
+                ));
+            }
+        }
+        match entry {
+            Some(entry) => Ok(entry),
+            None => self
+                .entry_alone(session_ref, session, index)
+                .await?
+                .ok_or_else(|| unreadable("entry_missing")),
+        }
+    }
+
+    /// The entry at `index` of the session's lineage with its body, read on its own.
+    async fn entry_alone(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        index: usize,
+    ) -> Result<Option<super::store::entries::Entry>, Refusal> {
+        Ok(self
+            .store
+            .entry_page_later(
+                session_ref,
+                &session.lineage,
+                super::store::entries::PageFrom::Range(index as u64),
+                1,
+                super::store::entries::MAX_ENTRY_BYTES,
+            )
+            .await?
+            .entries
+            .into_iter()
+            .next())
+    }
+
+    /// The entries at `ordinals` of `lineage` with their bodies, by ordinal: their index
+    /// rows in one snapshot, then the bodies the runner doesn't hold in one read from the
+    /// harness, with no store connection held while it answers.
+    async fn page_entries_at(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        ordinals: &[u64],
+    ) -> Result<std::collections::HashMap<usize, super::store::entries::Entry>, Refusal> {
+        let ((), found) = self
+            .store
+            .entries_later(session_ref, false, |tx| {
+                Ok(((), tx.entry_indexes_at(lineage, ordinals)?))
+            })
+            .await?;
+        Ok(found
+            .into_iter()
+            .map(|entry| (entry.ordinal as usize, entry))
+            .collect())
+    }
+
     /// Reuse intake-time digests for blocks and descriptors. Older entries acquire a
     /// descriptor record once, so later reads never hash their messages again.
-    /// `ordinal`'s descriptor record, computed once from the entry when it has none.
-    /// `rebuild` also rebuilds the described message (see `described_entry`).
+    /// `stored`'s descriptor record (an entry read with its body), computed once from the
+    /// entry when it has none. `rebuild` also rebuilds the described message from that
+    /// body (see `described_entry`).
     fn stored_description(
         &self,
         session_ref: &str,
         session: &SessionRecord,
-        ordinal: u64,
+        stored: &super::store::entries::Entry,
         rebuild: bool,
     ) -> Result<super::store::media::DescribedEntry, Refusal> {
         let lineage = &session.lineage;
+        let ordinal = stored.ordinal;
         let codec = super::store::entry_codec::for_session(session)
             .map_err(|_| Refusal::transient("a transcript entry cannot be read right now"))?;
-        match self
-            .store
-            .snapshot_reading_bodies(session_ref, |tx| {
-                tx.described_entry(codec, lineage, ordinal, rebuild)
-            })?
-        {
+        match self.store.snapshot(session_ref, |tx| {
+            tx.described_entry(codec, lineage, ordinal, rebuild, Some(stored))
+        })? {
             Some(found) => Ok(found),
             None => self
                 .store
                 .write(session_ref, |tx| {
-                    if let Some(entry) = tx.entry_at(lineage, ordinal)? {
+                    // The record is computed from the body read before this transaction,
+                    // only while the entry at `ordinal` is still that same message with
+                    // the same digest.
+                    if tx
+                        .entry_identity(lineage, ordinal)?
+                        .is_some_and(|(mid, digest)| {
+                            mid == stored.mid && digest == stored.entry_digest
+                        })
+                    {
                         tracing::info!(target: "runner", reason = "entry_descriptors_backfilled", ordinal, "descriptor record computed for an older entry");
-                        tx.describe_entry(lineage, ordinal, &entry.mid, &entry.raw, entry.tag_rendered);
+                        tx.describe_entry(
+                            lineage,
+                            ordinal,
+                            &stored.mid,
+                            &stored.raw,
+                            stored.tag_rendered,
+                        );
                     }
-                    tx.described_entry(codec, lineage, ordinal, rebuild)
+                    tx.described_entry(codec, lineage, ordinal, rebuild, Some(stored))
                 })?
                 .ok_or_else(|| {
                     tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal, problem = "entry_descriptors_missing", "session.read page refused");
@@ -1431,24 +1560,26 @@ impl Runner {
     /// One descriptors-mode page entry, from the entry's envelope columns and its
     /// descriptor record: the message with media and large payloads already replaced at
     /// intake, the fixed-budget fallback applied with references hashed at intake, and
-    /// the stored content digests. The entry's body is read only when it has no record
-    /// yet, to compute and store that record once.
+    /// the stored content digests. The described message is rebuilt from `stored`, the
+    /// entry read with its body; an entry with no record yet gets one computed from that
+    /// body and stored once.
     #[allow(clippy::too_many_arguments)]
     fn described(
         &self,
         session_ref: &str,
         session: &SessionRecord,
-        ordinal: u64,
+        stored: &super::store::entries::Entry,
         final_of: &dyn Fn(&str) -> Result<Option<u64>, Refusal>,
         entry_stamp: &EntryStamp<'_>,
         options: ReadOptions,
     ) -> Result<String, Refusal> {
+        let ordinal = stored.ordinal;
         let display_facts = options.display_facts;
         let unreadable = |problem: &str| {
             tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal, problem, "session.read page refused");
             Refusal::transient("a transcript entry cannot be read right now")
         };
-        let found = self.stored_description(session_ref, session, ordinal, true)?;
+        let found = self.stored_description(session_ref, session, stored, true)?;
         let base = &found.described.base;
         let mid = message_id(&session.harness, base)
             .filter(|id| !id.is_empty())
@@ -1685,7 +1816,7 @@ impl Runner {
         if let Some(usage) = self.store.snapshot(&session_ref, |tx| tx.session_usage())? {
             meta = meta.with_usage(usage);
         }
-        if let Some(model) = self.head_model(&session_ref, &session)? {
+        if let Some(model) = self.head_model(&session_ref, &session).await? {
             meta = meta.with_model(model);
         }
         let declared = super::delivery_describe(self.mode, &session.harness)
@@ -1702,8 +1833,9 @@ impl Runner {
     /// send that names no model runs under it. Otherwise the provider and model the
     /// newest user message names when it names both, since the person may switch models
     /// in their own client, and otherwise the model the session froze. Read from that one
-    /// stored row, never from history.
-    fn head_model(
+    /// stored row, never from history, with no store connection held while the harness
+    /// serves it.
+    async fn head_model(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -1718,7 +1850,11 @@ impl Runner {
         }
         let newest = self
             .store
-            .snapshot_reading_bodies(session_ref, |tx| tx.newest_user_raw(&session.lineage))?;
+            .entry_later(session_ref, false, |tx| {
+                tx.newest_user_index(&session.lineage)
+            })
+            .await?
+            .map(|entry| entry.raw);
         let text = |value: &Value| {
             value
                 .as_str()
@@ -1779,8 +1915,9 @@ impl Runner {
             .unwrap_or_default())
     }
 
-    /// One stored entry, parsed: the only transcript body status and result ever read.
-    fn entry_row(
+    /// One stored entry, parsed: the only transcript body status and result ever read. The
+    /// body is read from the harness with no store connection held.
+    async fn entry_row(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -1788,7 +1925,10 @@ impl Runner {
     ) -> Result<Row, Refusal> {
         let stored = self
             .store
-            .snapshot_reading_bodies(session_ref, |tx| tx.entry_at(&session.lineage, ordinal))?
+            .entry_later(session_ref, false, |tx| {
+                tx.entry_index_at(&session.lineage, ordinal)
+            })
+            .await?
             .ok_or_else(|| Refusal::transient("a transcript entry cannot be read right now"))?;
         let raw = RawValue::from_string(stored.raw)
             .map_err(|_| Refusal::transient("invalid ingested history"))?;
@@ -1824,13 +1964,13 @@ impl Runner {
         let Some(run) = self.run_in(&session_ref, &session, &run_id)? else {
             return Ok(json!({"state": "unknown"}));
         };
-        self.run_status_of(&session_ref, &session, &run)
+        self.run_status_of(&session_ref, &session, &run).await
     }
 
     /// The `run.status` answer for `run`, from its stored record and summary. It reads no
     /// transcript body unless the run asked for wake directives and completed, when it
     /// reads the run's final answer to parse them.
-    pub(super) fn run_status_of(
+    pub(super) async fn run_status_of(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -1873,12 +2013,13 @@ impl Runner {
         // `run.result` reads the same stored summary, so a run's status and its result
         // always report identical token counts.
         status = status.with_usage(facts.usage.clone());
-        status.directives = super::directives::evaluate(run, || {
-            facts
-                .final_assistant
-                .map(|ordinal| self.entry_row(session_ref, session, ordinal))
-                .transpose()
-        })?;
+        let final_row = match facts.final_assistant {
+            Some(ordinal) if super::directives::wants_final_row(run) => {
+                Some(self.entry_row(session_ref, session, ordinal).await?)
+            }
+            _ => None,
+        };
+        status.directives = super::directives::evaluate(run, || Ok(final_row))?;
         if run.terminal() {
             if let Some(finish) = normalized_finish(session, &facts) {
                 status = status.with_finish(finish);
@@ -1891,7 +2032,7 @@ impl Runner {
             }
             // The same result `run.result` serves, read from it so the two always agree.
             if super::structured::of_session(&session.frozen).is_some() {
-                let result = self.run_result_of(session_ref, session, run)?;
+                let result = self.run_result_of(session_ref, session, run).await?;
                 if let Some(structured) = result.get("structured_output") {
                     value["structured_output"] = structured.clone();
                 }
@@ -1912,12 +2053,12 @@ impl Runner {
         let run = self
             .run_in(&session_ref, &session, &request.run_id)?
             .ok_or_else(unknown)?;
-        self.run_result_of(&session_ref, &session, &run)
+        self.run_result_of(&session_ref, &session, &run).await
     }
 
     /// The `run.result` answer for `run`, from its stored record and summary. The only
     /// transcript body it reads is the final message of a completed run.
-    pub(super) fn run_result_of(
+    pub(super) async fn run_result_of(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -1951,7 +2092,7 @@ impl Runner {
         // there is none, the run's newest entry of any role.
         let index = facts.final_assistant.or(facts.last_entry);
         let final_row = match (run.state == "completed", index) {
-            (true, Some(index)) => Some((index, self.entry_row(session_ref, session, index)?)),
+            (true, Some(index)) => Some((index, self.entry_row(session_ref, session, index).await?)),
             _ => None,
         };
         result.directives = super::directives::evaluate(run, || {

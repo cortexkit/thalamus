@@ -1242,6 +1242,9 @@ pub struct Runner {
     self_ref: std::sync::Weak<Runner>,
     store: Store,
     ledger: crate::management::SharedLedger,
+    /// Delivery receipts, read without holding `ledger` or the store's writer: a plain
+    /// read of a receipt needs neither.
+    receipts: thalamus_harness::ledger::Receipts,
     hosts: BTreeMap<String, Arc<dyn host::Host>>,
     plans: Option<Arc<dyn Provider>>,
     billing: std::sync::RwLock<Option<Arc<billing::Billing>>>,
@@ -1519,10 +1522,11 @@ impl Runner {
             tracing::info!(target: "runner", moved,
                 "moved the plan members of records written before parts into the parts table");
         }
-        ledger
-            .lock()
-            .map_err(|_| "ledger mutex poisoned")?
-            .on_receipt_change(wake_on_outcome(wake.clone()));
+        let receipts = {
+            let mut held = ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+            held.on_receipt_change(wake_on_outcome(wake.clone()));
+            held.receipts()
+        };
         let commands_started = clock();
         let lifecycle = lifecycle::Lifecycle::from_env()?;
         Ok(Arc::new_cyclic(|weak| Self {
@@ -1530,6 +1534,7 @@ impl Runner {
             self_ref: weak.clone(),
             store,
             ledger,
+            receipts,
             hosts,
             plans,
             billing: std::sync::RwLock::new(None),

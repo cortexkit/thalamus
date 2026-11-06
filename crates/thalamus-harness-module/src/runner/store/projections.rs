@@ -331,6 +331,18 @@ impl Tx<'_> {
 
     /// One entry, body included.
     pub(crate) fn entry_at(&self, lineage: &str, ordinal: u64) -> rusqlite::Result<Option<Entry>> {
+        self.entry_index_at(lineage, ordinal)
+            .and_then(|e| self.hydrate_one(e))
+    }
+
+    /// [`Self::entry_at`]'s index row, its body there only when the runner holds it: the
+    /// caller reads the rest back from the harness after its transaction
+    /// ([`Tx::body_read`]).
+    pub(crate) fn entry_index_at(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+    ) -> rusqlite::Result<Option<Entry>> {
         self.tx
             .query_row(
                 &format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3"),
@@ -338,7 +350,29 @@ impl Tx<'_> {
                 extract,
             )
             .optional()
-            .and_then(|e| self.hydrate_one(e))
+    }
+
+    /// The entry at each of `ordinals` that the store holds, as index rows, their bodies
+    /// there only where the runner holds them: the caller reads the rest back from the
+    /// harness after its transaction ([`Tx::body_read`]).
+    pub(crate) fn entry_indexes_at(
+        &self,
+        lineage: &str,
+        ordinals: &[u64],
+    ) -> rusqlite::Result<Vec<Entry>> {
+        let mut query = self.tx.prepare(&format!(
+            "SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3"
+        ))?;
+        let mut found = Vec::with_capacity(ordinals.len());
+        for ordinal in ordinals {
+            if let Some(entry) = query
+                .query_row(params![self.session_ref, lineage, ordinal], extract)
+                .optional()?
+            {
+                found.push(entry);
+            }
+        }
+        Ok(found)
     }
 
     /// The id of the lineage's newest entry the host stored, passing over entries the
@@ -356,7 +390,16 @@ impl Tx<'_> {
 
     /// The lineage's newest assistant entry, found through the role index: the only body
     /// read.
+    #[cfg(test)]
     pub(crate) fn newest_assistant(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {
+        self.newest_assistant_index(lineage)
+            .and_then(|e| self.hydrate_one(e))
+    }
+
+    /// The lineage's newest assistant entry, found through the role index, as its index
+    /// row: its body is there only when the runner holds it, and the caller reads the
+    /// rest back from the harness after its transaction.
+    pub(crate) fn newest_assistant_index(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {
         self.tx
             .query_row(
                 &format!(
@@ -367,7 +410,6 @@ impl Tx<'_> {
                 extract,
             )
             .optional()
-            .and_then(|e| self.hydrate_one(e))
     }
 
     /// The id of the newest assistant entry before `ordinal`, found through the role

@@ -111,6 +111,33 @@ async fn expiry_retries_failed_shim_transaction_after_host_deleted() {
     assert_eq!(journal.cursor(&native).unwrap().seq, 0);
 }
 
+/// Two callers that both read the session before either expired it (the sweep, and a
+/// send that arrived meanwhile) retire its lifetime once. The second finds the cleanup
+/// the first started, inside its own removal transaction, and leaves the session as the
+/// first retired it instead of retiring it again.
+#[tokio::test]
+async fn a_lifetime_two_callers_both_saw_live_is_retired_once() {
+    let h = hosted();
+    h.admit().await;
+    h.read().await;
+    let key = h.session_ref();
+    let live = h.f.runner.session(&key).unwrap().unwrap();
+    let mut first = live.clone();
+    h.f.runner.retire(&key, &mut first, 1_000).unwrap();
+    let retired = h.f.runner.session(&key).unwrap().unwrap();
+    assert_eq!(retired.expired_at, Some(1_000));
+    let mut second = live.clone();
+    h.f.runner
+        .retire(&key, &mut second, 2_000)
+        .expect("the second retirement failed");
+    let after = h.f.runner.session(&key).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(&after).unwrap(),
+        serde_json::to_value(&retired).unwrap(),
+        "the lifetime was retired a second time"
+    );
+}
+
 #[tokio::test]
 async fn expiry_retries_native_deletion_from_tombstone() {
     let mut h = hosted();
