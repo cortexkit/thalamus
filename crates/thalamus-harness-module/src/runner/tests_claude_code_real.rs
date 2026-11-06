@@ -6,13 +6,15 @@
 //! These need the pinned Claude Code (`probes/claude-code-linux/fetch.sh` stages it; name
 //! the binary in `THALAMUS_CLAUDE_CODE_BIN`) and `python3`, and run on Linux. Each
 //! session gets its own private HOME and config folder under the test's scratch folder,
-//! a placeholder API key, and the loopback stand-in as its model; nothing reaches a real
-//! account. Until the module's own MCP server lands, the spike's one-tool `mcp_stub.py`
-//! serves the plan's `echo` tool under the server name `thalamus`.
+//! its launch secret as API key, the module's mod, and the loopback stand-in as its model
+//! in the gateway's place; nothing reaches a real account. The plan's one tool, `echo`,
+//! is served by the module's MCP server and runs in its tool lane, answered by the fake
+//! provider the runner tests use.
 use super::tests::fakes::{FakeProvider, ProviderHandle};
 use super::tests::{owner, settle};
 use super::Runner;
-use crate::claude_code::host::{ClaudeCodeHost, SessionTools};
+use crate::claude_code::host::{ClaudeCodeHost, Tools};
+use crate::claude_code::mcp;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,17 +28,6 @@ impl Drop for Kill {
     }
 }
 
-/// The plan's tools for these tests: the spike's MCP stub, serving `echo`.
-struct StubTools {
-    mcp: Value,
-}
-
-impl SessionTools for StubTools {
-    fn mcp_config(&self, _session_ref: &str) -> Result<Value, String> {
-        Ok(self.mcp.clone())
-    }
-}
-
 struct Rig {
     runner: Arc<Runner>,
     host: Arc<ClaudeCodeHost>,
@@ -47,7 +38,7 @@ struct Rig {
     store: Arc<cortexkit_store::SqliteStore>,
     ledger: crate::management::SharedLedger,
     config: crate::claude_code::Config,
-    tools: Arc<StubTools>,
+    _listener: mcp::Listener,
     _standin: Kill,
     watcher: tokio::task::JoinHandle<()>,
 }
@@ -132,26 +123,20 @@ impl Rig {
         let config = crate::claude_code::Config {
             executable,
             version: crate::claude_code::process::PINNED_VERSION.into(),
-            plugin: None,
+            plugin: Some(repo().join("claude-code-plugin/thalamus")),
         };
-        let tools = Arc::new(StubTools {
-            mcp: json!({"mcpServers": {crate::claude_code::tool_names::SERVER: {
-                "type": "stdio",
-                "command": "python3",
-                "args": [
-                    repo().join("probes/claude-code-spike/mcp_stub.py"),
-                    out.join("mcp.log"),
-                ],
-            }}}),
-        });
         let provider = FakeProvider::with_modules(&["prefrontal-core"]);
         provider
             .texts
             .lock()
             .unwrap()
             .insert("prefrontal-core".into(), SYSTEM.into());
-        let (runner, host, watcher) =
-            Self::open(&store, &ledger, &config, &root, &provider, port, &tools);
+        provider.tool_replies.lock().unwrap().insert(
+            ("prefrontal-core".into(), "echo".into()),
+            json!({"content": [{"type": "text", "text": "echo: hi"}]}),
+        );
+        let (runner, host, listener, watcher) =
+            Self::open(&store, &ledger, &config, &root, &provider, port).await;
         Self {
             runner,
             host,
@@ -162,24 +147,25 @@ impl Rig {
             store,
             ledger,
             config,
-            tools,
+            _listener: listener,
             _standin: server,
             watcher,
         }
     }
 
-    /// A runner and its Claude Code host over `store`, as a module start brings them up.
-    fn open(
+    /// A runner, its Claude Code host and the module's MCP server over `store`, as a
+    /// module start brings them up.
+    async fn open(
         store: &Arc<cortexkit_store::SqliteStore>,
         ledger: &crate::management::SharedLedger,
         config: &crate::claude_code::Config,
         root: &Path,
         provider: &Arc<FakeProvider>,
         port: u16,
-        tools: &Arc<StubTools>,
     ) -> (
         Arc<Runner>,
         Arc<ClaudeCodeHost>,
+        mcp::Listener,
         tokio::task::JoinHandle<()>,
     ) {
         let host = ClaudeCodeHost::new(ledger.clone(), config.clone(), root);
@@ -195,11 +181,18 @@ impl Rig {
         )
         .unwrap();
         host.attach_runner(&runner);
-        // Until the gateway lands, Claude Code talks to the stand-in directly.
+        // The stand-in in the gateway's place: Claude Code sends it its requests as they
+        // are, plan tools under Claude Code's names.
         host.set_gateway(format!("http://127.0.0.1:{port}"));
-        host.set_tools(tools.clone());
+        let server = mcp::Server::new();
+        let listener = mcp::listen(server.clone()).await.unwrap();
+        host.set_tools(Tools {
+            server,
+            url: listener.url.clone(),
+            lane: mcp::ModuleLane::new(runner.clone(), ledger.clone()),
+        });
         let watcher = runner.spawn_watcher();
-        (runner, host, watcher)
+        (runner, host, listener, watcher)
     }
 
     /// Stop the module and start it again over the same store and folders, as a deploy
@@ -207,18 +200,19 @@ impl Rig {
     async fn restart(&mut self) {
         self.host.shutdown().await;
         self.watcher.abort();
-        let (runner, host, watcher) = Self::open(
+        let (runner, host, listener, watcher) = Self::open(
             &self.store,
             &self.ledger,
             &self.config,
             &self.root,
             &self.provider,
             self.port,
-            &self.tools,
-        );
+        )
+        .await;
         runner.background_recovery().await;
         self.runner = runner;
         self.host = host;
+        self._listener = listener;
         self.watcher = watcher;
     }
 
@@ -347,8 +341,13 @@ async fn real_claude_code_runs_a_plan_tool_and_serves_what_the_model_was_sent() 
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
-    let mcp = std::fs::read_to_string(rig.out.join("mcp.log")).unwrap();
-    assert!(mcp.contains("\"tools/call\""), "the plan tool ran: {mcp}");
+    let calls = rig.provider.requests.lock().unwrap().clone();
+    assert!(
+        calls
+            .iter()
+            .any(|(_, request)| request.to_string().contains("echo")),
+        "the plan tool ran in the module's lane: {calls:?}"
+    );
     let sent = rig.requests();
     assert_eq!(sent.len(), 2, "one request per step");
     let last = sent.last().unwrap();

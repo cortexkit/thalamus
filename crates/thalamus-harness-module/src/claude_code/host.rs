@@ -18,7 +18,8 @@
 //!
 //! The process's model requests go to the module's gateway, and its tools come from the
 //! module's MCP server; both are wired in by the module ([`ClaudeCodeHost::set_gateway`],
-//! [`ClaudeCodeHost::set_tools`]).
+//! [`ClaudeCodeHost::set_tools`]), and the host answers the gateway which launch each
+//! session's requests come from ([`super::gateway::GatewaySessions`]).
 use super::journal::{Journal, JournalError};
 use super::process::{self, Spec};
 use super::stream::{self, Event, Progress};
@@ -67,14 +68,15 @@ const SETTLE: Duration = Duration::from_secs(4);
 /// journal: the reason the runner gives a transcript it can't read.
 const UNREADABLE: &str = "transcript_unreadable";
 
-/// What a Claude Code session needs from the module's MCP server (the head wires it in).
-/// The server serves each session the tool definitions the runner froze for it (the
-/// session's surface, `Runner::surface_in_effect`), which the host also allows Claude
-/// Code to call.
-pub trait SessionTools: Send + Sync {
-    /// The `--mcp-config` value naming the one MCP server, [`super::tool_names::SERVER`],
-    /// that serves session `session_ref` its plan's tools.
-    fn mcp_config(&self, session_ref: &str) -> Result<Value, String>;
+/// The module's MCP server for the sessions' plan tools, and the tool lane their calls
+/// run in. The server serves each session the tool definitions the runner froze for it
+/// (the session's surface), which the host also allows Claude Code to call.
+#[derive(Clone)]
+pub struct Tools {
+    pub server: Arc<super::mcp::Server>,
+    /// The server's address (its [`super::mcp::Listener`]'s).
+    pub url: String,
+    pub lane: Arc<super::mcp::ModuleLane>,
 }
 
 /// The stdin `uuid` of a delivery: derived from the delivery's id, so the conversation row
@@ -129,6 +131,8 @@ struct Session {
     model: String,
     folder: PathBuf,
     file: PathBuf,
+    /// The secret the running process was launched with, which its model requests carry.
+    launch_secret: Mutex<Option<super::gateway::LaunchSecret>>,
     state: Mutex<State>,
     process: tokio::sync::Mutex<Option<Live>>,
     journal: tokio::sync::Mutex<Journal>,
@@ -158,7 +162,7 @@ pub struct ClaudeCodeHost {
     folder: PathBuf,
     ledger: SharedLedger,
     gateway: RwLock<Option<String>>,
-    tools: RwLock<Option<Arc<dyn SessionTools>>>,
+    tools: RwLock<Option<Tools>>,
     runner: OnceLock<Weak<Runner>>,
     version_checked: tokio::sync::Mutex<bool>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -186,15 +190,15 @@ impl ClaudeCodeHost {
         let _ = self.runner.set(Arc::downgrade(runner));
     }
 
-    /// The loopback address of the module's gateway, which every model request of every
-    /// session goes to. No process starts before it is known.
+    /// The loopback address of the module's gateway (`Gateway::base_url`), which every
+    /// model request of every session goes to. No process starts before it is known.
     pub fn set_gateway(&self, url: impl Into<String>) {
         *self.gateway.write().unwrap_or_else(|p| p.into_inner()) = Some(url.into());
     }
 
     /// The module's MCP server for the sessions' plan tools. No process starts before
     /// it is known.
-    pub fn set_tools(&self, tools: Arc<dyn SessionTools>) {
+    pub fn set_tools(&self, tools: Tools) {
         *self.tools.write().unwrap_or_else(|p| p.into_inner()) = Some(tools);
     }
 
@@ -273,6 +277,7 @@ impl ClaudeCodeHost {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
             .ok_or("the MCP server isn't running")?;
+        let host: Arc<dyn Host> = self.me.upgrade().ok_or("the host is shutting down")?;
         self.checked_version().await?;
         // The plan's system text and tools, as the runner froze them for the session.
         let surface = self
@@ -291,7 +296,17 @@ impl ClaudeCodeHost {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
-            mcp_config: tools.mcp_config(&session.reference)?,
+            mcp_config: {
+                // The session's token is admitted before Claude Code can ask for its tools.
+                let claude_session = session.id.to_string();
+                let token = tools.server.admit(
+                    &claude_session,
+                    tools
+                        .lane
+                        .session(&session.reference, &claude_session, host),
+                );
+                super::mcp::config_for(&tools.url, &token)
+            },
             allowed_tools: surface["tools"]
                 .as_array()
                 .into_iter()
@@ -301,8 +316,25 @@ impl ClaudeCodeHost {
                 .collect(),
             plugin: self.config.plugin.clone(),
             gateway,
+            launch_secret: String::new(),
         };
-        let started = process::start(&spec)?;
+        // A new secret for each launch: requests carrying an earlier one are refused.
+        let secret = super::gateway::LaunchSecret::generate();
+        let spec = Spec {
+            launch_secret: secret.expose().to_owned(),
+            ..spec
+        };
+        *session
+            .launch_secret
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(secret);
+        let started = match process::start(&spec) {
+            Ok(started) => started,
+            Err(error) => {
+                tools.server.release(&session.id.to_string());
+                return Err(error);
+            }
+        };
         let generation = {
             let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
             state.generation += 1;
@@ -322,6 +354,7 @@ impl ClaudeCodeHost {
             started.child,
             generation,
             exited_tx,
+            tools.server.clone(),
         ));
         let mut live = Live {
             stdin: started.stdin,
@@ -665,12 +698,29 @@ async fn wait_for_exit(
     mut child: thalamus_harness::process_identity::OwnedAsyncChild,
     generation: u64,
     exited: tokio::sync::watch::Sender<bool>,
+    tools: Arc<super::mcp::Server>,
 ) {
     let status = child.wait().await;
     let _ = exited.send(true);
     let Some(session) = session.upgrade() else {
         return;
     };
+    // The process's MCP token and its secret go with it, unless a newer process already
+    // took their place.
+    let current = session
+        .state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .generation
+        == generation;
+    if current {
+        tools.release(&session.id.to_string());
+        session
+            .launch_secret
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+    }
     tracing::info!(target: "claude_code", session = %session.reference, ?status, generation, "Claude Code exited");
     session.mark(|state| {
         if state.generation != generation {
@@ -719,6 +769,34 @@ async fn follow(host: Weak<ClaudeCodeHost>, session: Arc<Session>) {
             session.mark(|_| {});
         }
         host.sync(&session).await;
+    }
+}
+
+/// The gateway asks which hosted session a model request comes from, and routes its
+/// account through the runner as the hosts' auth plugins do.
+#[async_trait]
+impl super::gateway::GatewaySessions for ClaudeCodeHost {
+    fn session(&self, claude_session_id: &str) -> Option<super::gateway::HostedSession> {
+        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let session = sessions
+            .values()
+            .find(|session| session.id.to_string() == claude_session_id)?;
+        let secret = session
+            .launch_secret
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        Some(super::gateway::HostedSession {
+            session_ref: session.reference.clone(),
+            launch_secret: secret,
+        })
+    }
+
+    async fn route_account(&self, session_ref: &str, request: Value) -> Value {
+        match self.runner() {
+            Some(runner) => runner.route_account(session_ref, &request).await,
+            None => Value::Null,
+        }
     }
 }
 
@@ -830,6 +908,7 @@ impl Host for ClaudeCodeHost {
             model,
             folder,
             file: file.clone(),
+            launch_secret: Mutex::new(None),
             state: Mutex::new(State::default()),
             process: tokio::sync::Mutex::new(None),
             journal: tokio::sync::Mutex::new(Journal::new(&file)),

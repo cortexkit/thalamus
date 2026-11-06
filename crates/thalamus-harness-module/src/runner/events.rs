@@ -2014,17 +2014,25 @@ impl Runner {
         }
         // How the host's own turn ended for each active run, from a host whose stored
         // messages don't say how a step ended but which reports each turn's end itself
-        // (`Host::turn_ending`). Asked with every delivery the run's sends handed over.
+        // (`Host::turn_ending`). Asked with every delivery the run's sends handed over:
+        // the send that started it and its steers, read from their records, since a send
+        // once delivered is no longer among the live ones.
         let mut host_endings = BTreeMap::new();
         for run in runs
             .iter()
             .filter(|r| r.lineage == session.lineage && r.state == "active")
         {
-            let deliveries: Vec<DeliveryId> = sends
-                .iter()
-                .filter(|send| send.run_id == run.run_id && !send.delivery_id.is_empty())
-                .map(|send| DeliveryId(send.delivery_id.clone()))
-                .collect();
+            let mut deliveries = Vec::new();
+            for send_id in std::iter::once(&run.send_id)
+                .chain(&run.steers)
+                .filter(|id| !id.is_empty())
+            {
+                let send: Option<SendRecord> =
+                    self.store.read(session_ref, |tx| tx.send(send_id))?;
+                if let Some(send) = send.filter(|send| !send.delivery_id.is_empty()) {
+                    deliveries.push(DeliveryId(send.delivery_id));
+                }
+            }
             if deliveries.is_empty() {
                 continue;
             }

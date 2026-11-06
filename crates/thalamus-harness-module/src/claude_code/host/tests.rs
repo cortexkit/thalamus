@@ -107,6 +107,7 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         model: "claude-haiku-5-5".into(),
         folder: dir.join("s"),
         file: dir.join("s.jsonl"),
+        launch_secret: Mutex::new(None),
         state: Mutex::new(State {
             generation: 1,
             ..State::default()
@@ -207,4 +208,27 @@ async fn an_unregistered_session_asks_for_a_relaunch_and_a_process_needs_its_wir
     host.set_gateway("http://127.0.0.1:9");
     let error = host.ensure_running(&session).await.unwrap_err();
     assert!(error.contains("MCP"), "{error}");
+}
+
+/// The gateway takes a session's requests only while a launch of it runs, and only with
+/// that launch's secret.
+#[tokio::test]
+async fn the_gateway_knows_a_session_by_its_running_launch() {
+    use crate::claude_code::gateway::GatewaySessions;
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let id = session.id.to_string();
+    assert!(GatewaySessions::session(host.as_ref(), &id).is_none());
+    let secret = crate::claude_code::gateway::LaunchSecret::generate();
+    *session.launch_secret.lock().unwrap() = Some(secret.clone());
+    let hosted = GatewaySessions::session(host.as_ref(), &id).unwrap();
+    assert_eq!(hosted.session_ref, "ref");
+    assert_eq!(hosted.launch_secret.expose(), secret.expose());
+    assert!(GatewaySessions::session(host.as_ref(), "another-session").is_none());
+    // No runner, no routing: the gateway is answered that no account was chosen.
+    assert_eq!(
+        host.route_account("ref", json!({"op": "account_for"}))
+            .await,
+        Value::Null
+    );
 }

@@ -3,11 +3,11 @@
 //!
 //! Claude Code runs as `claude -p` over stream-json with nothing of the machine's own
 //! setup: an environment built from nothing but the session's private HOME, XDG and
-//! config folders, a placeholder API key (the module's gateway swaps in the account's
-//! credential on the way out, so Claude Code never holds a real one), and its model
-//! requests sent to that gateway. It offers the model only the plan's tools, from the
-//! module's MCP server, under the plan's system text. Every flag below was checked
-//! against `claude --help` of 2.1.318.
+//! config folders, and its model requests sent to the module's gateway with a secret of
+//! this launch as their API key (the gateway knows the launch by it and sends the
+//! account's credential on, so Claude Code never holds a real one). It offers the model
+//! only the plan's tools, from the module's MCP server, under the plan's system text.
+//! Every flag below was checked against `claude --help` of 2.1.318.
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,11 +19,6 @@ use tokio::io::AsyncReadExt;
 /// The one Claude Code version the host runs: the session file's request journal and the
 /// stream-json events it reads are internal to Claude Code and change between releases.
 pub const PINNED_VERSION: &str = "2.1.318";
-
-/// What `ANTHROPIC_API_KEY` holds, so Claude Code takes the API-key path and sends its
-/// requests without an interactive sign-in. It is not a credential: the gateway replaces
-/// it with the account routing picked.
-const PLACEHOLDER_KEY: &str = "sk-ant-placeholder-thalamus-gateway-swaps-this";
 
 /// How long `claude --version` may take.
 const VERSION_GRACE: Duration = Duration::from_secs(20);
@@ -52,6 +47,9 @@ pub struct Spec {
     pub plugin: Option<PathBuf>,
     /// The loopback address of the module's gateway (`ANTHROPIC_BASE_URL`).
     pub gateway: String,
+    /// This launch's secret, Claude Code's API key: the gateway takes a request only
+    /// with the secret of the session it names, and never sends it upstream.
+    pub launch_secret: String,
 }
 
 /// Claude Code's config folder inside a session's private folder.
@@ -88,6 +86,10 @@ impl Spec {
             "--tools",
             "",
             "--strict-mcp-config",
+            // No settings from the project's folder or the user's: a repository's own
+            // `.claude/settings.json` must not add hooks or permissions to the session.
+            "--setting-sources",
+            "",
         ]
         .map(str::to_owned)
         .to_vec();
@@ -126,14 +128,18 @@ impl Spec {
 
     /// Claude Code's whole environment for this start.
     pub fn environment(&self) -> BTreeMap<String, String> {
-        environment(&self.folder, Some(&self.gateway))
+        let mut env = environment(&self.folder);
+        env.insert("ANTHROPIC_BASE_URL".to_owned(), self.gateway.clone());
+        env.insert("ANTHROPIC_API_KEY".to_owned(), self.launch_secret.clone());
+        env
     }
 }
 
-/// The environment Claude Code runs under in `folder`: nothing from the module's own,
-/// only the private folders, the gateway (when given), the placeholder key, and the
-/// switches that keep Claude Code from compacting, updating or reporting anything.
-pub fn environment(folder: &Path, gateway: Option<&str>) -> BTreeMap<String, String> {
+/// The environment Claude Code runs under in `folder`, before a launch's gateway and
+/// secret: nothing from the module's own, only the private folders and the switches that
+/// keep Claude Code from compacting, updating or reporting anything, and what the
+/// module's MCP server needs for the plan's tools to reach the model whole.
+pub fn environment(folder: &Path) -> BTreeMap<String, String> {
     let home = folder.join("home");
     let path = |p: PathBuf| p.to_string_lossy().into_owned();
     let mut env = BTreeMap::from([
@@ -146,7 +152,6 @@ pub fn environment(folder: &Path, gateway: Option<&str>) -> BTreeMap<String, Str
         ("XDG_CACHE_HOME".to_owned(), path(home.join(".cache"))),
         ("TMPDIR".to_owned(), path(folder.join("tmp"))),
         ("CLAUDE_CONFIG_DIR".to_owned(), path(config_dir(folder))),
-        ("ANTHROPIC_API_KEY".to_owned(), PLACEHOLDER_KEY.to_owned()),
         // Neither `/compact` nor automatic compaction may run: this host doesn't serve
         // compaction, and a compaction Claude Code ran itself would rewrite the history
         // the runner holds.
@@ -162,9 +167,11 @@ pub fn environment(folder: &Path, gateway: Option<&str>) -> BTreeMap<String, Str
             "1".to_owned(),
         ),
     ]);
-    if let Some(gateway) = gateway {
-        env.insert("ANTHROPIC_BASE_URL".to_owned(), gateway.to_owned());
-    }
+    env.extend(
+        super::mcp::ENVIRONMENT
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+    );
     env
 }
 
@@ -205,7 +212,7 @@ pub async fn check_version(executable: &Path, folder: &Path) -> Result<(), Strin
         .arg("--version")
         .current_dir(folder)
         .env_clear()
-        .envs(environment(folder, None))
+        .envs(environment(folder))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -296,6 +303,7 @@ mod tests {
             allowed_tools: vec!["mcp__thalamus__echo".into(), "mcp__thalamus__read".into()],
             plugin: Some("/data/claude-code/mod".into()),
             gateway: "http://127.0.0.1:4100".into(),
+            launch_secret: "thalamus-launch-0123".into(),
         }
     }
 
@@ -308,7 +316,7 @@ mod tests {
             "--input-format\u{1}stream-json",
             "--output-format\u{1}stream-json",
             "--verbose",
-            "--tools\u{1}\u{1}--strict-mcp-config",
+            "--tools\u{1}\u{1}--strict-mcp-config\u{1}--setting-sources\u{1}\u{1}",
             "--system-prompt\u{1}You are the plan runner.",
             "--permission-mode\u{1}dontAsk",
             "--plugin-dir\u{1}/data/claude-code/mod",
@@ -344,7 +352,10 @@ mod tests {
         assert_eq!(env["DISABLE_COMPACT"], "1");
         assert_eq!(env["CLAUDE_CODE_ELEGANT_MEADOW"], "1");
         assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
-        assert!(env["ANTHROPIC_API_KEY"].contains("placeholder"));
+        assert_eq!(env["ANTHROPIC_API_KEY"], "thalamus-launch-0123");
+        for (name, value) in crate::claude_code::mcp::ENVIRONMENT {
+            assert_eq!(env[*name], *value, "{name}");
+        }
         // Nothing of the module's own environment reaches Claude Code.
         for name in [
             "USER",
