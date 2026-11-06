@@ -1,0 +1,6 @@
+{
+  "name": "turn-notes-auth-stand-in",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs"
+}

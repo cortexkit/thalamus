@@ -1,0 +1,455 @@
+//! Turn notes: the `turn_system` delivery mode (llm-runner `delivery_order`) on a host
+//! whose plugin renders each model request itself and asks the module first (OpenCode 2,
+//! Pi), and whose Anthropic auth plugin writes the provider request.
+//!
+//! A note is a send's text that goes out as a turn-scoped system message placed right
+//! after the tool results a model request carries; the provider clears it at the next
+//! user message. The runner decides and remembers; the auth plugin renders. At a model
+//! request that sends a tool result for the first time, a send whose list reaches
+//! `turn_system` before any other mode possible there lands as a note when all of these
+//! hold: the send's text was rendered from a plan template (only plan-vouched text may go
+//! out with system authority), the text fits the auth plugin's limit
+//! ([`MAX_TEXT_BYTES`]), and the auth plugin has reported that the request's model takes
+//! turn notes. Otherwise the list falls through to its next mode, as
+//! `delivery_order::choose` does, and a list naming only `turn_system` stays queued.
+//!
+//! A landed note keeps the same record a `tool_result` send keeps (`request_rides`): the
+//! tool call it follows, its exact text and when it landed, with `landed_as:
+//! "turn_system"`. It writes no transcript entry, and its record is never changed
+//! afterwards, so every later request lists the same note after the same call with the
+//! same bytes. The earlier part of each request then stays byte for byte what the
+//! provider already saw, which its prompt cache, and the signatures it puts on a model's
+//! reasoning, both depend on. Readers
+//! see it as a notice on that call and the compaction provider in the call's `delivered`
+//! list, as for a ride; only the form it went out in differs.
+//!
+//! Each model request's surface answer lists every live note of the session in landing
+//! order (`turn_notes`), and the plugin hands that list to the auth plugin through the
+//! routing accessor's `turn_notes()`. The auth plugin renders from history on every
+//! request, so a note missing from a later list would vanish from that request and break
+//! its cache. A note stops being listed only once the request no longer renders its call's
+//! result (a compaction view dropped that turn), or once the auth plugin reported it
+//! skipped. Notes are never appended to the tool result as a ride's text is.
+//!
+//! The auth plugin reports through the routing accessor's `report`, which the plugin
+//! forwards with the session's id: `{kind: "turn_notes_supported", model, supported}`,
+//! sent once per session and model and again when the answer changes, so it is kept
+//! durably on the session record; and `{kind: "turn_note_skipped", after_tool_use_id,
+//! reason}`, recorded on each note placed after that call. A model it never reported
+//! counts as unsupported. Note text is never logged.
+use super::tool_result::{Landing, SEPARATOR};
+use super::*;
+use cortexkit_role_llm_runner::delivery_order::Mode;
+
+/// The most bytes of UTF-8 text a note may carry: the auth plugin renders nothing
+/// longer, so a longer send falls through to its next listed mode instead.
+pub(crate) const MAX_TEXT_BYTES: usize = 16 * 1024;
+
+/// The report kinds the auth plugin sends about turn notes.
+pub(crate) mod kinds {
+    pub const SUPPORTED: &str = "turn_notes_supported";
+    pub const SKIPPED: &str = "turn_note_skipped";
+}
+
+/// What the session's auth plugin reported about turn notes, kept on the session record.
+/// The plugin reports each model once and again only when its answer changes, and its
+/// process may outlive this module, so the answers must survive a restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Support {
+    /// The latest answer for each model, by the model id the host names it with.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, bool>,
+    /// The model of the session's newest model request, as the plugin named it. A queued
+    /// send is held for the next request only while this model takes notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+}
+
+impl Support {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.models.is_empty() && self.current.is_none()
+    }
+
+    /// Whether `model` takes turn notes. A model with no report yet, or no model at all,
+    /// does not.
+    pub(crate) fn supports(&self, model: Option<&str>) -> bool {
+        model
+            .and_then(|model| self.models.get(model))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether the model of the session's newest model request takes turn notes.
+    pub(crate) fn supports_current(&self) -> bool {
+        self.supports(self.current.as_deref())
+    }
+}
+
+/// The auth plugin left a note out of a request, as it reported: `reason` exactly as
+/// given (for example `anchor_missing` or `before_user_message`), and when the runner
+/// recorded it. A skipped note is no longer listed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Skip {
+    pub reason: String,
+    pub at: u64,
+}
+
+/// A note as the auth plugin receives it: the provider's id of the tool call whose result
+/// it follows, and its text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TurnNote {
+    pub after_tool_use_id: String,
+    pub text: String,
+}
+
+/// Whether a send carrying `text` may go out as a note, the model aside: only text
+/// rendered from a plan template may take system authority, and only text the auth
+/// plugin will render.
+pub(crate) fn eligible(ordered: &super::delivery::OrderedSend, text: &str) -> bool {
+    ordered.template.is_some() && text.len() <= MAX_TEXT_BYTES
+}
+
+/// Whether a landed send went out as a note rather than appended to its tool result.
+pub(crate) fn is_note(send: &SendRecord) -> bool {
+    send.ordered
+        .as_ref()
+        .is_some_and(|ordered| ordered.landed_as == Some(Mode::TurnSystem))
+}
+
+/// The provider's id for the tool call a landing follows, as the request body carries
+/// it. On OpenCode 2 the landing's call key is `<message id>/<call id>`, and the stored
+/// call id is the provider's; on Pi the call key is already the call's id (`toolCallId`).
+pub(crate) fn tool_use_id(landing: &Landing) -> &str {
+    landing
+        .call_key
+        .strip_prefix(&format!("{}/", landing.mid))
+        .unwrap_or(&landing.call_key)
+}
+
+/// A note's text: exactly what the send carried, without the separator a landing record
+/// keeps in front of it.
+fn note_text(landing: &Landing) -> &str {
+    landing
+        .rendered
+        .strip_prefix(SEPARATOR)
+        .unwrap_or(&landing.rendered)
+}
+
+/// Removes the rides of `notes` from a render plan's `items`, so the plugin never appends
+/// a note to its tool result, and answers which of them the plan rendered: a note is
+/// listed only while the request still renders its call's result with the note in that
+/// result's `delivered` list. `notes` holds the notes' send ids.
+fn take_note_rides(
+    items: &mut Value,
+    notes: &std::collections::BTreeSet<&str>,
+) -> std::collections::BTreeSet<String> {
+    let mut rendered = std::collections::BTreeSet::new();
+    for item in items.as_array_mut().into_iter().flatten() {
+        // Read through `get_mut`: indexing a member an item lacks would add it.
+        let parts = item.get_mut("parts").and_then(Value::as_array_mut);
+        for part in parts.into_iter().flatten() {
+            let Some(rides) = part.get_mut("rides").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            rides.retain(|ride| match ride["send_id"].as_str() {
+                Some(id) if notes.contains(id) => {
+                    rendered.insert(id.to_owned());
+                    false
+                }
+                _ => true,
+            });
+            if rides.is_empty() {
+                if let Some(part) = part.as_object_mut() {
+                    part.remove("rides");
+                }
+            }
+        }
+    }
+    rendered
+}
+
+/// The notes a request lists, in landing order: those of `sends` (the session's note
+/// sends) that the request's plan rendered and that no skip ended.
+fn listed(sends: &[SendRecord], rendered: &std::collections::BTreeSet<String>) -> Vec<TurnNote> {
+    let mut notes: Vec<(&SendRecord, &Landing)> = sends
+        .iter()
+        .filter(|send| is_note(send) && rendered.contains(&send.send_id))
+        .filter(|send| {
+            send.ordered
+                .as_ref()
+                .is_some_and(|ordered| ordered.turn_note_skipped.is_none())
+        })
+        .filter_map(|send| Some((send, send.ordered.as_ref()?.tool_result.as_ref()?)))
+        .collect();
+    // Stable: notes landed by one request keep the order their sends were accepted in.
+    notes.sort_by_key(|(_, landing)| landing.at);
+    notes
+        .into_iter()
+        .map(|(_, landing)| TurnNote {
+            after_tool_use_id: tool_use_id(landing).to_owned(),
+            text: note_text(landing).to_owned(),
+        })
+        .collect()
+}
+
+impl Runner {
+    /// The live notes a model request lists, in landing order, given the items of the
+    /// plan it renders from (its compaction plan, or the rides-only plan of a session
+    /// without one). The notes' own rides are taken out of those items: the auth plugin
+    /// places a note, never the plugin's ride appending. A session that never landed a
+    /// note reads only the index of landed sends and decodes nothing.
+    pub(crate) fn request_turn_notes(
+        &self,
+        session_ref: &str,
+        items: Option<&mut Value>,
+    ) -> Result<Vec<TurnNote>, Error> {
+        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.turn_note_sends())?;
+        if sends.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: std::collections::BTreeSet<&str> =
+            sends.iter().map(|send| send.send_id.as_str()).collect();
+        let rendered = match items {
+            Some(items) => take_note_rides(items, &ids),
+            None => Default::default(),
+        };
+        Ok(listed(&sends, &rendered))
+    }
+
+    /// Puts the live notes a model request lists in its answer, `turn_notes`, given the
+    /// answer's plan (`plan` or `ride_plan`), whose own note rides are taken out. A step
+    /// answer always carries the member, an empty list when there are none, so the
+    /// plugin's per-session copy never outlives a note's end.
+    pub(crate) fn answer_turn_notes(
+        &self,
+        session_ref: &str,
+        answer: &mut Value,
+    ) -> Result<(), Error> {
+        let items = if answer.get("plan").is_some() {
+            answer["plan"].get_mut("items")
+        } else {
+            answer
+                .get_mut("ride_plan")
+                .and_then(|plan| plan.get_mut("items"))
+        };
+        let notes = self.request_turn_notes(session_ref, items)?;
+        answer["turn_notes"] = serde_json::to_value(notes)?;
+        Ok(())
+    }
+
+    /// Takes a turn-note report from the session's auth plugin, and says whether it was
+    /// one. Any other report is left to routing. A malformed turn-note report is dropped.
+    pub(crate) async fn take_turn_note_report(&self, session_ref: &str, report: &Value) -> bool {
+        match report["kind"].as_str() {
+            Some(kinds::SUPPORTED) => {
+                let (Some(model), Some(supported)) = (
+                    report["model"].as_str().filter(|model| !model.is_empty()),
+                    report["supported"].as_bool(),
+                ) else {
+                    tracing::debug!(target: "runner", session = %session_ref,
+                        "a malformed turn_notes_supported report was dropped");
+                    return true;
+                };
+                if let Err(error) = self
+                    .record_turn_note_support(session_ref, model, supported)
+                    .await
+                {
+                    tracing::warn!(target: "runner", session = %session_ref, %model, %error,
+                        "a turn_notes_supported report could not be recorded");
+                }
+                true
+            }
+            Some(kinds::SKIPPED) => {
+                let (Some(anchor), Some(reason)) = (
+                    report["after_tool_use_id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty()),
+                    report["reason"].as_str(),
+                ) else {
+                    tracing::debug!(target: "runner", session = %session_ref,
+                        "a malformed turn_note_skipped report was dropped");
+                    return true;
+                };
+                if let Err(error) = self
+                    .record_turn_note_skip(session_ref, anchor, reason)
+                    .await
+                {
+                    tracing::warn!(target: "runner", session = %session_ref, after_tool_use_id = %anchor,
+                        %error, "a turn_note_skipped report could not be recorded");
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Keeps the auth plugin's latest answer for `model` on the session record. An answer
+    /// the record already holds writes nothing.
+    async fn record_turn_note_support(
+        &self,
+        session_ref: &str,
+        model: &str,
+        supported: bool,
+    ) -> Result<(), Error> {
+        let _guard = self.lock(session_ref).await;
+        let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
+            return Ok(());
+        };
+        if session.turn_notes.models.get(model) == Some(&supported) {
+            return Ok(());
+        }
+        session
+            .turn_notes
+            .models
+            .insert(model.to_owned(), supported);
+        let now = self.now();
+        self.store
+            .write(session_ref, |tx| tx.put_session(&session, now))?;
+        tracing::info!(target: "runner", session = %session_ref, %model, supported,
+            "the auth plugin reported whether the model takes turn notes");
+        Ok(())
+    }
+
+    /// Records the auth plugin's skip on every note placed after the call
+    /// `after_tool_use_id` that no skip ended yet. The note records themselves stay as
+    /// they were; the skip sits beside them on the send, and the note is no longer listed.
+    async fn record_turn_note_skip(
+        &self,
+        session_ref: &str,
+        after_tool_use_id: &str,
+        reason: &str,
+    ) -> Result<(), Error> {
+        let _guard = self.lock(session_ref).await;
+        let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.turn_note_sends())?;
+        let at = self.now();
+        let mut skipped = Vec::new();
+        for (index, send) in sends.iter_mut().enumerate() {
+            let Some(ordered) = send.ordered.as_mut() else {
+                continue;
+            };
+            let anchored = ordered
+                .tool_result
+                .as_ref()
+                .is_some_and(|landing| tool_use_id(landing) == after_tool_use_id);
+            if anchored && ordered.turn_note_skipped.is_none() {
+                ordered.turn_note_skipped = Some(Skip {
+                    reason: reason.to_owned(),
+                    at,
+                });
+                skipped.push(index);
+            }
+        }
+        if skipped.is_empty() {
+            return Ok(());
+        }
+        self.store.write(session_ref, |tx| {
+            for index in &skipped {
+                tx.put_send(&sends[*index].send_id, &sends[*index])?;
+            }
+            Ok(())
+        })?;
+        tracing::info!(target: "runner", session = %session_ref, %after_tool_use_id, %reason,
+            notes = skipped.len(), "the auth plugin skipped turn notes; they are no longer listed");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn landing(mid: &str, call_key: &str, text: &str, at: u64) -> Landing {
+        Landing {
+            mid: mid.into(),
+            part: 1,
+            call_key: call_key.into(),
+            rendered: format!("{SEPARATOR}{text}"),
+            entry_mid: String::new(),
+            entry: String::new(),
+            at,
+            forms: Some(vec![cortexkit_role_compaction::part::RideForm::TurnSystem]),
+        }
+    }
+
+    #[test]
+    fn a_notes_anchor_is_the_providers_call_id_on_both_hosts() {
+        assert_eq!(
+            tool_use_id(&landing("msg_a", "msg_a/toolu_1", "x", 1)),
+            "toolu_1"
+        );
+        assert_eq!(tool_use_id(&landing("e1", "toolu_2", "x", 1)), "toolu_2");
+    }
+
+    #[test]
+    fn notes_are_listed_in_landing_order_whatever_order_they_were_accepted_in() {
+        let note = |id: &str, call: &str, at: u64| -> SendRecord {
+            serde_json::from_value(json!({
+                "send_id": id, "lineage": "main", "fields": {}, "delivery": "turn_system",
+                "run_id": "", "delivery_id": "", "state": "accepted", "first": false,
+                "accepted_at": 0,
+                "ordered": {"modes": ["turn_system"], "sender": "notifier", "dedupe_key": null,
+                    "expires_at_ms": null, "landed_as": "turn_system", "template": "reminder",
+                    "tool_result": landing("e1", call, &format!("{id} text"), at)},
+            }))
+            .unwrap()
+        };
+        // Accepted first, but it waited for a later request before it landed.
+        let sends = [note("waited", "toolu_2", 20), note("landed", "toolu_1", 10)];
+        let rendered = std::collections::BTreeSet::from(["waited".to_owned(), "landed".to_owned()]);
+        assert_eq!(
+            listed(&sends, &rendered),
+            [
+                TurnNote {
+                    after_tool_use_id: "toolu_1".into(),
+                    text: "landed text".into()
+                },
+                TurnNote {
+                    after_tool_use_id: "toolu_2".into(),
+                    text: "waited text".into()
+                },
+            ]
+        );
+        // A note the request's plan no longer renders (its turn left the view) is not listed.
+        let only = std::collections::BTreeSet::from(["waited".to_owned()]);
+        assert_eq!(listed(&sends, &only).len(), 1);
+    }
+
+    #[test]
+    fn support_counts_only_a_reported_true_answer() {
+        let mut support = Support::default();
+        assert!(!support.supports(Some("claude-opus-5-5")), "never reported");
+        assert!(!support.supports(None), "no model");
+        support.models.insert("claude-opus-5-5".into(), true);
+        support.models.insert("claude-haiku-4".into(), false);
+        assert!(support.supports(Some("claude-opus-5-5")));
+        assert!(!support.supports(Some("claude-haiku-4")));
+        assert!(!support.supports_current(), "no request named a model yet");
+        support.current = Some("claude-opus-5-5".into());
+        assert!(support.supports_current());
+    }
+
+    #[test]
+    fn plan_rides_of_notes_are_taken_out_and_counted_as_rendered() {
+        let mut items = json!([
+            {"item": "entry", "mid": "msg_a", "parts": [
+                {"id": "1", "rides": [{"index": 0, "send_id": "ride"}, {"index": 1, "send_id": "note"}]},
+                {"id": "2", "rides": [{"index": 0, "send_id": "other-note"}]}]},
+            {"item": "insert"},
+        ]);
+        let notes = std::collections::BTreeSet::from(["note", "other-note", "gone"]);
+        let rendered = take_note_rides(&mut items, &notes);
+        assert_eq!(
+            rendered,
+            std::collections::BTreeSet::from(["note".to_owned(), "other-note".to_owned()])
+        );
+        assert_eq!(
+            items,
+            json!([
+                {"item": "entry", "mid": "msg_a", "parts": [
+                    {"id": "1", "rides": [{"index": 0, "send_id": "ride"}]},
+                    {"id": "2"}]},
+                {"item": "insert"},
+            ])
+        );
+    }
+}

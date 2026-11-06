@@ -699,7 +699,7 @@ impl RunMeta {
 /// The attested caller's grant on its next send (the `head_sender` group): every mode
 /// with interruption for the owner, the plan's grant for a sender the plan names, and
 /// none for anyone else. Only modes the session's runner takes are granted (`declared`,
-/// its `delivery_order_modes`): Pi and OpenCode 2 sessions take no `tool_result`.
+/// its `delivery_order_modes`).
 fn head_sender(
     binding: &Binding,
     session: &SessionRecord,
@@ -707,7 +707,7 @@ fn head_sender(
 ) -> Option<cortexkit_role_llm_runner::read::HeadSender> {
     use cortexkit_role_llm_runner::read::HeadSender;
     let modes = |idle_start: bool| {
-        ["tool_result", "steer", "idle_start"]
+        ["tool_result", "turn_system", "steer", "idle_start"]
             .into_iter()
             .filter(|mode| idle_start || *mode != "idle_start")
             .filter(|mode| declared.iter().any(|declared| declared == mode))
@@ -819,9 +819,15 @@ impl Runner {
         let mut deliveries = BTreeMap::new();
         for send in sends {
             if let Some(landing) = send.ordered.as_ref().and_then(|o| o.tool_result.as_ref()) {
+                // A turn note keeps a landing record as a ride does, under its own mode.
+                let mode = send
+                    .ordered
+                    .as_ref()
+                    .and_then(|o| o.landed_as)
+                    .unwrap_or(Mode::ToolResult);
                 deliveries.insert(
                     landing.entry_mid.clone(),
-                    encoded(&EntryDelivery::new(Mode::ToolResult).with_call_key(&landing.call_key)),
+                    encoded(&EntryDelivery::new(mode).with_call_key(&landing.call_key)),
                 );
                 continue;
             }

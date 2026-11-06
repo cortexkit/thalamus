@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DELIVERY_KEY, createThalamus, setupWith, toolResult } from "../index.mjs";
+import { installRouting } from "../routing.mjs";
 
 // A stand-in module endpoint: answers each route from `routes`, recording every call.
 function module(routes) {
@@ -354,6 +355,25 @@ test("a request carries the module's rides after their calls' results", async ()
   assert.deepEqual(event.messages[2].content[0].result, { type: "text", value: "file contents\n\nRemember to reduce." });
   assert.deepEqual(result, { type: "text", value: "file contents" }, "OpenCode's own result object is never changed");
   assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface").body.step, true);
+});
+
+test("a request names its model, and the module's turn notes reach the routing accessor", async () => {
+  installRouting(async () => ({}));
+  const notes = [{ after_tool_use_id: "toolu_1", text: "Reduce your context." }];
+  let answer = { ...plan, turn_notes: notes };
+  const endpoint = module({ "/oc2/surface": () => answer });
+  const thalamus = createThalamus({ call: endpoint.call });
+  const event = { sessionID: "ses_notes", tools: { board: {} }, model: { providerID: "anthropic", id: "claude-opus-5-5" },
+    messages: [{ role: "user", content: "go" }] };
+  await thalamus.context(context(), event);
+  assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface").body.model, "claude-opus-5-5");
+  const handle = globalThis[Symbol.for("cortexkit.routing")]("ses_notes");
+  assert.deepEqual(handle.turn_notes(), notes);
+  assert.equal(event.messages.length, 1, "a note is never a message the plugin adds");
+  // The next request's answer lists the session's notes afresh: none, here.
+  answer = plan;
+  await thalamus.context(context(), { ...event, tools: { board: {} } });
+  assert.deepEqual(handle.turn_notes(), []);
 });
 
 test("each rendered request reports its timing once, after the hook returns and without waiting on the report", async () => {

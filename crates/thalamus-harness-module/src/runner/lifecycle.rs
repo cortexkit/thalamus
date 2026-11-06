@@ -189,6 +189,7 @@ impl Runner {
                     ended_reason: None,
                     relaunch_failure: None,
                     tool_result_step: None,
+                    turn_notes: Default::default(),
                     incarnation: super::new_incarnation(),
                     head: true,
                     hosted_since: Some(self.now()),

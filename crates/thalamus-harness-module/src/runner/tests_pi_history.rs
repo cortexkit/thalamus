@@ -326,7 +326,10 @@ async fn a_model_step_no_send_waits_for_writes_nothing() {
     let rig = Rig::journal(rows, None).await;
     let reference = rig.binding.session_ref().unwrap();
     let writes = rig.runner.store.write_sites();
-    rig.runner.land_request_rides(&reference).await.unwrap();
+    rig.runner
+        .land_request_rides(&reference, None)
+        .await
+        .unwrap();
     assert_eq!(
         rig.runner.store.write_sites(),
         writes,

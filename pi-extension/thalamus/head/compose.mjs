@@ -3,7 +3,7 @@ import { createDeliveryWindow, registerDeliveries } from "./deliver.mjs";
 import { createEvents, registerEvents } from "./events.mjs";
 import { registerPreUser } from "./input.mjs";
 import { createMarker, refuseOwnCompaction } from "./marker.mjs";
-import { installRouting } from "./routing.mjs";
+import { installRouting, validTurnNotes } from "./routing.mjs";
 import { createStep, loadPiHelpers } from "./step.mjs";
 import { registerPlanTools } from "./tools.mjs";
 
@@ -38,6 +38,9 @@ export function registerManagedHead(pi, {
   const helpers = new Map();
   const windows = new Map();
   const markers = new Map();
+  // Each session's live turn notes, from the module's answer to its newest model
+  // request, for the routing accessor.
+  const turnNotes = new Map();
   const managed = {
     session(id) {
       return helpers.has(id) ? head.session(id) : undefined;
@@ -70,6 +73,11 @@ export function registerManagedHead(pi, {
     window = createDeliveryWindow({
       pi: host, initial, onError,
       step: (queue) => createStep({ queue, connection, helpers: helpers.get(sessionID),
+        onTurnNotes: (notes) => {
+          const kept = validTurnNotes(notes);
+          if (kept.length > 0) turnNotes.set(sessionID, kept);
+          else turnNotes.delete(sessionID);
+        },
         ...(clean ? { clean } : {}) }),
       client: {
         // The shared queue sends each message as its encoded text; the connector
@@ -142,14 +150,15 @@ export function registerManagedHead(pi, {
   registerPlanTools(pi, { session: (id) => managed.session(id), onError });
   registerPreUser(pi, { session: (id) => managed.session(id), onError });
   // Auth plugins in Pi ask routing for an account through the same accessor our
-  // OpenCode bridge plugin exposes.
-  installRouting({ session: (id) => managed.session(id) });
+  // OpenCode bridge plugin exposes, and read the session's turn notes there.
+  installRouting({ session: (id) => managed.session(id), turnNotes: (id) => turnNotes.get(id) ?? [] });
 
   pi.on("session_shutdown", (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
     helpers.delete(id);
     windows.delete(id);
     markers.delete(id);
+    turnNotes.delete(id);
   });
   return managed;
 }

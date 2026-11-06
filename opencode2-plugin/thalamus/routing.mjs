@@ -2,12 +2,41 @@
 // account for a request. Every session on this server is hosted by the module, so the
 // accessor relays the plugin's request to the module, which asks routing for the
 // session's active run. Any failure answers `null`, and the plugin keeps its own choice.
+// The same handle lists the session's turn notes (`turn_notes()`), which the Anthropic
+// auth plugin places in the request it writes, and takes its reports about them.
 //
 // A caller may pass a shorter deadline, `{ deadlineMs }`. No call waits longer than
 // MAX_DEADLINE_MS, because an account choice sits in front of the provider request.
 export const MAX_DEADLINE_MS = 2000;
 
 const ROUTING = "/oc2/routing";
+
+// Each session's live turn notes, as the module listed them in its answer to the
+// session's newest model request. Kept on the process, not on one plugin instance:
+// OpenCode 2 sets the plugin up once per project folder, and the accessor any of them
+// installed last serves every session.
+const NOTES = Symbol.for("thalamus.opencode2.turnNotes");
+function notesBySession() {
+  globalThis[NOTES] ??= new Map();
+  return globalThis[NOTES];
+}
+
+function validNote(note) {
+  return typeof note?.after_tool_use_id === "string" && note.after_tool_use_id !== ""
+    && typeof note.text === "string";
+}
+
+// Keeps the turn notes the module listed for `sessionId` in a model request's answer,
+// `[{after_tool_use_id, text}]` in landing order, for the accessor's `turn_notes()`. An
+// answer listing none clears the session's, as does one that isn't a list.
+export function rememberTurnNotes(sessionId, notes) {
+  const sessions = notesBySession();
+  const kept = Array.isArray(notes)
+    ? notes.filter(validNote).map(({ after_tool_use_id, text }) => ({ after_tool_use_id, text }))
+    : [];
+  if (kept.length > 0) sessions.set(sessionId, kept);
+  else sessions.delete(sessionId);
+}
 
 function deadline(options) {
   const asked = options?.deadlineMs;
@@ -44,6 +73,13 @@ export function installRouting(call) {
           sequences.set(sessionId, sequence);
           void call(ROUTING, { session_id: sessionId, op: "report", sequence, report }).catch(() => {});
         } catch {}
+      },
+      // Every live turn note the module placed in this session, in landing order, as
+      // `[{after_tool_use_id, text}]`: the auth plugin puts each one after that tool call's
+      // result as a turn-scoped system message. Synchronous, from the module's answer to
+      // the session's newest model request; each call answers fresh copies.
+      turn_notes() {
+        return (notesBySession().get(sessionId) ?? []).map((note) => ({ ...note }));
       },
     };
   };
