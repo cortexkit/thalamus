@@ -567,7 +567,7 @@ fn count(f: &Fixture, table: &str, column: &str, mid: &str) -> i64 {
 /// the line's catalog then describes the entries that remain. What a kept entry owns
 /// stays, and so does which run each message belongs to. The store then opens as an
 /// ordinary shorter history: the build before this one runs the same open-time checks on
-/// the same schema (no store or ledger schema changed since 2baf4a0bc), and they pass.
+/// the same schema (this change adds no store or ledger migration), and they pass.
 #[tokio::test]
 async fn a_cut_removes_what_only_the_removed_entries_own_and_moves_the_catalog_back() {
     let mut h = history(3).await;
