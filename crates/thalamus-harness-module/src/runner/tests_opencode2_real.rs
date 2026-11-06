@@ -5392,7 +5392,11 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
     );
 
     // The stand-in now reports the model as taking notes, on the turn's first request.
+    // The fake tool provider hands a gate's permit back once a call is through, so the
+    // second call gets a gate of its own.
     std::fs::write(folder.join("supported.json"), r#"{"probe": true}"#).unwrap();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
     let second = rig
         .call(
             &binding,
@@ -5424,6 +5428,23 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
         )
         .await;
     assert_eq!(third["state"], "completed", "{third}");
+    // The template reminder went out as a note, the plain one as a ride.
+    let sends: Vec<super::SendRecord> = rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
+    let how: Vec<(String, String)> = sends
+        .iter()
+        .map(|send| (send.send_id.clone(), send.delivery.clone()))
+        .collect();
+    for (id, expected) in [
+        ("note-1", "tool_result"),
+        ("note-2", "turn_system"),
+        ("plain-1", "tool_result"),
+    ] {
+        assert!(
+            how.iter()
+                .any(|(send, mode)| send.ends_with(&format!("\"{id}\"]")) && mode == expected),
+            "{id} did not go out as {expected}: {how:?}"
+        );
+    }
 
     // What the stand-in was given: from the request that landed the note on, every
     // request lists exactly that note, with the same anchor and text.
