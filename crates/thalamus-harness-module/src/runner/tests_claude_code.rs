@@ -293,3 +293,256 @@ async fn a_rewritten_newest_message_keeps_what_came_before() {
         "[Request interrupted by user]"
     );
 }
+
+/// A host whose stored messages don't say how a step ended, and which reports the end
+/// of each turn itself: the test lands each delivery it was handed and says when the
+/// turns end.
+struct ReportingHost {
+    ledger: crate::management::SharedLedger,
+    handed: std::sync::Mutex<Vec<thalamus_harness::contract::DeliveryId>>,
+    ended: std::sync::Mutex<Option<host::TurnEnding>>,
+    asked: std::sync::Mutex<Vec<Vec<thalamus_harness::contract::DeliveryId>>>,
+}
+
+#[async_trait::async_trait]
+impl host::Host for ReportingHost {
+    fn steer_handoff(&self) -> host::SteerHandoff {
+        host::SteerHandoff::Delivered
+    }
+    fn landing_proves_step(&self) -> bool {
+        true
+    }
+    async fn turn_ending(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        deliveries: &[thalamus_harness::contract::DeliveryId],
+    ) -> Option<host::TurnEnding> {
+        self.asked.lock().unwrap().push(deliveries.to_vec());
+        self.ended.lock().unwrap().clone()
+    }
+    async fn launch(
+        &self,
+        _key: &str,
+        launch: &host::Launch,
+        _stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Result<host::Launched, Value> {
+        use thalamus_harness::contract::*;
+        let id = SessionId(launch.open_id.to_string());
+        Ok(host::Launched {
+            session: SessionHandle {
+                native_id: NativeSessionId(id.0.clone()),
+                id,
+                host: HostHandle {
+                    id: HostId("reporting".into()),
+                    harness: HarnessIdentity::ClaudeCode,
+                },
+            },
+            registrations: Vec::new(),
+            model: launch.model.clone(),
+            content: None,
+        })
+    }
+    async fn deliver(
+        &self,
+        _key: &str,
+        request: thalamus_harness::ledger::DeliveryRequest,
+    ) -> Result<thalamus_harness::ledger::Receipt, thalamus_harness::contract::DeliverError> {
+        use thalamus_harness::ledger::ReceiptState;
+        let mut ledger = self.ledger.lock().unwrap();
+        let id = request.delivery_id.clone();
+        ledger.accept(request, crate::now()).unwrap();
+        self.handed.lock().unwrap().push(id.clone());
+        Ok(ledger
+            .transition(&id, ReceiptState::HandedToHost, crate::now())
+            .unwrap())
+    }
+    async fn prepare_ids(
+        &self,
+        _key: &str,
+        request: thalamus_harness::ledger::DeliveryRequest,
+    ) -> Result<thalamus_harness::ledger::Receipt, thalamus_harness::contract::DeliverError> {
+        Ok(self
+            .ledger
+            .lock()
+            .unwrap()
+            .accept(request, crate::now())
+            .unwrap()
+            .receipt)
+    }
+    async fn interrupt(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+    ) -> Result<(), thalamus_harness::contract::InterruptError> {
+        Ok(())
+    }
+    async fn message(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _mid: &str,
+    ) -> Result<Option<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+    {
+        Ok(None)
+    }
+    async fn newest(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+    ) -> Result<Vec<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+    {
+        Ok(Vec::new())
+    }
+    async fn state(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+    ) -> Result<
+        (
+            host::HostState,
+            Option<thalamus_harness::read_surface::Usage>,
+        ),
+        thalamus_harness::read_surface::ReadError,
+    > {
+        Ok((host::HostState::Idle, None))
+    }
+    async fn delete(&self, _key: &str, _session: &SessionId) -> bool {
+        true
+    }
+    async fn stop(&self, _key: &str, _session: &SessionId) -> Result<(), crate::Error> {
+        Ok(())
+    }
+}
+
+/// A run on a host that reports its turns' endings ends as the host says its turn ended,
+/// asked with the delivery its send handed over, though by then the send is delivered
+/// and no longer among the session's live sends. Until the host reports an end, the run
+/// stays active.
+#[tokio::test]
+async fn a_run_ends_as_the_host_reports_its_turn_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let reporting = Arc::new(ReportingHost {
+        ledger: ledger.clone(),
+        handed: std::sync::Mutex::new(Vec::new()),
+        ended: std::sync::Mutex::new(None),
+        asked: std::sync::Mutex::new(Vec::new()),
+    });
+    let runner = Runner::with_hosts(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger.clone(),
+        BTreeMap::from([(
+            crate::claude_code::HARNESS.into(),
+            reporting.clone() as Arc<dyn host::Host>,
+        )]),
+        None,
+    )
+    .unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut binding = tests::owner();
+    binding.identity =
+        subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, "reporting-session");
+    binding.set_folder(&project);
+    let call = |method: &'static str, params: Value| {
+        let runner = runner.clone();
+        let binding = binding.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            let reply = runner
+                .dispatch(&binding, &body)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method}: {refusal:?}"));
+            serde_json::from_str::<Value>(&reply).unwrap()
+        }
+    };
+    call(
+        "session.send",
+        json!({"prompt": "hello", "send_id": "s-1",
+            "model": {"provider": "anthropic", "model": "claude-haiku-5-5"}}),
+    )
+    .await;
+    let reference = binding.session_ref().unwrap();
+    let send = call("session.send_status", json!({"send_id": "s-1"})).await;
+    let run = send["run_id"].as_str().unwrap().to_owned();
+    // The host stores the prompt and a model step carries it: it lands.
+    let handed = reporting.handed.lock().unwrap().clone();
+    assert_eq!(handed.len(), 1, "the send's prompt was handed over");
+    ledger
+        .lock()
+        .unwrap()
+        .land_named(
+            &handed[0],
+            thalamus_harness::ledger::HostDeliveryMetadata {
+                encoding: "test".into(),
+                message_id: thalamus_harness::contract::MessageId("m-1".into()),
+                part_id: String::new(),
+            },
+            crate::now(),
+        )
+        .unwrap();
+    {
+        use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
+        let prompt = json!({"role": "user", "content": "hello"});
+        let lineage = runner.session(&reference).unwrap().unwrap().lineage;
+        runner
+            .batch(
+                &reference,
+                Batch {
+                    lineage,
+                    base: None,
+                    messages: vec![Message {
+                        mid: "m-1".into(),
+                        live: false,
+                        point_read: false,
+                        tag_rendered: None,
+                        digest: store::transcript::digest(&prompt),
+                        edit: None,
+                        tags: Vec::new(),
+                        message: prompt,
+                    }],
+                    steps: Vec::new(),
+                    refusal: None,
+                    resync: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let state = |runner: &Arc<Runner>| {
+        runner
+            .store
+            .read(&reference, |tx| tx.run::<RunRecord>(&run))
+            .unwrap()
+            .map(|record| record.state)
+    };
+    for _ in 0..100 {
+        runner.observe(&reference).await;
+        if state(&runner).as_deref() == Some("active") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(state(&runner).as_deref(), Some("active"));
+    runner.observe(&reference).await;
+    assert_eq!(
+        state(&runner).as_deref(),
+        Some("active"),
+        "no end reported yet"
+    );
+    // Its prompt landed in a stored message, so the send has left the session's live
+    // sends: the host is still asked about its delivery.
+    let live: Vec<SendRecord> = runner.store.read(&reference, |tx| tx.live_sends()).unwrap();
+    assert!(live.is_empty(), "{live:?}");
+    *reporting.ended.lock().unwrap() = Some(host::TurnEnding::Completed);
+    runner.observe(&reference).await;
+    let status = call("run.status", json!({"run_id": run})).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let asked = reporting.asked.lock().unwrap().clone();
+    assert!(
+        asked.last().is_some_and(|deliveries| deliveries.len() == 1),
+        "the host was asked about the run's delivery: {asked:?}"
+    );
+}
