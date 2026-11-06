@@ -47,8 +47,9 @@ custodian, as tool-provider CONTRACT §7 has it: person commands' progress and r
 (and held calls' answers) go into it in publication order, and a read through any
 session's route reads it from the cursor it names. For the system-text default cases
 the provider declares, through a `catalog.update`, exactly the module capabilities the
-case names, answers the plan's preset-less `system_text` item, and reports each catalog
-request; the case's durable-state observation is the session's rows in the module's
+case names. It answers the `system_text` item of the case's plan, an item that names the
+provider but no preset, so the module must forward it unchanged or refuse it when the
+provider doesn't declare a system-text default, and it reports each catalog request; the case's durable-state observation is the session's rows in the module's
 store.
 
 ## Capabilities and crash cuts

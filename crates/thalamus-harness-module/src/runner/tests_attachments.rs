@@ -545,9 +545,9 @@ fn an_opencode2_default_read_serves_markers_for_attached_and_tool_result_media()
     assert!(super::super::attachments::inline(&plain, crate::opencode2::HARNESS).is_none());
 }
 
-/// An inline read of a message too large for one frame is served with markers when its
-/// described form holds media; on OpenCode 2 that media sits in a user row's files and
-/// in tool result blocks.
+/// An inline read of a message too large for one frame is served with markers when the
+/// message holds media references (the media its stored description names); on OpenCode 2
+/// that media sits in a user row's files and in tool result blocks.
 #[test]
 fn described_opencode2_media_is_found_for_a_marker_read() {
     let reference =
