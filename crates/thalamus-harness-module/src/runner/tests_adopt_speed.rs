@@ -753,11 +753,11 @@ impl host::Host for JournalHost {
         _key: &str,
         _session: &SessionId,
         after: Option<&str>,
-    ) -> Result<Option<Vec<Value>>, ReadError> {
-        Ok(crate::runner::store::harness_content::rows_after(
-            &self.rows.lock().unwrap(),
-            after,
-        ))
+    ) -> Result<Option<Vec<crate::runner::store::harness_content::Row>>, ReadError> {
+        Ok(
+            crate::runner::store::harness_content::rows_after(&self.rows.lock().unwrap(), after)
+                .map(|rows| rows.into_iter().map(Arc::new).collect()),
+        )
     }
     async fn model_limits(
         &self,
