@@ -116,6 +116,11 @@ jobs:
         run: |
           node --test opencode2-plugin/thalamus/test/*.test.mjs
 
+      - name: Claude Code plugin unit tests
+        if: ${{ !cancelled() }}
+        run: |
+          node --test claude-code-plugin/thalamus/test/*.test.mjs
+
       # nextest runs the whole integration slice INCLUDING the #[ignore]'d real-daemon
       # e2es (--run-ignored=all). Each e2e builds the sibling checkout's `ck-subc` binary
       # and binds loopback ports.
