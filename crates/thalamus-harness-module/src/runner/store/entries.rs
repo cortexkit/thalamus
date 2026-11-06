@@ -912,6 +912,23 @@ impl Tx<'_> {
         inputs: &[EntryInput<'_>],
         source: SourceCheckpoint<'_>,
     ) -> rusqlite::Result<u64> {
+        self.append_entries_as(
+            crate::compaction::SERIALIZER_PROFILE,
+            lineage,
+            inputs,
+            source,
+        )
+    }
+
+    /// [`Self::append_entries`] for messages of the serializer profile `profile`.
+    #[cfg(test)]
+    pub(crate) fn append_entries_as(
+        &self,
+        profile: &str,
+        lineage: &str,
+        inputs: &[EntryInput<'_>],
+        source: SourceCheckpoint<'_>,
+    ) -> rusqlite::Result<u64> {
         for input in inputs {
             if input.raw.len() > MAX_ENTRY_BYTES {
                 return Err(refusal(EntryError::StorageTooLarge {
@@ -924,7 +941,7 @@ impl Tx<'_> {
             .map(|input| serde_json::from_str(input.raw))
             .collect::<Result<_, _>>()
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        let codec = super::entry_codec::for_profile(crate::compaction::SERIALIZER_PROFILE)?;
+        let codec = super::entry_codec::for_profile(profile)?;
         let decoded: Vec<_> = values.iter().map(|value| codec.decode(value)).collect();
         self.append_decoded_entries(lineage, inputs, &decoded.iter().collect::<Vec<_>>(), source)
     }
@@ -1081,7 +1098,10 @@ impl Tx<'_> {
     /// full bytes, the one time they are decoded and hashed. A record that cannot be
     /// computed is logged and left out rather than refusing the entry: a descriptors
     /// read computes a missing record from the stored body once, the same way.
-    /// `tag_rendered` is the entry's producing-run bit, which decides cleaning.
+    /// `tag_rendered` is the entry's producing-run bit, which decides cleaning. The
+    /// message is described by its session's own codec, as intake describes it; a
+    /// session with no record is described as OpenCode 1, the only harness whose
+    /// entries were stored before records existed.
     pub(crate) fn describe_entry(
         &self,
         lineage: &str,
@@ -1092,8 +1112,28 @@ impl Tx<'_> {
     ) {
         let described = serde_json::from_str::<serde_json::Value>(raw)
             .map_err(|e| e.to_string())
-            .and_then(|message| crate::runner::media::describe(&message, tag_rendered));
+            .and_then(|message| match self.entry_harness() {
+                Ok(Some(harness)) => super::entry_codec::for_harness(&harness)
+                    .map_err(|e| e.to_string())?
+                    .describe(&message, tag_rendered),
+                Ok(None) => crate::runner::media::describe(&message, tag_rendered),
+                Err(error) => Err(error.to_string()),
+            });
         self.store_entry_description(lineage, ordinal, mid, described);
+    }
+
+    /// The harness this session's entries are stored under ([`Self::describe_entry`]),
+    /// `None` for a session with no record.
+    fn entry_harness(&self) -> rusqlite::Result<Option<String>> {
+        Ok(self
+            .tx
+            .query_row(
+                "SELECT json_extract(record,'$.harness') FROM harness_runner_session WHERE session_ref=?1",
+                [self.session_ref],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     fn store_entry_description(

@@ -7218,3 +7218,168 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
     );
     rig.running.shutdown().await;
 }
+
+/// An image a tool answered with, stored while the OpenCode 2 codec didn't read a tool
+/// result's `data:` URL as media, has no media record: a descriptors read serves the URL
+/// itself and `session.media_read` knows no such image. At the next start the runner's
+/// sweep finds the message in the server's own database, reads it back from the server
+/// and puts in place the record and media index rows intake gives it now: the read then
+/// serves its `media_ref` and its bytes. The session's history version rises exactly once;
+/// a session whose tool answered with text alone keeps its version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_tool_result_image_stored_without_a_media_record_gets_one() {
+    use base64::Engine;
+    let mut rig = Rig::start("real-opencode2-media-backfill").await;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap();
+    let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(&png);
+    let reply = |content: Value| {
+        rig.provider
+            .tool_replies
+            .lock()
+            .unwrap()
+            .insert(("aft".into(), "bash".into()), json!({"content": content}));
+    };
+    reply(json!([{"type": "text", "text": "PROBE_TOOL"}]));
+    let plain = rig.binding("ses_mediabackfill02");
+    let status = rig
+        .turn(
+            &plain,
+            json!({"prompt": "TOOL_TURN, then answer.", "send_id": "plain-1",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    reply(json!([{"type": "text", "text": "PROBE_TOOL"},
+        {"type": "image", "data": PNG, "mimeType": "image/png"}]));
+    let binding = rig.binding("ses_mediabackfill01");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TOOL_TURN, then answer.", "send_id": "image-1",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let plain_reference = plain.session_ref().unwrap();
+    let uri = |page: &Value| -> (String, Value) {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["message"]["content"][0]["type"] == "tool")
+            .map(|entry| {
+                (
+                    entry["mid"].as_str().unwrap().to_owned(),
+                    entry["message"]["content"][0]["state"]["content"][1]["uri"].clone(),
+                )
+            })
+            .unwrap_or_else(|| panic!("no tool result read: {page}"))
+    };
+    let described = json!({"from_ordinal": 0, "limit": 50, "media": "descriptors"});
+    let (mid, served) = uri(&rig.call(&binding, "session.read", described.clone()).await);
+    assert_eq!(served["sha256"], sha256.as_str(), "{served}");
+
+    // The record an earlier build wrote: no reference where the image is, and no media
+    // index row.
+    rig.store
+        .with_conn(|c| {
+            let (lineage, ordinal, payloads): (String, i64, String) = c.query_row(
+                "SELECT m.lineage, m.ordinal, m.payloads FROM harness_runner_entry_media m
+                 JOIN harness_runner_entry e USING(session_ref, lineage, ordinal)
+                 WHERE e.session_ref=?1 AND e.mid=?2",
+                [reference.as_str(), mid.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let mut payloads: Vec<Value> = serde_json::from_str(&payloads).unwrap();
+            payloads.retain(|payload| payload["reference"]["type"] != "media_ref");
+            c.execute(
+                "UPDATE harness_runner_entry_media SET payloads=?4
+                 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                rusqlite::params![
+                    reference,
+                    lineage,
+                    ordinal,
+                    Value::from(payloads).to_string()
+                ],
+            )?;
+            c.execute(
+                "DELETE FROM harness_runner_media WHERE session_ref=?1 AND mid=?2",
+                [reference.as_str(), mid.as_str()],
+            )?;
+            // A store last served by a build before the backfill.
+            c.execute_batch(
+                "UPDATE harness_runner_display_rules SET applied=3;
+                 UPDATE harness_runner_media_backfill_totals SET finished=0;",
+            )
+        })
+        .unwrap();
+    let (_, served) = uri(&rig.call(&binding, "session.read", described.clone()).await);
+    assert!(
+        served
+            .as_str()
+            .is_some_and(|url| url.starts_with("data:image/png")),
+        "{served}"
+    );
+    let media_read = json!({"sha256": sha256, "offset": 0, "length": png.len()});
+    let refused = rig
+        .runner
+        .dispatch(
+            &binding,
+            json!({"method": "session.media_read", "params": media_read})
+                .to_string()
+                .as_bytes(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, super::errors::UNKNOWN_MEDIA, "{refused:?}");
+    let version = |rig: &Rig, reference: &str| {
+        rig.runner
+            .session(reference)
+            .unwrap()
+            .unwrap()
+            .history_version
+    };
+    let before = (version(&rig, &reference), version(&rig, &plain_reference));
+
+    rig.restart().await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.media_backfill_step())
+        .unwrap()
+        .is_some()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the media backfill never finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    // A few more sweeps change nothing.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(
+        version(&rig, &reference),
+        before.0 + 1,
+        "the fixed session's history version must rise exactly once"
+    );
+    assert_eq!(
+        version(&rig, &plain_reference),
+        before.1,
+        "a session with no image was raised"
+    );
+    let (_, served) = uri(&rig.call(&binding, "session.read", described).await);
+    assert_eq!(served["type"], "media_ref", "{served}");
+    assert_eq!(served["sha256"], sha256.as_str(), "{served}");
+    let read = rig.call(&binding, "session.media_read", media_read).await;
+    assert_eq!(
+        read,
+        json!({"size": png.len(), "mime": "image/png", "data": PNG}),
+        "{read}"
+    );
+    rig.running.shutdown().await;
+}

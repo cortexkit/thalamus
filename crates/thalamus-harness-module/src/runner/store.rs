@@ -31,6 +31,7 @@ pub(crate) mod entries;
 pub(crate) mod entry_codec;
 pub(crate) mod harness_content;
 pub(crate) mod media;
+pub(crate) mod media_backfill;
 pub(crate) mod model_digest;
 pub(crate) mod output_refs;
 pub(crate) mod projections;
@@ -918,6 +919,7 @@ impl Store {
         call_identity::enable(&store)?;
         output_refs::enable(&store)?;
         display_rules::enable(&store)?;
+        media_backfill::enable(&store)?;
         session_parts::enable(&store)?;
         let opened = Self {
             db: store,

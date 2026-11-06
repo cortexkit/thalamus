@@ -942,3 +942,494 @@ fn uploads_a_data_url_range_decodes_only_its_bytes() {
         );
     }
 }
+
+/// A stand-in for the module's OpenCode 2 server: the messages it holds, by id, and every
+/// id a read asked it for.
+#[derive(Default)]
+struct Opencode2Server {
+    messages: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl store::harness_content::HarnessContent for Opencode2Server {
+    fn messages(&self, mids: &[&str]) -> Result<std::collections::HashMap<String, Value>, String> {
+        self.asked
+            .lock()
+            .unwrap()
+            .extend(mids.iter().map(|mid| (*mid).to_owned()));
+        let held = self.messages.lock().unwrap();
+        Ok(mids
+            .iter()
+            .filter_map(|mid| Some(((*mid).to_owned(), held.get(*mid)?.clone())))
+            .collect())
+    }
+
+    fn profile(&self) -> &'static str {
+        crate::compaction::OPENCODE2_SERIALIZER_PROFILE
+    }
+}
+
+/// A one-pixel PNG, as a tool answers with it.
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/// An OpenCode 2.2.3 reply whose tool answered with text and [`PIXEL`]: OpenCode keeps the
+/// image as a file block of the tool's `state.content` holding a `data:` URL in `uri`.
+fn tool_image_reply(mid: &str, created: u64) -> Value {
+    json!({"id": mid, "type": "assistant", "time": {"created": created, "completed": created + 1},
+        "agent": "build", "model": {"id": "probe", "providerID": "probe", "variant": "default"},
+        "content": [{"type": "tool", "id": "call_shot", "name": "shot", "executed": false,
+            "state": {"status": "completed", "input": {"command": "shot"}, "content": [
+                {"type": "text", "text": "PROBE_TOOL"},
+                {"type": "file", "uri": format!("data:image/png;base64,{PIXEL}"), "mime": "image/png"}]}}],
+        "finish": "tool-calls"})
+}
+
+fn text_reply(mid: &str, created: u64, text: &str) -> Value {
+    json!({"id": mid, "type": "assistant", "time": {"created": created, "completed": created + 1},
+        "content": [{"type": "text", "text": text}], "finish": "stop"})
+}
+
+/// Move `binding`'s admitted session onto OpenCode 2, its messages on the stand-in
+/// `server` whose state folder is `folder` (native session `native`), and store `rows`
+/// after its own entries as OpenCode 2 intake does: the runner keeps an index row and
+/// its descriptor record, and reads the body back from the server. The session is parked,
+/// so reads don't observe a host. Returns the session's reference.
+fn on_opencode2(
+    f: &Fixture,
+    binding: &Binding,
+    folder: &std::path::Path,
+    native: &str,
+    server: &Arc<Opencode2Server>,
+    rows: &[Value],
+) -> String {
+    use store::entries::{EntryInput, SourceCheckpoint};
+    let key = binding.session_ref().unwrap();
+    let mut session = f.runner.session(&key).unwrap().unwrap();
+    session.harness = crate::opencode2::HARNESS.to_owned();
+    session.parked = true;
+    f.runner
+        .store
+        .write(&key, |tx| {
+            tx.put_session(&session, 1_000_000)?;
+            tx.put_content_locator(&store::harness_content::ContentLocator::Opencode2 {
+                session: native.to_owned(),
+                server: folder.to_str().unwrap().to_owned(),
+            })
+        })
+        .unwrap();
+    f.runner.store.install_test_reader(&key, server.clone());
+    server.messages.lock().unwrap().extend(
+        rows.iter()
+            .map(|row| (row["id"].as_str().unwrap().to_owned(), row.clone())),
+    );
+    f.runner
+        .store
+        .write(&key, |tx| {
+            for row in rows {
+                let raw = row.to_string();
+                let digest = store::transcript::digest(row);
+                tx.append_entries_as(
+                    crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+                    &session.lineage,
+                    &[EntryInput {
+                        mid: row["id"].as_str().unwrap(),
+                        raw: &raw,
+                        written_at: row["time"]["created"].as_u64().unwrap(),
+                        role: "assistant",
+                        parent_mid: None,
+                        origin: "host",
+                        host_semantic_digest: &digest,
+                        entry_digest: &digest,
+                        run_id: None,
+                        delivered_as: None,
+                        anchor_mid: None,
+                        tag_rendered: false,
+                    }],
+                    SourceCheckpoint::default(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    key
+}
+
+/// The OpenCode 2 server's own database in `folder`, holding `rows` of their sessions, in
+/// order, as OpenCode 2.2.3 keeps them: the row's id and type in their own columns.
+fn opencode2_database(folder: &std::path::Path, rows: &[(&str, &Value)]) {
+    let path = crate::opencode2::stored_media::database(folder.to_str().unwrap());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(crate::opencode2::stored_media::TEST_SCHEMA)
+        .unwrap();
+    for (seq, (native, row)) in rows.iter().enumerate() {
+        let mut data = (*row).clone();
+        let data = data.as_object_mut().unwrap();
+        let id = data.remove("id").unwrap();
+        let kind = data.remove("type").unwrap();
+        db.execute(
+            "INSERT INTO session_message VALUES (?1,?2,?3,?4,1,1,?5)",
+            rusqlite::params![
+                id.as_str(),
+                native,
+                kind.as_str(),
+                seq as i64 + 1,
+                Value::Object(data.clone()).to_string()
+            ],
+        )
+        .unwrap();
+    }
+}
+
+/// Give the entry of `mid` the descriptor record OpenCode 2 intake wrote before the codec
+/// read a tool result's `data:` URL as media. That intake took the URL for text: one as
+/// small as [`PIXEL`]'s stays inline and needs no stored reference, so the record held no
+/// payload at all where this build's holds the image's `media_ref`, with the same message
+/// and part digests; and no media index row named the image.
+fn as_before_the_codec_read_tool_media(f: &Fixture, key: &str, mid: &str) {
+    let payloads: String = f
+        .store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT m.payloads FROM harness_runner_entry_media m JOIN harness_runner_entry e
+                 USING(session_ref, lineage, ordinal) WHERE e.session_ref=?1 AND e.mid=?2",
+                [key, mid],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    let payloads: Value = serde_json::from_str(&payloads).unwrap();
+    assert_eq!(
+        payloads.as_array().map(Vec::len),
+        Some(1),
+        "this build's record holds only the image's reference: {payloads}"
+    );
+    assert_eq!(payloads[0]["pointer"], "/content/0/state/content/1/uri");
+    assert_eq!(payloads[0]["reference"]["type"], "media_ref", "{payloads}");
+    f.store
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE harness_runner_entry_media SET payloads='[]' WHERE session_ref=?1
+                 AND ordinal=(SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND mid=?2)",
+                [key, mid],
+            )?;
+            c.execute(
+                "DELETE FROM harness_runner_media WHERE session_ref=?1 AND mid=?2",
+                [key, mid],
+            )
+        })
+        .unwrap();
+}
+
+/// The `uri` a descriptors read serves for the image block of the reply `mid`. The read
+/// starts at that reply: the session's entries before it were stored while it ran on
+/// OpenCode 1.
+async fn served_uri(f: &Fixture, binding: &Binding, mid: &str) -> Value {
+    let ordinal: u64 = f
+        .store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND mid=?2",
+                [binding.session_ref().unwrap().as_str(), mid],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    let page = f
+        .call(
+            binding,
+            "session.read",
+            json!({"from_ordinal": ordinal, "limit": 1, "media": "descriptors"}),
+        )
+        .await
+        .unwrap();
+    page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == mid)
+        .map(|entry| entry["message"]["content"][0]["state"]["content"][1]["uri"].clone())
+        .unwrap_or_else(|| panic!("{mid} not read: {page}"))
+}
+
+fn history_version(runner: &Runner, key: &str) -> u64 {
+    runner.session(key).unwrap().unwrap().history_version
+}
+
+/// Run the media backfill on `runner` for `keys`, one step per session per round as the
+/// sweep does, until no session has a step left or `rounds` rounds have run.
+async fn backfill(runner: &Runner, keys: &[&str], rounds: usize) {
+    for _ in 0..rounds {
+        let mut pending = false;
+        for key in keys {
+            let session = runner.session(key).unwrap().unwrap();
+            runner.backfill_media(key, &session).await;
+            pending |= runner
+                .store
+                .snapshot(key, |tx| tx.media_backfill_step())
+                .unwrap()
+                .is_some();
+        }
+        if !pending {
+            return;
+        }
+    }
+}
+
+/// A runner over `f`'s store, as a module restart opens one, reading OpenCode 2 messages
+/// of `keys` from the stand-in `server`.
+fn restarted(f: &Fixture, server: &Arc<Opencode2Server>, keys: &[&str]) -> Arc<Runner> {
+    let tick = f.clock.clone();
+    let runner = Runner::with_hosts_and_clock(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        f.ledger.clone(),
+        BTreeMap::from([("opencode".to_owned(), f.host.clone() as Arc<dyn host::Host>)]),
+        None,
+        Arc::new(move || tick.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    for key in keys {
+        runner.store.install_test_reader(key, server.clone());
+    }
+    runner
+}
+
+/// An OpenCode 2 tool result's image stored before the codec read its `data:` URL as media
+/// has no media record: a descriptors read serves the URL itself and `session.media_read`
+/// knows no such image. The first start of this build puts the store's OpenCode 2 sessions
+/// on the media backfill's list without raising any; the backfill finds the message in
+/// OpenCode 2's own database, reads back that message alone, and gives it the record and
+/// media index rows intake gives it now. Its session's history version rises exactly
+/// once, when the new record is put in place, through a restart midway and a later
+/// start; a session with nothing to fix keeps its version.
+#[tokio::test]
+async fn opencode2_tool_result_images_stored_without_media_records_get_them_once() {
+    let f = fixture();
+    let other = Binding {
+        identity: BindIdentity::new("opencode", "other"),
+        ..owner()
+    };
+    admit(&f, &owner()).await;
+    admit(&f, &other).await;
+    let folder = tempfile::tempdir().unwrap();
+    let server = Arc::new(Opencode2Server::default());
+    let image = tool_image_reply("msg_image", 5_000);
+    let after = text_reply("msg_after", 5_010, "PROBE_DONE");
+    let plain = text_reply("msg_plain", 5_020, "nothing to see");
+    let key = on_opencode2(
+        &f,
+        &owner(),
+        folder.path(),
+        "ses_image",
+        &server,
+        &[image.clone(), after.clone()],
+    );
+    let plain_key = on_opencode2(
+        &f,
+        &other,
+        folder.path(),
+        "ses_plain",
+        &server,
+        std::slice::from_ref(&plain),
+    );
+    opencode2_database(
+        folder.path(),
+        &[
+            ("ses_image", &image),
+            ("ses_image", &after),
+            ("ses_plain", &plain),
+        ],
+    );
+    crate::opencode2::publish_test_endpoint(
+        folder.path().to_str().unwrap(),
+        Some(thalamus_harness_opencode::runner::ServerEndpoint {
+            base_url: "http://127.0.0.1:9".into(),
+            password: "stand-in".into(),
+        }),
+    );
+    as_before_the_codec_read_tool_media(&f, &key, "msg_image");
+    let png = STANDARD.decode(PIXEL).unwrap();
+    let sha256 = sha256_hex(&png);
+    let media_read = json!({"sha256": sha256, "offset": 0, "length": png.len()});
+
+    let uri = served_uri(&f, &owner(), "msg_image").await;
+    assert!(
+        uri.as_str()
+            .is_some_and(|uri| uri.starts_with("data:image/png")),
+        "an old record serves the URL itself: {uri}"
+    );
+    assert_eq!(
+        f.call(&owner(), "session.media_read", media_read.clone())
+            .await
+            .unwrap_err()
+            .code,
+        errors::UNKNOWN_MEDIA
+    );
+    let before = (
+        history_version(&f.runner, &key),
+        history_version(&f.runner, &plain_key),
+    );
+
+    // The first start of this build on a store last served under display rules 3.
+    f.store
+        .with_conn(|c| {
+            c.execute_batch(
+                "UPDATE harness_runner_display_rules SET applied=3;
+                 UPDATE harness_runner_media_backfill_totals SET finished=0;",
+            )
+        })
+        .unwrap();
+    let first = restarted(&f, &server, &[&key, &plain_key]);
+    assert_eq!(
+        (
+            history_version(&first, &key),
+            history_version(&first, &plain_key)
+        ),
+        before,
+        "a start raised a session before checking it"
+    );
+    server.asked.lock().unwrap().clear();
+    // Scan both sessions, then read back and stage the one message named; the module
+    // stops before the staged record is put in place.
+    backfill(&first, &[&key, &plain_key], 2).await;
+    assert_eq!(
+        first
+            .store
+            .snapshot(&key, |tx| tx.media_backfill_step())
+            .unwrap(),
+        Some(store::media_backfill::Step::Finish)
+    );
+    drop(first);
+    let second = restarted(&f, &server, &[&key, &plain_key]);
+    backfill(&second, &[&key, &plain_key], 10).await;
+    assert_eq!(
+        *server.asked.lock().unwrap(),
+        ["msg_image"],
+        "the backfill read back a message holding no tool media"
+    );
+    // A later start finds the pass done and changes nothing.
+    drop(second);
+    let third = restarted(&f, &server, &[&key, &plain_key]);
+    backfill(&third, &[&key, &plain_key], 3).await;
+    assert_eq!(
+        history_version(&third, &key),
+        before.0 + 1,
+        "the fixed session's history version must rise exactly once"
+    );
+    assert_eq!(
+        history_version(&third, &plain_key),
+        before.1,
+        "a session with nothing to fix was raised"
+    );
+    for key in [&key, &plain_key] {
+        assert_eq!(
+            third
+                .store
+                .snapshot(key, |tx| tx.media_backfill_step())
+                .unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        third.store.settle_media_backfill().unwrap(),
+        store::media_backfill::Settled::Finished(store::media_backfill::Fixed {
+            sessions: 1,
+            messages: 1,
+            media: 1,
+            unread: 0,
+        })
+    );
+
+    let uri = served_uri(&f, &owner(), "msg_image").await;
+    assert_eq!(uri["type"], "media_ref", "{uri}");
+    assert_eq!(uri["sha256"], sha256.as_str(), "{uri}");
+    assert_eq!(uri["byte_size"], png.len(), "{uri}");
+    assert_eq!(
+        f.call(&owner(), "session.media_read", media_read)
+            .await
+            .unwrap(),
+        json!({"size": png.len(), "mime": "image/png", "data": PIXEL})
+    );
+    crate::opencode2::publish_test_endpoint(folder.path().to_str().unwrap(), None);
+}
+
+/// Until the OpenCode 2 server runs, the backfill's scan still runs, and its reads wait
+/// for the server without giving up a message.
+#[tokio::test]
+async fn the_media_backfill_waits_for_the_opencode2_server() {
+    let f = fixture();
+    admit(&f, &owner()).await;
+    let folder = tempfile::tempdir().unwrap();
+    let server = Arc::new(Opencode2Server::default());
+    let image = tool_image_reply("msg_image", 5_000);
+    let key = on_opencode2(
+        &f,
+        &owner(),
+        folder.path(),
+        "ses_image",
+        &server,
+        std::slice::from_ref(&image),
+    );
+    opencode2_database(folder.path(), &[("ses_image", &image)]);
+    as_before_the_codec_read_tool_media(&f, &key, "msg_image");
+    f.store
+        .with_conn(|c| c.execute("UPDATE harness_runner_display_rules SET applied=3", []))
+        .unwrap();
+    let runner = restarted(&f, &server, &[&key]);
+    backfill(&runner, &[&key], 5).await;
+    assert_eq!(
+        runner
+            .store
+            .snapshot(&key, |tx| tx.media_backfill_step())
+            .unwrap(),
+        Some(store::media_backfill::Step::Read)
+    );
+    assert!(server.asked.lock().unwrap().is_empty());
+}
+
+/// A descriptors read of an entry stored without a descriptor record computes one with
+/// its session's own codec: on an OpenCode 2 session, a tool result's image is described
+/// as media and indexed, so the read serves its `media_ref` and its bytes can be read.
+#[tokio::test]
+async fn a_read_describes_an_opencode2_entry_without_a_record_by_its_own_codec() {
+    let f = fixture();
+    admit(&f, &owner()).await;
+    let folder = tempfile::tempdir().unwrap();
+    let server = Arc::new(Opencode2Server::default());
+    let key = on_opencode2(
+        &f,
+        &owner(),
+        folder.path(),
+        "ses_image",
+        &server,
+        &[tool_image_reply("msg_image", 5_000)],
+    );
+    f.store
+        .with_conn(|c| {
+            c.execute(
+                "DELETE FROM harness_runner_entry_media WHERE session_ref=?1
+                 AND ordinal=(SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND mid='msg_image')",
+                [&key],
+            )?;
+            c.execute(
+                "DELETE FROM harness_runner_media WHERE session_ref=?1",
+                [&key],
+            )
+        })
+        .unwrap();
+    let png = STANDARD.decode(PIXEL).unwrap();
+    let uri = served_uri(&f, &owner(), "msg_image").await;
+    assert_eq!(uri["type"], "media_ref", "{uri}");
+    assert_eq!(uri["sha256"], sha256_hex(&png), "{uri}");
+    assert_eq!(
+        f.call(
+            &owner(),
+            "session.media_read",
+            json!({"sha256": sha256_hex(&png), "offset": 0, "length": png.len()})
+        )
+        .await
+        .unwrap()["data"],
+        PIXEL
+    );
+}

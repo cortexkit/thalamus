@@ -177,6 +177,10 @@ LOCAL_HOST_BINARY = {
     # lists, through turns, new views, an undo, a reconnected event stream and an
     # eviction, and a read of a kept window asks the server nothing.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_kept_windows_are_the_windows_the_server_lists",
+    # The same server: a tool result's image stored with the record an earlier build wrote
+    # (no media_ref, no media index row) gets its record from the media backfill after a
+    # module restart, and its session's history version rises once.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_image_stored_without_a_media_record_gets_one",
     # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.318, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module
     # starts each session's headless Claude Code with a private HOME and config folder and
@@ -304,6 +308,9 @@ LOCAL_BENCHMARKS = {
     # 6,000-message session of OpenCode 2 and Pi rows on an in-memory host, against the
     # whole-transcript read each replaces, in release mode with --nocapture.
     "thalamus-harness-module runner::compaction::before_tests::reads_before_the_window_on_a_6000_message_session",
+    # How long the media backfill's scan of OpenCode 2's own database takes, page by page,
+    # over one session of 160,000 messages in OpenCode 2.2.3's shape, with --nocapture.
+    "thalamus-harness-module opencode2::stored_media::tests::scan_cost_on_a_160000_message_session",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
