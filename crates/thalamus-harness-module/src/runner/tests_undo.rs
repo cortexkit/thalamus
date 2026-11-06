@@ -90,7 +90,12 @@ fn listed(f: &Fixture) -> Vec<String> {
         session
             .rows
             .iter()
-            .map(|raw| serde_json::from_str::<Value>(raw).unwrap()["info"]["id"].as_str().unwrap().to_owned())
+            .map(|raw| {
+                serde_json::from_str::<Value>(raw).unwrap()["info"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
             .collect()
     })
 }
@@ -186,7 +191,6 @@ async fn undo(f: &Fixture, keep: Vec<String>, page: usize) -> Undo {
         .unwrap()
 }
 
-
 async fn ask(f: &Fixture, method: &str, params: Value) -> Value {
     match f.call(&owner(), method, params).await {
         Ok(answer) => answer,
@@ -218,8 +222,14 @@ async fn history_pages(f: &Fixture, form: Option<&str>) -> Vec<Value> {
 async fn seen(h: &History) -> BTreeMap<String, Value> {
     let (f, runs) = (&h.f, &h.runs);
     let mut seen = BTreeMap::new();
-    seen.insert("session.read".into(), ask(f, "session.read", json!({"limit": 200})).await);
-    seen.insert("session.history".into(), json!(history_pages(f, None).await));
+    seen.insert(
+        "session.read".into(),
+        ask(f, "session.read", json!({"limit": 200})).await,
+    );
+    seen.insert(
+        "session.history".into(),
+        json!(history_pages(f, None).await),
+    );
     seen.insert(
         "session.history display".into(),
         json!(history_pages(f, Some("display")).await),
@@ -357,7 +367,11 @@ async fn an_undo_cut_in_place_reads_as_the_copy_to_a_new_line_does() {
         before["session.head"]["history_version"].as_u64().unwrap() + 1
     );
     let line = |f: &Fixture| f.runner.session(&key()).unwrap().unwrap().lineage;
-    assert_eq!(line(&h.f), line_before, "the cut stays on the session's line");
+    assert_eq!(
+        line(&h.f),
+        line_before,
+        "the cut stays on the session's line"
+    );
     assert_ne!(line(&copied.f), line_before, "the copy moves to a new line");
     // The next message takes the first removed number in both.
     for f in [&h.f, &copied.f] {
@@ -365,9 +379,16 @@ async fn an_undo_cut_in_place_reads_as_the_copy_to_a_new_line_does() {
         f.observe(&key()).await;
     }
     assert_eq!(tail(&h.f, 1), tail(&copied.f, 1));
-    assert_eq!(tail(&h.f, 1), vec![(keep.len() as u64 + 1, "after-undo".to_owned())]);
+    assert_eq!(
+        tail(&h.f, 1),
+        vec![(keep.len() as u64 + 1, "after-undo".to_owned())]
+    );
     let differ = differences(&seen(&h).await, &seen(&copied).await);
-    assert!(differ.is_empty(), "after the next message:\n{}", differ.join("\n"));
+    assert!(
+        differ.is_empty(),
+        "after the next message:\n{}",
+        differ.join("\n")
+    );
 }
 
 /// After a cut the removed entries' numbers and ids are unknown, and every cursor and
@@ -593,16 +614,30 @@ async fn a_cut_removes_what_only_the_removed_entries_own_and_moves_the_catalog_b
 
     assert_eq!(undo(&h.f, keep.clone(), 100).await, Undo::Cut);
     for (_, table, column) in &tables {
-        assert_eq!(count(&h.f, table, column, &gone), 0, "{table} of a removed entry");
-        assert!(count(&h.f, table, column, &kept) >= 1, "{table} of a kept entry");
+        assert_eq!(
+            count(&h.f, table, column, &gone),
+            0,
+            "{table} of a removed entry"
+        );
+        assert!(
+            count(&h.f, table, column, &kept) >= 1,
+            "{table} of a kept entry"
+        );
     }
     for (table, column) in [
         ("harness_runner_entry", "mid"),
         ("harness_runner_entry_part", "mid"),
         ("harness_runner_message_index", "mid"),
     ] {
-        assert_eq!(count(&h.f, table, column, &gone), 0, "{table} of a removed entry");
-        assert!(count(&h.f, table, column, &kept) > 0, "{table} of a kept entry");
+        assert_eq!(
+            count(&h.f, table, column, &gone),
+            0,
+            "{table} of a removed entry"
+        );
+        assert!(
+            count(&h.f, table, column, &kept) > 0,
+            "{table} of a kept entry"
+        );
     }
     assert_eq!(
         count(&h.f, "harness_runner_mid_owner", "mid", &third_prompt),
@@ -623,25 +658,31 @@ async fn a_cut_removes_what_only_the_removed_entries_own_and_moves_the_catalog_b
             )
         })
         .unwrap();
-    let (catalog, rows, second, third) = h
-        .f
-        .runner
-        .store
-        .snapshot(&key(), |tx| {
-            Ok((
-                tx.entry_catalog(&lineage)?,
-                tx.window_len(&lineage)?,
-                tx.run_facts(&lineage, &h.runs[1])?,
-                tx.run_facts(&lineage, &h.runs[2])?,
-            ))
-        })
-        .unwrap();
+    let (catalog, rows, second, third) =
+        h.f.runner
+            .store
+            .snapshot(&key(), |tx| {
+                Ok((
+                    tx.entry_catalog(&lineage)?,
+                    tx.window_len(&lineage)?,
+                    tx.run_facts(&lineage, &h.runs[1])?,
+                    tx.run_facts(&lineage, &h.runs[2])?,
+                ))
+            })
+            .unwrap();
     assert_eq!((catalog.end, physical), (end, (end - 1, end - 1)));
     assert_eq!(rows, end - 1);
     assert_eq!(catalog.host_count, end - 1);
     assert_eq!(catalog.last_mid.as_deref(), Some(kept.as_str()));
-    assert_eq!(catalog.last_assistant_ordinal, Some(2), "the first turn's reply");
-    assert_eq!(catalog.latest_attributed_run.as_deref(), Some(h.runs[1].as_str()));
+    assert_eq!(
+        catalog.last_assistant_ordinal,
+        Some(2),
+        "the first turn's reply"
+    );
+    assert_eq!(
+        catalog.latest_attributed_run.as_deref(),
+        Some(h.runs[1].as_str())
+    );
     assert_eq!(catalog.projection_through, Some(end));
     let second = second.expect("the second run keeps its prompt");
     assert_eq!(
@@ -652,7 +693,11 @@ async fn a_cut_removes_what_only_the_removed_entries_own_and_moves_the_catalog_b
 
     h.f.restart();
     let read = ask(&h.f, "session.read", json!({"limit": 200})).await;
-    assert_eq!(read["messages"].as_array().unwrap().len(), keep.len(), "{read}");
+    assert_eq!(
+        read["messages"].as_array().unwrap().len(),
+        keep.len(),
+        "{read}"
+    );
 }
 
 /// Messages the test host lists in a page, as the OpenCode 2 server's pages hold about
@@ -671,7 +716,10 @@ async fn cut_cost(seeds: usize, removed: usize) -> (store::truncate::CutCost, st
     let started = std::time::Instant::now();
     assert_eq!(undo(&h.f, keep, PAGE as usize).await, Undo::Cut);
     let elapsed = started.elapsed();
-    let (cost, visits) = (store::truncate::take_cut_cost(), store::entries::take_visits());
+    let (cost, visits) = (
+        store::truncate::take_cut_cost(),
+        store::entries::take_visits(),
+    );
     eprintln!(
         "UNDO_COST in place: entries={} removed={removed} {cost:?} bodies_read={} entries_written={} undo={elapsed:?}",
         all.len(),
@@ -679,7 +727,11 @@ async fn cut_cost(seeds: usize, removed: usize) -> (store::truncate::CutCost, st
         visits.written_rows
     );
     // No message body is read or written.
-    assert_eq!((visits.body_rows, visits.written_rows), (0, 0), "{visits:?}");
+    assert_eq!(
+        (visits.body_rows, visits.written_rows),
+        (0, 0),
+        "{visits:?}"
+    );
     (cost, elapsed)
 }
 
@@ -710,29 +762,30 @@ async fn an_undo_costs_what_it_removes_not_the_history() {
         assert!(cost.rows_read <= 2 * PAGE + 8 * removed + 16, "{cost:?}");
         assert!(cost.rows_written <= 8 * removed + 16, "{cost:?}");
     }
-    assert!(more.rows_written >= 5 * large.rows_written, "{large:?} {more:?}");
+    assert!(
+        more.rows_written >= 5 * large.rows_written,
+        "{large:?} {more:?}"
+    );
 
     // The writer's hold: the cut's write transaction alone, and the copy's.
     let h = history(20_000).await;
     let session = h.f.runner.session(&key()).unwrap().unwrap();
-    let end = h
-        .f
-        .runner
-        .store
-        .snapshot(&key(), |tx| Ok(tx.entry_catalog(&session.lineage)?.end))
-        .unwrap();
+    let end =
+        h.f.runner
+            .store
+            .snapshot(&key(), |tx| Ok(tx.entry_catalog(&session.lineage)?.end))
+            .unwrap();
     let cut = store::truncate::LineCut {
         lineage: session.lineage.clone(),
         end,
         keep_end: end - 4,
     };
     let started = std::time::Instant::now();
-    let outcome = h
-        .f
-        .runner
-        .store
-        .write(&key(), |tx| tx.truncate_line(&cut, 1_000_000))
-        .unwrap();
+    let outcome =
+        h.f.runner
+            .store
+            .write(&key(), |tx| tx.truncate_line(&cut, 1_000_000))
+            .unwrap();
     let held = started.elapsed();
     assert!(matches!(outcome, store::truncate::CutOutcome::Cut(_)));
     let copied = history(20_000).await;

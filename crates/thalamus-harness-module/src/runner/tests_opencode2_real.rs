@@ -4977,9 +4977,9 @@ fn listed(rig: &Rig, session: &str) -> Vec<String> {
 /// A pass meets the stored messages in the server's list order. When the server lists
 /// the runner's newest message behind another one it stored, nothing was undone, and the
 /// runner's history stays as it is: the pass reads that message by id and finds it. A
-/// person's real undo removes it, and that is what moves the session to a new history
-/// line with the survivors, without any operation asking, once the server's revert
-/// events reach the driver.
+/// person's real undo removes it, and that is what cuts the undone messages from the end
+/// of the session's history line (raising its history version), without any operation
+/// asking, once the server's revert events reach the driver.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_an_undo_is_confirmed_by_id_before_history_is_rewritten() {
@@ -5067,6 +5067,143 @@ async fn real_opencode2_an_undo_is_confirmed_by_id_before_history_is_rewritten()
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(newest(), replies[0]);
+    rig.running.shutdown().await;
+}
+
+/// A person's undo of the last turn of a session holding a few hundred messages: the
+/// runner cuts the undone messages from the end of the session's history line in place.
+/// The line stays, the history version rises by one, the surviving messages read as they
+/// did under their numbers, and the next turn goes on from there, its prompt taking the
+/// first number the undo freed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_an_undo_on_a_long_session_is_cut_in_place_and_the_next_turn_follows() {
+    const SIZE: usize = 300;
+    let rig = Rig::start("real-opencode2-undo-long").await;
+    let (prompt, reply) = cost_shapes(&rig).await;
+    let id = "ses_undolong";
+    seed_cost_history(&rig, id, &prompt, &reply, SIZE);
+    let mut rig = rig;
+    rig.restart().await;
+    let binding = rig.binding(id);
+    let head_plan = plan(&["prefrontal-core"]);
+    let started = rig
+        .call(
+            &binding,
+            "harness.host_start",
+            json!({"send_id": "start", "plan": head_plan, "model": model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    rig.call(
+        &binding,
+        "session.adopt",
+        json!({"send_id": "adopt", "plan": head_plan}),
+    )
+    .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    loop {
+        let read = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": SIZE, "limit": 1}),
+            )
+            .await;
+        if read["messages"][0]["ordinal"] == json!(SIZE) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "history not taken in: {read}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    for n in 0..2 {
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": format!("Question {n}."), "send_id": format!("long-{n}")}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let reference = binding.session_ref().unwrap();
+    let session = || rig.runner.session(&reference).unwrap().unwrap();
+    let before = session();
+    let held = rig.runner.stored_mids(&reference).unwrap();
+    let native = native_of(&rig, &binding);
+    let rows = server_api(
+        &rig,
+        "GET",
+        &format!("/api/session/{native}/message?order=desc&limit=20"),
+        None,
+    );
+    let undone = rows["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{rows}"))
+        .iter()
+        .find(|row| row["type"] == "user")
+        .and_then(|row| row["id"].as_str())
+        .unwrap()
+        .to_owned();
+    let kept = held.iter().position(|mid| *mid == undone).unwrap();
+    assert!(
+        kept >= SIZE,
+        "the undone prompt is the second turn's: {kept}"
+    );
+    let tail = json!({"from_ordinal": kept - 19, "limit": 20});
+    let survivors = rig.call(&binding, "session.read", tail.clone()).await;
+
+    server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{native}/revert/stage"),
+        Some(&json!({"messageID": undone})),
+    );
+    server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{native}/revert/commit"),
+        None,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while session().history_version == before.history_version {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the undo never reached the runner"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let after = session();
+    assert_eq!(
+        after.lineage, before.lineage,
+        "the undo wasn't cut in place"
+    );
+    assert_eq!(after.history_version, before.history_version + 1);
+    assert_eq!(rig.runner.stored_mids(&reference).unwrap(), held[..kept]);
+    let read = rig.call(&binding, "session.read", tail.clone()).await;
+    assert_eq!(read["messages"], survivors["messages"]);
+
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Question after the undo.", "send_id": "long-after"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let next = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": kept + 1, "limit": 1}),
+        )
+        .await;
+    let entry = &next["messages"][0];
+    assert_eq!(entry["ordinal"], json!(kept + 1), "{next}");
+    assert_eq!(entry["role"], "user", "{next}");
+    assert_ne!(entry["mid"], json!(undone), "{next}");
+    assert_eq!(session().lineage, before.lineage);
     rig.running.shutdown().await;
 }
 

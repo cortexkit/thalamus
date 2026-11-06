@@ -638,8 +638,9 @@ fn plan_cut(
     survivor: &str,
     listed: &[String],
     complete: bool,
-) -> rusqlite::Result<Result<(store::truncate::LineCut, Vec<store::truncate::LineEntry>), &'static str>>
-{
+) -> rusqlite::Result<
+    Result<(store::truncate::LineCut, Vec<store::truncate::LineEntry>), &'static str>,
+> {
     let catalog = tx.entry_catalog(lineage)?;
     let Some(at) = tx.line_ordinal(lineage, survivor)? else {
         return Ok(Err("survivor_not_on_line"));

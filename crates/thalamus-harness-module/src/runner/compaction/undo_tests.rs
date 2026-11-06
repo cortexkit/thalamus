@@ -100,7 +100,12 @@ async fn pair(kept: usize) -> (Rig, Rig, String, String) {
 async fn after_an_undo_in_place_the_step_maps_again_and_builds_the_fresh_request() {
     let (mut kept, mut afresh, system, tools) = pair(12).await;
     let before = entries(&kept).await;
-    let version = kept.runner.session(&kept.key).unwrap().unwrap().history_version;
+    let version = kept
+        .runner
+        .session(&kept.key)
+        .unwrap()
+        .unwrap()
+        .history_version;
     undo(&kept, 4).await;
     undo(&afresh, 4).await;
     let session = kept.runner.session(&kept.key).unwrap().unwrap();
@@ -111,7 +116,10 @@ async fn after_an_undo_in_place_the_step_maps_again_and_builds_the_fresh_request
         afresh.step(&system, &tools).await,
     );
     let mapped = kept.compaction().sessions.mapped().maps() - mapped;
-    assert!(mapped > 0, "entries kept under the old history version were reused");
+    assert!(
+        mapped > 0,
+        "entries kept under the old history version were reused"
+    );
     assert_eq!(
         serde_json::to_string(&a.plan).unwrap(),
         serde_json::to_string(&b.plan).unwrap()
