@@ -9,21 +9,21 @@
 //! sees what the model saw. One rule here serves all three.
 
 /// The name of the MCP server the module serves a session's plan tools from.
-pub(crate) const SERVER: &str = "thalamus";
+pub const SERVER: &str = "thalamus";
 
 /// What Claude Code puts before a tool name it took from [`SERVER`].
 const PREFIX: &str = "mcp__thalamus__";
 
 /// The name the model sees for the tool Claude Code calls `claude_name`, or `None` when the
 /// name isn't one of [`SERVER`]'s, which is then left as it is.
-pub(crate) fn model_name(claude_name: &str) -> Option<&str> {
+pub fn model_name(claude_name: &str) -> Option<&str> {
     claude_name
         .strip_prefix(PREFIX)
         .filter(|name| !name.is_empty())
 }
 
 /// The name Claude Code knows the plan tool `model_name` by.
-pub(crate) fn claude_name(model_name: &str) -> String {
+pub fn claude_name(model_name: &str) -> String {
     format!("{PREFIX}{model_name}")
 }
 

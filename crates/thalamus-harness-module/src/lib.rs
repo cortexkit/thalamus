@@ -27,7 +27,7 @@ mod test_tracing;
 // them.
 #[allow(dead_code)]
 pub mod bridge;
-pub(crate) mod claude_code;
+pub mod claude_code;
 pub mod cli;
 pub mod compaction;
 pub mod config;
