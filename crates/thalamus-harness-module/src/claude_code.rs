@@ -8,4 +8,5 @@
 //! it are in `.cortexkit/internal-docs/designs/claude-code-runner.md`.
 
 pub mod gateway;
+pub mod mcp;
 pub mod tool_names;

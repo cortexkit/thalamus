@@ -196,6 +196,13 @@ LOCAL_HOST_BINARY = {
     # probes/claude-code/fake_provider.mjs; a real subagent calls the session's MCP server
     # without spending API quota.
     "thalamus-harness-claude mcp::tests::live::real_claude_subagent_tool_attribution",
+    # THALAMUS_CLAUDE_CODE_BIN: Claude Code 2.1.318 with private HOME, XDG and config folders, a
+    # dummy key, and the spike's stand-in model (probes/claude-code-spike/standin.py, python3):
+    # a plan tool runs through the module's MCP server and tool lane, and every request carries
+    # only the plan's system text and tools; a call held past Claude Code's idle limit is kept
+    # alive by the server's progress, and its long description and result arrive whole.
+    "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_runs_a_plan_tool_and_its_requests_carry_only_the_plan",
+    "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_waits_out_a_held_call_and_reads_its_whole_result",
 }
 
 # Tests that print release-mode timing and write-volume samples, not pass/fail
