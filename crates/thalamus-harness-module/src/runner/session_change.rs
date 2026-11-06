@@ -42,9 +42,10 @@ use serde_json::{json, Map, Value};
 /// within seconds; an older repeat is answered as a new request would be.
 const REMEMBERED: usize = 16;
 
-/// The rungs this runner supports, for tools and system text alike. A cut rebuilds the
-/// history and the prefix with it; nothing rebuilds the system text alone, since a
-/// session's model is fixed, so `on_system_rebuild` is reached only by a flush.
+/// The rungs this runner supports, for tools and system text alike. Every deferred rung
+/// waits for the same reconcile point ([`super::plan_notes::Reconcile`]): a run whose
+/// first request already rewrites the history from its first message, a model or route
+/// change, a change pending six hours, or a flush.
 pub(super) fn supported_rungs() -> Rungs {
     let all: Vec<String> = rungs::ALL.iter().map(|rung| (*rung).to_owned()).collect();
     Rungs {
@@ -89,6 +90,21 @@ pub(crate) struct ChangeState {
     /// next run to end ends `error` with `host_relaunch_failed` and this reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaunch_abort: Option<String>,
+    /// When the oldest change still pending was accepted. A refresh replacing a pending
+    /// one keeps it, so replacing a change never postpones the six-hour reconcile point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_since_ms: Option<u64>,
+    /// A run's start found the pending change's reconcile point reached, and why: it is
+    /// applied at that run's start, and stays due until it applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile: Option<super::plan_notes::Reconcile>,
+    /// The session's latest model request, as far as the reconcile point looks at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_request: Option<super::plan_notes::RequestMark>,
+    /// The plan notes delivered for the pending change, oldest first. Every model request
+    /// lists the ones still placed, byte for byte, until the change applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<super::plan_notes::PlanNote>,
 }
 
 impl ChangeState {
@@ -104,8 +120,9 @@ pub(crate) struct PendingPlan {
     pub generation: u64,
     pub policy: String,
     pub plan_identity: String,
-    /// The lineage the change was accepted on: a later lineage means a cut or a revert
-    /// rebuilt the history, and with it the prefix.
+    /// The lineage the change was accepted on. Kept for the record, and for a build from
+    /// before the reconcile point, which reads it: when the change applies no longer
+    /// depends on it ([`ready`]).
     pub accepted_lineage: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<Shared<String>>,
@@ -144,6 +161,18 @@ pub(crate) struct PendingPlan {
     /// (`Host::reinstalls_in_place`): it is handed them at its next run's start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_definitions: Option<Shared<Value>>,
+    /// The owner's short description of the system-text change (`notes_until_rebuild`):
+    /// what a plan note tells the model until the new system text applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_note: Option<String>,
+    /// Whether the new plan's system text differs from the one in effect.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_changed: bool,
+    /// The tools in effect that the new plan no longer offers. Under
+    /// `notes_until_rebuild` the per-call gate refuses them from acceptance on, while
+    /// requests keep offering the old list until the change applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
 }
 
 /// Where a session's record keeps the tool definitions its host installs itself.
@@ -203,6 +232,9 @@ pub(crate) struct AcceptedRefresh {
     /// Its `required` marker; absent and false are the same.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
+    /// Its `system_note`: an identical repeat carries the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -236,25 +268,27 @@ fn decode<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, Refusal> 
     })
 }
 
-/// Whether the pending change's rung point is reached on `session`.
 /// The reason a required pending change's host restart failed, while that change is ready
 /// at this boundary: a send's run then ends `error` with `host_relaunch_failed` instead of
 /// running on the old definitions (`refresh_relaunch`).
-pub(super) fn required_relaunch_failure(session: &SessionRecord) -> Option<String> {
+pub(super) fn required_relaunch_failure(session: &SessionRecord, now: u64) -> Option<String> {
     let pending = session.change.pending.as_ref()?;
     let failure = pending.failure.as_ref()?;
-    (pending.required && ready(session, pending)).then(|| failure.reason.clone())
+    (pending.required && ready(session, pending, now)).then(|| failure.reason.clone())
 }
 
-fn ready(session: &SessionRecord, pending: &PendingPlan) -> bool {
+/// Whether the pending change applies at the next run boundary. `immediately` does at
+/// once; every other policy waits for its reconcile point: a flush, a change pending for
+/// six hours, or a run's start that found the point reached and recorded it
+/// ([`ChangeState::reconcile`]: its first request already rewrites from the history's
+/// first message, it goes to another model or route, or its route has no form for a
+/// system-text note). A history rewrite (an undo, a restore) is not one by itself: only
+/// what the next request renders decides.
+fn ready(session: &SessionRecord, pending: &PendingPlan, now: u64) -> bool {
     session.change.flush_requested
-        || match pending.policy.as_str() {
-            rungs::IMMEDIATELY => true,
-            rungs::ON_PREFIX_REBUILD | rungs::ON_HISTORY_REBUILD => {
-                session.lineage != pending.accepted_lineage
-            }
-            _ => false,
-        }
+        || pending.policy == rungs::IMMEDIATELY
+        || session.change.reconcile.is_some()
+        || super::plan_notes::aged(&session.change, now)
 }
 
 /// The surfaces a fetched plan changes against the plan in effect.
@@ -290,14 +324,16 @@ impl Runner {
         binding: &Binding,
         params: &Value,
     ) -> Result<Value, Refusal> {
-        // A runner declaring `refresh_relaunch` takes the optional `required` marker.
+        // A runner declaring `refresh_relaunch` takes the optional `required` marker, and
+        // one declaring `plan_notes` the optional `system_note`.
         let request: RelaunchRefreshRequest = decode(params)?;
-        request.check_policy().map_err(Refusal::invalid)?;
         let session_ref = binding.session_ref()?;
         let mut guard = Some(self.lock(&session_ref).await);
         let Some(session) = self.owned(binding)? else {
             return Err(Refusal::not_owner(None));
         };
+        let groups = super::groups_for_harness(self.mode, &session.harness);
+        super::plan_notes::check_refresh_policy(&request, groups).map_err(Refusal::invalid)?;
         self.live_session(&session_ref, &session)?;
         let identity = plan::identity(&request.plan)?;
         let earlier = session
@@ -313,11 +349,15 @@ impl Runner {
             &request.policy,
             earlier.map(|e| (e.plan_identity.as_str(), e.policy.as_str())),
         ) {
-            // An identical repeat also has the same `required` marker. The marker decides
-            // what a failed restart does to sends, so a repeat that changes it would reuse
-            // an accepted generation for different behaviour: that is stale.
+            // An identical repeat also has the same `required` marker and `system_note`.
+            // The marker decides what a failed restart does to sends, and the note what the
+            // model is told, so a repeat that changes either would reuse an accepted
+            // generation for different behaviour: that is stale.
             RefreshOrder::Repeat
-                if earlier.is_some_and(|earlier| earlier.required == request.required()) =>
+                if earlier.is_some_and(|earlier| {
+                    earlier.required == request.required()
+                        && earlier.system_note == request.system_note
+                }) =>
             {
                 return Ok(earlier.expect("a repeat has its refresh").answer.clone())
             }
@@ -414,7 +454,26 @@ impl Runner {
                 super::structured::admit(&request, &tools)?;
             }
         }
-        let (tools_changed, _) = changes(&session, &admitted);
+        let (tools_changed, system_changed) = changes(&session, &admitted);
+        // The note's presence and size follow the fetched system text: required exactly
+        // when it changed (`plan_notes`).
+        if groups.contains(&cortexkit_role_llm_runner::capabilities::PLAN_NOTES) {
+            request
+                .check_plan_notes(groups, system_changed)
+                .map_err(Refusal::invalid)?;
+        }
+        let offered: std::collections::BTreeSet<&String> = admitted
+            .tools
+            .iter()
+            .flat_map(|(_, names)| names.iter())
+            .collect();
+        let removed: Vec<String> = session
+            .baseline
+            .tool_names
+            .iter()
+            .filter(|name| !offered.contains(name))
+            .cloned()
+            .collect();
         let pending = PendingPlan {
             generation: request.generation,
             policy: request.policy.clone(),
@@ -440,9 +499,12 @@ impl Runner {
                 .host_for(&session)
                 .is_ok_and(|host| host.reinstalls_in_place())
                 .then(|| Shared::new(json!(admitted.tool_definitions))),
+            system_note: request.system_note.clone(),
+            system_changed,
+            removed,
         };
         let run_in_progress = !self.quiescent(&session_ref);
-        let applies_from_next_run = ready(&session, &pending);
+        let applies_from_next_run = ready(&session, &pending, self.now());
         let answer = json!(RefreshReply::new(
             PendingChange {
                 generation: request.generation,
@@ -466,6 +528,9 @@ impl Runner {
         if session.head_selection.plan_accepted(plan_model, self.now()) {
             tracing::info!(target: "runner", session = %session.session, generation = request.generation, model = ?session.head_selection.current, "a plan change selected the session's model");
         }
+        if session.change.pending.is_none() || session.change.pending_since_ms.is_none() {
+            session.change.pending_since_ms = Some(self.now());
+        }
         session.change.pending = Some(pending);
         remember(
             &mut session.change.refreshes,
@@ -475,6 +540,7 @@ impl Runner {
                 policy: request.policy.clone(),
                 answer: answer.clone(),
                 required: request.required(),
+                system_note: request.system_note.clone(),
             },
         );
         let now = self.now();
@@ -500,12 +566,17 @@ impl Runner {
         params: &Value,
     ) -> Result<Value, Refusal> {
         let request: RefreshPolicyRequest = decode(params)?;
-        request.check_policy().map_err(Refusal::invalid)?;
         let session_ref = binding.session_ref()?;
         let mut guard = Some(self.lock(&session_ref).await);
         let Some(mut session) = self.owned(binding)? else {
             return Err(Refusal::not_owner(None));
         };
+        // `notes_until_rebuild` is a policy only a runner declaring `plan_notes` takes.
+        cortexkit_role_llm_runner::plan_notes::check_policy(
+            &request.policy,
+            super::groups_for_harness(self.mode, &session.harness),
+        )
+        .map_err(Refusal::invalid)?;
         self.live_session(&session_ref, &session)?;
         if let Some(earlier) = session
             .change
@@ -537,6 +608,15 @@ impl Runner {
                 ));
             }
             return Err(Refusal::invalid("generation"));
+        }
+        // A note can tell the model of a system-text change only in the owner's own
+        // words: a change accepted without a `system_note` needs a new refresh carrying
+        // one before it can wait under notes.
+        if request.policy == cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD
+            && pending.system_changed
+            && pending.system_note.is_none()
+        {
+            return Err(Refusal::invalid("system_note"));
         }
         pending.policy = request.policy.clone();
         let changed = PendingChange {
@@ -644,7 +724,7 @@ impl Runner {
             return Ok(false);
         }
         let due = match &session.change.pending {
-            Some(pending) => ready(&session, pending),
+            Some(pending) => ready(&session, pending, self.now()),
             None => session.change.flush_requested,
         };
         // A parked host is relaunched by the next send, which applies the change then.
@@ -763,9 +843,17 @@ impl Runner {
             session.change.tools_digest = pending.tools_digest.clone();
         }
         session.change.pending = None;
+        // Why it applied now, for the log and the session's event: the reconcile point
+        // reached, or the policy that needed none.
+        let reason = super::plan_notes::apply_reason(&session.change, pending, self.now());
         session.change.flush_requested = false;
+        // The notes stood in for the change until now; the new surface carries it.
+        session.change.notes.clear();
+        session.change.reconcile = None;
+        session.change.pending_since_ms = None;
         session.change.ride_due |= surface_changed;
         let now = self.now();
+        let run_id = self.active_run_id(session_ref);
         self.store.write(session_ref, |tx| {
             if drop_prefix {
                 tx.drop_system_prefix()?;
@@ -773,7 +861,7 @@ impl Runner {
             tx.put_session(&session, now)?;
             tx.event(
                 json!({"event": "plan_applied", "generation": pending.generation,
-                "restarted": restarted}),
+                "restarted": restarted, "reason": reason, "run_id": run_id}),
             );
             Ok(())
         })?;
@@ -781,7 +869,7 @@ impl Runner {
         // request.
         self.store.window_changed(session_ref);
         tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
-            restarted, "applied a mid-session plan change");
+            restarted, %reason, run_id = ?run_id, "applied a mid-session plan change");
         Ok(())
     }
 
@@ -800,7 +888,7 @@ impl Runner {
             .change
             .pending
             .as_ref()
-            .filter(|pending| ready(&session, pending));
+            .filter(|pending| ready(&session, pending, self.now()));
         Ok(match due {
             Some(pending) => {
                 let mut offer = session.clone();
@@ -897,7 +985,7 @@ impl Runner {
             .change
             .pending
             .clone()
-            .filter(|pending| pending.generation == generation && ready(&session, pending))
+            .filter(|pending| pending.generation == generation && ready(&session, pending, self.now()))
         else {
             // A newer change replaced it, or it already applied: install what is current.
             tracing::info!(target: "runner", session = %session_ref, generation,

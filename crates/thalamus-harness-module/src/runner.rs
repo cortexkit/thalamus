@@ -35,6 +35,7 @@ mod native_window;
 mod notices;
 mod output_refs;
 pub mod plan;
+pub(crate) mod plan_notes;
 pub(crate) mod read;
 mod recovery;
 pub(crate) mod request_rides;
@@ -457,6 +458,13 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // `host_relaunch_failed`.
     groups::SESSION_CHANGE,
     groups::REFRESH_RELAUNCH,
+    // A change under `notes_until_rebuild` keeps each request's system text and tools as
+    // they were, so the prompt cache holds, and the plugin places a plan note after the
+    // run's starting user message instead; OpenCode 2.2.3 sends it as a system message
+    // to Claude 5 and later on Anthropic Messages, and as a developer item on OpenAI
+    // Responses. The full plan applies at the next reconcile point
+    // (`runner::plan_notes`).
+    groups::PLAN_NOTES,
     // A plan's `model` selects the model of later runs, as does a model a person picks in
     // the server's own interface; a send may name its run's model. OpenCode 2 keeps the
     // model on the session, so a run-starting delivery switches it first

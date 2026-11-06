@@ -67,6 +67,10 @@ pub struct Lifetime {
     /// after restarting the host on that plan failed: each call is refused until the
     /// change applies.
     pub withheld: Vec<String>,
+    /// Tools a pending `notes_until_rebuild` change removes: requests still offer them
+    /// until the change applies, and each call is refused with the contract's removal
+    /// sentence meanwhile.
+    pub removed: Vec<String>,
 }
 
 /// The launch's side of the record. `revision` rises whenever the published facts

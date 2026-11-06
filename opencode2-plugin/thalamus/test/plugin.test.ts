@@ -424,6 +424,38 @@ test("a request names its model, and the module's turn notes reach the routing a
   assert.deepEqual(handle.turn_notes(), []);
 });
 
+test("plan notes follow the user message that started their run, on every request, and a lost anchor is reported", async () => {
+  const notes = [
+    { after: "msg_u1", texts: ["The persona now answers in French.", 'Tool "board" is no longer available. Do not call it.'] },
+    { after: "msg_gone", texts: ["An older note whose message a view dropped."] },
+  ];
+  const endpoint = module({ "/oc2/surface": { ...plan, plan_notes: notes }, "/oc2/step/rendered": {} });
+  const thalamus = createThalamus({ call: endpoint.call });
+  const fields = { sessionID: "ses_plan_notes", tools: { board: {} }, model: { providerID: "anthropic", id: "claude-opus-5-5" },
+    messages: [{ role: "user", id: "msg_u1", content: "go" }, { role: "assistant", content: "done" }, { role: "user", id: "msg_u2", content: "again" }] };
+  const rendered = async () => {
+    const event = request(structuredClone(fields));
+    await thalamus.context(context(), event);
+    return event.messages.map((message) => [message.role, JSON.stringify(message.content)]);
+  };
+  const first = await rendered();
+  assert.deepEqual(first, [
+    ["user", '"go"'],
+    ["system", JSON.stringify([{ type: "text", text: "The persona now answers in French." }])],
+    ["system", JSON.stringify([{ type: "text", text: 'Tool "board" is no longer available. Do not call it.' }])],
+    ["assistant", '"done"'],
+    ["user", '"again"'],
+  ]);
+  // The same answer renders the same bytes on the next request: nothing is stored.
+  assert.deepEqual(await rendered(), first);
+  const surface = endpoint.calls.find((c) => c.path === "/oc2/surface")!.body;
+  assert.equal(surface.provider, "anthropic");
+  assert.equal(surface.model, "claude-opus-5-5");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const report = endpoint.calls.find((c) => c.path === "/oc2/step/rendered")!.body;
+  assert.deepEqual(report.plan_notes_missing, ["msg_gone"]);
+});
+
 test("each rendered request reports its timing once, after the hook returns and without waiting on the report", async () => {
   let clock = 1_000;
   const endpoint = module({

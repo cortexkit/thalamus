@@ -1550,7 +1550,7 @@ impl Runner {
         } else if self.host_for(&session)?.reinstalls_in_place() {
             None
         } else {
-            super::session_change::required_relaunch_failure(&session)
+            super::session_change::required_relaunch_failure(&session, self.now())
         };
         if !first {
             let current = self

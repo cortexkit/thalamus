@@ -971,6 +971,33 @@ impl Runner {
         Ok(Some(Arc::new(ShownParts(shown))))
     }
 
+    /// The first history item the session's next model request renders, unless a ride
+    /// before it answers a new view: for a host that settles a run's surface before its
+    /// first request is planned (Pi), which so compares the request it will send with the
+    /// one it sent last ([`super::plan_notes::First`]). `None` for a session whose plan
+    /// names no compaction provider.
+    pub(super) async fn next_first_item(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<super::plan_notes::First>, Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(None);
+        };
+        let Some(facts) = self.compaction_facts(&session).await? else {
+            return Ok(None);
+        };
+        let Some(compaction) = self.compaction() else {
+            return Ok(None);
+        };
+        let (entries, window) = self.compaction_entries(session_ref, &session).await?;
+        let plan = compaction
+            .sessions
+            .next_plan(session_ref, &facts, &entries, window.as_ref())
+            .await
+            .map_err(unavailable)?;
+        Ok(Some(super::plan_notes::First::of_plan(&plan)))
+    }
+
     /// Before a model request of the session: Setup when its provider doesn't manage
     /// it yet, a ride when the request rewrites the cache anyway or wouldn't fit, then
     /// the plan the request renders. `surface` digests the request's system text and

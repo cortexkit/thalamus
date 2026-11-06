@@ -119,6 +119,64 @@ impl Endpoint {
         &self.token
     }
 
+    /// The session's compaction for one model request on `surface`: the plan the request
+    /// renders from goes in `surface` (`plan`, `view_version`) and is answered, `None` for
+    /// a session whose plan names no compaction provider; `Err(answer)` refuses the step.
+    async fn step_plan(
+        &self,
+        reference: &str,
+        session: &str,
+        surface: &mut Value,
+        value: &Value,
+    ) -> Result<Result<Option<crate::neutral::plan::HostPlan>, Value>, &'static str> {
+        let digest = crate::runner::store::transcript::digest(
+            &json!({"system": surface["system_text"], "tools": surface["tools"]}),
+        );
+        let system = surface["system_text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let tools = surface["tools"].to_string();
+        match self
+            .runner
+            .compaction_step(
+                reference,
+                &digest,
+                Some((&system, &tools)),
+                value["at_ms"].as_u64(),
+            )
+            .await
+        {
+            Ok(Some(step)) => {
+                surface["plan"] = serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?;
+                surface["view_version"] = json!(step.view_version);
+                Ok(Ok(Some(step.plan)))
+            }
+            Ok(None) => Ok(Ok(None)),
+            Err(refusal) => {
+                tracing::warn!(target: "opencode2", %session, code = %refusal.code,
+                    message = %refusal.message, "a model step was refused");
+                Ok(Err(json!({"managed": true, "refused": refusal.code})))
+            }
+        }
+    }
+
+    /// What a request renders first after its system text and tools: its plan's first
+    /// item, or for a session without a compaction provider its history's first message.
+    fn first_of(
+        &self,
+        reference: &str,
+        plan: Option<&crate::neutral::plan::HostPlan>,
+    ) -> Result<crate::runner::plan_notes::First, &'static str> {
+        match plan {
+            Some(plan) => Ok(crate::runner::plan_notes::First::of_plan(plan)),
+            None => self
+                .runner
+                .transcript_first(reference)
+                .map_err(|_| "shim_unavailable"),
+        }
+    }
+
     pub async fn exchange(&self, token: &str, path: &str, value: Value) -> (StatusCode, Value) {
         if !matches!(
             path,
@@ -188,6 +246,23 @@ impl Endpoint {
                         reference,
                         self.runner.active_run_id(reference),
                     );
+                // The provider and model the request goes to, and the plan-note form that
+                // route carries (`runner::plan_notes`).
+                let provider = value["provider"].as_str().filter(|p| !p.is_empty());
+                let model = value["model"].as_str().filter(|model| !model.is_empty());
+                let route = provider.zip(model).map(|(p, m)| format!("{p}/{m}"));
+                let form = provider.zip(model).and_then(|(provider, model)| {
+                    crate::runner::plan_notes::note_form(self.host.note_protocol(provider), model)
+                });
+                // At a run's first request, a pending change whose reconcile point a route
+                // change (or a route without a note form) reaches is offered with the
+                // surface below.
+                if step && first {
+                    self.runner
+                        .run_start_reconcile(reference, route.as_deref(), form)
+                        .await
+                        .map_err(|_| "shim_unavailable")?;
+                }
                 let surface = if first {
                     self.runner.run_start_surface(reference).await
                 } else {
@@ -212,37 +287,49 @@ impl Endpoint {
                         return Ok(json!({"managed": true, "refused": "tool_result_unrecorded"}));
                     }
                     phases.mark("rides");
-                    let digest = crate::runner::store::transcript::digest(
-                        &json!({"system": surface["system_text"], "tools": surface["tools"]}),
-                    );
-                    let system = surface["system_text"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    let tools = surface["tools"].to_string();
-                    match self
-                        .runner
-                        .compaction_step(
-                            reference,
-                            &digest,
-                            Some((&system, &tools)),
-                            value["at_ms"].as_u64(),
-                        )
-                        .await
-                    {
-                        Ok(Some(step)) => {
-                            surface["plan"] =
-                                serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?;
-                            surface["view_version"] = json!(step.view_version);
-                        }
-                        Ok(None) => {}
-                        Err(refusal) => {
-                            tracing::warn!(target: "opencode2", %session, code = %refusal.code,
-                                message = %refusal.message, "a model step was refused");
-                            return Ok(json!({"managed": true, "refused": refusal.code}));
+                    let mut plan = match self.step_plan(reference, session, &mut surface, &value).await? {
+                        Ok(plan) => plan,
+                        Err(refused) => return Ok(refused),
+                    };
+                    // A run's first request that already rewrites from the history's first
+                    // message is the pending change's reconcile point: it is offered with
+                    // this request, and the compaction step runs again on the new surface,
+                    // which rides with `surface_change` before the request goes out.
+                    if first && surface["install"] != true {
+                        let rendered = self.first_of(reference, plan.as_ref())?;
+                        if self
+                            .runner
+                            .reconcile_on_first_change(reference, &rendered)
+                            .await
+                            .map_err(|_| "shim_unavailable")?
+                        {
+                            surface = self
+                                .runner
+                                .run_start_surface(reference)
+                                .await
+                                .map_err(|_| "shim_unavailable")?;
+                            surface["managed"] = json!(true);
+                            plan = match self.step_plan(reference, session, &mut surface, &value).await? {
+                                Ok(plan) => plan,
+                                Err(refused) => return Ok(refused),
+                            };
                         }
                     }
                     phases.mark("compaction");
+                    // A run's first request that keeps the surface tells of a change waiting
+                    // under `notes_until_rebuild` (`runner::plan_notes`). Then what this
+                    // request renders first is kept for the next run's comparison.
+                    if first && surface["install"] != true {
+                        self.runner
+                            .deliver_plan_note(reference, route.as_deref(), form)
+                            .await
+                            .map_err(|_| "shim_unavailable")?;
+                    }
+                    let rendered = self.first_of(reference, plan.as_ref())?;
+                    self.runner
+                        .record_request_first(reference, rendered)
+                        .await
+                        .map_err(|_| "shim_unavailable")?;
                     if let Some(refused) =
                         self.step_limits(reference, session, &mut surface).await?
                     {
@@ -273,6 +360,12 @@ impl Endpoint {
                         tracing::warn!(target: "opencode2", %session, %error,
                             "a model step was refused: its turn notes could not be read");
                         return Ok(json!({"managed": true, "refused": "tool_result_unrecorded"}));
+                    }
+                    // The plan notes the plugin places after their runs' starting messages.
+                    if let Err(error) = self.runner.answer_plan_notes(reference, &mut surface) {
+                        tracing::warn!(target: "opencode2", %session, %error,
+                            "a model step was refused: its plan notes could not be read");
+                        return Ok(json!({"managed": true, "refused": "plan_notes_unavailable"}));
                     }
                 }
                 Ok(surface)
@@ -370,6 +463,15 @@ impl Endpoint {
             }
             STEP_RENDERED => {
                 crate::logging::step_render(session, &value)?;
+                // The plan notes whose anchor message the request no longer rendered.
+                let missing: Vec<String> = value["plan_notes_missing"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|after| after.as_str().map(str::to_owned))
+                    .take(64)
+                    .collect();
+                self.runner.plan_notes_lost(reference, &missing).await;
                 Ok(json!({}))
             }
             ROWS => {

@@ -22,7 +22,7 @@ import type {
   ToolEditor,
 } from "./host.ts";
 import { rememberHostMedia } from "./host-media.ts";
-import { carriesRides, renderWithPlan, withRides } from "./render.ts";
+import { carriesRides, placePlanNotes, renderWithPlan, withRides } from "./render.ts";
 import type { Message } from "./render.ts";
 import { restoreRow } from "./restore.ts";
 import { installRouting, rememberTurnNotes } from "./routing.ts";
@@ -67,8 +67,9 @@ function failure(code: string) {
 }
 
 // How long a model request's render took, as the plugin reports it to the module: the
-// wait on the module's answer and the view the request rendered from.
-type Timing = { wait_ms: number; view_version: number | null };
+// wait on the module's answer and the view the request rendered from. `missing` names the
+// plan notes whose anchor message the request didn't carry.
+type Timing = { wait_ms: number; view_version: number | null; missing: string[] };
 
 // The messages a render hands back to OpenCode: OpenCode's own message objects, copies of
 // them with parts replaced, and inserted text messages, all in the shapes OpenCode itself
@@ -327,13 +328,14 @@ export function createThalamus({
   // doesn't host is refused: this server serves none.
   // With `step`, the surface of a model request: the module runs the session's
   // compaction first and answers the view's render plan, or refuses the request. `model`
-  // is the id of the model the request goes to, which tells the module whether the
-  // request can carry turn notes.
-  async function surfaceOf(sessionID: string, step = false, model: string | undefined = undefined) {
+  // is the model the request goes to, which tells the module whether the request can carry
+  // turn notes, and which form a plan note takes on its provider's protocol.
+  async function surfaceOf(sessionID: string, step = false, model: SessionContext["model"] | undefined = undefined) {
     // A request's `at_ms` is when it is rendered, by OpenCode's clock: its reply is
     // stamped later, which is how the module knows the view it was produced under.
     const body: SurfaceBody = step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID };
-    if (step && typeof model === "string" && model) body.model = model;
+    if (step && typeof model?.id === "string" && model.id) body.model = model.id;
+    if (step && typeof model?.providerID === "string" && model.providerID) body.provider = model.providerID;
     const surface = await call("/oc2/surface", body, step ? STEP_MS : ROUTE_MS);
     if (surface?.managed !== true) throw failure("thalamus_session_not_hosted");
     if (typeof surface.refused === "string") throw failure(surface.refused);
@@ -359,7 +361,7 @@ export function createThalamus({
     // part spent waiting on the module's answer, which includes any wait on the session's
     // compaction provider, and the view the request rendered from.
     const started = now();
-    const timing: Timing = { wait_ms: 0, view_version: null };
+    const timing: Timing = { wait_ms: 0, view_version: null, missing: [] };
     try {
       await render(ctx, event, timing);
     } catch (error) {
@@ -381,6 +383,7 @@ export function createThalamus({
       entries: Array.isArray(event.messages) ? event.messages.length : 0,
       view_version: timing.view_version, cached: false,
     };
+    if (timing.missing.length) report.plan_notes_missing = timing.missing;
     setTimeout(() => {
       Promise.resolve().then(() => call("/oc2/step/rendered", report, ROUTE_MS)).catch(() => {});
     }, 0);
@@ -388,7 +391,7 @@ export function createThalamus({
 
   async function render(ctx: HostContext, event: SessionContext, timing: Timing) {
     const asked = now();
-    const surface = await surfaceOf(event.sessionID, true, event.model?.id);
+    const surface = await surfaceOf(event.sessionID, true, event.model);
     timing.wait_ms = now() - asked;
     timing.view_version = Number.isSafeInteger(surface.view_version) ? surface.view_version! : null;
     // The session's live turn notes, which the auth plugin reads through the routing
@@ -438,6 +441,11 @@ export function createThalamus({
       rows ??= await ctx.session.context({ sessionID: event.sessionID });
       event.messages = asRequestMessages(withRides(event.messages, rows, items));
     }
+    // Plan notes go in last, after the user messages they follow, so nothing above sees
+    // them as stored messages.
+    const placed = placePlanNotes(event.messages, surface.plan_notes);
+    event.messages = asRequestMessages(placed.messages);
+    timing.missing = placed.missing;
     // The run's output cap (runner contract `max_output_tokens`): never above what the
     // send asked for, nor above the model's own limit, which OpenCode puts here first.
     const cap = surface.limits?.max_output_tokens;
