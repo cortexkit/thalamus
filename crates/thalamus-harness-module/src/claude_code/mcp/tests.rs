@@ -8,6 +8,8 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use std::time::Instant;
 
+mod real;
+
 /// Short enough that a test sees several progress notifications in well under a second.
 const TEST_KEEPALIVE: Duration = Duration::from_millis(25);
 

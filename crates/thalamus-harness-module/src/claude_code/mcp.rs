@@ -46,8 +46,9 @@ pub const PATH: &str = "/mcp";
 pub const TOKEN_HEADER: &str = "x-thalamus-session-token";
 
 /// The environment a hosted `claude` process needs, beside [`config_for`], for the plan's
-/// tools and their results to reach the model as the plan defines them.
-pub const ENVIRONMENT: &[(&str, &str)] = &[];
+/// tools to reach the model as the plan defines them: Claude Code 2.1.318 cuts an MCP
+/// tool's description at 4,096 characters unless told a longer limit.
+pub const ENVIRONMENT: &[(&str, &str)] = &[("CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH", "1000000")];
 
 /// The MCP revisions the server speaks, newest first. Claude Code 2.1.318 offers the newest
 /// of these; it first asks for a later revision with `server/discover`, which the server
