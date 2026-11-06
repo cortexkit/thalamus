@@ -475,7 +475,7 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
 
     let extension = layout.data.join("pi-extension-012345678");
     std::fs::create_dir_all(&extension).unwrap();
-    std::fs::write(extension.join("index.mjs"), "export default () => {};\n").unwrap();
+    std::fs::write(extension.join("index.ts"), "export default () => {};\n").unwrap();
     let launch = launch_for(
         &head,
         &settings(&layout, &home, Some("012345678")),
@@ -491,7 +491,7 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
     assert_eq!(
         launch.extensions,
         vec![
-            extension.join("index.mjs"),
+            extension.join("index.ts"),
             home.join(".pi/agent/../../auth/@cortexkit/pi-anthropic-auth")
         ]
     );
@@ -585,7 +585,7 @@ exec /bin/cat > /dev/null
         let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
         let extension = layout.data.join("pi-extension-012345678");
         std::fs::create_dir_all(&extension).unwrap();
-        std::fs::write(extension.join("index.mjs"), "export default () => {};\n").unwrap();
+        std::fs::write(extension.join("index.ts"), "export default () => {};\n").unwrap();
         assert_eq!(layout.add("demo", &layout.session_file), 0);
 
         let hosted = start_with(settings(&layout, &home, Some("012345678")));
@@ -653,7 +653,7 @@ exec /bin/cat > /dev/null
         let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
         let extension = layout.data.join("pi-extension-012345678");
         std::fs::create_dir_all(&extension).unwrap();
-        std::fs::write(extension.join("index.mjs"), "export default () => {};\n").unwrap();
+        std::fs::write(extension.join("index.ts"), "export default () => {};\n").unwrap();
         assert_eq!(layout.add("demo", &layout.session_file), 0);
 
         let mut quick = settings(&layout, &home, Some("012345678"));

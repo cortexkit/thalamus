@@ -777,7 +777,7 @@ async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi
         .arg(root.path().join("sessions"))
         .args(extra)
         .args(["--no-extensions", "--extension"])
-        .arg(repo.join("pi-extension/thalamus/index.mjs"))
+        .arg(repo.join("pi-extension/thalamus/index.ts"))
         .args([
             "--no-skills",
             "--no-prompt-templates",
@@ -4146,7 +4146,7 @@ async fn batches_before_setup_send_no_notice() {
 /// bare `invalid_request`, leaving the person's Pi running unmanaged.
 #[test]
 fn the_module_and_the_extension_accept_the_same_pi_versions() {
-    let source = include_str!("../../../../../pi-extension/thalamus/head/bootstrap.mjs");
+    let source = include_str!("../../../../../pi-extension/thalamus/head/bootstrap.ts");
     let line = source
         .lines()
         .find(|line| line.contains("const SUPPORTED_VERSIONS = new Set(["))

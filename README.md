@@ -20,8 +20,11 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 
 npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
-node --test pi-extension/thalamus/test/*.test.mjs
-node --test opencode2-plugin/thalamus/test/*.test.mjs
+npm run --prefix pi-extension/thalamus typecheck
+node --test pi-extension/thalamus/test/*.test.ts
+npm ci --ignore-scripts --no-audit --no-fund --prefix opencode2-plugin/thalamus
+npm run --prefix opencode2-plugin/thalamus typecheck
+node --test opencode2-plugin/thalamus/test/*.test.ts
 node --test claude-code-plugin/thalamus/test/*.test.mjs
 ```
 

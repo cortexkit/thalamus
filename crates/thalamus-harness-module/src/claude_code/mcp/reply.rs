@@ -1,7 +1,7 @@
 //! What Claude Code is answered for a plan tool call: the lane's reply in MCP's result
 //! shape, and how long the call may run. Both follow the OpenCode 2 plugin and the Pi
-//! extension (`toolResult` and `deadline` in opencode2-plugin/thalamus/index.mjs,
-//! `piResult` and `deadline` in pi-extension/thalamus/head/tools.mjs), so the model reads
+//! extension (`toolResult` and `deadline` in opencode2-plugin/thalamus/index.ts,
+//! `piResult` and `deadline` in pi-extension/thalamus/head/tools.ts), so the model reads
 //! a plan tool's result the same way on every host.
 use serde_json::{json, Value};
 use std::time::Duration;

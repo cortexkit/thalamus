@@ -248,10 +248,10 @@ pub(crate) fn launch_for(
         "this build names no commit (it isn't a clean build), so no extension folder belongs to it",
     )?;
     let extension_folder = settings.data.join(format!("pi-extension-{commit}"));
-    let extension = extension_folder.join("index.mjs");
+    let extension = extension_folder.join("index.ts");
     if !extension.is_file() {
         return Err(format!(
-            "no extension is placed for this build: {} has no index.mjs",
+            "no extension is placed for this build: {} has no index.ts",
             extension_folder.display()
         ));
     }

@@ -94,7 +94,7 @@ const HEAD_LAUNCH_ENV: &[&str] = &[
     "PI_ANTHROPIC_AUTH_FILE",
 ];
 /// Prefixes the Thalamus extension reads as a module launch's descriptor: a head given one
-/// would take that path instead of attaching (`pi-extension/thalamus/index.mjs`).
+/// would take that path instead of attaching (`pi-extension/thalamus/index.ts`).
 const EXTENSION_LAUNCH_PREFIXES: &[&str] = &["THALAMUS_BRIDGE_", "THALAMUS_PI_"];
 
 impl PiHeadsConfig {

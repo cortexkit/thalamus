@@ -61,10 +61,20 @@ THALAMUS_SUBCONSCIOUS_ROOT=$sub cargo nextest run --locked "${rd[@]}" -E 'kind(t
   || { grep -E 'FAIL|Summary' $T/daemon | tail; fail "real-daemon suite" $T/daemon; }
 grep -E 'Summary' $T/daemon | tail -1
 step "real-daemon suite passed"
-# The Pi extension's render tests import Pi itself, an exact-pinned dev dependency, so
-# install it from the committed lockfile first, without running any package scripts.
-npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus >$T/npm 2>&1 \
-  || fail "pi-extension npm ci" $T/npm
+# The Pi extension's render tests import Pi itself, and both host plugins' type checks
+# read their host's published types, all exact-pinned dev dependencies; install them
+# from each committed lockfile first, without running any package scripts.
+for pkg in pi-extension/thalamus opencode2-plugin/thalamus; do
+  npm ci --ignore-scripts --no-audit --no-fund --prefix $pkg >$T/npm 2>&1 \
+    || fail "$pkg npm ci" $T/npm
+done
+# The host plugins are TypeScript that their hosts load as it is, with nothing compiled;
+# the type check is what catches a host API change or a wrong wire field type here
+# instead of in a running head.
+for pkg in pi-extension/thalamus opencode2-plugin/thalamus; do
+  npm run --silent --prefix $pkg typecheck >$T/tsc 2>&1 || fail "$pkg typecheck" $T/tsc
+done
+echo "typecheck: pi-extension and opencode2-plugin passed"
 # Every Node suite CI lists (Pi extension, Claude reminder helpers), read
 # from ci.yml so the list stays in one place.
 grep -oE 'node --test .*' .github/workflows/ci.yml | sort -u > $T/nodesuites

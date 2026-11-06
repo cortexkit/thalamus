@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 
 /// The Pi versions a head may attach from: those whose session journal and extension
 /// surface this runner has been proven against on real Pi. The extension refuses others
-/// before it attaches (`SUPPORTED_VERSIONS` in pi-extension/thalamus/head/bootstrap.mjs),
+/// before it attaches (`SUPPORTED_VERSIONS` in pi-extension/thalamus/head/bootstrap.ts),
 /// and a test keeps the two lists equal. Only 1.5.0: `thalamus-pi` starts every head from
 /// that release, and the extension checks plan tool arguments with the schema validator
 /// it ships, which earlier releases lack.
 pub(crate) const SUPPORTED_PI_VERSIONS: &[&str] = &["1.5.0"];
 /// How the module controls an attached Pi's turns, named in the attach reply. The
 /// extension attaches only when the reply names it (`RUN_CONTROL` in
-/// pi-extension/thalamus/head/bootstrap.mjs), so an extension and a module that split
+/// pi-extension/thalamus/head/bootstrap.ts), so an extension and a module that split
 /// the work differently never run one head together.
 pub(crate) const RUN_CONTROL: &str = "rpc";
 

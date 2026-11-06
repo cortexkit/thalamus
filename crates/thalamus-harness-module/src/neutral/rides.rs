@@ -105,7 +105,7 @@ mod tests;
 #[cfg(test)]
 mod step_deadline_tests {
     /// The deadline each host's extension gives the module's step answer, read from its
-    /// source: the extensions ship as JavaScript, so this is where the two sides meet.
+    /// source: the extensions ship as their TypeScript sources, so this is where the two sides meet.
     fn host_deadline_ms(source: &str, name: &str) -> u64 {
         let line = source
             .lines()
@@ -132,12 +132,12 @@ mod step_deadline_tests {
         for (host, source, name) in [
             (
                 "OpenCode 2",
-                include_str!("../../../../opencode2-plugin/thalamus/index.mjs"),
+                include_str!("../../../../opencode2-plugin/thalamus/index.ts"),
                 "STEP_MS",
             ),
             (
                 "Pi",
-                include_str!("../../../../pi-extension/thalamus/head/step.mjs"),
+                include_str!("../../../../pi-extension/thalamus/head/step.ts"),
                 "STEP_DEADLINE_MS",
             ),
         ] {
