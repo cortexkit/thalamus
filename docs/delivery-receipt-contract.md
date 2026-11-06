@@ -165,15 +165,13 @@ yet.
 The ledger is the `harness_ledger` migration chain (see [data model](data-model.md)).
 A ledger recorded at a version newer than the binary is refused before it is
 opened: `tests::schema_ahead_is_refused_without_opening_ledger` in
-`thalamus-harness-module`. While a session is being moved to another machine, its
-deliveries are frozen and writes are refused as `SessionMoving`; see
-[agent data](agent-data.md).
+`thalamus-harness-module`. While a session is frozen for a move to another machine,
+the ledger refuses writes to its deliveries as `SessionMoving`.
 
 ## 9. What is not guaranteed
 
 - `landed` means the delivery is in the host's history. It does not say the model
   acted on it.
 - The ledger does not lock another program's files. A person typing into the same
-  host can change its history; the runners re-read history rather than assume it.
-- How quickly a turn's end is observed differs by host. The module's health metrics
-  report each session's `turn_end_quality` as `weak` or `strong`.
+  host can change its history; the runner re-reads history rather than assume it.
+- How quickly a turn's end is observed differs by host.
