@@ -1,0 +1,668 @@
+//! The MCP server that serves Claude Code sessions their plan's tools.
+//!
+//! The module runs one server on loopback for all the Claude Code sessions it hosts. Each
+//! session's `claude` process is handed [`config_for`] in `--mcp-config` (with
+//! `--strict-mcp-config`, so it is the only tool source): the server's address and a
+//! token of the session's own, sent with every request in the [`TOKEN_HEADER`] header. The
+//! token names the session, and a request without a token the server handed out is
+//! refused before any work.
+//!
+//! A session's tools are its plan's, under the plan's names, descriptions and schemas
+//! ([`PlanTools::list`]); Claude Code adds its prefix to each name on its side
+//! (`super::tool_names`). Each call runs in the module's tool lane, as OpenCode 2's and
+//! Pi's plan tools do ([`ModuleLane`]).
+//!
+//! The transport is MCP's streamable HTTP, without sessions: every message is a POST of
+//! one JSON-RPC message to [`PATH`]. A tool call is answered as a stream of server-sent
+//! events, so a call held for many minutes (one waiting on a person's consent, or a long
+//! task) stays within Claude Code's limits. Claude Code 2.1.318 gives an HTTP server's
+//! request 60 seconds to its first byte, aborts a tool call that sends neither its result
+//! nor a progress notification for five minutes, and ends any call after about 28 hours.
+//! The stream starts at once, and a progress notification follows every
+//! [`keepalive`](set_keepalive_for_test) while the call runs, under the progress token
+//! Claude Code puts on every call. A call the plan bounds is stopped at its bound, as the
+//! OpenCode 2 plugin and the Pi extension stop one; a call Claude Code cancels
+//! (`notifications/cancelled`, or the stream closed under it) is stopped in the lane.
+use bytes::Bytes;
+use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::{Method, Request, Response, StatusCode};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+mod lane;
+mod reply;
+
+pub use lane::ModuleLane;
+
+/// The one path the server answers on.
+pub const PATH: &str = "/mcp";
+
+/// The request header that carries a session's token.
+pub const TOKEN_HEADER: &str = "x-thalamus-session-token";
+
+/// The environment a hosted `claude` process needs, beside [`config_for`], for the plan's
+/// tools and their results to reach the model as the plan defines them.
+pub const ENVIRONMENT: &[(&str, &str)] = &[];
+
+/// The MCP revisions the server speaks, newest first. Claude Code 2.1.318 offers the newest
+/// of these; it first asks for a later revision with `server/discover`, which the server
+/// does not answer, and Claude Code then falls back to `initialize`.
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+
+/// Claude Code persists a tool result longer than this many characters to a file and
+/// shows the model a preview, unless the tool lists a larger limit. Plan tools bound their
+/// own results in the lane, so the server lists a limit no result reaches.
+const RESULT_CHARS: u64 = 1_000_000_000;
+
+/// The longest upload a request may carry, and how long it may take to arrive.
+const UPLOAD_LIMIT: usize = 4 * 1024 * 1024;
+const UPLOAD_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How often a running call's stream carries a progress notification: well inside Claude
+/// Code's five-minute idle limit. Settable for tests.
+static KEEPALIVE_MS: AtomicU64 = AtomicU64::new(20_000);
+
+/// Make running calls send their progress notifications every `every`, for a test.
+pub fn set_keepalive_for_test(every: Duration) {
+    KEEPALIVE_MS.store(every.as_millis().max(1) as u64, Ordering::Relaxed);
+}
+
+fn keepalive() -> Duration {
+    Duration::from_millis(KEEPALIVE_MS.load(Ordering::Relaxed))
+}
+
+/// One step of a plan tool call, as the module's tool lane takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallStep {
+    /// Start the call and wait for it for a while.
+    Start,
+    /// Wait again for a call an earlier step left pending.
+    Wait,
+    /// Stop the call.
+    Stop,
+}
+
+/// A session's plan tools, as the server serves them.
+#[async_trait::async_trait]
+pub trait PlanTools: Send + Sync {
+    /// The session's tool definitions as its plan holds them (`name`, `description`,
+    /// `input_schema`, and the `reply` bounds a tool declares).
+    async fn list(&self) -> Result<Vec<Value>, &'static str>;
+    /// One step of the call `call` names (`call_id`, and for [`CallStep::Start`] `tool` and
+    /// `args`). Answers the call's settled reply, `{"result": <outcome>}`, or
+    /// `{"pending": true}` while it still runs (the server then asks again with
+    /// [`CallStep::Wait`]), or `{"accepted": false, "reason": ..}` when it was refused.
+    async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str>;
+}
+
+/// The `--mcp-config` JSON that connects a Claude Code session to the server at `url` (a
+/// [`Listener`]'s) with its token from [`Server::admit`].
+///
+/// `alwaysLoad` keeps every plan tool in each request's tool list: Claude Code otherwise
+/// may hold an MCP server's tools back behind its tool search.
+pub fn config_for(url: &str, token: &str) -> Value {
+    json!({"mcpServers": {super::tool_names::SERVER: {
+        "type": "http",
+        "url": format!("{url}{PATH}"),
+        "headers": {TOKEN_HEADER: token},
+        "alwaysLoad": true,
+    }}})
+}
+
+/// The server: the sessions it serves, by token.
+#[derive(Default)]
+pub struct Server {
+    sessions: Mutex<Vec<Arc<Admitted>>>,
+}
+
+/// A session the server serves.
+struct Admitted {
+    /// Claude Code's id for the session, which the module hosts it under.
+    session: String,
+    token: String,
+    tools: Arc<dyn PlanTools>,
+    /// The calls running for the session, by their JSON-RPC request id (as JSON text),
+    /// each with the way to stop it.
+    calls: Mutex<HashMap<String, (u64, tokio::sync::oneshot::Sender<()>)>>,
+}
+
+impl Admitted {
+    /// Stop the call request `id` started, if it runs.
+    fn stop(&self, id: &str) {
+        let stop = self
+            .calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+        if let Some((_, stop)) = stop {
+            let _ = stop.send(());
+        }
+    }
+}
+
+/// 32 bytes from the operating system's generator, as 64 lowercase hex characters.
+fn secret() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A comparison that takes as long whichever byte differs, so a caller can't find a
+/// token by timing the server's refusals.
+fn secret_eq(expected: &str, supplied: &str) -> bool {
+    if expected.len() != supplied.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in expected.bytes().zip(supplied.bytes()) {
+        difference = std::hint::black_box(difference | (a ^ b));
+    }
+    difference == 0
+}
+
+impl Server {
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    /// Serve `session` (Claude Code's session id) its plan's `tools`, answering the token
+    /// its `claude` process is to send ([`config_for`]). A session served before gets a
+    /// new token, and its old one is refused from now on.
+    pub fn admit(&self, session: &str, tools: Arc<dyn PlanTools>) -> String {
+        let token = secret();
+        let admitted = Arc::new(Admitted {
+            session: session.to_owned(),
+            token: token.clone(),
+            tools,
+            calls: Mutex::default(),
+        });
+        let replaced = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let replaced: Vec<_> = sessions
+                .iter()
+                .filter(|other| other.session == session)
+                .cloned()
+                .collect();
+            sessions.retain(|other| other.session != session);
+            sessions.push(admitted);
+            replaced
+        };
+        for old in replaced {
+            old.stop_all();
+        }
+        token
+    }
+
+    /// Stop serving `session`: its token is refused from now on, and its running calls are
+    /// stopped, since no answer can reach a process that is gone.
+    pub fn release(&self, session: &str) {
+        let released: Vec<_> = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let released = sessions
+                .iter()
+                .filter(|other| other.session == session)
+                .cloned()
+                .collect();
+            sessions.retain(|other| other.session != session);
+            released
+        };
+        for old in released {
+            old.stop_all();
+        }
+    }
+
+    /// The session `token` names, if the server serves one under it.
+    fn admitted(&self, token: &str) -> Option<Arc<Admitted>> {
+        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        // Every token is compared, so the time a refusal takes says nothing about which
+        // tokens exist.
+        let mut found = None;
+        for admitted in sessions.iter() {
+            if secret_eq(&admitted.token, token) {
+                found = Some(admitted.clone());
+            }
+        }
+        found
+    }
+}
+
+impl Admitted {
+    /// Stop every call running for the session.
+    fn stop_all(&self) {
+        let stops: Vec<_> = self
+            .calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+            .map(|(_, (_, stop))| stop)
+            .collect();
+        for stop in stops {
+            let _ = stop.send(());
+        }
+    }
+}
+
+type Body = BoxBody<Bytes, Infallible>;
+
+fn full(bytes: impl Into<Bytes>) -> Body {
+    Full::new(bytes.into()).boxed()
+}
+
+/// A plain HTTP answer: a refusal before any JSON-RPC, or an empty acceptance.
+fn status(code: StatusCode) -> Response<Body> {
+    Response::builder()
+        .status(code)
+        .body(full(Bytes::new()))
+        .expect("a status-only response")
+}
+
+fn json_response(value: &Value) -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(full(value.to_string()))
+        .expect("a JSON response")
+}
+
+fn rpc_result(id: &Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+/// JSON-RPC's error codes, as MCP uses them.
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
+
+impl Server {
+    /// Answer one HTTP request.
+    pub async fn http(
+        self: Arc<Self>,
+        request: Request<Incoming>,
+    ) -> Result<Response<Body>, Infallible> {
+        let (parts, body) = request.into_parts();
+        // The upload is read whatever the answer, so a refusal never resets the connection
+        // with unread data.
+        let body =
+            tokio::time::timeout(UPLOAD_DEADLINE, Limited::new(body, UPLOAD_LIMIT).collect()).await;
+        if parts.uri.path() != PATH {
+            return Ok(status(StatusCode::NOT_FOUND));
+        }
+        // A browser page sends an Origin; Claude Code never does. Refused, so no page a
+        // person opens can reach the server, whatever address it was made to resolve.
+        if parts.headers.contains_key(hyper::header::ORIGIN) {
+            return Ok(status(StatusCode::FORBIDDEN));
+        }
+        let mut tokens = parts.headers.get_all(TOKEN_HEADER).iter();
+        let token = match (tokens.next(), tokens.next()) {
+            (Some(token), None) => token.to_str().unwrap_or_default(),
+            _ => "",
+        };
+        let Some(admitted) = self.admitted(token) else {
+            // Not an answer an MCP client would take as a request to sign in.
+            return Ok(status(StatusCode::FORBIDDEN));
+        };
+        if parts.method != Method::POST {
+            // No stream of the server's own (GET) and no session to end (DELETE).
+            let mut response = status(StatusCode::METHOD_NOT_ALLOWED);
+            response.headers_mut().insert(
+                hyper::header::ALLOW,
+                hyper::header::HeaderValue::from_static("POST"),
+            );
+            return Ok(response);
+        }
+        let body = match body {
+            Ok(Ok(body)) => body,
+            Ok(Err(_)) => return Ok(status(StatusCode::PAYLOAD_TOO_LARGE)),
+            Err(_) => return Ok(status(StatusCode::REQUEST_TIMEOUT)),
+        };
+        let message: Value = match serde_json::from_slice(&body.to_bytes()) {
+            Ok(message) => message,
+            Err(_) => {
+                return Ok(json_response(&rpc_error(
+                    &Value::Null,
+                    PARSE_ERROR,
+                    "parse error",
+                )))
+            }
+        };
+        Ok(admitted.message(message).await)
+    }
+}
+
+/// The key Claude Code puts the model's id for a tool call under, in the call's `_meta`.
+const TOOL_USE_ID: &str = "claudecode/toolUseId";
+
+/// A call id the module's tool lane takes: what the lane checks the ids it is handed for.
+fn well_formed(id: &&str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+}
+
+fn initialize(params: &Value) -> Value {
+    // The revision Claude Code asks for when the server speaks it; otherwise the newest the
+    // server speaks, which the client then accepts or refuses.
+    let version = params["protocolVersion"]
+        .as_str()
+        .filter(|version| PROTOCOL_VERSIONS.contains(version))
+        .unwrap_or(PROTOCOL_VERSIONS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": {"tools": {"listChanged": false}},
+        "serverInfo": {"name": super::tool_names::SERVER, "version": env!("CARGO_PKG_VERSION")},
+    })
+}
+
+/// A plan tool as MCP lists it: the plan's name, description and schema.
+fn listed(tool: &Value) -> Option<Value> {
+    let name = tool["name"].as_str().filter(|name| !name.is_empty())?;
+    let schema = tool
+        .get("input_schema")
+        .filter(|schema| schema.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+    Some(json!({
+        "name": name,
+        "description": tool["description"].as_str().unwrap_or_default(),
+        "inputSchema": schema,
+        "_meta": {"anthropic/maxResultSizeChars": RESULT_CHARS},
+    }))
+}
+
+/// One JSON-RPC message as a server-sent event.
+fn event(message: &Value) -> Bytes {
+    Bytes::from(format!("event: message\ndata: {message}\n\n"))
+}
+
+/// How a running call's stream ends.
+enum End {
+    /// Claude Code cancelled the call, or closed its stream: nothing is sent.
+    Stopped,
+    /// The call's own bound passed: it is stopped, and Claude Code is told so.
+    Bound,
+    /// The lane answered.
+    Settled(Value),
+}
+
+type Step =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, &'static str>> + Send>>;
+
+/// Numbers the calls the server runs, so a call that ends removes its own entry and never
+/// one a later call made under the same request id.
+static CALLS: AtomicU64 = AtomicU64::new(0);
+
+impl Admitted {
+    /// Answer one JSON-RPC message.
+    async fn message(self: Arc<Self>, message: Value) -> Response<Body> {
+        let Some(object) = message.as_object() else {
+            // A batch, which no revision the server speaks sends, or not a message at all.
+            return json_response(&rpc_error(
+                &Value::Null,
+                INVALID_REQUEST,
+                "one JSON-RPC message per request",
+            ));
+        };
+        let id = object.get("id").cloned();
+        if object.get("jsonrpc") != Some(&json!("2.0")) {
+            return json_response(&rpc_error(
+                &id.unwrap_or(Value::Null),
+                INVALID_REQUEST,
+                "not a JSON-RPC 2.0 message",
+            ));
+        }
+        let Some(method) = object.get("method").and_then(Value::as_str) else {
+            // An answer to a request of the server's own; it sends none.
+            return status(StatusCode::ACCEPTED);
+        };
+        let params = object.get("params").cloned().unwrap_or(Value::Null);
+        let Some(id) = id else {
+            self.notification(method, &params);
+            return status(StatusCode::ACCEPTED);
+        };
+        if !(id.is_string() || id.is_u64() || id.is_i64()) {
+            return json_response(&rpc_error(
+                &Value::Null,
+                INVALID_REQUEST,
+                "a request id is a string or an integer",
+            ));
+        }
+        match method {
+            "initialize" => json_response(&rpc_result(&id, initialize(&params))),
+            "ping" => json_response(&rpc_result(&id, json!({}))),
+            "tools/list" => match self.tools.list().await {
+                Ok(tools) => {
+                    let tools: Vec<Value> = tools.iter().filter_map(listed).collect();
+                    json_response(&rpc_result(&id, json!({"tools": tools})))
+                }
+                Err(reason) => {
+                    tracing::warn!(target: "claude_code", session = %self.session, %reason,
+                        "a Claude Code session's plan tools could not be listed");
+                    json_response(&rpc_error(&id, INTERNAL_ERROR, reason))
+                }
+            },
+            "tools/call" => self.call(id, &params).await,
+            // `server/discover` among them: Claude Code then speaks an earlier revision.
+            _ => json_response(&rpc_error(&id, METHOD_NOT_FOUND, "method not found")),
+        }
+    }
+
+    fn notification(&self, method: &str, params: &Value) {
+        // Claude Code stopped waiting for a call (the person interrupted the turn, or its
+        // own limit passed): the call is stopped in the lane too.
+        if method == "notifications/cancelled" {
+            if let Some(id) = params.get("requestId") {
+                self.stop(&id.to_string());
+            }
+        }
+    }
+
+    /// Start a tool call and answer its stream.
+    async fn call(self: Arc<Self>, id: Value, params: &Value) -> Response<Body> {
+        let Some(name) = params["name"].as_str().filter(|name| !name.is_empty()) else {
+            return json_response(&rpc_error(
+                &id,
+                INVALID_PARAMS,
+                "a tool call names its tool",
+            ));
+        };
+        let args = match params.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(args) if args.is_object() => args.clone(),
+            Some(_) => {
+                return json_response(&rpc_error(
+                    &id,
+                    INVALID_PARAMS,
+                    "a tool's arguments are an object",
+                ))
+            }
+        };
+        let meta = &params["_meta"];
+        let progress = meta
+            .get("progressToken")
+            .filter(|token| token.is_string() || token.is_u64() || token.is_i64())
+            .cloned();
+        // The model's id for the call, which the module knows the call by. Claude Code puts
+        // it on every call it makes; one without it can't be told apart from another.
+        let Some(call_id) = meta[TOOL_USE_ID].as_str().filter(well_formed) else {
+            return json_response(&rpc_result(&id, reply::refusal("unattributable_tool_call")));
+        };
+        // No tool runs unless the session's plan names it, whatever asked for it; the plan's
+        // definition also says how long the call may run.
+        let tool = match self.tools.list().await {
+            Ok(tools) => tools.into_iter().find(|tool| tool["name"] == name),
+            Err(reason) => return json_response(&rpc_result(&id, reply::refusal(reason))),
+        };
+        let Some(tool) = tool else {
+            return json_response(&rpc_result(&id, reply::refusal("tool_not_selected")));
+        };
+        let bound = reply::bound(&tool, &args);
+        let call = json!({"call_id": call_id, "tool": name, "args": args});
+        let key = id.to_string();
+        let number = CALLS.fetch_add(1, Ordering::Relaxed);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let earlier = self
+            .calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.clone(), (number, stop));
+        // A request id is used once per connection; one used again names a new call, and
+        // the call it named before is no longer anyone's.
+        if let Some((_, earlier)) = earlier {
+            let _ = earlier.send(());
+        }
+        let (frames, stream) = tokio::sync::mpsc::channel::<Bytes>(8);
+        tokio::spawn(self.run(
+            key, number, id, call, tool, bound, progress, frames, stopped,
+        ));
+        let body = StreamBody::new(futures_util::stream::unfold(
+            stream,
+            |mut stream| async move {
+                stream
+                    .recv()
+                    .await
+                    .map(|bytes| (Ok::<_, Infallible>(Frame::data(bytes)), stream))
+            },
+        ));
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+            .body(BodyExt::boxed(body))
+            .expect("an event stream response")
+    }
+
+    fn step(&self, step: CallStep, call: &Value) -> Step {
+        let tools = self.tools.clone();
+        let call = call.clone();
+        Box::pin(async move { tools.step(step, &call).await })
+    }
+
+    /// Run one call to its end, writing its stream to `frames`.
+    #[allow(clippy::too_many_arguments)]
+    async fn run(
+        self: Arc<Self>,
+        key: String,
+        number: u64,
+        id: Value,
+        call: Value,
+        tool: Value,
+        bound: Duration,
+        progress: Option<Value>,
+        frames: tokio::sync::mpsc::Sender<Bytes>,
+        mut stopped: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        // The stream's first bytes go out at once: Claude Code gives a request a minute to
+        // its first byte.
+        let _ = frames.send(Bytes::from_static(b": running\n\n")).await;
+        let deadline = tokio::time::Instant::now() + bound;
+        let every = keepalive();
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        let mut sent = 0u64;
+        let mut step = self.step(CallStep::Start, &call);
+        let end = loop {
+            tokio::select! {
+                biased;
+                _ = &mut stopped => break End::Stopped,
+                _ = frames.closed() => break End::Stopped,
+                _ = tokio::time::sleep_until(deadline) => break End::Bound,
+                reply = &mut step => match reply {
+                    Ok(reply) if reply["pending"] == true => step = self.step(CallStep::Wait, &call),
+                    Ok(reply) => break End::Settled(reply),
+                    Err(reason) => break End::Settled(json!({"accepted": false, "reason": reason})),
+                },
+                _ = ticks.tick() => {
+                    // Claude Code counts a progress notification as the call being alive;
+                    // without a progress token, a comment at least keeps the stream moving.
+                    sent += 1;
+                    let frame = match &progress {
+                        Some(token) => event(&json!({"jsonrpc": "2.0", "method": "notifications/progress",
+                            "params": {"progressToken": token, "progress": sent}})),
+                        None => Bytes::from_static(b": running\n\n"),
+                    };
+                    // A stream that closed shows on the loop's next turn.
+                    let _ = frames.send(frame).await;
+                }
+            }
+        };
+        drop(step);
+        self.forget(&key, number);
+        match end {
+            End::Stopped => {
+                let _ = self.tools.step(CallStep::Stop, &call).await;
+            }
+            End::Bound => {
+                let _ = self.tools.step(CallStep::Stop, &call).await;
+                let _ = frames
+                    .send(event(&rpc_result(&id, reply::refusal("deadline"))))
+                    .await;
+            }
+            End::Settled(answer) => {
+                let _ = frames
+                    .send(event(&rpc_result(&id, reply::result(&answer, &tool))))
+                    .await;
+            }
+        }
+    }
+
+    /// Forget a call that ended, unless its request id now names a later call.
+    fn forget(&self, key: &str, number: u64) {
+        let mut calls = self.calls.lock().unwrap_or_else(|p| p.into_inner());
+        if calls
+            .get(key)
+            .is_some_and(|(current, _)| *current == number)
+        {
+            calls.remove(key);
+        }
+    }
+}
+
+/// The server's listener; dropping it stops serving.
+pub struct Listener {
+    task: tokio::task::JoinHandle<()>,
+    /// The server's address, `http://127.0.0.1:<port>`, for [`config_for`].
+    pub url: String,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Serve `server` on a loopback port of the system's choosing.
+pub async fn listen(server: Arc<Server>) -> Result<Listener, crate::Error> {
+    let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let url = format!("http://{}", socket.local_addr()?);
+    let task = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = socket.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let server = server.clone();
+                    connections.spawn(async move {
+                        let service = hyper::service::service_fn(move |request| server.clone().http(request));
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+                _ = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+    });
+    Ok(Listener { task, url })
+}
+
+#[cfg(test)]
+mod tests;
