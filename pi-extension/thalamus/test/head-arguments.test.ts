@@ -7,8 +7,14 @@ import { fileURLToPath } from "node:url";
 import { compile as installedCompile } from "@earendil-works/pi-schema";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import { loadPiSchema } from "../head/arguments.ts";
+import type { PiSchema } from "../head/arguments.ts";
+import type { HeadSession } from "../head/bootstrap.ts";
 import { registerPlanTools } from "../head/tools.ts";
+import type { ExtensionAPI, ToolCallBlock } from "../host.ts";
 import { fakePi, FakeSessionManager, responseStream } from "./fake-pi.ts";
+import type { Response } from "./fake-pi.ts";
+import { fake } from "./fakes.ts";
+import type { Observed } from "./fakes.ts";
 
 // The Pi these tests run against, Pi 1.5.0 (the extension's exact-pinned development
 // dependency), found from its CLI as a head finds the Pi that runs it.
@@ -33,21 +39,22 @@ const NOTE = {
 
 // The plan tools registered for an attached session `s`, with the arguments each call
 // forwarded to the module. Waits for the run start, as Pi does, so pi-schema has loaded.
-async function attached({ loadSchema = piSchema } = {}) {
+async function attached({ loadSchema = piSchema }: { loadSchema?: () => Promise<PiSchema> } = {}) {
   const pi = fakePi();
-  const definitions = new Map();
-  pi.registerTool = (definition) => { definitions.set(definition.name, definition); };
+  // The tool definitions the extension registered, which the tests call as Pi would.
+  const definitions = new Map<string, Observed>();
+  pi.registerTool = ((definition: Observed) => { definitions.set(definition.name, definition); }) as ExtensionAPI["registerTool"];
   pi.setActiveTools = () => {};
-  const forwarded = [];
-  const connection = {
-    tool: async (request) => {
+  const forwarded: unknown[] = [];
+  const connection = fake<HeadSession["connection"]>({
+    tool: async (request: { args: unknown }) => {
       forwarded.push(request.args);
       return { result: { outcome: "completed", result: { content: [{ type: "text", text: "stored" }] } } };
     },
     surface: async () => ({ generation: 0, tools: [NOTE] }),
     cancelTool: async () => ({ accepted: true }),
-  };
-  const initial = { surface_generation: 0, tools: [NOTE] };
+  });
+  const initial = fake<HeadSession["initial"]>({ surface_generation: 0, tools: [NOTE] });
   registerPlanTools(pi, { session: (id) => (id === "s" ? { connection, initial } : undefined), loadSchema });
   const ctx = { sessionManager: new FakeSessionManager([], "s"), ui: { notify() {} }, abort() {} };
   await pi.emit("session_start", {}, ctx);
@@ -60,25 +67,26 @@ async function attached({ loadSchema = piSchema } = {}) {
 // with the tool's `prepareArguments`, validates the result with its coercing validator,
 // then runs the tool. Answers the call's result as `{error, text}`. `withoutCheck` runs the
 // same tool without its `prepareArguments`, which is what Pi did before the check.
-async function callThroughPi(head, args, { argumentsError, withoutCheck = false } = {}) {
+type Head = Awaited<ReturnType<typeof attached>>;
+async function callThroughPi(head: Head, args: unknown, { argumentsError, withoutCheck = false }: { argumentsError?: string; withoutCheck?: boolean } = {}) {
   const { Agent } = await import("@earendil-works/pi-agent-core");
   const { prepareArguments, ...unchecked } = head.definition;
   const definition = withoutCheck ? unchecked : { ...unchecked, prepareArguments };
   // As Pi wraps an extension's tool: its `execute` gets the extension's context.
   const tool = { ...definition,
-    execute: (id, params, signal, onUpdate) => definition.execute(id, params, signal, onUpdate, head.ctx) };
-  const call = { type: "toolCall", id: "call-1", name: NOTE.name, arguments: args,
-    ...(argumentsError ? { argumentsError } : {}) };
-  const replies = [{ content: [call], stopReason: "toolUse" }, {}];
+    execute: (id: string, params: unknown, signal: AbortSignal | undefined, onUpdate: unknown) => definition.execute(id, params, signal, onUpdate, head.ctx) };
+  const call = fake<ToolCallBlock>({ type: "toolCall", id: "call-1", name: NOTE.name, arguments: args,
+    ...(argumentsError ? { argumentsError } : {}) });
+  const replies: Response[] = [{ content: [call], stopReason: "toolUse" }, {}];
   const agent = new Agent({ initialState: { tools: [tool] }, streamFn: async () => responseStream(replies.shift() ?? {}) });
   await agent.prompt("go");
-  const result = agent.state.messages.find((message) => message.role === "toolResult");
+  const result: Observed = agent.state.messages.find((message) => message.role === "toolResult");
   assert.ok(result, "Pi never ran the call");
-  return { error: result.isError === true, text: result.content.map((part) => part.text ?? "").join("") };
+  return { error: result.isError === true, text: result.content.map((part: Observed) => part.text ?? "").join("") };
 }
 
 // Pi's own wording of a failed check of `args` against the tool's schema.
-const refusal = (failures, args) =>
+const refusal = (failures: string[], args: unknown) =>
   `Validation failed for tool "ctx_note":\n${failures.map((line) => `  - ${line}`).join("\n")}\n\nReceived arguments:\n${JSON.stringify(args, null, 2)}`;
 
 test("a required string sent as null is refused, not run as the string \"null\"", async () => {
@@ -97,7 +105,7 @@ test("a required string sent as null is refused, not run as the string \"null\""
 
 test("a required number array sent as null or as \"3\" is refused", async () => {
   const head = await attached();
-  const cases = [[null, [0], "ids: expected array, got null"], ["3", [3], "ids: expected array, got string"]];
+  const cases: [unknown, number[], string][] = [[null, [0], "ids: expected array, got null"], ["3", [3], "ids: expected array, got string"]];
   for (const [ids, coerced, failure] of cases) {
     const args = { action: "write", content: "c", ids };
     await callThroughPi(head, args, { withoutCheck: true });
@@ -139,12 +147,12 @@ test("a refusal is worded exactly as Pi words its own", async () => {
   const head = await attached();
   // A missing property is a failure Pi's coercion can't hide, so Pi refuses it itself.
   const args = { action: "write", ids: [1] };
-  let own;
+  let own: string | undefined;
   try {
-    validateToolArguments({ name: NOTE.name, parameters: NOTE.input_schema }, { type: "toolCall", id: "c", name: NOTE.name, arguments: args });
-  } catch (error) { own = error.message; }
+    validateToolArguments(fake<Parameters<typeof validateToolArguments>[0]>({ name: NOTE.name, parameters: NOTE.input_schema }), { type: "toolCall", id: "c", name: NOTE.name, arguments: args });
+  } catch (error) { own = (error as Error).message; }
   assert.equal(own, refusal(["content: missing"], args));
-  assert.throws(() => head.definition.prepareArguments(args), (error) => error.message === own);
+  assert.throws(() => head.definition.prepareArguments(args), (error: Error) => error.message === own);
 });
 
 test("arguments that weren't a JSON object get Pi's own report of what the model sent", async () => {
@@ -159,7 +167,7 @@ test("arguments that weren't a JSON object get Pi's own report of what the model
 test("each tool's schema is compiled once, not on every call", async () => {
   const real = await piSchema();
   let compiles = 0;
-  const head = await attached({ loadSchema: async () => ({ ...real, compile: (...args) => { compiles += 1; return real.compile(...args); } }) });
+  const head = await attached({ loadSchema: async () => ({ ...real, compile: (...args: Parameters<PiSchema["compile"]>) => { compiles += 1; return real.compile(...args); } }) });
   const args = { action: "read", content: "", ids: [] };
   for (let call = 0; call < 3; call += 1) assert.equal(head.definition.prepareArguments(args), args);
   assert.equal(compiles, 1);
@@ -193,5 +201,5 @@ test("a Pi package without pi-schema is refused as unavailable", async (t) => {
   await mkdir(ai, { recursive: true });
   await writeFile(join(ai, "package.json"), JSON.stringify({ name: "@earendil-works/pi-ai", version: "1.5.0" }));
   await assert.rejects(loadPiSchema({ entry: join(pkg, "dist", "cli.js") }),
-    (error) => error.code === "pi_schema_unavailable" && /@earendil-works\/pi-schema not found/.test(error.message));
+    (error: Error & { code?: string }) => error.code === "pi_schema_unavailable" && /@earendil-works\/pi-schema not found/.test(error.message));
 });

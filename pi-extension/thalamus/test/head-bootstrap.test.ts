@@ -5,8 +5,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import thalamus from "../index.ts";
 import { readPiVersion, registerHead, takeLaunchToken } from "../head/bootstrap.ts";
+import type { HeadOptions } from "../head/bootstrap.ts";
+import type { HeadConnection } from "../head/connect.ts";
+import type { ExtensionAPI } from "../host.ts";
+import type { OpenBody } from "../wire.ts";
 import { fakePi, TOKEN } from "./helpers.ts";
 import { fakePi as multiPi } from "./fake-pi.ts";
+import { fake } from "./fakes.ts";
+import type { Observed } from "./fakes.ts";
+
+// A notice the extension showed, and a hook handler it registered.
+type Notice = { message: string; level: unknown };
+type Hook = (event: unknown, ctx: unknown) => unknown;
 
 const safe = () => ({ compaction: { enabled: false }, cacheWarming: "off" });
 // A launch token as the Pi heads module makes one.
@@ -37,38 +47,53 @@ test("version_is_read_from_the_executing_pi_package_not_an_extension_dependency"
   await assert.rejects(readPiVersion({ entry: join(root, "missing") }));
 });
 function fixture({ version = "1.5.0", settings = safe(), tools = [], commands = [], connectError, readError, register = registerHead,
-  launch = LAUNCH, runControl = "rpc" } = {}) {
-  const hooks = new Map();
-  const notices = [];
-  const opens = [];
+  launch = LAUNCH, runControl = "rpc" }: {
+  version?: string;
+  // Pi's settings as a test writes them, including ones that aren't settings at all.
+  settings?: unknown;
+  tools?: { name: string; sourceInfo?: { path: string } }[];
+  commands?: { name: string }[];
+  connectError?: Error;
+  readError?: Error;
+  register?: typeof registerHead;
+  launch?: string | null;
+  runControl?: string | null;
+} = {}) {
+  const hooks = new Map<string, Hook>();
+  const notices: Notice[] = [];
+  const opens: Observed[] = [];
   let connections = 0;
   let closes = 0;
   let aborts = 0;
   let shutdowns = 0;
-  const pi = {
-    on: (name, fn) => hooks.set(name, fn), getSettings: () => settings,
+  const pi = fake<ExtensionAPI>({
+    on: (name: string, fn: Hook) => hooks.set(name, fn), getSettings: () => settings,
     getAllTools: () => tools, getCommands: () => commands,
     registerFlag() { assert.fail("head mode must not choose a persona"); },
     registerTool() { assert.fail("bootstrap must check Magic Context before registering plan tools"); },
-  };
-  const ctx = { cwd: "/project", model: { provider: "test", id: "test-model", api: "test-api", contextWindow: 100_000, maxTokens: 16_000 },
-    sessionManager: { getSessionId: () => "head-session", getSessionFile: () => "/project/head-session.jsonl",
+  });
+  // The model the context names, whose limits a test may spoil.
+  const model: { provider: string; id: string; api: string; contextWindow?: number | null; maxTokens?: number | null } =
+    { provider: "test", id: "test-model", api: "test-api", contextWindow: 100_000, maxTokens: 16_000 };
+  const ctx = { cwd: "/project", model,
+    sessionManager: { getSessionId: () => "head-session", getSessionFile: (): string | undefined => "/project/head-session.jsonl",
       getLeafId: () => null, getEntry: () => undefined },
-    ui: { notify: (message, level) => notices.push({ message, level }) }, abort: () => { aborts++; },
+    ui: { notify: (message: string, level: unknown) => notices.push({ message, level }) }, abort: () => { aborts++; },
     shutdown: () => { shutdowns++; }, isIdle: () => true };
   const initial = { lineage: "head-lineage", first_ordinal: 0, system_text: "core's project plan", tools: [],
     ...(runControl ? { run_control: runControl } : {}) };
-  const options = { launch, readVersion: async () => { if (readError) throw readError; return version; }, connect: () => {
+  // `launch` may be null, which a launch without a token passes.
+  const options = fake<HeadOptions>({ launch, readVersion: async () => { if (readError) throw readError; return version; }, connect: () => {
     connections++;
-    return { open: async (payload) => { opens.push(payload); if (connectError) throw connectError; return initial; },
-      close: () => { closes++; } };
-  } };
+    return fake<HeadConnection>({ open: async (payload: OpenBody) => { opens.push(payload); if (connectError) throw connectError; return initial; },
+      close: () => { closes++; } });
+  } });
   const head = register(pi, options);
-  return { pi, ctx, head, tools, commands, notices, opens, initial, start: () => hooks.get("session_start")({}, ctx),
+  return { pi, ctx, head, tools, commands, notices, opens, initial, start: () => hooks.get("session_start")!({}, ctx),
     hooks, connections: () => connections, closes: () => closes, aborts: () => aborts, shutdowns: () => shutdowns };
 }
 
-async function refused(f, reason) {
+async function refused(f: ReturnType<typeof fixture>, reason: RegExp) {
   await f.start();
   await f.start();
   assert.equal(f.head.session("head-session"), undefined, "unsafe Pi was attached");
@@ -89,10 +114,10 @@ test("supported_versions_attach_with_project_metadata_and_the_launch_token_witho
     assert.deepEqual(f.opens, [{ session_id: "head-session", session_file: "/project/head-session.jsonl", cwd: "/project",
       pi_version: version, model: { provider: "test", id: "test-model", api: "test-api", context_window: 100_000, max_output_tokens: 16_000 },
       launch: LAUNCH }]);
-    assert.equal(f.head.session("head-session").initial, f.initial);
+    assert.equal(f.head.session("head-session")!.initial, f.initial);
     assert.equal(f.connections(), 1);
     assert.equal(f.notices.length, 0);
-    f.hooks.get("session_shutdown")({}, f.ctx);
+    f.hooks.get("session_shutdown")!({}, f.ctx);
     assert.equal(f.head.session("head-session"), undefined);
     assert.equal(f.closes(), 1);
   }
@@ -206,14 +231,14 @@ test("module_failure_leaves_pi_unattached_with_one_notice_and_no_token_leak", as
 
 test("shutdown_during_open_cannot_publish_an_attached_session", async () => {
   const f = fixture();
-  let finish;
+  let finish!: (state: unknown) => void;
   let closes = 0;
-  const head = registerHead(f.pi, { launch: LAUNCH, readVersion: async () => "1.5.0", connect: () => ({
+  const head = registerHead(f.pi, { launch: LAUNCH, readVersion: async () => "1.5.0", connect: () => fake<HeadConnection>({
     open: () => new Promise((resolve) => { finish = resolve; }), close: () => { closes++; },
   }) });
   const opening = f.start();
   await Promise.resolve();
-  f.hooks.get("session_shutdown")({}, f.ctx);
+  f.hooks.get("session_shutdown")!({}, f.ctx);
   finish(f.initial);
   await opening;
   assert.equal(head.session("head-session"), undefined);
@@ -225,22 +250,22 @@ test("no_launch_descriptor_selects_head_mode", async () => {
   // them all in order.
   const pi = multiPi();
   Object.assign(pi, { getSettings: safe, getAllTools: () => [], getCommands: () => [] });
-  const opens = [];
-  const notices = [];
+  const opens: OpenBody[] = [];
+  const notices: Notice[] = [];
   const ctx = { cwd: "/project", isIdle: () => true, model: { provider: "test", id: "test-model", api: "test-api", contextWindow: 100_000, maxTokens: 16_000 },
     sessionManager: { getSessionId: () => "head-session", getSessionFile: () => "/project/head-session.jsonl",
       getLeafId: () => null, getEntry: () => undefined },
-    ui: { notify: (message, level) => notices.push({ message, level }) } };
-  const connection = { open: async (payload) => { opens.push(payload); return { lineage: "head-lineage", first_ordinal: 0, run_control: "rpc" }; },
-    watch: () => new Promise(() => {}), close() {} };
+    ui: { notify: (message: string, level: unknown) => notices.push({ message, level }) } };
+  const connection = fake<HeadConnection>({ open: async (payload: OpenBody) => { opens.push(payload); return { lineage: "head-lineage", first_ordinal: 0, run_control: "rpc" }; },
+    watch: () => new Promise(() => {}), close() {} });
   const env = { THALAMUS_HEAD_LAUNCH: LAUNCH };
   const head = thalamus(pi, { env, headOptions: { readVersion: async () => "1.5.0", connect: () => connection },
     compose: { loadHelpers: async () => ({ toMessages: () => [] }) } });
   assert.deepEqual(env, {}, "the launch token stays where Pi's tools would inherit it");
   await pi.emit("session_start", {}, ctx);
-  assert(head.session("head-session"));
+  assert(head!.session("head-session"));
   assert.equal(opens.length, 1);
-  assert.equal(opens[0].launch, LAUNCH);
+  assert.equal(opens[0]!.launch, LAUNCH);
   assert.deepEqual(notices, []);
   await pi.emit("session_shutdown", {}, ctx);
 });

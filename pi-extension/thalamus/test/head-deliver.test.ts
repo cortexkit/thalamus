@@ -1,15 +1,36 @@
 import test from "node:test";
+import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createDeliveries, createDeliveryWindow, registerDeliveries } from "../head/deliver.ts";
+import type { Claim, DeliveryOptions, DeliveryWindow } from "../head/deliver.ts";
+import type { HeadSession } from "../head/bootstrap.ts";
+import type { QueueClient } from "../shim/queue.ts";
+import type { DeliveryRequest, LandedBody, WindowState } from "../wire.ts";
 import { agentPi, sessionPi, fakePi, FakeSessionManager, message } from "./fake-pi.ts";
+import { fake } from "./fakes.ts";
+import type { Loose, Observed } from "./fakes.ts";
+
+// The deliveries as these tests drive them: given a Pi with only the send a test
+// expects, module seams that may answer synchronously (the deliveries await either way),
+// and hand-written contexts, rows and handoffs.
+type TestOptions = {
+  pi: object;
+  handoff: (claim: { id: string; request: DeliveryRequest }) => unknown;
+  confirmPush: (landed: LandedBody) => unknown;
+  onError?: (error: Observed) => void;
+};
+const deliveries = (options: TestOptions) =>
+  createDeliveries(fake<DeliveryOptions>(options)) as Loose<ReturnType<typeof createDeliveries>>;
 
 function deferred() {
-  let resolve;
+  let resolve!: (value?: unknown) => void;
   const promise = new Promise((done) => { resolve = done; });
   return { promise, resolve };
 }
 
-function push(id, text = id, kind = "steer") {
+// A push as the module offers it, with every request field the module sends.
+type TestPush = { kind: string; id: string; request: DeliveryRequest & Record<string, unknown> };
+function push(id: string, text = id, kind: DeliveryRequest["class"] = "steer"): TestPush {
   return { kind: "deliver", id, request: { delivery_id: id, session: "pi-session",
     class: kind, origin: "person", text, caller: { caller: "core" }, hold_limit: null } };
 }
@@ -17,29 +38,29 @@ function push(id, text = id, kind = "steer") {
 // This module seam owns the receipt state across adapter instances. Its claim
 // and withdrawal commit synchronously; the extension cannot choose the winner.
 function moduleSeam() {
-  const receipts = new Map();
-  const confirmations = [];
-  const claims = [];
+  const receipts = new Map<string, { push: TestPush; state: string }>();
+  const confirmations: LandedBody[] = [];
+  const claims: string[] = [];
   return {
     receipts, confirmations, claims,
-    offer(...pushes) { for (const item of pushes) receipts.set(item.id, { push: item, state: "accepted" }); },
+    offer(...pushes: TestPush[]) { for (const item of pushes) receipts.set(item.id, { push: item, state: "accepted" }); },
     snapshot() { return { pushes: [...receipts.values()].filter((item) => item.state === "accepted").map((item) => item.push) }; },
-    handoff({ id }) {
+    handoff({ id }: { id: string }) {
       claims.push(id);
-      const item = receipts.get(id);
+      const item = receipts.get(id)!;
       if (item.state === "withdrawn") return "withdrawn";
       assert.equal(item.state, "accepted");
       item.state = "handed";
       return "handed";
     },
-    withdraw(id) {
-      const item = receipts.get(id);
+    withdraw(id: string) {
+      const item = receipts.get(id)!;
       if (item.state !== "accepted") return "already_started";
       item.state = "withdrawn";
       return "retracted";
     },
-    confirmPush(proof) {
-      const item = receipts.get(proof.id);
+    confirmPush(proof: LandedBody) {
+      const item = receipts.get(proof.id)!;
       if (item.state === "landed") return;
       assert.equal(item.state, "handed");
       item.state = "landed";
@@ -49,34 +70,39 @@ function moduleSeam() {
 }
 
 function client() {
-  const assigned = new Map();
-  return {
-    async batch(batch) {
-      return { accepted: true, assigned: batch.messages.map(({ mid }) => {
+  const assigned = new Map<string, number>();
+  return fake<QueueClient>({
+    async batch(batch: Observed) {
+      return { accepted: true, assigned: batch.messages.map(({ mid }: { mid: string }) => {
         if (!assigned.has(mid)) assigned.set(mid, assigned.size);
         return { mid, ordinal: assigned.get(mid) };
       }) };
     },
     async probe() { return { accepted: true }; },
-  };
+  });
 }
 
-async function rig(t, options = {}) {
+// The host a rig runs on: Pi's agent loop alone (agentPi) or its whole AgentSession
+// (sessionPi). The tests read either one's fields as they need them.
+type HostFactory = (options: Observed) => Promise<Observed>;
+
+async function rig(t: TestContext, options: { factory?: HostFactory; [option: string]: unknown } = {}) {
   const authority = moduleSeam();
-  const errors = [];
+  const errors: unknown[] = [];
   const { factory = agentPi, ...hostOptions } = options;
   const host = await factory({ responses: async () => ({}), ...hostOptions });
-  let receive;
-  let window;
+  let receive: ((state: WindowState) => Promise<void>) | undefined;
+  let window: DeliveryWindow | undefined;
   const connection = {};
   let attached = true;
   let subscriptions = 0;
   let unsubscribed = 0;
   registerDeliveries(host.pi, {
-    head: { session: () => attached ? { connection, initial: { lineage: "line", first_ordinal: 0, pushes: [] } } : undefined },
+    head: { session: () => attached ? fake<HeadSession>({ connection, initial: { lineage: "line", first_ordinal: 0, pushes: [] } }) : undefined },
     create: (session) => {
-      window = createDeliveryWindow({ ...session, client: client(), handoff: authority.handoff,
-        confirmPush: authority.confirmPush, onError: (error) => errors.push(error) });
+      // The seam answers claims and landings synchronously, which the deliveries await.
+      window = createDeliveryWindow({ ...session, client: client(), handoff: fake<Claim>(authority.handoff),
+        confirmPush: fake<DeliveryOptions["confirmPush"]>(authority.confirmPush), onError: (error) => errors.push(error) });
       return window;
     },
     subscribe(_session, callback) {
@@ -94,8 +120,8 @@ async function rig(t, options = {}) {
     get subscriptions() { return subscriptions; },
     get unsubscribed() { return unsubscribed; },
     detach() { attached = false; },
-    async offer(...pushes) { authority.offer(...pushes); await receive(authority.snapshot()); },
-    async flush() { await window.deliveries.flush(); await window.queue.idle(); },
+    async offer(...pushes: TestPush[]) { authority.offer(...pushes); await receive!(authority.snapshot()); },
+    async flush() { await window!.deliveries.flush(); await window!.queue.idle(); },
   };
 }
 
@@ -106,8 +132,8 @@ test("AgentSession input preflight cannot reorder the adapter's steers", async (
   const inputRelease = deferred();
   const firstEnqueued = deferred();
   t.after(() => { providerRelease.resolve(); inputRelease.resolve(); });
-  const inputs = [];
-  const enqueued = [];
+  const inputs: string[] = [];
+  const enqueued: string[] = [];
   let sawFirstEntry = false;
   let calls = 0;
   const host = await rig(t, { factory: sessionPi,
@@ -115,17 +141,17 @@ test("AgentSession input preflight cannot reorder the adapter's steers", async (
       if (calls++ === 0) { providerEntered.resolve(); await providerRelease.promise; }
       return {};
     },
-    input: async (event) => {
+    input: async (event: Observed) => {
       if (event.source !== "extension") return { action: "continue" };
       inputs.push(event.text);
       if (event.text === "first") { inputEntered.resolve(); await inputRelease.promise; }
-      else sawFirstEntry = host.manager.getEntries().some((entry) =>
+      else sawFirstEntry = host.manager.getEntries().some((entry: Observed) =>
         entry.message?.role === "user" && entry.message.content[0]?.text === "rewritten first");
       return { action: "transform", text: `rewritten ${event.text}` };
     },
   });
   const steer = host.agent.steer.bind(host.agent);
-  host.agent.steer = (entry) => {
+  host.agent.steer = (entry: Observed) => {
     steer(entry);
     enqueued.push(entry.content[0].text);
     if (enqueued.length === 1) firstEnqueued.resolve();
@@ -144,8 +170,8 @@ test("AgentSession input preflight cannot reorder the adapter's steers", async (
   assert.equal(sawFirstEntry, true);
   assert.deepEqual(inputs, ["first", "second"]);
   assert.deepEqual(enqueued, ["rewritten first", "rewritten second"]);
-  assert.deepEqual(host.authority.confirmations.map(({ id }) => id), ["first", "second"]);
-  assert.deepEqual(host.authority.confirmations.map(({ entry_id }) => host.manager.getEntry(entry_id).message.content), [
+  assert.deepEqual(host.authority.confirmations.map(({ id }: LandedBody) => id), ["first", "second"]);
+  assert.deepEqual(host.authority.confirmations.map(({ entry_id }: LandedBody) => host.manager.getEntry(entry_id).message.content), [
     [{ type: "text", text: "rewritten first" }], [{ type: "text", text: "rewritten second" }],
   ]);
   assert.deepEqual(host.nativeErrors, []);
@@ -171,10 +197,10 @@ for (const steeringMode of ["all", "one-at-a-time"]) {
     release.resolve();
     await host.idle();
     await host.flush();
-    assert.deepEqual(host.authority.confirmations.map(({ id }) => id), ["first", "second"]);
-    const entries = host.authority.confirmations.map(({ entry_id }) => host.manager.getEntry(entry_id));
+    assert.deepEqual(host.authority.confirmations.map(({ id }: LandedBody) => id), ["first", "second"]);
+    const entries = host.authority.confirmations.map(({ entry_id }: LandedBody) => host.manager.getEntry(entry_id));
     assert.notEqual(entries[0].id, entries[1].id);
-    assert.deepEqual(entries.map((entry) => entry.message.content), [
+    assert.deepEqual(entries.map((entry: Observed) => entry.message.content), [
       [{ type: "text", text: "same text" }], [{ type: "text", text: "same text" }],
     ]);
     assert.deepEqual(host.errors, []);
@@ -201,12 +227,12 @@ test("a deferred follow-up cannot delay a later steer during a tool call", async
   release.resolve();
   await host.idle();
   await host.flush();
-  assert.deepEqual(host.authority.confirmations.map(({ id }) => id), ["now", "next-run"]);
+  assert.deepEqual(host.authority.confirmations.map(({ id }: LandedBody) => id), ["now", "next-run"]);
   assert.deepEqual(host.sends, [
     { text: "steer", options: { deliverAs: "steer" } }, { text: "follow up", options: undefined },
   ]);
   const steer = host.authority.confirmations[0];
-  const tool = host.manager.entries.find((entry) => entry.message.role === "toolResult");
+  const tool = host.manager.entries.find((entry: Observed) => entry.message.role === "toolResult");
   assert.equal(host.manager.getEntry(steer.entry_id).parentId, tool.id);
   assert.equal(steer.step.included_through_mid, steer.entry_id);
   const nextStep = host.requests[1];
@@ -231,8 +257,8 @@ test("idle starts are handed off one at a time, after the preceding user entry i
   release.resolve();
   await host.idle();
   await host.flush();
-  assert.deepEqual(host.authority.confirmations.map(({ id }) => id), ["idle-one", "idle-two"]);
-  assert.ok(host.sends.every(({ options }) => options === undefined));
+  assert.deepEqual(host.authority.confirmations.map(({ id }: LandedBody) => id), ["idle-one", "idle-two"]);
+  assert.ok(host.sends.every(({ options }: Observed) => options === undefined));
   assert.deepEqual(host.errors, []);
 });
 
@@ -244,10 +270,10 @@ for (const winner of ["withdrawn", "handed"]) {
     authority.offer(control);
     const entered = deferred();
     const release = deferred();
-    const sends = [];
+    const sends: unknown[][] = [];
     const manager = new FakeSessionManager();
     const ctx = { sessionManager: manager, isIdle: () => true };
-    const delivery = createDeliveries({ pi: { sendUserMessage: (...args) => sends.push(args) },
+    const delivery = deliveries({ pi: { sendUserMessage: (...args: unknown[]) => sends.push(args) },
       confirmPush: authority.confirmPush,
       handoff: async (request) => {
         const decision = winner === "handed" ? authority.handoff(request) : undefined;
@@ -268,7 +294,7 @@ for (const winner of ["withdrawn", "handed"]) {
       delivery.walk({ entries: [entry] }, manager, true);
       await delivery.flush();
     }
-    assert.equal(authority.receipts.get("race").state, winner === "handed" ? "landed" : "withdrawn");
+    assert.equal(authority.receipts.get("race")!.state, winner === "handed" ? "landed" : "withdrawn");
     assert.equal(authority.confirmations.length, winner === "handed" ? 1 : 0);
     delivery.close();
   });
@@ -279,8 +305,8 @@ test("withdrawn deferred offers are not claimed when Pi settles", async () => {
   authority.offer(push("later", "later", "queue"));
   const manager = new FakeSessionManager();
   const ctx = { sessionManager: manager, isIdle: () => false };
-  const sends = [];
-  const delivery = createDeliveries({ pi: { sendUserMessage: (...args) => sends.push(args) },
+  const sends: unknown[][] = [];
+  const delivery = deliveries({ pi: { sendUserMessage: (...args: unknown[]) => sends.push(args) },
     handoff: authority.handoff, confirmPush: authority.confirmPush });
   await delivery.watch(authority.snapshot(), ctx);
   assert.equal(authority.withdraw("later"), "retracted");
@@ -298,7 +324,7 @@ test("walks stage persistence but only a context step confirms; replay cannot re
   const one = push("one");
   const two = push("two");
   authority.offer(one, two);
-  const delivery = createDeliveries({ pi: { sendUserMessage() {} },
+  const delivery = deliveries({ pi: { sendUserMessage() {} },
     handoff: authority.handoff, confirmPush: authority.confirmPush });
   await delivery.watch(authority.snapshot(), ctx);
   const first = manager.append(message("first", "old"));
@@ -307,11 +333,11 @@ test("walks stage persistence but only a context step confirms; replay cannot re
   assert.deepEqual(authority.confirmations, []);
   delivery.walk({ entries: [old, first], reason: "branch_changed" }, manager, true);
   await delivery.flush();
-  assert.deepEqual(authority.confirmations.map(({ id }) => id), ["one"]);
+  assert.deepEqual(authority.confirmations.map(({ id }: LandedBody) => id), ["one"]);
   const second = manager.append(message("second", "first"));
   delivery.walk({ entries: [second] }, manager, true);
   await delivery.flush();
-  assert.deepEqual(authority.confirmations.map(({ id }) => id), ["one", "two"]);
+  assert.deepEqual(authority.confirmations.map(({ id }: LandedBody) => id), ["one", "two"]);
 });
 
 test("reoffered pushes and a failed landing callback do not resend to Pi", async () => {
@@ -320,10 +346,10 @@ test("reoffered pushes and a failed landing callback do not resend to Pi", async
   authority.offer(control);
   const manager = new FakeSessionManager();
   const ctx = { sessionManager: manager, isIdle: () => false };
-  const sends = [];
-  const errors = [];
+  const sends: unknown[][] = [];
+  const errors: string[] = [];
   let attempts = 0;
-  const delivery = createDeliveries({ pi: { sendUserMessage: (...args) => sends.push(args) },
+  const delivery = deliveries({ pi: { sendUserMessage: (...args: unknown[]) => sends.push(args) },
     handoff: authority.handoff, onError: (error) => errors.push(error.message),
     confirmPush: (proof) => { if (attempts++ === 0) throw new Error("offline"); authority.confirmPush(proof); } });
   const snapshot = authority.snapshot();
@@ -340,9 +366,9 @@ test("reoffered pushes and a failed landing callback do not resend to Pi", async
 });
 
 test("a stop an older module left in the watch row is neither applied nor claimed", async () => {
-  const applied = [];
-  const claimed = [];
-  const delivery = createDeliveries({ pi: {}, handoff: ({ id }) => { claimed.push(id); return "handed"; }, confirmPush() {} });
+  const applied: string[] = [];
+  const claimed: string[] = [];
+  const delivery = deliveries({ pi: {}, handoff: ({ id }) => { claimed.push(id); return "handed"; }, confirmPush() {} });
   const ctx = { isIdle: () => false, abort: async () => applied.push("abort") };
   const row = { pushes: [{ kind: "interrupt", id: "interrupt" }] };
   await delivery.watch(row, ctx);
@@ -353,10 +379,10 @@ test("a stop an older module left in the watch row is neither applied nor claime
 });
 
 test("a delivery a stop cleared from Pi's queue no longer holds the next one back", async () => {
-  const sends = [];
-  const claimed = [];
-  const pi = { sendUserMessage: (text, mode) => { sends.push({ text, mode }); } };
-  const delivery = createDeliveries({ pi, confirmPush() {},
+  const sends: { text: string; mode: unknown }[] = [];
+  const claimed: string[] = [];
+  const pi = { sendUserMessage: (text: string, mode: unknown) => { sends.push({ text, mode }); } };
+  const delivery = deliveries({ pi, confirmPush() {},
     handoff: ({ id }) => { claimed.push(id); return "handed"; } });
   let idle = false;
   const ctx = { isIdle: () => idle, sessionManager: { getLeafEntry: () => undefined, getEntry: () => undefined } };
@@ -394,11 +420,11 @@ test("unattached sessions have neither watch subscriptions nor windows", async (
 test("a steer offered while Pi is idle waits for a run and is never claimed to start one", async () => {
   const authority = moduleSeam();
   authority.offer(push("idle-steer", "steer text"));
-  const sends = [];
+  const sends: unknown[][] = [];
   let claims = 0;
   const manager = new FakeSessionManager();
   const ctx = { sessionManager: manager, isIdle: () => true };
-  const delivery = createDeliveries({ pi: { sendUserMessage: (...args) => sends.push(args) },
+  const delivery = deliveries({ pi: { sendUserMessage: (...args: unknown[]) => sends.push(args) },
     confirmPush: authority.confirmPush,
     handoff: async (request) => { claims += 1; return authority.handoff(request); } });
   await delivery.watch(authority.snapshot(), ctx);
@@ -416,12 +442,12 @@ test("a template send is stored as Pi's extension message named by its template"
   const control = push("note-1", "NOTE 3", "queue");
   control.request.template = "note";
   authority.offer(control);
-  const messages = [];
+  const messages: unknown[][] = [];
   const manager = new FakeSessionManager();
   const ctx = { sessionManager: manager, isIdle: () => true };
-  const delivery = createDeliveries({
+  const delivery = deliveries({
     pi: { sendUserMessage: () => assert.fail("a template send went out as user text"),
-      sendMessage: (...args) => messages.push(args) },
+      sendMessage: (...args: unknown[]) => messages.push(args) },
     confirmPush: authority.confirmPush,
     handoff: async (request) => authority.handoff(request) });
   await delivery.watch(authority.snapshot(), ctx);

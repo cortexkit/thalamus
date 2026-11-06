@@ -2,32 +2,44 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { createEvents, registerEvents } from "../head/events.ts";
+import type { LiveEvents } from "../head/events.ts";
+import type { HeadSession } from "../head/bootstrap.ts";
+import type { AgentMessage } from "../host.ts";
 import { fakePi, FakeSessionManager } from "./fake-pi.ts";
+import { fake } from "./fakes.ts";
+import type { Observed } from "./fakes.ts";
 
-function rig(options = {}) {
-  const posts = [], scheduled = [], ids = new Map();
+// The stream's handlers as these tests call them: with Pi's events made by hand, and
+// mostly without the context Pi passes, which the handlers only hand on to `identify`.
+// The tests' `identify` doesn't read it.
+type WithoutContext<F> = F extends (event: infer E, ctx: never) => infer R ? (event?: E, ctx?: unknown) => R : F;
+type TestEvents = { [Name in keyof LiveEvents]: WithoutContext<LiveEvents[Name]> };
+
+function rig(options: Partial<Parameters<typeof createEvents>[0]> = {}) {
+  const posts: Observed[] = [], scheduled: (() => void)[] = [], ids = new Map<unknown, string>();
   const events = createEvents({
     post: async (batch) => { posts.push(structuredClone(batch)); return { accepted: true }; },
     identify: (message) => ids.get(message),
     schedule: (fn) => scheduled.push(fn), retry: (fn) => scheduled.push(fn),
     ...options,
-  });
+  }) as TestEvents;
   return { events, posts, ids,
     frames: () => posts.flatMap((post) => post.batch),
     async drain() {
-      while (scheduled.length) { scheduled.shift()(); await setImmediate(); }
+      while (scheduled.length) { scheduled.shift()!(); await setImmediate(); }
       await events.queue.flush();
     },
   };
 }
 
-const assistant = () => ({ role: "assistant", content: [], stopReason: "stop" });
-function update(events, message, part, delta, thinking = false) {
+// Pi's messages, with only the fields the stream reads.
+const assistant = () => fake<AgentMessage>({ role: "assistant", content: [], stopReason: "stop" });
+function update(events: TestEvents, message: AgentMessage, part: number, delta: string, thinking = false) {
   events.messageUpdate({ message, assistantMessageEvent: {
     type: thinking ? "thinking_delta" : "text_delta", contentIndex: part, delta,
   } });
 }
-const types = (frames) => frames.map((frame) => frame.event.type);
+const types = (frames: Observed[]) => frames.map((frame) => frame.event.type);
 
 test("attach_replay_orders_controls_before_display_reset_and_absolute_parts", async () => {
   const r = rig(), message = assistant();
@@ -146,7 +158,7 @@ test("overflow_recovery_does_not_overtake_a_sequence_waiting_for_a_native_id", a
 });
 
 test("messages_wait_for_persisted_ids_without_matching_equal_text", async () => {
-  const r = rig(), first = { role: "user", content: "same" }, second = { role: "user", content: "same" };
+  const r = rig(), first = fake<AgentMessage>({ role: "user", content: "same" }), second = fake<AgentMessage>({ role: "user", content: "same" });
   const reply = assistant();
   r.events.agentStart();
   for (const message of [first, second]) {
@@ -263,8 +275,8 @@ test("tool_hooks_use_native_call_ids_and_do_not_finish_on_partial_results", asyn
 
 test("user_and_tool_result_text_never_enters_assistant_display", async () => {
   const r = rig(), reply = assistant();
-  const user = { role: "user", content: "person" };
-  const tool = { role: "toolResult", content: [{ type: "text", text: "result" }] };
+  const user = fake<AgentMessage>({ role: "user", content: "person" });
+  const tool = fake<AgentMessage>({ role: "toolResult", content: [{ type: "text", text: "result" }] });
   r.events.agentStart();
   r.ids.set(user, "u");
   for (const message of [user, reply, tool]) {
@@ -280,7 +292,7 @@ test("user_and_tool_result_text_never_enters_assistant_display", async () => {
 });
 
 test("failed_posts_retry_controls_and_rebuild_display_through_shared_batching", async () => {
-  const accepted = [];
+  const accepted: Observed[] = [];
   let attempts = 0;
   const r = rig({ post: async (batch) => {
     if (++attempts === 1) throw new Error("offline");
@@ -303,8 +315,9 @@ test("failed_posts_retry_controls_and_rebuild_display_through_shared_batching", 
 });
 
 test("registrar_leaves_unattached_sessions_alone_and_replaces_and_closes_streams", async () => {
-  const pi = fakePi(), ctx = { sessionManager: new FakeSessionManager() }, created = [];
-  let session;
+  const pi = fakePi(), ctx = { sessionManager: new FakeSessionManager() };
+  const created: (ReturnType<typeof rig> & { attached: HeadSession & { sessionID: string } })[] = [];
+  let session: HeadSession | undefined;
   const registration = registerEvents(pi, {
     head: { session: () => session },
     create: (attached) => {
@@ -315,7 +328,7 @@ test("registrar_leaves_unattached_sessions_alone_and_replaces_and_closes_streams
   });
   await pi.emit("agent_start", {}, ctx);
   assert.equal(created.length, 0);
-  session = { connection: {}, initial: { lineage: "l" } };
+  session = fake<HeadSession>({ connection: {}, initial: { lineage: "l" } });
   await pi.emit("agent_start", {}, ctx);
   const message = assistant();
   created[0].ids.set(message, "a");
@@ -333,7 +346,7 @@ test("registrar_leaves_unattached_sessions_alone_and_replaces_and_closes_streams
   assert.equal(created[0].frames().at(-1).event.type, "message_finished");
   assert.equal(created[0].attached.sessionID, "pi-session");
   assert.equal(created[0].attached.connection, session.connection);
-  session = { connection: {}, initial: { lineage: "next" } };
+  session = fake<HeadSession>({ connection: {}, initial: { lineage: "next" } });
   await pi.emit("agent_start", {}, ctx);
   assert.equal(created.length, 2);
   assert.equal(created[0].events.queue.stats().queued, 0);

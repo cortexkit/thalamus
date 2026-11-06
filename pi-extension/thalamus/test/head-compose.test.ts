@@ -1,32 +1,46 @@
 import test from "node:test";
+import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { registerManagedHead } from "../head/compose.ts";
+import type { HeadConnection } from "../head/connect.ts";
+import type { PiHelpers } from "../head/step.ts";
+import type { SessionEntry } from "../host.ts";
+import type { ToolExecuteBody } from "../wire.ts";
 import { agentPi } from "./fake-pi.ts";
+import { fake } from "./fakes.ts";
+import type { Observed } from "./fakes.ts";
 
 const SESSION = "pi-session";
 
 // A connector that records every module call. Watches wait until a reply is
 // offered, the way the module holds an unchanged watch as a long poll.
-function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0 } = {}) {
-  const calls = { batch: [], claim: [], landed: [], state: [], tool: [], events: [], order: [] };
-  const waiters = [];
-  const replies = [];
+function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0 }: {
+  claim?: string;
+  opened?: object;
+  toolReply?: (payload: ToolExecuteBody) => unknown;
+  eventsDelayMs?: number;
+} = {}) {
+  // What the extension sent on each route, and the order entries and controls arrived in.
+  const calls: { batch: Observed[]; claim: string[]; landed: Observed[]; state: Observed[]; tool: Observed[]; events: Observed[]; order: string[] } =
+    { batch: [], claim: [], landed: [], state: [], tool: [], events: [], order: [] };
+  const waiters: ((reply: unknown) => void)[] = [];
+  const replies: unknown[] = [];
   let closed = false;
   return {
     calls, initial: { lineage: "line", first_ordinal: 0, seq: 0 },
     get closed() { return closed; },
-    offer(reply) {
+    offer(reply: unknown) {
       const waiter = waiters.shift();
       if (waiter) waiter(reply); else replies.push(reply);
     },
-    connection: {
+    connection: fake<HeadConnection>({
       open: async () => ({ lineage: "line", first_ordinal: 0, seq: 0, run_control: "rpc", ...opened }),
-      tool: async (payload, deadline) => { calls.tool.push({ payload, deadline }); return toolReply(payload); },
+      tool: async (payload: ToolExecuteBody, deadline: number) => { calls.tool.push({ payload, deadline }); return toolReply!(payload); },
       cancelTool: async () => ({}),
-      batch: async (request) => {
+      batch: async (request: Observed) => {
         calls.batch.push(request);
         for (const envelope of request.messages) calls.order.push(`entry ${envelope.message.id}`);
-        return { accepted: true, assigned: request.messages.map((envelope, index) => ({ mid: envelope.message.id, ordinal: calls.batch.flatMap((batch) => batch.messages).length - request.messages.length + index })) };
+        return { accepted: true, assigned: request.messages.map((envelope: Observed, index: number) => ({ mid: envelope.message.id, ordinal: calls.batch.flatMap((batch) => batch.messages).length - request.messages.length + index })) };
       },
       chunk: async () => ({ accepted: true }),
       // A session whose plan names no compaction provider: no plan to render.
@@ -35,12 +49,12 @@ function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0
       marker: async () => ({}),
       reopen: async () => ({ lineage: "line", first_ordinal: 0, seq: 0 }),
       watch: () => replies.length ? Promise.resolve(replies.shift()) : new Promise((resolve) => waiters.push(resolve)),
-      claim: async (payload) => { calls.claim.push(payload.id); return { claim }; },
-      landed: async (payload) => { calls.landed.push(payload); return {}; },
+      claim: async (payload: { id: string }) => { calls.claim.push(payload.id); return { claim }; },
+      landed: async (payload: Observed) => { calls.landed.push(payload); return {}; },
       // No longer called: whether Pi runs a turn is the module's to read over Pi's RPC
       // pipe. Kept so a report would show up here rather than as a missing method.
-      state: async (payload) => { calls.state.push(payload.state); return {}; },
-      events: async (payload) => {
+      state: async (payload: Observed) => { calls.state.push(payload.state); return {}; },
+      events: async (payload: Observed) => {
         await new Promise((resolve) => setTimeout(resolve, eventsDelayMs));
         calls.events.push(...payload.batch);
         for (const frame of payload.batch) {
@@ -49,13 +63,13 @@ function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0
         return { accepted: true };
       },
       close() { closed = true; },
-    },
+    }),
   };
 }
 
-const helpers = () => ({ toMessages: (entry) => (entry.type === "message" ? [entry.message] : []) });
+const helpers = () => ({ toMessages: (entry: SessionEntry) => (entry.type === "message" ? [entry.message] : []) });
 
-async function until(check, what) {
+async function until(check: () => unknown, what: string) {
   for (let i = 0; i < 400; i++) {
     if (check()) return;
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -63,20 +77,24 @@ async function until(check, what) {
   assert.fail(`timed out waiting for ${what}`);
 }
 
-async function managedPi(t, { module = connector(), loadHelpers = async () => helpers() } = {}) {
+async function managedPi(t: TestContext, { module = connector(), loadHelpers = async () => helpers() }: {
+  module?: ReturnType<typeof connector>;
+  loadHelpers?: () => Promise<PiHelpers>;
+} = {}) {
   const host = await agentPi({ responses: async () => ({}) });
-  const notices = [];
-  const registered = [];
-  let active = null;
+  const notices: { message: string; level: unknown }[] = [];
+  // The tool definitions the extension registered, which the tests call as Pi would.
+  const registered: Observed[] = [];
+  let active: string[] | null = null;
   let shutdowns = 0;
   Object.assign(host.pi, { getSettings: () => ({ compaction: { enabled: false }, cacheWarming: "off" }),
     getAllTools: () => [], getCommands: () => [],
-    registerTool: (tool) => registered.push(tool), setActiveTools: (names) => { active = names; } });
+    registerTool: (tool: Observed) => registered.push(tool), setActiveTools: (names: string[]) => { active = names; } });
   Object.assign(host.ctx, { cwd: "/project", model: { provider: "test", id: "model", api: "test", contextWindow: 100_000, maxTokens: 8_000 },
-    ui: { notify: (message, level) => notices.push({ message, level }) }, shutdown: () => { shutdowns++; } });
+    ui: { notify: (message: string, level: unknown) => notices.push({ message, level }) }, shutdown: () => { shutdowns++; } });
   host.manager.getSessionFile = () => "/project/session.jsonl";
   host.manager.sessionID = SESSION;
-  const errors = [];
+  const errors: unknown[] = [];
   registerManagedHead(host.pi, { loadHelpers, onError: (error) => errors.push(error), retryMs: 5,
     headOptions: { launch: "ab".repeat(32), readVersion: async () => "1.5.0", connect: () => module.connection } });
   await host.pi.emit("session_start", {}, host.ctx);

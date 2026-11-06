@@ -1,32 +1,47 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { TestContext } from "node:test";
 import { createWindow, registerWindow } from "../head/window.ts";
+import type { WindowOptions } from "../head/window.ts";
+import type { HeadSession } from "../head/bootstrap.ts";
+import type { HeadConnection } from "../head/connect.ts";
 import { createStep } from "../head/step.ts";
+import type { SessionEntry } from "../host.ts";
+import type { QueueClient } from "../shim/queue.ts";
+import type { StepRenderedBody } from "../wire.ts";
 import { FakeSessionManager, fakePi, message } from "./fake-pi.ts";
+import type { TestEntry } from "./fake-pi.ts";
+import { fake } from "./fakes.ts";
+import type { Observed } from "./fakes.ts";
 
-function chain(size) {
+// A window request as the fake client receives it: the messages it carries (read field
+// by field), its resync and steps, and the encoded messages beside it.
+type Item = { mid: string; parent_mid?: string | null; message?: unknown; edit?: unknown };
+type SentBatch = { messages: Item[]; resync?: Observed; steps?: unknown[]; encoded: string[] };
+
+function chain(size: number) {
   return Array.from({ length: size }, (_, index) => message(`m${index}`, index ? `m${index - 1}` : null));
 }
 
-function rig(t, seed = chain(3), options = {}) {
+function rig(t: TestContext, seed: (SessionEntry | TestEntry)[] = chain(3), options: Partial<WindowOptions> = {}) {
   const manager = new FakeSessionManager(seed);
-  const batches = [];
-  const saved = [];
-  const assigned = new Map();
+  const batches: SentBatch[] = [];
+  const saved: Observed[] = [];
+  const assigned = new Map<string, number>();
   let serialized = 0;
   const window = createWindow({ initial: { lineage: "line", first_ordinal: 0 },
     persist: (value) => saved.push(value),
     queueOptions: { cost: { serialized: { increment() { serialized++; } } } },
-    client: {
-      async batch(batch, encoded) {
+    client: fake<QueueClient>({
+      async batch(batch: Observed, encoded?: string[]) {
         batches.push({ ...batch, encoded });
-        return { accepted: true, assigned: batch.messages.map(({ mid }) => {
+        return { accepted: true, assigned: batch.messages.map(({ mid }: Item) => {
           if (!assigned.has(mid)) assigned.set(mid, assigned.size);
           return { mid, ordinal: assigned.get(mid) };
         }) };
       },
       async probe() { return { accepted: true }; },
-    }, ...options });
+    }), ...options });
   t.after(() => window.queue.close());
   return { manager, window, batches, saved, get serialized() { return serialized; },
     async start() {
@@ -60,11 +75,11 @@ test("a_first_walk_appends_unless_the_runner_line_disagrees", async (t) => {
 });
 
 for (const [name, change] of [
-  ["cursor_not_found", (manager) => { manager.byId.delete("m2"); }],
-  ["context_edit", (manager) => manager.append({ type: "context_edit", id: "edit", parentId: "m2", targetId: "m0", replacement: null })],
-  ["branch_changed", (manager) => { manager.branch("m0"); manager.append(message("branch", "m0")); }],
-  ["cursor_digest_mismatch", (manager) => { manager.byId.get("m2").message.content = "edited"; }],
-]) {
+  ["cursor_not_found", (manager: FakeSessionManager) => { manager.byId.delete("m2"); }],
+  ["context_edit", (manager: FakeSessionManager) => manager.append({ type: "context_edit", id: "edit", parentId: "m2", targetId: "m0", replacement: null })],
+  ["branch_changed", (manager: FakeSessionManager) => { manager.branch("m0"); manager.append(message("branch", "m0")); }],
+  ["cursor_digest_mismatch", (manager: FakeSessionManager) => { (manager.byId.get("m2") as Observed).message.content = "edited"; }],
+] as [string, (manager: FakeSessionManager) => void][]) {
   test(`${name}_resyncs_once`, async (t) => {
     const r = rig(t);
     await r.start();
@@ -91,16 +106,16 @@ test("a_resync_after_an_edit_sends_the_last_edit_with_its_entry", async (t) => {
   await r.window.queue.idle();
   const [resync] = r.batches.filter((batch) => batch.resync);
   const sent = new Map(resync.messages.map((item) => [item.mid, item]));
-  assert.deepEqual(sent.get("m0").edit, last);
-  assert.equal(sent.get("m1").edit, undefined);
-  assert.equal(sent.get("m2").edit, undefined);
+  assert.deepEqual(sent.get("m0")!.edit, last);
+  assert.equal(sent.get("m1")!.edit, undefined);
+  assert.equal(sent.get("m2")!.edit, undefined);
 });
 
 test("tree_before_cursor_resyncs_without_any_array_difference", async (t) => {
   const r = rig(t);
   const pi = fakePi();
   const connection = {};
-  registerWindow(pi, { head: { session: () => ({ connection, initial: {} }) }, create: () => r.window });
+  registerWindow(pi, { head: { session: () => fake<HeadSession>({ connection, initial: {} }) }, create: () => r.window });
   const ctx = { sessionManager: r.manager };
   const event = { messages: [{ role: "user", content: "unchanged projection" }] };
   await pi.emit("context", event, ctx);
@@ -122,11 +137,11 @@ test("tree_before_cursor_resyncs_without_any_array_difference", async (t) => {
 });
 
 test("step_visits_only_new_entries", async (t) => {
-  const visits = [];
+  const visits: number[][] = [];
   for (const size of [1000, 20000]) {
     const r = rig(t, chain(size));
     await r.start();
-    const sequence = [];
+    const sequence: number[] = [];
     for (let step = 0; step < 10; step++) {
       const delta = step % 3 + 1;
       for (let n = 0; n < delta; n++) r.manager.append(message(`new-${step}-${n}`, r.manager.getLeafId()));
@@ -177,7 +192,7 @@ test("raw_resync_keeps_native_references_and_skips_control_parents", async (t) =
   const reply = message("reply", "metadata", "assistant");
   const r = rig(t, [user, metadata, reply]);
   await r.start();
-  reply.message.content = "changed";
+  (reply.message as Observed).content = "changed";
   r.window.context({}, r.manager);
   await r.window.queue.idle();
   assert.strictEqual(r.batches[0].messages[0].message, user);
@@ -201,7 +216,7 @@ test("a_compaction_is_a_marker_and_recovery_reports_the_whole_path", async (t) =
   assert.equal(r.window.context({}, r.manager).reason, "branch_changed");
   await r.window.queue.idle();
   const report = r.batches.find((batch) => batch.resync);
-  const reported = report.messages.map((item) => [item.mid, item.parent_mid]);
+  const reported = report!.messages.map((item) => [item.mid, item.parent_mid]);
   assert.equal(reported.length, 1000);
   assert.deepEqual(reported[0], ["m0", null]);
   assert.deepEqual(reported.at(-1), ["m999", "m998"]);
@@ -246,27 +261,28 @@ test("ordinals_are_ranges_and_persist_only_on_a_new_lineage", async (t) => {
   assert.deepEqual(r.saved, []);
   r.window.install({ lineage: "successor", first_ordinal: 8, ordinals: [{ from: 8, mids: ["m2", "next"] }] });
   assert.equal(r.saved.length, 1);
-  assert.deepEqual(r.saved[0].ordinals, [{ from: 8, mids: ["m2", "next"] }]);
+  // The earlier empty checks narrowed `saved` to an empty list's type; it has grown since.
+  assert.deepEqual((r.saved as Observed[])[0].ordinals, [{ from: 8, mids: ["m2", "next"] }]);
   r.window.install({ lineage: "third", first_ordinal: 9, ordinals: [{ from: 9, mids: ["next"] }] });
-  assert.deepEqual(r.saved[0].ordinals, [{ from: 8, mids: ["m2", "next"] }], "saved snapshots must not alias mutable ranges");
+  assert.deepEqual((r.saved as Observed[])[0].ordinals, [{ from: 8, mids: ["m2", "next"] }], "saved snapshots must not alias mutable ranges");
 });
 
 test("hook_registrar_leaves_unattached_sessions_alone_and_closes_on_shutdown", async (t) => {
   const r = rig(t);
   const pi = fakePi();
-  let attached;
+  let attached: HeadSession | undefined;
   let created = 0;
   const registration = registerWindow(pi, { head: { session: () => attached }, create: ({ sessionID, connection, initial }) => {
     created++;
     assert.equal(sessionID, "pi-session");
-    assert.strictEqual(connection, attached.connection);
-    assert.strictEqual(initial, attached.initial);
+    assert.strictEqual(connection, attached!.connection);
+    assert.strictEqual(initial, attached!.initial);
     return r.window;
   } });
   const ctx = { sessionManager: r.manager };
   await pi.emit("context", {}, ctx);
   assert.equal(created, 0);
-  attached = { connection: {}, initial: { lineage: "line" } };
+  attached = fake<HeadSession>({ connection: {}, initial: { lineage: "line" } });
   await pi.emit("context", {}, ctx);
   await r.window.queue.idle();
   await pi.emit("turn_end", {}, ctx);
@@ -279,18 +295,18 @@ test("hook_registrar_leaves_unattached_sessions_alone_and_closes_on_shutdown", a
 
 test("each rendered request reports its timing once, and the request never waits on the report", async (t) => {
   let clock = 100;
-  const sent = [];
-  const connection = {
+  const sent: StepRenderedBody[] = [];
+  const connection = fake<HeadConnection>({
     // The module's answer takes 30 ms, a wait on the compaction provider included.
     step: async () => { clock += 30; return { per_request: true, view_version: null }; },
     stepRefused: async () => ({}),
     // A report the module never answers.
-    stepRendered: (report) => { sent.push(report); return new Promise(() => {}); },
-  };
+    stepRendered: (report: StepRenderedBody) => { sent.push(report); return new Promise(() => {}); },
+  });
   const r = rig(t, chain(3), { step: (queue) => createStep({ queue, connection, helpers: { toMessages: () => [] },
     clean: async () => (text) => text, now: () => clock }) });
   const pi = fakePi();
-  registerWindow(pi, { head: { session: () => ({ connection, initial: {} }) }, create: () => r.window, now: () => clock });
+  registerWindow(pi, { head: { session: () => fake<HeadSession>({ connection, initial: {} }) }, create: () => r.window, now: () => clock });
   const ctx = { sessionManager: r.manager, abort() {} };
   const messages = [{ role: "user", content: "hi" }, { role: "assistant", content: [{ type: "text", text: "yes" }] }];
   // With no plan and no rides, the request goes out as Pi built it.

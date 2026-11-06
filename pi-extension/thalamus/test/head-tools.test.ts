@@ -1,62 +1,73 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { callKey, registerPlanTools } from "../head/tools.ts";
+import type { HeadSession } from "../head/bootstrap.ts";
+import type { ExtensionAPI, SessionEntry, ToolInfo } from "../host.ts";
+import type { ConfirmBody, DivergedBody, StepRefusedBody, ToolCallKey, ToolExecuteBody } from "../wire.ts";
 import { fakePi } from "./fake-pi.ts";
+import { fake } from "./fakes.ts";
+import type { Observed } from "./fakes.ts";
 
-const tool = (name, description = `${name} tool`) => ({ name, description, input_schema: { type: "object", properties: {} } });
+const tool = (name: string, description = `${name} tool`) => ({ name, description, input_schema: { type: "object", properties: {} } });
 
 // A fake Pi with the tool APIs a plan change uses, and one attached session whose module
 // answers the run-start surface with `surface()` and each confirmation with
 // `confirm(request)`. `override` replaces the system prompt Pi reports once the run's
 // options are set, as another extension could.
-function rig({ surface, confirm, override } = {}) {
+function rig({ surface, confirm, override }: {
+  surface?: () => unknown;
+  confirm?: (request: ConfirmBody) => unknown;
+  override?: string;
+} = {}) {
   const pi = fakePi();
-  const definitions = new Map();
-  let active = [];
-  pi.registerTool = (definition) => { definitions.set(definition.name, definition); };
+  // The tool definitions the extension registered, which the tests call as Pi would.
+  const definitions = new Map<string, Observed>();
+  let active: string[] = [];
+  pi.registerTool = ((definition: Observed) => { definitions.set(definition.name, definition); }) as ExtensionAPI["registerTool"];
   pi.setActiveTools = (names) => { active = names.filter((name) => definitions.has(name)); };
   pi.getActiveTools = () => [...active];
-  pi.getAllTools = () => [...definitions.values()].map(({ name, description, parameters }) => ({ name, description, parameters }));
-  const confirmed = [];
-  const diverged = [];
-  const refused = [];
-  const notices = [];
+  pi.getAllTools = () => fake<ToolInfo[]>([...definitions.values()].map(({ name, description, parameters }) => ({ name, description, parameters })));
+  const confirmed: ConfirmBody[] = [];
+  const diverged: DivergedBody[] = [];
+  const refused: StepRefusedBody[] = [];
+  const notices: string[] = [];
   let aborted = 0;
+  const toolCalls: [string, ToolCallKey][] = [];
   const connection = {
-    toolCalls: [],
-    tool: async (request) => { connection.toolCalls.push(["execute", request]); return { pending: true }; },
-    waitTool: async (request) => {
-      connection.toolCalls.push(["wait", request]);
-      return connection.toolCalls.length < 4 ? { pending: true }
+    toolCalls,
+    tool: async (request: ToolExecuteBody) => { toolCalls.push(["execute", request]); return { pending: true }; },
+    waitTool: async (request: ToolCallKey) => {
+      toolCalls.push(["wait", request]);
+      return toolCalls.length < 4 ? { pending: true }
         : { result: { outcome: "completed", result: { content: [{ type: "text", text: "consented" }] } } };
     },
     cancelTool: async () => ({ accepted: true }),
-    surface: async () => surface(),
-    surfaceDiverged: async (request) => { diverged.push(request); return { accepted: true }; },
-    confirmSurface: async (request) => { confirmed.push(request); return confirm(request); },
-    stepRefused: async (request) => { refused.push(request); return {}; },
+    surface: async () => surface!(),
+    surfaceDiverged: async (request: DivergedBody) => { diverged.push(request); return { accepted: true }; },
+    confirmSurface: async (request: ConfirmBody) => { confirmed.push(request); return confirm!(request); },
+    stepRefused: async (request: StepRefusedBody) => { refused.push(request); return {}; },
   };
   const initial = { surface_generation: 0, system_text: "OLD SYSTEM", tools: [tool("read"), tool("knowhow")] };
-  registerPlanTools(pi, { session: (id) => (id === "s" ? { connection, initial } : undefined), confirmRetryMs: 0 });
-  let systemPrompt;
+  registerPlanTools(pi, { session: (id) => (id === "s" ? fake<HeadSession>({ connection, initial }) : undefined), confirmRetryMs: 0 });
+  let systemPrompt: string | undefined;
   const ctx = {
     sessionManager: { getSessionId: () => "s" },
     getSystemPrompt: () => override ?? systemPrompt,
     abort: () => { aborted += 1; },
-    ui: { notify: (text) => notices.push(text) },
+    ui: { notify: (text: string) => notices.push(text) },
   };
   return {
     connection, definitions, ctx,
     active: () => active,
     confirmed, diverged, refused, notices, aborted: () => aborted,
     // One model request's `context_with_system`, its system messages declaring `tools`.
-    async request(tools) {
+    async request(tools: { name: string; description: string; input_schema: unknown }[]) {
       const messages = [{ role: "system", content: "x", toolsAdded: tools.map((t) => ({ name: t.name, description: t.description, parameters: t.input_schema })) },
         { role: "user", content: "hi" }];
       await pi.emit("context_with_system", { type: "context_with_system", messages }, ctx);
     },
     async start() { await pi.emit("session_start", {}, ctx); },
-    async call(toolName) { return (await pi.emit("tool_call", { type: "tool_call", toolName, toolCallId: "c1", input: {} }, ctx))[0]; },
+    async call(toolName: string) { return (await pi.emit("tool_call", { type: "tool_call", toolName, toolCallId: "c1", input: {} }, ctx))[0]; },
     // One run's start: Pi's before_agent_start, then agent_start once its options are set.
     async run() {
       const [result] = await pi.emit("before_agent_start", { systemPrompt: "pi's own" }, ctx);
@@ -176,7 +187,7 @@ test("a_request_whose_tools_changed_mid_run_stops_the_run", async () => {
   await r.request([...effective.tools, tool("bash")]);
   assert.equal(r.aborted(), 1);
   assert.deepEqual(r.diverged, [{ generation: 0 }]);
-  assert.match(r.notices.at(-1), /host_relaunch_failed/);
+  assert.match(r.notices.at(-1)!, /host_relaunch_failed/);
 });
 
 test("a_tool_call_still_running_in_the_module_is_asked_for_again_until_it_settles", async () => {
@@ -189,13 +200,14 @@ test("a_tool_call_still_running_in_the_module_is_asked_for_again_until_it_settle
 });
 
 // Pi's journal as a session manager reads it: entries by id, each naming its parent.
-function journal(entries) {
+function journal(entries: readonly SessionEntry[]) {
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
-  return { getLeafId: () => entries.at(-1)?.id ?? null, getEntry: (id) => byId.get(id) };
+  return { getLeafId: () => entries.at(-1)?.id ?? null, getEntry: (id: string) => byId.get(id) };
 }
-const reply = (id, parentId, calls) => ({ type: "message", id, parentId, message: { role: "assistant",
+// Entries with only the fields the key lookup reads.
+const reply = (id: string, parentId: string | null, calls: string[]) => fake<SessionEntry>({ type: "message", id, parentId, message: { role: "assistant",
   content: calls.map((call) => ({ type: "toolCall", id: call, name: "read", arguments: {} })) } });
-const answer = (id, parentId, call) => ({ type: "message", id, parentId,
+const answer = (id: string, parentId: string, call: string) => fake<SessionEntry>({ type: "message", id, parentId,
   message: { role: "toolResult", toolCallId: call, content: [] } });
 
 test("a_call_is_keyed_by_the_reply_holding_it_even_when_a_later_step_reuses_its_id", () => {
@@ -204,7 +216,7 @@ test("a_call_is_keyed_by_the_reply_holding_it_even_when_a_later_step_reuses_its_
     reply("r2", "t1", ["call_0", "call_1"])];
   assert.equal(callKey(journal(entries), "call_0"), "r2/call_0");
   // A sibling's result already stored doesn't hide the reply.
-  entries.push(answer("t2", "r2", "call_0"), { type: "model_change", id: "m", parentId: "t2" });
+  entries.push(answer("t2", "r2", "call_0"), fake<SessionEntry>({ type: "model_change", id: "m", parentId: "t2" }));
   assert.equal(callKey(journal(entries), "call_1"), "r2/call_1");
   // The newest reply doesn't hold this call: no key rather than another reply's.
   assert.equal(callKey(journal(entries), "call_9"), undefined);

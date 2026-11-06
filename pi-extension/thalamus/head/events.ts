@@ -27,7 +27,8 @@ type MessageState = {
 };
 // Pi's message and tool events, as far as the stream reads them.
 type MessageEvent = { message: AgentMessage; assistantMessageEvent?: { type?: string; contentIndex?: number; delta?: string } };
-type ToolEvent = { toolCallId: string; toolName?: string; args?: unknown; isError?: boolean; result?: unknown };
+// `partialResult` is an update's result so far, which the stream doesn't report.
+type ToolEvent = { toolCallId: string; toolName?: string; args?: unknown; isError?: boolean; result?: unknown; partialResult?: unknown };
 type TurnEvent = { message?: AgentMessage; messageEntryId?: string; toolResults?: AgentMessage[]; toolResultEntryIds?: string[] };
 // The entry id Pi stored a message under, found from the session (compose.ts).
 type Identify = (message: AgentMessage, ctx: ExtensionContext) => string | undefined;

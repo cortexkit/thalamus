@@ -1,34 +1,37 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { registerPreUser } from "../head/input.ts";
+import type { HeadConnection } from "../head/connect.ts";
+import type { PreUserBody } from "../wire.ts";
 import { fakePi } from "./fake-pi.ts";
+import { fake } from "./fakes.ts";
 
 // A Pi `input` handler with one attached session, whose connection answers each
 // pre-user request with `answer` (a function of the request) and records it.
-function rig(answer) {
+function rig(answer: (payload: PreUserBody) => unknown) {
   const pi = fakePi();
-  const requests = [];
-  const notices = [];
-  const errors = [];
-  const connection = {
-    async preUser(payload, deadline) {
+  const requests: { payload: PreUserBody; deadline: number }[] = [];
+  const notices: { text: string; level: unknown }[] = [];
+  const errors: string[] = [];
+  const connection = fake<HeadConnection>({
+    async preUser(payload: PreUserBody, deadline: number) {
       requests.push({ payload, deadline });
       return answer(payload);
     },
-  };
+  });
   registerPreUser(pi, {
     session: (id) => (id === "attached" ? { connection } : undefined),
-    onError: (error) => errors.push(error.message),
+    onError: (error) => errors.push((error as Error).message),
   });
-  const input = async (event, id = "attached") => (await pi.emit("input", { type: "input", ...event }, {
+  const input = async (event: object, id = "attached") => (await pi.emit("input", { type: "input", ...event }, {
     sessionManager: { getSessionId: () => id },
-    ui: { notify: (text, level) => notices.push({ text, level }) },
+    ui: { notify: (text: string, level: unknown) => notices.push({ text, level }) },
   }))[0];
   return { input, requests, notices, errors };
 }
 
 test("a_typed_message_takes_the_hooks_text_before_pi_stores_it", async () => {
-  const r = rig(({ blocks }) => ({ blocks: [`HOOKED: ${blocks[0]}`] }));
+  const r = rig(({ blocks }: PreUserBody) => ({ blocks: [`HOOKED: ${blocks[0]}`] }));
   const result = await r.input({ text: "hello", source: "interactive", images: [{ type: "image" }] });
   assert.deepEqual(result, { action: "transform", text: "HOOKED: hello" });
   assert.deepEqual(r.requests[0].payload.blocks, ["hello"]);
@@ -47,7 +50,7 @@ test("an_extensions_message_and_an_unattached_session_skip_the_hooks", async () 
 });
 
 test("an_unchanged_or_failed_answer_leaves_the_message_as_typed", async () => {
-  assert.equal(await rig(({ blocks }) => ({ blocks })).input({ text: "same", source: "interactive" }), undefined);
+  assert.equal(await rig(({ blocks }: PreUserBody) => ({ blocks })).input({ text: "same", source: "interactive" }), undefined);
   assert.equal(await rig(() => ({ blocks: null })).input({ text: "late", source: "interactive" }), undefined);
   assert.equal(await rig(() => ({ blocks: ["a", "b"] })).input({ text: "odd", source: "interactive" }), undefined);
   const failing = rig(() => { throw new Error("unreachable"); });

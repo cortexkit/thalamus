@@ -1,21 +1,28 @@
 import test from "node:test";
+import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHeadConnector, discoveryPath, readDiscovery } from "../head/connect.ts";
+import type { Credentials } from "../head/connect.ts";
+import type { OpenBody } from "../wire.ts";
+import { fake } from "./fakes.ts";
+import type { Observed } from "./fakes.ts";
 import { httpServer, json, TOKEN } from "./helpers.ts";
 
-function discovery(t, value, mode = 0o600) {
+function discovery(t: TestContext, value: unknown, mode = 0o600) {
   const dir = mkdtempSync(join(tmpdir(), "pi-head-discovery-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "connection.json");
   writeFileSync(path, JSON.stringify(value), { mode });
   return path;
 }
-const record = (origin) => ({ version: 1, origin, token: TOKEN });
-const payload = () => ({ session_id: "pi-session", session_file: "/project/session.jsonl", cwd: "/project", pi_version: "1.5.0", model: null });
-const state = (request) => ({ protocol_version: 4, request_id: request.request_id, lineage: "head-lineage", first_ordinal: 0,
+const record = (origin: string) => ({ version: 1, origin, token: TOKEN });
+// An open request with only the fields the connector reads.
+const payload = () => fake<OpenBody>({ session_id: "pi-session", session_file: "/project/session.jsonl", cwd: "/project", pi_version: "1.5.0", model: null });
+// The module's open answer to `request`, which a test may then spoil field by field.
+const state = (request: Observed): Record<string, unknown> => ({ protocol_version: 4, request_id: request.request_id, lineage: "head-lineage", first_ordinal: 0,
   cut: null, acked: null, view: { view_version: 0, edits: [] }, bounds: {}, ceiling: 100_000, cache_ttl: 300,
   system_text: "project plan", tools: [], session_token: "a".repeat(64) });
 
@@ -31,7 +38,7 @@ test("discovery_refuses_shared_permissions_wrong_owner_symlinks_and_invalid_reco
   chmodSync(path, 0o640);
   await assert.rejects(readDiscovery(path), { code: "unsafe_discovery" });
   chmodSync(path, 0o600);
-  await assert.rejects(readDiscovery(path, { uid: process.getuid() + 1 }), { code: "unsafe_discovery" });
+  await assert.rejects(readDiscovery(path, { uid: process.getuid!() + 1 }), { code: "unsafe_discovery" });
   const link = path + ".link";
   symlinkSync(path, link);
   await assert.rejects(readDiscovery(link), { code: "unsafe_discovery" });
@@ -50,15 +57,15 @@ test("discovery_refuses_shared_permissions_wrong_owner_symlinks_and_invalid_reco
 
 test("windows_discovery_requires_owner_only_acl_verification_not_mode_bits", async (t) => {
   const path = discovery(t, record("http://127.0.0.1:12345"), 0o666);
-  const checked = [];
-  const value = await readDiscovery(path, { platform: "win32", checkWindowsAcl: async (file) => { checked.push(file); } });
+  const checked: string[] = [];
+  const value = await readDiscovery(path, { platform: "win32", checkWindowsAcl: async (file: string) => { checked.push(file); } });
   assert.equal(value.token, TOKEN);
   assert.deepEqual(checked, [path]);
   await assert.rejects(readDiscovery(path, { platform: "win32", checkWindowsAcl: async () => { throw new Error("ACL is shared"); } }), /ACL is shared/);
 });
 
 test("head_connector_opens_fake_module_with_session_metadata_but_no_persona", async (t) => {
-  const requests = [];
+  const requests: { path: string | undefined; auth: string | undefined; body: Observed }[] = [];
   const module = await httpServer((request, response, body) => {
     requests.push({ path: request.url, auth: request.headers.authorization, body });
     json(response, state(body));
@@ -84,20 +91,20 @@ test("head_connector_opens_fake_module_with_session_metadata_but_no_persona", as
 
 test("discovery_failure_never_sends_a_request", async () => {
   let requests = 0;
-  const connector = createHeadConnector({ discover: async () => { throw new Error("unsafe file"); }, fetchImpl: async () => { requests++; } });
+  const connector = createHeadConnector({ discover: async () => { throw new Error("unsafe file"); }, fetchImpl: fake<typeof fetch>(async () => { requests++; }) });
   await assert.rejects(connector.open(payload()), /unsafe file/);
   assert.equal(requests, 0);
 });
 
 test("head_connector_snapshots_the_session_before_async_discovery", async () => {
-  let discovered;
-  let sent;
+  let discovered!: (credentials: Credentials) => void;
+  let sent: Observed;
   const connector = createHeadConnector({
-    discover: () => new Promise((resolve) => { discovered = resolve; }),
-    fetchImpl: async (_url, options) => {
+    discover: () => new Promise<Credentials>((resolve) => { discovered = resolve; }),
+    fetchImpl: fake<typeof fetch>(async (_url: string, options: Observed) => {
       sent = JSON.parse(options.body);
       return new Response(JSON.stringify(state(sent)));
-    },
+    }),
   });
   const metadata = payload();
   const opening = connector.open(metadata);

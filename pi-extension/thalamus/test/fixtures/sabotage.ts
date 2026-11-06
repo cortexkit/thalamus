@@ -4,19 +4,27 @@
 // exception, not a module reply), and the live test can show Pi still sent nothing:
 // - SABOTAGE_CONTEXT arms it in `context`, before the bridge's context handler runs;
 // - SABOTAGE_DISPATCH arms it in `before_provider_request`, before the bridge's dispatch fence.
-function textOf(message) {
+import type { ExtensionAPI } from "../../host.ts";
+
+// A message or content part as this fixture reads it: whatever Pi hands over, read
+// field by field.
+type Loose = { content?: unknown; type?: unknown; text?: unknown; role?: unknown } | null | undefined;
+// The one session manager member this fixture replaces.
+type Sabotaged = { getSessionId?: () => string };
+
+function textOf(message: Loose) {
   const content = message?.content;
   if (typeof content === "string") return content;
-  if (Array.isArray(content)) return content.map((part) => (part?.type === "text" ? part.text : "")).join("");
+  if (Array.isArray(content)) return content.map((part: Loose) => (part?.type === "text" ? part.text : "")).join("");
   return "";
 }
 
-function newestUserText(messages) {
-  const users = (Array.isArray(messages) ? messages : []).filter((message) => message?.role === "user");
+function newestUserText(messages: unknown) {
+  const users = (Array.isArray(messages) ? messages : []).filter((message: Loose) => message?.role === "user");
   return users.length ? textOf(users.at(-1)) : "";
 }
 
-function armOnce(sessionManager) {
+function armOnce(sessionManager: Sabotaged) {
   const own = Object.hasOwn(sessionManager, "getSessionId");
   const original = sessionManager.getSessionId;
   sessionManager.getSessionId = function sabotaged() {
@@ -26,13 +34,15 @@ function armOnce(sessionManager) {
   };
 }
 
-export default function sabotage(pi) {
+export default function sabotage(pi: ExtensionAPI) {
   pi.on("context", (event, ctx) => {
-    if (newestUserText(event.messages).includes("SABOTAGE_CONTEXT")) armOnce(ctx.sessionManager);
+    if (newestUserText(event.messages).includes("SABOTAGE_CONTEXT")) armOnce(ctx.sessionManager as Sabotaged);
     return undefined;
   });
   pi.on("before_provider_request", (event, ctx) => {
-    if (newestUserText(event.payload?.messages).includes("SABOTAGE_DISPATCH")) armOnce(ctx.sessionManager);
+    if (newestUserText((event.payload as { messages?: unknown } | undefined)?.messages).includes("SABOTAGE_DISPATCH")) {
+      armOnce(ctx.sessionManager as Sabotaged);
+    }
     return undefined;
   });
 }

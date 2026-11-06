@@ -115,7 +115,7 @@ export function servedEntry(entry: SessionEntry, edit: EntryOf<"context_edit"> |
 // result after the message holding its call, so both are among these rows. A plan that
 // names an entry off the active path still walks to the session's first entry and is
 // refused as stale; one that covers nothing yet (no `through`) renders every entry.
-export function activeRows(manager: EntryReader, plan: HostPlan | undefined): Row[] {
+export function activeRows(manager: EntryReader, plan?: HostPlan): Row[] {
   const named = plan?.through == null ? null
     : new Set([plan.through, ...(plan.items ?? []).filter((item) => item.item !== "insert").map((item) => item.mid)]);
   const path: SessionEntry[] = [];

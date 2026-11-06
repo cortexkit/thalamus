@@ -3,18 +3,25 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, openSync, rmSync, writeFileSync, fstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Writable } from "node:stream";
 import test from "node:test";
+import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   MODEL_REFUSED, NOTICE_REFUSED, QUEUE_CAPACITY, SESSION_CAPACITY, TOOL_REFUSED,
   createBridge,
 } from "../bridge.ts";
+import type { BridgeOptions } from "../bridge.ts";
+import type { ExtensionContext } from "../host.ts";
 import { MAX_TOKEN_BYTES, readTokenFd, takeLaunchSettings } from "../launch.ts";
 import { PLUGIN_VERSION } from "../transport.ts";
+import { fake } from "./fakes.ts";
+import type { Observed } from "./fakes.ts";
 import { FAILURES, SESSION, TOKEN, failingReply, fakeModule, fakePi, settingsFor } from "./helpers.ts";
+import type { Decide, FakeModule, FakePiOptions } from "./helpers.ts";
 
 // Which fake-host event runs the bridge code that a targeted failure exercises.
-const HOST_EVENT = {
+const HOST_EVENT: Record<string, string> = {
   "pi.context": "context",
   "pi.before_provider_request": "before_provider_request",
   "pi.tool_call": "tool_call",
@@ -23,8 +30,14 @@ const HOST_EVENT = {
 
 // One fake module, fake Pi and bridge. `target` names the hook (or path) that fails with `mode`;
 // every other request is allowed.
-async function setup(t, { target, mode, bridgeOptions = {}, piOptions = {}, decide } = {}) {
-  let module;
+async function setup(t: TestContext, { target, mode, bridgeOptions = {}, piOptions = {}, decide }: {
+  target?: string;
+  mode?: string;
+  bridgeOptions?: BridgeOptions;
+  piOptions?: FakePiOptions;
+  decide?: Decide;
+} = {}) {
+  let module: FakeModule;
   module = await fakeModule(async (request, response, body) => {
     if (decide) {
       const override = await decide(request, response, body);
@@ -32,7 +45,7 @@ async function setup(t, { target, mode, bridgeOptions = {}, piOptions = {}, deci
     }
     const targeted = target && (request.url === "/bridge/v2/hook" ? body.hook === target : request.url === target);
     if (targeted && mode !== "module_closed" && mode !== "extension_exception") {
-      return failingReply(mode, response, body, module);
+      return failingReply(mode!, response, body, module);
     }
     // The module goes away after allowing this step's context pass, before its dispatch check.
     if (mode === "module_closed" && target === "pi.before_provider_request" && body.hook === "pi.context") {
@@ -42,8 +55,8 @@ async function setup(t, { target, mode, bridgeOptions = {}, piOptions = {}, deci
   });
   t.after(() => module.close());
   if (mode === "module_closed" && target !== "pi.before_provider_request") await module.close();
-  const reports = [];
-  const pi = fakePi({ throwIn: mode === "extension_exception" ? HOST_EVENT[target] : null, ...piOptions });
+  const reports: Observed[] = [];
+  const pi = fakePi({ throwIn: mode === "extension_exception" ? HOST_EVENT[target!] : null, ...piOptions });
   const bridge = createBridge({ settings: settingsFor(module.url), report: (entry) => reports.push(entry), ...bridgeOptions });
   bridge.register(pi.api);
   return { module, pi, bridge, reports };
@@ -224,9 +237,9 @@ test("the entry registers its fences even with invalid managed launch settings",
 });
 
 test("a gate joins an admission in flight without skipping or repeating it", async (t) => {
-  let release, enter;
-  const held = new Promise((resolve) => { release = resolve; });
-  const entered = new Promise((resolve) => { enter = resolve; });
+  let release!: () => void, enter!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
   const { module, pi, bridge } = await setup(t, { decide: async (request) => {
     if (request.url === "/bridge/v2/admit") { enter(); await held; }
     return undefined;
@@ -301,12 +314,12 @@ test("notice command fetches the module's exact bytes and adds one notice row", 
 });
 
 test("a refused notice adds nothing and surfaces a command error", async (t) => {
-  const cases = [
+  const cases: { mode?: string; override?: (body: Observed) => Record<string, unknown>; args?: string }[] = [
     ...FAILURES.map((mode) => ({ mode })),
-    { mode: "mismatched_id", override: (body) => ({ notice: { delivery_id: `${body.delivery_id}_other`, content: "X" } }) },
-    { mode: "empty_content", override: (body) => ({ notice: { delivery_id: body.delivery_id, content: "" } }) },
+    { mode: "mismatched_id", override: (body: Observed) => ({ notice: { delivery_id: `${body.delivery_id}_other`, content: "X" } }) },
+    { mode: "empty_content", override: (body: Observed) => ({ notice: { delivery_id: body.delivery_id, content: "" } }) },
     { mode: "missing_notice", override: () => ({ notice: undefined }) },
-    { mode: "content_not_text", override: (body) => ({ notice: { delivery_id: body.delivery_id, content: ["X"] } }) },
+    { mode: "content_not_text", override: (body: Observed) => ({ notice: { delivery_id: body.delivery_id, content: ["X"] } }) },
     { args: "" }, { args: "two ids" }, { args: "x".repeat(200) }, { args: "dlv/../1" },
   ];
   for (const { mode, override, args = "dlv_1" } of cases) {
@@ -325,8 +338,8 @@ test("the native-tool lane is off by default and a supplied lane must be ready b
   const off = await setup(t);
   await off.pi.step();
   assert.equal(off.module.paths("/bridge/v2/admit")[0].body.capabilities.native_tools, false);
-  const seen = [];
-  const on = await setup(t, { bridgeOptions: { nativeTools: async ({ pi }) => { seen.push(typeof pi.on); return true; } } });
+  const seen: string[] = [];
+  const on = await setup(t, { bridgeOptions: { nativeTools: async ({ pi }) => { seen.push(typeof pi!.on); return true; } } });
   await on.pi.emit("session_start", { reason: "startup" });
   await on.bridge.idle();
   assert.deepEqual(seen, ["function"]);
@@ -338,15 +351,15 @@ test("the native-tool lane is off by default and a supplied lane must be ready b
 });
 
 test("observers return at once, snapshot events and report overflow", async (t) => {
-  let release;
-  const held = new Promise((resolve) => { release = resolve; });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
   const { module, pi, bridge, reports } = await setup(t, { decide: async (request) => {
     if (request.url === "/bridge/v2/observe") await held;
     return undefined;
   } });
   await pi.step();
   const message = { role: "assistant", content: "original" };
-  const ctx = { sessionManager: { getSessionId: () => SESSION } };
+  const ctx = fake<ExtensionContext>({ sessionManager: { getSessionId: () => SESSION } });
   assert.equal(bridge.handlers.message_end({ type: "message_end", message }, ctx), undefined,
     "an observer must not return a value: Pi would treat it as a replacement message");
   message.content = "changed";
@@ -360,7 +373,7 @@ test("observers return at once, snapshot events and report overflow", async (t) 
   assert.equal(observations.length, QUEUE_CAPACITY + 1);
   assert.equal(observations[0].body.hook, "pi.message_end");
   assert.equal(observations[0].body.payload.event.message.content, "original");
-  assert.equal(observations.at(-1).body.loss.overflow, 3);
+  assert.equal(observations.at(-1)!.body.loss.overflow, 3);
   assert.equal(new Set(observations.map((r) => r.body.sequence)).size, observations.length);
   assert.equal(bridge.stats().queued, 0);
 });
@@ -382,7 +395,7 @@ test("observe failures and unroutable events are counted and reported without pa
   const broken = fakePi({ throwIn: "message_end" });
   bridge.register(broken.api);
   await broken.emit("message_end", { message: { content: "PRIVATE_HISTORY" } });
-  const cyclic = { secret: TOKEN };
+  const cyclic: { secret: string; self?: unknown } = { secret: TOKEN };
   cyclic.self = cyclic;
   await pi.emit("tool_result", { details: cyclic });
   assert.deepEqual(reports.map((r) => [r.code, r.reason]), [
@@ -397,7 +410,7 @@ test("observe failures and unroutable events are counted and reported without pa
   mode = "accept";
   await pi.emit("agent_settled", { aborted: false });
   await bridge.idle();
-  assert.deepEqual(module.paths("/bridge/v2/observe").at(-1).body.loss, { overflow: 0, failed: 4 });
+  assert.deepEqual(module.paths("/bridge/v2/observe").at(-1)!.body.loss, { overflow: 0, failed: 4 });
 });
 
 test("session_shutdown is observed before the session is released", async (t) => {
@@ -415,7 +428,7 @@ test("launch settings come from the token descriptor and leave no bridge variabl
     THALAMUS_BRIDGE_TOKEN: "stray-token-in-env", THALAMUS_BRIDGE_ANYTHING: "x",
     THALAMUS_PI_VERSION: "1.3.0", PATH: "/usr/bin",
   };
-  const read = [];
+  const read: number[] = [];
   const taken = takeLaunchSettings(env, { readFd: (fd) => { read.push(fd); return TOKEN; } });
   assert.deepEqual(read, [9]);
   assert.deepEqual(taken, { settings: { origin: "http://127.0.0.1:4555", token: TOKEN, version: "1.3.0" } });
@@ -424,7 +437,7 @@ test("launch settings come from the token descriptor and leave no bridge variabl
 
 test("invalid launch settings are refused and still scrubbed", () => {
   const good = { THALAMUS_BRIDGE_URL: "http://127.0.0.1:4555", THALAMUS_BRIDGE_TOKEN_FD: "9", THALAMUS_PI_VERSION: "1.3.0" };
-  const cases = [
+  const cases: NodeJS.ProcessEnv[] = [
     {}, { ...good, THALAMUS_BRIDGE_TOKEN_FD: undefined }, { ...good, THALAMUS_BRIDGE_TOKEN_FD: "2" },
     { ...good, THALAMUS_BRIDGE_TOKEN_FD: "abc" }, { ...good, THALAMUS_BRIDGE_TOKEN_FD: "-1" },
     { ...good, THALAMUS_BRIDGE_URL: "http://localhost:4555" }, { ...good, THALAMUS_BRIDGE_URL: "https://127.0.0.1:4555" },
@@ -446,11 +459,11 @@ test("invalid launch settings are refused and still scrubbed", () => {
 test("the token descriptor is read to its line end and closed", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "thalamus-pi-token-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const open = (name, content) => {
+  const open = (name: string, content: string) => {
     writeFileSync(join(dir, name), content);
     return openSync(join(dir, name), "r");
   };
-  const closed = (fd) => assert.throws(() => fstatSync(fd), { code: "EBADF" });
+  const closed = (fd: number) => assert.throws(() => fstatSync(fd), { code: "EBADF" });
   let fd = open("line", `${TOKEN}\n`);
   assert.equal(readTokenFd(fd), TOKEN);
   closed(fd);
@@ -476,10 +489,11 @@ test("a shell started after load sees neither the token nor its descriptor", asy
     },
     stdio: ["ignore", "pipe", "inherit", "ignore", "ignore", "pipe"],
   });
-  child.stdio[5].end(`${TOKEN}\n`);
-  const chunks = [];
-  for await (const chunk of child.stdout) chunks.push(chunk);
-  const [code] = await new Promise((resolve) => child.on("close", (...args) => resolve(args)));
+  // The token pipe is the sixth stdio entry, past the five Node's types name.
+  ((child.stdio as unknown[])[5] as Writable).end(`${TOKEN}\n`);
+  const chunks: Buffer[] = [];
+  for await (const chunk of child.stdout!) chunks.push(chunk);
+  const [code] = await new Promise<unknown[]>((resolve) => child.on("close", (...args) => resolve(args)));
   assert.equal(code, 0);
   const result = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   assert.equal(result.token, TOKEN, "the extension must still hold the token");

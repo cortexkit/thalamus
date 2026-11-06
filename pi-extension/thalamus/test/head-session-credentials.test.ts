@@ -1,19 +1,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHeadConnector } from "../head/connect.ts";
+import type { EventsBody, OpenBody } from "../wire.ts";
+import { fake } from "./fakes.ts";
+import type { Observed } from "./fakes.ts";
 
-const metadata = (id) => ({ session_id: id, session_file: "/pi.jsonl", cwd: "/project", pi_version: "1.5.0",
+// An open request with only the fields the connector reads.
+const metadata = (id: string) => fake<OpenBody>({ session_id: id, session_file: "/pi.jsonl", cwd: "/project", pi_version: "1.5.0",
   model: { provider: "test", id: "model", context_window: 1000, max_output_tokens: 200 } });
+// An events request as a test writes it, including ones the connector must refuse.
+const events = (body: object) => fake<EventsBody>(body);
+// A stand-in for `fetch`, which the module's routes answer through.
+const fetching = (answer: (url: string, options: Observed) => Promise<Response>) => fake<typeof fetch>(answer);
 function module() {
   let generation = 0;
   let opens = 0;
   let discoveries = 0;
-  const calls = [];
-  const tokens = new Map();
-  const token = (id) => (id === "one" ? "a" : "b").repeat(62) + String(generation).padStart(2, "0");
+  const calls: { url: string; auth: string; request: Observed }[] = [];
+  const tokens = new Map<string, string>();
+  const token = (id: string) => (id === "one" ? "a" : "b").repeat(62) + String(generation).padStart(2, "0");
   const boot = () => `boot-${generation}`;
   const discover = async () => { discoveries++; return { origin: "http://127.0.0.1:1", token: boot() }; };
-  const fetchImpl = async (url, options) => {
+  const fetchImpl = fetching(async (url, options) => {
     const request = JSON.parse(options.body);
     const auth = options.headers.Authorization;
     calls.push({ url, auth, request });
@@ -27,7 +35,7 @@ function module() {
         lineage: "lineage", first_ordinal: 0, session_token: token(request.session_id), system_text: "frozen", tools: [] }));
     }
     return new Response(JSON.stringify({ protocol_version: 4, request_id: request.request_id, accepted: true }));
-  };
+  });
   return { discover, fetchImpl, calls, opens: () => opens, discoveries: () => discoveries,
     restart() { generation++; tokens.clear(); } };
 }
@@ -38,17 +46,17 @@ test("head_routes_switch_to_session_credentials_and_keep_two_sessions_separate",
   const two = createHeadConnector(server);
   const [first] = await Promise.all([one.open(metadata("one")), two.open(metadata("two"))]);
   assert(!("session_token" in first), "credential must stay inside the connector");
-  await one.events({ batch: [] });
+  await one.events(events({ batch: [] }));
   await two.batch({ messages: [] });
   assert.equal(server.calls[2].auth, `Bearer ${"a".repeat(62)}00`);
   assert.equal(server.calls[3].auth, `Bearer ${"b".repeat(62)}00`);
   assert.equal(server.calls[2].request.session_id, "one");
   const before = server.calls.length;
-  await assert.rejects(one.events({ session_id: "two", batch: [] }), { code: "head_session_mismatch" });
+  await assert.rejects(one.events(events({ session_id: "two", batch: [] })), { code: "head_session_mismatch" });
   assert.equal(server.calls.length, before);
   assert(!("request" in one), "no arbitrary authenticated routes");
   one.close();
-  await assert.rejects(one.events({ batch: [] }), { code: "closed" });
+  await assert.rejects(one.events(events({ batch: [] })), { code: "closed" });
 });
 
 test("module_restart_forces_discovery_and_reopen_before_retrying_session_routes", async () => {
@@ -56,35 +64,35 @@ test("module_restart_forces_discovery_and_reopen_before_retrying_session_routes"
   const connector = createHeadConnector(server);
   await connector.open(metadata("one"));
   server.restart();
-  await Promise.all([connector.events({ batch: [] }), connector.hold({ estimate: 50 })]);
+  await Promise.all([connector.events(events({ batch: [] })), connector.hold({ estimate: 50 })]);
   assert.equal(server.discoveries(), 2);
   assert.equal(server.opens(), 2);
   const reopened = server.calls.findIndex((call) => call.auth === "Bearer boot-1");
   assert(reopened > 0);
   assert.equal(server.calls[reopened].request.session_id, "one");
-  assert.equal(server.calls.at(-1).auth, `Bearer ${"a".repeat(62)}01`);
+  assert.equal(server.calls.at(-1)!.auth, `Bearer ${"a".repeat(62)}01`);
 });
 
 test("open_requires_a_fresh_256_bit_session_credential", async () => {
   for (const session_token of [undefined, "boot-token", "a".repeat(63)]) {
     const connector = createHeadConnector({ discover: async () => ({ origin: "http://127.0.0.1:1", token: "boot" }),
-      fetchImpl: async (_url, options) => {
+      fetchImpl: fetching(async (_url, options) => {
         const request = JSON.parse(options.body);
         return new Response(JSON.stringify({ protocol_version: 4, request_id: request.request_id,
           lineage: "lineage", first_ordinal: 0, session_token }));
-      } });
+      }) });
     await assert.rejects(connector.open(metadata("one")), { code: "invalid_head_reply" });
   }
 });
 
 test("open_preserves_named_admission_refusals_without_attaching", async () => {
-  for (const [reason, detail] of [["fetch_unavailable", undefined], ["model_limits_unknown", undefined], ["invalid_params", { field: "plan.compaction_item" }]]) {
+  for (const [reason, detail] of [["fetch_unavailable", undefined], ["model_limits_unknown", undefined], ["invalid_params", { field: "plan.compaction_item" }]] as [string, unknown][]) {
     const connector = createHeadConnector({ discover: async () => ({ origin: "http://127.0.0.1:1", token: "boot" }),
-      fetchImpl: async (_url, options) => {
+      fetchImpl: fetching(async (_url, options) => {
         const request = JSON.parse(options.body);
         return new Response(JSON.stringify({ protocol_version: 4, request_id: request.request_id,
           accepted: false, reason, detail }));
-      } });
+      }) });
     await assert.rejects(connector.open(metadata("one")), { code: reason, ...(detail ? { field: "plan.compaction_item" } : {}) });
   }
 });
