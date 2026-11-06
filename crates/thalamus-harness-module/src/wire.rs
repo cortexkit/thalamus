@@ -1234,20 +1234,46 @@ async fn subscribe_stream(
     frame: Frame,
     egress: mpsc::Sender<Frame>,
 ) {
+    let caller = binding
+        .attested()
+        .map(|principal| format!("{principal:?}"))
+        .unwrap_or_default();
+    let from = match params.get("from") {
+        Some(serde_json::Value::Object(_)) => "cursor".to_owned(),
+        Some(serde_json::Value::String(from)) => from.clone(),
+        _ => "live".to_owned(),
+    };
     let mut subscription = match runner.subscribe(&binding, &params).await {
         Ok(subscription) => subscription,
         Err(refusal) => {
+            tracing::info!(target: "runner", caller = %caller, from = %from, code = %refusal.code,
+                "a session.subscribe was refused");
             if let Ok(frame) = refusal_frame(&frame, &refusal) {
                 let _ = send(&egress, frame).await;
             }
             return;
         }
     };
+    let start = subscription
+        .after
+        .as_ref()
+        .map(|c| (c.wal_seq, c.sub_index));
+    tracing::info!(target: "runner", session = %subscription.session_ref, caller = %caller,
+        from = %from, wal_seq = ?start.map(|s| s.0), sub_index = ?start.map(|s| s.1),
+        "a session.subscribe stream opened");
+    let mut log = StreamLog {
+        session: subscription.session_ref.clone(),
+        caller,
+        reason: "route closed",
+        frames: 0,
+        delivered: start,
+    };
     loop {
         // Waits on the session's change signal; an idle stream does no work.
         let events = match runner.next_events(&mut subscription).await {
             Ok(events) => events,
             Err(e) => {
+                log.reason = "error";
                 let _ = send(
                     &egress,
                     match error(&frame, "transient", &e.to_string()) {
@@ -1268,6 +1294,7 @@ async fn subscribe_stream(
                         "subscription event exceeds the transport frame limit",
                         None,
                     );
+                    log.reason = "reply_too_large";
                     if let Ok(reply) = refusal_frame(&frame, &refusal) {
                         let _ = send(&egress, reply).await;
                     }
@@ -1275,9 +1302,36 @@ async fn subscribe_stream(
                 }
             };
             if send(&egress, data).await.is_err() {
+                log.reason = "subscriber gone";
                 return;
             }
+            log.frames += 1;
         }
+        log.delivered = subscription
+            .after
+            .as_ref()
+            .map(|c| (c.wal_seq, c.sub_index));
+    }
+}
+
+/// Logs how a `session.subscribe` stream ended and how far it had delivered, so a
+/// subscriber's view of a session can be checked against the event log. A stream whose
+/// route closes is dropped mid-await, skipping every `return`, so the line comes from
+/// this guard's drop, and `reason` says "route closed" unless a return set another.
+struct StreamLog {
+    session: String,
+    caller: String,
+    reason: &'static str,
+    frames: u64,
+    delivered: Option<(u64, u64)>,
+}
+
+impl Drop for StreamLog {
+    fn drop(&mut self) {
+        let (wal_seq, sub_index) = self.delivered.unzip();
+        tracing::info!(target: "runner", session = %self.session, caller = %self.caller,
+            reason = self.reason, frames = self.frames, ?wal_seq, ?sub_index,
+            "a session.subscribe stream ended");
     }
 }
 
