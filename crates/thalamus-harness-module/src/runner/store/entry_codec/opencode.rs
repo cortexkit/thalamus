@@ -90,6 +90,43 @@ impl EntryCodec for OpenCode {
         })
     }
 
+    /// An OpenCode tool part, by its `state.status`. A finished message can still hold a
+    /// `running` part, which OpenCode finishes and stores again, so no part is ever read as
+    /// cut off here.
+    fn tool_calls(&self, message: &Value) -> Vec<super::StoredCall> {
+        use super::CallState;
+        message["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["type"] == "tool")
+            .map(|part| {
+                let state = &part["state"];
+                // The plugin stores a call it blocked at the run's step limit as an
+                // `error` part whose error text is its never-executed refusal.
+                let never_executed = state["status"] == "error"
+                    && state["error"].as_str().is_some_and(|error| {
+                        error.contains(crate::runner::run_params::NOT_EXECUTED)
+                    });
+                let (state_of, result) = match state["status"].as_str() {
+                    _ if never_executed => (CallState::NotExecuted, state.get("error")),
+                    Some("completed") => (CallState::Completed, state.get("output")),
+                    Some("error") => (CallState::Failed, state.get("error")),
+                    Some("running") => (CallState::Running, None),
+                    _ => (CallState::Writing, None),
+                };
+                super::StoredCall {
+                    tool_call_id: part["callID"].as_str().unwrap_or_default().to_owned(),
+                    name: part["tool"].as_str().unwrap_or_default().to_owned(),
+                    input: state.get("input").cloned().unwrap_or(Value::Null),
+                    state: state_of,
+                    result: result.cloned(),
+                    call_key: crate::runner::call_identity::key(part).map(str::to_owned),
+                }
+            })
+            .collect()
+    }
+
     fn exposed(&self, message: &Value, _tag_rendered: bool) -> Value {
         message.clone()
     }

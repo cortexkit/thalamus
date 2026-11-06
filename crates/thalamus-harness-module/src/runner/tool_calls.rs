@@ -1,121 +1,107 @@
 //! Neutral tool-call pages backed by the runner's ingested host records.
+use super::store::entry_codec::{CallState, EntryCodec, StoredCall};
 use super::*;
 use cortexkit_role_llm_runner::tool_calls::{
     outcomes, RunToolCall, ToolCallsPage, ToolCallsRequest,
 };
 
-fn tool_parts(row: &super::read::Row) -> Vec<Value> {
-    let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
-    value["parts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|part| part["type"] == "tool")
-        .cloned()
-        .collect()
-}
-
-/// The module a tool part's call went to: the session's native-tool registration
-/// that serves the part's tool name. The module's native-tool lane routes every call
-/// of a registered name to that registration's module (`NativeTools::execute`); a
-/// name no registration serves is one of OpenCode's own tools, dispatched to no module.
-fn dispatched_to(part: &Value, registrations: &[Registration]) -> Option<String> {
-    let name = part["tool"].as_str()?;
+/// The module a tool call went to: the session's native-tool registration that serves
+/// the call's tool name. The module's native-tool lane routes every call of a
+/// registered name to that registration's module (`NativeTools::execute`); a name no
+/// registration serves is one of the host's own tools, dispatched to no module.
+fn dispatched_to(name: &str, registrations: &[Registration]) -> Option<String> {
     registrations
         .iter()
         .find(|r| r.names.iter().any(|n| n == name))
         .map(|r| r.module_id.clone())
 }
 
-/// Whether OpenCode handed the part's call to its tool. A `pending` part is still
-/// being written by the model (its input may still change); `running`, `completed`
-/// and `error` parts were dispatched, except a call blocked at the run's step limit,
-/// which never reached its tool.
-fn dispatched(part: &Value) -> bool {
+/// Whether the host handed the call to its tool. A call the model is still writing may
+/// still change its input; a running, answered, failed or cut-off call was handed over,
+/// except one the runner blocked at the run's step limit, which never reached its tool.
+fn dispatched(call: &StoredCall) -> bool {
     matches!(
-        part["state"]["status"].as_str(),
-        Some("running" | "completed" | "error")
-    ) && !never_executed(part)
+        call.state,
+        CallState::Running | CallState::Completed | CallState::Failed | CallState::CutOff
+    )
 }
 
-/// Whether the part carries the never-executed result the plugin gives a call it
-/// blocked before execution because the run had reached its step limit
-/// ([`super::run_params::NOT_EXECUTED`]). OpenCode stores a blocked call as an `error`
-/// part whose error text is the plugin's refusal; the call never reached its tool.
-fn never_executed(part: &Value) -> bool {
-    part["state"]["status"] == "error"
-        && part["state"]["error"]
-            .as_str()
-            .is_some_and(|e| e.contains(super::run_params::NOT_EXECUTED))
-}
-
-fn call(part: &Value, outcome: &str, ordinal: u64) -> RunToolCall {
+fn call(stored: &StoredCall, outcome: &str, ordinal: u64) -> RunToolCall {
     let mut call = RunToolCall::new(
-        part["callID"].as_str().unwrap_or_default(),
-        part["tool"].as_str().unwrap_or_default(),
-        part["state"].get("input").cloned().unwrap_or(Value::Null),
+        stored.tool_call_id.as_str(),
+        stored.name.as_str(),
+        stored.input.clone(),
         outcome,
         ordinal,
     );
-    call.call_key = super::call_identity::key(part).map(str::to_owned);
+    call.call_key = stored.call_key.clone();
     call
 }
 
-/// The calls of a finished row the runner has ingested, at transcript `ordinal`.
+/// The calls of a finished message the runner has ingested, at transcript `ordinal`,
+/// read through the session's entry codec, which knows where its harness keeps a
+/// message's tool calls.
 pub(super) fn calls(
-    row: &super::read::Row,
+    codec: &dyn EntryCodec,
+    message: &Value,
     ordinal: u64,
     registrations: &[Registration],
 ) -> Vec<RunToolCall> {
-    tool_parts(row)
+    codec
+        .tool_calls(message)
         .iter()
         .enumerate()
-        .map(|(position, part)| {
-            let state = &part["state"];
-            let (outcome, result) = match state["status"].as_str() {
-                _ if never_executed(part) => (outcomes::NOT_EXECUTED, state.get("error")),
-                Some("completed") => ("succeeded", state.get("output")),
-                Some("error") => ("failed", state.get("error")),
-                // OpenCode does not expose a durable dispatch intent. An unfinished
+        .map(|(position, stored)| {
+            let (outcome, result) = match stored.state {
+                CallState::NotExecuted => (outcomes::NOT_EXECUTED, stored.result.as_ref()),
+                CallState::Completed => (outcomes::SUCCEEDED, stored.result.as_ref()),
+                CallState::Failed => (outcomes::FAILED, stored.result.as_ref()),
+                // Cut off with a final message: it may or may not have run, and it will
+                // never answer.
+                CallState::CutOff => (outcomes::INDETERMINATE, None),
+                // The host does not expose a durable dispatch intent. An unfinished
                 // native call is unknown, not proof that a provider executed it.
-                _ => ("pending", None),
+                CallState::Writing | CallState::Running => ("pending", None),
             };
-            let mut call = call(part, outcome, ordinal).with_position(position as u32);
+            let mut call = call(stored, outcome, ordinal).with_position(position as u32);
             call.result_bytes =
                 result.map(|v| serde_json::to_vec(v).expect("stored result is JSON").len() as u64);
             if result.is_some() {
                 call.result_ordinal = Some(ordinal);
             }
-            if dispatched(part) {
-                call.dispatched_to = dispatched_to(part, registrations);
+            if dispatched(stored) {
+                call.dispatched_to = dispatched_to(&stored.name, registrations);
             }
             call
         })
         .collect()
 }
 
-/// The calls the host has dispatched from the assistant row it is still writing, which
-/// becomes transcript `ordinal` once it finishes. The runner has not ingested that row,
-/// so none of its results is in the runner's record yet: each call is `indeterminate`
-/// with no stored result, even one whose result the host already holds, and turns
-/// `succeeded` or `failed` once the finished row is ingested at the same place.
+/// The calls the host has dispatched from the assistant message it is still writing,
+/// which becomes transcript `ordinal` once it finishes. The runner has not ingested that
+/// message, so none of its results is in the runner's record yet: each call is
+/// `indeterminate` with no stored result, even one whose result the host already holds,
+/// and turns `succeeded` or `failed` once the finished message is ingested at the same
+/// place.
 ///
-/// Only the leading dispatched parts are listed: a part the model is still writing
-/// may change its arguments, and a listed call's place and arguments never change, so
+/// Only the leading dispatched calls are listed: a call the model is still writing may
+/// change its arguments, and a listed call's place and arguments never change, so
 /// nothing after it is listed until it is dispatched.
 pub(super) fn unfinished_calls(
-    row: &super::read::Row,
+    codec: &dyn EntryCodec,
+    message: &Value,
     ordinal: u64,
     registrations: &[Registration],
 ) -> Vec<RunToolCall> {
-    tool_parts(row)
+    codec
+        .tool_calls(message)
         .iter()
-        .take_while(|part| dispatched(part))
+        .take_while(|stored| dispatched(stored))
         .enumerate()
-        .map(|(position, part)| {
+        .map(|(position, stored)| {
             let mut call =
-                call(part, outcomes::INDETERMINATE, ordinal).with_position(position as u32);
-            call.dispatched_to = dispatched_to(part, registrations);
+                call(stored, outcomes::INDETERMINATE, ordinal).with_position(position as u32);
+            call.dispatched_to = dispatched_to(&stored.name, registrations);
             call
         })
         .collect()
@@ -292,5 +278,77 @@ impl Runner {
         self.store
             .write(&session_ref, |tx| tx.put_run(&run.run_id, &run))?;
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An OpenCode 2 reply keeps its tool calls as `content` items, not in an OpenCode 1
+    /// `parts` list. Its finished reply's calls are the run's, each with its outcome and
+    /// its stored result's size, under the key the plugin runs them by. Without them the
+    /// run lists no calls, and ingesting the reply records no call result.
+    #[test]
+    fn a_finished_opencode2_replys_tool_items_are_its_runs_calls() {
+        let codec = store::entry_codec::for_harness(crate::opencode2::HARNESS).unwrap();
+        let reply = json!({"id": "msg_a", "type": "assistant", "finish": "tool-calls",
+            "time": {"created": 1, "completed": 2}, "content": [
+            {"type": "text", "text": "reading"},
+            {"type": "tool", "id": "call_1", "name": "bash",
+             "state": {"status": "completed", "input": {"command": "true"},
+                 "content": [{"type": "text", "text": "ok"}]}},
+            {"type": "tool", "id": "call_2", "name": "read",
+             "state": {"status": "error", "input": {}, "error": {"message": "missing"}}},
+        ]});
+        let registrations = [Registration {
+            module_id: "aft".into(),
+            preset: None,
+            names: vec!["bash".into()],
+            dropped: vec![],
+        }];
+        let found = calls(codec, &reply, 7, &registrations);
+        let summary: Vec<_> = found
+            .iter()
+            .map(|call| {
+                (
+                    call.tool_call_id.as_str(),
+                    call.outcome.as_str(),
+                    call.position,
+                    call.call_key.as_deref(),
+                    call.dispatched_to.as_deref(),
+                    call.result_ordinal,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "call_1",
+                    "succeeded",
+                    Some(0),
+                    Some("msg_a/call_1"),
+                    Some("aft"),
+                    Some(7)
+                ),
+                (
+                    "call_2",
+                    "failed",
+                    Some(1),
+                    Some("msg_a/call_2"),
+                    None,
+                    Some(7)
+                ),
+            ]
+        );
+        assert_eq!(
+            found[0].result_bytes,
+            Some(json!([{"type": "text", "text": "ok"}]).to_string().len() as u64)
+        );
+        // The reply OpenCode 2 is still writing shows no row to the runner, and a user
+        // row holds no calls.
+        let user = json!({"id": "msg_u", "type": "user", "text": "hi", "time": {"created": 1}});
+        assert!(calls(codec, &user, 8, &registrations).is_empty());
     }
 }

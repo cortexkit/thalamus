@@ -22,6 +22,7 @@ pub(crate) mod crash_hook;
 mod delivery;
 pub(crate) mod descriptor;
 mod directives;
+mod dispatched_calls;
 mod events;
 mod head_selection;
 mod history;
@@ -1293,6 +1294,8 @@ pub struct Runner {
     /// to ends with that refusal once the host goes idle without an answer.
     step_refusals: Mutex<BTreeMap<String, StepRefusal>>,
     live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
+    /// Each session's plan tool calls handed out since its newest stored reply.
+    dispatched_calls: dispatched_calls::DispatchedCalls,
     lifecycle: lifecycle::Lifecycle,
     late_landing_proofs: std::sync::atomic::AtomicU64,
     history_read_retries: std::sync::atomic::AtomicU64,
@@ -1571,6 +1574,7 @@ impl Runner {
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
             live_events: Mutex::new(BTreeMap::new()),
+            dispatched_calls: Default::default(),
             lifecycle,
             late_landing_proofs: std::sync::atomic::AtomicU64::new(0),
             history_read_retries: std::sync::atomic::AtomicU64::new(0),

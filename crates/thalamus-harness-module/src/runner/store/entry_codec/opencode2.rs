@@ -135,6 +135,46 @@ impl EntryCodec for OpenCode2 {
             .and_then(|item| tool_ref(value, item))
     }
 
+    /// An OpenCode 2 tool item, by its `state.status`. OpenCode 2 finishes a reply only
+    /// once its step's tools have answered, so an item a finished reply left neither
+    /// completed nor failed was cut off with its step: one that was running may or may
+    /// not have run, and one the model was still writing was never sent to a tool.
+    fn tool_calls(&self, value: &Value) -> Vec<super::StoredCall> {
+        use super::CallState;
+        let finished = value["time"]["completed"].is_number();
+        content(value)
+            .iter()
+            .filter(|item| item["type"] == "tool")
+            .map(|item| {
+                let state = &item["state"];
+                let (state_of, result) = match state["status"].as_str() {
+                    Some("completed") => (CallState::Completed, state.get("content")),
+                    Some("error")
+                        if crate::runner::read::opencode2_unanswered(item)
+                            == Some(
+                                cortexkit_role_llm_runner::tool_calls::outcomes::NOT_EXECUTED,
+                            ) =>
+                    {
+                        (CallState::NotExecuted, state.get("error"))
+                    }
+                    Some("error") => (CallState::Failed, state.get("error")),
+                    Some("running") if finished => (CallState::CutOff, None),
+                    Some("running") => (CallState::Running, None),
+                    _ if finished => (CallState::NotExecuted, None),
+                    _ => (CallState::Writing, None),
+                };
+                super::StoredCall {
+                    tool_call_id: item["id"].as_str().unwrap_or_default().to_owned(),
+                    name: item["name"].as_str().unwrap_or_default().to_owned(),
+                    input: state.get("input").cloned().unwrap_or(Value::Null),
+                    state: state_of,
+                    result: result.cloned(),
+                    call_key: crate::runner::call_identity::opencode2_key(value, item),
+                }
+            })
+            .collect()
+    }
+
     fn exposed(&self, value: &Value, _tag_rendered: bool) -> Value {
         value.clone()
     }

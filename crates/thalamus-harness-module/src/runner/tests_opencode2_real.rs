@@ -1823,6 +1823,158 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
     rig.running.shutdown().await;
 }
 
+/// A send whose list names `tool_result` first and then `steer` and `idle_start`,
+/// accepted while a plan tool call is held, rides that call's result (llm-runner
+/// `delivery_order`: the first possible mode wins, and a tool result is about to be sent
+/// for the first time). Steer is possible all along too, and OpenCode 2 stores no row
+/// for the call while it runs, yet the send is never steered in as a message of its
+/// own: no transcript entry holds its text, and its receipt names the carrying call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_send_listing_tool_result_first_rides_the_held_calls_result() {
+    let rig = Rig::start("real-opencode2-first-possible").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_firstpossible01");
+    let mut named = plan(&["aft", "prefrontal-core"]);
+    // The sender may list `idle_start`, and so start a run.
+    named["senders"] = json!([{"module": "magic-context", "idle_start": true}]);
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN with a listed reminder.", "send_id": "first-1",
+                "model": model(), "plan": named}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let mut provider = binding.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let reminder = json!({"prompt": "LISTED_REMINDER", "send_id": "listed-1",
+        "delivery": ["tool_result", "steer", "idle_start"]});
+    let accepted = rig.call(&provider, "session.send", reminder.clone()).await;
+    assert!(accepted.get("code").is_none(), "{accepted}");
+    // Hold the call for a while. The runner rechecks the session's host about twice a
+    // second and decides again, each time, how the waiting send goes out; a steer
+    // would be chosen at the first of those checks.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let receipt = rig.call(&provider, "session.send", reminder).await;
+    assert_eq!(receipt["delivered"]["as"], "step", "{receipt}");
+    assert!(
+        receipt["delivered"]["call_key"].is_string(),
+        "the receipt names no carrying call: {receipt}"
+    );
+    let page = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
+    let own: Vec<&Value> = page["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"))
+        .iter()
+        .filter(|entry| entry["message"].to_string().contains("LISTED_REMINDER"))
+        .collect();
+    assert!(own.is_empty(), "the send was an entry, not a ride: {own:?}");
+    let with_result: Vec<String> = rig
+        .captures()
+        .iter()
+        .map(|request| request["body"]["messages"].to_string())
+        .filter(|messages| messages.contains("PROBE_TOOL"))
+        .collect();
+    assert!(
+        !with_result.is_empty(),
+        "no request carried the tool result"
+    );
+    for messages in &with_result {
+        assert!(
+            messages.contains("PROBE_TOOL\\n\\nLISTED_REMINDER"),
+            "a request sent the tool result without the send after it: {messages}"
+        );
+        assert_eq!(
+            messages.matches("LISTED_REMINDER").count(),
+            1,
+            "the send went out apart from the tool result: {messages}"
+        );
+    }
+    rig.running.shutdown().await;
+}
+
+/// An OpenCode 2 run's tool calls are its call records (`run.tool_calls`): OpenCode 2
+/// keeps a call in its reply's `content` items, and once the reply is stored the run
+/// lists the call with its outcome, its stored result and the key the plugin ran it by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_runs_tool_calls_are_listed() {
+    let rig = Rig::start("real-opencode2-run-tool-calls").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let binding = rig.binding("ses_runtoolcalls01");
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN, then answer.", "send_id": "calls-1",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let calls = rig
+        .call(&binding, "run.tool_calls", json!({"run_id": run_id}))
+        .await;
+    let listed = calls["calls"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{calls}"));
+    assert_eq!(listed.len(), 1, "{calls}");
+    let call = &listed[0];
+    assert_eq!(call["name"], "bash", "{call}");
+    assert_eq!(call["outcome"], "succeeded", "{call}");
+    assert!(
+        call["result_bytes"].as_u64().is_some_and(|n| n > 0),
+        "{call}"
+    );
+    let key = call["call_key"].as_str().unwrap_or_default();
+    let tool_call_id = call["tool_call_id"].as_str().unwrap_or_default();
+    assert!(
+        !tool_call_id.is_empty() && key.ends_with(&format!("/{tool_call_id}")),
+        "a call's key names its message and its call: {call}"
+    );
+    rig.running.shutdown().await;
+}
+
 /// Sends that rode a tool result are served as notices (llm-runner `notices`) on the
 /// message holding the carrying tool item, at that item's index, under the call's key,
 /// with who sent them and, for the owner's, the agent whose words they carry. A

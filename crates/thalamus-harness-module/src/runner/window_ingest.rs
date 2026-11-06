@@ -431,6 +431,7 @@ impl Runner {
             .collect();
         let mut landed = false;
         let mut closed_result = false;
+        let mut reply_stored = false;
         // OpenCode 2 messages stored now get their control events in production order
         // with the live text the session's replies streamed, so a reader sees a reply's
         // words before the message finishes (`subscribe::record_stored_opencode2`).
@@ -671,13 +672,9 @@ impl Runner {
                     if run.terminal() || run.calls_lineage_changed {
                         continue;
                     }
-                    let row =
-                        super::read::parse_rows(vec![serde_json::value::RawValue::from_string(
-                            live.to_string(),
-                        )
-                        .expect("batch JSON")]);
                     for call in super::tool_calls::unfinished_calls(
-                        &row[0],
+                        codec,
+                        live,
                         tx.entry_catalog(&session.lineage)?.end,
                         &session.registrations,
                     ) {
@@ -685,6 +682,12 @@ impl Runner {
                         closed_result |= tx.upsert_call(&owner, mid, &call)?;
                     }
                 }
+                // A finished reply stored now is the session's newest: from here on its
+                // stored history says whether a tool result is still to be sent.
+                reply_stored = fresh
+                    .iter()
+                    .zip(&decoded)
+                    .any(|(fresh, entry)| *fresh && entry.run_facts.step);
                 for (((message, assigned), owner), fresh) in batch
                     .messages
                     .iter()
@@ -703,14 +706,12 @@ impl Runner {
                     if run.calls_lineage_changed {
                         continue;
                     }
-                    let rows =
-                        super::read::parse_rows(vec![serde_json::value::RawValue::from_string(
-                            message.message.to_string(),
-                        )
-                        .expect("batch JSON")]);
-                    for call in
-                        super::tool_calls::calls(&rows[0], assigned.ordinal, &session.registrations)
-                    {
+                    for call in super::tool_calls::calls(
+                        codec,
+                        &message.message,
+                        assigned.ordinal,
+                        &session.registrations,
+                    ) {
                         closed_result |= tx.upsert_call(owner, &message.mid, &call)?;
                     }
                 }
@@ -796,6 +797,9 @@ impl Runner {
             {
                 self.restore_live_display(session_ref, live);
             }
+        }
+        if reply_stored {
+            self.dispatched_calls.forget(session_ref);
         }
         if closed_result {
             #[cfg(feature = "runner-crash-hooks")]
