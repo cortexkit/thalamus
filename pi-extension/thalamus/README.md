@@ -6,8 +6,8 @@ starts each head headless as
 with this folder staged for the module's build as
 `<thalamus-pi data folder>/pi-extension-<first nine hex digits of the commit>/`. The
 extension attaches the head's session to the module and, from then on, makes every model
-request carry only what the module plans for it. A head attaches only from Pi 1.3.0,
-1.4.0 or 1.5.0.
+request carry only what the module plans for it. A head attaches only from Pi 1.5.0, the
+release `thalamus-pi` starts every head from.
 
 On Pi, as measured on Pi 1.3.0 (`test/live.py`), a handler that throws in `context` or
 `before_provider_request` does **not** stop the provider request; only `ctx.abort()`
@@ -72,13 +72,12 @@ it refused, or that hasn't attached 30 s after it started, so no head runs witho
 module in control.
 
 The check runs at `session_start`, not at extension load, so a standalone plugin loaded
-after Thalamus is still visible to it. In the releases this was measured on, Pi's SDK
-awaits resource loading before building the session
-([sdk.js:78–81](https://unpkg.com/@earendil-works/pi-coding-agent@1.3.0/dist/core/sdk.js)),
+after Thalamus is still visible to it. Pi 1.5.0's SDK awaits resource loading before
+building the session
+([sdk.js:78–81](https://unpkg.com/@earendil-works/pi-coding-agent@1.5.0/dist/core/sdk.js)),
 and `AgentSession` builds its extension runner from the loaded set before `bindExtensions`
 emits `session_start`
-([1.3.0:2650–2653,2948–2959](https://unpkg.com/@earendil-works/pi-coding-agent@1.3.0/dist/core/agent-session.js),
-[1.4.0:2679–2682,2977–2988](https://unpkg.com/@earendil-works/pi-coding-agent@1.4.0/dist/core/agent-session.js)).
+([agent-session.js:2678–2698,2981–3004](https://unpkg.com/@earendil-works/pi-coding-agent@1.5.0/dist/core/agent-session.js)).
 
 ### Attaching
 
@@ -127,6 +126,13 @@ admits the session, and answers `run_control` and its initial state:
   (`per_request: false`), the extension stops asking for that session.
 - **Tools.** The plan's tools are registered with `pi.registerTool` and made the active
   set, so Pi's built-in tools are off. A call runs in the module (`/pi/tools/execute`).
+  Pi validates a call against a coerced copy of its arguments and gives the tool that
+  copy (a `null` in a required string becomes `"null"`), so each plan tool's
+  `prepareArguments` first checks the raw arguments against the tool's schema with
+  coercion off (`head/arguments.mjs`), using the pi-schema package the running Pi validates
+  with. Valid arguments reach the module exactly as the model wrote them; invalid ones
+  fail the call before it runs, with Pi's own wording of the failure, and so does every
+  call when that package can't be loaded.
 - **Compaction markers.** When the module asks for a marker, the extension writes it as
   Pi's own compaction entry at the next turn boundary. Pi's own compactions are refused.
 
@@ -135,13 +141,13 @@ admits the session, and answers `run_control` and its initial state:
 | Path | Role |
 |---|---|
 | `index.mjs` | Entry: head mode without launch variables, otherwise the module-launched path. |
-| `head/` | Head mode: `bootstrap.mjs` (checks and attach), `connect.mjs` (discovery and `/pi/open`), `compose.mjs` (wiring), `window.mjs` (entries), `deliver.mjs`, `step.mjs`, `tools.mjs`, `marker.mjs` and the rest of the head's parts. |
+| `head/` | Head mode: `bootstrap.mjs` (checks and attach), `connect.mjs` (discovery and `/pi/open`), `compose.mjs` (wiring), `window.mjs` (entries), `deliver.mjs`, `step.mjs`, `tools.mjs` with `arguments.mjs` (plan tools and their argument check), `marker.mjs` and the rest of the head's parts. |
 | `shim/` | A copy of `host-shim/neutral/`, kept identical by `scripts/sync-pi-shim.mjs`. |
 | `vendor/compaction-view/` | The compaction view library built to WebAssembly. |
 | `launch.mjs`, `lifecycle.mjs`, `bridge.mjs` | The module-launched path. |
 | `transport.mjs` | The loopback HTTP envelope and limits both paths use. |
 | `check.mjs` | Syntax check of a fixed list of the extension's files. |
-| `test/` | `node:test` suites against fake modules and fake Pi runners, and `live.py`, a local-only test of the module-launched path with a real Pi 1.3.0 and a fake module. |
+| `test/` | `node:test` suites against fake modules and fake Pi runners (head mode's run on Pi 1.5.0, the exact-pinned development dependency), and `live.py`, a local-only test of the module-launched path with a real Pi 1.3.0, the release that path was measured on, and a fake module. |
 
 ## Verification
 

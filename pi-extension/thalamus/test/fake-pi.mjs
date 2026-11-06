@@ -54,7 +54,7 @@ export function fakePi() {
   };
 }
 
-function responseStream(response) {
+export function responseStream(response) {
   const message = { role: "assistant", content: [{ type: "text", text: "done" }],
     api: "anthropic-messages", provider: "anthropic", model: "fake", timestamp: 0,
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,

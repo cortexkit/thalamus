@@ -18,6 +18,8 @@ sent, and answers from markers in the newest user text:
 - `FD_TOOL`: as `TOOL_TURN`, but the command reports whether the descriptor named by
   `PROBE_TOKEN_FD` is open in the tool's shell (and prints what it holds if so), with the
   shell's own stderr descriptor as an always-open control.
+- `NULL_ARG`: as `TOOL_TURN`, but the call's `command` is JSON `null`, which a tool whose
+  schema requires a string must refuse rather than run.
 - `OVERFLOW`: a 400 whose message reads like a context-length overflow.
 - `FAIL`: a non-retryable 400.
 - otherwise `PROBE_DONE`.
@@ -104,9 +106,10 @@ class Mock(BaseHTTPRequestHandler):
                 command = ('if [ -e /dev/fd/2 ]; then printf "CONTROL_FD_OPEN "; fi; '
                            'if [ -e "/dev/fd/$PROBE_TOKEN_FD" ]; then printf "TOKEN_FD_OPEN:"; '
                            'cat <&"$PROBE_TOKEN_FD"; else printf TOKEN_FD_CLOSED; fi')
+            arguments = {"command": None if "NULL_ARG" in newest_user else command}
             delta = {"role": "assistant", "content": None, "tool_calls": [{
                 "index": 0, "id": "call_probe_%d" % len(Mock.requests), "type": "function",
-                "function": {"name": "bash", "arguments": json.dumps({"command": command})}}]}
+                "function": {"name": "bash", "arguments": json.dumps(arguments)}}]}
             finish = "tool_calls"
         # `SLOW_TURN` answers like a real model: after a pause, its text in two pieces
         # with a gap, so the host's lifecycle and live text spread over the turn.

@@ -64,7 +64,7 @@ LOCAL_HOST_BINARY = {
     # session, sends, steers, reads, checks status and subscribes; loopback fake model.
     "thalamus-harness-module runner::tests::real_opencode1_llm_runner_session",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery",
-    # PI_BIN (Pi 1.3.0, 1.4.0 or 1.5.0) and python3 (loopback model): a real Pi head takes
+    # PI_BIN (Pi 1.5.0) and python3 (loopback model): a real Pi head takes
     # ordered and template sends from a plan-named sender, stops a running turn on a
     # plan sender's interrupt, applies a plan change at its next run, and passes typed
     # and sent prompts through the pre_user hook.
@@ -77,7 +77,11 @@ LOCAL_HOST_BINARY = {
     # The same Pi: each tool call is served with its key and the times Pi stored its reply
     # and its result, and a ride is a notice on the result entry that carried it.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_serves_call_keys_times_and_ride_notices",
-    # PI_BIN (Pi 1.3.0, 1.4.0 or 1.5.0), Node on PATH, python3 (loopback model) and a clean
+    # The same Pi: a plan tool call Pi would run on a coerced copy of its arguments (a
+    # null for a required string) never reaches the provider and the model reads why; a
+    # valid call reaches it exactly as the model wrote it.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_runs_plan_tools_only_on_the_arguments_the_model_wrote",
+    # PI_BIN (Pi 1.5.0), Node on PATH, python3 (loopback model) and a clean
     # build (the extension folder is named by its commit): thalamus-pi starts a listed head's
     # Pi headless, the head attaches and completes a runner send, a killed Pi is started and
     # attached again, and `pi-head remove` stops it with no Pi left.

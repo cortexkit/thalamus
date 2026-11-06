@@ -78,7 +78,7 @@ async function managedPi(t, { module = connector(), loadHelpers = async () => he
   host.manager.sessionID = SESSION;
   const errors = [];
   registerManagedHead(host.pi, { loadHelpers, onError: (error) => errors.push(error), retryMs: 5,
-    headOptions: { launch: "ab".repeat(32), readVersion: async () => "1.4.0", connect: () => module.connection } });
+    headOptions: { launch: "ab".repeat(32), readVersion: async () => "1.5.0", connect: () => module.connection } });
   await host.pi.emit("session_start", {}, host.ctx);
   t.after(() => host.pi.emit("session_shutdown", {}, host.ctx));
   return { ...host, module, notices, errors, registered, get active() { return active; }, get shutdowns() { return shutdowns; } };

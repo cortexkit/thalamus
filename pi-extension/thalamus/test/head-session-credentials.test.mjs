@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHeadConnector } from "../head/connect.mjs";
 
-const metadata = (id) => ({ session_id: id, session_file: "/pi.jsonl", cwd: "/project", pi_version: "1.4.0",
+const metadata = (id) => ({ session_id: id, session_file: "/pi.jsonl", cwd: "/project", pi_version: "1.5.0",
   model: { provider: "test", id: "model", context_window: 1000, max_output_tokens: 200 } });
 function module() {
   let generation = 0;
