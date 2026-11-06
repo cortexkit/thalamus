@@ -1312,6 +1312,16 @@ async fn opencode2_tool_result_images_stored_without_media_records_get_them_once
     drop(second);
     let third = restarted(&f, &server, &[&key, &plain_key]);
     backfill(&third, &[&key, &plain_key], 3).await;
+    assert_eq!(
+        history_version(&third, &key),
+        before.0 + 1,
+        "the fixed session's history version must rise exactly once"
+    );
+    assert_eq!(
+        history_version(&third, &plain_key),
+        before.1,
+        "a session with nothing to fix was raised"
+    );
     for key in [&key, &plain_key] {
         assert_eq!(
             third
@@ -1329,16 +1339,6 @@ async fn opencode2_tool_result_images_stored_without_media_records_get_them_once
             media: 1,
             unread: 0,
         })
-    );
-    assert_eq!(
-        history_version(&third, &key),
-        before.0 + 1,
-        "the fixed session's history version must rise exactly once"
-    );
-    assert_eq!(
-        history_version(&third, &plain_key),
-        before.1,
-        "a session with nothing to fix was raised"
     );
 
     let uri = served_uri(&f, &owner(), "msg_image").await;
