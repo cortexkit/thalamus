@@ -19,8 +19,8 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness --migration-chains` | Print every store migration chain this build applies, as `{"<namespace>": <highest version>}`, and exit without opening a store. See [data model](data-model.md). |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
 | `ck-thalamus-harness restore-install <restored-db> [--into <dir>]` | Place a store Engram restored over the stopped module's store; see [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
-| `ck-thalamus-harness session-rows --attach <attach-file> --session <id> [--head]` | Print every row of an OpenCode 2 session on the running module's server, as JSON lines `{"id", "number", "compaction"}`. With `--head`, print one line: the session's model, its Setup facts and its newest entry. |
-| `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]` | The same for a Pi session journal, read-only. |
+| `ck-thalamus-harness session-rows --attach <attach-file> --session <id> [--head]` | Print every row of an OpenCode 2 session on the running module's server, as JSON lines `{"id", "number", "compaction"}`. With `--head`, print one line: the session's model, the facts the runner sends its compaction provider at Setup (context window, output reserve, provider rules) and its newest entry. |
+| `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]` | Read a Pi session journal, read-only, and print its active branch as JSON lines `{"mid", "entry", "pi"}`. With `--head`, print the newest entry and the branch's latest model with its provider rules; a journal holds no context window. |
 | `ck-thalamus-harness install-moved-view --data <module data folder> --session <id> --from <file>` | Put the first view of a session moved onto this runner into the module's `moved-views` folder; the runner checks and applies it before the session's next step. |
 | `ck-thalamus-harness pi-head add --data <thalamus-pi folder> --name <head> --session-file <file>` | List a Pi head for `thalamus-pi` to run headless (§3). |
 | `ck-thalamus-harness pi-head remove --data <thalamus-pi folder> --name <head>` | Unlist a head; a running module stops it. |
@@ -60,6 +60,7 @@ switched off and every built-in tool removed.
 
 ### 2.2 Data folder
 
+The store's folder, which the daemon's storage descriptor names; by default
 `<data home>/cortexkit/thalamus-harness/`, where `<data home>` is `$XDG_DATA_HOME`, or
 `~/.local/share` when that is unset:
 
@@ -84,7 +85,7 @@ switched off and every built-in tool removed.
 and folder before opening the store, never reads `THALAMUS_HARNESS_CONFIG`, and pins its
 executable only inside its own folder after taking its store lease. Session references
 use runner `thalamus-pi` and harness `pi`. Its folder is
-`<data home>/cortexkit/thalamus-pi/`:
+`<data home>/cortexkit/thalamus-pi/`, and the store must be `store.db` in it:
 
 | Path | What it holds |
 |---|---|
@@ -131,7 +132,7 @@ and logs why. `<anthropic-auth>` is the single entry ending in
 `@cortexkit/pi-anthropic-auth` in the `packages` of the person's
 `~/.pi/agent/settings.json`, read again at every start; none, or more than one, starts
 no head. The environment is built from nothing: `PATH` (the configured Node folder,
-then `/usr/bin:/bin`), `HOME` (the module's own), `PI_CODING_AGENT_DIR` (the head's
+then `/usr/bin:/bin`), `HOME` (the module process's own), `PI_CODING_AGENT_DIR` (the head's
 agent folder), `THALAMUS_HEAD_DISCOVERY_FILE`, `PI_ANTHROPIC_AUTH_FILE`
 (`~/.pi/agent/anthropic-auth.json`) and the configured `env`.
 
@@ -156,7 +157,7 @@ Heads start only when `config.json` has a `hosted_heads` section:
 |---|---|
 | `pi` | The Pi executable, an absolute path. |
 | `node` | The folder holding the Node binary Pi runs on, an absolute path. |
-| `env` | Variables for the extensions Pi loads. It may not set `PATH`, `HOME`, `PI_CODING_AGENT_DIR`, `THALAMUS_HEAD_DISCOVERY_FILE` or `PI_ANTHROPIC_AUTH_FILE`, nor any `THALAMUS_BRIDGE_*` or `THALAMUS_PI_*` name, which would make the extension take its module-launched path instead of attaching. |
+| `env` | Variables for the extensions Pi loads. It may not set `PATH`, `HOME`, `PI_CODING_AGENT_DIR`, `THALAMUS_HEAD_DISCOVERY_FILE` or `PI_ANTHROPIC_AUTH_FILE`, which the launch sets, nor any `THALAMUS_BRIDGE_*` or `THALAMUS_PI_*` name: those prefixes are reserved for a module-launched Pi, and the extension takes that path instead of attaching when it finds such a launch variable. |
 
 Refusals name the field: a relative `pi` or `node`, an unknown field, or a forbidden
 `env` name.

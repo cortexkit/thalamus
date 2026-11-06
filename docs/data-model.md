@@ -12,10 +12,12 @@ The two modules never open each other's store. Their data folders are listed in 
 The store holds the delivery ledger and the runner's records: sessions, sends, runs,
 their events, uploads, compaction state, published session events, and an index of
 every message in each session's history. The index keeps each message's id, number,
-parts and digests, never its body. Message bodies stay in the host's own store, the
+parts and digests, not its body. Message bodies stay in the host's own store, the
 OpenCode 2 server's database or Pi's session journal, and are read back from there
 when a read needs them, checked against the digest taken when the message first
-arrived. A body that no longer matches is refused, never served under the same id.
+arrived. A body that no longer matches is refused, never served under the same id. The
+one exception is a message Pi reports before its journal holds it: the runner keeps
+that body until Pi has written the same message, then drops it.
 
 `cortexkit-store` makes the store's folder and files owner-only.
 
@@ -38,7 +40,7 @@ fails when a fresh start records any chain or version the list lacks.
 |---|---|---|
 | `harness_ledger`, `harness_delivery_message`, `harness_delivery_handed`, `harness_late_results` | `thalamus-harness::ledger` | Delivery receipts and their indexes; see the [delivery receipt contract](delivery-receipt-contract.md). |
 | `harness_runner`, `runner_window`, `runner_entry_indexes`, `runner_event_lineage`, `runner_session_parts`, `runner_display_rules`, `runner_call_identity`, `runner_output_refs`, `runner_output_ref_index`, `runner_uploads`, `runner_media`, `runner_model_digest`, `runner_session_usage`, `runner_user_commands`, `runner_retention`, `harness_runner_cleanup` | The runner | Session, send and run records, the event log, the message index and the records hung off it. |
-| `runner_compaction_session`, `runner_compaction_progress`, `runner_part_numbers`, `runner_reply_view`, `runner_history_floor` | Compaction | Views, the notice outbox and Setup status, part numbers, the view each reply was produced under, the highest history version served. |
+| `runner_compaction_session`, `runner_compaction_progress`, `runner_part_numbers`, `runner_reply_view`, `runner_history_floor` | Compaction | Views, the notice outbox and whether the provider has accepted the session's Setup, part numbers, the view each reply was produced under, the highest history version served. |
 | `harness_events` | Session events | Published event bodies, kept for seven days and at most 10,000 bodies. |
 | `high_water` | `thalamus-high-water` | The store's restore marker (§4). |
 | `harness_shim` | The OpenCode 1 bridge | Still applied at start, though the module no longer starts that bridge. |
@@ -76,8 +78,8 @@ Deletions that must stay deleted when an older copy of `store.db` comes back are
 journaled outside the database, in `<store folder>/removals/journal`, before they are
 applied. Every open of the store replays the records the database has not applied
 yet, and a record of an unknown kind refuses the open rather than serving deleted
-data. Expired and deleted runner sessions are journaled this way. `restore-install`
-replays the live journal onto a restored copy before placing it.
+data. Expired runner sessions are journaled this way. `restore-install` replays the
+live journal onto a restored copy before placing it.
 
 ## 4. Restore detection
 
@@ -108,7 +110,7 @@ staged binary reports through `--migration-chains`, for every namespace in both:
 | Equal | Safe. |
 | Staged below the store | Refused: the staged build cannot open the store. |
 | Staged above the store | Refused, unless `--rollback` names a binary whose own chain reaches the staged version. |
-| Only the staged build has it | Safe, since older binaries ignore a new chain, and listed. A store holding a session whose earliest messages were pruned also needs a rollback that reports `runner_window`. |
+| Only the staged build has it | Safe, since older binaries ignore a new chain, and listed. One exception: a build without `runner_window` expects every message of a session from the first, so a store holding a session whose earliest messages were pruned needs both the staged build and the rollback to report `runner_window`. |
 | Only the store has it | Ignored by the staged build, and listed. |
 
 It also refuses a store that has applied removals while its removals journal is

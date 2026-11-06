@@ -3,7 +3,7 @@
 `ck-thalamus-harness`, the binary that runs as the `thalamus-harness` module (OpenCode 2
 sessions on one shared server) and the `thalamus-pi` module (Pi heads). Each serves
 `llm-runner/v1` for its sessions, records every delivery in the receipt ledger and
-applies Magic Context through the compaction contract.
+applies Magic Context, CortexKit's context manager, through the compaction contract.
 
 - [Architecture](../../docs/architecture.md): the modules, one turn's flow, compaction,
   storage and lifecycle.
@@ -66,7 +66,7 @@ copy, the directory has no `store.db` but the undo folder holds the old one and 
 the restored file and taken the lease, it puts those files back, says so, and
 then installs. Do not start the module until it has.
 
-A restore brings back whatever the snapshot holds, except removals: expired and
-deleted sessions are recorded in the removals journal (`removals/` beside `store.db`),
-which the command replays onto the restored copy before placing it and every start
-replays again, so they stay removed.
+A restore brings back whatever the snapshot holds, except removals: expired sessions
+are recorded in the removals journal (`removals/` beside `store.db`), which the command
+replays onto the restored copy before placing it and every start replays again, so
+they stay removed.

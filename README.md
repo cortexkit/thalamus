@@ -11,7 +11,7 @@ managing their context through the compaction contract. One binary,
 You need a stable Rust toolchain, and Node 22 for the plugin and extension tests.
 Dependencies come from crates.io through the committed `Cargo.lock`, apart from one
 Windows-only crate taken from the public `cortexkit/broca` repository at a pinned
-commit. Pass `--locked` to every Cargo command.
+commit. Pass `--locked` to every Cargo command that resolves dependencies, as CI does.
 
 ```sh
 cargo build --locked -p thalamus-harness-module   # target/debug/ck-thalamus-harness

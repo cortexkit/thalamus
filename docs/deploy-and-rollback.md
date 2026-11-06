@@ -33,8 +33,8 @@ python3 probes/rollback_floor_check.py \
   --rollback <rollback copy>
 ```
 
-- Exit `0`: safe. The staged build opens the store, and the rollback copy can open it
-  afterwards.
+- Exit `0`: safe. By the chains each binary reports, the staged build can open the
+  store, and the rollback copy can open it after the staged build has migrated it.
 - Exit `1`: refused. The report names each namespace. Do not deploy: either the staged
   build cannot open the store, or it would migrate the store past what the rollback copy
   can read.

@@ -26,8 +26,8 @@ whole conversation.
 Run the checks in [docs/structure.md](docs/structure.md#gates) before asking for review.
 `scripts/gate.sh <full sha> <subconscious checkout>` runs all of them at one commit and
 ends with `LINUX_GATE_OK <sha>` only when every step passed. CI runs
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml), where every check step runs
-even when an earlier one failed, so one red run reports each failure.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml), where each check from the lint
+step on runs even when an earlier one failed, so one red run reports each failure.
 
 ### A bug fix comes with a test that fails without it
 
@@ -42,7 +42,7 @@ every break it has ever seen.
 
 - **Fail closed, by name.** A model request the module cannot plan is refused,
   never sent with the host's own system text, tools or history. A new refusal names
-  its subject and writes nothing.
+  its subject and records nothing of the refused request.
 - **Never suppress a check.** No `#[allow]` to quiet a lint, no deleted or
   `#[ignore]`d test to make a suite green.
 - **A new store schema version is a new rollback floor.** Once a build migrates a
@@ -51,8 +51,8 @@ every break it has ever seen.
   migration.
 - **Comments explain the reason for a reader with no context.** Never reference a
   task, a chat or a review round a future reader cannot see.
-- **Pass `--locked` to every Cargo command.** CI does, so an unlocked local run
-  can pass on a dependency graph CI never builds.
+- **Pass `--locked` to every Cargo command that resolves dependencies.** CI does, so
+  an unlocked local run can pass on a dependency graph CI never builds.
 
 ## How to commit
 

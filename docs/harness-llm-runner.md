@@ -11,7 +11,8 @@ route's binding names the harness and the native session; the runner keys the se
 by its `session_ref`, computed by the contract's `session_ref` from the module id
 (`thalamus-harness` or `thalamus-pi`), the harness and the native session id, never
 the folder. A reply is the contract's `{result: reply}` envelope; a refusal is an error
-frame with the bare `{code, message, detail?}` body, and writes nothing. Any method not
+frame with the bare `{code, message, detail?}` body, and records nothing of the refused
+request. Any method not
 listed here or in the [module surface](module-surface.md#4-management-operations) is
 refused as `invalid_request`.
 
@@ -43,8 +44,8 @@ it end to end; anything else is refused when a send or plan asks for it.
 - **Folder and scope.** A new session takes its folder from the route's scope stamp
   (`workdir`). A route with no scope stamp is refused
   `invalid_params {field: "scope", problem: "scope_required"}`, and a stamp without a
-  folder `problem: "workdir_required"`. Only the owner of a plain scope may start a
-  session under it.
+  folder `problem: "workdir_required"`. Only the owner of a plain scope, one that names
+  no flow or run, may start a session under it.
 - **OpenCode 2 workers.** The first `session.send` admits the session: the runner checks
   and fetches the plan (below), creates the native session on the shared server and
   freezes the plan in the session record.
@@ -88,8 +89,10 @@ a different plan is `plan_drift`.
 
 The owner changes a session's plan with `session.refresh {plan, policy, generation}`.
 The runner fetches the new plan's items as admission does and holds them as the
-pending change; `session.refresh_policy` moves it to another rung, and
-`session.flush_prefix` applies it at the next run boundary. A change never applies
+pending change. Its policy says when it applies: `immediately`, or at the next
+`on_prefix_rebuild`, `on_history_rebuild` or `on_system_rebuild`. `session.refresh_policy`
+moves it to another of these rungs, and `session.flush_prefix` applies it at the next
+run boundary. A change never applies
 inside a run. On both hosts the plugin or extension installs the new tools and system
 text in place at the first model request of the next run, and the change takes effect
 once it confirms the install. A change it cannot install stays pending and
@@ -126,7 +129,8 @@ starting run `error` with `host_relaunch_failed`.
 the runner's index. Each entry is one host message: the runner fills the envelope
 (ordinal, message id, role, times, tool calls, the run it belongs to, its sender) and
 the body comes from the host's own store, in the served form the runner recorded a
-digest of when the message arrived. A body that no longer has that digest is refused,
+digest of when the message arrived (a Pi message its journal does not hold yet is
+served from the copy the runner keeps until it does). A body that no longer has that digest is refused,
 never served under the same id. Only finished messages are entries.
 
 Every entry of the active path is numbered when it is stored, from 1. Pages are bounded
@@ -172,9 +176,9 @@ The codes are the contract's. The ones this runner gives most often:
 | Code | When |
 |---|---|
 | `invalid_params` | A malformed or unknown member, a member the runner does not honour, or a value that differs from the one frozen at admission. `detail.field` names it. |
-| `scope_owner_mismatch` | An owner-only op from anyone but an owner, or an admission from an unattested caller. |
+| `scope_owner_mismatch` | An owner-only op from anyone but an owner, or an admission from a caller whose identity the daemon did not attest on the route. |
 | `send_id_reuse`, `send_retracted` | A `send_id` reused with another payload, or a re-send of a retracted send. |
-| `fetch_unavailable` | A plan item did not arrive in time at admission (retryable). |
+| `fetch_unavailable` | A plan item could not be fetched at admission: its provider is unknown, refused, or did not answer in time (retryable). |
 | `plan_stale`, `tool_name_collision` | The fetched tools or digests disagree with the plan, or two providers offer the same tool name. |
 | `plan_drift`, `generation_stale` | A later plan differs from the frozen one, or a plan change names an old generation. |
 | `pre_user_unavailable` | A `pre_user` hook could not answer and its item refuses on that. |
