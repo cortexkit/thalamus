@@ -2,5 +2,14 @@
   "name": "@cortexkit/thalamus-opencode2",
   "private": true,
   "type": "module",
-  "main": "./index.mjs"
+  "main": "./index.ts",
+  "devDependencies": {
+    "@opencode/plugin": "2.2.3",
+    "@types/node": "26.6.6",
+    "typescript": "7.0.2"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  }
 }

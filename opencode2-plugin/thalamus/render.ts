@@ -1,0 +1,427 @@
+// Render a model request of an OpenCode 2 session from a compaction view's render plan:
+// the provider's edits over the session, resolved by the module into what each message
+// keeps (`cortexkit-role-compaction`, the crate whose CONTRACT.md defines views).
+// The module sends the plan as data (its `neutral::plan::HostPlan`): `items` in render
+// order, `drop` (by message id, the contract parts a kept message leaves out),
+// `through` (the newest entry the plan covers) and `last_tag`.
+//
+// OpenCode hands the `context` hook the request's messages, built from the session's
+// stored rows by its own conversion (`to-llm-message.ts` in OpenCode 2.2.3). The plan
+// names rows and their contract parts, so each request message is first traced back to
+// the row it came from, and each of its content parts to the row part it renders. The
+// plan is then applied to OpenCode's own message objects: everything kept goes out as
+// OpenCode built it, apart from the number prefix and the fields a view replaces, so
+// provider signatures and cache bytes stay unchanged.
+//
+// Contract part ids (the module's `neutral::opencode2`): an assistant row's parts are
+// the position of their item in the row's `content`; a user row's are `skill:<i>`,
+// `text` and `file:<i>`; every other row's one part is `text`.
+//
+// A message the trace can't account for throws `plan_stale`: the step is refused rather
+// than sent with a number or a drop applied to the wrong part.
+import type {
+  AssistantItem,
+  AssistantRow,
+  ContentPart,
+  FileAttachment,
+  RequestMessage,
+  StoredRow,
+  TextPart,
+  ToolCallPart,
+  ToolResultPart,
+  ToolResultValue,
+  UserRow,
+} from "./host.ts";
+import type { HostPlan, PlanInsert, PlanItem, PlanPart, Ride } from "./wire.ts";
+
+// A text item of a tool result's content.
+type ToolTextContent = Extract<Extract<ToolResultValue, { type: "content" }>["value"][number], { type: "text" }>;
+
+// A failed call's result in the shape restore.ts gives rows it rebuilds below a
+// compaction marker: `{error, content}`, with no `type`.
+//
+// Known gap: OpenCode 2.2.3 builds its own failed results in another shape,
+// `{type: "error", value: {error, content}}` (to-llm-message.ts passes `{error, content}`
+// with `resultType: "error"` to `ToolResultPart.make`, whose `ToolResultValue.make` in
+// packages/ai/src/schema/messages.ts wraps it). That shape is the `type: "error"` member
+// of `ToolResultValue`, and the rendering below handles it as it always has: an output
+// replacement turns it into a text result, it takes no number prefix, and the sends
+// riding it are dropped. Handling it changes the bytes of requests heads have already
+// sent, so it waits for a new render-plan version rather than riding a type change.
+export type RestoredErrorResult = { readonly type?: undefined; readonly error: unknown; readonly content?: unknown };
+export type ResultValue = ToolResultValue | RestoredErrorResult;
+// restore.ts also marks a restored failed call's result part `resultType: "error"`.
+export type ResultPart = Omit<ToolResultPart, "result"> & { readonly result: ResultValue; readonly resultType?: "error" };
+// A content part as this plugin handles it: OpenCode's own, or a tool result restore.ts
+// rebuilt.
+export type Part = Exclude<ContentPart, ToolResultPart> | ResultPart;
+// A request message as this plugin handles it. OpenCode 2.2.3 always sends a list of
+// parts; a message whose content is one string is read as one text part.
+export type Message = Omit<RequestMessage, "content"> & { readonly content: string | readonly Part[] };
+// A message traced to the row it came from (`trace`).
+export type Traced = { message: Message; owner: string | null; ids: (string | null)[] };
+type Clean = (text: string) => string;
+
+const prefix = (tag: number) => `\u00a7${tag}\u00a7 `;
+const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
+function stale(why: string) {
+  return Object.assign(new Error(`plan_stale: ${why}`), { code: "plan_stale" });
+}
+
+const parts = (message: Message): readonly Part[] =>
+  typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content ?? [];
+
+// Which of a user row's files OpenCode leaves out as a repeat: with two or more inline
+// images that carry a mention, an image whose metadata and payload repeat an earlier
+// one's (`userAttachmentContent`).
+function repeatedFiles(files: readonly FileAttachment[]) {
+  const eligible = (file: FileAttachment) => IMAGE_MIMES.has(file.mime) && file.source?.type === "inline" && file.mention?.text;
+  const repeated = new Set<number>();
+  if (files.filter(eligible).length < 2) return repeated;
+  const seen = new Map<string, Set<string>>();
+  files.forEach((file, index) => {
+    if (!eligible(file)) return;
+    const key = JSON.stringify([file.mime, file.name ?? null, file.description ?? null, file.mention!.text]);
+    const payloads = seen.get(key) ?? new Set();
+    if (payloads.has(file.data)) repeated.add(index);
+    payloads.add(file.data);
+    seen.set(key, payloads);
+  });
+  return repeated;
+}
+
+// The contract part id of each content part of `message`, built from user row `row`.
+function userIds(row: UserRow, message: Message) {
+  const content = parts(message);
+  const ids: string[] = [];
+  let at = 0;
+  const take = (id: string, matches: (part: Part) => boolean) => {
+    if (at >= content.length || !matches(content[at])) throw stale(`user ${row.id} part ${at}`);
+    ids.push(id);
+    at++;
+  };
+  (row.skills ?? []).forEach((skill, index) => {
+    if (skill.text !== undefined) take(`skill:${index}`, (part) => part.type === "text" && part.text === skill.text);
+  });
+  if (row.text !== undefined && row.text !== "") take("text", (part) => part.type === "text" && part.text === row.text);
+  const repeated = repeatedFiles(row.files ?? []);
+  (row.files ?? []).forEach((file, index) => {
+    const id = `file:${index}`;
+    if (file.mime === "text/plain" || file.mime === "application/x-directory") {
+      take(id, (part) => part.type === "text");
+      return;
+    }
+    if (!(IMAGE_MIMES.has(file.mime) || file.mime === "application/pdf") || repeated.has(index)) return;
+    // A file with a location on disk is introduced by a line naming it.
+    if (content[at]?.type === "text" && (content[at] as TextPart).text.startsWith("Attached file: ")) take(id, () => true);
+    take(id, (part) => part.type !== "text");
+  });
+  if (at !== content.length) throw stale(`user ${row.id} has ${content.length - at} unaccounted parts`);
+  return ids;
+}
+
+// The contract part id of each content part of `message`, built from assistant row `row`:
+// the position of the row item each part renders. An empty text or reasoning item renders
+// nothing; a provider-run tool renders its call and its result from one item.
+function assistantIds(row: AssistantRow, message: Message) {
+  const items = row.content ?? [];
+  const ids: string[] = [];
+  let from = 0;
+  for (const part of parts(message)) {
+    const matches = (item: AssistantItem) => {
+      if (part.type === "text") return (item.type === "text" || item.type === "reasoning") && item.text === part.text;
+      if (part.type === "reasoning") return item.type === "reasoning" && item.text === part.text;
+      if (part.type === "tool-call" || part.type === "tool-result") return item.type === "tool" && item.id === part.id;
+      return false;
+    };
+    // A provider-run tool's result follows its call and comes from the same item.
+    const start = part.type === "tool-result" ? Math.max(0, from - 1) : from;
+    let index = start;
+    while (index < items.length && !matches(items[index])) index++;
+    if (index >= items.length) throw stale(`assistant ${row.id} part of type ${part.type}`);
+    ids.push(String(index));
+    from = index + 1;
+  }
+  return ids;
+}
+
+// An effort marker: a system message whose only item is an effort change.
+function isEffortChange(message: Message) {
+  return Array.isArray(message.content) && message.content.length === 1 && message.content[0]?.type === "effort";
+}
+
+// Trace each request message to the row it came from: `owner` is that row's id (null
+// when no row precedes it), and `ids` the contract part id of each of its parts (null
+// for a part that is no contract part).
+export function trace(messages: readonly Message[], rows: readonly StoredRow[]): Traced[] {
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const calls = new Map<string, { owner: string; id: string }>();
+  for (const row of rows) {
+    if (row.type !== "assistant") continue;
+    (row.content ?? []).forEach((item, index) => {
+      if (item.type === "tool") calls.set(item.id, { owner: row.id, id: String(index) });
+    });
+  }
+  const systemRows = rows.filter((row) => row.type === "system");
+  const at = new Map(rows.map((row, index) => [row.id, index]));
+  let systemSeen = 0;
+  let previous: string | null = null;
+  return messages.map((message, position) => {
+    const count = parts(message).length;
+    let owner: string | null;
+    let ids: (string | null)[];
+    const row = typeof message.id === "string" ? byId.get(message.id) : undefined;
+    if (row) {
+      owner = row.id;
+      if (row.type === "assistant") ids = assistantIds(row, message);
+      else if (row.type === "user") ids = userIds(row, message);
+      else if (row.type === "compaction") ids = new Array(count).fill(null);
+      else ids = new Array(count).fill("text");
+    } else if (typeof message.id === "string") {
+      // OpenCode's own compaction summary leads the request; any other unknown message is
+      // one the trace can't place.
+      if (position !== 0) throw stale(`message ${message.id} has no stored row`);
+      owner = message.id;
+      ids = new Array(count).fill(null);
+    } else if (message.role === "tool") {
+      // A tool message holds only tool results; a part without an id finds no call.
+      const found = parts(message).map((part) => calls.get((part as { id?: string }).id!));
+      if (found.some((call) => !call) || new Set(found.map((call) => call!.owner)).size !== 1) {
+        throw stale("a tool result has no stored call");
+      }
+      owner = found[0]!.owner;
+      ids = found.map((call) => call!.id);
+    } else if (message.role === "system" && isEffortChange(message)) {
+      // A model switch that changes only the effort level, within one model, is sent as
+      // an effort marker (`to-llm-message.ts` `modelSwitched`), a system message with no
+      // id. It belongs to the next model switch row after the message before it: rows
+      // between the two (agent switches, idle markers) render nothing.
+      const from = previous === null ? 0 : (at.get(previous) ?? -1) + 1;
+      const row = rows.slice(from).find((candidate) => candidate.type === "model-switched");
+      if (!row) throw stale("an effort change has no model switch row");
+      owner = row.id;
+      ids = new Array(count).fill(null);
+    } else if (message.role === "system") {
+      const row = systemRows[systemSeen++];
+      if (!row) throw stale("a system message has no stored row");
+      owner = row.id;
+      ids = new Array(count).fill("text");
+    } else {
+      // A note OpenCode adds itself, such as an effort change: it goes with the message
+      // before it.
+      owner = previous;
+      ids = new Array(count).fill(null);
+    }
+    previous = owner;
+    return { message, owner, ids };
+  });
+}
+
+// Whether `result` is a failed call's result as restore.ts rebuilds it. OpenCode's own
+// failed result (`{type: "error", value}`) is not one; see `RestoredErrorResult`.
+const isRestoredError = (result: ResultValue | undefined): result is RestoredErrorResult => "error" in (result ?? {});
+
+// A tool result with `instruction` applied: the replaced output, the kept attachments,
+// then the number prefix in front of the result text. The instruction is the tool part's
+// whole one, so a replaced input field (`input.<name>`) is applied to the call in the
+// assistant message instead, and is skipped here. OpenCode's own failed result is the
+// known gap described at `RestoredErrorResult`: a replaced output makes it a text result,
+// and it takes no prefix.
+function renderResult(part: ResultPart, instruction: PlanPart): ResultPart {
+  let result: ResultValue = part.result;
+  for (const { field, value } of instruction.replace ?? []) {
+    if (field === "output") {
+      result = isRestoredError(result) ? { ...result, error: value } : { type: "text", value };
+    } else if (field === "attachments" && result?.type === "content") {
+      const keep = new Set(value);
+      result = { ...result, value: result.value.filter((item, index) => item.type === "text" || keep.has(String(index))) };
+    } else if (field === "delivered") {
+      // Which sends still ride the result: the plan's `rides` already lists only those.
+    } else if (!field.startsWith("input.")) {
+      throw stale(`tool result field ${field}`);
+    }
+  }
+  if (instruction.prefix && instruction.tag != null) {
+    const tag = prefix(instruction.tag);
+    if (isRestoredError(result)) result = { ...result, error: tag + String(result.error ?? "") };
+    else if (result?.type === "text") result = { ...result, value: tag + result.value };
+    else if (result?.type === "content") {
+      const first = result.value.findIndex((item) => item.type === "text");
+      const value = [...result.value];
+      if (first >= 0) value[first] = { ...value[first], text: tag + (value[first] as ToolTextContent).text } as ToolTextContent;
+      else value.unshift({ type: "text", text: tag + (instruction.empty_result_label ?? "") });
+      result = { ...result, value };
+    }
+  }
+  return { ...part, result };
+}
+
+// One message with its parts' instructions applied. Parts the plan drops are left out;
+// parts that are no contract part stay as they are. Null when nothing is left.
+function renderMessage(
+  { message, ids }: Traced,
+  instructions: Map<string, PlanPart>,
+  dropped: Set<string>,
+  clean: Clean,
+): Message | null {
+  const assistant = message.role === "assistant";
+  const prefixed = new Set<string>();
+  const out: Part[] = [];
+  parts(message).forEach((part, index) => {
+    const id = ids[index];
+    if (id == null) return out.push(part);
+    if (dropped.has(id)) return;
+    const instruction = instructions.get(id);
+    if (!instruction) return out.push(part);
+    if (part.type === "tool-result") return out.push(renderResult(part, instruction));
+    let rendered: Part = part;
+    for (const { field, value } of instruction.replace ?? []) {
+      if (field === "text") rendered = { type: "text", text: value as string };
+      else if (field.startsWith("input.") && part.type === "tool-call") {
+        const call = rendered as ToolCallPart;
+        rendered = { ...call, input: { ...(call.input as Record<string, unknown>), [field.slice("input.".length)]: value } };
+      } else if (field === "output" || field === "attachments" || field === "delivered") {
+        // Applied to the call's result, which renders separately.
+      } else throw stale(`part field ${field}`);
+    }
+    if (instruction.prefix && instruction.tag != null && rendered.type === "text" && !prefixed.has(id)) {
+      prefixed.add(id);
+      rendered = { ...rendered, text: prefix(instruction.tag) + (assistant ? clean(rendered.text) : rendered.text) };
+    }
+    out.push(rendered);
+  });
+  if (out.length === 0) return null;
+  if (typeof message.content === "string" && out.length === 1 && out[0]!.type === "text") {
+    return out[0]!.text === message.content ? message : { ...message, content: out[0]!.text };
+  }
+  return { ...message, content: out };
+}
+
+function inserted(item: PlanInsert): Message {
+  return { role: item.role, content: item.texts.map((text) => ({ type: "text", text })) };
+}
+
+// A tool result with `text` after it: the text follows the result's own text, its error
+// text, or its content's last text item (a new text item when the content ends in
+// another kind, such as an image). A result of another shape can't carry it and is left
+// as it is: a JSON result, and OpenCode's own failed result (`{type: "error", value}`),
+// the known gap described at `RestoredErrorResult`. Only restore.ts's `{error, content}`
+// carries error text here.
+function appendTo(result: ResultValue, text: string): ResultValue {
+  if (result && "error" in result) return { ...result, error: String(result.error ?? "") + text };
+  if (result?.type === "text") return { ...result, value: result.value + text };
+  if (result?.type === "content") {
+    const value = [...result.value];
+    const last = value.length - 1;
+    if (last >= 0 && value[last]!.type === "text") value[last] = { ...value[last], text: (value[last] as ToolTextContent).text + text } as ToolTextContent;
+    else value.push({ type: "text", text });
+    return { ...result, value };
+  }
+  return result;
+}
+
+// Where a plan's items list a tool part: its message id and contract part id.
+const placeOf = (mid: string, part: string) => `${mid}\u0000${part}`;
+
+// The sends riding each tool part of a plan's `items`, by `placeOf`: each part's `rides`,
+// the sends the module delivered with that tool's result (llm-runner `tool_result`
+// delivery), in delivery order, exactly as the view library planned them. A ride with
+// no text to show is left out.
+function ridesOf(items: readonly PlanItem[] | undefined) {
+  const rides = new Map<string, Ride[]>();
+  for (const item of Array.isArray(items) ? items : []) {
+    if (item?.item !== "entry" || !Array.isArray(item.parts)) continue;
+    for (const part of item.parts) {
+      const listed = (Array.isArray(part?.rides) ? part.rides : []).filter((ride: Ride) => typeof ride?.text === "string");
+      if (listed.length > 0) rides.set(placeOf(item.mid, part.id), listed);
+    }
+  }
+  return rides;
+}
+
+// Whether a plan's `items` put any send after a tool result.
+export const carriesRides = (items: readonly PlanItem[] | undefined) => ridesOf(items).size > 0;
+
+// The bytes that follow a result for `rides`, in order: two newlines, then the ride's
+// text, for each one. This is the llm-runner contract's shared `rides` helper, which
+// every runner renders rides with, so every runner sends the same bytes.
+export const rideText = (rides: readonly Ride[]) => rides.map((ride) => `\n\n${ride.text}`).join("");
+
+// The request's messages with each ride's text after its tool's result. `items` are plan
+// items, from the request's compaction plan or, for a session without one, from the
+// rides-only plan the module answers, so rides reach the model only as a plan lists
+// them. A result is found by its call: the stored assistant row holding the call
+// (`rows`, OpenCode's session context) and the call's position in that row's content,
+// which is the tool part's contract id. A ride whose result this request doesn't carry
+// is left out.
+export function withRides(
+  messages: readonly Message[],
+  rows: readonly StoredRow[],
+  items: readonly PlanItem[] | undefined,
+): readonly Message[] {
+  const rides = ridesOf(items);
+  if (rides.size === 0) return messages;
+  const calls = new Map<string, string>();
+  for (const row of rows) {
+    if (row.type !== "assistant") continue;
+    (row.content ?? []).forEach((item, index) => {
+      if (item.type === "tool") calls.set(item.id, placeOf(row.id, String(index)));
+    });
+  }
+  return messages.map((message) => {
+    if (message.role !== "tool" || !Array.isArray(message.content)) return message;
+    let changed = false;
+    const content = (message.content as readonly Part[]).map((part) => {
+      if (part.type !== "tool-result") return part;
+      const listed = rides.get(calls.get(part.id)!);
+      if (listed === undefined) return part;
+      changed = true;
+      return { ...part, result: appendTo(part.result, rideText(listed)) };
+    });
+    return changed ? { ...message, content } : message;
+  });
+}
+
+// The request's messages rendered from `plan`. `rows` are the session's stored rows the
+// request was built from (OpenCode's session context), and `clean` removes from a reply
+// the `§N§` numbers the model wrote into it itself (the view library's `clean_reply`).
+// Rows up to `through` that no item names are left out; newer rows go out as OpenCode
+// built them.
+export function renderWithPlan(
+  messages: readonly Message[],
+  rows: readonly StoredRow[],
+  plan: HostPlan,
+  clean: Clean,
+): Message[] {
+  const traced = trace(messages, rows);
+  const position = new Map(rows.map((row, index) => [row.id, index]));
+  const through = plan.through == null ? -1 : position.get(plan.through);
+  if (through === undefined) throw stale(`the plan covers ${plan.through}, which isn't stored`);
+  const groups = new Map<string | null, Traced[]>();
+  for (const entry of traced) {
+    if (!groups.has(entry.owner)) groups.set(entry.owner, []);
+    groups.get(entry.owner)!.push(entry);
+  }
+  const out: Message[] = [];
+  for (const entry of groups.get(null) ?? []) out.push(entry.message);
+  for (const item of plan.items) {
+    if (item.item === "insert") {
+      out.push(inserted(item));
+      continue;
+    }
+    if (!position.has(item.mid)) throw stale(`the plan keeps ${item.mid}, which this request didn't load`);
+    const instructions = new Map(item.parts.map((part) => [part.id, part]));
+    const dropped = new Set(plan.drop?.[item.mid] ?? []);
+    for (const entry of groups.get(item.mid) ?? []) {
+      const rendered = renderMessage(entry, instructions, dropped, clean);
+      if (rendered) out.push(rendered);
+    }
+  }
+  for (const entry of traced) {
+    if (entry.owner === null) continue;
+    const at = position.get(entry.owner);
+    if (at !== undefined && at > through) out.push(entry.message);
+  }
+  return out;
+}

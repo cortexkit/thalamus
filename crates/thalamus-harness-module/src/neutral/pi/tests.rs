@@ -161,7 +161,7 @@ fn an_empty_text_block_is_not_a_part() {
 }
 
 /// The numbering vectors the extension's own numbering of new entries is also tested
-/// against (`head/numbered.mjs`), so the module and the extension number alike.
+/// against (`head/numbered.ts`), so the module and the extension number alike.
 #[test]
 fn the_shared_numbering_vectors_hold() {
     let vectors: Value = serde_json::from_str(include_str!(

@@ -7,9 +7,9 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
 import { createRenderer } from "../../pi-extension/thalamus/head/render.mjs";
-import { registerWindow, createWindow } from "../../pi-extension/thalamus/head/window.mjs";
-import { createStepCost, assertStepCost } from "../../pi-extension/thalamus/head/cost.mjs";
-import * as piHelpers from "../../pi-extension/thalamus/test/cost-helpers.mjs";
+import { registerWindow, createWindow } from "../../pi-extension/thalamus/head/window.ts";
+import { createStepCost, assertStepCost } from "../../pi-extension/thalamus/head/cost.ts";
+import * as piHelpers from "../../pi-extension/thalamus/test/cost-helpers.ts";
 import { entry, entryId, ReadOnlySessionManager, seed, writer } from "./session.mjs";
 
 const TEST = "runner::tests_pi_step_cost::pi_step_counters_do_not_depend_on_session_length";

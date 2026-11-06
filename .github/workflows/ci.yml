@@ -101,19 +101,23 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          # The host plugins' tests run their TypeScript sources directly, which needs
+          # Node's type stripping on by default; the build server runs Node 24.
+          node-version: '24'
 
-      - name: Pi bridge extension syntax and unit tests
+      - name: Pi bridge extension type check and unit tests
         if: ${{ !cancelled() }}
         run: |
-          node pi-extension/thalamus/check.mjs
           npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
-          node --test pi-extension/thalamus/test/*.test.mjs pi-extension/thalamus/shim/*.test.mjs host-shim/neutral/*.test.mjs probes/pi-step-cost/*.test.mjs
+          npm run --prefix pi-extension/thalamus typecheck
+          node --test pi-extension/thalamus/test/*.test.ts probes/pi-step-cost/*.test.mjs
 
-      - name: OpenCode 2 plugin unit tests
+      - name: OpenCode 2 plugin type check and unit tests
         if: ${{ !cancelled() }}
         run: |
-          node --test opencode2-plugin/thalamus/test/*.test.mjs
+          npm ci --ignore-scripts --no-audit --no-fund --prefix opencode2-plugin/thalamus
+          npm run --prefix opencode2-plugin/thalamus typecheck
+          node --test opencode2-plugin/thalamus/test/*.test.ts
 
       - name: Claude Code plugin unit tests
         if: ${{ !cancelled() }}

@@ -37,7 +37,7 @@ pub const SUBCOMMAND: &str = "pi-head";
 
 /// The variable a started Pi finds its launch token in. The extension reads it once and
 /// removes it, so the tools Pi runs don't inherit it, and names the token when it
-/// attaches (pi-extension/thalamus/head/bootstrap.mjs). It isn't a credential: it ties
+/// attaches (pi-extension/thalamus/head/bootstrap.ts). It isn't a credential: it ties
 /// an attach to the RPC pipe of the Pi that was started with it.
 pub const LAUNCH_ENV: &str = "THALAMUS_HEAD_LAUNCH";
 

@@ -61,7 +61,7 @@ pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
 /// The reason a tool call in a run's last allowed step is not run.
 pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";
 /// The error our plugin's gate gives a call to a tool the plan doesn't offer, so the tool
-/// never runs (`gate` in opencode2-plugin/thalamus/index.mjs).
+/// never runs (`gate` in opencode2-plugin/thalamus/index.ts).
 pub const TOOL_NOT_SELECTED: &str = "tool_not_selected";
 
 /// Whether a model request of session `reference` is the first of its run `active`,

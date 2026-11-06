@@ -1,8 +1,9 @@
 # Thalamus Pi extension
 
-Plain ESM with no build step. Every Pi head that `thalamus-pi` runs loads it: the module
+TypeScript with no build step: Pi loads the `.ts` sources as they are, and
+`npm run typecheck` checks them against Pi 1.5.0's own declarations. Every Pi head that `thalamus-pi` runs loads it: the module
 starts each head headless as
-`pi --mode rpc --session <session file> --no-extensions -e <dir>/index.mjs -e <anthropic-auth>`,
+`pi --mode rpc --session <session file> --no-extensions -e <dir>/index.ts -e <anthropic-auth>`,
 with this folder staged for the module's build as
 `<thalamus-pi data folder>/pi-extension-<first nine hex digits of the commit>/`. The
 extension attaches the head's session to the module and, from then on, makes every model
@@ -16,13 +17,13 @@ abort.
 
 ## Entry
 
-`index.mjs` chooses a path from the environment. With no module launch variables (no
+`index.ts` chooses a path from the environment. With no module launch variables (no
 `THALAMUS_BRIDGE_*`, `THALAMUS_PI_VERSION` or `THALAMUS_PI_LIFECYCLE_GENERATION`) it
 registers head mode, which is how every head runs: `thalamus-pi` refuses those variables in
 a head's configured environment.
 
-With launch variables present it takes the module-launched path instead (`launch.mjs`,
-`lifecycle.mjs`, `bridge.mjs`). There the extension reads the module's token from the
+With launch variables present it takes the module-launched path instead (`launch.ts`,
+`lifecycle.ts`, `bridge.ts`). There the extension reads the module's token from the
 descriptor named by `THALAMUS_BRIDGE_TOKEN_FD` and removes every `THALAMUS_BRIDGE_*`
 variable from the environment, admits the session with the module before any prompt, and
 aborts any model request or tool call the module has not allowed for that step. A
@@ -50,7 +51,7 @@ deliveries it cleared (`cleared`), which Pi never stored, so the deliveries afte
 
 ## Head mode
 
-At `session_start`, `head/bootstrap.mjs` checks before it attaches:
+At `session_start`, `head/bootstrap.ts` checks before it attaches:
 
 - Pi's version, read from the executing CLI's npm package metadata, resolving launcher
   symlinks first. An unknown layout, such as a bundled executable without that metadata,
@@ -81,7 +82,7 @@ emits `session_start`
 
 ### Attaching
 
-`head/connect.mjs` reads the discovery file `$THALAMUS_HEAD_DISCOVERY_FILE`, or
+`head/connect.ts` reads the discovery file `$THALAMUS_HEAD_DISCOVERY_FILE`, or
 `$XDG_RUNTIME_DIR/thalamus-pi-heads.json`, falling back to
 `~/.local/share/cortexkit/thalamus-pi-heads.json`. The module publishes it atomically as
 a regular file, mode **0600** owned by the current user on Unix, or with an owner-only
@@ -129,7 +130,7 @@ admits the session, and answers `run_control` and its initial state:
   Pi validates a call against a coerced copy of its arguments and gives the tool that
   copy (a `null` in a required string becomes `"null"`), so each plan tool's
   `prepareArguments` first checks the raw arguments against the tool's schema with
-  coercion off (`head/arguments.mjs`), using the pi-schema package the running Pi validates
+  coercion off (`head/arguments.ts`), using the pi-schema package the running Pi validates
   with. Valid arguments reach the module exactly as the model wrote them; invalid ones
   fail the call before it runs, with Pi's own wording of the failure, and so does every
   call when that package can't be loaded.
@@ -140,22 +141,25 @@ admits the session, and answers `run_control` and its initial state:
 
 | Path | Role |
 |---|---|
-| `index.mjs` | Entry: head mode without launch variables, otherwise the module-launched path. |
-| `head/` | Head mode: `bootstrap.mjs` (checks and attach), `connect.mjs` (discovery and `/pi/open`), `compose.mjs` (wiring), `window.mjs` (entries), `deliver.mjs`, `step.mjs`, `tools.mjs` with `arguments.mjs` (plan tools and their argument check), `marker.mjs` and the rest of the head's parts. |
-| `shim/` | A copy of `host-shim/neutral/`, kept identical by `scripts/sync-pi-shim.mjs`. |
-| `vendor/compaction-view/` | The compaction view library built to WebAssembly. |
-| `launch.mjs`, `lifecycle.mjs`, `bridge.mjs` | The module-launched path. |
-| `transport.mjs` | The loopback HTTP envelope and limits both paths use. |
-| `check.mjs` | Syntax check of a fixed list of the extension's files. |
+| `index.ts` | Entry: head mode without launch variables, otherwise the module-launched path. |
+| `head/` | Head mode: `bootstrap.ts` (checks and attach), `connect.ts` (discovery and `/pi/open`), `compose.ts` (wiring), `window.ts` (entries), `deliver.ts`, `step.ts`, `tools.ts` with `arguments.ts` (plan tools and their argument check), `marker.ts` and the rest of the head's parts. |
+| `shim/` | The host-neutral transport, queue, event and digest code. |
+| `vendor/compaction-view/` | The compaction view library built to WebAssembly, which stays JavaScript, with a declaration file beside its loader. |
+| `launch.ts`, `lifecycle.ts`, `bridge.ts` | The module-launched path. |
+| `transport.ts` | The loopback HTTP envelope and limits both paths use. |
+| `host.ts` | The parts of Pi's extension interface the extension uses, from Pi's published declarations. |
+| `wire.ts` | The JSON the module sends the extension and expects back, with the Rust type each shape mirrors. |
 | `test/` | `node:test` suites against fake modules and fake Pi runners (head mode's run on Pi 1.5.0, the exact-pinned development dependency), and `live.py`, a local-only test of the module-launched path with a real Pi 1.3.0, the release that path was measured on, and a fake module. |
 
 ## Verification
 
-From the repository root, with Node 22 or newer. The tests import Pi itself, an
-exact-pinned development dependency, so install it from the lockfile first:
+From the repository root, with a Node that strips types by default (22.18 or newer;
+the build server runs 24). The tests import Pi itself and the type check reads Pi's
+declarations, exact-pinned development dependencies, so install them from the lockfile
+first:
 
 ```sh
-node pi-extension/thalamus/check.mjs
 npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
-node --test pi-extension/thalamus/test/*.test.mjs pi-extension/thalamus/shim/*.test.mjs host-shim/neutral/*.test.mjs
+npm run --prefix pi-extension/thalamus typecheck
+node --test pi-extension/thalamus/test/*.test.ts
 ```

@@ -220,8 +220,8 @@ class Scratch:
         shutil.copytree(EXTENSION, self.extension, ignore=shutil.ignore_patterns("test"))
         # index.mjs imports its sibling ../mc-ui, which the module stages next to it.
         shutil.copytree(EXTENSION.parent / "mc-ui", self.root / "mc-ui", ignore=shutil.ignore_patterns("*.test.mjs"))
-        self.sabotage = self.root / "sabotage.mjs"
-        shutil.copyfile(HERE / "fixtures" / "sabotage.mjs", self.sabotage)
+        self.sabotage = self.root / "sabotage.ts"
+        shutil.copyfile(HERE / "fixtures" / "sabotage.ts", self.sabotage)
         (self.agent / "models.json").write_text(json.dumps({"providers": {"probe": {
             "baseUrl": "http://127.0.0.1:%d/v1" % provider_port, "api": "openai-completions",
             "apiKey": "probe-fake-key",
@@ -260,7 +260,7 @@ class Pi:
                 "--session-id", self.session_id, "--no-extensions"]
         if sabotage:
             argv += ["--extension", str(scratch.sabotage)]
-        argv += ["--extension", str(scratch.extension / "index.mjs"),
+        argv += ["--extension", str(scratch.extension / "index.ts"),
                  "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-mcp", "--no-approve",
                  "--offline", "--provider", "probe", "--model", "probe"]
         read_end, write_end = os.pipe()

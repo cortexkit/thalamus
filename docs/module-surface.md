@@ -123,7 +123,7 @@ removed ones (stdin closed, then SIGTERM, then SIGKILL).
 For each listed head, `thalamus-pi` runs
 
 ```
-<pi> --mode rpc --session <session file> --no-extensions -e <data>/pi-extension-<commit>/index.mjs -e <anthropic-auth>
+<pi> --mode rpc --session <session file> --no-extensions -e <data>/pi-extension-<commit>/index.ts -e <anthropic-auth>
 ```
 
 in the working directory the session file's header records. A build that names no

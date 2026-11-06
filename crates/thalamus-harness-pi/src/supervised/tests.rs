@@ -585,7 +585,7 @@ fn extension_test(name: &str) {
             "--test-reporter=tap",
             "--test-name-pattern",
             name,
-            "pi-extension/thalamus/test/lifecycle.test.mjs",
+            "pi-extension/thalamus/test/lifecycle.test.ts",
         ])
         .output()
         .expect("Node is required for managed extension tests");

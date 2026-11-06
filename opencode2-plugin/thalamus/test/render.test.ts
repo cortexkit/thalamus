@@ -1,0 +1,293 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import type { StoredRow } from "../host.ts";
+import { renderWithPlan, trace, withRides } from "../render.ts";
+import type { Message, Part, ResultValue } from "../render.ts";
+import { load } from "../vendor/compaction-view/index.mjs";
+import type { HostPlan, PlanItem, PlanPart, Ride } from "../wire.ts";
+import { fake } from "./fakes.ts";
+
+// Part `index` of `message`, for reading back what a render left there.
+const partOf = (message: Message | undefined, index: number) =>
+  (message!.content as readonly Part[])[index] as unknown as Record<string, unknown>;
+
+// Stored rows as OpenCode 2's API serves them, and the request messages OpenCode builds
+// from them (`to-llm-message.ts`): a user prompt, an assistant step with a reasoning
+// item, an empty text item, text and a tool whose result is its own message, and a
+// newer prompt the plan doesn't cover yet.
+const rows = fake<StoredRow[]>([
+  { id: "u1", type: "user", text: "Please look at the repo.", files: [] },
+  {
+    id: "a1",
+    type: "assistant",
+    content: [
+      { type: "reasoning", text: "thinking" },
+      { type: "text", text: "" },
+      { type: "text", text: "\u00a79\u00a7 Looking now." },
+      { type: "tool", id: "call_1", name: "read", state: { status: "completed", input: { path: "a" }, content: [] } },
+    ],
+  },
+  { id: "u2", type: "user", text: "Thanks.", files: [] },
+]);
+const messages = fake<Message[]>([
+  { id: "u1", role: "user", content: [{ type: "text", text: "Please look at the repo." }] },
+  {
+    id: "a1",
+    role: "assistant",
+    content: [
+      { type: "reasoning", text: "thinking", providerMetadata: { anthropic: { signature: "sig" } } },
+      { type: "text", text: "\u00a79\u00a7 Looking now." },
+      { type: "tool-call", id: "call_1", name: "read", input: { path: "a" } },
+    ],
+  },
+  { role: "tool", content: [{ type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "file a" } }] },
+  { id: "u2", role: "user", content: [{ type: "text", text: "Thanks." }] },
+]);
+const clean = (text: string) => text.replace(/^\u00a7\d+\u00a7 /, "");
+
+test("each request message is traced to its row and parts", () => {
+  const traced = trace(messages, rows);
+  assert.deepEqual(traced.map(({ owner, ids }) => [owner, ids]), [
+    ["u1", ["text"]],
+    ["a1", ["0", "2", "3"]],
+    ["a1", ["3"]],
+    ["u2", ["text"]],
+  ]);
+});
+
+test("the plan's inserts, drops, replaces and numbers are applied to OpenCode's own messages", () => {
+  const plan: HostPlan = {
+    items: [
+      { id: "head", item: "insert", role: "user", texts: ["What came before."] },
+      { item: "entry", mid: "a1", parts: [
+        { id: "0", prefix: false },
+        { id: "2", prefix: true, tag: 7 },
+        { id: "3", prefix: true, tag: 8, replace: [{ field: "output", value: "[dropped]" }] },
+      ] },
+    ],
+    drop: {},
+    through: "a1",
+    last_tag: 8,
+  };
+  const out = renderWithPlan(messages, rows, plan, clean);
+  assert.deepEqual(out.map((message) => message.id ?? message.role), ["user", "a1", "tool", "u2"]);
+  assert.deepEqual(out[0]!.content, [{ type: "text", text: "What came before." }]);
+  // The reasoning part goes out as OpenCode built it, signature and all.
+  assert.equal(partOf(out[1], 0), partOf(messages[1], 0));
+  assert.equal(partOf(out[1], 1).text, "\u00a77\u00a7 Looking now.");
+  assert.deepEqual(partOf(out[2], 0).result, { type: "text", value: "\u00a78\u00a7 [dropped]" });
+  // Newer than the plan: as OpenCode built it.
+  assert.equal(out[3], messages[3]);
+});
+
+test("a replaced input field changes the call's input and leaves its result alone", () => {
+  const plan: HostPlan = {
+    items: [{ item: "entry", mid: "a1", parts: [
+      { id: "0", prefix: false },
+      { id: "2", prefix: false },
+      { id: "3", prefix: false, replace: [{ field: "input.path", value: "[trimmed]" }] },
+    ] }],
+    drop: {},
+    through: "a1",
+    last_tag: 0,
+  };
+  const out = renderWithPlan(messages, rows, plan, clean);
+  assert.deepEqual(out.map((message) => message.id ?? message.role), ["a1", "tool", "u2"]);
+  assert.deepEqual(partOf(out[0], 2).input, { path: "[trimmed]" });
+  assert.deepEqual(partOf(out[1], 0).result, { type: "text", value: "file a" });
+});
+
+test("a dropped tool part leaves out its call and its result", () => {
+  const plan: HostPlan = {
+    items: [{ item: "entry", mid: "a1", parts: [{ id: "0", prefix: false }, { id: "2", prefix: false }] }],
+    drop: { a1: ["3"] },
+    through: "u2",
+    last_tag: 0,
+  };
+  const out = renderWithPlan(messages, rows, plan, clean);
+  assert.deepEqual(out.map((message) => message.id ?? message.role), ["a1"]);
+  assert.deepEqual((out[0]!.content as readonly Part[]).map((part) => part.type), ["reasoning", "text"]);
+});
+
+test("a plan naming a message the request didn't load is refused", () => {
+  const plan: HostPlan = { items: [{ item: "entry", mid: "gone", parts: [] }], drop: {}, through: "a1", last_tag: 0 };
+  assert.throws(() => renderWithPlan(messages, rows, plan, clean), { code: "plan_stale" });
+});
+
+test("an effort marker goes with the model switch row it comes from", () => {
+  // A model switch that changes only the effort level within one model: OpenCode stores
+  // agent and model switch rows, and sends the model switch as a system message holding
+  // one effort item, with no id.
+  const switched = fake<StoredRow[]>([
+    ...rows.slice(0, 2),
+    { id: "as1", type: "agent-switched", agent: "build" },
+    { id: "ms1", type: "model-switched", model: { providerID: "anthropic", id: "opus", variant: "high" } },
+    rows[2],
+  ]);
+  const effort = fake<Message>({ role: "system", content: [{ type: "effort", effort: "high", previous: "max" }] });
+  const request = [...messages.slice(0, 3), effort, messages[3]];
+  const traced = trace(request, switched);
+  assert.deepEqual(traced.map(({ owner }) => owner), ["u1", "a1", "a1", "ms1", "u2"]);
+  assert.deepEqual(traced[3]!.ids, [null]);
+
+  // Newer than the plan, it goes out as OpenCode built it, in its place.
+  const plan: HostPlan = {
+    items: [{ item: "entry", mid: "a1", parts: [{ id: "0", prefix: false }, { id: "2", prefix: false }, { id: "3", prefix: false }] }],
+    drop: {},
+    through: "a1",
+    last_tag: 0,
+  };
+  const out = renderWithPlan(request, switched, plan, clean);
+  assert.deepEqual(out.map((message) => message.id ?? message.role), ["a1", "tool", "system", "u2"]);
+  assert.equal(out[2], effort);
+
+  // Without a model switch row to come from, it is refused.
+  assert.throws(() => trace(request, rows), { code: "plan_stale" });
+});
+
+test("a request part no row accounts for is refused", () => {
+  const changed = structuredClone(messages);
+  partOf(changed[1], 1).text = "something OpenCode never stored";
+  assert.throws(() => trace(changed, rows), { code: "plan_stale" });
+});
+
+test("a ride's text follows its call's result, and only that call's", () => {
+  const rows = fake<StoredRow[]>([
+    { id: "msg_u", type: "user", text: "go" },
+    { id: "msg_a", type: "assistant", finish: "tool-calls", content: [
+      { type: "tool", id: "call_1" }, { type: "tool", id: "call_2" }, { type: "tool", id: "call_3" },
+    ] },
+  ]);
+  const messages = fake<Message[]>([
+    { role: "user", content: "go" },
+    { role: "assistant", content: [{ type: "tool-call", id: "call_1" }, { type: "tool-call", id: "call_2" }, { type: "tool-call", id: "call_3" }] },
+    { role: "tool", content: [
+      { type: "tool-result", id: "call_1", result: { type: "text", value: "one" } },
+      { type: "tool-result", id: "call_2", result: { type: "content", value: [{ type: "text", text: "two" }] } },
+      { type: "tool-result", id: "call_3", result: { type: "error-text", error: "three" } },
+    ] },
+  ]);
+  const ride = (index: number, text: string): Ride => ({ index, sender: "notifier", text, text_bytes: text.length });
+  const items: PlanItem[] = [
+    { item: "entry", ordinal: 2, mid: "msg_a", parts: [
+      { id: "0", prefix: false, rides: [ride(0, "first"), ride(1, "second")] },
+      { id: "1", prefix: false, rides: [ride(0, "note")] },
+      { id: "2", prefix: false, rides: [ride(0, "after error")] },
+    ] },
+    { item: "entry", ordinal: 9, mid: "msg_gone", parts: [{ id: "0", prefix: false, rides: [ride(0, "not in this request")] }] },
+  ];
+  const out = withRides(messages, rows, items);
+  const results = (out[2]!.content as readonly Part[]).map((part) => (part as { result?: unknown }).result);
+  assert.deepEqual(results[0], { type: "text", value: "one\n\nfirst\n\nsecond" });
+  assert.deepEqual(results[1], { type: "content", value: [{ type: "text", text: "two\n\nnote" }] });
+  assert.deepEqual(results[2], { type: "error-text", error: "three\n\nafter error" });
+  assert.equal(out[0], messages[0], "messages without a ride are the same objects");
+  assert.equal(out[1], messages[1]);
+  assert.equal(JSON.stringify(out).includes("not in this request"), false);
+  assert.deepEqual(withRides(messages, rows, []), messages);
+});
+
+test("a planned request carries exactly the rides its plan lists, and a view may name delivered", () => {
+  const ride: Ride = { index: 0, sender: "notifier", send_id: "s", forms: ["tool_result"], text: "reminder", text_bytes: 8 };
+  const plan = (part: Partial<PlanPart>): HostPlan => ({ items: [{ item: "entry", mid: "a1", parts: [{ id: "0", prefix: false }, { id: "2", prefix: false }, { id: "3", prefix: false, ...part }] }],
+    drop: {}, through: "a1", last_tag: 0 });
+  const render = (planned: HostPlan) => partOf(withRides(renderWithPlan(messages, rows, planned, clean), rows, planned.items)[1], 0).result;
+  assert.deepEqual(render(plan({ rides: [ride] })), { type: "text", value: "file a\n\nreminder" });
+  // A view that replaces the result keeps its rides only where its plan still lists them.
+  assert.deepEqual(render(plan({ replace: [{ field: "output", value: "[dropped]" }] })), { type: "text", value: "[dropped]" });
+  assert.deepEqual(render(plan({ replace: [{ field: "output", value: "[dropped]" }], rides: [ride] })),
+    { type: "text", value: "[dropped]\n\nreminder" });
+  // A view that names the delivered list renders, where OpenCode 2 used to refuse it.
+  assert.deepEqual(render(plan({ replace: [{ field: "delivered", value: [] }] })), { type: "text", value: "file a" });
+});
+
+
+// The module builds each case's plan over OpenCode 2 rows and records the texts the
+// view library itself renders for it, each tool result followed by the sends that ride
+// it (neutral::plan::tests::the_render_vectors_are_what_the_library_renders).
+type RenderVectors = {
+  cases: {
+    name: string;
+    messages: Message[];
+    rows: StoredRow[];
+    plan: HostPlan;
+    expected: unknown;
+    version: number;
+    entries: unknown;
+    edits: unknown;
+  }[];
+};
+type RideVectors = {
+  strings: { name: string; output: string; rides: string[]; expected: string }[];
+  content: { name: string; input: ContentValue[]; rides: string[]; expected: ContentValue[] }[];
+};
+// A vector's content item: a text, or anything else standing for a file.
+type ContentValue = { text?: unknown };
+const renderVectors = JSON.parse(readFileSync(new URL("./vectors/render-plan-opencode2.json", import.meta.url), "utf8")) as RenderVectors;
+// The llm-runner contract's own ride vectors, with the bytes its shared `rides` helper
+// gives for each, recorded by the same module test.
+const rideVectors = JSON.parse(readFileSync(new URL("../../../crates/thalamus-harness-module/src/neutral/vectors/rides.json", import.meta.url), "utf8")) as RideVectors;
+
+const resultText = (result: ResultValue | undefined) => {
+  if (result?.type === "text") return result.value;
+  if (result && "error" in result) return String(result.error);
+  const items = (result as { value?: readonly { type: string; text?: string }[] } | undefined)?.value ?? [];
+  return items.filter((item) => item.type === "text").map((item) => item.text).join("\n");
+};
+
+// The texts the model sees, one list per row as the library counts them: a tool call's
+// result text sits with the message holding the call, at the call's place.
+function textsBySource(messages: readonly Message[]) {
+  const results = new Map(messages.filter((m) => m.role === "tool")
+    .flatMap((m) => (m.content as readonly Part[]).map((part) => { const result = part as { id: string; result: ResultValue }; return [result.id, result.result] as const; })));
+  return messages.filter((message) => message.role !== "tool").map((message) => ({
+    source: message.id,
+    texts: (typeof message.content === "string" ? [{ type: "text", text: message.content } as Part] : message.content).flatMap((part) => {
+      if (part.type === "text") return part.text === "" ? [] : [part.text];
+      if (part.type === "tool-call" && results.has(part.id)) return [resultText(results.get(part.id))];
+      return [];
+    }),
+  }));
+}
+
+test("the plan and its rides render what the library renders", async () => {
+  const library = await load();
+  const cleaned = (text: string) => {
+    const answer = library.call("clean_reply", { text }) as { ok?: { text: string } };
+    assert.ok(answer.ok, JSON.stringify(answer));
+    return answer.ok.text;
+  };
+  assert.ok(renderVectors.cases.length > 0);
+  for (const vector of renderVectors.cases) {
+    const rendered = renderWithPlan(vector.messages, vector.rows, vector.plan, cleaned);
+    const sent = withRides(rendered, vector.rows, vector.plan.items);
+    assert.deepEqual(textsBySource(sent), vector.expected, vector.name);
+    // The WebAssembly build plans the same parts and rides at the same plan version.
+    const planned = library.call("plan_at", { version: vector.version, entries: vector.entries, edits: vector.edits }) as { ok?: { items: unknown } };
+    assert.ok(planned.ok, JSON.stringify(planned));
+    assert.deepEqual(planned.ok.items, vector.plan.items, vector.name);
+  }
+});
+
+test("rides land where the shared helper puts them, on the helper's own vectors", () => {
+  const rows = fake<StoredRow[]>([{ id: "a", type: "assistant", content: [{ type: "tool", id: "call" }] }]);
+  // The tool part at position 0 of `a` carries the case's rides.
+  const listed = (texts: string[]): PlanItem[] => [{ item: "entry", ordinal: 1, mid: "a", parts: [{ id: "0", prefix: false,
+    rides: texts.map((text, index) => ({ index, sender: "notifier", send_id: `send-${index}`, forms: ["tool_result"], text, text_bytes: text.length })) }] }];
+  const carried = (result: unknown, texts: string[]) =>
+    partOf(withRides(fake<Message[]>([{ role: "tool", content: [{ type: "tool-result", id: "call", result }] }]), rows, listed(texts))[0], 0).result;
+  for (const vector of rideVectors.strings) {
+    // A result's text and a failed call's error text are each one text item.
+    assert.deepEqual(carried({ type: "text", value: vector.output }, vector.rides), { type: "text", value: vector.expected }, vector.name);
+    assert.deepEqual(carried({ type: "error-text", error: vector.output }, vector.rides), { type: "error-text", error: vector.expected }, vector.name);
+  }
+  // A vector's other items stand for files, which OpenCode carries as items of their own.
+  const item = (value: ContentValue) => (typeof value.text === "string" ? { type: "text", text: value.text }
+    : { type: "media", data: JSON.stringify(value), mediaType: "image/png" });
+  assert.ok(rideVectors.content.length > 0 && rideVectors.strings.length > 0);
+  for (const vector of rideVectors.content) {
+    assert.deepEqual(carried({ type: "content", value: vector.input.map(item) }, vector.rides),
+      { type: "content", value: vector.expected.map(item) }, vector.name);
+  }
+});

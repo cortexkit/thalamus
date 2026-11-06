@@ -578,7 +578,7 @@ async fn start_with_policy(
 pub const HEAD_FIXED_ENV: &[&str] = &["PATH", "HOME", "PI_CODING_AGENT_DIR"];
 /// Prefixes [`HeadLaunch::env`] may not use. The Thalamus extension reads a variable with
 /// either prefix as a launch descriptor and takes its module-launched path instead of
-/// attaching as a head (`pi-extension/thalamus/index.mjs`).
+/// attaching as a head (`pi-extension/thalamus/index.ts`).
 pub const HEAD_REFUSED_ENV_PREFIXES: &[&str] = &["THALAMUS_BRIDGE_", "THALAMUS_PI_"];
 
 /// A person's own Pi session, run without a terminal as a long-lived head.

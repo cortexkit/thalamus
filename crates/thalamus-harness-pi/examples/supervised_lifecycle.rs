@@ -9,7 +9,7 @@ use thalamus_harness_pi::{
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() != 5 {
-        return Err("usage: supervised_lifecycle <pi-cli.js> <node-binary> <staged-index.mjs> <project-root> <private-state-root>".into());
+        return Err("usage: supervised_lifecycle <pi-cli.js> <node-binary> <staged-index.ts> <project-root> <private-state-root>".into());
     }
     let state = PathBuf::from(&args[4]);
     let config = HostConfig {
