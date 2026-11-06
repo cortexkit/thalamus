@@ -133,6 +133,25 @@ pub const HOST_START_EXTENSION: &str = "harness.host_start";
 /// most adoptions still answer with the whole history; a head moved in with tens of
 /// thousands of messages takes minutes to take in, and core gives a head call 120 s.
 const ADOPT_CATCH_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The `session.head` member that says the runner is still taking in history its host
+/// already held: [`HISTORY_INTAKE_RUNNING`] while a moved head's first history intake runs
+/// ([`Runner::intake_running`]), absent otherwise. While it is present, the head's
+/// `last_ordinal` is not final: reads serve a prefix of the history that only grows, under
+/// an unchanged `history_version`, and a send is accepted at once but its run starts only
+/// once the whole history is stored. Proposed for llm-runner 0.8.15; every use goes
+/// through this constant.
+pub(crate) const HISTORY_INTAKE_MEMBER: &str = "history_intake";
+/// [`HISTORY_INTAKE_MEMBER`]'s only value.
+pub(crate) const HISTORY_INTAKE_RUNNING: &str = "running";
+/// The describe group that promises [`HISTORY_INTAKE_MEMBER`]'s meaning, llm-runner
+/// 0.8.15's `history_intake`. The pinned contract crate (0.8.13) doesn't know it yet, and a
+/// describe naming a group it doesn't know may fail its check, so it is declared only once
+/// [`DECLARE_HISTORY_INTAKE`] is on; then this constant gives way to the crate's.
+const HISTORY_INTAKE_GROUP: &str = "history_intake";
+/// Whether OpenCode 2's `role.describe` declares [`HISTORY_INTAKE_GROUP`]. Off until the
+/// contract crate that defines the group is pinned. The head member is served either way:
+/// readers ignore a reply member they don't know.
+const DECLARE_HISTORY_INTAKE: bool = false;
 
 use cortexkit_role_llm_runner::run::interrupt_reasons::{
     HOST_EXITED, RUNNER_CRASH, RUNNER_SHUTDOWN,
@@ -600,7 +619,14 @@ fn describe_opencode2_contract() -> cortexkit_role_llm_runner::describe::RoleDes
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(GROUPS_OPENCODE2.iter().map(|g| (*g).to_owned()).collect())
+    .with_capabilities(
+        GROUPS_OPENCODE2
+            .iter()
+            .copied()
+            .chain(DECLARE_HISTORY_INTAKE.then_some(HISTORY_INTAKE_GROUP))
+            .map(str::to_owned)
+            .collect(),
+    )
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(
@@ -1300,6 +1326,8 @@ pub struct Runner {
     /// A model step the host refused before sending it, by session: the run it belonged
     /// to ends with that refusal once the host goes idle without an answer.
     step_refusals: Mutex<BTreeMap<String, StepRefusal>>,
+    /// Each moved head whose first history intake is running, by session ([`Intake`]).
+    intakes: Mutex<BTreeMap<String, Intake>>,
     live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
     /// Each session's plan tool calls handed out since its newest stored reply.
     dispatched_calls: dispatched_calls::DispatchedCalls,
@@ -1311,6 +1339,18 @@ pub struct Runner {
     /// that check a path doesn't read it.
     #[cfg(test)]
     pub(crate) transcript_reads: std::sync::atomic::AtomicU64,
+}
+
+/// A moved head's first history intake: the first report of its host's changes after its
+/// first adoption, which takes in the whole history the head was moved in with (tens of
+/// thousands of messages take minutes). While it runs, the operations core makes on a
+/// head it just adopted answer from what is already stored instead of waiting for the rest
+/// (core gives each call 120 s): reads, and sends, whose runs start once it ends. Kept in
+/// memory: a runner restarted meanwhile takes the rest in as ordinary catch-up.
+#[derive(Default)]
+struct Intake {
+    /// A compaction notice came due meanwhile and was held: the intake's end sends one.
+    notice_held: bool,
 }
 
 /// A model step the host refused before sending it.
@@ -1569,6 +1609,7 @@ impl Runner {
             model_inputs: Mutex::new(BTreeMap::new()),
             model_limits: Mutex::new(BTreeMap::new()),
             step_refusals: Mutex::new(BTreeMap::new()),
+            intakes: Mutex::new(BTreeMap::new()),
             resync_windows: Mutex::new(BTreeMap::new()),
             wake,
             clock,
@@ -1665,20 +1706,135 @@ impl Runner {
         }
     }
 
-    /// [`Self::catch_up`], waited for until `wait` at most. The report runs as a task of
-    /// its own, so one that outlasts the wait still finishes in the background and the
-    /// history it brings in arrives whole and in order. An operation that waits for the
-    /// host's report meanwhile sees that history too: OpenCode 2's driver runs one pass
-    /// over a session at a time, so the operation's own pass starts once this one ends.
-    async fn catch_up_until(&self, session_ref: &str, wait: tokio::time::Instant) {
+    /// Adopt's report of the host's changes ([`Self::catch_up`]), waited for until `wait` at
+    /// most. The report runs as a task of its own, so one that outlasts the wait still
+    /// finishes in the background and the history it brings in arrives whole and in order.
+    ///
+    /// The first adoption of a head `harness.host_start` started makes that report the
+    /// head's first history intake ([`Intake`]): its host holds the history the head was
+    /// moved in with, none of which the runner stores yet. The intake is registered before
+    /// the report starts, so no operation can miss it, and ends once the report has
+    /// returned, so every message it brought in is stored by then. An adoption while it
+    /// runs starts no second report and answers with what is stored.
+    async fn adopt_catch_up(&self, session_ref: &str, wait: tokio::time::Instant) {
+        if self.intake_running(session_ref) {
+            return;
+        }
         let Some(runner) = self.self_ref.upgrade() else {
             return;
         };
+        let first = matches!(
+            self.session(session_ref),
+            Ok(Some(record)) if record.awaiting_adopt && record.host.is_some()
+        );
+        if first && !self.begin_intake(session_ref) {
+            return;
+        }
         let reference = session_ref.to_owned();
-        let report = tokio::spawn(async move { runner.catch_up(&reference).await });
+        let report = tokio::spawn(async move {
+            if first {
+                // On a task of its own, so a report that panics still ends the intake:
+                // a send accepted meanwhile waits for that end before its run starts.
+                let report = tokio::spawn({
+                    let (runner, reference) = (runner.clone(), reference.clone());
+                    async move { runner.catch_up(&reference).await }
+                });
+                if let Err(error) = report.await {
+                    tracing::warn!(target: "runner", session = %reference, %error,
+                        "the host's first report of a moved head's history failed");
+                }
+                runner.end_intake(&reference).await;
+            } else {
+                runner.catch_up(&reference).await;
+            }
+        });
         if tokio::time::timeout_at(wait, report).await.is_err() {
             tracing::info!(target: "runner", session = %session_ref,
                 "the host's report of its changes is still running; it goes on in the background");
+        }
+    }
+
+    /// Whether `session_ref`'s first history intake is running ([`Intake`]).
+    pub(crate) fn intake_running(&self, session_ref: &str) -> bool {
+        self.intakes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(session_ref)
+    }
+
+    /// Record that `session_ref`'s first history intake starts, unless one already runs.
+    fn begin_intake(&self, session_ref: &str) -> bool {
+        let mut intakes = self.intakes.lock().unwrap_or_else(|p| p.into_inner());
+        if intakes.contains_key(session_ref) {
+            return false;
+        }
+        intakes.insert(session_ref.to_owned(), Intake::default());
+        tracing::info!(target: "runner", session = %session_ref,
+            "a moved head's first history intake started; reads and sends answer meanwhile");
+        true
+    }
+
+    /// The first history intake of `session_ref` is over: its host's report returned, so
+    /// what it took in is stored. A send held meanwhile goes to the host now, its run
+    /// starting after the whole history, and a compaction notice held meanwhile goes as
+    /// one notice covering all of it.
+    async fn end_intake(self: &Arc<Self>, session_ref: &str) {
+        let Some(intake) = self
+            .intakes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref)
+        else {
+            return;
+        };
+        tracing::info!(target: "runner", session = %session_ref,
+            "a moved head's first history intake ended");
+        // Observation hands over every send accepted but not yet given to the host.
+        self.observe(session_ref).await;
+        if intake.notice_held {
+            self.compaction_wrote(session_ref);
+        }
+    }
+
+    /// Whether a compaction notice for `session_ref` waits for the end of its first history
+    /// intake, which this records. A provider told of a partial history would read it
+    /// back while the rest is still coming in, and Magic Context gives each of those
+    /// reads 30 s; the intake's end sends the one notice instead.
+    pub(crate) fn hold_notice_for_intake(&self, session_ref: &str) -> bool {
+        match self
+            .intakes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(session_ref)
+        {
+            Some(intake) => {
+                intake.notice_held = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `method` answers without waiting for the host's report while the session's
+    /// first history intake runs: the reads core makes on a head it just adopted, served
+    /// from what is stored, and a send, whose run starts once the intake ends. A plan
+    /// change answers too where the host takes it in place at the next run's start, as
+    /// nothing applies before. A compaction provider's reads still wait: a view over part
+    /// of the history would be wrong.
+    fn answers_during_intake(&self, binding: &Binding, method: &str) -> bool {
+        match method {
+            ops::SESSION_HEAD
+            | ops::SESSION_READ
+            | ops::SESSION_HISTORY
+            | ops::SESSION_SEND_STATUS
+            | ops::SEND_STATUS
+            | ops::RUN_STATUS => !self.reads_as_provider(binding, method),
+            ops::SESSION_SEND => true,
+            ops::SESSION_REFRESH => binding.session_ref().is_ok_and(|reference| {
+                matches!(self.session(&reference), Ok(Some(record))
+                    if self.host_for(&record).is_ok_and(|host| host.reinstalls_in_place()))
+            }),
+            _ => false,
         }
     }
 
@@ -1817,11 +1973,19 @@ impl Runner {
             // first report can take minutes, longer than the owner waits for an answer.
             // So adopt waits for it only briefly and answers with what is committed then
             // (the contract's `last_ordinal` is the newest ordinal committed when the
-            // session was adopted). Every other operation still waits for the report.
+            // session was adopted).
             let wait = deadline.min(tokio::time::Instant::now() + ADOPT_CATCH_UP_WAIT);
-            self.catch_up_until(&binding.session_ref()?, wait).await;
+            self.adopt_catch_up(&binding.session_ref()?, wait).await;
         } else if method != ops::ROLE_DESCRIBE {
-            self.catch_up(&binding.session_ref()?).await;
+            let reference = binding.session_ref()?;
+            // While a moved head's first history intake runs, the operations core makes
+            // right after adopting it answer from what is stored: waiting for the host's
+            // report would wait for the whole intake. Every other operation, and every
+            // operation on any other session, waits for the report as before, so a
+            // message a person undid is never served.
+            if !(self.answers_during_intake(binding, method) && self.intake_running(&reference)) {
+                self.catch_up(&reference).await;
+            }
         }
         if matches!(method, ops::SESSION_SEND | ops::SESSION_USER_COMMAND) {
             let reference = binding.session_ref()?;

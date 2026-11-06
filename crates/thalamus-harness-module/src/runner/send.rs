@@ -1861,11 +1861,17 @@ impl Runner {
                         })
                 }))
             })?;
-        let starts_now = send.ordered.is_none() && !blocked && !queued_steers;
+        let would_start = send.ordered.is_none() && !blocked && !queued_steers;
+        // While a moved head's first history intake runs, a send that would start a run is
+        // accepted and held: the intake's end hands it to the host (`Runner::end_intake`),
+        // so its prompt lands after the whole history, and its run's first model step
+        // doesn't wait behind the intake (OpenCode 2's plugin gives a step 30 s). A send
+        // joining the running run goes at once, as always.
+        let starts_now = would_start && (joins || !self.intake_running(session_ref));
         // A run started under the caller's routing decision checks it with routing
         // before its prompt reaches the host; a refused decision ends the run there.
         let decision_refused = match route_decision_id.as_deref() {
-            Some(decision) if starts_now && !joins => {
+            Some(decision) if would_start && !joins => {
                 self.route_decision_refused(session_ref, guard, &session, &run_id, decision)
                     .await?
             }

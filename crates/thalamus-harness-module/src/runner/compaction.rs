@@ -653,6 +653,13 @@ impl Runner {
     /// lose it either. A provider that doesn't answer isn't called again this way: what
     /// it missed goes with the session's next notice.
     pub(crate) fn compaction_wrote(self: &Arc<Self>, session_ref: &str) {
+        // A moved head's provider hears nothing while its first history intake runs: a
+        // provider told of part of it would read the session back, and Magic Context gives
+        // each read 30 s, which a read behind a minutes-long intake outlasts. The notice
+        // stays owed, and the intake's end sends one covering all of it.
+        if self.hold_notice_for_intake(session_ref) {
+            return;
+        }
         let Some(compaction) = self.compaction() else {
             return;
         };

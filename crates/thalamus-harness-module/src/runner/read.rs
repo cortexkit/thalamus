@@ -1741,6 +1741,10 @@ impl Runner {
             cortexkit_role_llm_runner::read::HeadInput::new("unknown")
         };
         let session = current;
+        // Checked before the history's extent is read: an intake ends only once it has
+        // stored everything it took in, so when none runs here, the extent read next is
+        // the whole history.
+        let intake = self.intake_running(&session_ref);
         let catalog = self
             .store
             .read(&session_ref, |tx| tx.entry_catalog(&session.lineage))?;
@@ -1837,7 +1841,13 @@ impl Runner {
         if let Some(sender) = head_sender(binding, &session, &declared) {
             meta = meta.with_sender(sender);
         }
-        Ok(serde_json::to_value(meta).expect("head is JSON"))
+        let mut head = serde_json::to_value(meta).expect("head is JSON");
+        // While a moved head's first history intake runs, `last_ordinal` names only what is
+        // stored so far.
+        if intake {
+            head[super::HISTORY_INTAKE_MEMBER] = json!(super::HISTORY_INTAKE_RUNNING);
+        }
+        Ok(head)
     }
 
     /// The model the session's next turn uses (`session.head.model`). On a harness with

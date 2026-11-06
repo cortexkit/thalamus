@@ -1126,10 +1126,15 @@ impl Runner {
         // A newly landed owner input can open the run those sends must join.
         sends.sort_by_key(|send| send.delivery.is_empty());
         let mut runs: Vec<RunRecord> = self.store.read(session_ref, |tx| tx.live_runs())?;
+        // While a moved head's first history intake runs, no run starts: a send that would
+        // start one waits, accepted, for the intake's end, which observes the session again
+        // (`Runner::end_intake`). Only a send joining the run already going goes now.
+        let intake = self.intake_running(session_ref);
         // A queued ordered send cannot start a run. Reserve the next owner's
         // pending run so its steers can be staged before that input starts the
         // host, rather than racing the first model request's transform.
-        let starting = (state == host::HostState::Idle
+        let starting = (!intake
+            && state == host::HostState::Idle
             && !runs.iter().any(|run| run.state == "active"))
         .then(|| {
             sends.iter().find_map(|send| {
@@ -1315,6 +1320,9 @@ impl Runner {
                     // Held for the model step that sends the tool result, which lands
                     // it (`tool_result_step`); a step without one leaves it here, and
                     // the next boundary falls through to the list's next mode.
+                    continue;
+                }
+                if intake && mode != cortexkit_role_llm_runner::delivery_order::Mode::Steer {
                     continue;
                 }
                 let active = runs.iter_mut().rev().find(|r| {
@@ -1535,7 +1543,16 @@ impl Runner {
                 Some(receipt) => receipt,
                 None => {
                     // Accepted but never handed over: the runner died between its record
-                    // and the handoff. Hand it over now.
+                    // and the handoff, or held it while the session's first history
+                    // intake ran. Hand it over now, unless that intake still runs and it
+                    // would start a run.
+                    if intake
+                        && runs
+                            .iter()
+                            .any(|run| run.run_id == send.run_id && run.send_id == send.send_id)
+                    {
+                        continue;
+                    }
                     if let Some(request) = send
                         .prompt
                         .as_deref()
