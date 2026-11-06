@@ -861,7 +861,6 @@ impl Opencode2Host {
         self.ledger.clone()
     }
 
-    /// Set where the plugin reaches the module. The server is started only after this.
     /// Bring session `native`'s finished messages into the runner now: a caller that
     /// counts on the stored transcript (a run's completed steps) asks first. Nothing to do
     /// before the driver starts.
@@ -882,6 +881,7 @@ impl Opencode2Host {
             })?
     }
 
+    /// Set where the plugin reaches the module. The server is started only after this.
     pub fn set_link(&self, link: PluginLink) {
         let _ = self.link.set(link);
     }
