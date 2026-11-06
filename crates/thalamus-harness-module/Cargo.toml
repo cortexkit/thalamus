@@ -70,6 +70,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true, features = ["compress"] }
 hyper-rustls = { workspace = true }
+# The Claude Code gateway sends each request with a Claude subscription read from the
+# vault: the vault client reads the token, and the shared Anthropic policy names the
+# headers and betas an OAuth request carries and tells an exhausted account from a
+# throttle, as the auth plugins of the other hosts do.
+cortexkit-anthropic-policy = { workspace = true }
+cortexkit-claustrum-client = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 # Validates structured output (llm-runner §9.4) with JSON Schema draft 2020-12. No
