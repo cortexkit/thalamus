@@ -9,9 +9,10 @@ extension attaches the head's session to the module and, from then on, makes eve
 request carry only what the module plans for it. A head attaches only from Pi 1.3.0,
 1.4.0 or 1.5.0.
 
-On Pi, a handler that throws in `context` or `before_provider_request` does **not** stop
-the provider request; only `ctx.abort()` does. So every gate below turns every failure,
-its own exceptions included, into an abort.
+On Pi, as measured on Pi 1.3.0 (`test/live.py`), a handler that throws in `context` or
+`before_provider_request` does **not** stop the provider request; only `ctx.abort()`
+does. So every gate below turns every failure, its own exceptions included, into an
+abort.
 
 ## Entry
 
@@ -26,16 +27,15 @@ descriptor named by `THALAMUS_BRIDGE_TOKEN_FD` and removes every `THALAMUS_BRIDG
 variable from the environment, admits the session with the module before any prompt, and
 aborts any model request or tool call the module has not allowed for that step. A
 malformed launch descriptor keeps that path, failing closed; it never falls back to head
-mode. Head mode leaves that path as it was. The module no longer starts Pi with launch
-variables.
+mode. The module no longer starts Pi with launch variables.
 
 ## Head mode
 
 At `session_start`, `head/bootstrap.mjs` checks before it attaches:
 
-- Pi's version, read from the executing CLI's npm package metadata (Pi exposes no
-  version getter), resolving launcher symlinks first. An unknown layout, such as a bundled
-  executable without that metadata, is left unmanaged rather than guessed;
+- Pi's version, read from the executing CLI's npm package metadata, resolving launcher
+  symlinks first. An unknown layout, such as a bundled executable without that metadata,
+  is left unmanaged rather than guessed;
 - Pi's effective settings: `compaction.enabled` must be `false` and `cacheWarming` must be
   `"off"`;
 - that standalone Magic Context is absent: its `ctx_reduce`, `ctx_expand`, `ctx_search`,
@@ -65,7 +65,7 @@ emits `session_start`
 `$XDG_RUNTIME_DIR/thalamus-pi-heads.json`, falling back to
 `~/.local/share/cortexkit/thalamus-pi-heads.json`. The module publishes it atomically as
 a regular file, mode **0600** owned by the current user on Unix, or with an owner-only
-DACL on Windows:
+access-control list (DACL) on Windows:
 
 ```json
 {"version":1,"origin":"http://127.0.0.1:12345","token":"opaque-per-boot-token"}
@@ -77,8 +77,8 @@ redirects, oversized replies and waits over five seconds are refused.
 
 `POST /pi/open` carries the token as a bearer, a protocol-4 envelope (`protocol_version`,
 `request_id`, `session_id`) and `session_file`, `cwd`, `pi_version`, `model` (Pi's
-provider, id and API, with its context window and output limit when Pi reports them) and
-Pi's loop state. The module asks core for the head's plan, admits the session, and
+provider, id and API, with its context window and output limit; the module refuses an
+open without both) and Pi's loop state. The module asks core for the head's plan, admits the session, and
 answers its initial state:
 
 - the session's window as the runner keeps it (built by `window_state` in
@@ -98,9 +98,12 @@ answers its initial state:
   their ids, numbers and digests; Pi stays the only writer of its journal.
 - **Deliveries.** The extension watches the module for deliveries, claims each one
   (`/pi/push/claim`), gives it to Pi and reports where Pi stored it (`/pi/push/landed`).
-- **Model requests.** Before each request, the `context` hook asks the module for the
+- **Model requests.** Before a request, the `context` hook asks the module for the
   request's plan (`POST /pi/step`), which runs the session's compaction and answers the
-  render plan. The request is rendered from Pi's own journal under that plan, or refused.
+  render plan. The request is rendered from Pi's own journal under that plan, and a
+  failure aborts it. An answer with no plan and nothing to add leaves Pi's request as Pi
+  built it, and once the module answers that it need not be asked on every request
+  (`per_request: false`), the extension stops asking for that session.
 - **Tools.** The plan's tools are registered with `pi.registerTool` and made the active
   set, so Pi's built-in tools are off. A call runs in the module (`/pi/tools/execute`).
 - **Compaction markers.** When the module asks for a marker, the extension writes it as
@@ -114,8 +117,9 @@ answers its initial state:
 | `head/` | Head mode: `bootstrap.mjs` (checks and attach), `connect.mjs` (discovery and `/pi/open`), `compose.mjs` (wiring), `window.mjs` (entries), `deliver.mjs`, `step.mjs`, `tools.mjs`, `marker.mjs` and the rest of the head's parts. |
 | `shim/` | A copy of `host-shim/neutral/`, kept identical by `scripts/sync-pi-shim.mjs`. |
 | `vendor/compaction-view/` | The compaction view library built to WebAssembly. |
-| `launch.mjs`, `lifecycle.mjs`, `bridge.mjs`, `transport.mjs` | The module-launched path. |
-| `check.mjs` | Syntax check of the extension's files. |
+| `launch.mjs`, `lifecycle.mjs`, `bridge.mjs` | The module-launched path. |
+| `transport.mjs` | The loopback HTTP envelope and limits both paths use. |
+| `check.mjs` | Syntax check of a fixed list of the extension's files. |
 | `test/` | `node:test` suites against fake modules and fake Pi runners, and `live.py`, a local-only test of the module-launched path with a real Pi 1.3.0 and a fake module. |
 
 ## Verification

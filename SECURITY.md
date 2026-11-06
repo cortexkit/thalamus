@@ -22,14 +22,15 @@ compromised account.
 
 ### Provider credentials
 
-The modules hold no provider credentials. Model requests are made by the hosts
-themselves:
+The modules keep no provider credential in their stores and attach none to a model
+request. Model requests are made by the hosts themselves:
 
 - The OpenCode 2 server loads the auth plugins that `opencode2.hosts.plugins` names,
-  and those plugins obtain a credential for each request. When routing chooses an
-  account, the module relays only the account and credential ids, never a secret.
-  Whatever the operator puts in `opencode2.hosts.auth` is written as given into the
-  server's private `auth.json`.
+  and those plugins authenticate its requests. When routing chooses an account, the
+  module relays only the account and credential ids, never a secret. The exception is
+  operator configuration: `opencode2.hosts.auth` is copied into the server's private
+  `auth.json` when that file does not exist yet, so anything secret the operator puts
+  there is held by the server's private folder.
 - A Pi head's agent folder must hold only anthropic-auth's vault placeholder in its
   `auth.json`; `pi-head add` refuses a head whose `auth.json` holds anything else.
 
@@ -49,8 +50,8 @@ of its own:
 | The OpenCode 2 server's own API | A password set at each server start and sent as Basic auth. It is also written, owner-only, to `opencode2-attach.json` in the module's data folder so a person can attach to a session. |
 | The `thalamus-pi` endpoint the Pi extension calls (`/pi/*`) | A boot token, 32 random bytes new at each module start, published with the address in an owner-only discovery file. The boot token can only open a session (`/pi/open`); the reply carries a token for that session alone, which every other route requires. A module restart invalidates them all. |
 
-The module compares its tokens without a data-dependent early exit. The Pi endpoint's
-rules are
+The module refuses a token of the wrong length at once, and compares one of the right
+length without stopping at the first differing byte. The Pi endpoint's rules are
 proven by `listener_publishes_private_discovery_and_serves_pi_only`,
 `boot_token_cannot_call_non_open_route`,
 `two_sessions_have_distinct_session_scoped_credentials` and

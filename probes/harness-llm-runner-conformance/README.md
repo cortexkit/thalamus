@@ -24,10 +24,11 @@ cargo run --locked --manifest-path probes/harness-llm-runner-conformance/Cargo.t
 
 The test starts a private daemon (`ck-subc`, named by `CK_SUBC_BIN`) built at the
 revision in the root `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`, and refuses
-a daemon checkout at any other commit. The daemon supervises the harness, the
-private scope owners `conformance-owner`, `conformance-stranger`, `conformance-sender`
-and `conformance-sender-b`, and the tool providers `conformance-tools`
-(`conformance_echo`) and `conformance-compaction`. Every supervised executable passes
+a daemon checkout at any other commit. The daemon supervises the harness; the private
+modules whose daemon-attested identities open the routes: `conformance-owner` (owns the
+sessions), `conformance-stranger` (a caller the runner must refuse) and
+`conformance-sender` and `conformance-sender-b` (modules a plan names as senders); and
+the tool providers `conformance-tools` (`conformance_echo`) and `conformance-compaction`. Every supervised executable passes
 through `cortexkit_test_support::ckdev_binary`.
 
 The module's configuration names the OpenCode 2.2.3 binary (`THALAMUS_OPENCODE2_BIN`,
@@ -89,15 +90,15 @@ KIT_CASES=attachments_restart_gone,crash_at_Terminal \
 
 The kit has no case-selection API, so the script extracts the kit crate the lockfile
 pins, checks its checksum and filters only the loop over its cases; case bodies and
-assertions are unchanged. It fetches OpenCode 2.2.3 itself and reads the daemon from
-`KIT_SUBCONSCIOUS_SOURCE`.
+assertions are unchanged. It fetches OpenCode 2.2.3 itself; set
+`KIT_SUBCONSCIOUS_SOURCE` to the subconscious repository it extracts the daemon from.
 
 ## Resource watchdog
 
 Both scripts run under `probes/linux_resource_watchdog.py`, builds included. It logs the
-live OpenCode server count, summed descendant RSS and available memory every five
-seconds and at case boundaries to `resource.log`, and stops the run when a cap is
-crossed:
+number of live OpenCode processes, the summed resident memory (RSS) of the run's
+descendant processes and the machine's available memory every five seconds and at case
+boundaries to `resource.log`, and stops the run when a cap is crossed:
 
 | Constant | Cap |
 | --- | --- |
@@ -114,8 +115,7 @@ OpenCode or daemon:
 
 No result against OpenCode 2.2.3 and kit 0.17.14 is recorded here. Results recorded
 earlier were against OpenCode 1 and older kits and no longer apply; run the kit before
-quoting a verdict. Kit 0.17 carries no compaction cases: llm-runner 0.8 moved compaction
-to its own contract (`cortexkit-role-compaction`).
+quoting a verdict.
 
 The workspace's own checks:
 

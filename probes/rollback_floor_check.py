@@ -17,9 +17,10 @@ The floor is the store itself: the highest version recorded per namespace in
   - equal: safe.
 
 A namespace only the staged build applies is a new chain, which older binaries ignore, so it is
-normally safe. Runner windows are an exception: older runners require every prefix row, so
-a store with a pruned runner session needs both the staged build and the rollback to report
-`runner_window`.
+normally safe. Runner windows are an exception. A build that knows `runner_window` can drop
+a session's earliest message rows (pruning it); older runners require every row from the
+first, so they cannot open a store holding a pruned session. Such a store needs both the
+staged build and the rollback to report `runner_window`.
 A namespace only the store holds is a leftover of removed code, which the staged build
 ignores the same way. Both are listed rather than silently skipped.
 

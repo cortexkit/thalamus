@@ -2,9 +2,9 @@
 //!
 //! Every Pi head runs this way. A head listed here is started by thalamus-pi as
 //! `pi --mode rpc --session <file> --no-extensions -e <extension> -e <anthropic-auth>`,
-//! with no terminal, and kept running; the Thalamus extension inside that Pi attaches
-//! the session to this module through the head discovery file, so attach, adoption and
-//! sends take the paths they always do.
+//! with no terminal, and kept running. The Thalamus extension inside that Pi reads the
+//! head discovery file and attaches the session to this module (`pi_head::open`); core
+//! then adopts the session and sends it turns through the runner, as for any head.
 //!
 //! The list is a folder of owner-only records in the module's data folder, one per head,
 //! managed by `ck-thalamus-harness pi-head add|remove|list --data <thalamus-pi folder>`.
