@@ -144,9 +144,22 @@ pub fn model_id(state: &mut State, session: &str) -> String {
         state.sessions.len() < 1024,
         "scripted model catalog exhausted"
     );
-    let id = format!("script-{}", state.sessions.len());
+    let n = state.sessions.len();
+    // OpenCode 2.2.3 sends a system message placed inside the conversation as one only to
+    // Claude 5 and later on the Anthropic protocol, so the plan-note cases, whose notes
+    // take that form, run under a Claude 5 id.
+    let id = if session.contains("plan_notes_") {
+        claude_id(n)
+    } else {
+        format!("script-{n}")
+    };
     state.sessions.insert(session.into(), id.clone());
     id
+}
+
+/// The Claude 5 model id of script `n`, which the Anthropic-protocol provider lists.
+pub fn claude_id(n: usize) -> String {
+    format!("claude-opus-5-script-{n}")
 }
 
 pub fn install(shared: &Shared, session: &str, script: Script) {

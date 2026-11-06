@@ -3,7 +3,7 @@ import test from "node:test";
 import { callKey, registerPlanTools } from "../head/tools.ts";
 import type { HeadSession } from "../head/bootstrap.ts";
 import type { ExtensionAPI, SessionEntry, ToolInfo } from "../host.ts";
-import type { ConfirmBody, DivergedBody, StepRefusedBody, ToolCallKey, ToolExecuteBody } from "../wire.ts";
+import type { ConfirmBody, DivergedBody, StepRefusedBody, SurfaceBody, ToolCallKey, ToolExecuteBody } from "../wire.ts";
 import { fakePi } from "./fake-pi.ts";
 import { fake } from "./fakes.ts";
 import type { Observed } from "./fakes.ts";
@@ -14,10 +14,11 @@ const tool = (name: string, description = `${name} tool`) => ({ name, descriptio
 // answers the run-start surface with `surface()` and each confirmation with
 // `confirm(request)`. `override` replaces the system prompt Pi reports once the run's
 // options are set, as another extension could.
-function rig({ surface, confirm, override }: {
-  surface?: () => unknown;
+function rig({ surface, confirm, override, model }: {
+  surface?: (request: SurfaceBody) => unknown;
   confirm?: (request: ConfirmBody) => unknown;
   override?: string;
+  model?: { provider: string; id: string };
 } = {}) {
   const pi = fakePi();
   // The tool definitions the extension registered, which the tests call as Pi would.
@@ -42,7 +43,7 @@ function rig({ surface, confirm, override }: {
         : { result: { outcome: "completed", result: { content: [{ type: "text", text: "consented" }] } } };
     },
     cancelTool: async () => ({ accepted: true }),
-    surface: async () => surface!(),
+    surface: async (request: SurfaceBody) => surface!(request),
     surfaceDiverged: async (request: DivergedBody) => { diverged.push(request); return { accepted: true }; },
     confirmSurface: async (request: ConfirmBody) => { confirmed.push(request); return confirm!(request); },
     stepRefused: async (request: StepRefusedBody) => { refused.push(request); return {}; },
@@ -55,6 +56,7 @@ function rig({ surface, confirm, override }: {
     getSystemPrompt: () => override ?? systemPrompt,
     abort: () => { aborted += 1; },
     ui: { notify: (text: string) => notices.push(text) },
+    model,
   };
   return {
     connection, definitions, ctx,
@@ -89,6 +91,23 @@ test("a_due_change_is_installed_read_back_and_confirmed_at_the_runs_start", asyn
   assert.deepEqual(r.active(), ["read"], "the dropped tool is no longer offered");
   assert.deepEqual(r.confirmed, [{ generation: 1, verified: true }]);
   assert.equal(r.aborted(), 0);
+});
+
+// A pending change applies at a run that starts on another model or route: the module
+// compares the run's provider and model with the session's previous request.
+test("a_runs_start_names_its_provider_and_model", async () => {
+  const asked: SurfaceBody[] = [];
+  const r = rig({ surface: (request) => { asked.push(request); return effective; }, confirm: () => effective,
+    model: { provider: "anthropic", id: "claude-opus-5-5" } });
+  await r.start();
+  await r.run();
+  assert.deepEqual(asked, [{ provider: "anthropic", model: "claude-opus-5-5" }]);
+  // A context without a model asks with an empty body, as before.
+  const bareAsked: SurfaceBody[] = [];
+  const bare = rig({ surface: (request) => { bareAsked.push(request); return effective; }, confirm: () => effective });
+  await bare.start();
+  await bare.run();
+  assert.deepEqual(bareAsked, [{}]);
 });
 
 test("an_install_another_extension_overrode_is_reported_and_put_back", async () => {

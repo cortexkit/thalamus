@@ -11,7 +11,7 @@ import type { QueueReply } from "../shim/queue.ts";
 import type {
   ClaimAnswer, ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, LandedBody, MarkerAnswer, OpenAnswer, OpenBody,
   OpenState, PreUserAnswer, PreUserBody, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
-  StepRenderedBody, SurfaceAnswer, ToolCallKey, ToolExecuteBody, ToolReply, WatchBody, WindowState,
+  StepRenderedBody, SurfaceAnswer, SurfaceBody, ToolCallKey, ToolExecuteBody, ToolReply, WatchBody, WindowState,
 } from "../wire.ts";
 
 const exec = promisify(execFile);
@@ -157,7 +157,7 @@ export type HeadConnection = {
   preUser(payload: PreUserBody, deadline?: number): Promise<PreUserAnswer>;
   claim(payload: { id: string }): Promise<ClaimAnswer>;
   landed(payload: LandedBody): Promise<unknown>;
-  surface(payload: Record<string, never>): Promise<SurfaceAnswer>;
+  surface(payload: SurfaceBody): Promise<SurfaceAnswer>;
   confirmSurface(payload: ConfirmBody): Promise<ConfirmAnswer>;
   surfaceDiverged(payload: DivergedBody): Promise<unknown>;
   tool(payload: ToolExecuteBody, deadline?: number): Promise<ToolReply>;

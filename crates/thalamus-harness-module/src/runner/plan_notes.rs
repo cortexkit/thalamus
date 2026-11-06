@@ -1,0 +1,636 @@
+//! Plan changes as notes (llm-runner `plan_notes`), and the reconcile point every deferred
+//! plan change waits for.
+//!
+//! A change to a session's plan (its system text or tools) rewrites the provider's prompt
+//! cache from the top when it applies: everything after the changed bytes is read again at
+//! full price. So a change that need not apply at once waits for a run whose first model
+//! request rewrites from the history's first message anyway, or whose cache is gone, and
+//! applies there. Until then every request keeps the system text and tool list in effect
+//! byte for byte. That is the reconcile point. Its triggers, all checked at a run's start
+//! and never mid-run:
+//! - the run's first request already differs from the session's previous request at or
+//!   before the first history message after the system text and tools
+//!   ([`First::rewrites_from`], `compaction_view::render::first_change`);
+//! - the request goes to another model or route than the previous one;
+//! - the oldest change still pending has waited six hours ([`PENDING_CEILING_MS`]);
+//! - the owner asked for `immediately` or flushed the prefix.
+//!
+//! Undoing or restoring history is not a trigger by itself: an undo of the last turns
+//! leaves the first message as it was, so the cache before it still holds.
+//!
+//! Under the `notes_until_rebuild` policy the model is told of the change meanwhile, in
+//! the first request of each run that starts while it waits: a plan note, placed right
+//! after the user message that starts the run. The note holds the owner's `system_note`
+//! when the system text changed, and the contract's fixed sentence for each tool the new
+//! plan removes. An added or changed tool is not announced: no host here can make it
+//! callable before the full apply. A note is a runner record, never a stored message or a
+//! tool-result ride: every later request lists it after the same message with the same
+//! bytes, so the provider's cache holds across it, and a module restart lists it as
+//! before. It stops being listed when the change applies, or once the host reports its
+//! anchor message gone from a request (a view dropped it); the next run's start then
+//! places a fresh one.
+//!
+//! A note needs a system-authority form on the request's route: one that reaches the model
+//! as the plan owner's words, not the person's. When the route has none, a change to the
+//! system text applies in full at that run's start instead (reason `no_note_form`), and a
+//! change to tools alone keeps waiting, its removals refused at the per-call gate.
+use cortexkit_compaction_view::render::{first_change, PlanItem, RenderPlan};
+use cortexkit_role_llm_runner::plan_notes::{tool_removal, NOTES_UNTIL_REBUILD};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::session_change::{ChangeState, PendingPlan};
+use super::{Error, Refusal, RunRecord, Runner};
+
+/// How long a deferred change may wait for a reconcile point before it applies anyway.
+pub(crate) const PENDING_CEILING_MS: u64 = 6 * 60 * 60 * 1000;
+
+/// Why a pending change applied when it did, as the log and the `plan_applied` event
+/// name it.
+pub(crate) mod reasons {
+    /// The run's first request already rewrote from the history's first message.
+    pub const HISTORY_REWRITTEN: &str = "history_rewritten";
+    /// The request went to another model or route than the session's previous one.
+    pub const ROUTE_CHANGED: &str = "route_changed";
+    /// The change touches the system text and the route has no form for a note.
+    pub const NO_NOTE_FORM: &str = "no_note_form";
+    /// The oldest pending change waited [`super::PENDING_CEILING_MS`].
+    pub const PENDING_AGE: &str = "pending_age";
+    pub const FLUSH: &str = "flush";
+    pub const IMMEDIATELY: &str = "immediately";
+}
+
+/// The forms a note takes on the wire: both carry the plan owner's authority.
+pub(crate) mod forms {
+    /// An Anthropic Messages `system` message inside `messages`.
+    pub const SYSTEM: &str = "system";
+    /// An OpenAI Responses `developer` input item.
+    pub const DEVELOPER: &str = "developer";
+}
+
+/// A run's start found the pending change's reconcile point reached.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Reconcile {
+    /// One of [`reasons`].
+    pub reason: String,
+    pub at_ms: u64,
+}
+
+/// What a model request renders first after its system text and tools.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum First {
+    /// A request rendered from a compaction view's render plan: the plan's first item,
+    /// none when it lists none.
+    Plan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<PlanItem>,
+    },
+    /// A session without a compaction provider: its host sends the stored history from
+    /// its first message, named here by id.
+    Transcript {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mid: Option<String>,
+    },
+}
+
+impl First {
+    /// Whether it names a first item. The Pi host chooses a run's tools and system text
+    /// before Pi stores the run's prompt, so on a new session it can find no history yet.
+    pub(crate) fn known(&self) -> bool {
+        match self {
+            First::Plan { item } => item.is_some(),
+            First::Transcript { mid } => mid.is_some(),
+        }
+    }
+
+    pub(crate) fn of_plan(plan: &crate::neutral::plan::HostPlan) -> Self {
+        First::Plan {
+            item: plan.items.first().cloned(),
+        }
+    }
+
+    /// Whether a request starting with `self` differs from one that started with
+    /// `before` at or before its first history message. For render plans this is the
+    /// view library's `first_change` over the two plans' first items: whatever follows
+    /// the first item cannot move the first difference to item 0, so comparing the first
+    /// items alone gives `from_first_message` exactly. Either side naming no first item
+    /// says nothing: a model request always carries at least its prompt, so such a record
+    /// was taken before the prompt was stored ([`First::known`]).
+    pub(crate) fn rewrites_from(&self, before: &First) -> bool {
+        if !self.known() || !before.known() {
+            return false;
+        }
+        match (before, self) {
+            (First::Plan { item: before }, First::Plan { item: after }) => first_change(
+                &RenderPlan {
+                    items: before.iter().cloned().collect(),
+                },
+                &RenderPlan {
+                    items: after.iter().cloned().collect(),
+                },
+            )
+            .from_first_message(),
+            (First::Transcript { mid: before }, First::Transcript { mid: after }) => {
+                before != after
+            }
+            // A session's compaction provider is fixed for its life, so this is a record
+            // from before it was kept: nothing says the first message is the same.
+            _ => true,
+        }
+    }
+}
+
+/// The session's latest model request, as the reconcile point looks at it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RequestMark {
+    /// The provider and model it went to, `provider/model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<First>,
+    /// The run it belonged to. A run whose request is already kept here has started its
+    /// requests, so nothing about its surface or notes changes any more: after a module
+    /// restart its next request is not taken for its first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+}
+
+/// A plan note: placed after the user message that started the run it was delivered in,
+/// and listed byte for byte on every later request until the change applies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PlanNote {
+    /// The pending change it tells of.
+    pub generation: u64,
+    pub run_id: String,
+    /// The host's id of the run's starting user message: the note follows it.
+    pub after: String,
+    /// Its texts, in order: the owner's system note, then one removal sentence per tool.
+    pub texts: Vec<String>,
+    /// One of [`forms`], chosen for the route when it was delivered.
+    pub form: String,
+    pub route: String,
+    pub at_ms: u64,
+    /// The host reported a request without the note's anchor message: no longer listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_at_ms: Option<u64>,
+}
+
+/// A note as the host receives it: the message it follows and its texts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ListedNote {
+    pub after: String,
+    pub texts: Vec<String>,
+}
+
+/// The wire protocol a request goes out in, as far as notes care.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    AnthropicMessages,
+    OpenAiResponses,
+    Other,
+}
+
+/// The note form a request to `model` over `protocol` can carry, as OpenCode 2.2.3's own
+/// converters send a system message placed after a user message. Anthropic Messages sends
+/// it as an in-array `system` message only to models its Claude rule admits (Opus 4.8 and
+/// later, any Claude 5 or later); to any other model it appends the text to the user turn,
+/// which is the person's authority, not the owner's. OpenAI Responses sends it as a
+/// `developer` input item where it stands. OpenAI Chat merges it into the user message
+/// before it. `None` where no form carries the owner's authority.
+pub(crate) fn note_form(protocol: Protocol, model: &str) -> Option<&'static str> {
+    match protocol {
+        Protocol::AnthropicMessages if takes_system_messages(model) => Some(forms::SYSTEM),
+        Protocol::OpenAiResponses => Some(forms::DEVELOPER),
+        _ => None,
+    }
+}
+
+/// OpenCode 2.2.3's rule for an Anthropic model taking mid-conversation system messages:
+/// the id names `claude-<family>-<major>[.-<minor>]`, and the model is Opus 4.8 or later,
+/// or any family at major 5 or later.
+fn takes_system_messages(model: &str) -> bool {
+    match claude_version(model) {
+        Some((family, 4, minor)) if family == "opus" => minor >= 8,
+        Some((_, major, _)) => major >= 5,
+        None => false,
+    }
+}
+
+/// The family, major and minor version a model id names, read as OpenCode 2.2.3 reads
+/// it: `claude-` at the start or after `.` or `/`, a lowercase family, `-`, the major,
+/// an optional `.` or `-` and one- or two-digit minor, then the end or one of `-:@`.
+fn claude_version(model: &str) -> Option<(String, u64, u64)> {
+    let id = model.to_lowercase();
+    let ends = |rest: &str| rest.is_empty() || matches!(rest.as_bytes()[0], b'-' | b':' | b'@');
+    for (start, _) in id.match_indices("claude-") {
+        if start > 0 && !matches!(id.as_bytes()[start - 1], b'.' | b'/') {
+            continue;
+        }
+        let rest = &id[start + "claude-".len()..];
+        let family = rest.bytes().take_while(u8::is_ascii_lowercase).count();
+        if family == 0 || rest.as_bytes().get(family) != Some(&b'-') {
+            continue;
+        }
+        let after = &rest[family + 1..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let Ok(major) = after[..digits].parse::<u64>() else {
+            continue;
+        };
+        let tail = &after[digits..];
+        if matches!(tail.as_bytes().first(), Some(b'.' | b'-')) {
+            let minor = &tail[1..];
+            let count = minor.bytes().take_while(u8::is_ascii_digit).count();
+            for len in [2, 1].into_iter().filter(|len| *len <= count) {
+                if ends(&minor[len..]) {
+                    let value = minor[..len].parse().unwrap_or(0);
+                    return Some((rest[..family].to_owned(), major, value));
+                }
+            }
+        }
+        if ends(tail) {
+            return Some((rest[..family].to_owned(), major, 0));
+        }
+    }
+    None
+}
+
+/// Whether the oldest pending change has waited long enough to apply anyway.
+pub(crate) fn aged(change: &ChangeState, now: u64) -> bool {
+    change.pending.is_some()
+        && change
+            .pending_since_ms
+            .is_some_and(|since| now.saturating_sub(since) >= PENDING_CEILING_MS)
+}
+
+/// Why `pending` applies now on a session whose change state is `change`.
+pub(crate) fn apply_reason(change: &ChangeState, pending: &PendingPlan, now: u64) -> String {
+    if pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY {
+        reasons::IMMEDIATELY.into()
+    } else if change.flush_requested {
+        reasons::FLUSH.into()
+    } else if let Some(reconcile) = &change.reconcile {
+        reconcile.reason.clone()
+    } else if aged(change, now) {
+        reasons::PENDING_AGE.into()
+    } else {
+        // A host restarted on the change for a reason of its own.
+        "relaunch".into()
+    }
+}
+
+/// The refusal field for a refresh's policy and `system_note` before its plan is fetched:
+/// a runner without `plan_notes` takes neither the policy nor the member, and a declaring
+/// one takes the member only with that policy. Whether the note is required waits for the
+/// fetch, which says whether the system text changed.
+pub(crate) fn check_refresh_policy(
+    request: &cortexkit_role_llm_runner::session_change::RelaunchRefreshRequest,
+    groups: &[&str],
+) -> Result<(), &'static str> {
+    if !groups.contains(&cortexkit_role_llm_runner::capabilities::PLAN_NOTES) {
+        return request.check_policy();
+    }
+    if request.system_note.is_some() && request.policy != NOTES_UNTIL_REBUILD {
+        return Err("system_note");
+    }
+    cortexkit_role_llm_runner::plan_notes::check_policy(&request.policy, groups)
+}
+
+/// The texts a note for `pending` holds: the owner's note when the system text changed,
+/// then the removal sentence for each tool the new plan drops.
+fn note_texts(pending: &PendingPlan) -> Vec<String> {
+    let mut texts = Vec::new();
+    if pending.system_changed {
+        texts.extend(pending.system_note.clone());
+    }
+    texts.extend(pending.removed.iter().map(|name| tool_removal(name)));
+    texts
+}
+
+/// The notes a request lists, oldest first: those whose anchor no request lost.
+pub(crate) fn listed(change: &ChangeState) -> Vec<ListedNote> {
+    change
+        .notes
+        .iter()
+        .filter(|note| note.lost_at_ms.is_none())
+        .map(|note| ListedNote {
+            after: note.after.clone(),
+            texts: note.texts.clone(),
+        })
+        .collect()
+}
+
+impl Runner {
+    /// Whether the session's active run already made a model request: the reconcile
+    /// point and notes are settled only at a run's first request.
+    fn run_requested(&self, session_ref: &str, change: &ChangeState) -> bool {
+        let Some(kept) = change
+            .last_request
+            .as_ref()
+            .and_then(|mark| mark.run_id.as_deref())
+        else {
+            return false;
+        };
+        self.active_run(session_ref)
+            .is_some_and(|run| run.run_id == kept)
+    }
+
+    /// At a run's first model request, before its surface is chosen: a pending change
+    /// reaches its reconcile point when the request goes to another route than the
+    /// session's previous request, or, under `notes_until_rebuild`, when it changes the
+    /// system text and the route has no note form. Either is recorded, and the change is
+    /// then offered with the surface. `route` is `provider/model`; `form` the note form
+    /// the route takes ([`note_form`]). The route is kept for the next run's comparison.
+    pub(crate) async fn run_start_reconcile(
+        &self,
+        session_ref: &str,
+        route: Option<&str>,
+        form: Option<&str>,
+    ) -> Result<(), Refusal> {
+        let _guard = self.lock(session_ref).await;
+        let Some(mut session) = self.session(session_ref)? else {
+            return Ok(());
+        };
+        let before = session.change.clone();
+        let previous = session
+            .change
+            .last_request
+            .as_ref()
+            .and_then(|mark| mark.route.clone());
+        let requested = self.run_requested(session_ref, &session.change);
+        let reason = match &session.change.pending {
+            Some(pending)
+                if !requested
+                    && pending.policy != cortexkit_role_llm_runner::rungs::IMMEDIATELY
+                    && session.change.reconcile.is_none() =>
+            {
+                if previous.is_some() && route.is_some() && previous.as_deref() != route {
+                    Some(reasons::ROUTE_CHANGED)
+                } else if pending.policy == NOTES_UNTIL_REBUILD
+                    && pending.system_changed
+                    && form.is_none()
+                {
+                    Some(reasons::NO_NOTE_FORM)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let now = self.now();
+        if let Some(reason) = reason {
+            tracing::info!(target: "runner", session = %session_ref, %reason, ?previous, ?route,
+                "a run's start reached the pending plan change's reconcile point");
+            session.change.reconcile = Some(Reconcile {
+                reason: reason.into(),
+                at_ms: now,
+            });
+        }
+        if let Some(route) = route {
+            session
+                .change
+                .last_request
+                .get_or_insert_with(Default::default)
+                .route = Some(route.to_owned());
+        }
+        if session.change != before {
+            self.store
+                .write(session_ref, |tx| tx.put_session(&session, now))?;
+        }
+        Ok(())
+    }
+
+    /// At a run's first model request, once the history it renders is known: a pending
+    /// change that hasn't reached its reconcile point does now when the request differs
+    /// from the session's previous one at or before its first history message. Answers
+    /// whether it did, so the caller offers the change with this request's surface.
+    pub(crate) async fn reconcile_on_first_change(
+        &self,
+        session_ref: &str,
+        first: &First,
+    ) -> Result<bool, Refusal> {
+        let _guard = self.lock(session_ref).await;
+        let Some(mut session) = self.session(session_ref)? else {
+            return Ok(false);
+        };
+        let Some(pending) = &session.change.pending else {
+            return Ok(false);
+        };
+        let previous = session
+            .change
+            .last_request
+            .as_ref()
+            .and_then(|mark| mark.first.as_ref());
+        if pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
+            || session.change.reconcile.is_some()
+            || self.run_requested(session_ref, &session.change)
+            || !previous.is_some_and(|previous| first.rewrites_from(previous))
+        {
+            return Ok(false);
+        }
+        let now = self.now();
+        tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
+            "a run's first request rewrites from the history's first message; the pending plan change applies with it");
+        session.change.reconcile = Some(Reconcile {
+            reason: reasons::HISTORY_REWRITTEN.into(),
+            at_ms: now,
+        });
+        self.store
+            .write(session_ref, |tx| tx.put_session(&session, now))?;
+        Ok(true)
+    }
+
+    /// Keep what a model request rendered first, and its run, for the next run's
+    /// comparison. Writes only when either differs from what is kept.
+    pub(crate) async fn record_request_first(
+        &self,
+        session_ref: &str,
+        first: First,
+    ) -> Result<(), Refusal> {
+        let _guard = self.lock(session_ref).await;
+        let Some(mut session) = self.session(session_ref)? else {
+            return Ok(());
+        };
+        let run_id = self.active_run(session_ref).map(|run| run.run_id);
+        // A first item not known yet is never kept: it would make the next run's request
+        // look like a rewrite of the history.
+        if !first.known() {
+            return Ok(());
+        }
+        let mark = session
+            .change
+            .last_request
+            .get_or_insert_with(Default::default);
+        if mark.first.as_ref() == Some(&first) && (run_id.is_none() || mark.run_id == run_id) {
+            return Ok(());
+        }
+        mark.first = Some(first);
+        if run_id.is_some() {
+            mark.run_id = run_id;
+        }
+        let now = self.now();
+        self.store
+            .write(session_ref, |tx| tx.put_session(&session, now))?;
+        Ok(())
+    }
+
+    /// What a session without a compaction provider renders first: its stored history
+    /// from the first message of its current lineage.
+    pub(crate) fn transcript_first(&self, session_ref: &str) -> Result<First, Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(First::Transcript { mid: None });
+        };
+        let mid = self
+            .store
+            .read(session_ref, |tx| tx.entry_mid(&session.lineage, 1))?;
+        Ok(First::Transcript { mid })
+    }
+
+    /// What the session's next model request renders first, without riding: for a host
+    /// that settles a run's surface before its first request is planned.
+    pub(crate) async fn predicted_first(&self, session_ref: &str) -> Result<First, Refusal> {
+        match self.next_first_item(session_ref).await? {
+            Some(first) => Ok(first),
+            None => self.transcript_first(session_ref),
+        }
+    }
+
+    /// At a run's first model request that doesn't apply the pending change: under
+    /// `notes_until_rebuild`, a note telling of it follows the run's starting user message,
+    /// unless a note for this change is still placed from an earlier run. `form` is the
+    /// route's note form: without one no note goes out (a system-text change then already
+    /// applied at this run's start, so only tool removals wait, refused at the gate).
+    pub(crate) async fn deliver_plan_note(
+        &self,
+        session_ref: &str,
+        route: Option<&str>,
+        form: Option<&str>,
+    ) -> Result<(), Refusal> {
+        let _guard = self.lock(session_ref).await;
+        let Some(mut session) = self.session(session_ref)? else {
+            return Ok(());
+        };
+        let Some(pending) = session.change.pending.as_ref() else {
+            return Ok(());
+        };
+        if pending.policy != NOTES_UNTIL_REBUILD
+            || session.change.flush_requested
+            || session.change.reconcile.is_some()
+            || aged(&session.change, self.now())
+            || self.run_requested(session_ref, &session.change)
+            || session
+                .change
+                .notes
+                .iter()
+                .any(|note| note.generation == pending.generation && note.lost_at_ms.is_none())
+        {
+            return Ok(());
+        }
+        let texts = note_texts(pending);
+        let (Some(form), false) = (form, texts.is_empty()) else {
+            return Ok(());
+        };
+        let Some(run) = self.active_run(session_ref) else {
+            return Ok(());
+        };
+        let Some(after) = run.start_message.clone() else {
+            tracing::warn!(target: "runner", session = %session_ref, run = %run.run_id,
+                "a plan note waits for a later run: this run's starting message isn't known");
+            return Ok(());
+        };
+        let generation = pending.generation;
+        let now = self.now();
+        session.change.notes.push(PlanNote {
+            generation,
+            run_id: run.run_id.clone(),
+            after: after.clone(),
+            texts,
+            form: form.to_owned(),
+            route: route.unwrap_or_default().to_owned(),
+            at_ms: now,
+            lost_at_ms: None,
+        });
+        self.store.write(session_ref, |tx| {
+            tx.put_session(&session, now)?;
+            tx.event(
+                json!({"event": "plan_note_delivered", "generation": generation,
+                "run_id": run.run_id, "after": after, "form": form}),
+            );
+            Ok(())
+        })?;
+        // Note text is the owner's plan text: never logged.
+        tracing::info!(target: "runner", session = %session_ref, generation, run = %run.run_id,
+            %form, "delivered a plan note after the run's starting message");
+        Ok(())
+    }
+
+    /// Puts the notes a model request lists in its answer, `plan_notes`: none on a
+    /// request that applies the pending change (`install`), whose surface carries it.
+    pub(crate) fn answer_plan_notes(
+        &self,
+        session_ref: &str,
+        answer: &mut Value,
+    ) -> Result<(), Error> {
+        let notes = if answer["install"] == true {
+            Vec::new()
+        } else {
+            self.session(session_ref)
+                .map_err(|refusal| refusal.message)?
+                .map(|session| listed(&session.change))
+                .unwrap_or_default()
+        };
+        answer["plan_notes"] = serde_json::to_value(notes)?;
+        Ok(())
+    }
+
+    /// The host rendered a request without the anchor message of the notes placed after
+    /// `after` (a view dropped it): they are no longer listed, and the next run's start
+    /// places a fresh note while the change still waits.
+    pub(crate) async fn plan_notes_lost(&self, session_ref: &str, after: &[String]) {
+        if after.is_empty() {
+            return;
+        }
+        let _guard = self.lock(session_ref).await;
+        let Ok(Some(mut session)) = self.session(session_ref) else {
+            return;
+        };
+        let now = self.now();
+        let mut lost = 0;
+        for note in &mut session.change.notes {
+            if note.lost_at_ms.is_none() && after.contains(&note.after) {
+                note.lost_at_ms = Some(now);
+                lost += 1;
+            }
+        }
+        if lost == 0 {
+            return;
+        }
+        if let Err(error) = self
+            .store
+            .write(session_ref, |tx| tx.put_session(&session, now))
+        {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "a lost plan note could not be recorded");
+            return;
+        }
+        tracing::info!(target: "runner", session = %session_ref, lost,
+            "a request no longer renders a plan note's anchor; the next run places a fresh note");
+    }
+
+    /// The run the runner holds active for the session, if any.
+    fn active_run(&self, session_ref: &str) -> Option<RunRecord> {
+        self.store
+            .read(session_ref, |tx| {
+                Ok(tx
+                    .live_runs::<RunRecord>()?
+                    .into_iter()
+                    .rev()
+                    .find(|run| run.state == "active"))
+            })
+            .ok()
+            .flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests;

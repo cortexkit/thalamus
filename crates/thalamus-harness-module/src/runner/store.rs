@@ -655,17 +655,23 @@ impl Tx<'_> {
                         json_extract(s.record,'$.ended_reason') IS NOT NULL,
                         COALESCE(json_extract(s.record,'$.parked'),0),
                         json_extract(s.record,'$.host.native_id'),
-                        json_extract(s.record,'$.change.pending.failure.withheld')
+                        json_extract(s.record,'$.change.pending.failure.withheld'),
+                        CASE WHEN json_extract(s.record,'$.change.pending.policy')='notes_until_rebuild'
+                             THEN json_extract(s.record,'$.change.pending.removed') END
                  FROM harness_runner_session s WHERE s.session_ref=?1",
                 [self.session_ref],
                 |r| {
                     let withheld: Option<String> = r.get(4)?;
+                    let removed: Option<String> = r.get(5)?;
                     Ok(crate::bridge::shim_v4::Lifetime {
                         retired: r.get(0)?,
                         ended: r.get(1)?,
                         parked: r.get(2)?,
                         native: r.get(3)?,
                         withheld: withheld
+                            .and_then(|text| serde_json::from_str(&text).ok())
+                            .unwrap_or_default(),
+                        removed: removed
                             .and_then(|text| serde_json::from_str(&text).ok())
                             .unwrap_or_default(),
                     })

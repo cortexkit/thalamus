@@ -77,10 +77,15 @@ export type RidePlan = { items: PlanItem[] };
 // result.
 export type TurnNote = { after_tool_use_id: string; text: string };
 
+// `runner::plan_notes::ListedNote`: a plan note, placed as system messages (one per text)
+// right after the user message `after`, which started the run it was delivered in.
+export type PlanNote = { after: string; texts: string[] };
+
 // POST /oc2/surface. A plain call answers the session's surface (`session_change::surface`
 // with `managed: true`); a model request's (`step: true`) adds its render plan, limits
-// and turn notes, or refuses the request.
-export type SurfaceBody = { session_id: string; step?: true; at_ms?: number; model?: string };
+// and turn notes, or refuses the request. `provider` and `model` name where the request
+// goes, which decides the plan-note form the module chooses.
+export type SurfaceBody = { session_id: string; step?: true; at_ms?: number; model?: string; provider?: string };
 export type Surface = {
   managed: true;
   // The step's refusal code, such as `compaction_unavailable` or `tool_result_unrecorded`.
@@ -96,6 +101,7 @@ export type Surface = {
   // `limits.max_output_tokens` is the run's output cap (`Endpoint::step_limits`).
   limits?: { max_output_tokens?: number | null; final_step?: boolean };
   turn_notes?: TurnNote[];
+  plan_notes?: PlanNote[];
 };
 
 // POST /oc2/surface/confirm (`Runner::confirm_surface`): the surface after the
@@ -146,6 +152,8 @@ export type StepRenderedBody = {
   entries: number;
   view_version: number | null;
   cached: boolean;
+  // The `after` of each plan note whose anchor message the request no longer carried.
+  plan_notes_missing?: string[];
 };
 
 // POST /oc2/routing (`Runner::route_account`): an auth plugin's account question or

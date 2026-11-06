@@ -265,7 +265,10 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
     // Never rejects: a pi-schema that couldn't be loaded fails each call instead.
     await loadValidator();
     try {
-      const answered = readSurface(await attached.connection.surface({}));
+      const model = ctx.model;
+      const body = model && typeof model.provider === "string" && typeof model.id === "string"
+        ? { provider: model.provider, model: model.id } : {};
+      const answered = readSurface(await attached.connection.surface(body));
       if (answered) {
         if (answered.install || answered.generation !== surface.generation) install(answered.tools);
         surface = answered;

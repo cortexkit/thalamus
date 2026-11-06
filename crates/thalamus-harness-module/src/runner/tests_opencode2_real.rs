@@ -71,6 +71,23 @@ impl Rig {
         mc: Option<Arc<super::test_providers::Mc>>,
         hosts: crate::opencode::Hosts,
     ) -> Self {
+        Self::start_full(label, mc, hosts, false).await
+    }
+
+    /// A rig whose server also offers the stand-in as an Anthropic Messages provider,
+    /// `claude`, under Claude model ids: `claude-opus-5-5`, which OpenCode 2.2.3 sends
+    /// system messages to inside the conversation, and `claude-sonnet-4-5`, whose system
+    /// messages it folds into the user turn before them.
+    async fn start_claude(label: &str) -> Self {
+        Self::start_full(label, None, Default::default(), true).await
+    }
+
+    async fn start_full(
+        label: &str,
+        mc: Option<Arc<super::test_providers::Mc>>,
+        hosts: crate::opencode::Hosts,
+        claude: bool,
+    ) -> Self {
         // The module's warnings, such as a failed read of the session, print with the
         // test output; `THALAMUS_TEST_LOG_LEVEL` (for example `info`) prints more.
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
@@ -90,26 +107,40 @@ impl Rig {
         let (model, port) = stand_in_model(&repo);
         let root = crate::tests::scratch::scratch(label);
         let (store, ledger) = crate::tests::open(&root.join("store.db"));
+        let mut providers = json!({
+            "model": "probe/probe",
+            "enabled_providers": ["probe"],
+            "provider": {"probe": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Loopback probe",
+                "options": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey": "fake"},
+                // `probe` takes OpenCode 2's default inputs, text and images; `blind`
+                // takes text alone. The launcher writes OpenCode 1's config keys, which
+                // OpenCode 2 migrates: a model's input kinds are its `modalities`.
+                "models": {
+                    "probe": {"name": "Probe", "limit": {"context": 32768, "output": 1024}},
+                    "blind": {"name": "Blind", "limit": {"context": 32768, "output": 1024},
+                        "modalities": {"input": ["text"], "output": ["text"]}},
+                },
+            }},
+        });
+        if claude {
+            providers["enabled_providers"] = json!(["probe", "claude"]);
+            providers["provider"]["claude"] = json!({
+                "npm": "@ai-sdk/anthropic",
+                "name": "Loopback Claude",
+                "options": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey": "fake"},
+                "models": {
+                    "claude-opus-5-5": {"name": "Opus 5.5", "limit": {"context": 32768, "output": 1024}},
+                    "claude-sonnet-4-5": {"name": "Sonnet 4.5", "limit": {"context": 32768, "output": 1024}},
+                    "claude-sonnet-4-6": {"name": "Sonnet 4.6", "limit": {"context": 32768, "output": 1024}},
+                },
+            });
+        }
         let config = crate::opencode2::Config {
             executable,
             plugin: repo.join("opencode2-plugin/thalamus"),
-            providers: json!({
-                "model": "probe/probe",
-                "enabled_providers": ["probe"],
-                "provider": {"probe": {
-                    "npm": "@ai-sdk/openai-compatible",
-                    "name": "Loopback probe",
-                    "options": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey": "fake"},
-                    // `probe` takes OpenCode 2's default inputs, text and images; `blind`
-                    // takes text alone. The launcher writes OpenCode 1's config keys, which
-                    // OpenCode 2 migrates: a model's input kinds are its `modalities`.
-                    "models": {
-                        "probe": {"name": "Probe", "limit": {"context": 32768, "output": 1024}},
-                        "blind": {"name": "Blind", "limit": {"context": 32768, "output": 1024},
-                            "modalities": {"input": ["text"], "output": ["text"]}},
-                    },
-                }},
-            }),
+            providers,
             hosts,
         };
         let provider = FakeProvider::with_modules(&["aft", "prefrontal-core"]);
@@ -1333,6 +1364,470 @@ async fn real_opencode2_plan_change_applies_at_the_next_run() {
     rig.running.shutdown().await;
 }
 
+/// `plan` with tool `name` gone from its provider's composition: the provider then
+/// answers every other tool as before, and the system text stays as it was.
+fn without_tool(mut plan: Value, name: &str) -> Value {
+    for provider in plan["composition"]["providers"].as_array_mut().unwrap() {
+        if let Some(tools) = provider["tools"].as_array_mut() {
+            tools.retain(|tool| tool["name"] != name);
+        }
+    }
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    plan
+}
+
+/// A captured Anthropic Messages request with the prompt-cache breakpoints taken out:
+/// OpenCode moves them to the newest messages on each request, which the provider's
+/// cache allows, so they are not part of what has to stay the same.
+fn without_breakpoints(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "cache_control")
+                .map(|(key, value)| (key.clone(), without_breakpoints(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(without_breakpoints).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The Anthropic Messages requests the stand-in received.
+fn claude_requests(rig: &Rig) -> Vec<Value> {
+    rig.captures()
+        .into_iter()
+        .filter(|capture| {
+            capture["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("/messages"))
+        })
+        .map(|capture| without_breakpoints(&capture["body"]))
+        .collect()
+}
+
+/// The tool names an Anthropic Messages request offered, sorted.
+fn claude_tools(request: &Value) -> Vec<String> {
+    let mut names: Vec<String> = request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The indexes of a request's messages holding `text`.
+fn holding(request: &Value, text: &str) -> Vec<usize> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.to_string().contains(text))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+const SYSTEM_NOTE: &str = "From now on you review changes; you no longer build them.";
+
+/// Whether a request carries the gate's refusal of a `bash` call as that call's tool
+/// result: the contract's removal sentence, as OpenCode words a failed tool's result.
+fn bash_refused(request: &Value) -> bool {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .any(|block| {
+            let text = block["content"].to_string();
+            text.contains("bash") && text.contains("is no longer available. Do not call it.")
+        })
+}
+
+/// A plan change under `notes_until_rebuild` on real OpenCode 2.2.3, to Claude Opus 5.5
+/// over Anthropic Messages (llm-runner `plan_notes`). The next run's requests keep the
+/// old system text and tools byte for byte, and carry the owner's note as a system
+/// message right after the run's prompt; the removed tool is refused with the contract's
+/// sentence. Later runs, and a module restart, keep the note where it was with the same
+/// bytes. A flush is the reconcile point: the run after it carries the new plan and no
+/// note, and the session reports the change applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point() {
+    let mut rig = Rig::start_claude("real-opencode2-plan-notes").await;
+    let binding = rig.binding("ses_plannotes");
+    let claude = json!({"provider": "claude", "model": "claude-opus-5-5"});
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first", "model": claude,
+                "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let first = claude_requests(&rig)
+        .last()
+        .cloned()
+        .expect("no Claude request");
+    assert!(
+        first.to_string().contains("Frozen OpenCode 2 system"),
+        "{first}"
+    );
+    assert!(claude_tools(&first).contains(&"bash".to_owned()));
+
+    rig.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Changed OpenCode 2 system".into());
+    let changed = without_tool(plan(&["aft", "prefrontal-core"]), "bash");
+    // The owner's note is required exactly when the system text changes.
+    let refused = rig
+        .runner
+        .dispatch(
+            &binding,
+            json!({"method": "session.refresh", "params": {"plan": changed,
+                "policy": "notes_until_rebuild", "generation": 1}})
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .expect_err("a system-text change without a note was accepted");
+    assert_eq!(refused.detail.unwrap()["field"], "system_note");
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": changed, "policy": "notes_until_rebuild", "generation": 1,
+                "system_note": SYSTEM_NOTE}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    assert_eq!(reply["applies_from_next_run"], false, "{reply}");
+
+    // The next run asks for the removed tool; the gate refuses it, and the run's second
+    // request carries that refusal.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Second turn. CALL_TOOL:bash", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = claude_requests(&rig);
+    let second: Vec<&Value> = requests
+        .iter()
+        .filter(|request| request.to_string().contains("Second turn."))
+        .collect();
+    assert_eq!(second.len(), 2, "the second run's requests: {second:?}");
+    for request in &second {
+        assert_eq!(
+            request["system"], first["system"],
+            "the system text changed"
+        );
+        assert_eq!(request["tools"], first["tools"], "the tool list changed");
+        let messages = request["messages"].as_array().unwrap();
+        // The first run's request is the start of this one, byte for byte.
+        assert_eq!(
+            messages[..1],
+            first["messages"].as_array().unwrap()[..1],
+            "the history before the note changed"
+        );
+        let prompt = holding(request, "Second turn.");
+        let note = holding(request, SYSTEM_NOTE);
+        assert_eq!(
+            note,
+            [prompt[0] + 1],
+            "the note doesn't follow the prompt: {request}"
+        );
+        assert_eq!(messages[note[0]]["role"], "system", "{request}");
+        assert!(
+            !request.to_string().contains("Changed OpenCode 2 system"),
+            "the full new system text went out: {request}"
+        );
+    }
+    // The tool-result request extends the first request of its run, byte for byte.
+    let opening = second[0]["messages"].as_array().unwrap();
+    assert_eq!(
+        second[1]["messages"].as_array().unwrap()[..opening.len()],
+        opening[..],
+        "the run's later request rewrote its earlier one"
+    );
+    assert!(
+        bash_refused(second[1]),
+        "the removed tool's refusal is missing: {}",
+        second[1]
+    );
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
+    assert_eq!(
+        baseline["baseline"]["pending"]["policy"], "notes_until_rebuild",
+        "{baseline}"
+    );
+    let read = rig
+        .call(&binding, "session.read", json!({"from_ordinal": 1}))
+        .await;
+    assert!(
+        !read.to_string().contains(SYSTEM_NOTE),
+        "a read shows the note as a stored entry: {read}"
+    );
+
+    // A later run, and a later run after the module restarts, list the same note at the
+    // same place with the same bytes, and no second one.
+    let note_request = second[1].clone();
+    for (label, prompt) in [("third", "Third turn."), ("fourth", "Fourth turn.")] {
+        if label == "fourth" {
+            rig.restart().await;
+        }
+        let status = rig
+            .turn(&binding, json!({"prompt": prompt, "send_id": label}))
+            .await;
+        assert_eq!(status["state"], "completed", "{label}: {status}");
+        let request = claude_requests(&rig)
+            .into_iter()
+            .rfind(|request| request.to_string().contains(prompt))
+            .expect(label);
+        assert_eq!(request["system"], first["system"], "{label}: system text");
+        assert_eq!(request["tools"], first["tools"], "{label}: tools");
+        let before = note_request["messages"].as_array().unwrap();
+        assert_eq!(
+            request["messages"].as_array().unwrap()[..before.len()],
+            before[..],
+            "{label}: the earlier request isn't the start of this one"
+        );
+        assert_eq!(
+            holding(&request, SYSTEM_NOTE).len(),
+            1,
+            "{label}: {request}"
+        );
+    }
+
+    // A flush is the reconcile point: the next run carries the new plan, without notes.
+    rig.call(
+        &binding,
+        "session.flush_prefix",
+        json!({"send_id": "flush"}),
+    )
+    .await;
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Fifth turn.", "send_id": "fifth"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let fifth = claude_requests(&rig)
+        .into_iter()
+        .rfind(|request| request.to_string().contains("Fifth turn."))
+        .unwrap();
+    assert!(
+        fifth.to_string().contains("Changed OpenCode 2 system"),
+        "{fifth}"
+    );
+    assert!(
+        !claude_tools(&fifth).contains(&"bash".to_owned()),
+        "{fifth}"
+    );
+    assert!(
+        holding(&fifth, SYSTEM_NOTE).is_empty(),
+        "a note outlived the apply: {fifth}"
+    );
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    assert!(baseline["baseline"].get("pending").is_none(), "{baseline}");
+    // Nor does a later run list the note again.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Sixth turn.", "send_id": "sixth"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let sixth = claude_requests(&rig)
+        .into_iter()
+        .rfind(|request| request.to_string().contains("Sixth turn."))
+        .unwrap();
+    assert!(
+        holding(&sixth, SYSTEM_NOTE).is_empty(),
+        "a note outlived the apply: {sixth}"
+    );
+    assert_eq!(sixth["system"], fifth["system"], "{sixth}");
+    rig.running.shutdown().await;
+}
+
+/// On Claude Sonnet 4.5, OpenCode 2.2.3 folds a system message into the user turn before
+/// it, so a note there would carry the plan owner's words as the person's. A change to
+/// tools alone keeps waiting without a note, its removal refused at the gate; a change to
+/// the system text applies in full at the next run's start (`no_note_form`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_holds_tools() {
+    let rig = Rig::start_claude("real-opencode2-plan-notes-no-form").await;
+    let binding = rig.binding("ses_noform");
+    let sonnet = json!({"provider": "claude", "model": "claude-sonnet-4-5"});
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first", "model": sonnet,
+                "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let first = claude_requests(&rig)
+        .last()
+        .cloned()
+        .expect("no Claude request");
+
+    // Tools only: bash goes, the system text stays, so the owner sends no note: one
+    // would be refused.
+    let tools_only = without_tool(plan(&["aft", "prefrontal-core"]), "bash");
+    let refused = rig
+        .runner
+        .dispatch(
+            &binding,
+            json!({"method": "session.refresh", "params": {"plan": tools_only,
+                "policy": "notes_until_rebuild", "generation": 1, "system_note": SYSTEM_NOTE}})
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .expect_err("a note for an unchanged system text was accepted");
+    assert_eq!(refused.detail.unwrap()["field"], "system_note");
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": tools_only, "policy": "notes_until_rebuild", "generation": 1}),
+        )
+        .await;
+    assert_eq!(reply["applies_from_next_run"], false, "{reply}");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Second turn. CALL_TOOL:bash", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let second: Vec<Value> = claude_requests(&rig)
+        .into_iter()
+        .filter(|request| request.to_string().contains("Second turn."))
+        .collect();
+    assert_eq!(second.len(), 2, "{second:?}");
+    for request in &second {
+        assert_eq!(request["system"], first["system"]);
+        assert_eq!(request["tools"], first["tools"]);
+    }
+    // No note went out, in any form: the only removal sentence is the gate's refusal in
+    // the tool result.
+    assert_eq!(
+        second[0].to_string().matches("no longer available").count(),
+        0,
+        "{}",
+        second[0]
+    );
+    assert_eq!(
+        second[1].to_string().matches("no longer available").count(),
+        1,
+        "{}",
+        second[1]
+    );
+    assert!(bash_refused(&second[1]), "{}", second[1]);
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
+
+    // The system text too: it applies at the next run's start, with the tools.
+    rig.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Changed OpenCode 2 system".into());
+    let both = without_tool(plan(&["aft", "prefrontal-core"]), "bash");
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": both, "policy": "notes_until_rebuild", "generation": 2,
+                "system_note": SYSTEM_NOTE}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 2, "{reply}");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Third turn.", "send_id": "third"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let third = claude_requests(&rig)
+        .into_iter()
+        .rfind(|request| request.to_string().contains("Third turn."))
+        .unwrap();
+    assert!(
+        third.to_string().contains("Changed OpenCode 2 system"),
+        "{third}"
+    );
+    assert!(
+        !claude_tools(&third).contains(&"bash".to_owned()),
+        "{third}"
+    );
+    assert!(!third.to_string().contains(SYSTEM_NOTE), "{third}");
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 2, "{baseline}");
+    rig.running.shutdown().await;
+}
+
+/// A run that starts on another model is a reconcile point: the provider's cache for the
+/// old model is no use to it, so a change waiting under notes applies with that run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_model_change_applies_a_waiting_plan_change() {
+    let rig = Rig::start_claude("real-opencode2-plan-notes-route").await;
+    let binding = rig.binding("ses_noteroute");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first",
+                "model": {"provider": "claude", "model": "claude-opus-5-5"},
+                "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": without_tool(plan(&["aft", "prefrontal-core"]), "bash"),
+                "policy": "notes_until_rebuild", "generation": 1}),
+        )
+        .await;
+    assert_eq!(reply["applies_from_next_run"], false, "{reply}");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Second turn.", "send_id": "second",
+                "model": {"provider": "claude", "model": "claude-sonnet-4-6"}}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let second = claude_requests(&rig)
+        .into_iter()
+        .rfind(|request| request.to_string().contains("Second turn."))
+        .unwrap();
+    assert_eq!(second["model"], "claude-sonnet-4-6", "{second}");
+    assert!(
+        !claude_tools(&second).contains(&"bash".to_owned()),
+        "{second}"
+    );
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    rig.running.shutdown().await;
+}
 /// A reply's output reference resolves to the tool output its own request showed the
 /// model under that number (llm-runner `output_refs`). The session's compaction provider
 /// manages it, so its requests show part numbers; the provider reads the tool result's

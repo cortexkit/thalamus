@@ -521,6 +521,21 @@ impl Opencode2Host {
         self.state_dir.to_string_lossy().into_owned()
     }
 
+    /// The wire protocol OpenCode 2 speaks to `provider`, as far as plan notes care: by the
+    /// AI SDK package the configuration names for it, else by its built-in id. A plan
+    /// note's form follows it (`runner::plan_notes::note_form`).
+    pub(crate) fn note_protocol(&self, provider: &str) -> crate::runner::plan_notes::Protocol {
+        use crate::runner::plan_notes::Protocol;
+        match (
+            provider,
+            self.config.providers["provider"][provider]["npm"].as_str(),
+        ) {
+            (_, Some("@ai-sdk/anthropic")) | ("anthropic", None) => Protocol::AnthropicMessages,
+            (_, Some("@ai-sdk/openai")) | ("openai", None) => Protocol::OpenAiResponses,
+            _ => Protocol::Other,
+        }
+    }
+
     pub fn new(ledger: SharedLedger, config: Config, root: &std::path::Path) -> Self {
         Self {
             ledger,

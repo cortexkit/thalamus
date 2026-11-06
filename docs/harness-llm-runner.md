@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 Both modules serve the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.8.12` in `Cargo.toml`): `thalamus-harness`
+`cortexkit-role-llm-runner` (pinned at `=0.8.15` in `Cargo.toml`): `thalamus-harness`
 for OpenCode 2 sessions and `thalamus-pi` for Pi heads. This document says what each
 declares and how this runner behaves where the contract leaves a choice; the
 contract crate defines every op, member and code.
@@ -26,7 +26,7 @@ tests pin them.
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix` |
-| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `call_identity`, `attachments`, `media_only_send`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `head_selection`, `notices`, `message_marks`, `history_intake` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `finish_reason`, `live_events`, `live_ids`, `message_senders`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `notices`, `message_marks`, `head_selection` |
+| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `call_identity`, `attachments`, `media_only_send`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `history_intake` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `finish_reason`, `live_events`, `live_ids`, `message_senders`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `notices`, `message_marks`, `head_selection` |
 | `delivery_order_modes` | `tool_result`, `turn_system`, `steer`, `idle_start` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
@@ -91,15 +91,36 @@ a different plan is `plan_drift`.
 
 The owner changes a session's plan with `session.refresh {plan, policy, generation}`.
 The runner fetches the new plan's items as admission does and holds them as the
-pending change. Its policy says when it applies: `immediately`, or at the next
-`on_prefix_rebuild`, `on_history_rebuild` or `on_system_rebuild`. `session.refresh_policy`
-moves it to another of these rungs, and `session.flush_prefix` applies it at the next
-run boundary. A change never applies
+pending change. Its policy says when it applies: `immediately`, or, for
+`on_prefix_rebuild`, `on_history_rebuild` and `on_system_rebuild` alike, at the next
+reconcile point: the first run whose first model request already rewrites the prompt
+from the history's first message, starts on another provider or model, or comes six
+hours after the oldest change still pending was accepted. Until then each request
+keeps the system text and tools in effect byte for byte, so the provider's prompt cache
+holds. An undo or restore is not a reconcile point by itself: it keeps the first
+message. `session.refresh_policy` moves the change to another policy, and
+`session.flush_prefix` applies it at the next run boundary. A change never applies
 inside a run. On both hosts the plugin or extension installs the new tools and system
 text in place at the first model request of the next run, and the change takes effect
 once it confirms the install. A change it cannot install stays pending and
 `session.baseline` reports the failure; a `required` change that fails ends the
 starting run `error` with `host_relaunch_failed`.
+
+On OpenCode 2 the owner may also choose `notes_until_rebuild` (`plan_notes`), with a
+short `system_note` when the system text changes. The change waits for the reconcile
+point as above, and the model is told of it meanwhile: the first request of the next
+run carries a plan note, a system message right after the run's prompt holding the
+owner's note and `Tool "{name}" is no longer available. Do not call it.` for each tool
+the new plan drops. The note is a runner record, never a stored message: every later
+request, after a module restart too, carries it at the same place with the same bytes
+until the change applies. A dropped tool's calls are refused with that sentence from
+acceptance on, while requests still offer it. OpenCode 2.2.3 sends such a message to
+the model as a system message only on Anthropic Messages to Claude Opus 4.8 and Claude 5
+or later, and as a `developer` item on OpenAI Responses; on any other route it would
+reach the model as the person's text, so there a change to the system text applies at
+the next run's start (`no_note_form`) and a change to tools alone keeps waiting, with no
+note. Pi doesn't declare `plan_notes`: Pi folds a system message into the leading
+prompt.
 
 ## Sends and runs
 

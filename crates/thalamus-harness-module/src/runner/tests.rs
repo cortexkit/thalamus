@@ -33,6 +33,8 @@ mod native_hold;
 mod parking_safety;
 #[path = "fixtures/pi/contract_tests.rs"]
 mod pi_fixtures;
+#[path = "tests_plan_notes.rs"]
+mod plan_notes_tests;
 #[path = "tests_recovery.rs"]
 mod recovery;
 #[path = "tests_registry.rs"]

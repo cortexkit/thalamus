@@ -128,6 +128,10 @@ async fn system_text_answer(
     arguments: &Value,
     tools: &Value,
 ) -> Result<Option<Value>, Box<dyn std::error::Error + Send + Sync>> {
+    // The plan-note fixture's system-text item carries the text it is answered with.
+    if let Some(text) = arguments["system_text"]["params"]["plan_notes_text"].as_str() {
+        return Ok(Some(system_text_of(text, tools)));
+    }
     if let Some(session) = fixture {
         let (ok, _) = post(
             "/system-text-default/fetch",
@@ -141,7 +145,14 @@ async fn system_text_answer(
     if arguments.get("system_text").is_none() || fixture.is_none() {
         return Ok(None);
     }
-    let text = "Conformance default system text.";
+    Ok(Some(system_text_of(
+        "Conformance default system text.",
+        tools,
+    )))
+}
+
+/// A `system_text` answer carrying `text`, composed for the catalog's `tools`.
+fn system_text_of(text: &str, tools: &Value) -> Value {
     let digest = cortexkit_role_tool_provider::catalog::system_text_digest(text);
     let mut names: Vec<&str> = tools
         .as_array()
@@ -150,9 +161,7 @@ async fn system_text_answer(
         .filter_map(|tool| tool["name"].as_str())
         .collect();
     names.sort_unstable();
-    Ok(Some(
-        json!({"text":text,"item_digest":digest,"preflight_digest":digest,"tool_names":names}),
-    ))
+    json!({"text":text,"item_digest":digest,"preflight_digest":digest,"tool_names":names})
 }
 
 fn scripted_tool_result(result: Value) -> Value {

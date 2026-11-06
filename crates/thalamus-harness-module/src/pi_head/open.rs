@@ -207,11 +207,46 @@ impl Endpoint {
                 return Ok(json!({"choice": choice}));
             }
             shim_v4::PI_SURFACE => {
+                // A pending change reaches its reconcile point at this run's start when the
+                // run goes to another provider or model than the previous request, or when
+                // the run's first request will already differ from the previous one at or
+                // before its first history message. Pi settles a run's surface here, before
+                // its first request is planned, so that request is predicted from the
+                // view it renders unless a ride answers a new one (`runner::plan_notes`).
+                let route = value["provider"]
+                    .as_str()
+                    .zip(value["model"].as_str())
+                    .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
+                    .map(|(provider, model)| format!("{provider}/{model}"));
+                self.runner
+                    .run_start_reconcile(reference, route.as_deref(), None)
+                    .await
+                    .map_err(|_| "shim_unavailable")?;
+                match self.runner.predicted_first(reference).await {
+                    Ok(first) => {
+                        self.runner
+                            .reconcile_on_first_change(reference, &first)
+                            .await
+                            .map_err(|_| "shim_unavailable")?;
+                        // Kept for the next run even when no model request asks the module
+                        // first (a session that needn't): a request that does replaces it
+                        // with what it actually rendered.
+                        self.runner
+                            .record_request_first(reference, first)
+                            .await
+                            .map_err(|_| "shim_unavailable")?;
+                    }
+                    // Without a prediction the change keeps waiting for another point.
+                    Err(refusal) => {
+                        tracing::debug!(target: "pi_head", session = %reference, code = %refusal.code,
+                            "a run's first request couldn't be predicted for the reconcile point");
+                    }
+                }
                 return self
                     .runner
                     .run_start_surface(reference)
                     .await
-                    .map_err(|_| "shim_unavailable")
+                    .map_err(|_| "shim_unavailable");
             }
             shim_v4::PI_SURFACE_CONFIRM => {
                 return self.confirm_surface(reference, session, &value).await
@@ -414,11 +449,32 @@ impl Endpoint {
             )
             .await
         {
-            Ok(Some(step)) => Ok(Ok(json!({
-                "plan": serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?,
-                "view_version": step.view_version,
-            }))),
-            Ok(None) => Ok(Ok(json!({}))),
+            Ok(Some(step)) => {
+                // What this request renders first, for the next run's reconcile point.
+                if let Err(refusal) = self
+                    .runner
+                    .record_request_first(
+                        reference,
+                        crate::runner::plan_notes::First::of_plan(&step.plan),
+                    )
+                    .await
+                {
+                    tracing::warn!(target: "pi_head", session = %reference, code = %refusal.code,
+                        "a request's first history item could not be kept");
+                }
+                Ok(Ok(json!({
+                    "plan": serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?,
+                    "view_version": step.view_version,
+                })))
+            }
+            Ok(None) => {
+                // A session without a compaction provider sends its history from its first
+                // stored message: that is what the next run compares with.
+                if let Ok(first) = self.runner.transcript_first(reference) {
+                    let _ = self.runner.record_request_first(reference, first).await;
+                }
+                Ok(Ok(json!({})))
+            }
             Err(refusal) => {
                 tracing::warn!(target: "pi_head", session = %reference, code = %refusal.code,
                     message = %refusal.message, "a model step was refused");

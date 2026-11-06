@@ -171,7 +171,10 @@ export type StepRenderedBody = {
 
 // POST /pi/surface (`Runner::run_surface`): the tools and system text a run must use.
 // `install` marks a change offered for install, which the extension reads back and
-// confirms through /pi/surface/confirm before the module puts it in effect.
+// confirms through /pi/surface/confirm before the module puts it in effect. The body
+// names the provider and model the run starts on: a pending plan change applies when
+// they differ from the session's previous request's, whose prompt cache is gone anyway.
+export type SurfaceBody = { provider?: string; model?: string };
 export type SurfaceAnswer = {
   generation?: number;
   tools?: PlanTool[];

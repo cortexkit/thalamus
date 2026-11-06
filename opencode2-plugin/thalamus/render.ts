@@ -32,7 +32,7 @@ import type {
   ToolResultValue,
   UserRow,
 } from "./host.ts";
-import type { HostPlan, PlanInsert, PlanItem, PlanPart, Ride } from "./wire.ts";
+import type { HostPlan, PlanInsert, PlanItem, PlanNote, PlanPart, Ride } from "./wire.ts";
 
 // A text item of a tool result's content.
 type ToolTextContent = Extract<Extract<ToolResultValue, { type: "content" }>["value"][number], { type: "text" }>;
@@ -427,4 +427,36 @@ export function renderWithPlan(
     if (at !== undefined && at > through) out.push(entry.message);
   }
   return out;
+}
+
+// `messages` with each plan note placed right after the user message it names: one
+// system message per text, notes for the same message in the order listed. A plan note
+// tells the model of a plan change that waits for the next prompt-cache rebuild
+// (`runner::plan_notes` in the module); it is never stored, so every request places the
+// same notes at the same messages and the bytes before them never change. OpenCode sends
+// such a system message to the model as the plan owner's words where the route allows it,
+// and the module lists notes only for those routes. `missing` names the notes whose
+// message the request doesn't carry (a view dropped it): they are left out, and the
+// module is told, so the next run places a fresh note.
+export function placePlanNotes(messages: readonly Message[], notes: readonly PlanNote[] | undefined) {
+  const byMessage = new Map<string, Message[]>();
+  for (const note of Array.isArray(notes) ? notes : []) {
+    if (typeof note?.after !== "string" || !Array.isArray(note.texts)) continue;
+    const placed = byMessage.get(note.after) ?? [];
+    for (const text of note.texts) {
+      if (typeof text === "string") placed.push({ role: "system", content: [{ type: "text", text }] } as Message);
+    }
+    byMessage.set(note.after, placed);
+  }
+  if (byMessage.size === 0) return { messages: messages as Message[], missing: [] as string[] };
+  const out: Message[] = [];
+  const found = new Set<string>();
+  for (const message of messages) {
+    out.push(message);
+    const id = message.role === "user" && typeof message.id === "string" ? message.id : undefined;
+    if (id === undefined || found.has(id) || !byMessage.has(id)) continue;
+    found.add(id);
+    out.push(...byMessage.get(id)!);
+  }
+  return { messages: out, missing: [...byMessage.keys()].filter((after) => !found.has(after)) };
 }

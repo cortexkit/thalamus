@@ -7,8 +7,10 @@ plans the module sends list the same parts and rides the library plans (`plan_at
 
 - Source: `cortexkit-compaction-view-wasm` 0.1.0 from `cortexkit/commons` commit
   `30b91ad2444ba2983d4ea3d727df21bb52745956`, built there with that checkout's
-  `Cargo.lock`. It builds on `cortexkit-compaction-view` 0.1.4, the same release the
-  module's `Cargo.toml` pins.
+  `Cargo.lock`. It builds on `cortexkit-compaction-view` 0.1.4. The module's
+  `Cargo.toml` pins 0.1.5, which only adds `first_change` (comparing two render plans)
+  and leaves `PLAN_VERSION`, every earlier vector and the pinned rendering checksums
+  unchanged, so this build renders the same bytes and was not rebuilt.
 - `compaction_view.wasm`: sha256 `038a1d46687da6c300746a5d6c41e413e31d646c493f05aa647ccc1674f8f6fd`,
   built on the Linux build server with rustc 1.99.0. The module embeds the source
   paths of the crates it takes from crates.io, under the build's cargo home (there

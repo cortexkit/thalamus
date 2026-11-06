@@ -282,12 +282,20 @@ impl HeadTools {
         if record.ended_reason.is_some() || record.expired_at.is_some() {
             return Err("session_not_served");
         }
-        let withheld = self
+        let (withheld, removed) = self
             .transport
             .lifetime(reference)
             .map_err(|_| "shim_unavailable")?
-            .map(|lifetime| lifetime.withheld)
+            .map(|lifetime| (lifetime.withheld, lifetime.removed))
             .unwrap_or_default();
+        // A tool a pending `notes_until_rebuild` change removes is still offered until the
+        // change applies, so the prompt cache holds; its calls are refused from acceptance
+        // on with the contract's removal sentence, which the model reads as the call's
+        // error (`plan_notes`).
+        if removed.contains(&tool) {
+            return Ok(Admitted::Answer(json!({"accepted": false,
+                "reason": cortexkit_role_llm_runner::plan_notes::tool_removal(&tool)})));
+        }
         if withheld.contains(&tool) {
             return Ok(Admitted::Answer(json!({"result": Outcome::ProviderError {
                 code: "tool_not_selected".into(),

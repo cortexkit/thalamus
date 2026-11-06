@@ -937,16 +937,7 @@ impl Compaction {
         entries: &[Entry],
         window: Option<&WindowBase>,
     ) -> Result<BTreeMap<(String, String), u64>, String> {
-        let _guard = self.lock(session_ref).lock_owned().await;
-        let mut views = self.read(session_ref)?.views;
-        views.at_step_boundary(entries, window, &facts.rules());
-        let version = views.applied_plan_version();
-        let mut plan = super::plan::host_plan(entries, views.applied.as_ref(), version, window)
-            .or_else(|_| super::plan::host_plan(entries, None, PLAN_VERSION, window))
-            .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
-        if let (Some(moved), None) = (&views.moved, window) {
-            plan.last_tag = last_number_after(entries, moved);
-        }
+        let plan = self.next_plan(session_ref, facts, entries, window).await?;
         let shown = plan.shown(entries);
         Ok(entries
             .iter()
@@ -957,6 +948,30 @@ impl Compaction {
                 })
             })
             .collect())
+    }
+
+    /// The plan the session's next model request renders from, unless a ride before it
+    /// answers a new view: the view that request renders (a pending view that still fits,
+    /// else the applied one) over `entries`, the session's numbered entries on its active
+    /// path. Nothing stored changes.
+    pub async fn next_plan(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+    ) -> Result<super::plan::HostPlan, String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut views = self.read(session_ref)?.views;
+        views.at_step_boundary(entries, window, &facts.rules());
+        let version = views.applied_plan_version();
+        let mut plan = super::plan::host_plan(entries, views.applied.as_ref(), version, window)
+            .or_else(|_| super::plan::host_plan(entries, None, PLAN_VERSION, window))
+            .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
+        if let (Some(moved), None) = (&views.moved, window) {
+            plan.last_tag = last_number_after(entries, moved);
+        }
+        Ok(plan)
     }
 
     /// How the session's parts are numbered when it moved here from another host.
