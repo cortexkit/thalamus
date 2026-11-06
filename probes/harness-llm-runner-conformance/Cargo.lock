@@ -249,6 +249,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-anthropic-policy"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f0989104beccb62001b824bbabe7b60fa868929363bd566643c42a127b005b1"
+dependencies = [
+ "httpdate",
+ "serde_json",
+]
+
+[[package]]
 name = "cortexkit-bus-naming"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -298,6 +308,22 @@ checksum = "12bf09b0c0f60249cd95cbcf9f3e4babb3b5c1322fc90a220744a8d8e85231c2"
 dependencies = [
  "async-trait",
  "sha2",
+]
+
+[[package]]
+name = "cortexkit-claustrum-client"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "379427f4cb7274b9f88c21dd96c50e50fb2e630a5c3cba65e67b314ee6394d7f"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-os",
+ "subc-protocol",
+ "subc-transport",
+ "tokio",
 ]
 
 [[package]]
@@ -2236,8 +2262,10 @@ dependencies = [
  "base64",
  "bytes",
  "cortexkit-agent-identity",
+ "cortexkit-anthropic-policy",
  "cortexkit-bus-naming",
  "cortexkit-bus-nats",
+ "cortexkit-claustrum-client",
  "cortexkit-compaction-view",
  "cortexkit-log",
  "cortexkit-paths",
