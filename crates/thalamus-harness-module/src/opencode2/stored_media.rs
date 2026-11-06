@@ -99,7 +99,7 @@ mod tests {
     /// How long the scan of one session of 160,000 messages takes, page by page, on a
     /// database in OpenCode 2.2.3's shape, open the way a running server keeps it (with
     /// its log and shared-memory files): every assistant row with a kilobyte of text and a
-    /// tool result of two, and one in 500 with a 40 KB image. Prints the slowest page and
+    /// tool result of 2 KB, and one in 500 with a 40 KB image. Prints the slowest page and
     /// the whole scan; a sweep runs one page per session.
     #[test]
     #[ignore = "measurement: run on Linux with --ignored --nocapture"]
