@@ -424,12 +424,14 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
 /// writing run's rich UI stamp (`include_rich_ui`) and the entry's display facts
 /// (`include_display_facts`). `senders` serves the sender and display marks of the send
 /// that wrote an entry without the other display facts, as raw `session.history` entries
-/// carry them.
+/// carry them. `display_rows` says the entries feed `session.history` display rows,
+/// which describe media by refs projected from the stored message.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ReadOptions {
     pub rich_ui: bool,
     pub display_facts: bool,
     pub senders: bool,
+    pub display_rows: bool,
 }
 
 /// Each tool call's stored times, in call order (llm-runner `read_display_facts`). An
@@ -940,6 +942,7 @@ impl Runner {
                 rich_ui: request.include_rich_ui,
                 display_facts: request.include_display_facts,
                 senders: false,
+                display_rows: false,
             },
         )
         .await
@@ -1057,8 +1060,11 @@ impl Runner {
             let message: Value =
                 serde_json::from_str(row.raw.get()).map_err(|_| unreadable(index, "not_json"))?;
             // Entries are served as the host stored them; inline reads put attachments
-            // in place.
-            let rendered = if media == MediaMode::Inline {
+            // in place. Display rows project an OpenCode 2 row's media from the stored
+            // message, so the read feeding them keeps it. (An OpenCode 1 session's display
+            // rows are projected from the rendered message, as they always were.)
+            let keep_media = options.display_rows && session.harness == crate::opencode2::HARNESS;
+            let rendered = if media == MediaMode::Inline && !keep_media {
                 super::attachments::inline(&message, &session.harness)
             } else {
                 None

@@ -469,6 +469,7 @@ impl Runner {
                     request.media.unwrap_or_default(),
                     super::read::ReadOptions {
                         senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
+                        display_rows: request.form() == HistoryForm::Display,
                         ..super::read::ReadOptions::default()
                     },
                 )
