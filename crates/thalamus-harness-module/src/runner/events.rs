@@ -2016,11 +2016,22 @@ impl Runner {
         // messages don't say how a step ended but which reports each turn's end itself
         // (`Host::turn_ending`). Asked with every delivery the run's sends handed over:
         // the send that started it and its steers, read from their records, since a send
-        // once delivered is no longer among the live ones.
+        // once delivered is no longer among the live ones. Asking waits on the host
+        // without the session's lock, while this pass already holds the events it is
+        // about to write, so the wait checks everything another pass could have written
+        // meanwhile (`session_io`, not the host-only check): another pass may have
+        // recorded the same delivery and started the same run, and this pass's copy must
+        // then be discarded, never written a second time.
         let mut host_endings = BTreeMap::new();
+        // The host is looked up only when a run is active, as before this question was
+        // asked, so a pass with no active run never needs the session's host.
+        let reports_endings = runs
+            .iter()
+            .any(|r| r.lineage == session.lineage && r.state == "active")
+            && self.host_for(&session)?.reports_turn_endings();
         for run in runs
             .iter()
-            .filter(|r| r.lineage == session.lineage && r.state == "active")
+            .filter(|r| reports_endings && r.lineage == session.lineage && r.state == "active")
         {
             let mut deliveries = Vec::new();
             for send_id in std::iter::once(&run.send_id)
@@ -2037,7 +2048,7 @@ impl Runner {
                 continue;
             }
             let ending = self
-                .session_io_host(
+                .session_io(
                     session_ref,
                     guard,
                     self.host_for(&session)?

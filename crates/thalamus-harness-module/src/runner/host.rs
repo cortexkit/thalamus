@@ -149,6 +149,13 @@ pub trait Host: Send + Sync {
     fn renders_compaction(&self) -> bool {
         false
     }
+    /// Whether this host reports how each turn ended ([`Host::turn_ending`]). Only such a
+    /// host is asked: asking means waiting on the host in the middle of an observation
+    /// pass, without the session's lock, so a host whose stored messages tell a run's
+    /// end is never asked at all.
+    fn reports_turn_endings(&self) -> bool {
+        false
+    }
     /// How the host's turn ended for a run whose deliveries are `deliveries`, for a host
     /// whose stored messages don't say how a step ended (an `anthropic-messages` body
     /// carries no finish reason) but which reports the end of each turn itself. `None`

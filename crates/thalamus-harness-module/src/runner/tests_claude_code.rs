@@ -313,6 +313,9 @@ impl host::Host for ReportingHost {
     fn landing_proves_step(&self) -> bool {
         true
     }
+    fn reports_turn_endings(&self) -> bool {
+        true
+    }
     async fn turn_ending(
         &self,
         _key: &str,

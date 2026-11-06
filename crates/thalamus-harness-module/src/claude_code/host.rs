@@ -827,6 +827,12 @@ impl Host for ClaudeCodeHost {
         true
     }
 
+    /// A Claude Code session's stored messages carry no finish reason, so each turn's end
+    /// comes from Claude Code's own `result` line.
+    fn reports_turn_endings(&self) -> bool {
+        true
+    }
+
     /// Model requests go to Anthropic, through the module's gateway.
     fn serves_provider(&self, provider: &str) -> bool {
         provider == "anthropic"
