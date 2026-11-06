@@ -5,6 +5,11 @@
 //! module's send that delivered a prompt, the view a reply was written under, a send
 //! delivered with a tool's result, a tool result Pi stores in the message after its
 //! call) and the part numbers earlier requests recorded.
+//!
+//! Two reads come first, since a provider makes both whenever it sets a session up, so a
+//! module restart makes them on every session at once: the newest summary's end, the
+//! message the view's cut names, and a page from that message on. Each reads that one
+//! message beside the window the call reads anyway.
 
 use cortexkit_role_compaction::read::{Detail, Entry, ReadRequest, Select};
 use serde_json::Value;
@@ -451,32 +456,48 @@ async fn long_session(shape: Shape, rows: usize, kept: usize) -> Rig {
     rig
 }
 
-/// What one read of a message before the window costs: the read itself, then the same
-/// read answered as before, from the whole transcript. Answers the messages read one at
-/// a time, the rows listed, and the milliseconds each took.
-async fn one_message_cost(rig: &Rig) -> ((usize, usize, f64), (usize, f64)) {
-    let rows = rig.host.rows.lock().unwrap().clone();
-    let carrier = step_row(&rows, rows.len() / 3);
-    let params = params(mids(&[&mid(carrier)]), false, None);
+/// What a read before the window costs, against the whole-transcript read it replaces.
+struct Cost {
+    /// Messages read one at a time, rows listed and milliseconds, for the read itself.
+    messages: usize,
+    listed: usize,
+    served_ms: f64,
+    /// Rows listed and milliseconds for the same read answered from the whole
+    /// transcript, as the runner answered it before.
+    whole_listed: usize,
+    whole_ms: f64,
+}
+
+/// The [`Cost`] of reading `params`, whose answer both ways is checked to be the same.
+async fn cost(rig: &Rig, params: &Value) -> (Value, Cost) {
     let (_, listed_before, messages_before) = rig.host.reads();
     let started = std::time::Instant::now();
-    let (answer, _) = served(rig, &params).await;
+    let (answer, _) = served(rig, params).await;
     let served_ms = started.elapsed().as_secs_f64() * 1e3;
     let (_, listed_after, messages_after) = rig.host.reads();
     let started = std::time::Instant::now();
-    let expected = whole(rig, &params).await;
+    let expected = whole(rig, params).await;
     let whole_ms = started.elapsed().as_secs_f64() * 1e3;
     let (_, listed_whole, _) = rig.host.reads();
-    assert_eq!(answer, expected);
+    same_bytes(&params.to_string(), &answer, &expected);
+    let cost = Cost {
+        messages: messages_after - messages_before,
+        listed: listed_after - listed_before,
+        served_ms,
+        whole_listed: listed_whole - listed_after,
+        whole_ms,
+    };
+    (answer, cost)
+}
+
+/// The [`Cost`] of reading one model step's message a third of the way into the session,
+/// before the window.
+async fn one_message_cost(rig: &Rig) -> Cost {
+    let rows = rig.host.rows.lock().unwrap().clone();
+    let carrier = step_row(&rows, rows.len() / 3);
+    let (answer, cost) = cost(rig, &params(mids(&[&mid(carrier)]), false, None)).await;
     assert_eq!(answer["entries"][0]["mid"], mid(carrier).as_str());
-    (
-        (
-            messages_after - messages_before,
-            listed_after - listed_before,
-            served_ms,
-        ),
-        (listed_whole - listed_after, whole_ms),
-    )
+    cost
 }
 
 /// A read of one message before the window reads that message and the few its entry
@@ -485,11 +506,15 @@ async fn one_message_cost(rig: &Rig) -> ((usize, usize, f64), (usize, f64)) {
 async fn one_message_before_the_window_reads_a_few_messages(shape: Shape) {
     const KEPT: usize = 40;
     let rig = long_session(shape, 400, KEPT).await;
-    let ((messages, listed, _), (whole_listed, _)) = one_message_cost(&rig).await;
-    assert!(messages <= 4, "{messages} messages read one at a time");
-    assert!(listed <= KEPT, "{listed} rows listed");
+    let cost = one_message_cost(&rig).await;
+    assert!(
+        cost.messages <= 4,
+        "{} messages read one at a time",
+        cost.messages
+    );
+    assert!(cost.listed <= KEPT, "{} rows listed", cost.listed);
     assert_eq!(
-        whole_listed,
+        cost.whole_listed,
         rig.next(),
         "the whole transcript lists every row"
     );
@@ -505,22 +530,53 @@ async fn pi_one_message_before_the_window_reads_a_few_messages() {
     one_message_before_the_window_reads_a_few_messages(Shape::Pi).await;
 }
 
-/// The same read on a 6,000-message session, measured: what it reads and how long it
-/// takes, against the whole-transcript read it replaces. Release mode with
-/// `--nocapture` prints numbers worth reading.
+/// Reads before the window on a 6,000-message session whose window keeps the newest 500,
+/// measured: what each reads and how long it takes, against the whole-transcript read it
+/// replaces. One message a third of the way in; the cut's message, as a provider's setup
+/// reads it; and a page from the cut on, 512 KiB in compact form, as setup pages it.
+/// Release mode with `--nocapture` prints numbers worth reading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement: run in release mode with --nocapture"]
-async fn one_message_before_the_window_on_a_6000_message_session() {
+async fn reads_before_the_window_on_a_6000_message_session() {
     for shape in [Shape::Opencode2, Shape::Pi] {
         let rig = long_session(shape, 6_000, 500).await;
-        let ((messages, listed, served_ms), (whole_listed, whole_ms)) =
-            one_message_cost(&rig).await;
-        println!(
-            "one message before the window {shape:?}: messages={} read: {messages} \
-             one at a time, {listed} rows listed, {served_ms:.1} ms; \
-             whole transcript: {whole_listed} rows listed, {whole_ms:.1} ms",
-            rig.next()
-        );
-        assert!(messages <= 4);
+        let base = rig
+            .compaction()
+            .sessions
+            .window_base(&rig.key)
+            .unwrap()
+            .unwrap();
+        let reads = [
+            ("one message", None),
+            (
+                "the cut message",
+                Some(params(mids(&[&base.through]), true, None)),
+            ),
+            (
+                "a page from the cut on",
+                Some(params(
+                    after(Some(base.ordinal - 1), None),
+                    true,
+                    Some(512 << 10),
+                )),
+            ),
+        ];
+        for (label, read) in reads {
+            let cost = match read {
+                None => one_message_cost(&rig).await,
+                Some(read) => cost(&rig, &read).await.1,
+            };
+            println!(
+                "{label} before the window {shape:?}: messages={} read: {} one at a time, \
+                 {} rows listed, {:.1} ms; whole transcript: {} rows listed, {:.1} ms",
+                rig.next(),
+                cost.messages,
+                cost.listed,
+                cost.served_ms,
+                cost.whole_listed,
+                cost.whole_ms
+            );
+            assert!(cost.messages <= 4, "{label}");
+        }
     }
 }
