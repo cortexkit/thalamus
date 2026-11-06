@@ -150,48 +150,40 @@ impl HeadTools {
             }
             ToolOp::Execute => {}
         }
-        // A repeated `execute` of a call already running waits on it rather than running
-        // it twice.
-        let already = self.running.lock().unwrap().get(&running_key).cloned();
-        if let Some(answer) = already {
-            return Ok(self.settle(running_key, answer).await);
-        }
-        let lane = self.lane(reference, session).await?;
-        let tool = value["tool"]
-            .as_str()
-            .filter(|tool| !tool.is_empty() && tool.len() <= 256)
-            .ok_or("invalid_request")?
-            .to_owned();
-        if !value["args"].is_object() {
-            return Err("invalid_request");
-        }
-        let record = self
-            .runner
-            .session(reference)
-            .map_err(|_| "shim_unavailable")?
-            .ok_or("session_missing")?;
-        if record.ended_reason.is_some() || record.expired_at.is_some() {
-            return Err("session_not_served");
-        }
-        let withheld = self
-            .transport
-            .lifetime(reference)
-            .map_err(|_| "shim_unavailable")?
-            .map(|lifetime| lifetime.withheld)
-            .unwrap_or_default();
-        if withheld.contains(&tool) {
-            return Ok(json!({"result": Outcome::ProviderError {
-                code: "tool_not_selected".into(),
-                message: "the session's pending plan no longer offers this tool".into(),
-                detail: Value::Null,
-            }}));
-        }
-        let handle = record.host.clone().ok_or("session_missing")?;
+        // The call's key is claimed before anything below waits. A repeated `execute` of the
+        // same call (the host asking again after its first request timed out) that arrives
+        // while this one still freezes the lane or reads the session then finds the key and
+        // waits on this call's answer, instead of running the call a second time.
         let (settled, answer) = tokio::sync::watch::channel(None);
-        self.running
-            .lock()
-            .unwrap()
-            .insert(running_key.clone(), answer.clone());
+        let already = {
+            let mut running = self.running.lock().unwrap();
+            match running.get(&running_key) {
+                Some(already) => Some(already.clone()),
+                None => {
+                    running.insert(running_key.clone(), answer.clone());
+                    None
+                }
+            }
+        };
+        if let Some(already) = already {
+            return Ok(self.settle(running_key, already).await);
+        }
+        let (lane, tool, handle) = match self.admit(reference, session, value).await {
+            Ok(Admitted::Run { lane, tool, handle }) => (lane, tool, handle),
+            Ok(Admitted::Answer(reply)) => {
+                self.unclaim(&running_key, &settled, &answer, reply.clone());
+                return Ok(reply);
+            }
+            Err(reason) => {
+                self.unclaim(
+                    &running_key,
+                    &settled,
+                    &answer,
+                    json!({"accepted": false, "reason": reason}),
+                );
+                return Err(reason);
+            }
+        };
         let transport = self.transport.clone();
         let running = self.running.clone();
         let reference = reference.to_owned();
@@ -254,4 +246,82 @@ impl HeadTools {
         }
         settled
     }
+
+    /// The checks before a call starts: its lane, its tool and arguments, and a session
+    /// still served whose pending plan still offers the tool. Answers what the call runs
+    /// with, or the answer it gets instead.
+    async fn admit(
+        &self,
+        reference: &str,
+        session: &str,
+        value: &Value,
+    ) -> Result<Admitted, &'static str> {
+        let lane = self.lane(reference, session).await?;
+        let tool = value["tool"]
+            .as_str()
+            .filter(|tool| !tool.is_empty() && tool.len() <= 256)
+            .ok_or("invalid_request")?
+            .to_owned();
+        if !value["args"].is_object() {
+            return Err("invalid_request");
+        }
+        let record = self
+            .runner
+            .session(reference)
+            .map_err(|_| "shim_unavailable")?
+            .ok_or("session_missing")?;
+        if record.ended_reason.is_some() || record.expired_at.is_some() {
+            return Err("session_not_served");
+        }
+        let withheld = self
+            .transport
+            .lifetime(reference)
+            .map_err(|_| "shim_unavailable")?
+            .map(|lifetime| lifetime.withheld)
+            .unwrap_or_default();
+        if withheld.contains(&tool) {
+            return Ok(Admitted::Answer(json!({"result": Outcome::ProviderError {
+                code: "tool_not_selected".into(),
+                message: "the session's pending plan no longer offers this tool".into(),
+                detail: Value::Null,
+            }})));
+        }
+        let handle = record.host.clone().ok_or("session_missing")?;
+        Ok(Admitted::Run { lane, tool, handle })
+    }
+
+    /// Release the key a call claimed but never started. A request that came for the call
+    /// meanwhile, waiting on `answer`, gets `reply`, the answer the starting request got;
+    /// the key is then free for the host to try the call again.
+    fn unclaim(
+        &self,
+        running_key: &(String, String),
+        settled: &tokio::sync::watch::Sender<Option<Value>>,
+        answer: &tokio::sync::watch::Receiver<Option<Value>>,
+        reply: Value,
+    ) {
+        let _ = settled.send(Some(reply));
+        let mut running = self.running.lock().unwrap();
+        if running
+            .get(running_key)
+            .is_some_and(|current| current.same_channel(answer))
+        {
+            running.remove(running_key);
+        }
+    }
 }
+
+/// What [`HeadTools::admit`] found a call may do.
+enum Admitted {
+    /// Run `tool` in `lane`, for the session the host knows by `handle`.
+    Run {
+        lane: Arc<Lane>,
+        tool: String,
+        handle: thalamus_harness::contract::SessionHandle,
+    },
+    /// Don't run it: the host is answered this.
+    Answer(Value),
+}
+
+#[cfg(test)]
+mod tests;
