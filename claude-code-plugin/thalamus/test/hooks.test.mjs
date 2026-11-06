@@ -39,7 +39,11 @@ test("every attachment Claude Code injects on its own is left out of the request
   const attachment = hooks().get("prompt.attachment");
   for (const [type, text] of INJECTED) {
     const e = { type, text, origin: { kind: "engine" } };
-    assert.deepEqual(await attachment({}, e, unreached), { text: null }, type);
+    // Claude Code's own rendering, which would keep the text, is never asked.
+    const asked = [];
+    const render = async (input) => { asked.push(input); return { text: input.text }; };
+    assert.deepEqual(await attachment({}, e, render), { text: null }, type);
+    assert.deepEqual(asked, [], type);
   }
 });
 

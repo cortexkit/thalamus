@@ -466,7 +466,8 @@ impl PlanTools for Held {
 
 /// A call held longer than Claude Code waits without word from the server (its idle limit,
 /// set to three seconds here) is kept alive by the server's progress, and its whole
-/// result reaches the model, however long; the tool's long description does too.
+/// result reaches the model, however long; the tool's long description does too. Claude
+/// Code looks at a running call's idleness every 30 seconds, so the call is held for 40.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; stand-in model, no quota"]
 async fn real_claude_code_waits_out_a_held_call_and_reads_its_whole_result() {
@@ -477,7 +478,7 @@ async fn real_claude_code_waits_out_a_held_call_and_reads_its_whole_result() {
         "Explains itself at length. ".repeat(750)
     );
     let lane = Arc::new(Held {
-        hold: Duration::from_secs(8),
+        hold: Duration::from_secs(40),
         text: text.clone(),
         description: description.clone(),
         started: Mutex::default(),

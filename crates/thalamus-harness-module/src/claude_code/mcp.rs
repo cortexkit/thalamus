@@ -16,8 +16,9 @@
 //! one JSON-RPC message to [`PATH`]. A tool call is answered as a stream of server-sent
 //! events, so a call held for many minutes (one waiting on a person's consent, or a long
 //! task) stays within Claude Code's limits. Claude Code 2.1.318 gives an HTTP server's
-//! request 60 seconds to its first byte, aborts a tool call that sends neither its result
-//! nor a progress notification for five minutes, and ends any call after about 28 hours.
+//! request 60 seconds to its first byte, aborts a tool call that has sent neither its result
+//! nor a progress notification for five minutes (it looks every 30 seconds), and ends any
+//! call after about 28 hours.
 //! The stream starts at once, and a progress notification follows every
 //! [`keepalive`](set_keepalive_for_test) while the call runs, under the progress token
 //! Claude Code puts on every call. A call the plan bounds is stopped at its bound, as the
