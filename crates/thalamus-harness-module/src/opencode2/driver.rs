@@ -71,6 +71,10 @@ pub struct Driver {
     /// over again. A row whose contents changed since (an answer still being written)
     /// is handed again.
     handed: Mutex<HashMap<String, HashMap<String, u64>>>,
+    /// Per session, the messages OpenCode said it rewrote (`session.message.content.updated`)
+    /// since the last pass. A pass reads only messages newer than the newest the runner
+    /// stores, so it reads each of these again by id for the host's kept transcript.
+    rewritten: Mutex<HashMap<String, std::collections::BTreeSet<String>>>,
 }
 
 impl Driver {
@@ -81,6 +85,7 @@ impl Driver {
             schedules: Mutex::new(HashMap::new()),
             passes: Mutex::new(HashMap::new()),
             handed: Mutex::new(HashMap::new()),
+            rewritten: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
         });
         tokio::spawn(follow(Arc::downgrade(&driver)));
@@ -148,6 +153,23 @@ impl Driver {
                 .schedule(native)
                 .execution_ended(tokio::time::Instant::now()),
             "session.execution.started" => self.schedule(native).execution_started(),
+            // OpenCode 2.2.3 publishes this when it replaces a stored assistant message's
+            // content, which can be a message the runner already stores and so one no
+            // pass reads again.
+            "session.message.content.updated" => {
+                let data = &event["data"];
+                if let Some(mid) = data["messageID"]
+                    .as_str()
+                    .or_else(|| data["assistantMessageID"].as_str())
+                {
+                    self.rewritten
+                        .lock()
+                        .unwrap()
+                        .entry(native.to_owned())
+                        .or_default()
+                        .insert(mid.to_owned());
+                }
+            }
             _ => {}
         }
         if effect::of(kind) == effect::Effect::Pass {
@@ -190,6 +212,7 @@ impl Driver {
         }
         self.passes.lock().unwrap().remove(native);
         self.handed.lock().unwrap().remove(native);
+        self.rewritten.lock().unwrap().remove(native);
     }
 
     /// Bring `native`'s new finished messages in now, so what the runner stores is
@@ -197,9 +220,9 @@ impl Driver {
     /// doesn't hold, nothing else is done: the runner's own state is already current,
     /// and the driver's own passes look after a running session.
     pub(crate) async fn bring_in(&self, native: &str) -> Result<(), crate::Error> {
-        // The pass is awaited here directly, not through another async layer: a caller's
-        // pass runs on the caller's stack, and each layer would keep its own copy of the
-        // pass's (large) future there in a debug build.
+        // The pass is awaited here directly, not through another async layer: each layer
+        // would keep its own copy of the pass's (large) future in a debug build. The host
+        // runs this on a task of its own ([`Opencode2Host::bring_in`]).
         let outcome = self.pass(native, true).await;
         self.note(native, &outcome);
         outcome
@@ -351,6 +374,17 @@ impl Driver {
             }
             _ => false,
         };
+        // The host's kept transcript takes what the pass read, so a step's read of the
+        // window needs nothing from the server. After an undo this also drops the removed
+        // messages from it, in the same pass that cuts them from the runner's line.
+        // Both are boxed so that the pass's own future, already large in a debug build,
+        // doesn't grow by theirs.
+        let rewritten = Box::pin(self.read_rewritten(&client, native, &fresh)).await;
+        Box::pin(
+            self.host
+                .passed(native, survivor.as_deref(), &fresh, rewritten.as_deref()),
+        )
+        .await;
         let hashes: HashMap<String, u64> = fresh
             .iter()
             .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row_hash(row))))
@@ -425,6 +459,33 @@ impl Driver {
             Ok(false) => Activity::Idle,
             Err(_) => Activity::Unknown,
         })
+    }
+
+    /// The messages OpenCode rewrote since `native`'s last pass, each as the server serves
+    /// it now (`None` when it holds none by that id), for the host's kept transcript:
+    /// those not among `fresh`, which the pass read anyway. `None` when one can't be read,
+    /// and the kept transcript is then read again whole.
+    async fn read_rewritten(
+        &self,
+        client: &Client,
+        native: &str,
+        fresh: &[Value],
+    ) -> Option<Vec<(String, Option<Value>)>> {
+        let Some(mids) = self.rewritten.lock().unwrap().remove(native) else {
+            return Some(Vec::new());
+        };
+        let mut rows = Vec::new();
+        for mid in mids {
+            if fresh
+                .iter()
+                .any(|row| row["id"].as_str() == Some(mid.as_str()))
+            {
+                continue;
+            }
+            let row = client.message(native, &mid).await.ok()?;
+            rows.push((mid, row));
+        }
+        Some(rows)
     }
 
     /// Keep an undo's survivors by copying them to a new history line: the whole
@@ -671,6 +732,8 @@ async fn follow(driver: Weak<Driver>) {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             continue;
         };
+        // Changes made while the stream was down may include ones no pass reads.
+        current.host.events_connected().await;
         for (_, _, native) in current.host.hosted_sessions() {
             current.wake(&native);
         }

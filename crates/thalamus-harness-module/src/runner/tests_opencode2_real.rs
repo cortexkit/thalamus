@@ -4329,6 +4329,11 @@ impl CostHead {
     /// the newest `COST_KEPT` messages. Every turn adds a prompt and a reply, so the cut
     /// always falls on a reply. Returns the module's CPU for `session.apply_view`.
     async fn hand_over(&mut self, rig: &Rig) -> u64 {
+        self.hand_over_keeping(rig, COST_KEPT).await
+    }
+
+    /// [`Self::hand_over`], with a cut that keeps the newest `kept` messages.
+    async fn hand_over_keeping(&mut self, rig: &Rig, kept: usize) -> u64 {
         use cortexkit_role_compaction::read::Role;
         use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
         self.version += 1;
@@ -4336,7 +4341,7 @@ impl CostHead {
             .call(
                 &self.binding,
                 "session.read",
-                json!({"from_ordinal": self.total - COST_KEPT, "limit": 1}),
+                json!({"from_ordinal": self.total - kept, "limit": 1}),
             )
             .await;
         let through = read["messages"][0]["mid"]
@@ -4603,6 +4608,195 @@ async fn opencode2_turn_cost_by_turns_taken() {
     );
     eprintln!("opencode2 turns taken: aged raw_cpu_us={aged_cpus:?}");
     eprintln!("opencode2 turns taken: fresh raw_cpu_us={fresh_cpus:?}");
+    rig.running.shutdown().await;
+}
+
+/// Where two transcripts differ, briefly: their lengths and the first message that differs.
+fn first_difference(a: &[Value], b: &[Value]) -> String {
+    let at = a.iter().zip(b).position(|(a, b)| a != b);
+    format!(
+        "{} vs {} messages, first differing at {at:?}: {} vs {}",
+        a.len(),
+        b.len(),
+        at.map_or(Value::Null, |at| a[at].clone()),
+        at.map_or(Value::Null, |at| b[at].clone())
+    )
+}
+
+/// How many requests to the server reads of `native`'s window made so far.
+fn window_requests(native: &str) -> usize {
+    crate::opencode2::WINDOW_READS
+        .lock()
+        .unwrap()
+        .get(native)
+        .map_or(0, |reads| reads.0)
+}
+
+/// Check that the window of the session `reference` (OpenCode's `native`), as the host's
+/// kept transcript answers it, is the window as the server lists it now, read afresh. The
+/// server may still write after a turn ends (the marker a view's cut asks for), so the
+/// listing is read until two reads a second apart agree; then the driver passes over the
+/// session, as each model request's step starts with. Answers how many requests to the
+/// server the kept window's read made.
+async fn kept_window_is_listed(rig: &Rig, reference: &str, native: &str, label: &str) -> usize {
+    let host = rig.running.host();
+    let sessions = &rig.runner.compaction().unwrap().sessions;
+    let cut = match sessions.window_base(reference).unwrap() {
+        Some(base) => base.through,
+        None => sessions
+            .applied_cut(reference)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{label}: the session has no cut")),
+    };
+    let listing = || host.server_messages_after(native, Some(&cut));
+    let mut listed = listing().await.unwrap().expect("the cut is on the path");
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let again = listing().await.unwrap().unwrap();
+        if again == listed {
+            break;
+        }
+        listed = again;
+    }
+    host.bring_in(native).await.unwrap();
+    let before = window_requests(native);
+    let kept = host
+        .finished_messages_after(native, Some(&cut))
+        .await
+        .unwrap()
+        .unwrap();
+    let made = window_requests(native) - before;
+    assert!(
+        kept == listed,
+        "{label}: {}",
+        first_difference(&kept, &listed)
+    );
+    made
+}
+
+/// A session's window as the host keeps it is the window the server lists, read afresh,
+/// through a long run of turns with new views, an undo, the driver's event stream
+/// connecting again and the memory budget dropping the kept transcript. Once kept, a read
+/// of the window asks the server nothing: the driver's passes keep it current. After the
+/// stream connects again or the transcript is dropped, one read reads the window from the
+/// server, and the reads after it ask nothing again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_kept_windows_are_the_windows_the_server_lists() {
+    const SIZE: usize = 400;
+    const KEPT: usize = 300;
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-kept-windows", Some(mc.clone())).await;
+    let (prompt, reply) = cost_shapes(&rig).await;
+    let id = "ses_keptwindows01";
+    seed_cost_history(&rig, id, &prompt, &reply, SIZE);
+    let mut rig = rig;
+    rig.restart().await;
+    super::test_providers::attach_to_runner(&rig.runner, &rig.store, &mc);
+    let (mut head, _) = CostHead::start(&rig, id, SIZE).await;
+    head.hand_over_keeping(&rig, KEPT).await;
+    // The view applies at this turn's step, and the window is kept from then on.
+    head.turn(&rig).await;
+    let reference = head.binding.session_ref().unwrap();
+    let native = native_of(&rig, &head.binding);
+    kept_window_is_listed(&rig, &reference, &native, "the first view").await;
+    // A message OpenCode rewrites is read again by id: the server serves it by id as it
+    // lists it.
+    let client = rig.running.host().running_client().await.unwrap();
+    let listed = server_api(
+        &rig,
+        "GET",
+        &format!("/api/session/{native}/message?order=desc&limit=40"),
+        None,
+    );
+    for row in listed["data"].as_array().unwrap() {
+        let mid = row["id"].as_str().unwrap();
+        let by_id = client.message(&native, mid).await.unwrap();
+        assert_eq!(by_id.as_ref(), Some(row), "message {mid} by id");
+    }
+    let mut quiet = Vec::new();
+    for n in 0..9 {
+        if n % 3 == 2 {
+            head.hand_over_keeping(&rig, KEPT).await;
+        }
+        head.turn(&rig).await;
+        quiet.push(kept_window_is_listed(&rig, &reference, &native, &format!("turn {n}")).await);
+    }
+
+    // A person undoes the last turn: the server removes its prompt and its reply.
+    let before = rig.runner.session(&reference).unwrap().unwrap();
+    let rows = server_api(
+        &rig,
+        "GET",
+        &format!("/api/session/{native}/message?order=desc&limit=20"),
+        None,
+    );
+    let undone = rows["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{rows}"))
+        .iter()
+        .find(|row| row["type"] == "user")
+        .and_then(|row| row["id"].as_str())
+        .unwrap()
+        .to_owned();
+    server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{native}/revert/stage"),
+        Some(&json!({"messageID": undone})),
+    );
+    server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{native}/revert/commit"),
+        None,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while rig
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .history_version
+        == before.history_version
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the undo never reached the runner"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    quiet.push(kept_window_is_listed(&rig, &reference, &native, "after the undo").await);
+    head.turn(&rig).await;
+    quiet.push(kept_window_is_listed(&rig, &reference, &native, "the turn after the undo").await);
+
+    // The driver's event stream connects again: one read reads the window again.
+    rig.running.host().events_connected().await;
+    let reread = kept_window_is_listed(&rig, &reference, &native, "after reconnecting").await;
+    assert!(
+        reread > 0,
+        "the window wasn't read again after the stream connected"
+    );
+    head.turn(&rig).await;
+    quiet.push(
+        kept_window_is_listed(&rig, &reference, &native, "the turn after reconnecting").await,
+    );
+
+    // The memory budget drops the kept transcript: one read reads the window again.
+    rig.running.host().evict_transcript(&native).await;
+    let reread = kept_window_is_listed(&rig, &reference, &native, "after the eviction").await;
+    assert!(
+        reread > 0,
+        "the window wasn't read again after it was dropped"
+    );
+    head.turn(&rig).await;
+    quiet.push(
+        kept_window_is_listed(&rig, &reference, &native, "the turn after the eviction").await,
+    );
+    assert!(
+        quiet.iter().all(|requests| *requests == 0),
+        "reads of a kept window asked the server: {quiet:?}"
+    );
     rig.running.shutdown().await;
 }
 
