@@ -3844,12 +3844,24 @@ fn pi_turns(
 /// [`pi_turns`], with the journal entries stamped `at` (RFC 3339).
 fn pi_turns_at(
     lines: &mut Vec<String>,
-    mut parent: Option<String>,
+    parent: Option<String>,
     from: usize,
     count: usize,
     at: &str,
 ) -> Option<String> {
-    let text = "x".repeat(200);
+    pi_turns_sized(lines, parent, from, count, at, 200)
+}
+
+/// [`pi_turns_at`], with `text_bytes` of text in each prompt, result and reply.
+fn pi_turns_sized(
+    lines: &mut Vec<String>,
+    mut parent: Option<String>,
+    from: usize,
+    count: usize,
+    at: &str,
+    text_bytes: usize,
+) -> Option<String> {
+    let text = "x".repeat(text_bytes);
     for n in from..from + count {
         let id = format!("e{n}");
         let message = match n % 4 {
@@ -4062,30 +4074,7 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
         // it a person's turn (history from before the attach starts no run).
         let turn = |leaf: Option<String>, next: &mut usize| {
             let mut appended = Vec::new();
-            let at = {
-                let ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as i64;
-                let (days, rest) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
-                // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
-                let z = days + 719_468;
-                let era = z.div_euclid(146_097);
-                let doe = z - era * 146_097;
-                let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-                let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-                let mp = (5 * doy + 2) / 153;
-                let day = doy - (153 * mp + 2) / 5 + 1;
-                let month = if mp < 10 { mp + 3 } else { mp - 9 };
-                let year = yoe + era * 400 + i64::from(month <= 2);
-                format!(
-                    "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
-                    rest / 3_600_000,
-                    rest / 60_000 % 60,
-                    rest / 1_000 % 60,
-                    rest % 1_000
-                )
-            };
+            let at = now_rfc3339();
             let leaf = pi_turns_at(&mut appended, leaf, *next, 4, &at);
             *next += 4;
             let mut journal = std::fs::OpenOptions::new()
@@ -4167,6 +4156,243 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
         );
         eprintln!("pi step cost: entries={size} raw_cpu_us={cpus:?}");
         eprintln!("pi step cost: entries={size} raw_wall_us={walls:?}");
+    }
+}
+
+/// Now, as Pi stamps a journal entry (RFC 3339, milliseconds, UTC).
+fn now_rfc3339() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let (days, rest) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rest / 3_600_000,
+        rest / 60_000 % 60,
+        rest / 1_000 % 60,
+        rest % 1_000
+    )
+}
+
+/// What each model request's step answer costs on a Pi head, by the size of its window.
+/// A head holds 1,400 journal entries in turns of four (a prompt, a tool call, its result
+/// and a reply), each text about 3 KB; the compaction provider's view keeps the newest
+/// 100, 500 or 1,000 entries. Before each step Pi appends one turn and its extension
+/// hands the entries over on the batch route, and the step goes through Pi's step route
+/// as in production; a new view cuts back to the same size every 50 steps. Each step's
+/// time is read from the `step answer` line the module logs for it (the whole answer,
+/// and its compaction part), and its CPU is the process's CPU while the step route
+/// answers. `THALAMUS_COST_TURNS` measured steps per size (100 by default) after 3
+/// warm-up steps; `THALAMUS_COST_WINDOWS` (comma-separated) measures only those window
+/// sizes. Prints the median and 95th percentile of each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement: run in release mode with --nocapture"]
+async fn pi_step_compaction_cost_by_window_size() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    const SIZE: usize = 1_400;
+    const WARM_UP: usize = 3;
+    const EVERY: usize = 50;
+    const TEXT: usize = 3_000;
+    let steps: usize = std::env::var("THALAMUS_COST_TURNS")
+        .ok()
+        .and_then(|turns| turns.parse().ok())
+        .unwrap_or(100);
+    let windows: Vec<usize> = std::env::var("THALAMUS_COST_WINDOWS")
+        .map(|sizes| {
+            sizes
+                .split(',')
+                .map(|size| size.trim().parse().unwrap())
+                .collect()
+        })
+        .unwrap_or_else(|_| vec![100, 500, 1_000]);
+    // The step is served on this thread, where its `step answer` line is captured.
+    let (answers, _guard) = crate::logging::tests::Lines::of(&["step answer"]);
+    let median_p95 = |values: &[u64]| {
+        let mut sorted = values.to_vec();
+        sorted.sort_unstable();
+        let at = |q: f64| sorted[((sorted.len() as f64 - 1.0) * q).round() as usize];
+        (at(0.5), at(0.95))
+    };
+    for window in windows {
+        let f = fixture();
+        f.source.compaction.store(true, Ordering::SeqCst);
+        let mc = Arc::new(Mc::default());
+        attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+        let session = format!("phases-{window}");
+        let reference = reference(&session);
+        let file = f._dir.path().join(format!("{session}.jsonl"));
+        let mut lines = vec![json!({"type": "session", "version": 3, "id": session,
+            "timestamp": "2026-11-04T10:00:00.000Z", "cwd": "/project"})
+        .to_string()];
+        let mut leaf = pi_turns_sized(&mut lines, None, 0, SIZE, "2026-11-04T10:00:00.000Z", TEXT);
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        let mut open_payload = payload(&session);
+        open_payload["session_file"] = json!(file);
+        open_payload["launch"] = json!(launch_for_file(&f, &file));
+        open_payload["model"]["context_window"] = json!(1_000_000);
+        open_payload["model"]["max_output_tokens"] = json!(32_000);
+        let (_, opened) = f
+            .endpoint
+            .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, open_payload)
+            .await;
+        assert_ne!(opened["accepted"], false, "{opened}");
+        let token = opened["session_token"].as_str().unwrap().to_owned();
+        let runner = f.endpoint.runner.clone();
+        let lineage = runner.session(&reference).unwrap().unwrap().lineage;
+        let history: Vec<Value> = lines[1..]
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        hand_over_entries(&f.endpoint, &token, &session, &lineage, &history).await;
+        drop(history);
+        let pi = &f.pi;
+        // One step: Pi's extension hands over the turn's new entries, the module sends the
+        // provider their notice, and the step is served. Answers the process's CPU while
+        // the step route answered, in microseconds.
+        let step = |at: u64, appended: Vec<Value>| {
+            let endpoint = f.endpoint.clone();
+            let runner = runner.clone();
+            let token = token.clone();
+            let session = session.clone();
+            let reference = reference.clone();
+            let lineage = lineage.clone();
+            async move {
+                if !appended.is_empty() {
+                    pi.emit(json!({"type": "agent_start"}));
+                    pi.until_busy(Some(true)).await;
+                }
+                hand_over_entries(&endpoint, &token, &session, &lineage, &appended).await;
+                wait_for_notices(&runner, &reference).await;
+                let cpu = process_cpu_us();
+                let (_, answer) = endpoint
+                    .exchange(
+                        &token,
+                        shim_v4::PI_STEP,
+                        json!({"protocol_version": 4,
+                        "request_id": uuid::Uuid::new_v4(), "session_id": session, "at_ms": at}),
+                    )
+                    .await;
+                let cpu = process_cpu_us() - cpu;
+                assert!(answer.get("refused").is_none(), "{answer}");
+                if !appended.is_empty() {
+                    pi.emit(json!({"type": "agent_settled", "aborted": false}));
+                    pi.until_busy(Some(false)).await;
+                    runner.host_reported(&reference).await;
+                }
+                cpu
+            }
+        };
+        let mut provider = head_binding(&session, "magic-context");
+        provider.role_versions = Some(std::collections::BTreeMap::from([(
+            "compaction-runner".to_owned(),
+            "v1".to_owned(),
+        )]));
+        // The provider's view: a summary at the start, and a cut that keeps the newest
+        // `window` entries of `total`, on a turn's final reply.
+        let hand_over = |total: usize, version: u64| {
+            let runner = runner.clone();
+            let provider = provider.clone();
+            async move {
+                let view = View::seal(
+                    version,
+                    vec![
+                        Edit::new(
+                            1,
+                            EditOp::Insert {
+                                at: InsertAt::Start,
+                                message: InsertedMessage::new(
+                                    "head",
+                                    Role::User,
+                                    vec!["summary".into()],
+                                ),
+                            },
+                        ),
+                        Edit::new(
+                            version,
+                            EditOp::Cut {
+                                through: format!("e{}", total - window - 1),
+                            },
+                        ),
+                    ],
+                );
+                let accepted = call_as(
+                    &runner,
+                    &provider,
+                    "session.apply_view",
+                    json!({"view": view}),
+                )
+                .await
+                .unwrap_or_else(|refusal| panic!("apply_view refused: {refusal:?}"));
+                assert_eq!(accepted["answer"], "accepted", "{accepted}");
+            }
+        };
+        // Setup, then the first view.
+        step(1, Vec::new()).await;
+        let mut version = 1u64;
+        hand_over(SIZE, version).await;
+        let mut next = SIZE;
+        let turn = |leaf: Option<String>, next: &mut usize| {
+            let mut appended = Vec::new();
+            let leaf = pi_turns_sized(&mut appended, leaf, *next, 4, &now_rfc3339(), TEXT);
+            *next += 4;
+            let mut journal = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap();
+            writeln!(journal, "{}", appended.join("\n")).unwrap();
+            let rows: Vec<Value> = appended
+                .iter()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            (leaf, rows)
+        };
+        for n in 0..=WARM_UP {
+            let appended;
+            (leaf, appended) = turn(leaf, &mut next);
+            step(2 + n as u64, appended).await;
+        }
+        answers.taken();
+        let (mut cpus, mut elapsed, mut compaction) = (Vec::new(), Vec::new(), Vec::new());
+        for n in 0..steps {
+            if n > 0 && n % EVERY == 0 {
+                version += 1;
+                hand_over(next, version).await;
+            }
+            let appended;
+            (leaf, appended) = turn(leaf, &mut next);
+            cpus.push(step(10 + n as u64, appended).await);
+            let logged = answers.taken();
+            assert_eq!(
+                logged.len(),
+                1,
+                "one step answer per model step: {logged:?}"
+            );
+            let ms = |field: &str| logged[0].fields[field].parse::<u64>().unwrap();
+            elapsed.push(ms("elapsed_ms"));
+            compaction.push(ms("compaction_ms"));
+        }
+        let label = format!("pi step cost: window={window} steps={steps}");
+        for (name, values) in [
+            ("step answer elapsed_ms", &elapsed),
+            ("step answer compaction_ms", &compaction),
+            ("step route process cpu_us", &cpus),
+        ] {
+            let (median, p95) = median_p95(values);
+            eprintln!("{label} {name}: median={median} p95={p95}");
+        }
     }
 }
 
