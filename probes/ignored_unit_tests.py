@@ -118,9 +118,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_plan_change_applies_at_the_next_run",
     # The same server, with the stand-in also answering Anthropic Messages under Claude ids:
     # a plan change waiting as a note keeps each request's system text and tools byte for
-    # byte, across runs and a module restart, until a flush applies it; a route without a
-    # note form applies a system-text change at once and holds a tools-only one; a model
-    # change applies a waiting change.
+    # byte, across runs and a module restart, until a flush applies it; on a provider route
+    # with no way to carry a note mid-conversation (no in-array system message or developer
+    # item), a system-text change applies at the next run's start and a tools-only one
+    # waits; a model change applies a waiting change.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_holds_tools",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_model_change_applies_a_waiting_plan_change",

@@ -1487,7 +1487,8 @@ async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point(
         .unwrap()
         .insert("prefrontal-core".into(), "Changed OpenCode 2 system".into());
     let changed = without_tool(plan(&["aft", "prefrontal-core"]), "bash");
-    // The owner's note is required exactly when the system text changes.
+    // A refresh's `system_note` (the text the model reads about a new system text) is
+    // required exactly when the system text changes.
     let refused = rig
         .runner
         .dispatch(
@@ -1684,8 +1685,8 @@ async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_
         .cloned()
         .expect("no Claude request");
 
-    // Tools only: bash goes, the system text stays, so the owner sends no note: one
-    // would be refused.
+    // Tools only: bash goes and the system text stays, so the refresh carries no
+    // `system_note`; one would be refused.
     let tools_only = without_tool(plan(&["aft", "prefrontal-core"]), "bash");
     let refused = rig
         .runner
