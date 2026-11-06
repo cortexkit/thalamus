@@ -366,6 +366,12 @@ async fn an_undo_cut_in_place_reads_as_the_copy_to_a_new_line_does() {
         in_place["session.head"]["history_version"],
         before["session.head"]["history_version"].as_u64().unwrap() + 1
     );
+    // Session usage is spend: an undo never lowers it (llm-runner §4.3).
+    assert!(before["session.head"]["usage"]["steps"].as_u64().unwrap() > 0);
+    assert_eq!(
+        in_place["session.head"]["usage"],
+        before["session.head"]["usage"]
+    );
     let line = |f: &Fixture| f.runner.session(&key()).unwrap().unwrap().lineage;
     assert_eq!(
         line(&h.f),
