@@ -94,6 +94,123 @@ pub fn serve(
     }
 }
 
+/// A call's selector in a form a log line can carry: its kind and how much it names,
+/// never the message ids or part numbers themselves.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    /// `after`, `mids` or `tags` for a `session.entries` read, `view` for a
+    /// `session.apply_view` call, `other` for anything else.
+    pub kind: &'static str,
+    /// How many messages or part numbers the read names.
+    pub named: Option<usize>,
+    /// Where an `after` read starts (`None` from the first entry) and the most entries
+    /// it takes.
+    pub after_ordinal: Option<u64>,
+    pub limit: Option<u64>,
+}
+
+/// The [`Selection`] of a call of `method` with `request`.
+pub fn selection(method: &str, request: &Value) -> Selection {
+    if method == ops::SESSION_APPLY_VIEW {
+        return Selection {
+            kind: "view",
+            ..Selection::default()
+        };
+    }
+    let other = Selection {
+        kind: "other",
+        ..Selection::default()
+    };
+    if method != ops::SESSION_ENTRIES {
+        return other;
+    }
+    let Ok(request) = params::<ReadRequest>(request.clone()) else {
+        return other;
+    };
+    match request.select {
+        Select::After {
+            after_ordinal,
+            limit,
+        } => Selection {
+            kind: "after",
+            named: None,
+            after_ordinal,
+            limit,
+        },
+        Select::Mids { mids } => Selection {
+            kind: "mids",
+            named: Some(mids.len()),
+            ..Selection::default()
+        },
+        Select::Tags { tags } => Selection {
+            kind: "tags",
+            named: Some(tags.len()),
+            ..Selection::default()
+        },
+        _ => other,
+    }
+}
+
+/// What a `session.entries` read the window can't answer needs from before the window's
+/// cut, so the runner can read just that instead of the whole transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Before {
+    /// The messages the read names that the window doesn't hold, each once, in the
+    /// order first named.
+    Mids(Vec<String>),
+    /// The part numbers the read names at or below the cut's checkpoint, each once,
+    /// lowest first: numbers given before the window.
+    Tags(Vec<u64>),
+    /// The entries from this ordinal on, up to the cut, as many as the read's page
+    /// takes before it is full ([`page_ends_within`]): from the cut's own entry, for a
+    /// read of the newest summary's end and the window after it.
+    From(u64),
+}
+
+/// What `request`, a `session.entries` read, needs from before the window `entries`
+/// after `base`'s cut. A read from an ordinal before the cut needs the entries from
+/// there on; one with neither a count nor a size to stop at needs all of them up to the
+/// cut, which the caller weighs against reading the whole transcript. `None` for a
+/// selector this runner doesn't know, which [`serve`] refuses.
+pub fn before_window(
+    request: &ReadRequest,
+    entries: &[Entry],
+    base: &WindowBase,
+) -> Option<Before> {
+    match &request.select {
+        Select::After { after_ordinal, .. } => {
+            let from = after_ordinal.map_or(1, |after| after + 1);
+            (from <= base.ordinal).then_some(Before::From(from))
+        }
+        Select::Mids { mids } => {
+            let mut named = Vec::new();
+            for mid in mids {
+                if !named.contains(mid) && !entries.iter().any(|entry| entry.mid == *mid) {
+                    named.push(mid.clone());
+                }
+            }
+            Some(Before::Mids(named))
+        }
+        Select::Tags { tags } => {
+            let named: std::collections::BTreeSet<u64> = tags
+                .iter()
+                .copied()
+                .filter(|tag| *tag <= base.checkpoint)
+                .collect();
+            Some(Before::Tags(named.into_iter().collect()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether an `after` read of `request` over `entries`, the session's entries from the
+/// read's first on, in order, as far as they were read, fills its page before their
+/// last: the read then stops inside them, so no entry after them changes its answer.
+/// When it doesn't, the page may take more, and more must be read.
+pub fn page_ends_within(request: &ReadRequest, entries: &[Entry]) -> bool {
+    read(entries, None, request).entries.len() < entries.len()
+}
+
 /// Whether a read selecting `select` is answered by the window `entries` after `base`'s
 /// cut alone: entries after an ordinal at or past the cut, messages all in the window,
 /// or numbers all above the cut's checkpoint.

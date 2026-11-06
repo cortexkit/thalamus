@@ -1,0 +1,526 @@
+//! A `session.entries` read that needs entries from before the session's window is
+//! answered from just those entries, read from the host one at a time, with the same
+//! bytes reading the whole transcript gives: for every selector, on OpenCode 2's rows
+//! and Pi's, with the facts an entry takes from beside its own message among them (the
+//! module's send that delivered a prompt, the view a reply was written under, a send
+//! delivered with a tool's result, a tool result Pi stores in the message after its
+//! call) and the part numbers earlier requests recorded.
+
+use cortexkit_role_compaction::read::{Detail, Entry, ReadRequest, Select};
+use serde_json::Value;
+
+use super::rig::{mid, surface, Rig, Shape};
+
+/// The params of a read selecting `select`, in full detail unless `compact`, within
+/// `max_bytes` when given.
+fn params(select: Select, compact: bool, max_bytes: Option<u64>) -> Value {
+    let detail = if compact {
+        Detail::Compact
+    } else {
+        Detail::Full
+    };
+    let request = ReadRequest::new(select, detail);
+    let request = match max_bytes {
+        Some(max) => request.with_max_bytes(max),
+        None => request,
+    };
+    serde_json::to_value(request).unwrap()
+}
+
+fn mids(mids: &[&str]) -> Select {
+    Select::Mids {
+        mids: mids.iter().map(|mid| (*mid).to_owned()).collect(),
+    }
+}
+
+fn after(after_ordinal: Option<u64>, limit: Option<u64>) -> Select {
+    Select::After {
+        after_ordinal,
+        limit,
+    }
+}
+
+/// The answer the whole transcript gives `params`: how the runner answered every read
+/// the window couldn't before it read only what a read needs.
+async fn whole(rig: &Rig, params: &Value) -> Value {
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let facts = rig
+        .runner
+        .compaction_facts(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, entries, _) = rig
+        .runner
+        .whole_transcript(&rig.key, &session)
+        .await
+        .unwrap();
+    rig.compaction()
+        .sessions
+        .serve(
+            &rig.key,
+            &facts,
+            "session.entries",
+            params.clone(),
+            &entries,
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("the whole transcript answers every read")
+}
+
+/// The runner's answer to `params`, which reads nothing of the whole transcript, and how
+/// many messages it read one at a time.
+async fn served(rig: &Rig, params: &Value) -> (Value, usize) {
+    let (whole_before, _, messages_before) = rig.host.reads();
+    let answer = rig
+        .runner
+        .compaction_serve(&rig.provider, "session.entries", params.clone())
+        .await
+        .unwrap_or_else(|refusal| panic!("{params} refused: {refusal:?}"));
+    let (whole_after, _, messages_after) = rig.host.reads();
+    assert_eq!(
+        whole_after, whole_before,
+        "{params} read the whole transcript"
+    );
+    (answer, messages_after - messages_before)
+}
+
+/// The session's entries as the whole transcript maps them.
+async fn entries(rig: &Rig) -> Vec<Entry> {
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    rig.runner
+        .whole_transcript(&rig.key, &session)
+        .await
+        .unwrap()
+        .1
+}
+
+/// The newest row before row `before` that is a model step's own row.
+fn step_row(rows: &[Value], before: usize) -> usize {
+    (0..before)
+        .rev()
+        .find(|&n| rows[n]["type"] == "assistant" || rows[n]["message"]["role"] == "assistant")
+        .unwrap()
+}
+
+/// A session under a view whose window holds its newest messages, with a turn before the
+/// window that carries every fact a message's entry takes from beside it: its prompt a
+/// module's notice, its replies written under the first view, and a send delivered with
+/// one of its tool results. Answers the rig and that turn's prompt and carrying step.
+async fn session(shape: Shape) -> (Rig, usize, usize) {
+    let (system, tools) = surface();
+    let rows = shape.turns(0, 6, 3, 1_000);
+    let mut rig = Rig::new(shape, rows).await;
+    rig.index();
+    // Setup: the first request numbers every part, and records the numbers.
+    rig.step(&system, &tools).await;
+    // A first view, keeping nearly everything, under which the next turn is written.
+    let kept = rig.next() - 6;
+    rig.hand_over(kept).await;
+    rig.step(&system, &tools).await;
+    let prompt = rig.next();
+    rig.prompt();
+    for _ in 0..3 {
+        rig.step(&system, &tools).await;
+        rig.reply();
+    }
+    let rows = rig.host.rows.lock().unwrap().clone();
+    let carrier = step_row(&rows, step_row(&rows, rows.len()));
+    rig.deliver_notice("magic-context", prompt);
+    rig.land_send("ride_1", carrier);
+    // Two more turns, then a second view whose window holds only the newest of them.
+    for _ in 0..2 {
+        rig.prompt();
+        rig.step(&system, &tools).await;
+        rig.reply();
+        rig.step(&system, &tools).await;
+    }
+    rig.index();
+    rig.hand_over(5).await;
+    rig.step(&system, &tools).await;
+    (rig, prompt, carrier)
+}
+
+async fn reads_before_the_window_answer_as_the_whole_transcript(shape: Shape) {
+    let (rig, prompt, carrier) = session(shape).await;
+    let base = rig
+        .compaction()
+        .sessions
+        .window_base(&rig.key)
+        .unwrap()
+        .expect("the second view's cut starts a window");
+    let all = entries(&rig).await;
+    let before: Vec<&Entry> = all.iter().filter(|e| e.ordinal <= base.ordinal).collect();
+    let window: Vec<&Entry> = all.iter().filter(|e| e.ordinal > base.ordinal).collect();
+    assert!(
+        before.len() > 20 && !window.is_empty(),
+        "{} before, {} in the window: {base:?}",
+        before.len(),
+        window.len()
+    );
+
+    // The turn before the window carries what it should: a notice, replies written under
+    // the first view, and the send delivered with a tool result, beside a finished call.
+    let entry = |mid: &str| all.iter().find(|entry| entry.mid == mid).unwrap();
+    let json = |entry: &Entry| serde_json::to_value(entry).unwrap();
+    assert!(entry(&mid(prompt)).ordinal <= base.ordinal);
+    assert!(
+        json(entry(&mid(prompt))).get("notice").is_some(),
+        "no notice"
+    );
+    let carrying = json(entry(&mid(carrier)));
+    assert!(
+        carrying.get("generated_under").is_some(),
+        "{carrying}: written under no view"
+    );
+    assert!(
+        carrying.to_string().contains("note ride_1"),
+        "{carrying}: no delivered send"
+    );
+    assert!(
+        carrying.to_string().contains("completed"),
+        "{carrying}: its call has no result"
+    );
+
+    // Tags: the carrying step's numbers, one from the first turn and one in the window.
+    let tags_of =
+        |entry: &Entry| -> Vec<u64> { entry.parts.iter().filter_map(|p| p.tag).collect() };
+    let mut tags = tags_of(entry(&mid(carrier)));
+    tags.push(tags_of(before[1])[0]);
+    tags.extend(window.iter().flat_map(|entry| tags_of(entry)).take(1));
+    assert!(tags.iter().any(|tag| *tag <= base.checkpoint));
+
+    let calls = [
+        ("one message", params(mids(&[&mid(carrier)]), false, None)),
+        (
+            "one message, compact",
+            params(mids(&[&mid(carrier)]), true, None),
+        ),
+        (
+            "several messages, one in the window",
+            params(
+                mids(&[
+                    &mid(prompt),
+                    &before[0].mid,
+                    &mid(carrier),
+                    &before[before.len() - 1].mid,
+                    &before[3].mid,
+                    &window[0].mid,
+                    &mid(carrier),
+                ]),
+                false,
+                None,
+            ),
+        ),
+        (
+            "part numbers",
+            params(Select::Tags { tags: tags.clone() }, false, None),
+        ),
+        (
+            "a page from an ordinal before the window",
+            params(after(Some(3), Some(5)), false, None),
+        ),
+        (
+            "a page from the first entry",
+            params(after(None, Some(4)), true, None),
+        ),
+        (
+            "a page within a size from before the window",
+            params(after(Some(10), None), false, Some(30_000)),
+        ),
+        (
+            "a page across the cut",
+            params(after(Some(base.ordinal - 2), Some(6)), false, None),
+        ),
+        (
+            "a page from before the window to its end",
+            params(after(Some(base.ordinal - 1), Some(1_000)), false, None),
+        ),
+    ];
+    for (label, params) in calls {
+        let (answer, messages) = served(&rig, &params).await;
+        let expected = whole(&rig, &params).await;
+        assert!(messages > 0, "{label}: read nothing before the window");
+        assert_eq!(
+            serde_json::to_string(&answer).unwrap(),
+            serde_json::to_string(&expected).unwrap(),
+            "{label}: the answer isn't the whole transcript's"
+        );
+        assert!(
+            answer["entries"].as_array().is_some_and(|e| !e.is_empty()),
+            "{label}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn opencode2_reads_before_the_window_answer_as_the_whole_transcript() {
+    reads_before_the_window_answer_as_the_whole_transcript(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_reads_before_the_window_answer_as_the_whole_transcript() {
+    reads_before_the_window_answer_as_the_whole_transcript(Shape::Pi).await;
+}
+
+/// Hand over a view whose cut is the newest model step's own row before row `before`:
+/// a step that called a tool, whose result Pi stores in the row after it. Answers the
+/// cut's row.
+async fn cut_at(rig: &mut Rig, before: usize) -> usize {
+    let rows = rig.host.rows.lock().unwrap().clone();
+    let cut = step_row(&rows, before);
+    rig.hand_over(rows.len() - 1 - cut).await;
+    cut
+}
+
+/// A session its provider's views cut twice, each time at a model step's own row, as a
+/// provider cuts a session where a summary ends: the newest summary ends at the second
+/// cut, and the window keeps about the newest `kept` rows after it. Answers the rig and
+/// the two cuts' rows, oldest first.
+async fn cut_twice(shape: Shape, kept: usize) -> (Rig, usize, usize) {
+    let (system, tools) = surface();
+    let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
+    rig.index();
+    // Setup: the first request numbers every part, and records the numbers.
+    rig.step(&system, &tools).await;
+    let middle = rig.next() / 2;
+    let first = cut_at(&mut rig, middle).await;
+    rig.step(&system, &tools).await;
+    while rig.next() < first + kept + 40 {
+        rig.prompt();
+        for _ in 0..3 {
+            rig.step(&system, &tools).await;
+            rig.reply();
+        }
+    }
+    rig.index();
+    let newest = rig.next() - kept;
+    let second = cut_at(&mut rig, newest).await;
+    rig.step(&system, &tools).await;
+    (rig, first, second)
+}
+
+/// The session's window as stored, checked to start after the cut at row `cut`.
+fn window_of(rig: &Rig, cut: usize) -> crate::neutral::views::WindowBase {
+    let base = rig
+        .compaction()
+        .sessions
+        .window_base(&rig.key)
+        .unwrap()
+        .expect("the view's cut starts a window");
+    assert_eq!(base.through, mid(cut), "{base:?}");
+    base
+}
+
+/// [`served`], which also lists from the host no more than the window's own rows, and
+/// leaves the session's compaction state, its window included, as it was: model
+/// requests still render from the messages after the cut.
+async fn served_beside_the_window(rig: &Rig, cut: usize, params: &Value) -> (Value, usize) {
+    let stored = rig.stored();
+    let (_, listed, _) = rig.host.reads();
+    let served = served(rig, params).await;
+    let listed = rig.host.reads().1 - listed;
+    let window_rows = rig.next() - cut - 1;
+    assert!(
+        listed <= window_rows,
+        "{params}: {listed} rows listed, {window_rows} in the window"
+    );
+    assert_eq!(rig.stored(), stored, "{params} changed the session's state");
+    served
+}
+
+fn same_bytes(label: &str, answer: &Value, whole: &Value) {
+    assert_eq!(
+        serde_json::to_string(answer).unwrap(),
+        serde_json::to_string(whole).unwrap(),
+        "{label}: the answer isn't the whole transcript's"
+    );
+}
+
+/// A provider setting a session up reads the newest summary's end, the message the
+/// view's cut names, in compact form: one message read, not the whole transcript. Now
+/// and then it walks back over older summaries' ends too: a message read for each, and
+/// on Pi the message holding an earlier cut's tool result.
+async fn the_cut_message_costs_one_message_read(shape: Shape) {
+    let (rig, first, second) = cut_twice(shape, 12).await;
+    let base = window_of(&rig, second);
+
+    let cut = params(mids(&[&mid(second)]), true, None);
+    let (answer, messages) = served_beside_the_window(&rig, second, &cut).await;
+    assert_eq!(messages, 1, "the cut message took {messages} message reads");
+    let entries = answer["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{answer}");
+    assert_eq!(entries[0]["mid"], mid(second).as_str());
+    assert_eq!(entries[0]["ordinal"], base.ordinal);
+    same_bytes("the cut message", &answer, &whole(&rig, &cut).await);
+
+    let ends = params(mids(&[&mid(second), &mid(first)]), true, None);
+    let (answer, messages) = served_beside_the_window(&rig, second, &ends).await;
+    let results_apart = usize::from(shape == Shape::Pi);
+    assert_eq!(messages, 2 + results_apart, "two summaries' ends");
+    assert_eq!(answer["entries"].as_array().unwrap().len(), 2, "{answer}");
+    same_bytes("two summaries' ends", &answer, &whole(&rig, &ends).await);
+}
+
+#[tokio::test]
+async fn opencode2_the_cut_message_costs_one_message_read() {
+    the_cut_message_costs_one_message_read(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_the_cut_message_costs_one_message_read() {
+    the_cut_message_costs_one_message_read(Shape::Pi).await;
+}
+
+/// A provider setting a session up pages, in compact form and 512 KiB at a time, from
+/// the newest summary's end on: the cut's message and the window after it. That reads
+/// the cut's message and nothing else beside the window the step reads anyway; a page
+/// ending inside the window says where to continue, and the read continuing from there
+/// is the window's alone.
+async fn a_page_from_the_cut_on_costs_the_cut_message_and_the_window(shape: Shape) {
+    let (rig, _, second) = cut_twice(shape, 40).await;
+    let base = window_of(&rig, second);
+    let window = entries(&rig)
+        .await
+        .into_iter()
+        .filter(|entry| entry.ordinal > base.ordinal)
+        .count();
+    let page = |after_ordinal: u64, max_bytes: u64| {
+        params(after(Some(after_ordinal), None), true, Some(max_bytes))
+    };
+
+    let setup = page(base.ordinal - 1, 512 << 10);
+    let (answer, messages) = served_beside_the_window(&rig, second, &setup).await;
+    assert_eq!(messages, 1, "the page took {messages} message reads");
+    let entries = answer["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["mid"], mid(second).as_str(), "{answer}");
+    assert_eq!(
+        entries.len(),
+        1 + window,
+        "the cut's entry and the window's"
+    );
+    assert!(answer["next_after"].is_null(), "{answer}");
+    same_bytes(
+        "a page from the cut on",
+        &answer,
+        &whole(&rig, &setup).await,
+    );
+
+    let first = page(base.ordinal - 1, 4_000);
+    let (answer, messages) = served_beside_the_window(&rig, second, &first).await;
+    assert_eq!(messages, 1);
+    same_bytes(
+        "a small page from the cut on",
+        &answer,
+        &whole(&rig, &first).await,
+    );
+    let next = answer["next_after"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("a small page ends inside the window: {answer}"));
+    assert!(next >= base.ordinal, "{answer}");
+    let rest = page(next, 4_000);
+    let (answer, messages) = served_beside_the_window(&rig, second, &rest).await;
+    assert_eq!(messages, 0, "the window alone answers the page after");
+    same_bytes("the page after", &answer, &whole(&rig, &rest).await);
+}
+
+#[tokio::test]
+async fn opencode2_a_page_from_the_cut_on_costs_the_cut_message_and_the_window() {
+    a_page_from_the_cut_on_costs_the_cut_message_and_the_window(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_a_page_from_the_cut_on_costs_the_cut_message_and_the_window() {
+    a_page_from_the_cut_on_costs_the_cut_message_and_the_window(Shape::Pi).await;
+}
+
+/// The session behind [`one_message_before_the_window_reads_a_few_messages`]: `rows`
+/// rows, under a view whose window keeps the newest `kept`.
+async fn long_session(shape: Shape, rows: usize, kept: usize) -> Rig {
+    let (system, tools) = surface();
+    let per_turn = shape.turns(0, 1, 8, 0).len();
+    let mut history = shape.turns(0, rows / per_turn, 8, 1_000);
+    history.extend(shape.prompt(history.len(), 1_000 + history.len() as u64));
+    let mut rig = Rig::new(shape, history).await;
+    rig.index();
+    rig.step(&system, &tools).await;
+    rig.hand_over(kept).await;
+    rig.step(&system, &tools).await;
+    rig
+}
+
+/// What one read of a message before the window costs: the read itself, then the same
+/// read answered as before, from the whole transcript. Answers the messages read one at
+/// a time, the rows listed, and the milliseconds each took.
+async fn one_message_cost(rig: &Rig) -> ((usize, usize, f64), (usize, f64)) {
+    let rows = rig.host.rows.lock().unwrap().clone();
+    let carrier = step_row(&rows, rows.len() / 3);
+    let params = params(mids(&[&mid(carrier)]), false, None);
+    let (_, listed_before, messages_before) = rig.host.reads();
+    let started = std::time::Instant::now();
+    let (answer, _) = served(rig, &params).await;
+    let served_ms = started.elapsed().as_secs_f64() * 1e3;
+    let (_, listed_after, messages_after) = rig.host.reads();
+    let started = std::time::Instant::now();
+    let expected = whole(rig, &params).await;
+    let whole_ms = started.elapsed().as_secs_f64() * 1e3;
+    let (_, listed_whole, _) = rig.host.reads();
+    assert_eq!(answer, expected);
+    assert_eq!(answer["entries"][0]["mid"], mid(carrier).as_str());
+    (
+        (
+            messages_after - messages_before,
+            listed_after - listed_before,
+            served_ms,
+        ),
+        (listed_whole - listed_after, whole_ms),
+    )
+}
+
+/// A read of one message before the window reads that message and the few its entry
+/// takes facts from, never the whole transcript: the window's own read lists only the
+/// window's rows.
+async fn one_message_before_the_window_reads_a_few_messages(shape: Shape) {
+    const KEPT: usize = 40;
+    let rig = long_session(shape, 400, KEPT).await;
+    let ((messages, listed, _), (whole_listed, _)) = one_message_cost(&rig).await;
+    assert!(messages <= 4, "{messages} messages read one at a time");
+    assert!(listed <= KEPT, "{listed} rows listed");
+    assert_eq!(
+        whole_listed,
+        rig.next(),
+        "the whole transcript lists every row"
+    );
+}
+
+#[tokio::test]
+async fn opencode2_one_message_before_the_window_reads_a_few_messages() {
+    one_message_before_the_window_reads_a_few_messages(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_one_message_before_the_window_reads_a_few_messages() {
+    one_message_before_the_window_reads_a_few_messages(Shape::Pi).await;
+}
+
+/// The same read on a 6,000-message session, measured: what it reads and how long it
+/// takes, against the whole-transcript read it replaces. Release mode with
+/// `--nocapture` prints numbers worth reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement: run in release mode with --nocapture"]
+async fn one_message_before_the_window_on_a_6000_message_session() {
+    for shape in [Shape::Opencode2, Shape::Pi] {
+        let rig = long_session(shape, 6_000, 500).await;
+        let ((messages, listed, served_ms), (whole_listed, whole_ms)) =
+            one_message_cost(&rig).await;
+        println!(
+            "one message before the window {shape:?}: messages={} read: {messages} \
+             one at a time, {listed} rows listed, {served_ms:.1} ms; \
+             whole transcript: {whole_listed} rows listed, {whole_ms:.1} ms",
+            rig.next()
+        );
+        assert!(messages <= 4);
+    }
+}

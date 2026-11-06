@@ -778,6 +778,179 @@ async fn real_opencode2_session_renders_its_compaction_view() {
     rig.running.shutdown().await;
 }
 
+/// A provider's read naming entries from before its view's window is answered from just
+/// those messages, each read from the server on its own, with the bytes reading the
+/// whole transcript gives: the server serves one message as its listing does, the
+/// runner's index numbers the session's messages as the mapping does, and the part
+/// numbers the turns' requests recorded are the ones the whole transcript gives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_reads_before_the_window_answer_as_the_whole_transcript() {
+    use cortexkit_role_compaction::view::{Edit, EditOp, View};
+    use std::sync::atomic::Ordering;
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-before-window", Some(mc.clone())).await;
+    let binding = rig.binding("ses_beforewindow0001");
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let prompts = [
+        "First turn.",
+        "TOOL_TURN, then answer.",
+        "Third turn.",
+        "TOOL_TURN, then answer again.",
+        "Fifth turn.",
+    ];
+    for (n, prompt) in prompts.iter().enumerate() {
+        let mut send = json!({"prompt": prompt, "send_id": format!("before-window-{n}")});
+        if n == 0 {
+            send["model"] = model();
+            send["plan"] = managed.clone();
+        }
+        let status = rig.turn(&binding, send).await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let page = rig
+        .call(
+            &provider,
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        )
+        .await;
+    let all = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"))
+        .clone();
+    // A view whose cut keeps the newest two entries; the next turn applies it.
+    let through = all[all.len() - 3]["mid"].as_str().unwrap().to_owned();
+    let view = View::seal(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Cut {
+                through: through.clone(),
+            },
+        )],
+    );
+    let accepted = rig
+        .call(&provider, "session.apply_view", json!({"view": view}))
+        .await;
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "After the cut.", "send_id": "before-window-cut"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let compaction = rig.runner.compaction().unwrap();
+    let base = compaction
+        .sessions
+        .window_base(&reference)
+        .unwrap()
+        .expect("the view's cut starts a window");
+    assert_eq!(base.through, through, "{base:?}");
+
+    // A step that called a tool, before the window, and the numbers of its parts.
+    let before: Vec<&Value> = all
+        .iter()
+        .filter(|entry| entry["ordinal"].as_u64().unwrap() <= base.ordinal)
+        .collect();
+    let tool_step = before
+        .iter()
+        .find(|entry| entry["role"] == "assistant" && entry.to_string().contains("call_probe"))
+        .unwrap_or_else(|| panic!("no tool step before the window: {page}"));
+    let step_mid = tool_step["mid"].as_str().unwrap();
+    let tags: Vec<u64> = tool_step["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|part| part["tag"].as_u64())
+        .collect();
+    assert!(!tags.is_empty(), "{tool_step}");
+    let read = |select: Value| json!({"select": select, "detail": "full"});
+    let calls = [
+        (
+            "the cut message, as a provider's setup reads it",
+            json!({"select": {"by": "mids", "mids": [through]}, "detail": "compact"}),
+        ),
+        (
+            "a page from the cut on, as a provider's setup reads it",
+            json!({"select": {"by": "after", "after_ordinal": base.ordinal - 1},
+                "detail": "compact", "max_bytes": 512 << 10}),
+        ),
+        (
+            "one message",
+            read(json!({"by": "mids", "mids": [step_mid]})),
+        ),
+        (
+            "several messages",
+            read(json!({"by": "mids", "mids": [before[0]["mid"], step_mid, through]})),
+        ),
+        ("part numbers", read(json!({"by": "tags", "tags": tags}))),
+        (
+            "a page from the first entry",
+            read(json!({"by": "after", "limit": 3})),
+        ),
+        (
+            "a page across the cut",
+            read(json!({"by": "after", "after_ordinal": base.ordinal - 2, "limit": 4})),
+        ),
+    ];
+    for (label, params) in calls {
+        let reads = rig.runner.transcript_reads.load(Ordering::Relaxed);
+        let answer = rig.call(&provider, "session.entries", params.clone()).await;
+        assert_eq!(
+            rig.runner.transcript_reads.load(Ordering::Relaxed) - reads,
+            1,
+            "{label}: read more than the window's transcript"
+        );
+        let session = rig.runner.session(&reference).unwrap().unwrap();
+        let facts = rig
+            .runner
+            .compaction_facts(&session)
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, entries, _) = rig
+            .runner
+            .whole_transcript(&reference, &session)
+            .await
+            .unwrap();
+        let whole = compaction
+            .sessions
+            .serve(
+                &reference,
+                &facts,
+                "session.entries",
+                params,
+                &entries,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            answer["entries"].as_array().is_some_and(|e| !e.is_empty()),
+            "{label}: {answer}"
+        );
+        assert_eq!(
+            serde_json::to_string(&answer).unwrap(),
+            serde_json::to_string(&whole).unwrap(),
+            "{label}: the answer isn't the whole transcript's"
+        );
+    }
+    rig.running.shutdown().await;
+}
+
 /// How core starts a fresh head: `harness.host_start` applies the plan under the session
 /// id core chose, creating that session on the shared server with no message and no run;
 /// `session.adopt` confirms the plan; the first turn is a later plain send.
