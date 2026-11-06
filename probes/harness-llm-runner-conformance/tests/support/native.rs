@@ -48,6 +48,62 @@ pub fn session(root: &Path, name: &str) -> Result<Value, HarnessError> {
     serde_json::from_str(&record).map_err(error)
 }
 
+/// Every row the module's store holds for kit session `name`: the rows of each table
+/// with a `session_ref` column whose value is the session's reference, in a fixed order.
+/// Anything the runner writes for the session, such as its record, a send's reservation
+/// or a transcript entry, changes these bytes. A store not yet created holds none.
+pub fn session_rows(root: &Path, name: &str) -> Result<Vec<u8>, HarnessError> {
+    let name = bound_name(name);
+    let binding = thalamus_harness_module::runner::Binding {
+        identity: subc_protocol::BindIdentity::new("opencode2", &name),
+        principal: None,
+        stamp: None,
+        role_versions: None,
+    };
+    let reference = binding.session_ref().map_err(|r| error(r.message))?;
+    let path = root.join("data/cortexkit/thalamus-harness/store.db");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(error)?;
+    let tables: Vec<String> = conn
+        .prepare(
+            "SELECT m.name FROM sqlite_master m WHERE m.type = 'table' AND EXISTS \
+             (SELECT 1 FROM pragma_table_info(m.name) c WHERE c.name = 'session_ref') ORDER BY m.name",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()
+        })
+        .map_err(error)?;
+    let mut out = Vec::new();
+    for table in tables {
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT * FROM \"{}\" WHERE session_ref = ?1",
+                table.replace('"', "\"\"")
+            ))
+            .map_err(error)?;
+        let columns = statement.column_count();
+        let mut rows: Vec<String> = statement
+            .query_map([&reference], |row| {
+                (0..columns)
+                    .map(|column| row.get_ref(column).map(|value| format!("{value:?}")))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|values| values.join("\u{1f}"))
+            })
+            .and_then(|rows| rows.collect::<Result<_, _>>())
+            .map_err(error)?;
+        rows.sort();
+        for row in rows {
+            out.extend_from_slice(format!("{table}\u{1e}{row}\n").as_bytes());
+        }
+    }
+    Ok(out)
+}
+
 /// A client for the shared server and the kit session's OpenCode 2 id.
 fn host(root: &Path, name: &str) -> Result<(Client, String), HarnessError> {
     let attach: Value = serde_json::from_slice(

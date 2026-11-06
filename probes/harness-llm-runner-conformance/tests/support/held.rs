@@ -2,13 +2,11 @@
 //! publishing a late answer never writes runner state or host history.
 use super::*;
 use cortexkit_role_llm_runner_conformance::ScriptedLateEntry;
-use cortexkit_role_tool_provider::late_results::{Cursor, LateEntry, LateResultsReply};
+use cortexkit_role_tool_provider::late_results::LateEntry;
 
 pub struct HeldScript {
     pub reason: String,
     pub call: Option<Value>,
-    pub session: Option<String>,
-    pub entry: Option<LateEntry>,
 }
 
 pub fn first(state: &mut State, body: &Value) -> Option<Value> {
@@ -25,32 +23,9 @@ pub fn first(state: &mut State, body: &Value) -> Option<Value> {
         return None;
     }
     script.call = Some(call.clone());
-    script.session = body["bind"]["identity"]["session"]
-        .as_str()
-        .map(str::to_owned);
     Some(
         json!({"conformance_mcp_result":{"content":[{"type":"text","text":"Waiting for the scripted late answer."}],"held":{"reason":script.reason}}}),
     )
-}
-
-pub fn late(state: &State, body: &Value) -> Value {
-    let since = body["request"]["arguments"]["since"]["seq"]
-        .as_u64()
-        .unwrap_or(0);
-    let all: Vec<_> = state
-        .held
-        .values()
-        .filter(|s| s.session.as_deref() == body["session"].as_str())
-        .filter_map(|s| s.entry.clone())
-        .collect();
-    json!(LateResultsReply {
-        entries: all.iter().skip(since as usize).cloned().collect(),
-        cursor: Cursor {
-            provider_incarnation: format!("held-fixture-{}", std::process::id()),
-            seq: all.len() as u64
-        },
-        more: false
-    })
 }
 
 pub fn install(shared: &Shared, arguments: &Value, reason: &str) {
@@ -59,8 +34,6 @@ pub fn install(shared: &Shared, arguments: &Value, reason: &str) {
         HeldScript {
             reason: reason.into(),
             call: None,
-            session: None,
-            entry: None,
         },
     );
 }
@@ -78,11 +51,13 @@ pub fn call_key(shared: &Shared, arguments: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Add the held call's late answer to the provider's one late-results feed
+/// ([`super::LateFeed`]), which the runner reads through any of its routes.
 pub fn publish(shared: &Shared, arguments: &Value, late: ScriptedLateEntry) -> Result<(), String> {
     let mut state = shared.0.lock().unwrap();
     let script = state
         .held
-        .get_mut(&arguments.to_string())
+        .get(&arguments.to_string())
         .ok_or("held call was not installed")?;
     let call = script
         .call
@@ -113,7 +88,8 @@ pub fn publish(shared: &Shared, arguments: &Value, late: ScriptedLateEntry) -> R
         );
     }
     entry.reason = late.reason().map(str::to_owned);
-    script.entry = Some(entry);
+    let entry = serde_json::to_value(&entry).map_err(|error| error.to_string())?;
+    state.late.push(entry);
     Ok(())
 }
 
@@ -121,7 +97,7 @@ pub fn publish(shared: &Shared, arguments: &Value, late: ScriptedLateEntry) -> R
 mod tests {
     use super::*;
     #[test]
-    fn late_entries_use_provider_observed_keys_and_stay_in_the_native_session() {
+    fn late_entries_use_provider_observed_keys_and_join_the_providers_one_feed() {
         let shared: Shared = Arc::default();
         let arguments = json!({"marker":"held"});
         install(&shared, &arguments, "consent");
@@ -135,18 +111,23 @@ mod tests {
             ScriptedLateEntry::result(json!({"answer":"late"})),
         )
         .unwrap();
-        let reply = late(
-            &shared.0.lock().unwrap(),
-            &json!({"session":"native-session","request":{"arguments":{"since":null}}}),
-        );
+        // The provider's custodian is the runner module, not a session, so a read through
+        // any session's route finds the entry.
+        let reply = shared
+            .0
+            .lock()
+            .unwrap()
+            .late
+            .page(&json!({"since":null}))
+            .unwrap();
         assert_eq!(reply["entries"][0]["call_key"], "actual-key");
+        assert_eq!(
+            reply["entries"][0]["custodian"],
+            "reserved:thalamus-harness"
+        );
         assert!(reply["entries"][0]["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("late"));
-        assert_eq!(
-            late(&shared.0.lock().unwrap(), &json!({"session":"different"}))["entries"],
-            json!([])
-        );
     }
 }

@@ -1745,6 +1745,18 @@ async fn plan_admission_refusals_write_nothing() {
             // An item without its frozen subscriptions is malformed.
             json!({"field": "plan.step_transform_items[0]"}),
         ),
+        // No runner here declares `sender_attribution`, so a sender asking for the relay
+        // header is refused by the member's indexed name, never admitted without it.
+        (
+            Box::new(|_, p| {
+                p["plan"]["senders"] = json!([
+                    {"module": "magic-context"},
+                    {"module": "occipital", "idle_start": true, "attribution": "header"}
+                ])
+            }),
+            "invalid_params",
+            json!({"field": "plan.senders[1].attribution"}),
+        ),
         (
             Box::new(|_, p| p["plan"]["composition_digest"] = json!("0".repeat(64))),
             "invalid_params",

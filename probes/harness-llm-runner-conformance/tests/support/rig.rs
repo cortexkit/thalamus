@@ -1058,6 +1058,81 @@ impl LlmRunnerSubject for Subject {
     fn tool_provider_module(&self) -> String {
         "conformance-tools".into()
     }
+    /// Has the tools provider declare exactly `provides` in the daemon catalog, through a
+    /// `catalog.update` the provider sends, and waits until the daemon has installed it.
+    /// The first send's plan then carries `item` unchanged as the tools provider's
+    /// system-text item, and names the session in the tool item's params so the
+    /// provider reports this session's catalog requests.
+    async fn prepare_system_text_default(
+        &self,
+        session: &str,
+        provides: &[String],
+        item: &Value,
+    ) -> Result<Map<String, Value>, HarnessError> {
+        let version = {
+            let mut state = self.model.shared.0.lock().unwrap();
+            state
+                .system_text_default
+                .insert(session.into(), Default::default());
+            state.catalog.version += 1;
+            state.catalog.provides = provides.to_vec();
+            state.catalog.version
+        };
+        self.model.shared.1.notify_all();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let answered = self.model.shared.0.lock().unwrap().catalog.answered.clone();
+            match answered {
+                Some((seen, true, _)) if seen >= version => break,
+                Some((seen, false, reply)) if seen == version => {
+                    return Err(error(format!(
+                        "the daemon refused the tools provider's capabilities {provides:?}: {reply}"
+                    )))
+                }
+                _ if tokio::time::Instant::now() > deadline => {
+                    return Err(error(format!(
+                        "the tools provider never declared the capabilities {provides:?}"
+                    )))
+                }
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        let mut fields = self.send_fields(session, true);
+        let plan = fields
+            .get_mut("plan")
+            .ok_or_else(|| error("the first send has no plan"))?;
+        plan["tool_items"][0]["params"]["system_text_default_fixture"] = json!(session);
+        let mut text = item
+            .as_object()
+            .cloned()
+            .ok_or_else(|| error("the system-text item is not an object"))?;
+        text.insert("provider".into(), json!(self.tool_provider_module()));
+        plan["system_text_items"] = json!([text]);
+        Ok(fields)
+    }
+    /// The catalog requests the tools provider received for the session and each
+    /// `system_text` item in them, as the provider reported them, and every row the
+    /// module's store holds for the session.
+    async fn system_text_default_observation(
+        &self,
+        handle: &Instance,
+        session: &str,
+    ) -> Result<cortexkit_role_llm_runner_conformance::SystemTextDefaultObservation, HarnessError>
+    {
+        let mut observation =
+            cortexkit_role_llm_runner_conformance::SystemTextDefaultObservation::default();
+        {
+            let state = self.model.shared.0.lock().unwrap();
+            let fixture = state
+                .system_text_default
+                .get(session)
+                .ok_or_else(|| error("the system-text default fixture is not installed"))?;
+            observation.provider_calls = fixture.calls;
+            observation.provider_items = fixture.items.clone();
+        }
+        observation.durable_state = native::session_rows(&handle.root, session)?;
+        Ok(observation)
+    }
     /// OpenCode 2 keeps a tool's images as blocks of the tool item's `state.content`, so
     /// the image is nested in its tool result whether or not the case asks for nesting.
     /// It reaches OpenCode the real way: the provider answers an MCP image block, and the

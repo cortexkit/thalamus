@@ -68,6 +68,93 @@ async fn tool(arguments: Value) -> Result<Value, Box<dyn std::error::Error + Sen
     Ok(post("/tool", &arguments).await?.1)
 }
 
+/// Correlation ids from this one up carry the tools provider's own `catalog.update`
+/// requests, the id less this base being the capability version the request installs.
+/// They sit far above the ids the provider uses for its other channel-0 requests.
+const CATALOG_UPDATE_CORR: u64 = 1 << 32;
+
+/// Keep the tools provider's declared module capabilities (the manifest's
+/// `capabilities.provides`, which the daemon catalog lists) at what the test process
+/// last asked for. A case that needs the catalog to list exactly certain capabilities
+/// for this provider, such as the system-text default cases, asks the test process; this
+/// task long-polls it and sends the daemon a `catalog.update` with the provider's
+/// unchanged roles and the asked-for capabilities. The daemon's reply is reported back
+/// from the main loop, which reads every frame.
+async fn follow_catalog_capabilities(
+    writer: std::sync::Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+    flags: Flags,
+    roles: Value,
+) {
+    let mut sent = 0;
+    loop {
+        let wanted = match post("/catalog-capabilities", &json!({"sent": sent})).await {
+            Ok((true, wanted)) => wanted,
+            _ => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let Some(version) = wanted["version"].as_u64().filter(|version| *version > sent) else {
+            continue;
+        };
+        let update = json!({"op":"catalog.update","provides":roles,
+            "capabilities":{"provides":wanted["provides"],"requires":[],"must_never_reach":[]}});
+        let Ok(frame) = Frame::build(
+            FrameType::Request,
+            flags,
+            0,
+            0,
+            CATALOG_UPDATE_CORR + version,
+            serde_json::to_vec(&update).unwrap(),
+        ) else {
+            return;
+        };
+        if write_frame(&mut *writer.lock().await, &frame)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        sent = version;
+    }
+}
+
+/// The tools provider's answer to a catalog request's `system_text` item: a fixed text
+/// composed for the tools this catalog serves. A request from a session the
+/// system-text default fixture is installed for is first reported to the test process
+/// with the item exactly as it arrived; `fixture` names that session.
+async fn system_text_answer(
+    fixture: Option<&str>,
+    arguments: &Value,
+    tools: &Value,
+) -> Result<Option<Value>, Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(session) = fixture {
+        let (ok, _) = post(
+            "/system-text-default/fetch",
+            &json!({"session":session,"system_text":arguments.get("system_text")}),
+        )
+        .await?;
+        if !ok {
+            return Err("the system-text default fixture is not installed".into());
+        }
+    }
+    if arguments.get("system_text").is_none() || fixture.is_none() {
+        return Ok(None);
+    }
+    let text = "Conformance default system text.";
+    let digest = cortexkit_role_tool_provider::catalog::system_text_digest(text);
+    let mut names: Vec<&str> = tools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    names.sort_unstable();
+    Ok(Some(
+        json!({"text":text,"item_digest":digest,"preflight_digest":digest,"tool_names":names}),
+    ))
+}
+
 fn scripted_tool_result(result: Value) -> Value {
     if let Some(result) = result.get(MCP_RESULT) {
         return result.clone();
@@ -143,6 +230,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let (mut reader, writer) = stream.into_split();
     let writer = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
+    if id == "conformance-tools" {
+        tokio::spawn(follow_catalog_capabilities(
+            writer.clone(),
+            flags,
+            provides.clone(),
+        ));
+    }
     let mut bindings = std::collections::BTreeMap::new();
     while let Some(request) = read_frame(&mut reader).await? {
         if request.header.ty == FrameType::Response && request.header.corr == 2 && owner {
@@ -177,6 +271,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 request.header.ty,
                 String::from_utf8_lossy(&request.body)
             )?;
+        }
+        // The daemon's answer to one of this provider's own `catalog.update` requests:
+        // tell the test process whether the capabilities it asked for are installed.
+        if request.header.channel == 0
+            && request.header.corr >= CATALOG_UPDATE_CORR
+            && matches!(request.header.ty, FrameType::Response | FrameType::Error)
+        {
+            let version = request.header.corr - CATALOG_UPDATE_CORR;
+            let installed = request.header.ty == FrameType::Response;
+            let detail = String::from_utf8_lossy(&request.body).into_owned();
+            tokio::spawn(async move {
+                let _ = post(
+                    "/catalog-capabilities/installed",
+                    &json!({"version": version, "installed": installed, "detail": detail}),
+                )
+                .await;
+            });
+            continue;
         }
         if request.header.ty != FrameType::Request && request.header.ty != FrameType::Ping {
             continue;
@@ -229,6 +341,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .await
                 {
                     Ok((true, answer)) => answer,
+                    // The feed refused the pull's cursor: relay the refusal by its code, so
+                    // the runner reads the feed again from the start.
+                    Ok((false, answer)) if answer["code"] == "cursor_incarnation_changed" => {
+                        ty = FrameType::Error;
+                        answer
+                    }
                     _ => {
                         ty = FrameType::Error;
                         json!({"code":"invalid_request","message":"scripted command fixture unavailable"})
@@ -289,6 +407,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         _ => {
                             ty = FrameType::Error;
                             catalog = json!({"code":"invalid_request","message":"scripted command catalog unavailable"});
+                        }
+                    }
+                }
+                // A system-text default case names its session in the tool item's params:
+                // the case observes each catalog request for it, and its plan's text item
+                // is answered here.
+                let fixture = body["arguments"]["params"]["system_text_default_fixture"].as_str();
+                if id == "conformance-tools" && ty != FrameType::Error {
+                    match system_text_answer(fixture, &body["arguments"], &catalog["tools"]).await {
+                        Ok(Some(answer)) => catalog["system_text"] = answer,
+                        Ok(None) => {}
+                        Err(_) => {
+                            ty = FrameType::Error;
+                            catalog = json!({"code":"invalid_request","message":"scripted system text unavailable"});
                         }
                     }
                 }

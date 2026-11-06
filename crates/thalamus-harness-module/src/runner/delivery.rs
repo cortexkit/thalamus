@@ -275,6 +275,11 @@ pub(super) fn validate_senders(
     plan: &Map<String, Value>,
     groups: &[&str],
 ) -> Result<Vec<PlanSender>, Refusal> {
+    // A sender's `attribution` member asks the runner to prefix that sender's messages
+    // with a relay header. A runner that doesn't declare `sender_attribution` refuses the
+    // member by its indexed name instead of admitting the plan and dropping it, and does
+    // so before the senders are decoded, since decoding would accept it unread.
+    cortexkit_role_llm_runner::attribution::check_plan(plan, groups).map_err(Refusal::invalid)?;
     // A plan may name senders only on a runner that declares `delivery_order`.
     order::check_plan(plan, groups).map_err(Refusal::invalid)?;
     // Before the ordinary check, so a refusal names the particular `succeeds` member.

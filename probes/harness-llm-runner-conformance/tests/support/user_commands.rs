@@ -1,5 +1,7 @@
 //! Scripted provider state is outside the runner process. Every recorded call is
 //! the actual request the supervised provider received, including any duplicates.
+//! The asynchronous command's progress and result go into the tools provider's one
+//! late-results feed ([`super::LateFeed`]), beside held tool calls' answers.
 use super::State;
 use serde_json::{json, Value};
 
@@ -7,7 +9,6 @@ use serde_json::{json, Value};
 pub struct UserCommandScript {
     pub collision: bool,
     pub calls: Vec<Value>,
-    late: Vec<Value>,
 }
 
 impl UserCommandScript {
@@ -60,10 +61,10 @@ pub(super) fn serve(path: &str, body: &Value, state: &mut State) -> Result<Value
                     .iter()
                     .enumerate()
                 {
-                    script.late.push(json!({"kind":"progress","call_key":key,"event_id":format!("{key}-progress-{index}"),"text":text,
+                    state.late.push(json!({"kind":"progress","call_key":key,"event_id":format!("{key}-progress-{index}"),"text":text,
                         "owner":"conformance-owner","ref":"conformance","scope_epoch":1,"custodian":"thalamus-harness","settled_at":now,"reduced":false}));
                 }
-                script.late.push(json!({"kind":"result","call_key":key,"event_id":format!("{key}-result"),
+                state.late.push(json!({"kind":"result","call_key":key,"event_id":format!("{key}-result"),
                     "result":{"state":"done","text":"command-private-result"},"owner":"conformance-owner","ref":"conformance","scope_epoch":1,"custodian":"thalamus-harness","settled_at":now,"reduced":false}));
                 Ok(
                     json!({"state":"accepted","text":"command-private-reply","job":format!("job-{key}")}),
@@ -73,21 +74,10 @@ pub(super) fn serve(path: &str, body: &Value, state: &mut State) -> Result<Value
         };
     }
     if path == "/user-command/late" {
-        let since = request["arguments"]["since"]["seq"].as_u64().unwrap_or(0) as usize;
-        let limit = request["arguments"]["limit"]
-            .as_u64()
-            .unwrap_or(100)
-            .min(100) as usize;
-        let entries: Vec<_> = script
-            .late
-            .iter()
-            .skip(since)
-            .take(limit)
-            .cloned()
-            .collect();
-        let next = since + entries.len();
+        // Only the tools provider settles a command late, and its feed is served at
+        // `/native-late`; any other provider's feed is always empty.
         return Ok(
-            json!({"entries":entries,"cursor":{"provider_incarnation":"conformance-user-commands","seq":next},"more":next<script.late.len()}),
+            json!({"entries":[],"cursor":{"provider_incarnation":"conformance-no-late-results","seq":0},"more":false}),
         );
     }
     Err("unknown command fixture operation".into())
@@ -112,8 +102,7 @@ fn user_command_provider_fixture_records_raw_calls_and_pulls_ordered_results() {
         state.user_commands["commands"].calls,
         vec![request.clone(), request]
     );
-    body["request"] = json!({"name":"late_results","arguments":{"since":null,"limit":3}});
-    let late = serve("/user-command/late", &body, &mut state).unwrap();
+    let late = state.late.page(&json!({"since":null,"limit":3})).unwrap();
     assert_eq!(late["entries"][0]["text"], "command-progress-1");
     assert_eq!(late["entries"][1]["text"], "command-progress-2");
     assert_eq!(
@@ -121,8 +110,10 @@ fn user_command_provider_fixture_records_raw_calls_and_pulls_ordered_results() {
         json!({"state":"done","text":"command-private-result"})
     );
     assert_eq!(late["more"], true);
-    body["request"]["arguments"]["since"] = late["cursor"].clone();
-    let second = serve("/user-command/late", &body, &mut state).unwrap();
+    let second = state
+        .late
+        .page(&json!({"since":late["cursor"],"limit":3}))
+        .unwrap();
     assert_eq!(second["entries"].as_array().unwrap().len(), 3);
     assert_eq!(second["more"], false);
     state.user_commands.get_mut("commands").unwrap().collision = true;

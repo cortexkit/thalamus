@@ -26,8 +26,38 @@ pub struct State {
     pub released: Vec<String>,
     pub requests: Vec<Value>,
     pub user_commands: BTreeMap<String, UserCommandScript>,
+    /// The tools provider's late-results feed, which held tool calls and person
+    /// commands both add to ([`LateFeed`]).
+    pub late: LateFeed,
+    /// The module capabilities the tools provider is to declare in the daemon catalog.
+    pub catalog: CatalogCapabilities,
+    /// What the tools provider saw of each system-text default case's catalog
+    /// requests, by the case's session.
+    pub system_text_default: BTreeMap<String, SystemTextDefault>,
     /// Model steps the kit holds, by scripted model id ([`ModelHold`]).
     pub model_holds: BTreeMap<String, ModelHold>,
+}
+
+/// The capabilities (`capabilities.provides`) the tools provider declares for itself.
+/// The provider long-polls `/catalog-capabilities` and installs each new version with a
+/// `catalog.update`; it then reports the daemon's answer to
+/// `/catalog-capabilities/installed`.
+#[derive(Default)]
+pub struct CatalogCapabilities {
+    /// Goes up by one with each change; 0 is the declaration the provider started with.
+    pub version: u64,
+    pub provides: Vec<String>,
+    /// The latest version the daemon answered for, whether it installed it, and its
+    /// reply.
+    pub answered: Option<(u64, bool, String)>,
+}
+
+/// One system-text default case's observations at the tools provider: how many catalog
+/// requests it made, and each `system_text` item as the provider received it.
+#[derive(Default)]
+pub struct SystemTextDefault {
+    pub calls: usize,
+    pub items: Vec<Vec<u8>>,
 }
 
 /// A held model step: armed before the send, received once the model request arrives
@@ -46,6 +76,63 @@ impl State {
     /// protocol ([`uses_anthropic_protocol`]).
     pub fn uses_anthropic_protocol(&self, model: &str) -> bool {
         self.scripts.get(model).is_some_and(uses_anthropic_protocol)
+    }
+}
+
+/// The conformance tools provider's late-results feed, kept the way tool-provider
+/// CONTRACT §7 has a provider keep one: per custodian, with one cursor. The custodian is
+/// the principal that carried the call, here always the harness module, whatever session
+/// a call or command came from. So the feed is one sequence of entries in the order they
+/// were published, and a read through any session's route reads all of it from the
+/// cursor it names. A feed kept per session instead loses entries: the runner reads a
+/// provider's feed with one cursor, and a cursor advanced past one session's entries
+/// would skip as many of the next session's.
+pub struct LateFeed {
+    incarnation: String,
+    entries: Vec<Value>,
+}
+
+impl Default for LateFeed {
+    fn default() -> Self {
+        // Every feed gets its own incarnation, so a cursor a runner kept from another
+        // feed is refused rather than read against these entries.
+        static FEEDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let feed = FEEDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            incarnation: format!("conformance-tools-{}-{feed}", std::process::id()),
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl LateFeed {
+    pub fn push(&mut self, entry: Value) {
+        self.entries.push(entry);
+    }
+
+    /// The reply to a `late_results {since, limit?}` request with these `arguments`, or
+    /// `None` for a cursor this feed never gave out: one from another incarnation or
+    /// past its last entry, which the provider refuses as `cursor_incarnation_changed`.
+    pub fn page(&self, arguments: &Value) -> Option<Value> {
+        let since = match arguments.get("since").filter(|since| !since.is_null()) {
+            None => 0,
+            Some(cursor) => {
+                if cursor["provider_incarnation"] != self.incarnation.as_str() {
+                    return None;
+                }
+                usize::try_from(cursor["seq"].as_u64()?)
+                    .ok()
+                    .filter(|seq| *seq <= self.entries.len())?
+            }
+        };
+        let limit = arguments["limit"].as_u64().unwrap_or(100).min(100) as usize;
+        let entries: Vec<Value> = self.entries[since..].iter().take(limit).cloned().collect();
+        let next = since + entries.len();
+        Some(json!({
+            "entries": entries,
+            "cursor": {"provider_incarnation": self.incarnation, "seq": next},
+            "more": next < self.entries.len(),
+        }))
     }
 }
 
@@ -379,21 +466,32 @@ impl Drop for Model {
         }
     }
 }
-/// The conformance tools provider's `late_results` answer for one pull.
-///
-/// The same provider serves held tool calls and person-only commands, and the
-/// runner pulls both through `late_results` on that provider's route. A session
-/// with an installed command fixture is a command session, so its pull reads the
-/// command fixture's entries; every other session's pull reads held-call answers.
-fn late_results(state: &mut State, body: &Value) -> Result<Value, String> {
-    let commands = body["session"]
-        .as_str()
-        .is_some_and(|session| state.user_commands.contains_key(session));
-    if commands {
-        user_commands::serve("/user-command/late", body, state)
-    } else {
-        Ok(held::late(state, body))
+/// The conformance tools provider's `late_results` answer for one pull: a page of its one
+/// feed ([`LateFeed`]), which holds held tool calls' answers and person commands'
+/// progress and results alike. The session whose route the pull came on doesn't choose
+/// the entries. `None` refuses the pull's cursor.
+fn late_results(state: &State, body: &Value) -> Option<Value> {
+    state.late.page(&body["request"]["arguments"])
+}
+
+/// The capabilities the tools provider is to declare, once they differ from the version
+/// it last sent (`sent`). A long poll: it waits up to 20 seconds for a change and then
+/// answers the current version either way.
+fn catalog_capabilities(shared: &Shared, body: &Value) -> Result<(String, &'static str), String> {
+    let sent = body["sent"].as_u64().unwrap_or(0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut state = shared.0.lock().unwrap();
+    while state.catalog.version <= sent && std::time::Instant::now() < deadline {
+        state = shared
+            .1
+            .wait_timeout(state, Duration::from_millis(200))
+            .unwrap()
+            .0;
     }
+    Ok((
+        json!({"version": state.catalog.version, "provides": state.catalog.provides}).to_string(),
+        "application/json",
+    ))
 }
 
 fn serve(mut request: tiny_http::Request, shared: Shared) {
@@ -401,8 +499,57 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     request.as_reader().read_to_end(&mut bytes).unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let answer = if request.url() == "/native-late" {
-        late_results(&mut shared.0.lock().unwrap(), &body)
-            .map(|answer| (answer.to_string(), "application/json"))
+        let page = late_results(&shared.0.lock().unwrap(), &body);
+        match page {
+            Some(page) => Ok((page.to_string(), "application/json")),
+            None => {
+                // The provider relays this body as its refusal, so the runner reads the
+                // feed again from the start.
+                let refusal = json!({"code":"cursor_incarnation_changed","message":"the cursor is not one this feed gave out"});
+                let response = tiny_http::Response::from_string(refusal.to_string())
+                    .with_status_code(409)
+                    .with_header(
+                        tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
+                    );
+                let _ = request.respond(response);
+                return;
+            }
+        }
+    } else if request.url() == "/catalog-capabilities" {
+        catalog_capabilities(&shared, &body)
+    } else if request.url() == "/catalog-capabilities/installed" {
+        let mut state = shared.0.lock().unwrap();
+        if let Some(version) = body["version"].as_u64() {
+            if state
+                .catalog
+                .answered
+                .as_ref()
+                .is_none_or(|(seen, ..)| *seen <= version)
+            {
+                state.catalog.answered = Some((
+                    version,
+                    body["installed"] == true,
+                    body["detail"].as_str().unwrap_or_default().to_owned(),
+                ));
+            }
+        }
+        shared.1.notify_all();
+        Ok(("{}".to_owned(), "application/json"))
+    } else if request.url() == "/system-text-default/fetch" {
+        let mut state = shared.0.lock().unwrap();
+        match body["session"]
+            .as_str()
+            .and_then(|session| state.system_text_default.get_mut(session))
+        {
+            None => Err("system-text default fixture not installed".to_owned()),
+            Some(fixture) => {
+                fixture.calls += 1;
+                if let Some(item) = body.get("system_text").filter(|item| !item.is_null()) {
+                    fixture.items.push(serde_json::to_vec(item).unwrap());
+                }
+                Ok(("{}".to_owned(), "application/json"))
+            }
+        }
     } else if request.url().starts_with("/user-command/") {
         user_commands::serve(request.url(), &body, &mut shared.0.lock().unwrap())
             .map(|answer| (answer.to_string(), "application/json"))
@@ -521,26 +668,49 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
 }
 
 #[test]
-fn late_results_pulls_reach_the_session_command_fixture_or_the_held_calls() {
+fn late_results_pulls_read_one_feed_whatever_session_route_they_come_on() {
     let mut state = State::default();
-    state.user_commands.insert(
-        "commands".into(),
-        user_commands::UserCommandScript::default(),
-    );
-    let invoke = json!({"session":"commands","module":"conformance-tools","request":{"name":"user_command.invoke","call_key":"k","invocation_id":"i","arguments":{"command":"ctx-wrapup","input":""}}});
-    user_commands::serve("/user-command/invoke", &invoke, &mut state).unwrap();
-    let pull = |session: &str| json!({"session":session,"module":"conformance-tools","request":{"name":"late_results","arguments":{"since":null,"limit":100}}});
-    let commands = late_results(&mut state, &pull("commands")).unwrap();
+    // Two sessions each run the asynchronous command, one after the other, as two kit
+    // cases do against one runner.
+    for session in ["first", "second"] {
+        state
+            .user_commands
+            .insert(session.into(), user_commands::UserCommandScript::default());
+        let invoke = json!({"session":session,"module":"conformance-tools","request":{"name":"user_command.invoke","call_key":format!("{session}-key"),"invocation_id":"i","arguments":{"command":"ctx-wrapup","input":""}}});
+        user_commands::serve("/user-command/invoke", &invoke, &mut state).unwrap();
+    }
+    let pull = |session: &str, since: Value| json!({"session":session,"module":"conformance-tools","request":{"name":"late_results","arguments":{"since":since,"limit":3}}});
+    // The runner keeps one cursor for the provider. Having read the first session's
+    // three entries through its route, it reads on from that cursor through the second
+    // session's route and gets the second session's entries, not nothing.
+    let first = late_results(&state, &pull("first", Value::Null)).unwrap();
+    assert_eq!(first["entries"][2]["call_key"], "first-key");
+    assert_eq!(first["more"], true);
+    let second = late_results(&state, &pull("second", first["cursor"].clone())).unwrap();
+    let keys: Vec<&Value> = second["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["call_key"])
+        .collect();
+    assert_eq!(keys, ["second-key"; 3]);
+    assert_eq!(second["entries"][0]["text"], "command-progress-1");
+    assert_eq!(second["entries"][1]["text"], "command-progress-2");
     assert_eq!(
-        commands["entries"][2]["result"]["text"],
+        second["entries"][2]["result"]["text"],
         "command-private-result"
     );
-    let held = late_results(&mut state, &pull("tools")).unwrap();
-    assert_eq!(held["entries"], json!([]));
-    assert!(held["cursor"]["provider_incarnation"]
-        .as_str()
-        .unwrap()
-        .starts_with("held-fixture-"));
+    assert_eq!(second["more"], false);
+    // A read through a session with no command fixture reads the same feed.
+    let held = late_results(&state, &pull("tools", Value::Null)).unwrap();
+    assert_eq!(held["entries"], first["entries"]);
+    // A cursor the feed never gave out is refused, so the runner reads from the start.
+    let mut past = second["cursor"].clone();
+    past["seq"] = json!(7);
+    assert!(late_results(&state, &pull("second", past)).is_none());
+    let mut other = second["cursor"].clone();
+    other["provider_incarnation"] = json!("another-feed");
+    assert!(late_results(&state, &pull("second", other)).is_none());
 }
 
 #[test]
