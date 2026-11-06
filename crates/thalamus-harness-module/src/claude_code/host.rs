@@ -821,7 +821,8 @@ impl Host for ClaudeCodeHost {
     /// The plan's tools are served by the module's own MCP server, from the definitions
     /// the runner freezes for the session at admission (no second fetch), and its system
     /// text and tools reach Claude Code when the session's process starts. Mid-session
-    /// plan changes are not served yet (their groups aren't declared).
+    /// plan changes are not served yet: Claude Code sessions don't declare the runner's
+    /// plan-change capabilities.
     fn reinstalls_in_place(&self) -> bool {
         true
     }

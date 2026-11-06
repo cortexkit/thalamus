@@ -24,8 +24,9 @@
 //! the file when it is served, and each refresh reads only the lines appended since the
 //! last one.
 //!
-//! The session's entries (llm-runner's `anthropic-messages` profile; compaction W4.2 for
-//! Claude Code) are the messages of its newest request, as Claude Code merged them. An
+//! The session's entries are the messages of its newest request, as Claude Code merged
+//! them: the rule the compaction contract gives Claude Code for counting entries, each
+//! served in the runner contract's `anthropic-messages` form (a Messages API message). An
 //! entry's id is its content hash, with `.<n>` added for the n-th repeat of an identical
 //! earlier message in that request, so the id depends only on what the file says, never
 //! on when or how often it was read.

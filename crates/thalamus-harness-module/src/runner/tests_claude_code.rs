@@ -1,7 +1,8 @@
 //! A Claude Code session's entries through the runner: the host hands the messages of
 //! the newest model request in the session file to the runner, which keeps only their
-//! index (ids, numbers, digests) and reads each body back from the file. The bodies name
-//! no id (`anthropic-messages`), so window ingest, reads and history must all use the id
+//! index (ids, numbers, digests) and reads each body back from the file. The bodies are
+//! bare Messages API messages (`{role, content}`, the `anthropic-messages` serializer
+//! profile), which name no id, so window ingest, reads and history must all use the id
 //! the index holds, the one the host gave each message.
 use super::*;
 use crate::claude_code::journal::Journal;
