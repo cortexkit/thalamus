@@ -28,8 +28,9 @@ export type PlanTool = {
   };
 };
 
-// `cortexkit_compaction_view::render::PlanItem` parts: one contract part a kept entry
-// keeps, with how the view renders it.
+// `cortexkit_compaction_view::render::PlanItem` parts: one part of a kept entry in the
+// render plan (a text, reasoning, tool call or file part, as the runner contract numbers
+// them), with how the compaction view renders it.
 export type PlanPart = {
   id: string;
   // The part's number, shown as a `§N§ ` prefix when `prefix` is set.

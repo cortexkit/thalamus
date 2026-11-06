@@ -46,8 +46,9 @@ type ToolTextContent = Extract<Extract<ToolResultValue, { type: "content" }>["va
 // packages/ai/src/schema/messages.ts wraps it). That shape is the `type: "error"` member
 // of `ToolResultValue`, and the rendering below handles it as it always has: an output
 // replacement turns it into a text result, it takes no number prefix, and the sends
-// riding it are dropped. Handling it changes the bytes of requests heads have already
-// sent, so it waits for a new render-plan version rather than riding a type change.
+// riding it are dropped. Handling it would change the bytes of requests already sent to
+// the model, which would break their prompt cache, so the fix may apply only from a
+// session's next compaction view, never to a view already being served.
 export type RestoredErrorResult = { readonly type?: undefined; readonly error: unknown; readonly content?: unknown };
 export type ResultValue = ToolResultValue | RestoredErrorResult;
 // restore.ts also marks a restored failed call's result part `resultType: "error"`.
