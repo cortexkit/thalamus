@@ -11,7 +11,7 @@ import { closeSync, readSync } from "node:fs";
 import { rememberHostMedia } from "./host-media.mjs";
 import { carriesRides, renderWithPlan, withRides } from "./render.mjs";
 import { restoreRow } from "./restore.mjs";
-import { installRouting } from "./routing.mjs";
+import { installRouting, rememberTurnNotes } from "./routing.mjs";
 import { load } from "./vendor/compaction-view/index.mjs";
 
 // A call without a declared reply limit gets this long before the plugin gives up on
@@ -259,13 +259,15 @@ export function createThalamus({
   // The session's surface: its plan's system text and tools. A session the module
   // doesn't host is refused: this server serves none.
   // With `step`, the surface of a model request: the module runs the session's
-  // compaction first and answers the view's render plan, or refuses the request.
-  async function surfaceOf(sessionID, step = false) {
+  // compaction first and answers the view's render plan, or refuses the request. `model`
+  // is the id of the model the request goes to, which tells the module whether the
+  // request can carry turn notes.
+  async function surfaceOf(sessionID, step = false, model = undefined) {
     // A request's `at_ms` is when it is rendered, by OpenCode's clock: its reply is
     // stamped later, which is how the module knows the view it was produced under.
-    const surface = await call("/oc2/surface",
-      step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID },
-      step ? STEP_MS : ROUTE_MS);
+    const body = step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID };
+    if (step && typeof model === "string" && model) body.model = model;
+    const surface = await call("/oc2/surface", body, step ? STEP_MS : ROUTE_MS);
     if (surface?.managed !== true) throw failure("thalamus_session_not_hosted");
     if (typeof surface.refused === "string") throw failure(surface.refused);
     const tools = Array.isArray(surface.tools) ? surface.tools.filter((tool) => typeof tool?.name === "string") : [];
@@ -318,9 +320,13 @@ export function createThalamus({
 
   async function render(ctx, event, timing) {
     const asked = now();
-    const surface = await surfaceOf(event.sessionID, true);
+    const surface = await surfaceOf(event.sessionID, true, event.model?.id);
     timing.wait_ms = now() - asked;
     timing.view_version = Number.isSafeInteger(surface.view_version) ? surface.view_version : null;
+    // The session's live turn notes, which the auth plugin reads through the routing
+    // accessor's `turn_notes()` when it writes this request. The module has already taken
+    // them out of the plan's rides, so none is appended to its tool result here.
+    rememberTurnNotes(event.sessionID, surface.turn_notes);
     const names = new Set(surface.tools.map((tool) => tool.name));
     allowed.set(event.sessionID, names);
     const offered = event.tools ?? {};

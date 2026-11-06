@@ -60,6 +60,10 @@ pub(super) fn fact(send: &SendRecord, landing: &Landing, part: u32, call_key: &s
         .unwrap_or_default();
     let mut fact = NoticeFact::new(part, wire_send_id(send), sender, ride_text(landing))
         .with_call_key(call_key);
+    // A turn note shows where a ride shows, on its call, but says how it went out.
+    if super::turn_notes::is_note(send) {
+        fact.delivered_as = cortexkit_role_llm_runner::delivery_order::modes::TURN_SYSTEM.into();
+    }
     if let Some(speaks_for) = send.marks.speaks_for.clone() {
         fact = fact.with_speaks_for(speaks_for);
     }

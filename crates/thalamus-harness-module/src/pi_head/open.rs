@@ -339,8 +339,10 @@ impl Endpoint {
         // before it asks, so there is no bring-in phase here.
         let mut phases = crate::logging::StepPhases::new(session, true);
         // A landing that can't be recorded refuses the request, which never goes out
-        // without it.
-        if let Err(error) = self.runner.land_request_rides(reference).await {
+        // without it. Sends going out as turn notes land here too, on a model the auth
+        // plugin said takes them.
+        let model = value["model"].as_str().filter(|model| !model.is_empty());
+        if let Err(error) = self.runner.land_request_rides(reference, model).await {
             tracing::warn!(target: "pi_head", session = %reference, %error,
                 "a model step was refused: its tool-result sends could not be recorded");
             return Ok(json!({"refused": "tool_result_unrecorded"}));
@@ -364,6 +366,13 @@ impl Endpoint {
                     return Ok(json!({"refused": "tool_result_unrecorded"}));
                 }
             }
+        }
+        // The session's live turn notes, which the extension hands to the auth plugin;
+        // their rides leave the plan, so none is appended to its result.
+        if let Err(error) = self.runner.answer_turn_notes(reference, &mut answer) {
+            tracing::warn!(target: "pi_head", session = %reference, %error,
+                "a model step was refused: its turn notes could not be read");
+            return Ok(json!({"refused": "tool_result_unrecorded"}));
         }
         let senders = self
             .runner

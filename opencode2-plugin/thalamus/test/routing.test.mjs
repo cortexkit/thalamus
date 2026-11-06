@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { installRouting, MAX_DEADLINE_MS } from "../routing.mjs";
+import { installRouting, MAX_DEADLINE_MS, rememberTurnNotes } from "../routing.mjs";
 
 const accessor = () => globalThis[Symbol.for("cortexkit.routing")];
 
@@ -40,4 +40,47 @@ test("reports are numbered per session in the order they were made", async () =>
   a.report({ outcome: "rate_limited" });
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(bodies.map(({ session_id, sequence }) => [session_id, sequence]), [["ses_a", 1], ["ses_b", 1], ["ses_a", 2]]);
+});
+
+test("turn notes are listed for their session in landing order, as fresh copies", () => {
+  installRouting(async () => ({}));
+  rememberTurnNotes("ses_notes", [
+    { after_tool_use_id: "toolu_1", text: "first note", extra: true },
+    { after_tool_use_id: "", text: "no anchor" },
+    { after_tool_use_id: "toolu_2", text: 7 },
+    { after_tool_use_id: "toolu_3", text: "second note" },
+  ]);
+  const handle = accessor()("ses_notes");
+  const listed = handle.turn_notes();
+  assert.deepEqual(listed, [
+    { after_tool_use_id: "toolu_1", text: "first note" },
+    { after_tool_use_id: "toolu_3", text: "second note" },
+  ]);
+  listed[0].text = "changed by a caller";
+  assert.equal(handle.turn_notes()[0].text, "first note", "a caller's edit never reaches the next list");
+  assert.deepEqual(accessor()("ses_other").turn_notes(), [], "another session has none");
+  // An accessor a later plugin instance installed reads the same notes.
+  installRouting(async () => ({}));
+  assert.equal(accessor()("ses_notes").turn_notes().length, 2);
+  // A later answer listing none, or no list at all, clears them.
+  rememberTurnNotes("ses_notes", []);
+  assert.deepEqual(handle.turn_notes(), []);
+  rememberTurnNotes("ses_notes", [{ after_tool_use_id: "toolu_1", text: "first note" }]);
+  rememberTurnNotes("ses_notes", undefined);
+  assert.deepEqual(handle.turn_notes(), []);
+});
+
+test("turn-note reports go to the module like any other report", async () => {
+  const bodies = [];
+  installRouting(async (_path, body) => { bodies.push(body); return {}; });
+  const handle = accessor()("ses_reports");
+  handle.report({ kind: "turn_notes_supported", model: "claude-opus-5-5", supported: true });
+  handle.report({ kind: "turn_note_skipped", after_tool_use_id: "toolu_1", reason: "anchor_missing" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(bodies, [
+    { session_id: "ses_reports", op: "report", sequence: 1,
+      report: { kind: "turn_notes_supported", model: "claude-opus-5-5", supported: true } },
+    { session_id: "ses_reports", op: "report", sequence: 2,
+      report: { kind: "turn_note_skipped", after_tool_use_id: "toolu_1", reason: "anchor_missing" } },
+  ]);
 });

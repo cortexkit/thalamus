@@ -548,6 +548,23 @@ impl Tx<'_> {
             records::Kind::Send,
         )
     }
+    /// The sends of the session's current history line that went out as turn notes
+    /// (llm-runner's `turn_system` delivery, `runner::turn_notes`), oldest first. A note
+    /// keeps a landing record as a ride does, so this reads through the index of such
+    /// sends, whose condition it repeats word for word, and decodes only the notes.
+    pub fn turn_note_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
+        self.record_rows(
+            "SELECT record FROM harness_runner_send INDEXED BY harness_runner_landing_mid \
+             WHERE session_ref=?1 \
+             AND json_extract(record,'$.ordered.tool_result') IS NOT NULL \
+             AND json_extract(record,'$.ordered.landed_as')='turn_system' \
+             AND json_extract(record,'$.state')='accepted' \
+             AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') \
+                 FROM harness_runner_session WHERE session_ref=?1) \
+             ORDER BY seq",
+            records::Kind::Send,
+        )
+    }
     /// [`Tx::tool_result_sends_on`]'s query. The messages are one JSON array parameter,
     /// so a whole transcript's ids stay under SQLite's limit on parameters.
     pub(crate) const TOOL_RESULT_SENDS_ON: &'static str =

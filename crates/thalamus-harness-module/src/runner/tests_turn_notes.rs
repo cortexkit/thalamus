@@ -1,0 +1,514 @@
+//! Turn notes (`turn_system` delivery, `runner::turn_notes`) on a Pi head: which sends go
+//! out as notes at a model request, how each lands once and is listed on every later
+//! request, how the auth plugin's reports end a note or teach the runner a model, and how
+//! a note shows to readers. The sends are written to the store as admission leaves them,
+//! so each test sets exactly the list, template and text it needs.
+use super::*;
+use cortexkit_role_llm_runner::delivery_order::Mode;
+use std::io::Write;
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    _f: tests::Fixture,
+    runner: Arc<Runner>,
+    binding: Binding,
+    reference: String,
+    lineage: String,
+    file: std::path::PathBuf,
+    rows: usize,
+}
+
+fn user(id: &str, parent: Option<&str>, text: &str) -> Value {
+    json!({"type": "message", "id": id, "parentId": parent, "timestamp": "2026-11-06T10:00:00.000Z",
+        "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+}
+
+/// A reply that asked for one tool call, `call`.
+fn calling(id: &str, parent: &str, call: &str) -> Value {
+    json!({"type": "message", "id": id, "parentId": parent, "timestamp": "2026-11-06T10:00:01.000Z",
+        "message": {"role": "assistant", "stopReason": "toolUse", "content": [
+            {"type": "text", "text": "reading"},
+            {"type": "toolCall", "id": call, "name": "read", "arguments": {}}]}})
+}
+
+fn result(id: &str, parent: &str, call: &str) -> Value {
+    json!({"type": "message", "id": id, "parentId": parent, "timestamp": "2026-11-06T10:00:02.000Z",
+        "message": {"role": "toolResult", "toolCallId": call, "toolName": "read",
+            "content": [{"type": "text", "text": format!("{call} output")}], "isError": false}})
+}
+
+const MODEL: &str = "claude-opus-5-5";
+
+impl Rig {
+    /// A Pi head whose journal holds a prompt (e0), a reply calling `toolu_1` (e1) and
+    /// that call's result (e2): its next model request sends that result for the first
+    /// time.
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.jsonl");
+        std::fs::write(
+            &file,
+            format!(
+                "{}\n",
+                json!({"type":"session","version":3,"id":"pi-notes","cwd":"/p"})
+            ),
+        )
+        .unwrap();
+        let f = tests::fixture();
+        let owner = tests::owner();
+        f.call(
+            &owner,
+            "session.send",
+            json!({"prompt":"template","send_id":"template",
+                "model":{"provider":"anthropic","model":"claude-opus-5"}}),
+        )
+        .await
+        .unwrap();
+        let mut session = f
+            .runner
+            .session(&owner.session_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        let mut binding = owner;
+        binding.identity.harness = "pi".into();
+        let reference = binding.session_ref().unwrap();
+        session.harness = "pi".into();
+        session.head = true;
+        session.key = "pi-notes-host".into();
+        session.lineage_generation = 1;
+        session.lineage = crate::runner::lineage::lineage_id(&reference, 1);
+        session.launch.session_ref = reference.clone();
+        let locator = store::harness_content::ContentLocator::Pi {
+            file: file.clone(),
+            session: "pi-notes".into(),
+        };
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                tx.put_session(&session, 1_000_000)?;
+                tx.put_content_locator(&locator)
+            })
+            .unwrap();
+        let pi = Arc::new(crate::pi_head::PiHeadHost::new(f.ledger.clone()).unwrap());
+        let tick = f.clock.clone();
+        let runner = Runner::with_mode_and_clock(
+            f.store.clone(),
+            crate::high_water::test_handle(&f.store),
+            f.ledger.clone(),
+            BTreeMap::from([("pi".into(), pi.clone() as Arc<dyn host::Host>)]),
+            None,
+            Arc::new(move || tick.load(std::sync::atomic::Ordering::SeqCst)),
+            crate::config::ModuleMode::PiHeads,
+        )
+        .unwrap();
+        pi.attach(
+            &session.key,
+            &reference,
+            session.host.as_ref().unwrap().id.clone(),
+            crate::pi_head::Model {
+                model: session.host_model.clone().unwrap(),
+                context_window: 200_000,
+                max_output_tokens: Some(4096),
+            },
+        )
+        .unwrap();
+        let mut rig = Self {
+            _dir: dir,
+            _f: f,
+            runner,
+            binding,
+            reference,
+            lineage: session.lineage,
+            file,
+            rows: 0,
+        };
+        rig.append(&[
+            user("e0", None, "read it"),
+            calling("e1", "e0", "toolu_1"),
+            result("e2", "e1", "toolu_1"),
+        ]);
+        rig
+    }
+
+    /// Pi stores `rows` and the extension hands them to the module.
+    fn append(&mut self, rows: &[Value]) {
+        let mut out = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.file)
+            .unwrap();
+        for row in rows {
+            writeln!(out, "{row}").unwrap();
+        }
+        let session = self.session();
+        let first = self.rows;
+        self.runner
+            .store
+            .write(&self.reference, |tx| {
+                for (offset, row) in rows.iter().enumerate() {
+                    tx.append_transcript(
+                        &session,
+                        &[store::transcript::NewEntry {
+                            raw: &row.to_string(),
+                            written_at: 1_793_440_800_000 + (first + offset) as u64 * 1000,
+                            run_id: None,
+                            delivered_as: None,
+                            tag_rendered: false,
+                        }],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        self.rows += rows.len();
+    }
+
+    /// The model asked for `call` in reply `reply`, and Pi stored its result `answer`.
+    fn tool_step(&mut self, reply: &str, call: &str, answer: &str) {
+        let parent = format!("e{}", self.rows - 1);
+        self.append(&[calling(reply, &parent, call), result(answer, reply, call)]);
+    }
+
+    fn session(&self) -> SessionRecord {
+        self.runner.session(&self.reference).unwrap().unwrap()
+    }
+
+    /// A send as admission stores it, waiting for a boundary: from `notifier`, with
+    /// delivery list `modes`, its text `text`, rendered from the plan template `reminder`
+    /// when `template` says so.
+    fn wait(&self, id: &str, modes: &[&str], template: bool, text: &str) {
+        let template = template.then_some("reminder");
+        let send: SendRecord = serde_json::from_value(json!({
+            "send_id": id, "sender": "notifier", "lineage": self.lineage, "fields": {},
+            "delivery": "", "run_id": format!("run-{id}"), "delivery_id": id,
+            "state": "accepted", "first": false, "accepted_at": 1, "prompt": text,
+            "ordered": {"modes": modes, "sender": "notifier", "dedupe_key": null,
+                "expires_at_ms": null, "landed_as": null, "template": template},
+        }))
+        .unwrap();
+        self.runner
+            .store
+            .write(&self.reference, |tx| tx.put_send(id, &send))
+            .unwrap();
+    }
+
+    fn send(&self, id: &str) -> SendRecord {
+        self.runner
+            .store
+            .read(&self.reference, |tx| tx.send::<SendRecord>(id))
+            .unwrap()
+            .unwrap()
+    }
+
+    fn landed_as(&self, id: &str) -> Option<Mode> {
+        self.send(id).ordered.unwrap().landed_as
+    }
+
+    /// The auth plugin's report, as the routing accessor forwards it.
+    async fn report(&self, report: Value) {
+        let answer = self
+            .runner
+            .route_account(
+                &self.reference,
+                &json!({"op": "report", "sequence": 1, "report": report}),
+            )
+            .await;
+        assert_eq!(answer, Value::Null);
+    }
+
+    async fn supported(&self, model: &str, supported: bool) {
+        self.report(json!({"kind": "turn_notes_supported", "model": model, "supported": supported}))
+            .await;
+    }
+
+    /// One model request to `model`: its waiting sends land, and its answer is built as
+    /// the Pi head's step answer is, for a session without a compaction plan.
+    async fn request(&self, model: Option<&str>) -> Value {
+        self.runner
+            .land_request_rides(&self.reference, model)
+            .await
+            .unwrap();
+        let mut answer = json!({});
+        if let Some(rides) = self.runner.request_ride_plan(&self.reference).unwrap() {
+            answer["ride_plan"] = serde_json::to_value(&rides).unwrap();
+        }
+        self.runner
+            .answer_turn_notes(&self.reference, &mut answer)
+            .unwrap();
+        answer
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Value {
+        let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+        let reply = self
+            .runner
+            .dispatch(&self.binding, &body)
+            .await
+            .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+        serde_json::from_str(&reply).unwrap()
+    }
+}
+
+/// The send ids of the rides a request's plan appends to tool results.
+fn rides(answer: &Value) -> Vec<String> {
+    answer["ride_plan"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|item| item["parts"].as_array().cloned().unwrap_or_default())
+        .flat_map(|part| part["rides"].as_array().cloned().unwrap_or_default())
+        .map(|ride| ride["send_id"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// At a model request sending a tool result for the first time, a send whose list puts
+/// `turn_system` first goes out as a note only when its text came from a plan template,
+/// fits the auth plugin's limit, and the request's model was reported to take notes.
+/// Otherwise its list falls through to the next mode possible there, and a list with no
+/// other mode possible stays queued.
+#[tokio::test]
+async fn a_send_goes_out_as_a_note_only_on_a_model_reported_to_take_notes() {
+    let limit = "n".repeat(turn_notes::MAX_TEXT_BYTES);
+    let over = format!("{limit}n");
+    // (case, reports, request model, list, template, text, how it went out)
+    let cases: Vec<(&str, Vec<(&str, bool)>, Option<&str>, Vec<&str>, bool, &str, Option<Mode>)> = vec![
+        ("supported", vec![(MODEL, true)], Some(MODEL), vec!["turn_system", "tool_result"], true, "note", Some(Mode::TurnSystem)),
+        ("only turn_system, supported", vec![(MODEL, true)], Some(MODEL), vec!["turn_system"], true, "note", Some(Mode::TurnSystem)),
+        ("unknown model", vec![], Some(MODEL), vec!["turn_system", "tool_result"], true, "note", Some(Mode::ToolResult)),
+        ("unsupported model", vec![(MODEL, false)], Some(MODEL), vec!["turn_system", "tool_result"], true, "note", Some(Mode::ToolResult)),
+        ("supported, then not", vec![(MODEL, true), (MODEL, false)], Some(MODEL), vec!["turn_system", "tool_result"], true, "note", Some(Mode::ToolResult)),
+        ("another model supported", vec![("claude-sonnet-5-5", true)], Some(MODEL), vec!["turn_system", "tool_result"], true, "note", Some(Mode::ToolResult)),
+        ("no model named", vec![(MODEL, true)], None, vec!["turn_system", "tool_result"], true, "note", Some(Mode::ToolResult)),
+        ("plain prompt", vec![(MODEL, true)], Some(MODEL), vec!["turn_system", "tool_result"], false, "note", Some(Mode::ToolResult)),
+        ("at the size limit", vec![(MODEL, true)], Some(MODEL), vec!["turn_system", "tool_result"], true, &limit, Some(Mode::TurnSystem)),
+        ("over the size limit", vec![(MODEL, true)], Some(MODEL), vec!["turn_system", "tool_result"], true, &over, Some(Mode::ToolResult)),
+        ("only turn_system, unknown model", vec![], Some(MODEL), vec!["turn_system"], true, "note", None),
+        ("only turn_system, plain prompt", vec![(MODEL, true)], Some(MODEL), vec!["turn_system"], false, "note", None),
+        ("then steer, unsupported", vec![(MODEL, false)], Some(MODEL), vec!["turn_system", "steer"], true, "note", None),
+    ];
+    for (case, reports, model, modes, template, text, expected) in cases {
+        let rig = Rig::new().await;
+        for (reported, supported) in reports {
+            rig.supported(reported, supported).await;
+        }
+        rig.wait("reminder", &modes, template, text);
+        rig.request(model).await;
+        assert_eq!(rig.landed_as("reminder"), expected, "{case}");
+        let send = rig.send("reminder");
+        if expected.is_none() {
+            // Still queued, durably, with its text, for a later boundary.
+            assert_eq!(send.delivery, "", "{case}");
+            assert_eq!(send.prompt.as_deref(), Some(text), "{case}");
+            assert!(send.delivered.is_none(), "{case}");
+        } else {
+            assert_eq!(send.delivery, expected.unwrap().as_str(), "{case}");
+        }
+    }
+}
+
+/// The choice between requests (`delivery::choose`): a note is possible only with a tool
+/// result due and a model that takes notes; otherwise the list's next mode wins.
+#[test]
+fn the_boundary_choice_takes_turn_system_only_where_a_note_is_possible() {
+    let ordered = |modes: Value| -> delivery::OrderedSend {
+        serde_json::from_value(json!({"modes": modes, "sender": "notifier", "dedupe_key": null,
+            "expires_at_ms": null, "landed_as": null, "template": "reminder"}))
+        .unwrap()
+    };
+    let mode = crate::config::ModuleMode::OpenCode;
+    let harness = crate::opencode2::HARNESS;
+    let list = ordered(json!(["turn_system", "steer"]));
+    assert_eq!(
+        delivery::choose(&list, true, true, true, mode, harness),
+        Some(Mode::TurnSystem)
+    );
+    assert_eq!(
+        delivery::choose(&list, true, true, false, mode, harness),
+        Some(Mode::Steer),
+        "a model that takes no notes falls through"
+    );
+    assert_eq!(
+        delivery::choose(&list, true, false, true, mode, harness),
+        Some(Mode::Steer),
+        "no tool result is due"
+    );
+    let only = ordered(json!(["turn_system"]));
+    assert_eq!(delivery::choose(&only, false, false, true, mode, harness), None);
+    assert_eq!(delivery::choose(&only, true, true, false, mode, harness), None);
+    // A runner that doesn't declare `turn_system` (the OpenCode 1 runner) never chooses it.
+    assert_eq!(
+        delivery::choose(&list, true, true, true, mode, "opencode"),
+        Some(Mode::Steer)
+    );
+}
+
+/// A note lands once, at the request that first sends its call's result, and is kept as
+/// a record of its own: no transcript entry, and never appended to the result. Every
+/// later request lists every live note of the session, in landing order, with the same
+/// anchor and bytes, while rides keep riding their results.
+#[tokio::test]
+async fn a_note_lands_once_and_every_later_request_lists_every_note_in_order() {
+    let mut rig = Rig::new().await;
+    rig.supported(MODEL, true).await;
+    let head_before = rig.call("session.head", json!({})).await;
+    rig.wait("note-1", &["turn_system", "tool_result"], true, "First note.");
+    let first = rig.request(Some(MODEL)).await;
+    let listed = json!([{"after_tool_use_id": "toolu_1", "text": "First note."}]);
+    assert_eq!(first["turn_notes"], listed);
+    assert!(rides(&first).is_empty(), "a note is never appended: {first}");
+    let landed = rig.send("note-1");
+    assert_eq!(landed.delivery, "turn_system");
+    let delivered = landed.delivered.clone().unwrap();
+    assert_eq!(
+        (delivered.r#as.as_str(), delivered.r#ref.as_deref(), delivered.call_key.as_deref()),
+        ("step", Some("toolu_1"), Some("e1/toolu_1"))
+    );
+    assert!(landed.prompt.is_none(), "the text lives in the note's record alone");
+    let record = serde_json::to_string(&landed).unwrap();
+    // The same request again (a retry) lands nothing new and lists the same note.
+    assert_eq!(rig.request(Some(MODEL)).await["turn_notes"], listed);
+    assert_eq!(serde_json::to_string(&rig.send("note-1")).unwrap(), record);
+    // No transcript entry: the session holds only the host's rows.
+    let page = rig.call("session.read", json!({"from_ordinal": 1, "limit": 50})).await;
+    let mids: Vec<&str> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["mid"].as_str().unwrap())
+        .collect();
+    assert_eq!(mids, ["e0", "e1", "e2"]);
+    let head_after = rig.call("session.head", json!({})).await;
+    assert_eq!(head_after["history_version"], head_before["history_version"]);
+
+    // A later step carries a second note and a ride, landed together.
+    rig.tool_step("e3", "toolu_2", "e4");
+    rig.wait("note-2", &["turn_system", "tool_result"], true, "Second note.");
+    rig.wait("ride-1", &["tool_result"], false, "A ride.");
+    let second = rig.request(Some(MODEL)).await;
+    assert_eq!(
+        second["turn_notes"],
+        json!([
+            {"after_tool_use_id": "toolu_1", "text": "First note."},
+            {"after_tool_use_id": "toolu_2", "text": "Second note."},
+        ])
+    );
+    assert_eq!(rides(&second), ["ride-1"]);
+    // A request on a model that takes no notes still lists the notes already placed:
+    // they are history the auth plugin renders, and one left out would break its cache.
+    rig.tool_step("e5", "toolu_3", "e6");
+    let third = rig.request(Some("gpt-5")).await;
+    assert_eq!(third["turn_notes"], second["turn_notes"]);
+    assert_eq!(serde_json::to_string(&rig.send("note-1")).unwrap(), record, "a note's record never changes");
+}
+
+/// The auth plugin's skip report ends the note placed after that call: it is recorded on
+/// the send, as the plugin gave it, beside the note's record, which stays as it was, and
+/// the note is no longer listed. A second report for the same call changes nothing, and a
+/// report of a kind the runner doesn't know, or a malformed one, is ignored.
+#[tokio::test]
+async fn a_skip_report_ends_a_note_and_leaves_its_record_as_it_was() {
+    let mut rig = Rig::new().await;
+    rig.supported(MODEL, true).await;
+    rig.wait("note-1", &["turn_system", "tool_result"], true, "First note.");
+    rig.request(Some(MODEL)).await;
+    rig.tool_step("e3", "toolu_2", "e4");
+    rig.wait("note-2", &["turn_system", "tool_result"], true, "Second note.");
+    rig.request(Some(MODEL)).await;
+    let landing = |rig: &Rig, id: &str| {
+        let ordered = rig.send(id).ordered.unwrap();
+        serde_json::to_string(&(ordered.landed_as, ordered.tool_result)).unwrap()
+    };
+    let before = landing(&rig, "note-1");
+    let writes = rig.runner.store.write_sites();
+    for ignored in [
+        json!({"kind": "something_new", "after_tool_use_id": "toolu_1"}),
+        json!({"kind": "turn_note_skipped", "after_tool_use_id": "toolu_1"}),
+        json!({"kind": "turn_note_skipped", "reason": "anchor_missing"}),
+        json!({"kind": "turn_notes_supported", "model": MODEL}),
+        json!({"kind": "turn_note_skipped", "after_tool_use_id": "toolu_9", "reason": "anchor_missing"}),
+    ] {
+        rig.report(ignored).await;
+    }
+    assert_eq!(rig.runner.store.write_sites(), writes, "an ignored report wrote");
+    rig.report(json!({"kind": "turn_note_skipped", "after_tool_use_id": "toolu_1",
+        "reason": "a_reason_from_a_later_release"}))
+        .await;
+    let skipped = rig.send("note-1").ordered.unwrap().turn_note_skipped.unwrap();
+    assert_eq!(skipped.reason, "a_reason_from_a_later_release");
+    assert_eq!(landing(&rig, "note-1"), before, "the note's record changed");
+    assert_eq!(
+        rig.request(Some(MODEL)).await["turn_notes"],
+        json!([{"after_tool_use_id": "toolu_2", "text": "Second note."}])
+    );
+    rig.report(json!({"kind": "turn_note_skipped", "after_tool_use_id": "toolu_1",
+        "reason": "before_user_message"}))
+        .await;
+    assert_eq!(
+        rig.send("note-1").ordered.unwrap().turn_note_skipped.unwrap().reason,
+        "a_reason_from_a_later_release",
+        "the first skip stands"
+    );
+    // The send's receipt still names how and where it went out.
+    let receipt = rig.send("note-1").delivered.unwrap();
+    assert_eq!(receipt.call_key.as_deref(), Some("e1/toolu_1"));
+}
+
+/// The auth plugin reports a model once, and again only when its answer changes, so the
+/// answer is kept on the session record: a runner started over the same store knows it,
+/// and the same answer again writes nothing.
+#[tokio::test]
+async fn a_models_answer_survives_a_restart_and_the_same_answer_writes_nothing() {
+    let rig = Rig::new().await;
+    rig.supported(MODEL, true).await;
+    let writes = rig.runner.store.write_sites();
+    rig.supported(MODEL, true).await;
+    assert_eq!(rig.runner.store.write_sites(), writes, "the same answer was written again");
+    let restarted = Runner::with_mode_and_clock(
+        rig._f.store.clone(),
+        crate::high_water::test_handle(&rig._f.store),
+        rig._f.ledger.clone(),
+        BTreeMap::new(),
+        None,
+        Arc::new(|| 2_000_000),
+        crate::config::ModuleMode::PiHeads,
+    )
+    .unwrap();
+    let session = restarted.session(&rig.reference).unwrap().unwrap();
+    assert!(session.turn_notes.supports(Some(MODEL)));
+    assert!(!session.turn_notes.supports(Some("claude-sonnet-5-5")));
+}
+
+/// A note shows where a ride shows: in its call's `delivered` list, which the request's
+/// plan carries before the note leaves it, and as a notice fact on the call's result
+/// entry, naming the call's key and that it went out as a turn note.
+#[tokio::test]
+async fn a_note_is_a_notice_on_the_result_entry_of_its_call() {
+    let rig = Rig::new().await;
+    rig.supported(MODEL, true).await;
+    rig.wait("note-1", &["turn_system", "tool_result"], true, "First note.");
+    rig.request(Some(MODEL)).await;
+    let plan = rig.runner.request_ride_plan(&rig.reference).unwrap().unwrap();
+    let delivered = serde_json::to_value(&plan).unwrap()["items"][0]["parts"][0]["rides"].clone();
+    assert_eq!(delivered[0]["send_id"], "note-1");
+    assert_eq!(delivered[0]["forms"], json!(["turn_system", "tool_result"]));
+    let facts = rig
+        .call(
+            "session.read",
+            json!({"from_ordinal": 1, "include_display_facts": true}),
+        )
+        .await;
+    let entry = |mid: &str| {
+        facts["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == mid)
+            .unwrap_or_else(|| panic!("no {mid}: {facts}"))
+            .clone()
+    };
+    assert_eq!(
+        entry("e2")["notices"],
+        json!([{"part": 0, "call_key": "e1/toolu_1", "send_id": "note-1", "sender": "notifier",
+            "text": "First note.", "delivered_as": "turn_system"}])
+    );
+    assert!(entry("e1").get("notices").is_none());
+}

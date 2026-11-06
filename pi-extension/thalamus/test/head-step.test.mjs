@@ -160,6 +160,25 @@ test("a session the module says needn't ask stops asking after the first answer"
   assert.equal(module.calls.length, 1);
 });
 
+test("a request names its model, and each answer's turn notes are handed on", async () => {
+  const notes = [{ after_tool_use_id: "toolu_1", text: "Reduce your context." }];
+  let answer = { per_request: true, turn_notes: notes };
+  const module = connection({ answer: () => answer });
+  const handed = [];
+  const step = createStep({ queue, connection: module, helpers: { toMessages }, clean, now: () => 5,
+    onTurnNotes: (listed) => handed.push(listed) });
+  const pi = [{ role: "user", content: "go" }];
+  assert.equal(await step.render({ messages: pi }, manager([]), {}, "claude-opus-5-5"), undefined,
+    "a note never changes Pi's messages");
+  assert.deepEqual(module.calls, [{ at_ms: 5, model: "claude-opus-5-5" }]);
+  answer = { per_request: true, refused: "compaction_unavailable" };
+  await assert.rejects(step.render({ messages: pi }, manager([])));
+  answer = { per_request: true };
+  await step.render({ messages: pi }, manager([]));
+  assert.deepEqual(module.calls[2], { at_ms: 5 }, "a request whose model Pi doesn't name sends none");
+  assert.deepEqual(handed, [notes, undefined], "a refused request hands nothing on");
+});
+
 // A ride as a plan lists it on its tool part: its place in the part's `delivered` list and
 // that list's item. A ride the module landed since it records ride forms names its send.
 const ride = (index, text, send_id = `send-${index}`) => ({

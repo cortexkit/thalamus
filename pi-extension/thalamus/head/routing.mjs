@@ -2,7 +2,9 @@
 // chooses an account, the same accessor our OpenCode bridge plugin exposes. For a Pi
 // session attached to Thalamus as a head, the extension relays the plugin's request to
 // the module, which asks routing under the head's session scope. Anything else gets
-// `null`, and the plugin keeps its own choice.
+// `null`, and the plugin keeps its own choice. The same handle lists the session's turn
+// notes (`turn_notes()`), which the Anthropic auth plugin places in the request it
+// writes, and takes its reports about them.
 //
 // A caller may pass a shorter deadline, `{ deadlineMs }`. No call waits longer than
 // MAX_DEADLINE_MS, because an account choice sits in front of the provider request.
@@ -19,8 +21,21 @@ function valid(choice) {
     && (choice.hold === undefined || Number.isFinite(choice.hold?.retry_after_ms));
 }
 
-// `session(id)` answers the attached head for a Pi session id, or nothing.
-export function installRouting({ session }) {
+// The turn notes of a module answer worth keeping: each `{after_tool_use_id, text}` with a
+// non-empty anchor and string text, in the answer's order, and nothing else.
+export function validTurnNotes(notes) {
+  return Array.isArray(notes)
+    ? notes
+      .filter((note) => typeof note?.after_tool_use_id === "string" && note.after_tool_use_id !== ""
+        && typeof note.text === "string")
+      .map(({ after_tool_use_id, text }) => ({ after_tool_use_id, text }))
+    : [];
+}
+
+// `session(id)` answers the attached head for a Pi session id, or nothing. `turnNotes(id)`
+// answers the session's live turn notes as the module listed them in its answer to the
+// session's newest model request.
+export function installRouting({ session, turnNotes = () => [] }) {
   const sequences = new WeakMap();
   globalThis[Symbol.for("cortexkit.routing")] = (sessionId) => {
     const connection = session(sessionId)?.connection;
@@ -52,6 +67,19 @@ export function installRouting({ session }) {
           sequences.set(connection, sequence);
           void connection.routing({ op: "report", sequence, report }).catch(() => {});
         } catch {}
+      },
+      // Every live turn note the module placed in this session, in landing order, as
+      // `[{after_tool_use_id, text}]`: the auth plugin puts each one after that tool call's
+      // result as a turn-scoped system message. Synchronous; each call answers fresh
+      // copies, and none once the head no longer serves the session.
+      turn_notes() {
+        try {
+          if (!served()) return [];
+          const notes = turnNotes(sessionId);
+          return Array.isArray(notes) ? notes.map((note) => ({ ...note })) : [];
+        } catch {
+          return [];
+        }
       },
     };
   };

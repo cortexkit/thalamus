@@ -74,8 +74,11 @@ mod tests_pi_history;
 mod tests_pi_identity;
 #[cfg(test)]
 mod tests_pi_step_cost;
+#[cfg(test)]
+mod tests_turn_notes;
 mod tool_calls;
 mod tool_result;
+mod turn_notes;
 mod usage;
 mod user_commands;
 mod window;
@@ -310,10 +313,12 @@ pub const GROUPS_PI: &[&str] = &[
     groups::RUN_CANCEL,
     groups::RUN_CANCEL_BY_INTERRUPT,
     // Plan-named senders, plan templates and ordered delivery lists, narrowed to
-    // `tool_result`, `steer` and `idle_start` (`PI_DELIVERY_MODES`): a `tool_result` send
-    // lands when the extension asks before the request that first sends a tool result,
-    // which then carries it after that result (`Runner::land_request_rides`). Pi's extension
-    // can't send turn-scoped system text.
+    // `tool_result`, `turn_system`, `steer` and `idle_start` (`PI_DELIVERY_MODES`): a
+    // `tool_result` send lands when the extension asks before the request that first
+    // sends a tool result, which then carries it after that result
+    // (`Runner::land_request_rides`). A `turn_system` send lands at the same request as a
+    // turn note, which the session's Anthropic auth plugin places after that result, once
+    // it has reported that the request's model takes notes (`runner::turn_notes`).
     groups::DELIVERY_ORDER,
     // Mid-session plan changes. Pi is the person's own process and can't be restarted,
     // but its extension can register tools, choose the offered set and replace the
@@ -346,7 +351,7 @@ pub const GROUPS_PI: &[&str] = &[
     groups::HEAD_SELECTION,
 ];
 /// The delivery list modes Pi heads take (runner contract `delivery_order_modes`).
-const PI_DELIVERY_MODES: &[&str] = &["tool_result", "steer", "idle_start"];
+const PI_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
     ops::SESSION_BASELINE,
@@ -388,9 +393,10 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::FINISH_REASON,
     groups::RUN_CANCEL,
     groups::RUN_CANCEL_BY_INTERRUPT,
-    // Plan-named senders and ordered delivery lists, narrowed to `tool_result`, `steer`
-    // and `idle_start` (`OPENCODE2_DELIVERY_MODES`): a `tool_result` send rides the next
-    // tool result a model request sends (`land_request_rides`).
+    // Plan-named senders and ordered delivery lists, narrowed to `tool_result`,
+    // `turn_system`, `steer` and `idle_start` (`OPENCODE2_DELIVERY_MODES`): a `tool_result`
+    // send rides the next tool result a model request sends (`land_request_rides`), and a
+    // `turn_system` send goes out with it as a turn note (`runner::turn_notes`).
     groups::DELIVERY_ORDER,
     groups::HEAD_SENDER,
     groups::SENDER_SUCCESSION,
@@ -482,9 +488,10 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_OUTPUT_REFS,
     ops::SESSION_OUTPUT_REF_READ,
 ];
-/// The delivery list modes OpenCode 2 sessions take: its plugin can neither carry a send
-/// with a tool result nor send turn-scoped system text.
-const OPENCODE2_DELIVERY_MODES: &[&str] = &["tool_result", "steer", "idle_start"];
+/// The delivery list modes OpenCode 2 sessions take. Its plugin appends a `tool_result`
+/// send to the tool result it rode, and hands a `turn_system` send to the session's
+/// Anthropic auth plugin, which places it as a turn note after that result.
+const OPENCODE2_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
 
 /// Claude Code's groups: what its host serves end to end for a session it starts as its
 /// own headless `claude` process. Plan tools run through the module's MCP server and the
@@ -1086,6 +1093,11 @@ pub(crate) struct SessionRecord {
     /// request that carried no send records nothing, so it costs no write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_result_step: Option<String>,
+    /// What the session's Anthropic auth plugin reported about turn notes (`turn_system`
+    /// delivery, [`turn_notes`]): which models take them, and the model of the newest
+    /// model request. Absent until a report or a model request names a model.
+    #[serde(default, skip_serializing_if = "turn_notes::Support::is_empty")]
+    pub turn_notes: turn_notes::Support,
     /// A head started by `harness.host_start`: a person drives it through `opencode
     /// attach`, so its host is never parked for being idle.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

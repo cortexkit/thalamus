@@ -38,6 +38,11 @@ pub(crate) struct OrderedSend {
     /// because that run's model loop stopped before the steer's row reached the host.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub requeued: u32,
+    /// For a send that went out as a turn note (`landed_as: turn_system`): the auth
+    /// plugin's report that it left the note out of a request, which ends the note. Kept
+    /// beside the note's landing record, which never changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_note_skipped: Option<super::turn_notes::Skip>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -206,6 +211,7 @@ pub(super) fn prepare(
             proof_error: None,
             proof_id: String::new(),
             requeued: 0,
+            turn_note_skipped: None,
         })
     } else {
         None
@@ -219,12 +225,14 @@ pub(super) fn prepare(
 }
 
 /// The first mode of the send's list possible at this boundary. `tool_due` says a tool
-/// result is about to be sent for the first time; `tool_result` lands at the model
-/// step that sends it, never here.
+/// result is about to be sent for the first time; `turn_system` says the model request
+/// sending it could carry the send as a turn note (`turn_notes`). Both of those land at
+/// the model request that sends the result, never here.
 pub(super) fn choose(
     ordered: &OrderedSend,
     busy: bool,
     tool_due: bool,
+    turn_system: bool,
     mode: crate::config::ModuleMode,
     harness: &str,
 ) -> Option<Mode> {
@@ -235,6 +243,9 @@ pub(super) fn choose(
     };
     if tool_due {
         boundary = boundary.with_tool_result();
+    }
+    if tool_due && turn_system {
+        boundary = boundary.with_turn_system();
     }
     order::choose(
         &declared_modes(&ordered.modes, &super::delivery_describe(mode, harness)),

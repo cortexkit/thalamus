@@ -1273,12 +1273,31 @@ impl Runner {
                         None => continue,
                     }
                 };
-                let Some(mode) =
-                    super::delivery::choose(ordered, busy, tool_due, self.mode, &session.harness)
-                else {
+                // A turn note goes out only with a tool result sent for the first time,
+                // and only while the session's model takes notes; such a send is held
+                // for that model request, which lands it (`land_request_rides`). A
+                // request on another model falls through there instead.
+                let turn_system = tool_due
+                    && session.turn_notes.supports_current()
+                    && send
+                        .prompt
+                        .as_deref()
+                        .is_some_and(|text| super::turn_notes::eligible(ordered, text));
+                let Some(mode) = super::delivery::choose(
+                    ordered,
+                    busy,
+                    tool_due,
+                    turn_system,
+                    self.mode,
+                    &session.harness,
+                ) else {
                     continue;
                 };
-                if mode == cortexkit_role_llm_runner::delivery_order::Mode::ToolResult {
+                if matches!(
+                    mode,
+                    cortexkit_role_llm_runner::delivery_order::Mode::ToolResult
+                        | cortexkit_role_llm_runner::delivery_order::Mode::TurnSystem
+                ) {
                     // Held for the model step that sends the tool result, which lands
                     // it (`tool_result_step`); a step without one leaves it here, and
                     // the next boundary falls through to the list's next mode.
@@ -2940,6 +2959,7 @@ pub(crate) fn carry_concurrent_writes(
         launches: _,
         relaunch_failure: _,
         tool_result_step: _,
+        turn_notes: _,
         head_selection: _,
         retention: _,
         compaction: _,
@@ -3003,6 +3023,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(launches);
     carry!(relaunch_failure);
     carry!(tool_result_step);
+    carry!(turn_notes);
     carry!(head_selection);
     carry!(retention);
     carry!(owner);

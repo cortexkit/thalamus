@@ -170,29 +170,37 @@ export function withRides(messages, items) {
 }
 
 // `queue` is the window's shared queue; `connection` the session's module connection.
-// `render(event, manager)` answers undefined at once for a session that needn't ask, and
-// otherwise a promise of the request's messages, or of undefined when the request goes
-// out as Pi built it. A rejected promise refuses the request; a refusal the module
-// didn't make itself is reported to it, so the run ends with its reason.
+// `render(event, manager, timing, model)` answers undefined at once for a session that
+// needn't ask, and otherwise a promise of the request's messages, or of undefined when
+// the request goes out as Pi built it. `model` is the id of the model the request goes
+// to, which tells the module whether the request can carry turn notes. A rejected
+// promise refuses the request; a refusal the module didn't make itself is reported to
+// it, so the run ends with its reason. `onTurnNotes(notes)` gets the session's live turn
+// notes from each answer, for the routing accessor's `turn_notes()`.
 export function createStep({ queue, connection, helpers, clean = libraryClean, now = Date.now,
-  deadlineMs = STEP_DEADLINE_MS }) {
+  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {} }) {
   let asking = true;
   // `timing` gets how long the request waited on the module's answer, which includes any
   // wait on the session's compaction provider, and the version of the view it renders.
-  async function step(event, manager, timing) {
+  async function step(event, manager, timing, model) {
     const deadline = now() + deadlineMs;
     try {
       // The module maps the session from Pi's journal; the entries it records as the
       // session's must be there first.
       await within(queue.idle(), deadline, now);
       const asked = now();
+      const request = { at_ms: now() };
+      if (typeof model === "string" && model) request.model = model;
       const answer = await within(
-        connection.step({ at_ms: now() }, Math.max(1, deadline - now())), deadline, now);
+        connection.step(request, Math.max(1, deadline - now())), deadline, now);
       timing.wait_ms = now() - asked;
       timing.view_version = Number.isSafeInteger(answer?.view_version) ? answer.view_version : null;
       if (typeof answer?.refused === "string") {
         throw Object.assign(failure(answer.refused), { fromModule: true });
       }
+      // The module has already taken the notes out of the plan's rides, so none is
+      // appended to its tool result here; the auth plugin places them.
+      onTurnNotes(answer?.turn_notes);
       if (answer?.per_request !== true) asking = false;
       if (!answer?.plan) {
         const items = answer?.ride_plan?.items;
@@ -212,8 +220,8 @@ export function createStep({ queue, connection, helpers, clean = libraryClean, n
     }
   }
   return {
-    render(event, manager, timing = {}) {
-      return asking ? step(event, manager, timing) : undefined;
+    render(event, manager, timing = {}, model = undefined) {
+      return asking ? step(event, manager, timing, model) : undefined;
     },
     // A rendered request's timing, for the module's log. Sent after the context handler
     // has returned and never awaited, so it adds no wait to any request; a report that

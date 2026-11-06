@@ -194,8 +194,8 @@ export function createWindow({ client, initial, persist = () => {}, queueOptions
     context: (_event, manager) => handoff(manager, true),
     // The request's messages from the module's answer, or undefined when it goes out as
     // Pi built it; see head/step.mjs. `timing` gets how long the render waited on the
-    // module and the view it rendered from.
-    render: (event, manager, timing) => renderer?.render(event, manager, timing),
+    // module and the view it rendered from; `model` is the id of the request's model.
+    render: (event, manager, timing, model) => renderer?.render(event, manager, timing, model),
     // A rendered request's timing, reported to the module without waiting on it.
     rendered: (report) => renderer?.rendered(report),
     turnEnd: (_event, manager) => handoff(manager, false),
@@ -253,7 +253,7 @@ export function registerWindow(pi, { head, create, onError = () => {}, now = Dat
     let rendered;
     try {
       window.context(event, ctx.sessionManager);
-      rendered = window.render(event, ctx.sessionManager, timing);
+      rendered = window.render(event, ctx.sessionManager, timing, ctx.model?.id);
     } catch (error) {
       return refuse(error);
     }

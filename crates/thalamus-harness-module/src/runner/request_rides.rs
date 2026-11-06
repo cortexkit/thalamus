@@ -70,10 +70,10 @@ fn carrier(harness: &str, message: &Value) -> Option<(String, u32, String)> {
 }
 
 /// The send's own transcript entry, in the host's row shape: a user message holding its
-/// text, marked as the runner's and as delivered with the tool result `call_key`. On Pi,
-/// which has no metadata member, the marks sit on the entry itself.
-fn entry(harness: &str, mid: &str, call_key: &str, text: &str, at: u64) -> Value {
-    let delivered = EntryDelivery::new(Mode::ToolResult).with_call_key(call_key);
+/// text, marked as the runner's and as delivered in `mode` with the tool result
+/// `call_key`. On Pi, which has no metadata member, the marks sit on the entry itself.
+fn entry(harness: &str, mid: &str, call_key: &str, text: &str, at: u64, mode: Mode) -> Value {
+    let delivered = EntryDelivery::new(mode).with_call_key(call_key);
     if harness == "pi" {
         return json!({
             "type": "message",
@@ -176,17 +176,20 @@ fn ride_plan(
 }
 
 impl Runner {
-    /// Land the `tool_result` sends waiting for this model request (see the module's
-    /// doc). Called before the request's plan is built, so the plan lists each send on
-    /// the tool part it landed on. A landing changes the carrying entry (its tool part's
-    /// `delivered` list), so the session's compaction provider hears of it in a notice.
+    /// Land the `tool_result` and `turn_system` sends waiting for this model request (see
+    /// the module's doc and `turn_notes`). `model` is the model the request goes to, as
+    /// the plugin names it. Called before the request's plan is built, so the plan lists
+    /// each send on the tool part it landed on. A landing changes the carrying entry (its
+    /// tool part's `delivered` list), so the session's compaction provider hears of it in a
+    /// notice.
     pub(crate) async fn land_request_rides(
         self: &Arc<Self>,
         session_ref: &str,
+        model: Option<&str>,
     ) -> Result<(), Error> {
         let landed = {
             let _guard = self.lock(session_ref).await;
-            self.land_request_tool_results(session_ref).await?
+            self.land_request_tool_results(session_ref, model).await?
         };
         if landed {
             self.compaction_wrote(session_ref);
@@ -225,30 +228,65 @@ impl Runner {
         })
     }
 
-    /// Lands the waiting `tool_result` sends the request's fresh tool results can carry,
-    /// and says whether any landed. Callers hold the session's lock.
+    /// Lands the waiting `tool_result` and `turn_system` sends the request's fresh tool
+    /// results can carry, and says whether any landed. Callers hold the session's lock.
     ///
-    /// The waiting sends are found first, through their own index: a request with none
-    /// waiting (nearly every one) reads no reply from the harness and writes nothing. So
-    /// such a request doesn't record that it carried its results, and a request sent again
-    /// with the same results (a retry) can still carry a send that arrived in between.
-    async fn land_request_tool_results(&self, session_ref: &str) -> Result<bool, Error> {
+    /// The session keeps the model of its newest request (`turn_notes::Support::current`),
+    /// written only when it changes: a queued send that could go out as a turn note is
+    /// held for the next request only while that model takes notes.
+    async fn land_request_tool_results(
+        &self,
+        session_ref: &str,
+        model: Option<&str>,
+    ) -> Result<bool, Error> {
         let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
         };
         if session.expired_at.is_some() {
             return Ok(false);
         }
+        let model_changed =
+            model.is_some_and(|model| session.turn_notes.current.as_deref() != Some(model));
+        if model_changed {
+            session.turn_notes.current = model.map(str::to_owned);
+        }
+        let landed = self
+            .land_waiting_sends(session_ref, &mut session, model)
+            .await?;
+        // A landing wrote the session record, the new model with it.
+        if model_changed && !landed {
+            let now = self.now();
+            self.store
+                .write(session_ref, |tx| tx.put_session(&session, now))?;
+        }
+        Ok(landed)
+    }
+
+    /// [`Self::land_request_tool_results`] for `session`, as read under the lock.
+    ///
+    /// The waiting sends are found first, through their own index: a request with none
+    /// waiting (nearly every one) reads no reply from the harness and writes nothing. So
+    /// such a request doesn't record that it carried its results, and a request sent again
+    /// with the same results (a retry) can still carry a send that arrived in between.
+    async fn land_waiting_sends(
+        &self,
+        session_ref: &str,
+        session: &mut SessionRecord,
+        model: Option<&str>,
+    ) -> Result<bool, Error> {
         let now = self.now();
         // A model request is going out, so a run is in progress: a list naming `steer`
         // before `tool_result` was already steered at an earlier boundary.
         let boundary = Boundary::default()
             .with_tool_result()
             .with_run_in_progress();
+        // A turn note is possible here only for a send whose own text may take system
+        // authority, and only on a model the auth plugin said takes notes.
+        let notes_supported = session.turn_notes.supports(model);
         let describe = super::delivery_describe(self.mode, &session.harness);
         // Only sends still waiting can land.
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
-        let waiting: Vec<usize> = sends
+        let waiting: Vec<(usize, Mode)> = sends
             .iter()
             .enumerate()
             .filter(|(_, send)| {
@@ -256,16 +294,31 @@ impl Runner {
                     && send.state == SendState::Accepted
                     && send.delivery.is_empty()
                     && send.prompt.is_some()
-                    && send.ordered.as_ref().is_some_and(|ordered| {
-                        !ordered.withdraw_requested
-                            && !ordered.expires_at_ms.is_some_and(|at| now >= at)
-                            && cortexkit_role_llm_runner::delivery_order::choose(
-                                &super::delivery::declared_modes(&ordered.modes, &describe),
-                                &boundary,
-                            ) == Some(Mode::ToolResult)
-                    })
             })
-            .map(|(index, _)| index)
+            .filter_map(|(index, send)| {
+                let ordered = send.ordered.as_ref()?;
+                if ordered.withdraw_requested || ordered.expires_at_ms.is_some_and(|at| now >= at)
+                {
+                    return None;
+                }
+                let note = notes_supported
+                    && send
+                        .prompt
+                        .as_deref()
+                        .is_some_and(|text| super::turn_notes::eligible(ordered, text));
+                let boundary = if note {
+                    boundary.with_turn_system()
+                } else {
+                    boundary
+                };
+                match cortexkit_role_llm_runner::delivery_order::choose(
+                    &super::delivery::declared_modes(&ordered.modes, &describe),
+                    &boundary,
+                ) {
+                    Some(mode @ (Mode::ToolResult | Mode::TurnSystem)) => Some((index, mode)),
+                    _ => None,
+                }
+            })
             .collect();
         if waiting.is_empty() {
             return Ok(false);
@@ -299,7 +352,7 @@ impl Runner {
         let mut changed = Vec::new();
         let mut landed: Vec<(Landing, Value)> = Vec::new();
         let mut joined: BTreeMap<String, RunRecord> = BTreeMap::new();
-        for index in waiting {
+        for (index, mode) in waiting {
             let send = &mut sends[index];
             let Some(ordered) = send.ordered.as_mut() else {
                 continue;
@@ -308,19 +361,23 @@ impl Runner {
                 continue;
             };
             let entry_mid = entry_mid(&send.send_id);
+            // A turn note keeps the same record a ride does, under the mode it went out
+            // in (`turn_notes`): the auth plugin places it after this result, and the
+            // plugin never appends it to the result.
             let landing = Landing {
                 mid: mid.clone(),
                 part,
                 call_key: call_key.clone(),
                 rendered: format!("{SEPARATOR}{text}"),
-                entry: entry(&session.harness, &entry_mid, &call_key, &text, now).to_string(),
+                entry: entry(&session.harness, &entry_mid, &call_key, &text, now, mode)
+                    .to_string(),
                 entry_mid,
                 at: now,
                 forms: Some(ride_forms(&ordered.modes)),
             };
-            ordered.landed_as = Some(Mode::ToolResult);
+            ordered.landed_as = Some(mode);
             ordered.tool_result = Some(landing.clone());
-            send.delivery = Mode::ToolResult.as_str().into();
+            send.delivery = mode.as_str().into();
             // The receipt names the carrying call by the key the call is served under.
             let delivered = Delivered::new(delivered_as::STEP)
                 .with_ref(&call_key)
@@ -386,7 +443,7 @@ impl Runner {
         // text lives in the tool result it rode, as the model saw it, never in a
         // message of its own, so nothing is added to the transcript.
         self.store.write(session_ref, |tx| {
-            tx.put_session(&session, now)?;
+            tx.put_session(&*session, now)?;
             for index in &changed {
                 tx.put_send(&sends[*index].send_id, &sends[*index])?;
             }
@@ -564,6 +621,7 @@ mod tests {
             "toolu_2",
             "reminder",
             1_790_000_000_000,
+            Mode::ToolResult,
         );
         let decoded = crate::runner::store::entry_codec::for_profile("pi")
             .unwrap()
@@ -585,6 +643,7 @@ mod tests {
             "msg_a/call_2",
             "reminder",
             7,
+            Mode::ToolResult,
         );
         assert_eq!(entry["type"], "user");
         assert_eq!(entry["text"], "reminder");

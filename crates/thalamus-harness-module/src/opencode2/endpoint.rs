@@ -201,9 +201,12 @@ impl Endpoint {
                 if step {
                     // Sends waiting to ride the tool results this request sends for the
                     // first time land first (`Runner::land_request_rides`), so the plan
-                    // built next lists them. A landing that can't be recorded refuses
-                    // the request, which never goes out without it.
-                    if let Err(error) = self.runner.land_request_rides(reference).await {
+                    // built next lists them; so do sends going out with them as turn
+                    // notes, on a model the auth plugin said takes them. A landing that
+                    // can't be recorded refuses the request, which never goes out without
+                    // it.
+                    let model = value["model"].as_str().filter(|model| !model.is_empty());
+                    if let Err(error) = self.runner.land_request_rides(reference, model).await {
                         tracing::warn!(target: "opencode2", %session, %error,
                             "a model step was refused: its tool-result sends could not be recorded");
                         return Ok(json!({"managed": true, "refused": "tool_result_unrecorded"}));
@@ -263,6 +266,13 @@ impl Endpoint {
                                 );
                             }
                         }
+                    }
+                    // The session's live turn notes, which the plugin hands to the auth
+                    // plugin; their rides leave the plan, so none is appended to its result.
+                    if let Err(error) = self.runner.answer_turn_notes(reference, &mut surface) {
+                        tracing::warn!(target: "opencode2", %session, %error,
+                            "a model step was refused: its turn notes could not be read");
+                        return Ok(json!({"managed": true, "refused": "tool_result_unrecorded"}));
                     }
                 }
                 Ok(surface)

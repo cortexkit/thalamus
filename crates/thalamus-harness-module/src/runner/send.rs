@@ -1260,6 +1260,7 @@ impl Runner {
             ended_reason: None,
             relaunch_failure: None,
             tool_result_step: None,
+            turn_notes: Default::default(),
             incarnation: super::new_incarnation(),
             head: head.is_some(),
             hosted_since: head.is_some().then(|| self.now()),

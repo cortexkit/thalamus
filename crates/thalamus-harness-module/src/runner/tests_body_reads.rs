@@ -128,7 +128,7 @@ async fn no_body_read_waits_on_the_harness_with_a_store_connection_held() {
     measured(&mut reads, "observation pass", before);
 
     let before = store::held_body_reads();
-    f.runner.land_request_rides(&key()).await.unwrap();
+    f.runner.land_request_rides(&key(), None).await.unwrap();
     measured(&mut reads, "model step", before);
 
     let before = store::held_body_reads();

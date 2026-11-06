@@ -697,7 +697,7 @@ impl RunMeta {
 /// The attested caller's grant on its next send (the `head_sender` group): every mode
 /// with interruption for the owner, the plan's grant for a sender the plan names, and
 /// none for anyone else. Only modes the session's runner takes are granted (`declared`,
-/// its `delivery_order_modes`): Pi and OpenCode 2 sessions take no `tool_result`.
+/// its `delivery_order_modes`).
 fn head_sender(
     binding: &Binding,
     session: &SessionRecord,
@@ -705,7 +705,7 @@ fn head_sender(
 ) -> Option<cortexkit_role_llm_runner::read::HeadSender> {
     use cortexkit_role_llm_runner::read::HeadSender;
     let modes = |idle_start: bool| {
-        ["tool_result", "steer", "idle_start"]
+        ["tool_result", "turn_system", "steer", "idle_start"]
             .into_iter()
             .filter(|mode| idle_start || *mode != "idle_start")
             .filter(|mode| declared.iter().any(|declared| declared == mode))
