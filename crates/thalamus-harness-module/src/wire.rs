@@ -614,7 +614,7 @@ async fn run_inner(
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, runner, events, opencode2) = match boot {
+    let (ledger, runner, events, opencode2, claude_code) = match boot {
         Ok((store, ledger, root)) => {
             let high_water = ledger
                 .lock()
@@ -644,8 +644,8 @@ async fn run_inner(
             // failure is reported on health and the module keeps serving.
             health.engram_catalog(crate::engram_catalog::write_at_start_in(&root));
             // The Claude Code host (when configured) is registered with the runner here;
-            // its gateway address and MCP server are wired in where those start.
-            let (runner, events, opencode2, _claude_code) = open_runner(
+            // its gateway address and MCP server are wired in where those start, below.
+            let (runner, events, opencode2, claude_code) = open_runner(
                 &store,
                 &ledger,
                 &root,
@@ -655,15 +655,30 @@ async fn run_inner(
                 nonce.as_ref(),
             )?;
             observe(events.clone());
-            (Some(ledger), Some(runner), Some(events), opencode2)
+            (
+                Some(ledger),
+                Some(runner),
+                Some(events),
+                opencode2,
+                claude_code,
+            )
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
-            (None, None, None, None)
+            (None, None, None, None, None)
         }
     };
     let opencode2 = match (&runner, opencode2) {
         (Some(runner), Some(host)) => Some(crate::opencode2::start(runner, host).await?),
+        _ => None,
+    };
+    // A configured Claude Code host needs the two loopback servers its sessions talk
+    // to: the MCP server that serves their plan tools, and the gateway every model
+    // request of theirs goes through. Both live as long as this module serves.
+    let claude_code = match (&runner, &ledger, claude_code) {
+        (Some(runner), Some(ledger), Some(host)) => {
+            Some(start_claude_code(runner, ledger, host, &connection_file_path).await?)
+        }
         _ => None,
     };
     let watcher = runner.as_ref().map(|runner| runner.spawn_watcher());
@@ -686,6 +701,9 @@ async fn run_inner(
     let stop_opencode2 = async {
         if let Some(opencode2) = &opencode2 {
             opencode2.shutdown().await;
+        }
+        if let Some(claude_code) = &claude_code {
+            claude_code.host.shutdown().await;
         }
     };
     if tokio::time::timeout_at(
@@ -711,6 +729,46 @@ async fn run_inner(
         .await??;
     }
     result
+}
+
+/// A configured Claude Code host and the servers its sessions use, kept alive together:
+/// dropping the listener or the gateway stops them taking connections.
+struct ClaudeCode {
+    host: Arc<crate::claude_code::host::ClaudeCodeHost>,
+    _tools: crate::claude_code::mcp::Listener,
+    _gateway: crate::claude_code::gateway::Gateway,
+}
+
+/// Start the MCP server and the gateway for `host`, and hand both to it before any of
+/// its sessions launches.
+async fn start_claude_code(
+    runner: &Arc<crate::runner::Runner>,
+    ledger: &SharedLedger,
+    host: Arc<crate::claude_code::host::ClaudeCodeHost>,
+    connection_file_path: &std::path::Path,
+) -> Result<ClaudeCode, Error> {
+    use crate::claude_code::{gateway, mcp};
+    let server = mcp::Server::new();
+    let tools = mcp::listen(server.clone()).await?;
+    host.set_tools(crate::claude_code::host::Tools {
+        server,
+        url: tools.url.clone(),
+        lane: mcp::ModuleLane::new(runner.clone(), ledger.clone()),
+    });
+    let gateway = gateway::Gateway::start(gateway::GatewayConfig {
+        upstream: gateway::Upstream::anthropic(),
+        sessions: host.clone(),
+        vault: gateway::Vault::claustrum(connection_file_path.to_path_buf(), MODULE_ID),
+    })
+    .await?;
+    host.set_gateway(gateway.base_url());
+    tracing::info!(target: "lifecycle", gateway = %gateway.base_url(), tools = %tools.url,
+        "Claude Code host ready");
+    Ok(ClaudeCode {
+        host,
+        _tools: tools,
+        _gateway: gateway,
+    })
 }
 
 pub(crate) async fn shutdown_with_hosts(
