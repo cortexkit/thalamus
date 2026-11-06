@@ -518,9 +518,11 @@ impl Runner {
             || session.change.reconcile.is_some()
             || aged(&session.change, self.now())
             || self.run_requested(session_ref, &session.change)
-            || session.change.notes.iter().any(|note| {
-                note.generation == pending.generation && note.lost_at_ms.is_none()
-            })
+            || session
+                .change
+                .notes
+                .iter()
+                .any(|note| note.generation == pending.generation && note.lost_at_ms.is_none())
         {
             return Ok(());
         }
@@ -550,8 +552,10 @@ impl Runner {
         });
         self.store.write(session_ref, |tx| {
             tx.put_session(&session, now)?;
-            tx.event(json!({"event": "plan_note_delivered", "generation": generation,
-                "run_id": run.run_id, "after": after, "form": form}));
+            tx.event(
+                json!({"event": "plan_note_delivered", "generation": generation,
+                "run_id": run.run_id, "after": after, "form": form}),
+            );
             Ok(())
         })?;
         // Note text is the owner's plan text: never logged.

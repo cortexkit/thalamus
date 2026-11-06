@@ -108,22 +108,22 @@ impl Rig {
         let root = crate::tests::scratch::scratch(label);
         let (store, ledger) = crate::tests::open(&root.join("store.db"));
         let mut providers = json!({
-                "model": "probe/probe",
-                "enabled_providers": ["probe"],
-                "provider": {"probe": {
-                    "npm": "@ai-sdk/openai-compatible",
-                    "name": "Loopback probe",
-                    "options": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey": "fake"},
-                    // `probe` takes OpenCode 2's default inputs, text and images; `blind`
-                    // takes text alone. The launcher writes OpenCode 1's config keys, which
-                    // OpenCode 2 migrates: a model's input kinds are its `modalities`.
-                    "models": {
-                        "probe": {"name": "Probe", "limit": {"context": 32768, "output": 1024}},
-                        "blind": {"name": "Blind", "limit": {"context": 32768, "output": 1024},
-                            "modalities": {"input": ["text"], "output": ["text"]}},
-                    },
-                }},
-            });
+            "model": "probe/probe",
+            "enabled_providers": ["probe"],
+            "provider": {"probe": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Loopback probe",
+                "options": {"baseURL": format!("http://127.0.0.1:{port}/v1"), "apiKey": "fake"},
+                // `probe` takes OpenCode 2's default inputs, text and images; `blind`
+                // takes text alone. The launcher writes OpenCode 1's config keys, which
+                // OpenCode 2 migrates: a model's input kinds are its `modalities`.
+                "models": {
+                    "probe": {"name": "Probe", "limit": {"context": 32768, "output": 1024}},
+                    "blind": {"name": "Blind", "limit": {"context": 32768, "output": 1024},
+                        "modalities": {"input": ["text"], "output": ["text"]}},
+                },
+            }},
+        });
         if claude {
             providers["enabled_providers"] = json!(["probe", "claude"]);
             providers["provider"]["claude"] = json!({
@@ -1398,7 +1398,11 @@ fn without_breakpoints(value: &Value) -> Value {
 fn claude_requests(rig: &Rig) -> Vec<Value> {
     rig.captures()
         .into_iter()
-        .filter(|capture| capture["path"].as_str().is_some_and(|p| p.ends_with("/messages")))
+        .filter(|capture| {
+            capture["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("/messages"))
+        })
         .map(|capture| without_breakpoints(&capture["body"]))
         .collect()
 }
@@ -1466,8 +1470,14 @@ async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point(
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
-    let first = claude_requests(&rig).last().cloned().expect("no Claude request");
-    assert!(first.to_string().contains("Frozen OpenCode 2 system"), "{first}");
+    let first = claude_requests(&rig)
+        .last()
+        .cloned()
+        .expect("no Claude request");
+    assert!(
+        first.to_string().contains("Frozen OpenCode 2 system"),
+        "{first}"
+    );
     assert!(claude_tools(&first).contains(&"bash".to_owned()));
 
     rig.provider
@@ -1516,7 +1526,10 @@ async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point(
         .collect();
     assert_eq!(second.len(), 2, "the second run's requests: {second:?}");
     for request in &second {
-        assert_eq!(request["system"], first["system"], "the system text changed");
+        assert_eq!(
+            request["system"], first["system"],
+            "the system text changed"
+        );
         assert_eq!(request["tools"], first["tools"], "the tool list changed");
         let messages = request["messages"].as_array().unwrap();
         // The first run's request is the start of this one, byte for byte.
@@ -1527,7 +1540,11 @@ async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point(
         );
         let prompt = holding(request, "Second turn.");
         let note = holding(request, SYSTEM_NOTE);
-        assert_eq!(note, [prompt[0] + 1], "the note doesn't follow the prompt: {request}");
+        assert_eq!(
+            note,
+            [prompt[0] + 1],
+            "the note doesn't follow the prompt: {request}"
+        );
         assert_eq!(messages[note[0]]["role"], "system", "{request}");
         assert!(
             !request.to_string().contains("Changed OpenCode 2 system"),
@@ -1583,36 +1600,62 @@ async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point(
             before[..],
             "{label}: the earlier request isn't the start of this one"
         );
-        assert_eq!(holding(&request, SYSTEM_NOTE).len(), 1, "{label}: {request}");
+        assert_eq!(
+            holding(&request, SYSTEM_NOTE).len(),
+            1,
+            "{label}: {request}"
+        );
     }
 
     // A flush is the reconcile point: the next run carries the new plan, without notes.
-    rig.call(&binding, "session.flush_prefix", json!({"send_id": "flush"}))
-        .await;
+    rig.call(
+        &binding,
+        "session.flush_prefix",
+        json!({"send_id": "flush"}),
+    )
+    .await;
     let status = rig
-        .turn(&binding, json!({"prompt": "Fifth turn.", "send_id": "fifth"}))
+        .turn(
+            &binding,
+            json!({"prompt": "Fifth turn.", "send_id": "fifth"}),
+        )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
     let fifth = claude_requests(&rig)
         .into_iter()
         .rfind(|request| request.to_string().contains("Fifth turn."))
         .unwrap();
-    assert!(fifth.to_string().contains("Changed OpenCode 2 system"), "{fifth}");
-    assert!(!claude_tools(&fifth).contains(&"bash".to_owned()), "{fifth}");
-    assert!(holding(&fifth, SYSTEM_NOTE).is_empty(), "a note outlived the apply: {fifth}");
+    assert!(
+        fifth.to_string().contains("Changed OpenCode 2 system"),
+        "{fifth}"
+    );
+    assert!(
+        !claude_tools(&fifth).contains(&"bash".to_owned()),
+        "{fifth}"
+    );
+    assert!(
+        holding(&fifth, SYSTEM_NOTE).is_empty(),
+        "a note outlived the apply: {fifth}"
+    );
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
     assert!(baseline["baseline"].get("pending").is_none(), "{baseline}");
     // Nor does a later run list the note again.
     let status = rig
-        .turn(&binding, json!({"prompt": "Sixth turn.", "send_id": "sixth"}))
+        .turn(
+            &binding,
+            json!({"prompt": "Sixth turn.", "send_id": "sixth"}),
+        )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
     let sixth = claude_requests(&rig)
         .into_iter()
         .rfind(|request| request.to_string().contains("Sixth turn."))
         .unwrap();
-    assert!(holding(&sixth, SYSTEM_NOTE).is_empty(), "a note outlived the apply: {sixth}");
+    assert!(
+        holding(&sixth, SYSTEM_NOTE).is_empty(),
+        "a note outlived the apply: {sixth}"
+    );
     assert_eq!(sixth["system"], fifth["system"], "{sixth}");
     rig.running.shutdown().await;
 }
@@ -1635,7 +1678,10 @@ async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
-    let first = claude_requests(&rig).last().cloned().expect("no Claude request");
+    let first = claude_requests(&rig)
+        .last()
+        .cloned()
+        .expect("no Claude request");
 
     // Tools only: bash goes, the system text stays, so the owner sends no note: one
     // would be refused.
@@ -1678,8 +1724,18 @@ async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_
     }
     // No note went out, in any form: the only removal sentence is the gate's refusal in
     // the tool result.
-    assert_eq!(second[0].to_string().matches("no longer available").count(), 0, "{}", second[0]);
-    assert_eq!(second[1].to_string().matches("no longer available").count(), 1, "{}", second[1]);
+    assert_eq!(
+        second[0].to_string().matches("no longer available").count(),
+        0,
+        "{}",
+        second[0]
+    );
+    assert_eq!(
+        second[1].to_string().matches("no longer available").count(),
+        1,
+        "{}",
+        second[1]
+    );
     assert!(bash_refused(&second[1]), "{}", second[1]);
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
@@ -1701,15 +1757,24 @@ async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_
         .await;
     assert_eq!(reply["accepted_generation"], 2, "{reply}");
     let status = rig
-        .turn(&binding, json!({"prompt": "Third turn.", "send_id": "third"}))
+        .turn(
+            &binding,
+            json!({"prompt": "Third turn.", "send_id": "third"}),
+        )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
     let third = claude_requests(&rig)
         .into_iter()
         .rfind(|request| request.to_string().contains("Third turn."))
         .unwrap();
-    assert!(third.to_string().contains("Changed OpenCode 2 system"), "{third}");
-    assert!(!claude_tools(&third).contains(&"bash".to_owned()), "{third}");
+    assert!(
+        third.to_string().contains("Changed OpenCode 2 system"),
+        "{third}"
+    );
+    assert!(
+        !claude_tools(&third).contains(&"bash".to_owned()),
+        "{third}"
+    );
     assert!(!third.to_string().contains(SYSTEM_NOTE), "{third}");
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 2, "{baseline}");
@@ -1754,7 +1819,10 @@ async fn real_opencode2_a_model_change_applies_a_waiting_plan_change() {
         .rfind(|request| request.to_string().contains("Second turn."))
         .unwrap();
     assert_eq!(second["model"], "claude-sonnet-4-6", "{second}");
-    assert!(!claude_tools(&second).contains(&"bash".to_owned()), "{second}");
+    assert!(
+        !claude_tools(&second).contains(&"bash".to_owned()),
+        "{second}"
+    );
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
     rig.running.shutdown().await;

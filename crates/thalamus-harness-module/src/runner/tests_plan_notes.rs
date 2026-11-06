@@ -146,7 +146,10 @@ async fn a_first_request_rewriting_the_first_message_applies_the_change() {
         .reconcile_on_first_change(&reference, &first("m1"))
         .await
         .unwrap());
-    assert!(!boundary(&f, &reference).await, "applied with the same first message");
+    assert!(
+        !boundary(&f, &reference).await,
+        "applied with the same first message"
+    );
     assert!(f
         .runner
         .reconcile_on_first_change(&reference, &first("m9"))
@@ -221,7 +224,10 @@ async fn without_a_note_form_a_system_change_applies_and_a_tools_only_change_wai
         .read(&reference, |tx| tx.lifetime())
         .unwrap()
         .unwrap();
-    assert!(lifetime.removed.is_empty(), "nothing pending removes a tool");
+    assert!(
+        lifetime.removed.is_empty(),
+        "nothing pending removes a tool"
+    );
 }
 
 /// A change waiting under another policy doesn't refuse the tools it drops: the plan in

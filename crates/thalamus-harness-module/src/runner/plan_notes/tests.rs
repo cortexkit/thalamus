@@ -72,8 +72,14 @@ fn a_record_without_a_first_item_is_no_reconcile_point() {
 #[test]
 fn first_items_agree_with_first_change_over_whole_plans() {
     let cases = [
-        (vec![entry(1, "m1", 1), entry(2, "m2", 2)], vec![entry(1, "m1", 1), entry(2, "m2", 3)]),
-        (vec![entry(1, "m1", 1)], vec![entry(1, "m1", 7), entry(2, "m2", 2)]),
+        (
+            vec![entry(1, "m1", 1), entry(2, "m2", 2)],
+            vec![entry(1, "m1", 1), entry(2, "m2", 3)],
+        ),
+        (
+            vec![entry(1, "m1", 1)],
+            vec![entry(1, "m1", 7), entry(2, "m2", 2)],
+        ),
         (vec![entry(1, "m1", 1)], vec![entry(3, "m3", 1)]),
         (vec![entry(1, "m1", 1)], vec![entry(1, "m1", 1)]),
     ];
@@ -126,7 +132,10 @@ fn note_forms_follow_the_hosts_converters() {
     ] {
         assert_eq!(note_form(AnthropicMessages, model), None, "{model}");
     }
-    assert_eq!(note_form(OpenAiResponses, "gpt-6-luna"), Some(forms::DEVELOPER));
+    assert_eq!(
+        note_form(OpenAiResponses, "gpt-6-luna"),
+        Some(forms::DEVELOPER)
+    );
     assert_eq!(note_form(Other, "claude-opus-5-5"), None);
 }
 
@@ -171,7 +180,11 @@ fn a_change_pending_six_hours_reaches_its_point() {
     assert!(!aged(&change, 1_000 + PENDING_CEILING_MS - 1));
     assert!(aged(&change, 1_000 + PENDING_CEILING_MS));
     assert_eq!(
-        apply_reason(&change, change.pending.as_ref().unwrap(), 1_000 + PENDING_CEILING_MS),
+        apply_reason(
+            &change,
+            change.pending.as_ref().unwrap(),
+            1_000 + PENDING_CEILING_MS
+        ),
         reasons::PENDING_AGE
     );
     change.pending = None;

@@ -145,7 +145,10 @@ async fn system_text_answer(
     if arguments.get("system_text").is_none() || fixture.is_none() {
         return Ok(None);
     }
-    Ok(Some(system_text_of("Conformance default system text.", tools)))
+    Ok(Some(system_text_of(
+        "Conformance default system text.",
+        tools,
+    )))
 }
 
 /// A `system_text` answer carrying `text`, composed for the catalog's `tools`.

@@ -981,12 +981,9 @@ impl Runner {
         let mut session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
-        let Some(pending) = session
-            .change
-            .pending
-            .clone()
-            .filter(|pending| pending.generation == generation && ready(&session, pending, self.now()))
-        else {
+        let Some(pending) = session.change.pending.clone().filter(|pending| {
+            pending.generation == generation && ready(&session, pending, self.now())
+        }) else {
             // A newer change replaced it, or it already applied: install what is current.
             tracing::info!(target: "runner", session = %session_ref, generation,
                 "an install report named no pending change; answered the surface in effect");

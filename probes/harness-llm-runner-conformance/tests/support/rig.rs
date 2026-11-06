@@ -851,7 +851,9 @@ impl LlmRunnerSubject for Subject {
     /// The plan-note cases' refresh: `conformance_echo`, which every session's first plan
     /// offers, is gone (the provider serves `conformance_kept` in its place), and the plan
     /// gains a system text the tools provider answers verbatim from the item's params.
-    fn plan_notes_fixture(&self) -> Option<cortexkit_role_llm_runner_conformance::PlanNotesFixture> {
+    fn plan_notes_fixture(
+        &self,
+    ) -> Option<cortexkit_role_llm_runner_conformance::PlanNotesFixture> {
         let mut plan = self.plan();
         plan["tool_items"][0]["params"]["tool_names"] = json!([PLAN_NOTES_KEPT_TOOL]);
         plan["composition"]["providers"][0]["tools"] =
@@ -861,12 +863,14 @@ impl LlmRunnerSubject for Subject {
         );
         plan["system_text_items"] = json!([{"provider": self.tool_provider_module(),
             "preset": "conformance", "params": {"plan_notes_text": PLAN_NOTES_SYSTEM_TEXT}}]);
-        Some(cortexkit_role_llm_runner_conformance::PlanNotesFixture::new(
-            plan.as_object()?.clone(),
-            PLAN_NOTES_NOTE,
-            PLAN_NOTES_SYSTEM_TEXT,
-            "conformance_echo",
-        ))
+        Some(
+            cortexkit_role_llm_runner_conformance::PlanNotesFixture::new(
+                plan.as_object()?.clone(),
+                PLAN_NOTES_NOTE,
+                PLAN_NOTES_SYSTEM_TEXT,
+                "conformance_echo",
+            ),
+        )
     }
     fn host_plan(&self, _session: &str, alternate: bool) -> Option<Map<String, Value>> {
         let mut plan = self.plan();

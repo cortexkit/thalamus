@@ -2796,7 +2796,10 @@ async fn real_pi_head_applies_a_deferred_plan_change_when_the_model_changes() {
     .await;
     turn(&mut pi, "the first turn", mark);
     let first = captures(port).last().cloned().unwrap();
-    assert!(first["body"].to_string().contains("Frozen Pi system"), "{first}");
+    assert!(
+        first["body"].to_string().contains("Frozen Pi system"),
+        "{first}"
+    );
 
     f.provider
         .texts

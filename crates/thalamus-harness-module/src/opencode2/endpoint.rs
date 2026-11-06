@@ -148,7 +148,8 @@ impl Endpoint {
             .await
         {
             Ok(Some(step)) => {
-                surface["plan"] = serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?;
+                surface["plan"] =
+                    serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?;
                 surface["view_version"] = json!(step.view_version);
                 Ok(Ok(Some(step.plan)))
             }
@@ -287,7 +288,10 @@ impl Endpoint {
                         return Ok(json!({"managed": true, "refused": "tool_result_unrecorded"}));
                     }
                     phases.mark("rides");
-                    let mut plan = match self.step_plan(reference, session, &mut surface, &value).await? {
+                    let mut plan = match self
+                        .step_plan(reference, session, &mut surface, &value)
+                        .await?
+                    {
                         Ok(plan) => plan,
                         Err(refused) => return Ok(refused),
                     };
@@ -309,7 +313,10 @@ impl Endpoint {
                                 .await
                                 .map_err(|_| "shim_unavailable")?;
                             surface["managed"] = json!(true);
-                            plan = match self.step_plan(reference, session, &mut surface, &value).await? {
+                            plan = match self
+                                .step_plan(reference, session, &mut surface, &value)
+                                .await?
+                            {
                                 Ok(plan) => plan,
                                 Err(refused) => return Ok(refused),
                             };
