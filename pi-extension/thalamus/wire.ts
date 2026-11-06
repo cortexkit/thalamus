@@ -1,0 +1,232 @@
+// The JSON the module and this extension exchange: a head's routes (`/pi/*`, served by
+// crates/thalamus-harness-module/src/pi_head) and the window routes it shares with other
+// hosts (`/bridge/v4/shim/*`, bridge/shim_v4.rs). Each route's body and answer is declared
+// here, beside the Rust it mirrors, so a change on one side shows which declaration to
+// follow. Many answers are built with `json!` rather than a serde type; for those the
+// comment names the function that builds them.
+//
+// Every answer arrives over the network, so the extension still checks each field it
+// relies on before using it: these types say what the module sends, not what has been
+// verified.
+import type { OrdinalRange } from "./shim/persist.ts";
+import type { Cursor, QueueReply } from "./shim/queue.ts";
+
+// Every head request and answer carries the head protocol's version and the request's
+// id, which the answer echoes (head/connect.ts `postOpen`).
+export type Envelope = { protocol_version: number; request_id: string };
+// A route the module refuses answers `{accepted: false, reason}`; an open's refusal may
+// name the plan field it couldn't accept in `detail.field`.
+export type Refused = { accepted: false; reason?: string; detail?: { field?: string } };
+
+// One plan tool as the provider catalog defines it (runner/plan.rs, `tool_definitions`):
+// the catalog's tool definition, serialized as it is, and the provider that serves it.
+export type PlanTool = {
+  name: string;
+  description?: string;
+  input_schema?: Record<string, unknown>;
+  module_id?: string;
+  // How long the module may hold a call before it answers (the provider's declared
+  // reply limit), and the argument a call names its own wait in.
+  reply?: {
+    max_ms?: number;
+    hold_argument?: { name: string; default_ms: number; grace_ms: number };
+  };
+};
+
+// One send riding a tool result (`cortexkit_compaction_view` plan ride).
+export type Ride = {
+  index: number;
+  sender: string;
+  text: string;
+  text_bytes: number;
+  send_id?: string;
+  forms?: string[];
+};
+
+// `cortexkit_compaction_view::render::PlanItem` parts: one contract part a kept entry
+// keeps, with how the view renders it.
+export type PlanPart = {
+  id: string;
+  // The part's number, shown as a `§N§ ` prefix when `prefix` is set.
+  tag?: number | null;
+  prefix?: boolean;
+  // Fields the view replaces: `text`, `output`, `attachments` (the kept attachment
+  // positions), `delivered`, or `input.<name>`.
+  replace?: { field: string; value: string | string[] }[];
+  // The text a result with no text of its own is numbered on.
+  empty_result_label?: string;
+  // The sends the module delivered with this tool part's result, in delivery order.
+  rides?: Ride[];
+};
+
+// `PlanItem::Entry`: a kept entry and its parts, in render order.
+export type PlanEntry = { item: "entry"; mid: string; ordinal?: number; parts: PlanPart[] };
+// `PlanItem::Insert`: a message the view inserts, such as a summary of what came before.
+export type PlanInsert = { item: "insert"; id: string; role: "user" | "assistant"; texts: string[] };
+export type PlanItem = PlanEntry | PlanInsert;
+
+// `neutral::plan::HostPlan`: the render plan a model request renders from.
+export type HostPlan = {
+  items: PlanItem[];
+  drop?: Record<string, string[]>;
+  through?: string | null;
+  last_tag?: number;
+};
+
+// `runner::request_rides::RidePlan`: the rides a session without a compaction plan still
+// renders after its tool results.
+export type RidePlan = { items: PlanItem[] };
+
+// `runner::turn_notes::TurnNote`: a note the auth plugin places after a tool call's
+// result.
+export type TurnNote = { after_tool_use_id: string; text: string };
+
+// The model and limits Pi reports for a session at attach (head/bootstrap.ts
+// `reportedModel`), in the shape `pi_head::open` records.
+export type ReportedModel = {
+  provider: string;
+  id: string;
+  api: string;
+  context_window?: number;
+  max_output_tokens?: number;
+};
+
+// POST /pi/open (`pi_head::open`): attach a session.
+export type OpenBody = {
+  session_id: string;
+  session_file: string;
+  cwd: string;
+  pi_version: string;
+  model: ReportedModel | null;
+  launch: string;
+};
+
+// One delivery the module offers Pi in a window state (`pushes`): a send to deliver as a
+// steer during a run, or as the next run's prompt.
+export type DeliveryRequest = {
+  delivery_id: string;
+  class: "steer" | "queue";
+  text: string;
+  // A send rendered from a plan template, stored as Pi's extension message of that type.
+  template?: string;
+};
+export type Push = { id: string; kind: string; request?: DeliveryRequest };
+
+// The window state the module answers an open with and pushes on each watch: the
+// window's lineage and acknowledged position, its ordinals, the deliveries on offer,
+// and the marker the module waits for. An open's answer also carries the plan's surface.
+export type WindowState = Partial<QueueReply> & {
+  lineage?: string;
+  seq?: number;
+  acked?: Cursor | null;
+  bounds?: Record<string, number>;
+  ordinals?: OrdinalRange[];
+  pushes?: Push[];
+  // Deliveries a stop cleared from Pi's queue: handed, and never stored.
+  cleared?: string[];
+  // The compaction marker the module waits for Pi to write, or null for none.
+  marker?: string | null;
+  refusal?: { reason?: string } | null;
+  [field: string]: unknown;
+};
+
+// The open's answer, less the session token the connector keeps (head/connect.ts).
+export type OpenState = WindowState & {
+  lineage: string;
+  first_ordinal: number;
+  // How the module controls Pi's turns; this extension attaches only under `rpc`.
+  run_control?: string;
+  surface_generation?: number;
+  tools?: PlanTool[];
+  system_text?: string | null;
+};
+export type OpenAnswer = OpenState & { session_token: string };
+
+// POST /bridge/v4/shim/watch: the window state, held until it changes.
+export type WatchBody = { after_seq: number };
+
+// POST /pi/step (`pi_head::step`): the session's compaction runs and the module answers
+// the request's render plan, a refusal, or nothing for a session that doesn't compact.
+export type StepBody = { at_ms: number; model?: string };
+export type StepAnswer = {
+  // The step's refusal code, such as `compaction_unavailable`.
+  refused?: string;
+  view_version?: number;
+  // Whether later requests must ask too; false once the session needs no answer.
+  per_request?: boolean;
+  plan?: HostPlan;
+  ride_plan?: RidePlan;
+  turn_notes?: TurnNote[];
+};
+// POST /pi/step/refused: a model request the extension refused, and why.
+export type StepRefusedBody = { reason: string; detail?: string };
+// POST /pi/step/rendered: how a model request's render went, for the module's log.
+export type StepRenderedBody = {
+  elapsed_ms: number;
+  wait_ms: number;
+  entries: number;
+  view_version: number | null;
+  cached: boolean;
+};
+
+// POST /pi/surface (`Runner::run_surface`): the tools and system text a run must use.
+// `install` marks a change offered for install, which the extension reads back and
+// confirms through /pi/surface/confirm before the module puts it in effect.
+export type SurfaceAnswer = {
+  generation?: number;
+  tools?: PlanTool[];
+  system_text?: string | null;
+  install?: boolean;
+};
+export type ConfirmBody = { generation: number; verified: boolean; reason?: string };
+// The surface in effect after the confirmation. `abort` names why the run must stop
+// before any model request, such as `host_relaunch_failed`.
+export type ConfirmAnswer = SurfaceAnswer & { abort?: string };
+// POST /pi/surface/diverged: the run's declared tools changed after it started.
+export type DivergedBody = { generation: number };
+
+// POST /pi/tools/execute, /pi/tools/wait and /pi/tools/cancel (pi_head tool routes).
+export type ToolCallKey = { call_id: string; call_key?: string };
+export type ToolExecuteBody = ToolCallKey & { tool: string; args: unknown };
+// `native_tools::Outcome`, tagged by `outcome`.
+export type ToolOutcome =
+  | { outcome: "completed"; result: unknown }
+  | { outcome: "provider_unavailable"; provider: string; message: string }
+  | { outcome: "provider_error"; code: string; message: string; detail: unknown }
+  | { outcome: "deadline_exceeded" }
+  | { outcome: "cancelled" }
+  | { outcome: "outcome_unknown"; code: string }
+  | { outcome: "session_scope_missing" };
+export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome };
+
+// POST /bridge/v4/shim/pre_user: the person's text through the session's pre-user hooks.
+export type PreUserBody = { blocks: string[]; deadline_ms: number };
+export type PreUserAnswer = { blocks?: string[]; refused?: string };
+
+// POST /pi/marker (`Runner::compaction_marker`): the marker the module asked Pi to
+// write, or `{}` when it asks for none.
+export type MarkerAnswer = {
+  id?: string;
+  summary?: string;
+  checkpoint?: { checkpoint: number; through: string; session: string };
+};
+
+// POST /pi/push/claim: whether this claim or a withdrawal won a pushed delivery.
+export type ClaimAnswer = { claim?: "handed" | "withdrawn" | string };
+// POST /pi/push/landed: the entry Pi stored a claimed delivery as.
+export type LandedBody = { id: string; entry_id: string; step?: { included_through_mid: string | null } };
+
+// POST /pi/routing (`Runner::route_account`): an auth plugin's account question or
+// report, relayed under the head's session scope.
+export type RoutingBody =
+  | { op: "account_for"; provider: unknown; model: unknown }
+  | { op: "report"; sequence: number; report: unknown };
+export type RoutingChoice = {
+  account_id: string;
+  credential_id?: string;
+  hold?: { retry_after_ms: number };
+};
+export type RoutingAnswer = { choice?: RoutingChoice | null };
+
+// POST /bridge/v4/shim/events: live lifecycle and text, as batched frames.
+export type EventsBody = { batch: unknown[]; gap: boolean };

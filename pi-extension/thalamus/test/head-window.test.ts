@@ -1,0 +1,301 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createWindow, registerWindow } from "../head/window.ts";
+import { createStep } from "../head/step.ts";
+import { FakeSessionManager, fakePi, message } from "./fake-pi.ts";
+
+function chain(size) {
+  return Array.from({ length: size }, (_, index) => message(`m${index}`, index ? `m${index - 1}` : null));
+}
+
+function rig(t, seed = chain(3), options = {}) {
+  const manager = new FakeSessionManager(seed);
+  const batches = [];
+  const saved = [];
+  const assigned = new Map();
+  let serialized = 0;
+  const window = createWindow({ initial: { lineage: "line", first_ordinal: 0 },
+    persist: (value) => saved.push(value),
+    queueOptions: { cost: { serialized: { increment() { serialized++; } } } },
+    client: {
+      async batch(batch, encoded) {
+        batches.push({ ...batch, encoded });
+        return { accepted: true, assigned: batch.messages.map(({ mid }) => {
+          if (!assigned.has(mid)) assigned.set(mid, assigned.size);
+          return { mid, ordinal: assigned.get(mid) };
+        }) };
+      },
+      async probe() { return { accepted: true }; },
+    }, ...options });
+  t.after(() => window.queue.close());
+  return { manager, window, batches, saved, get serialized() { return serialized; },
+    async start() {
+      // A line that holds nothing takes the journal as appended entries, not a resync.
+      assert.equal(window.context({}, manager).reason, null);
+      await window.queue.idle();
+      batches.length = 0;
+      manager.resetCounters();
+    } };
+}
+
+test("a_first_walk_appends_unless_the_runner_line_disagrees", async (t) => {
+  // Nothing held: every counted entry goes out as ordinary appends, in order.
+  const fresh = rig(t);
+  assert.equal(fresh.window.context({}, fresh.manager).reason, null);
+  await fresh.window.queue.idle();
+  assert.equal(fresh.batches.some((batch) => batch.resync), false);
+  assert.deepEqual(fresh.batches.flatMap((batch) => batch.messages.map(({ mid }) => mid)), ["m0", "m1", "m2"]);
+  // The line holds m1, which is on the active path: only m2 goes out.
+  const held = rig(t, chain(3), { initial: { lineage: "line", first_ordinal: 0, acked: { mid: "m1", ordinal: 1 },
+    ordinals: [{ from: 0, mids: ["m0", "m1"] }] } });
+  assert.equal(held.window.context({}, held.manager).reason, null);
+  await held.window.queue.idle();
+  assert.deepEqual(held.batches.flatMap((batch) => batch.messages.map(({ mid }) => mid)), ["m2"]);
+  // The line holds an entry the journal no longer has on its path: it resyncs.
+  const stray = rig(t, chain(3), { initial: { lineage: "line", first_ordinal: 0, acked: { mid: "gone", ordinal: 1 },
+    ordinals: [{ from: 0, mids: ["m0", "gone"] }] } });
+  assert.equal(stray.window.context({}, stray.manager).reason, "initial");
+  await stray.window.queue.idle();
+  assert.equal(stray.batches.filter((batch) => batch.resync).length, 1);
+});
+
+for (const [name, change] of [
+  ["cursor_not_found", (manager) => { manager.byId.delete("m2"); }],
+  ["context_edit", (manager) => manager.append({ type: "context_edit", id: "edit", parentId: "m2", targetId: "m0", replacement: null })],
+  ["branch_changed", (manager) => { manager.branch("m0"); manager.append(message("branch", "m0")); }],
+  ["cursor_digest_mismatch", (manager) => { manager.byId.get("m2").message.content = "edited"; }],
+]) {
+  test(`${name}_resyncs_once`, async (t) => {
+    const r = rig(t);
+    await r.start();
+    change(r.manager);
+    assert.equal(r.window.context({}, r.manager).reason, name);
+    await r.window.queue.idle();
+    assert.equal(r.window.context({}, r.manager).reason, null);
+    await r.window.queue.idle();
+    const resyncs = r.batches.filter((batch) => batch.resync);
+    assert.equal(resyncs.length, 1);
+    assert.equal(resyncs[0].resync.reason, name);
+  });
+}
+
+// The module stores an edited entry with its edit applied, so the resync after an edit
+// sends each edited entry with the active path's last edit of it, and only that one.
+test("a_resync_after_an_edit_sends_the_last_edit_with_its_entry", async (t) => {
+  const r = rig(t);
+  await r.start();
+  r.manager.append({ type: "context_edit", id: "e1", parentId: "m2", targetId: "m0", replacement: { content: "first" } });
+  const last = { type: "context_edit", id: "e2", parentId: "e1", targetId: "m0", replacement: { content: "last" } };
+  r.manager.append(last);
+  assert.equal(r.window.context({}, r.manager).reason, "context_edit");
+  await r.window.queue.idle();
+  const [resync] = r.batches.filter((batch) => batch.resync);
+  const sent = new Map(resync.messages.map((item) => [item.mid, item]));
+  assert.deepEqual(sent.get("m0").edit, last);
+  assert.equal(sent.get("m1").edit, undefined);
+  assert.equal(sent.get("m2").edit, undefined);
+});
+
+test("tree_before_cursor_resyncs_without_any_array_difference", async (t) => {
+  const r = rig(t);
+  const pi = fakePi();
+  const connection = {};
+  registerWindow(pi, { head: { session: () => ({ connection, initial: {} }) }, create: () => r.window });
+  const ctx = { sessionManager: r.manager };
+  const event = { messages: [{ role: "user", content: "unchanged projection" }] };
+  await pi.emit("context", event, ctx);
+  await r.window.queue.idle();
+  r.batches.length = 0;
+  const entriesBefore = r.manager.getEntries();
+  const messagesBefore = structuredClone(event.messages);
+  r.manager.branch("m0");
+  await pi.emit("session_tree", { oldLeafId: "m2", newLeafId: "m0" }, ctx);
+  assert.deepEqual(await pi.emit("context", event, ctx), [undefined]);
+  await r.window.queue.idle();
+  await pi.emit("context", event, ctx);
+  await r.window.queue.idle();
+  assert.deepEqual(r.manager.getEntries(), entriesBefore);
+  assert.deepEqual(event.messages, messagesBefore);
+  assert.equal(r.batches.filter((batch) => batch.resync).length, 1);
+  assert.equal(r.batches[0].resync.reason, "branch_changed");
+  assert.deepEqual(r.batches[0].messages.map((item) => item.mid), ["m0"]);
+});
+
+test("step_visits_only_new_entries", async (t) => {
+  const visits = [];
+  for (const size of [1000, 20000]) {
+    const r = rig(t, chain(size));
+    await r.start();
+    const sequence = [];
+    for (let step = 0; step < 10; step++) {
+      const delta = step % 3 + 1;
+      for (let n = 0; n < delta; n++) r.manager.append(message(`new-${step}-${n}`, r.manager.getLeafId()));
+      r.manager.resetCounters();
+      const before = r.serialized;
+      assert.equal(r.window.context({}, r.manager).reason, null);
+      assert.ok(r.manager.calls.getEntry <= delta + 2,
+        `history=${size}, delta=${delta}, getEntry=${r.manager.calls.getEntry}; expected <= ${delta + 2}`);
+      assert.equal(r.manager.calls.getEntries, 0);
+      assert.equal(r.manager.calls.getBranch, 0);
+      assert.equal(r.serialized, before, "the hook must not serialize queue messages");
+      sequence.push(r.manager.calls.getEntry);
+      await r.window.queue.idle();
+    }
+    visits.push(sequence);
+  }
+  assert.deepEqual(visits[0], visits[1]);
+});
+
+test("context_and_turn_end_handoff_persisted_entries_once_in_parent_order", async (t) => {
+  const r = rig(t);
+  await r.start();
+  const user = r.manager.append(message("user", "m2"));
+  r.manager.append({ type: "model_change", id: "model", parentId: user.id });
+  const custom = r.manager.append({ type: "custom_message", id: "custom", parentId: "model", customType: "notice", content: "custom", display: true });
+  const summary = r.manager.append({ type: "branch_summary", id: "summary", parentId: "custom", summary: "branch" });
+  r.window.context({ messages: [{ content: "not the persisted bytes" }] }, r.manager);
+  assert.equal(r.batches.length, 0, "context must not call the client");
+  await r.window.queue.idle();
+  const assistant = r.manager.append(message("assistant", "summary", "assistant", [{ type: "text", text: "reply" }]));
+  const tool = r.manager.append(message("tool", "assistant", "toolResult", "result"));
+  r.window.turnEnd({ message: { content: "unpersisted event" }, messageEntryId: "assistant", toolResultEntryIds: ["tool"] }, r.manager);
+  await r.window.queue.idle();
+  r.window.context({}, r.manager);
+  await r.window.queue.idle();
+  const items = r.batches.flatMap((batch) => batch.messages);
+  assert.deepEqual(items.map(({ mid, parent_mid }) => [mid, parent_mid]),
+    [["user", "m2"], ["custom", "user"], ["summary", "custom"], ["assistant", "summary"], ["tool", "assistant"]]);
+  for (const [index, entry] of [user, custom, summary, assistant, tool].entries()) assert.strictEqual(items[index].message, entry);
+  assert.deepEqual(r.batches[0].steps, [{ included_through_mid: "summary" }]);
+  assert.deepEqual(r.batches[1].steps, []);
+  assert.deepEqual(r.batches.flatMap((batch) => batch.encoded.map((raw) => JSON.parse(raw).parent_mid)), ["m2", "user", "custom", "summary", "assistant"]);
+});
+
+test("raw_resync_keeps_native_references_and_skips_control_parents", async (t) => {
+  const user = message("user");
+  const metadata = { type: "model_change", id: "metadata", parentId: "user" };
+  const reply = message("reply", "metadata", "assistant");
+  const r = rig(t, [user, metadata, reply]);
+  await r.start();
+  reply.message.content = "changed";
+  r.window.context({}, r.manager);
+  await r.window.queue.idle();
+  assert.strictEqual(r.batches[0].messages[0].message, user);
+  assert.strictEqual(r.batches[0].messages[1].message, reply);
+  assert.deepEqual(r.batches[0].messages.map((item) => item.parent_mid), [null, "user"]);
+  assert.equal(Object.hasOwn(reply, "parent_mid"), false);
+});
+
+// A compaction entry, whoever wrote it, is a marker and never an entry: it resyncs
+// nothing, and recovery still reports the whole active path from the first entry,
+// because the runner numbers every entry from 1.
+test("a_compaction_is_a_marker_and_recovery_reports_the_whole_path", async (t) => {
+  const r = rig(t, chain(1000));
+  await r.start();
+  r.manager.append({ type: "compaction", id: "cut", parentId: "m999", firstKeptEntryId: "m998", summary: "foreign" });
+  assert.equal(r.window.context({}, r.manager).reason, null);
+  await r.window.queue.idle();
+  assert.equal(r.batches.some((batch) => batch.resync), false);
+  assert.equal(r.batches.flatMap((batch) => batch.messages).some((item) => item.mid === "cut"), false);
+  r.window.branchChanged();
+  assert.equal(r.window.context({}, r.manager).reason, "branch_changed");
+  await r.window.queue.idle();
+  const report = r.batches.find((batch) => batch.resync);
+  const reported = report.messages.map((item) => [item.mid, item.parent_mid]);
+  assert.equal(reported.length, 1000);
+  assert.deepEqual(reported[0], ["m0", null]);
+  assert.deepEqual(reported.at(-1), ["m999", "m998"]);
+});
+
+test("overlapping_hooks_replay_undrained_entries_without_loss", async (t) => {
+  let oldEntryReads = 0;
+  const seed = chain(1000);
+  for (const entry of seed) {
+    const id = entry.id;
+    Object.defineProperty(entry, "id", { enumerable: true, get() { oldEntryReads++; return id; } });
+  }
+  const r = rig(t, seed);
+  await r.start();
+  oldEntryReads = 0;
+  r.manager.append(message("user", "m999"));
+  r.window.context({}, r.manager);
+  r.manager.append(message("reply", "user", "assistant"));
+  r.window.turnEnd({}, r.manager);
+  await r.window.queue.idle();
+  assert.deepEqual(r.batches.flatMap((batch) => batch.messages.map((item) => [item.mid, item.parent_mid])), [["user", "m999"], ["reply", "user"]]);
+  assert.ok(oldEntryReads <= 3, `backpressure replay visited ${oldEntryReads} old entries`);
+});
+
+test("cut_with_no_retained_messages_keeps_the_previous_message_parent", async (t) => {
+  const r = rig(t, [...chain(1000), { type: "compaction", id: "cut", parentId: "m999", firstKeptEntryId: null, summary: "all cut" }]);
+  await r.start();
+  r.manager.append(message("new", "cut"));
+  r.window.context({}, r.manager);
+  await r.window.queue.idle();
+  assert.deepEqual(r.batches.flatMap((batch) => batch.messages.map((item) => [item.mid, item.parent_mid])), [["new", "m999"]]);
+});
+
+test("ordinals_are_ranges_and_persist_only_on_a_new_lineage", async (t) => {
+  const r = rig(t);
+  await r.start();
+  r.manager.append(message("next", "m2"));
+  r.window.context({}, r.manager);
+  await r.window.queue.idle();
+  assert.deepEqual(r.saved, []);
+  r.window.install({ bounds: { queue_messages: 8 } });
+  assert.deepEqual(r.saved, []);
+  r.window.install({ lineage: "successor", first_ordinal: 8, ordinals: [{ from: 8, mids: ["m2", "next"] }] });
+  assert.equal(r.saved.length, 1);
+  assert.deepEqual(r.saved[0].ordinals, [{ from: 8, mids: ["m2", "next"] }]);
+  r.window.install({ lineage: "third", first_ordinal: 9, ordinals: [{ from: 9, mids: ["next"] }] });
+  assert.deepEqual(r.saved[0].ordinals, [{ from: 8, mids: ["m2", "next"] }], "saved snapshots must not alias mutable ranges");
+});
+
+test("hook_registrar_leaves_unattached_sessions_alone_and_closes_on_shutdown", async (t) => {
+  const r = rig(t);
+  const pi = fakePi();
+  let attached;
+  let created = 0;
+  const registration = registerWindow(pi, { head: { session: () => attached }, create: ({ sessionID, connection, initial }) => {
+    created++;
+    assert.equal(sessionID, "pi-session");
+    assert.strictEqual(connection, attached.connection);
+    assert.strictEqual(initial, attached.initial);
+    return r.window;
+  } });
+  const ctx = { sessionManager: r.manager };
+  await pi.emit("context", {}, ctx);
+  assert.equal(created, 0);
+  attached = { connection: {}, initial: { lineage: "line" } };
+  await pi.emit("context", {}, ctx);
+  await r.window.queue.idle();
+  await pi.emit("turn_end", {}, ctx);
+  await r.window.queue.idle();
+  assert.equal(created, 1);
+  assert.strictEqual(registration.window("pi-session"), r.window);
+  await pi.emit("session_shutdown", {}, ctx);
+  assert.equal(registration.window("pi-session"), undefined);
+});
+
+test("each rendered request reports its timing once, and the request never waits on the report", async (t) => {
+  let clock = 100;
+  const sent = [];
+  const connection = {
+    // The module's answer takes 30 ms, a wait on the compaction provider included.
+    step: async () => { clock += 30; return { per_request: true, view_version: null }; },
+    stepRefused: async () => ({}),
+    // A report the module never answers.
+    stepRendered: (report) => { sent.push(report); return new Promise(() => {}); },
+  };
+  const r = rig(t, chain(3), { step: (queue) => createStep({ queue, connection, helpers: { toMessages: () => [] },
+    clean: async () => (text) => text, now: () => clock }) });
+  const pi = fakePi();
+  registerWindow(pi, { head: { session: () => ({ connection, initial: {} }) }, create: () => r.window, now: () => clock });
+  const ctx = { sessionManager: r.manager, abort() {} };
+  const messages = [{ role: "user", content: "hi" }, { role: "assistant", content: [{ type: "text", text: "yes" }] }];
+  // With no plan and no rides, the request goes out as Pi built it.
+  assert.deepEqual(await pi.emit("context", { messages }, ctx), [undefined]);
+  assert.deepEqual(sent, [], "the report goes out after the handler has returned");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(sent, [{ elapsed_ms: 30, wait_ms: 30, entries: 2, view_version: null, cached: false }]);
+});

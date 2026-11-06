@@ -1,0 +1,270 @@
+import { pathToFileURL } from "node:url";
+import { failure, within } from "../shim/deadline.ts";
+import { load } from "../vendor/compaction-view/index.mjs";
+import { readPiPackage, SUPPORTED_VERSIONS } from "./bootstrap.ts";
+import { renderWithPlan } from "./plan.ts";
+import type { Row, ToMessages } from "./plan.ts";
+import type { HeadConnection } from "./connect.ts";
+import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
+import type { HostPlan, PlanItem, Ride, TurnNote } from "../wire.ts";
+
+// The view library's `clean_reply`, which removes from a reply the numbers the model
+// wrote into it itself.
+export type Clean = (text: string) => string;
+// Pi's own helpers the renderer uses, from the running Pi.
+export type PiHelpers = { toMessages: ToMessages };
+// How long a request's render waited on the module, and the view it rendered from.
+export type Timing = { wait_ms?: number; view_version?: number | null };
+// The window queue's wait for its entries to reach the module.
+export type Idle = { idle(): Promise<void> };
+// The parts of a session manager the renderer reads.
+export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
+
+// A model request of a session whose plan names a compaction provider, rendered from
+// the provider's view (`cortexkit-role-compaction`, whose CONTRACT.md defines views and
+// render plans). Before each request the session's finished entries reach the module,
+// the module runs the session's compaction (Setup, a ride when the request wouldn't
+// fit) and answers the request's render plan, and the request is rendered from Pi's
+// journal under that plan. A request that can't be rendered is refused: Pi sends a
+// context hook's history unmodified when the hook fails, so nothing unreduced may go
+// out in its place.
+//
+// The same answer's plan lists the sends the module delivered with a tool result
+// (llm-runner `tool_result` delivery), on the tool part each one rode; a session without
+// a compaction provider gets a rides-only plan for them. Each one's text follows that
+// call's result, on this request and every later one, so a request's bytes never
+// change. Pi's stored result is never changed.
+//
+// A session the module says needn't ask (`per_request: false`: no compaction provider,
+// no such sends and no senders who could make one) learns so from its first answer, and
+// its later requests go out as Pi built them, without waiting on the module.
+
+// How long a request waits for its entries to reach the module and for the module's
+// answer. The module may first wait on its compaction provider's Setup answer (10 s) and
+// then on a ride's answer (15 s), each bounded by the module, and maps the session's
+// transcript; the step call gets whatever is left of this. A module test keeps this
+// above the module's own bounds.
+export const STEP_DEADLINE_MS = 30_000;
+
+// Pi's own conversion of a journal entry to the messages it sends, from the executing
+// Pi package: an extension's own copy could drift from the Pi that runs.
+export async function loadPiHelpers({ entry }: { entry?: string } = {}): Promise<PiHelpers> {
+  try {
+    const host = await readPiPackage({ entry });
+    const pi = await import(pathToFileURL(host.entry).href);
+    if (pi.VERSION !== host.version || !SUPPORTED_VERSIONS.has(host.version)) throw new Error("pi_version_mismatch");
+    if (typeof pi.sessionEntryToContextMessages !== "function") throw new Error("pi_helper_missing");
+    return { toMessages: pi.sessionEntryToContextMessages };
+  } catch {
+    throw failure("pi_host_package_unresolved");
+  }
+}
+
+// The view library's reply cleaning, loaded once: a model reply is sent without the
+// tag notation it echoed, by the same rule the module serves replies by.
+let library: ReturnType<typeof load> | undefined;
+async function libraryClean(): Promise<Clean> {
+  library ??= load();
+  const loaded = await library;
+  return (text) => {
+    const answer = loaded.call("clean_reply", { text }) as { ok?: { text: string } } | undefined;
+    if (!answer?.ok) throw failure("thalamus_clean_failed");
+    return answer.ok.text;
+  };
+}
+
+const counted = (entry: SessionEntry | undefined) => entry?.type === "message" || entry?.type === "custom_message" || entry?.type === "branch_summary";
+
+// An entry as the module serves it, under the active path's last context edit of it
+// (llm-runner's `pi_served_body`): a removed entry keeps no content, and a replacement
+// takes the place of the message's content (one text block for an assistant or tool
+// result given as a string) or a custom message's content.
+export function servedEntry(entry: SessionEntry, edit: EntryOf<"context_edit"> | undefined): SessionEntry {
+  if (!edit) return entry;
+  // The copy is changed in place below, through whichever entry kind it is.
+  const body = structuredClone(entry) as SessionEntry & {
+    summary: string; content: unknown; message: { content: unknown; excludeFromContext?: boolean };
+  };
+  const role = (entry as { message?: { role?: string } }).message?.role;
+  if (edit.replacement === null || edit.replacement === undefined) {
+    if (entry.type === "branch_summary") body.summary = "";
+    else if (entry.type === "custom_message") body.content = [];
+    else if (role === "bashExecution") body.message.excludeFromContext = true;
+    else body.message.content = [];
+    return body;
+  }
+  const content = edit.replacement.content;
+  if (entry.type === "custom_message") body.content = content;
+  else if (["user", "assistant", "toolResult"].includes(role as string)) {
+    body.message.content = role !== "user" && typeof content === "string"
+      ? [{ type: "text", text: content }]
+      : content;
+  }
+  return body;
+}
+
+// The entries a plan names, in active-path order (`{id, entry}`): every message, custom
+// message and branch summary from the session's first entry to Pi's leaf, each under the
+// path's last context edit of it. Pi's own compaction entries aren't among them: the
+// provider's view stands in for what they summarise.
+//
+// Given the `plan`, the rows start at the oldest entry it names (an entry it keeps, or
+// its `through`) instead, so a request reads the plan's window and the entries after
+// it, not a journal of many thousands of messages each time. Nothing older changes what
+// the plan renders: Pi appends a context edit after the entry it edits, and a tool
+// result after the message holding its call, so both are among these rows. A plan that
+// names an entry off the active path still walks to the session's first entry and is
+// refused as stale; one that covers nothing yet (no `through`) renders every entry.
+export function activeRows(manager: EntryReader, plan: HostPlan | undefined): Row[] {
+  const named = plan?.through == null ? null
+    : new Set([plan.through, ...(plan.items ?? []).filter((item) => item.item !== "insert").map((item) => item.mid)]);
+  const path: SessionEntry[] = [];
+  const edits = new Map<string, EntryOf<"context_edit">>();
+  const visited = new Set<string>();
+  let id = manager.getLeafId();
+  while (id !== null && id !== undefined && !visited.has(id)) {
+    visited.add(id);
+    const entry = manager.getEntry(id);
+    if (!entry) break;
+    // Walking back from the leaf, the first edit of a target met is the path's last.
+    if (entry.type === "context_edit" && !edits.has(entry.targetId)) edits.set(entry.targetId, entry);
+    path.push(entry);
+    if (named?.delete(entry.id) && named.size === 0) break;
+    id = entry.parentId;
+  }
+  return path.reverse().filter(counted).map((entry) => ({ id: entry.id, entry: servedEntry(entry, edits.get(entry.id)) }));
+}
+
+// The sends riding each tool call of a plan's `items`, by the call's id (a Pi tool part's
+// contract id): each tool part's `rides`, the sends the module delivered with that
+// call's result (llm-runner `tool_result` delivery), in delivery order, exactly as the
+// view library planned them. A ride with no text to show is left out.
+function ridesOf(items: readonly PlanItem[] | undefined) {
+  const rides = new Map<string, Ride[]>();
+  for (const item of Array.isArray(items) ? items : []) {
+    if (item?.item !== "entry" || !Array.isArray(item.parts)) continue;
+    for (const part of item.parts) {
+      const listed = (Array.isArray(part?.rides) ? part.rides : []).filter((ride: Ride) => typeof ride?.text === "string");
+      if (listed.length > 0) rides.set(part.id, listed);
+    }
+  }
+  return rides;
+}
+
+// Whether a plan's `items` put any send after a tool result.
+export const carriesRides = (items: readonly PlanItem[] | undefined) => ridesOf(items).size > 0;
+
+// The bytes that follow a result for `rides`, in order: two newlines, then the ride's
+// text, for each one. This is the llm-runner contract's shared `rides` helper, which
+// every runner renders rides with, so every runner sends the same bytes.
+export const rideText = (rides: readonly Ride[]) => rides.map((ride) => `\n\n${ride.text}`).join("");
+
+// `messages` with each delivered send's text after the result of the call it rode.
+// `items` are plan items, from the request's compaction plan or, for a session without
+// one, from the rides-only plan the module answers, so rides reach the model only as a
+// plan lists them. The text follows the result's last block when that is text, or is a
+// text block of its own after it when the result ends in another kind (an image); a
+// result given as a string is one text block. Messages that change are copies: Pi's
+// own message objects are never changed.
+export function withRides(messages: readonly AgentMessage[], items: readonly PlanItem[] | undefined): AgentMessage[] {
+  const byCall = ridesOf(items);
+  if (byCall.size === 0) return messages as AgentMessage[];
+  return messages.map((message) => {
+    const rides = message?.role === "toolResult" ? byCall.get(message.toolCallId) : undefined;
+    if (rides === undefined) return message;
+    const text = rideText(rides);
+    const result = message as ToolResultMessage;
+    const stored: unknown = result.content;
+    const content: ContentBlock[] = Array.isArray(stored)
+      ? (stored as ContentBlock[]).map((block) => ({ ...block }))
+      : [{ type: "text", text: String(stored ?? "") }];
+    // A ride the module landed before it recorded each ride's forms names no send
+    // (`send_id`). Those keep the place Pi gave them then, after the result's last text
+    // block even when an image follows it: requests already sent them there, and their
+    // bytes sit in the model provider's prompt cache. Every later ride goes where the
+    // shared helper puts it.
+    const before = rides.some((ride) => ride.send_id === undefined);
+    const last = before ? content.findLastIndex((block) => block.type === "text") : content.length - 1;
+    if (last >= 0 && content[last]!.type === "text") (content[last] as TextBlock).text += text;
+    else content.push({ type: "text", text });
+    return { ...result, content } as AgentMessage;
+  });
+}
+
+// `queue` is the window's shared queue; `connection` the session's module connection.
+// `render(event, manager, timing, model)` answers undefined at once for a session that
+// needn't ask, and otherwise a promise of the request's messages, or of undefined when
+// the request goes out as Pi built it. `model` is the id of the model the request goes
+// to, which tells the module whether the request can carry turn notes. A rejected
+// promise refuses the request; a refusal the module didn't make itself is reported to
+// it, so the run ends with its reason. `onTurnNotes(notes)` gets the session's live turn
+// notes from each answer, for the routing accessor's `turn_notes()`.
+export type StepOptions = {
+  queue: Idle;
+  connection: Pick<HeadConnection, "step" | "stepRefused" | "stepRendered">;
+  helpers: PiHelpers;
+  clean?: () => Promise<Clean>;
+  now?: () => number;
+  deadlineMs?: number;
+  onTurnNotes?: (notes: TurnNote[] | undefined) => void;
+};
+// A model request's `context` event, as far as the renderer reads it.
+export type StepEvent = { messages?: AgentMessage[] } | undefined;
+
+export function createStep({ queue, connection, helpers, clean = libraryClean, now = Date.now,
+  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {} }: StepOptions) {
+  let asking = true;
+  // `timing` gets how long the request waited on the module's answer, which includes any
+  // wait on the session's compaction provider, and the version of the view it renders.
+  async function step(event: StepEvent, manager: EntryReader, timing: Timing, model: string | undefined) {
+    const deadline = now() + deadlineMs;
+    try {
+      // The module maps the session from Pi's journal; the entries it records as the
+      // session's must be there first.
+      await within(queue.idle(), deadline, now);
+      const asked = now();
+      const request: { at_ms: number; model?: string } = { at_ms: now() };
+      if (typeof model === "string" && model) request.model = model;
+      const answer = await within(
+        connection.step(request, Math.max(1, deadline - now())), deadline, now);
+      timing.wait_ms = now() - asked;
+      timing.view_version = Number.isSafeInteger(answer?.view_version) ? answer.view_version : null;
+      if (typeof answer?.refused === "string") {
+        throw Object.assign(failure(answer.refused), { fromModule: true });
+      }
+      // The module has already taken the notes out of the plan's rides, so none is
+      // appended to its tool result here; the auth plugin places them.
+      onTurnNotes(answer?.turn_notes);
+      if (answer?.per_request !== true) asking = false;
+      if (!answer?.plan) {
+        const items = answer?.ride_plan?.items;
+        return carriesRides(items) ? withRides(event?.messages ?? [], items) : undefined;
+      }
+      const cleaner = await clean();
+      const rendered = renderWithPlan(activeRows(manager, answer.plan), answer.plan, { clean: cleaner, toMessages: helpers.toMessages }).messages;
+      return withRides(rendered, answer.plan.items);
+    } catch (error) {
+      const thrown = error as { fromModule?: boolean; code?: unknown; message?: unknown } | null | undefined;
+      if (!thrown?.fromModule) {
+        const reason = typeof thrown?.code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(thrown.code) ? thrown.code : "thalamus_step_failed";
+        // Message ids only, never message text.
+        const detail = typeof thrown?.message === "string" ? thrown.message.slice(0, 300) : undefined;
+        await connection.stepRefused({ reason, detail }).catch(() => {});
+      }
+      throw error;
+    }
+  }
+  return {
+    render(event: StepEvent, manager: EntryReader, timing: Timing = {}, model: string | undefined = undefined) {
+      return asking ? step(event, manager, timing, model) : undefined;
+    },
+    // A rendered request's timing, for the module's log. Sent after the context handler
+    // has returned and never awaited, so it adds no wait to any request; a report that
+    // fails is dropped.
+    rendered(report: Parameters<HeadConnection["stepRendered"]>[0]) {
+      setTimeout(() => {
+        Promise.resolve().then(() => connection.stepRendered(report)).catch(() => {});
+      }, 0);
+    },
+  };
+}

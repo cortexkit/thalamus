@@ -1,0 +1,223 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { callKey, registerPlanTools } from "../head/tools.ts";
+import { fakePi } from "./fake-pi.ts";
+
+const tool = (name, description = `${name} tool`) => ({ name, description, input_schema: { type: "object", properties: {} } });
+
+// A fake Pi with the tool APIs a plan change uses, and one attached session whose module
+// answers the run-start surface with `surface()` and each confirmation with
+// `confirm(request)`. `override` replaces the system prompt Pi reports once the run's
+// options are set, as another extension could.
+function rig({ surface, confirm, override } = {}) {
+  const pi = fakePi();
+  const definitions = new Map();
+  let active = [];
+  pi.registerTool = (definition) => { definitions.set(definition.name, definition); };
+  pi.setActiveTools = (names) => { active = names.filter((name) => definitions.has(name)); };
+  pi.getActiveTools = () => [...active];
+  pi.getAllTools = () => [...definitions.values()].map(({ name, description, parameters }) => ({ name, description, parameters }));
+  const confirmed = [];
+  const diverged = [];
+  const refused = [];
+  const notices = [];
+  let aborted = 0;
+  const connection = {
+    toolCalls: [],
+    tool: async (request) => { connection.toolCalls.push(["execute", request]); return { pending: true }; },
+    waitTool: async (request) => {
+      connection.toolCalls.push(["wait", request]);
+      return connection.toolCalls.length < 4 ? { pending: true }
+        : { result: { outcome: "completed", result: { content: [{ type: "text", text: "consented" }] } } };
+    },
+    cancelTool: async () => ({ accepted: true }),
+    surface: async () => surface(),
+    surfaceDiverged: async (request) => { diverged.push(request); return { accepted: true }; },
+    confirmSurface: async (request) => { confirmed.push(request); return confirm(request); },
+    stepRefused: async (request) => { refused.push(request); return {}; },
+  };
+  const initial = { surface_generation: 0, system_text: "OLD SYSTEM", tools: [tool("read"), tool("knowhow")] };
+  registerPlanTools(pi, { session: (id) => (id === "s" ? { connection, initial } : undefined), confirmRetryMs: 0 });
+  let systemPrompt;
+  const ctx = {
+    sessionManager: { getSessionId: () => "s" },
+    getSystemPrompt: () => override ?? systemPrompt,
+    abort: () => { aborted += 1; },
+    ui: { notify: (text) => notices.push(text) },
+  };
+  return {
+    connection, definitions, ctx,
+    active: () => active,
+    confirmed, diverged, refused, notices, aborted: () => aborted,
+    // One model request's `context_with_system`, its system messages declaring `tools`.
+    async request(tools) {
+      const messages = [{ role: "system", content: "x", toolsAdded: tools.map((t) => ({ name: t.name, description: t.description, parameters: t.input_schema })) },
+        { role: "user", content: "hi" }];
+      await pi.emit("context_with_system", { type: "context_with_system", messages }, ctx);
+    },
+    async start() { await pi.emit("session_start", {}, ctx); },
+    async call(toolName) { return (await pi.emit("tool_call", { type: "tool_call", toolName, toolCallId: "c1", input: {} }, ctx))[0]; },
+    // One run's start: Pi's before_agent_start, then agent_start once its options are set.
+    async run() {
+      const [result] = await pi.emit("before_agent_start", { systemPrompt: "pi's own" }, ctx);
+      systemPrompt = result?.systemPrompt;
+      await pi.emit("agent_start", {}, ctx);
+      return systemPrompt;
+    },
+  };
+}
+
+const changed = { generation: 1, system_text: "NEW SYSTEM", tools: [tool("read")], install: true };
+const effective = { generation: 0, system_text: "OLD SYSTEM", tools: [tool("read"), tool("knowhow")] };
+
+test("a_due_change_is_installed_read_back_and_confirmed_at_the_runs_start", async () => {
+  const r = rig({ surface: () => changed, confirm: () => ({ ...changed, install: undefined }) });
+  await r.start();
+  assert.deepEqual(r.active(), ["read", "knowhow"]);
+  assert.equal(await r.run(), "NEW SYSTEM");
+  assert.deepEqual(r.active(), ["read"], "the dropped tool is no longer offered");
+  assert.deepEqual(r.confirmed, [{ generation: 1, verified: true }]);
+  assert.equal(r.aborted(), 0);
+});
+
+test("an_install_another_extension_overrode_is_reported_and_put_back", async () => {
+  const r = rig({ surface: () => changed, confirm: () => effective, override: "SOMEONE ELSE'S" });
+  await r.start();
+  await r.run();
+  assert.deepEqual(r.confirmed, [{ generation: 1, verified: false, reason: "install_not_verified" }]);
+  assert.deepEqual(r.active(), ["read", "knowhow"], "the plan in effect is put back");
+  assert.equal(r.aborted(), 0, "a change that isn't required doesn't stop the run");
+});
+
+test("a_failed_required_change_stops_the_run_before_its_first_request", async () => {
+  const r = rig({ surface: () => changed, confirm: () => ({ ...effective, abort: "host_relaunch_failed" }),
+    override: "SOMEONE ELSE'S" });
+  await r.start();
+  await r.run();
+  assert.equal(r.aborted(), 1);
+  assert.match(r.notices[0], /host_relaunch_failed/);
+});
+
+test("a_confirmation_whose_answer_was_lost_is_asked_again", async () => {
+  let answers = 0;
+  const r = rig({ surface: () => changed, confirm: () => {
+    answers += 1;
+    if (answers === 1) throw new Error("confirmation link lost");
+    return { ...changed, install: undefined };
+  } });
+  await r.start();
+  assert.equal(await r.run(), "NEW SYSTEM");
+  assert.deepEqual(r.confirmed, [{ generation: 1, verified: true }, { generation: 1, verified: true }],
+    "the same report is sent again");
+  assert.equal(r.aborted(), 0);
+  await r.request(changed.tools);
+  assert.equal(r.aborted(), 0, "the confirmed run's request goes on");
+});
+
+test("a_run_whose_install_is_never_confirmed_stops_and_the_install_stays_pending", async () => {
+  let reachable = false;
+  let offer = () => changed;
+  const r = rig({ surface: () => offer(), confirm: () => {
+    if (!reachable) throw new Error("confirmation link lost");
+    return { ...changed, install: undefined };
+  } });
+  await r.start();
+  await r.run();
+  assert.equal(r.confirmed.length, 3, "the report is sent again before the run is stopped");
+  assert.equal(r.aborted(), 1, "the run stops before its first request");
+  assert.deepEqual(r.refused, [{ reason: "surface_unconfirmed", detail: "confirmation link lost" }]);
+  assert.match(r.notices[0], /surface_unconfirmed/);
+  // A request the run still makes doesn't go out on a surface the module never confirmed,
+  // even one declaring exactly that surface's tools.
+  await r.request(changed.tools);
+  assert.equal(r.aborted(), 2);
+  assert.equal(r.diverged.length, 0);
+  // The next run reports the install again, even when the module's run-start surface
+  // can't be read, and goes on once the module answers.
+  offer = () => { throw new Error("down"); };
+  reachable = true;
+  assert.equal(await r.run(), "NEW SYSTEM");
+  assert.equal(r.confirmed.length, 4);
+  assert.deepEqual(r.confirmed.at(-1), { generation: 1, verified: true });
+  assert.equal(r.aborted(), 2);
+  await r.request(changed.tools);
+  assert.equal(r.aborted(), 2, "the confirmed run's request goes on");
+});
+
+test("an_unreachable_module_keeps_the_surface_in_effect", async () => {
+  const r = rig({ surface: () => { throw new Error("down"); }, confirm: () => assert.fail("nothing to confirm") });
+  await r.start();
+  assert.equal(await r.run(), "OLD SYSTEM");
+  assert.deepEqual(r.active(), ["read", "knowhow"]);
+  assert.equal(r.confirmed.length, 0);
+});
+
+test("a_call_to_a_tool_outside_the_plan_is_blocked_by_name", async () => {
+  const r = rig({ surface: () => effective, confirm: () => effective });
+  await r.start();
+  assert.equal(await r.call("read"), undefined, "a plan tool goes on to the module");
+  assert.deepEqual(await r.call("bash"), { block: true, reason: "tool_not_selected" }, "Pi's built-in is refused");
+});
+
+test("a_request_declaring_the_runs_own_tools_goes_on", async () => {
+  const r = rig({ surface: () => effective, confirm: () => effective });
+  await r.start();
+  await r.run();
+  await r.request(effective.tools);
+  assert.equal(r.aborted(), 0);
+  assert.equal(r.diverged.length, 0);
+});
+
+test("a_request_whose_tools_changed_mid_run_stops_the_run", async () => {
+  const r = rig({ surface: () => effective, confirm: () => effective });
+  await r.start();
+  await r.run();
+  // Another extension switched a built-in on after the run started.
+  await r.request([...effective.tools, tool("bash")]);
+  assert.equal(r.aborted(), 1);
+  assert.deepEqual(r.diverged, [{ generation: 0 }]);
+  assert.match(r.notices.at(-1), /host_relaunch_failed/);
+});
+
+test("a_tool_call_still_running_in_the_module_is_asked_for_again_until_it_settles", async () => {
+  const r = rig({ surface: () => effective, confirm: () => effective });
+  await r.start();
+  const result = await r.definitions.get("read").execute("c1", {}, undefined, undefined, r.ctx);
+  assert.deepEqual(result.content, [{ type: "text", text: "consented" }]);
+  assert.deepEqual(r.connection.toolCalls.map(([kind]) => kind), ["execute", "wait", "wait", "wait"]);
+  for (const [, request] of r.connection.toolCalls) assert.equal(request.call_id, "c1");
+});
+
+// Pi's journal as a session manager reads it: entries by id, each naming its parent.
+function journal(entries) {
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  return { getLeafId: () => entries.at(-1)?.id ?? null, getEntry: (id) => byId.get(id) };
+}
+const reply = (id, parentId, calls) => ({ type: "message", id, parentId, message: { role: "assistant",
+  content: calls.map((call) => ({ type: "toolCall", id: call, name: "read", arguments: {} })) } });
+const answer = (id, parentId, call) => ({ type: "message", id, parentId,
+  message: { role: "toolResult", toolCallId: call, content: [] } });
+
+test("a_call_is_keyed_by_the_reply_holding_it_even_when_a_later_step_reuses_its_id", () => {
+  // The model used `call_0` in two steps; each step's call is keyed by its own reply.
+  const entries = [reply("r1", null, ["call_0"]), answer("t1", "r1", "call_0"),
+    reply("r2", "t1", ["call_0", "call_1"])];
+  assert.equal(callKey(journal(entries), "call_0"), "r2/call_0");
+  // A sibling's result already stored doesn't hide the reply.
+  entries.push(answer("t2", "r2", "call_0"), { type: "model_change", id: "m", parentId: "t2" });
+  assert.equal(callKey(journal(entries), "call_1"), "r2/call_1");
+  // The newest reply doesn't hold this call: no key rather than another reply's.
+  assert.equal(callKey(journal(entries), "call_9"), undefined);
+  assert.equal(callKey(undefined, "call_0"), undefined);
+});
+
+test("a_keyed_call_names_its_key_on_every_request_for_it", async () => {
+  const r = rig({ surface: () => effective, confirm: () => effective });
+  await r.start();
+  r.ctx.sessionManager = { ...r.ctx.sessionManager, ...journal([reply("r1", null, ["c1"])]) };
+  await r.definitions.get("read").execute("c1", {}, undefined, undefined, r.ctx);
+  for (const [, request] of r.connection.toolCalls) {
+    assert.equal(request.call_id, "c1");
+    assert.equal(request.call_key, "r1/c1");
+  }
+});

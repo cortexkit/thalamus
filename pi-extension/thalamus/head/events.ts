@@ -1,0 +1,338 @@
+import { randomUUID } from "node:crypto";
+import { createEvents as createBatcher } from "../shim/events.ts";
+import type { EventsOptions, StreamEvent } from "../shim/events.ts";
+import type { Head } from "./window.ts";
+import type { HeadSession } from "./bootstrap.ts";
+import type { AgentMessage, AnyHook, ExtensionAPI, ExtensionContext } from "../host.ts";
+import type { EventsBody } from "../wire.ts";
+
+// One frame of the live stream: a durable lifecycle `control`, or `display` text, with
+// the event it carries and its place in the session's one sequence (`seq`).
+export type Frame = StreamEvent & {
+  kind: "control" | "display";
+  event: { type: string; mid?: string; live_id?: string; _arguments?: unknown; _result?: unknown; [field: string]: unknown };
+  seq?: number;
+  role?: string;
+};
+// What the stream knows of one message: the entry id Pi stored it under once known, its
+// temporary live id, and its streamed text by content part.
+type MessageState = {
+  message: AgentMessage;
+  mid: string | undefined;
+  liveId: string;
+  liveUsed: boolean;
+  startedSent: boolean;
+  ended: boolean;
+  parts: Map<string, { type: string; text: string }>;
+};
+// Pi's message and tool events, as far as the stream reads them.
+type MessageEvent = { message: AgentMessage; assistantMessageEvent?: { type?: string; contentIndex?: number; delta?: string } };
+type ToolEvent = { toolCallId: string; toolName?: string; args?: unknown; isError?: boolean; result?: unknown };
+type TurnEvent = { message?: AgentMessage; messageEntryId?: string; toolResults?: AgentMessage[]; toolResultEntryIds?: string[] };
+// The entry id Pi stored a message under, found from the session (compose.ts).
+type Identify = (message: AgentMessage, ctx: ExtensionContext) => string | undefined;
+
+const display = (frame: Frame) => frame.kind === "display";
+
+// Pi gives a message its entry id only when it stores it, at the message's end, so
+// a reply streams before it has one. Its live text goes out under a temporary
+// `live_id` meanwhile, and its `message_started` waits for the stored id, then names
+// both so a reader moves the words over (runner contract `live_ids`). Lifecycle
+// controls are durable and always carry the stored id; nothing is matched by text.
+// Runs aren't reported: the runner starts and ends them from the entries it stores.
+export function createEvents({ post, identify = () => undefined, ...options }: Omit<EventsOptions, "post"> & {
+  post: (body: EventsBody) => Promise<{ accepted?: boolean } | null | undefined>;
+  identify?: Identify;
+}) {
+  let sequence = 0;
+  let run: boolean | undefined;
+  let assistant: MessageState | undefined;
+  let messages = new Map<AgentMessage, MessageState>();
+  let calls = new Map<string, { state: MessageState; ended: boolean }>();
+  let waiting: { item: Frame; state?: MessageState }[] = [];
+  let history: { item: Frame; state?: MessageState }[] = [];
+  let recoverDisplay = false;
+  const unacked = new Map<number, Frame>();
+  const frame = (kind: Frame["kind"], event: Frame["event"], extra?: object): Frame => ({ kind, event, ...extra });
+  const number = (item: Frame): Frame => ({ ...item, seq: ++sequence });
+
+  function prepare(item: Frame): Frame {
+    const { _arguments, _result, ...event }: Frame["event"] = item.event;
+    if (Object.hasOwn(item.event, "_arguments")) {
+      event.arguments = JSON.stringify(_arguments);
+      event.arguments_truncated = false;
+    }
+    if (Object.hasOwn(item.event, "_result")) {
+      event.output_bytes = Buffer.byteLength(JSON.stringify(_result ?? null), "utf8");
+    }
+    return { ...item, event };
+  }
+
+  // One state per message, though Pi may hand the same reply over as several objects.
+  const states = () => new Set(messages.values());
+  const key = (state: MessageState) => {
+    if (state.startedSent) return { mid: state.mid };
+    state.liveUsed = true;
+    return { live_id: state.liveId };
+  };
+  function snapshot() {
+    const result = [frame("display", { type: "display_reset" })];
+    for (const state of states()) {
+      if (state.ended || state.message.role !== "assistant") continue;
+      for (const [part, value] of state.parts) {
+        if (value.text) result.push(frame("display", {
+          type: value.type, ...key(state), part, delta: value.text,
+        }));
+      }
+    }
+    return result;
+  }
+
+  // The batcher carries this stream's frames as its events.
+  const queue = createBatcher({ ...options, display: display as unknown as EventsOptions["display"], prepare: prepare as unknown as EventsOptions["prepare"],
+    // Recovery replaces the entire incomplete batch. Controls stay in this
+    // unacknowledged journal until post accepts them, even if controls alone fill
+    // the shared queue. Display is rebuilt from current absolute text instead.
+    replaceable: () => true,
+    recover: () => {
+      recoverDisplay = unacked.size > 0;
+      if (unacked.size) return [...unacked.values()].map(prepare);
+      return snapshot().map(number).map(prepare);
+    },
+    post: async ({ batch, gap }) => {
+      const frames = batch as Frame[];
+      const unique = [...new Map(frames.map((item) => [item.seq!, item])).values()]
+        .filter((item) => display(item) || unacked.has(item.seq!))
+        .sort((a, b) => a.seq! - b.seq!);
+      const reply = await post({ batch: unique, gap });
+      if (reply?.accepted !== false) {
+        for (const item of unique) if (!display(item)) unacked.delete(item.seq!);
+        // The drain's byte bound may have left some recovered controls for the
+        // next batch. Re-offer them through the same scheduler, not a second one.
+        for (const item of unacked.values()) queue.push(item);
+        if (!unacked.size && recoverDisplay) {
+          recoverDisplay = false;
+          restoreDisplay();
+        }
+      }
+      return reply;
+    },
+  });
+
+  // Controls go out in order, each once its message has a stored id; one still
+  // waiting holds the controls after it. Live text never waits: it is keyed by the
+  // stored id once the message's message_started has gone out, by its live_id before.
+  function release() {
+    const held: typeof waiting = [];
+    for (const entry of waiting) {
+      const { item, state } = entry;
+      if (!display(item)) {
+        if (held.length || (state && !state.mid)) { held.push(entry); continue; }
+        if (state) {
+          item.event.mid = state.mid;
+          if (item.event.type === "message_started") {
+            if (state.liveUsed) item.event.live_id = state.liveId;
+            state.startedSent = true;
+          }
+        }
+      } else if (state && !item.event.mid && !item.event.live_id) {
+        Object.assign(item.event, key(state));
+      }
+      // Assign only at handoff, so the one sequence spans both lanes in send order.
+      const ready = number(item);
+      if (!display(ready)) unacked.set(ready.seq!, ready);
+      queue.push(ready);
+    }
+    waiting = held;
+  }
+  function restoreDisplay() {
+    for (const item of snapshot()) waiting.push({ item });
+    release();
+  }
+  function emit(kind: Frame["kind"], event: Frame["event"], state?: MessageState, replay = false, extra: object | undefined = undefined) {
+    const item = frame(kind, event, extra);
+    if (kind === "control" && !replay) history.push({ item, state });
+    waiting.push({ item, state });
+    release();
+  }
+  function bind(message: AgentMessage | undefined, mid: string | undefined) {
+    const state = messages.get(message!);
+    if (!state || typeof mid !== "string" || !mid) return;
+    if (state.mid && state.mid !== mid) throw new Error("pi_message_identity_changed");
+    state.mid = mid;
+    release();
+  }
+  // Pi starts a reply with one object and may update and end it with others (the
+  // agent loop starts with a copy and ends with the final message), so an assistant
+  // object not seen before belongs to the reply streaming now, unless it starts one.
+  function stateFor(message: AgentMessage, ctx: ExtensionContext, starting = false) {
+    let state = messages.get(message);
+    if (!state && !starting && message.role === "assistant" && assistant && !assistant.ended) {
+      state = assistant;
+      messages.set(message, state);
+      state.message = message;
+    }
+    if (!state) {
+      state = { message, mid: undefined, liveId: `live-${randomUUID()}`, liveUsed: false,
+        startedSent: false, ended: false, parts: new Map() };
+      messages.set(message, state);
+      if (message.role === "assistant") assistant = state;
+      // The frame names a user or custom message's role, beside the event: a send stores
+      // one of these, and the runner holds its start until it knows that send's sender.
+      const role = message.role === "user" || message.role === "custom" ? { role: message.role } : undefined;
+      emit("control", { type: "message_started" }, state, false, role);
+    }
+    bind(message, identify(message, ctx));
+    return state;
+  }
+  // Pi stores a message after its own message_end handlers run, so an id turns up at
+  // a later event: look again for every message still without one.
+  function bindPending(ctx: ExtensionContext) {
+    for (const state of states()) if (!state.mid) bind(state.message, identify(state.message, ctx));
+  }
+  function delta(state: MessageState, part: string | number | undefined, type: string, text: string) {
+    part = String(part);
+    const previous = state.parts.get(part)?.text ?? "";
+    state.parts.set(part, { type, text: previous + text });
+    if (text) emit("display", { type, part, delta: text }, state);
+  }
+  function finalText(state: MessageState) {
+    if (state.message.role !== "assistant") return;
+    for (const [index, part] of (state.message.content ?? []).entries()) {
+      const type = part.type === "text" ? "text_delta" : part.type === "thinking" ? "reasoning_delta" : null;
+      if (!type) continue;
+      const text = part.type === "text" ? part.text : (part as { thinking?: string }).thinking;
+      const before = state.parts.get(String(index))?.text ?? "";
+      if (typeof text !== "string" || text === before) continue;
+      if (!text.startsWith(before)) {
+        state.parts.set(String(index), { type, text });
+        emit("display", { type: "display_reset" });
+        for (const current of states()) {
+          if (current.ended) continue;
+          for (const [part, value] of current.parts) {
+            if (value.text) emit("display", { type: value.type, part, delta: value.text }, current);
+          }
+        }
+      } else delta(state, index, type, text.slice(before.length));
+    }
+  }
+
+  function toolStart(event: ToolEvent, ctx: ExtensionContext) {
+    bindPending(ctx);
+    if (!run || !assistant || calls.has(event.toolCallId)) return;
+    calls.set(event.toolCallId, { state: assistant, ended: false });
+    emit("control", { type: "tool_started", tool_call_id: event.toolCallId,
+      name: event.toolName, _arguments: event.args }, assistant);
+  }
+
+  return {
+    queue, bind,
+    agentStart() {
+      if (run) return;
+      if (waiting.length) throw new Error("pi_message_identity_missing");
+      run = true;
+      messages = new Map(); calls = new Map(); history = []; assistant = undefined;
+    },
+    messageStart(event: MessageEvent, ctx: ExtensionContext) {
+      if (!run) return;
+      bindPending(ctx);
+      finalText(stateFor(event.message, ctx, true));
+    },
+    messageUpdate(event: MessageEvent, ctx: ExtensionContext) {
+      if (!run) return;
+      const state = stateFor(event.message, ctx);
+      if (state.message.role !== "assistant") return;
+      const update = event.assistantMessageEvent;
+      if (update?.type === "text_delta" || update?.type === "thinking_delta") {
+        delta(state, update.contentIndex, update.type === "text_delta" ? "text_delta" : "reasoning_delta", update.delta!);
+      }
+    },
+    messageEnd(event: MessageEvent, ctx: ExtensionContext) {
+      if (!run) return;
+      bindPending(ctx);
+      const state = stateFor(event.message, ctx);
+      if (state.ended) return;
+      finalText(state);
+      state.ended = true;
+      emit("control", { type: "message_finished" }, state);
+    },
+    toolStart,
+    toolUpdate(event: ToolEvent, ctx: ExtensionContext) {
+      // Pi's partialResult is not a finished tool result. There is no canonical
+      // tool-output display lane; an update can only establish a missed start.
+      toolStart(event, ctx);
+    },
+    toolEnd(event: ToolEvent, ctx: ExtensionContext) {
+      toolStart(event, ctx);
+      const call = calls.get(event.toolCallId);
+      if (!call || call.ended) return;
+      call.ended = true;
+      emit("control", { type: "tool_finished", tool_call_id: event.toolCallId,
+        outcome: event.isError ? "error" : "ok", _result: event.result }, call.state);
+    },
+    turnEnd(event: TurnEvent, ctx: ExtensionContext) {
+      bind(event.message, event.messageEntryId);
+      for (const [index, message] of (event.toolResults ?? []).entries()) bind(message, event.toolResultEntryIds?.[index]);
+      // User entries have no turn_end id field. Integration resolves them from
+      // persisted entries; it must not match repeated messages by their text.
+      bindPending(ctx);
+    },
+    agentSettled(_event: unknown, ctx: ExtensionContext) {
+      if (!run) return;
+      bindPending(ctx);
+      // A message Pi never stored (an aborted reply it dropped) has no id to report
+      // its lifecycle under: its held controls go, and its live text ends with a reset.
+      const lost = [...states()].filter((state) => !state.mid);
+      if (lost.length) {
+        waiting = waiting.filter(({ state }) => !lost.includes(state!));
+        if (lost.some((state) => state.liveUsed)) emit("display", { type: "display_reset" });
+      }
+      run = undefined;
+    },
+    attach() {
+      // A receiver rebuilds lifecycle first, then resets display and restores live
+      // absolute parts. Fresh sequence numbers share the live stream's counter.
+      for (const { item, state } of history) emit("control", { ...item.event }, state, true);
+      restoreDisplay();
+    },
+    close() { queue.close(); waiting = []; history = []; messages.clear(); calls.clear(); unacked.clear(); },
+  };
+}
+
+// Like registerWindow, this registrar admits only attached sessions and lets the
+// integration layer bind the opened connection to post and identify.
+export type LiveEvents = ReturnType<typeof createEvents>;
+type Handler = (event: never, ctx: ExtensionContext) => void;
+
+export function registerEvents(pi: ExtensionAPI, { head, create }: {
+  head: Head;
+  create: (session: HeadSession & { sessionID: string }) => LiveEvents;
+}) {
+  const streams = new Map<string, { connection: HeadSession["connection"]; events: LiveEvents }>();
+  function active(ctx: ExtensionContext) {
+    const sessionID = ctx.sessionManager.getSessionId();
+    const session = head.session(sessionID);
+    if (!session) return undefined;
+    if (streams.get(sessionID)?.connection !== session.connection) {
+      streams.get(sessionID)?.events.close();
+      streams.set(sessionID, { connection: session.connection,
+        events: create({ sessionID, ...session }) });
+    }
+    return streams.get(sessionID)!.events;
+  }
+  const hooks = {
+    agent_start: "agentStart", message_start: "messageStart", message_update: "messageUpdate",
+    message_end: "messageEnd", tool_execution_start: "toolStart", tool_execution_update: "toolUpdate",
+    tool_execution_end: "toolEnd", turn_end: "turnEnd", agent_settled: "agentSettled",
+  } as const;
+  // Each hook calls the stream's method of the same purpose with Pi's event.
+  for (const [name, method] of Object.entries(hooks)) {
+    (pi.on as AnyHook)(name, (event, ctx) => { (active(ctx) as unknown as Record<string, Handler> | undefined)?.[method](event as never, ctx); });
+  }
+  pi.on("session_shutdown", (_event, ctx) => {
+    const id = ctx.sessionManager.getSessionId();
+    streams.get(id)?.events.close();
+    streams.delete(id);
+  });
+  return { events: (id: string) => streams.get(id)?.events };
+}

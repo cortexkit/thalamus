@@ -1,0 +1,185 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerManagedHead } from "../head/compose.ts";
+import { agentPi } from "./fake-pi.ts";
+
+const SESSION = "pi-session";
+
+// A connector that records every module call. Watches wait until a reply is
+// offered, the way the module holds an unchanged watch as a long poll.
+function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0 } = {}) {
+  const calls = { batch: [], claim: [], landed: [], state: [], tool: [], events: [], order: [] };
+  const waiters = [];
+  const replies = [];
+  let closed = false;
+  return {
+    calls, initial: { lineage: "line", first_ordinal: 0, seq: 0 },
+    get closed() { return closed; },
+    offer(reply) {
+      const waiter = waiters.shift();
+      if (waiter) waiter(reply); else replies.push(reply);
+    },
+    connection: {
+      open: async () => ({ lineage: "line", first_ordinal: 0, seq: 0, run_control: "rpc", ...opened }),
+      tool: async (payload, deadline) => { calls.tool.push({ payload, deadline }); return toolReply(payload); },
+      cancelTool: async () => ({}),
+      batch: async (request) => {
+        calls.batch.push(request);
+        for (const envelope of request.messages) calls.order.push(`entry ${envelope.message.id}`);
+        return { accepted: true, assigned: request.messages.map((envelope, index) => ({ mid: envelope.message.id, ordinal: calls.batch.flatMap((batch) => batch.messages).length - request.messages.length + index })) };
+      },
+      chunk: async () => ({ accepted: true }),
+      // A session whose plan names no compaction provider: no plan to render.
+      step: async () => ({}),
+      stepRefused: async () => ({}),
+      marker: async () => ({}),
+      reopen: async () => ({ lineage: "line", first_ordinal: 0, seq: 0 }),
+      watch: () => replies.length ? Promise.resolve(replies.shift()) : new Promise((resolve) => waiters.push(resolve)),
+      claim: async (payload) => { calls.claim.push(payload.id); return { claim }; },
+      landed: async (payload) => { calls.landed.push(payload); return {}; },
+      // No longer called: whether Pi runs a turn is the module's to read over Pi's RPC
+      // pipe. Kept so a report would show up here rather than as a missing method.
+      state: async (payload) => { calls.state.push(payload.state); return {}; },
+      events: async (payload) => {
+        await new Promise((resolve) => setTimeout(resolve, eventsDelayMs));
+        calls.events.push(...payload.batch);
+        for (const frame of payload.batch) {
+          if (frame.kind === "control") calls.order.push(`${frame.event.type} ${frame.event.mid}`);
+        }
+        return { accepted: true };
+      },
+      close() { closed = true; },
+    },
+  };
+}
+
+const helpers = () => ({ toMessages: (entry) => (entry.type === "message" ? [entry.message] : []) });
+
+async function until(check, what) {
+  for (let i = 0; i < 400; i++) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+async function managedPi(t, { module = connector(), loadHelpers = async () => helpers() } = {}) {
+  const host = await agentPi({ responses: async () => ({}) });
+  const notices = [];
+  const registered = [];
+  let active = null;
+  let shutdowns = 0;
+  Object.assign(host.pi, { getSettings: () => ({ compaction: { enabled: false }, cacheWarming: "off" }),
+    getAllTools: () => [], getCommands: () => [],
+    registerTool: (tool) => registered.push(tool), setActiveTools: (names) => { active = names; } });
+  Object.assign(host.ctx, { cwd: "/project", model: { provider: "test", id: "model", api: "test", contextWindow: 100_000, maxTokens: 8_000 },
+    ui: { notify: (message, level) => notices.push({ message, level }) }, shutdown: () => { shutdowns++; } });
+  host.manager.getSessionFile = () => "/project/session.jsonl";
+  host.manager.sessionID = SESSION;
+  const errors = [];
+  registerManagedHead(host.pi, { loadHelpers, onError: (error) => errors.push(error), retryMs: 5,
+    headOptions: { launch: "ab".repeat(32), readVersion: async () => "1.5.0", connect: () => module.connection } });
+  await host.pi.emit("session_start", {}, host.ctx);
+  t.after(() => host.pi.emit("session_shutdown", {}, host.ctx));
+  return { ...host, module, notices, errors, registered, get active() { return active; }, get shutdowns() { return shutdowns; } };
+}
+
+test("a turn's entries reach the module, and its run state is left to Pi's RPC pipe", async (t) => {
+  const pi = await managedPi(t);
+  pi.start("hello");
+  await pi.idle();
+  await until(() => pi.module.calls.batch.flatMap((batch) => batch.messages).length >= 2, "both entries batched");
+  const reported = pi.module.calls.batch.flatMap((batch) => batch.messages).map((envelope) => envelope.message.id);
+  assert.deepEqual(reported, ["entry-1", "entry-2"]);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(pi.module.calls.state, [], "the extension reported Pi's loop state");
+  assert.deepEqual(pi.errors, []);
+});
+
+test("a turn's lifecycle reaches the module named by the entries Pi stored", async (t) => {
+  const pi = await managedPi(t);
+  pi.start("hello");
+  await pi.idle();
+  const types = () => pi.module.calls.events.filter((frame) => frame.kind === "control")
+    .map((frame) => `${frame.event.type} ${frame.event.mid}`);
+  await until(() => types().length >= 4, "the turn's controls").catch((error) => {
+    throw new Error(`${error.message}; got ${JSON.stringify(pi.module.calls.events)}, errors ${pi.errors.map(String)}`);
+  });
+  assert.deepEqual(types(), ["message_started entry-1", "message_finished entry-1",
+    "message_started entry-2", "message_finished entry-2"]);
+  assert.equal(pi.module.calls.events.some((frame) => /^run_/.test(frame.event.type)), false,
+    "runs are the runner's to report");
+  assert.deepEqual(pi.errors, []);
+});
+
+test("a turn's lifecycle reaches the module before the entries that store it", async (t) => {
+  // A slow events post: without the flush the window's batch would overtake it, and
+  // the runner would end the run before readers saw the reply's lifecycle.
+  const pi = await managedPi(t, { module: connector({ eventsDelayMs: 40 }) });
+  pi.start("hello");
+  await pi.idle();
+  await until(() => pi.module.calls.order.includes("entry entry-2")
+    && pi.module.calls.order.includes("message_finished entry-2"), "the reply's entry and lifecycle");
+  const order = pi.module.calls.order;
+  assert.ok(order.indexOf("message_finished entry-2") < order.indexOf("entry entry-2"), JSON.stringify(order));
+  assert.deepEqual(pi.errors, []);
+});
+
+test("a pushed delivery is claimed before Pi sees it, and its stored entry is reported", async (t) => {
+  const pi = await managedPi(t);
+  pi.module.offer({ seq: 1, pushes: [{ kind: "deliver", id: "d1",
+    request: { delivery_id: "d1", class: "queue", text: "from the phone" } }] });
+  await until(() => pi.sends.length === 1, "the delivery sent to Pi");
+  assert.deepEqual(pi.module.calls.claim, ["d1"], "Pi saw the message before the module's claim");
+  assert.equal(pi.sends[0].text, "from the phone");
+  await pi.idle();
+  await until(() => pi.module.calls.landed.length === 1, "the landing reported");
+  assert.deepEqual(pi.module.calls.landed, [{ id: "d1", entry_id: "entry-1" }]);
+  assert.deepEqual(pi.errors, []);
+});
+
+test("a delivery the module withdrew never reaches Pi", async (t) => {
+  const pi = await managedPi(t, { module: connector({ claim: "withdrawn" }) });
+  pi.module.offer({ seq: 1, pushes: [{ kind: "deliver", id: "gone",
+    request: { delivery_id: "gone", class: "queue", text: "retracted" } }] });
+  await until(() => pi.module.calls.claim.length === 1, "the claim");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(pi.sends, []);
+  assert.deepEqual(pi.module.calls.landed, []);
+});
+
+test("the plan's tools run in the module and its system text replaces Pi's prompt", async (t) => {
+  const opened = { system_text: "You are WERNI.", tools: [
+    { name: "read", module_id: "aft", description: "Read a file", input_schema: { type: "object", properties: { path: { type: "string" } } } },
+    { name: "ctx_search", module_id: "magic-context", description: "Search", input_schema: { type: "object", properties: {} } },
+  ] };
+  const module = connector({ opened, toolReply: (payload) => payload.tool === "read"
+    ? { result: { outcome: "completed", result: { content: [{ type: "text", text: "file body" }] } } }
+    : { result: { outcome: "provider_error", code: "no_results", message: "nothing" } } });
+  const pi = await managedPi(t, { module });
+  assert.deepEqual(pi.registered.map((tool) => tool.name), ["read", "ctx_search"]);
+  assert.deepEqual(pi.active, ["read", "ctx_search"], "Pi's own tools stayed active");
+  const [prompt] = (await pi.pi.emit("before_agent_start", {}, pi.ctx)).filter(Boolean);
+  assert.deepEqual(prompt, { systemPrompt: "You are WERNI." });
+
+  const read = pi.registered.find((tool) => tool.name === "read");
+  const result = await read.execute("call-1", { path: "a.txt" }, undefined, undefined, pi.ctx);
+  assert.deepEqual(result.content, [{ type: "text", text: "file body" }]);
+  assert.deepEqual(pi.module.calls.tool[0].payload, { call_id: "call-1", tool: "read", args: { path: "a.txt" } });
+  // A call that ended without a result is a failed call in Pi.
+  const search = pi.registered.find((tool) => tool.name === "ctx_search");
+  await assert.rejects(search.execute("call-2", {}, undefined, undefined, pi.ctx), /no_results/);
+});
+
+test("a session whose Pi helpers can't load hands nothing over, and Pi is asked to shut down", async (t) => {
+  const pi = await managedPi(t, { loadHelpers: async () => { throw new Error("pi_host_package_unresolved"); } });
+  assert.equal(pi.notices.length, 1);
+  assert.match(pi.notices[0].message, /helpers could not be loaded; Pi shuts down/);
+  assert.equal(pi.notices[0].level, "error");
+  assert.equal(pi.shutdowns, 1);
+  pi.start("hello");
+  await pi.idle();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(pi.module.calls.batch, []);
+  assert.deepEqual(pi.module.calls.state, []);
+});
