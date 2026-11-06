@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Refuse to place a gateway build that would leave the rollback binary unable to open the store.
+"""Refuse to place a ck-thalamus-harness build that would leave the rollback binary unable to open the store.
 
-Migrations on `store.db` are a one-way door. The store refuses a namespace version newer than
-the running binary's migration chain ("MID schema version N is ahead of binary migration chain
-M"), and a new build migrates on first open. So a build that raises a chain the rollback binary
-also owns makes the rollback refuse every turn. That happened on 2026-09-23 and was repaired by
-hand-editing the store.
+Migrations on `store.db` are a one-way door. The module refuses a store that records a
+namespace version newer than the running binary's migration chain, and a new build migrates
+the store on first open. So a build that raises a chain the rollback binary also owns makes
+the rollback refuse the store, and it serves no sessions.
 
 The floor is the store itself: the highest version recorded per namespace in
 `cortexkit_schema_version`. The staged binary reports what it applies with
-`ck-thalamus --migration-chains`. For every namespace present in both:
+`ck-thalamus-harness --migration-chains`. For every namespace present in both:
 
   - staged BELOW the store: the staged build cannot open the store at all. Refused.
   - staged ABOVE the store: after it migrates, a rollback that stops at the store's version
@@ -18,8 +17,10 @@ The floor is the store itself: the highest version recorded per namespace in
   - equal: safe.
 
 A namespace only the staged build applies is a new chain, which older binaries ignore, so it is
-normally safe. Runner windows are an exception: older runners require every prefix row, so
-a store with a pruned runner session needs a rollback that reports `runner_window`.
+normally safe. Runner windows are an exception. A build that knows `runner_window` can drop
+a session's earliest message rows (pruning it); older runners require every row from the
+first, so they cannot open a store holding a pruned session. Such a store needs both the
+staged build and the rollback to report `runner_window`.
 A namespace only the store holds is a leftover of removed code, which the staged build
 ignores the same way. Both are listed rather than silently skipped.
 
@@ -40,7 +41,7 @@ not journaled and an older `store.db` restored under it brings removed content b
 Exit codes: 0 safe to place, 1 refused, 2 could not measure (treat as refused).
 
 Usage:
-  rollback_floor_check.py --staged <ck-thalamus> --store <store.db> [--rollback <ck-thalamus>]
+  rollback_floor_check.py --staged <ck-thalamus-harness> --store <store.db> [--rollback <ck-thalamus-harness>]
 """
 from __future__ import annotations
 
@@ -107,7 +108,7 @@ def store_versions(path: str) -> dict[str, int]:
 
 
 def store_state(path: str) -> tuple[dict[str, int], int]:
-    # Read-only URI: the live gateway holds this store, and the check must not write to it.
+    # Read-only URI: the live module holds this store, and the check must not write to it.
     try:
         rows, applied = read_store(f"file:{path}?mode=ro")
     except sqlite3.Error as err:
@@ -251,9 +252,9 @@ def check(
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--staged", required=True, help="the ck-thalamus about to be placed")
+    parser.add_argument("--staged", required=True, help="the ck-thalamus-harness about to be placed")
     parser.add_argument("--store", required=True, help="the production store.db")
-    parser.add_argument("--rollback", help="the ck-thalamus kept as rollback")
+    parser.add_argument("--rollback", help="the ck-thalamus-harness kept as rollback")
     args = parser.parse_args(argv)
 
     try:

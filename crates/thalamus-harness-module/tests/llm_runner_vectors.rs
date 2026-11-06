@@ -313,17 +313,23 @@ fn role_describe_reply_is_pinned() {
     );
 }
 
+/// The documentation's `role.describe` table lists exactly what each running module
+/// serves: every op and capability group its `role.describe` declares, in that order,
+/// and nothing else. The table has one column per module, OpenCode 2's
+/// (`thalamus-harness`) and then Pi's (`thalamus-pi`).
 #[test]
 fn role_describe_documentation_lists_actual_ops_and_groups() {
     let documentation = include_str!("../../../docs/harness-llm-runner.md");
-    let row = |name: &str| -> Vec<String> {
+    // The backticked names in `column` of the row whose first cell is `name`. Splitting a
+    // row on `|` gives an empty string first, then the name, then one cell per module.
+    let cell = |name: &str, column: usize| -> Vec<String> {
         let prefix = format!("| {name} |");
         documentation
             .lines()
             .find(|line| line.starts_with(&prefix))
             .expect("describe table row missing")
             .split('|')
-            .nth(2)
+            .nth(column)
             .unwrap()
             .split('`')
             .enumerate()
@@ -331,7 +337,6 @@ fn role_describe_documentation_lists_actual_ops_and_groups() {
             .map(|(_, name)| name.to_owned())
             .collect()
     };
-    let describe = hm::runner::describe();
     let strings = |value: &Value| {
         value
             .as_array()
@@ -340,26 +345,21 @@ fn role_describe_documentation_lists_actual_ops_and_groups() {
             .map(|name| name.as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(row("ops"), strings(&describe["majors"][0]["ops"]));
-    let base = strings(&describe["capabilities"]);
-    assert_eq!(
-        row("base capabilities"),
-        base,
-        "documented capability groups differ from role.describe"
-    );
-    let limits = hm::runner::host::RunLimitSupport {
-        max_steps: true,
-        max_output_tokens: true,
-        no_tools: true,
-    };
-    let with_limits = hm::runner::describe_with(limits);
-    assert_eq!(
-        row("conditional capabilities"),
-        strings(&with_limits["capabilities"])
-            .into_iter()
-            .filter(|name| !base.contains(name))
-            .collect::<Vec<_>>()
-    );
+    for (module, column, describe) in [
+        ("thalamus-harness", 2, hm::runner::describe_opencode2()),
+        ("thalamus-pi", 3, hm::runner::describe_pi()),
+    ] {
+        assert_eq!(
+            cell("ops", column),
+            strings(&describe["majors"][0]["ops"]),
+            "documented {module} ops differ from its role.describe"
+        );
+        assert_eq!(
+            cell("capabilities", column),
+            strings(&describe["capabilities"]),
+            "documented {module} capability groups differ from its role.describe"
+        );
+    }
 }
 
 /// `session.read {from_ordinal: 1}` after one send answered with text and one tool call.
