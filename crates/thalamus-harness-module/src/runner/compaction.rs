@@ -17,6 +17,7 @@ use cortexkit_role_compaction::setup::ModelRef;
 
 use super::*;
 
+use crate::neutral::session::mapped::PartSizes;
 use crate::neutral::session::timing::span;
 use crate::neutral::session::{Facts, StepPlan, SurfaceCounts};
 use crate::neutral::views::WindowBase;
@@ -148,6 +149,17 @@ impl Runner {
         Ok((entries, window))
     }
 
+    /// [`Self::compaction_entries`], with the size of each entry's parts when the
+    /// entries come from the session's kept window ([`mapped::PartSizes`]).
+    async fn compaction_entries_sized(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<(Vec<Entry>, Option<WindowBase>, Option<PartSizes>), Refusal> {
+        let read = Box::pin(self.compaction_read(session_ref, session, Read::Window(None))).await?;
+        Ok((read.entries, read.window, read.sizes))
+    }
+
     /// The host's stored messages of the session, oldest first, its numbered entries,
     /// and how both were read. A step reads only the window after the applied view's
     /// cut, so its work follows what the view keeps, not the session's whole history.
@@ -163,18 +175,38 @@ impl Runner {
             .await
     }
 
-    /// [`Self::compaction_transcript`], read as `read` says. Without a stored window, a
-    /// window can still start at a view's cut, found without reading the whole
-    /// transcript ([`Self::derived_window`]): the cut `read` names, else the applied or
-    /// pending view's.
+    /// [`Self::compaction_transcript`], read as `read` says.
     async fn compaction_transcript_as(
         &self,
         session_ref: &str,
         session: &SessionRecord,
         read: Read<'_>,
     ) -> Result<(Vec<Value>, Vec<Entry>, Option<WindowBase>), Refusal> {
+        // Boxed here and in `compaction_entries_sized`, so a caller's future doesn't hold
+        // the read's, which is large in a debug build, where some callers already run
+        // deep in a test's stack.
+        let read = Box::pin(self.compaction_read(session_ref, session, read)).await?;
+        Ok((read.rows, read.entries, read.window))
+    }
+
+    /// [`Self::compaction_transcript_as`], with the sizes kept with the window's entries.
+    /// Without a stored window, a window can still start at a view's cut, found without
+    /// reading the whole transcript ([`Self::derived_window`]): the cut `read` names,
+    /// else the applied or pending view's.
+    async fn compaction_read(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        read: Read<'_>,
+    ) -> Result<TranscriptRead, Refusal> {
+        let whole = |(rows, entries, window)| TranscriptRead {
+            rows,
+            entries,
+            window,
+            sizes: None,
+        };
         let Read::Window(cut) = read else {
-            return self.whole_transcript(session_ref, session).await;
+            return self.whole_transcript(session_ref, session).await.map(whole);
         };
         let reading = span("window_state");
         let state = match self.compaction() {
@@ -190,7 +222,7 @@ impl Runner {
             (None, Some(cut)) => self
                 .derived_window(session_ref, session, &cut)
                 .await?
-                .map(|(rows, entries, base)| (base, Some((rows, entries)))),
+                .map(|(rows, entries, base)| (base, Some((rows, entries, None)))),
             (None, None) => None,
         };
         if let Some((base, derived)) = base {
@@ -201,15 +233,15 @@ impl Runner {
                     .await?
                 {
                     Some(rows) => {
-                        let entries = self
+                        let (entries, sizes) = self
                             .map_window(session_ref, session, &rows, &base, state.view)
                             .await?;
-                        Some((rows, entries))
+                        Some((rows, entries, sizes))
                     }
                     None => None,
                 },
             };
-            if let Some((rows, entries)) = read {
+            if let Some((rows, entries, sizes)) = read {
                 let checking = span("outside");
                 let outside = self
                     .compaction()
@@ -223,11 +255,16 @@ impl Runner {
                     .unwrap_or(false);
                 drop(checking);
                 if !outside {
-                    return Ok((rows, entries, Some(base)));
+                    return Ok(TranscriptRead {
+                        rows,
+                        entries,
+                        window: Some(base),
+                        sizes,
+                    });
                 }
             }
         }
-        self.whole_transcript(session_ref, session).await
+        self.whole_transcript(session_ref, session).await.map(whole)
     }
 
     /// The window after a moved session's first cut, numbered from its provider's
@@ -478,7 +515,8 @@ impl Runner {
     /// entries: what [`Self::map_rows`] gives them as, taking each entry the session's
     /// previous read of its window mapped when nothing it was mapped from changed
     /// ([`crate::neutral::session::mapped`]), so a request maps only the messages new
-    /// since the one before.
+    /// since the one before. With the entries, the sizes of their parts kept with them;
+    /// `None` when nothing is kept.
     async fn map_window(
         &self,
         session_ref: &str,
@@ -486,12 +524,15 @@ impl Runner {
         rows: &[Value],
         base: &WindowBase,
         view: Option<cortexkit_role_compaction::view::AppliedView>,
-    ) -> Result<Vec<Entry>, Refusal> {
+    ) -> Result<(Vec<Entry>, Option<PartSizes>), Refusal> {
         let Some(compaction) = self
             .compaction()
             .filter(|compaction| compaction.sessions.mapped().enabled())
         else {
-            return self.map_rows(session_ref, session, rows, Some(base)).await;
+            let entries = self
+                .map_rows(session_ref, session, rows, Some(base))
+                .await?;
+            return Ok((entries, None));
         };
         let known = {
             let _span = span("known");
@@ -513,7 +554,7 @@ impl Runner {
         let mapped = compaction.sessions.mapped();
         let first = base.ordinal + 1;
         let entries = match session.harness.as_str() {
-            crate::opencode2::HARNESS => mapped.entries(
+            crate::opencode2::HARNESS => mapped.entries_sized(
                 session_ref,
                 &scope,
                 rows,
@@ -524,7 +565,7 @@ impl Runner {
             ),
             "pi" => {
                 let results = crate::neutral::pi::results(rows);
-                mapped.entries(
+                mapped.entries_sized(
                     session_ref,
                     &scope,
                     rows,
@@ -542,7 +583,8 @@ impl Runner {
                 )))
             }
         };
-        entries.map_err(transcript_unreadable)
+        let (entries, sizes) = entries.map_err(transcript_unreadable)?;
+        Ok((entries, Some(sizes)))
     }
 
     /// What the runner knows of the session's messages beyond the host's rows: which
@@ -973,10 +1015,13 @@ impl Runner {
             return Err(refuse(self, refusal));
         }
         drop(installing);
-        let (mut entries, window) = match self.compaction_entries(session_ref, &session).await {
-            Ok(read) => read,
-            Err(refusal) => return Err(refuse(self, refusal)),
-        };
+        // The entries' part sizes, kept with them, let the estimate count only the parts of
+        // messages mapped since the last request.
+        let (mut entries, window, sizes) =
+            match self.compaction_entries_sized(session_ref, &session).await {
+                Ok(read) => read,
+                Err(refusal) => return Err(refuse(self, refusal)),
+            };
         let compaction = self
             .compaction()
             .expect("checked by implements_compaction_for");
@@ -1004,13 +1049,14 @@ impl Runner {
         };
         let mut step = compaction
             .sessions
-            .before_step(
+            .before_step_sized(
                 session_ref,
                 &facts,
                 route.as_ref(),
                 &before,
                 &entries,
                 window.as_ref(),
+                sizes.as_ref(),
             )
             .await;
         // The window stopped being the session's history (its first view didn't apply, or
@@ -1504,6 +1550,16 @@ enum Read<'a> {
     Window(Option<&'a str>),
     /// Every message, from the first.
     Whole,
+}
+
+/// What [`Runner::compaction_read`] read: the host's messages, their numbered entries,
+/// where the window starts (`None` for the whole transcript), and the size of each
+/// entry's parts when the entries come from the session's kept window.
+struct TranscriptRead {
+    rows: Vec<Value>,
+    entries: Vec<Entry>,
+    window: Option<WindowBase>,
+    sizes: Option<PartSizes>,
 }
 
 /// The lowest and highest numbers of `entry`'s parts, when any is numbered.

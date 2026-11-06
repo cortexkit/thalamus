@@ -201,3 +201,117 @@ async fn opencode2_plans_from_kept_entries_are_the_plans_built_afresh() {
 async fn pi_plans_from_kept_entries_are_the_plans_built_afresh() {
     plans_from_kept_entries_are_the_plans_built_afresh(Shape::Pi).await;
 }
+
+/// Append to the output text of the newest tool result at or before row `at`: OpenCode 2
+/// keeps it in the calling step's row, Pi in a row of its own.
+fn edit_tool_result(rows: &mut [Value], at: usize) {
+    for row in rows[..=at].iter_mut().rev() {
+        // `get_mut` rather than indexing, which would add the keys a row lacks.
+        let output = if row["message"]["role"] == "toolResult" {
+            row.pointer_mut("/message/content/0/text")
+        } else {
+            row.get_mut("content")
+                .and_then(Value::as_array_mut)
+                .and_then(|parts| parts.iter_mut().find(|part| part["type"] == "tool"))
+                .and_then(|part| part.pointer_mut("/state/content/0/text"))
+        };
+        if let Some(Value::String(text)) = output {
+            text.push_str(" (output edited)");
+            return;
+        }
+    }
+    panic!("no tool result at or before row {at}");
+}
+
+/// A view keeping about `about` of the newest rows, from `rows`: on Pi, a model step's
+/// call and its result are rows of their own, and a cut never falls between them, so it
+/// keeps more when the row it would cut through is a step's own row.
+fn keeping(rows: &[Value], about: usize) -> usize {
+    (about..rows.len())
+        .find(|kept| rows[rows.len() - kept - 1]["message"]["role"] != "assistant")
+        .unwrap()
+}
+
+/// A long session, every request built from kept work and afresh side by side: 30 turns
+/// of three model steps over a window of a few hundred messages, with tool results
+/// edited in place (the newest and one well back in the window), a send riding an
+/// earlier result, a revert that reuses message ids, two new views and a model change.
+/// Every step's plan bytes, estimate, stored state and part numbers must be the same.
+async fn long_sessions_build_the_requests_built_afresh(shape: Shape) {
+    let rows = shape.turns(0, 40, 3, 1_000);
+    let first = keeping(&rows, 120);
+    let mut pair = Pair::new(shape, rows).await;
+    pair.step("setup").await;
+    pair.hand_over(first).await;
+    pair.step("the first view applies").await;
+    for turn in 0..30 {
+        pair.each(|rig| rig.prompt());
+        for step in 0..3 {
+            pair.step(&format!("turn {turn} step {step}")).await;
+            pair.each(|rig| rig.reply());
+        }
+        let label = |what: &str| format!("turn {turn}: {what}");
+        match turn {
+            4 => {
+                pair.edit(|rows| {
+                    let newest = rows.len() - 1;
+                    edit_tool_result(rows, newest);
+                });
+                pair.step(&label("the newest tool result edited")).await;
+            }
+            7 => {
+                let rows = pair.kept.host.rows.lock().unwrap().clone();
+                let carrier = step_row(&rows, step_row(&rows, rows.len()));
+                pair.each(|rig| rig.land_send("ride_long", carrier));
+                pair.step(&label("a send rides an earlier result")).await;
+            }
+            10 => {
+                pair.edit(|rows| {
+                    // Back to the end of a step, so no call is left without its result.
+                    let mut from = rows.len() - 5;
+                    while rows[from - 1]["message"]["role"] == "assistant" {
+                        from -= 1;
+                    }
+                    rows.truncate(from);
+                    rows.extend(shape.prompt(from, 98_000_000));
+                });
+                pair.step(&label("a revert that reuses message ids")).await;
+            }
+            13 | 24 => {
+                let kept = keeping(&pair.kept.host.rows.lock().unwrap(), 90);
+                pair.hand_over(kept).await;
+                pair.step(&label("a new view applies")).await;
+            }
+            17 => {
+                pair.each(|rig| {
+                    rig.rewrite(|session| {
+                        session.host_model = Some(crate::management::OpenModel {
+                            provider: "anthropic".into(),
+                            id: "claude-sonnet-5".into(),
+                        })
+                    })
+                });
+                pair.step(&label("another model")).await;
+            }
+            20 => {
+                pair.edit(|rows| {
+                    let back = rows.len() - 40;
+                    edit_tool_result(rows, back);
+                });
+                pair.step(&label("a tool result well back in the window edited"))
+                    .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn opencode2_long_sessions_build_the_requests_built_afresh() {
+    long_sessions_build_the_requests_built_afresh(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_long_sessions_build_the_requests_built_afresh() {
+    long_sessions_build_the_requests_built_afresh(Shape::Pi).await;
+}

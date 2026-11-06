@@ -24,7 +24,7 @@
 //! that read their windows longest ago going first.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cortexkit_role_compaction::part::{Delivered, PartBody};
 use cortexkit_role_compaction::read::{Entry, NoticeOrigin};
@@ -131,6 +131,36 @@ struct Mapped {
     from: u64,
     /// About what keeping it takes ([`approximate_bytes`]).
     bytes: usize,
+    /// The size of each of `entry`'s parts, JSON-encoded, counted the first time a
+    /// request's estimate needs it ([`PartSizes`]).
+    part_bytes: OnceLock<Box<[usize]>>,
+}
+
+/// The size of each part of the entries [`MappedWindows::entries_sized`] answered,
+/// JSON-encoded, as a request's estimate counts them (`crate::neutral::plan`): kept with
+/// each mapped message, so a request counts only the parts of messages mapped since the
+/// one before. One item per entry, in the same order.
+pub struct PartSizes(Vec<Arc<Mapped>>);
+
+impl PartSizes {
+    /// The size of each part of the entry at `index` among the entries answered with
+    /// these sizes, in the entry's order.
+    pub fn of(&self, index: usize) -> &[usize] {
+        let mapped = &self.0[index];
+        mapped.part_bytes.get_or_init(|| {
+            mapped
+                .entry
+                .iter()
+                .flat_map(|entry| &entry.parts)
+                .map(crate::neutral::plan::encoded)
+                .collect()
+        })
+    }
+
+    /// Whether these are sizes for `entries`: one item for each, as answered with them.
+    pub fn cover(&self, entries: &[Entry]) -> bool {
+        self.0.len() == entries.len()
+    }
 }
 
 /// A session's kept window.
@@ -225,6 +255,30 @@ impl MappedWindows {
         inputs: impl Fn(&str, Option<&Entry>) -> InputsRef<'a>,
         map: impl Fn(usize, &Value, u64) -> Result<Option<Entry>, Unreadable>,
     ) -> Result<Vec<Entry>, Unreadable> {
+        self.entries_sized(
+            session_ref,
+            scope,
+            rows,
+            first_ordinal,
+            checkpoint,
+            inputs,
+            map,
+        )
+        .map(|(entries, _)| entries)
+    }
+
+    /// [`Self::entries`], and the size of each of their parts ([`PartSizes`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn entries_sized<'a>(
+        &self,
+        session_ref: &str,
+        scope: &Scope,
+        rows: &[Value],
+        first_ordinal: u64,
+        checkpoint: u64,
+        inputs: impl Fn(&str, Option<&Entry>) -> InputsRef<'a>,
+        map: impl Fn(usize, &Value, u64) -> Result<Option<Entry>, Unreadable>,
+    ) -> Result<(Vec<Entry>, PartSizes), Unreadable> {
         let previous = {
             let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
             kept.windows
@@ -233,6 +287,7 @@ impl MappedWindows {
                 .cloned()
         };
         let mut entries = Vec::with_capacity(rows.len());
+        let mut sizes = Vec::with_capacity(rows.len());
         let mut by_mid = HashMap::with_capacity(rows.len());
         let mut bytes = 0;
         let mut next = checkpoint;
@@ -253,7 +308,8 @@ impl MappedWindows {
                 Some(mapped) if mapped.from == next || numbered(mapped.entry.as_ref()) == 0 => {
                     mapped.clone()
                 }
-                // Kept, but its numbers start elsewhere now: numbered again.
+                // Kept, but its numbers start elsewhere now: numbered again, and its
+                // parts' sizes counted again, since a number is part of its part.
                 Some(mapped) => {
                     let mut entry = mapped.entry.clone();
                     number(next, entry.as_mut());
@@ -263,6 +319,7 @@ impl MappedWindows {
                         entry,
                         from: next,
                         bytes: mapped.bytes,
+                        part_bytes: OnceLock::new(),
                     })
                 }
                 None => {
@@ -278,6 +335,7 @@ impl MappedWindows {
                         from: next,
                         // The row, and an entry of about the same size.
                         bytes: 2 * approximate_bytes(row),
+                        part_bytes: OnceLock::new(),
                     })
                 }
             };
@@ -286,6 +344,7 @@ impl MappedWindows {
                 let mut entry = entry.clone();
                 entry.ordinal = ordinal;
                 entries.push(entry);
+                sizes.push(mapped.clone());
             }
             if let Some(id) = id {
                 bytes += mapped.bytes;
@@ -295,7 +354,7 @@ impl MappedWindows {
             }
         }
         self.keep(session_ref, scope, by_mid, bytes);
-        Ok(entries)
+        Ok((entries, PartSizes(sizes)))
     }
 
     /// Keep `by_mid` as the session's window, within the bounds the module notes give.
