@@ -157,8 +157,10 @@ export function registerPlanTools(pi, { session, onError = () => {}, confirmRetr
   // coerced copy of the arguments.
   function validator() {
     if (schema?.lib) return schema.lib;
-    const reason = typeof schema?.error?.message === "string" ? ` (${schema.error.message.slice(0, 300)})` : "";
-    throw new Error(`Thalamus did not run this tool call: its arguments can't be checked against the tool's schema, because Pi's schema validator (@earendil-works/pi-schema) could not be loaded from the running Pi${reason}.`);
+    const unchecked = "Thalamus did not run this tool call: its arguments can't be checked against the tool's schema";
+    if (!schema) throw new Error(`${unchecked} yet, because Pi's schema validator (@earendil-works/pi-schema) is still loading.`);
+    const reason = typeof schema.error?.message === "string" ? ` (${schema.error.message.slice(0, 300)})` : "";
+    throw new Error(`${unchecked}, because Pi's schema validator (@earendil-works/pi-schema) could not be loaded from the running Pi${reason}.`);
   }
 
   function install(tools) {
