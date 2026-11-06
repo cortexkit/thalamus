@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 const BLOCK_BYTES: usize = 64 << 10;
@@ -30,6 +31,9 @@ pub enum Error {
     Io(io::Error),
     /// The file isn't this session's journal, or a line isn't a Pi entry.
     Invalid(String),
+    /// The caller's serving of an entry ([`Journal::served_after`]) refused it, for this
+    /// reason.
+    Served(String),
 }
 
 impl std::fmt::Display for Error {
@@ -37,6 +41,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Io(error) => write!(f, "Pi journal unreadable: {error}"),
             Self::Invalid(reason) => write!(f, "Pi journal invalid: {reason}"),
+            Self::Served(reason) => f.write_str(reason),
         }
     }
 }
@@ -105,6 +110,12 @@ pub struct Journal {
     /// never changes while the file keeps its identity, so the next read parses only
     /// lines new since; lines before the window are dropped.
     parsed: HashMap<u64, Value>,
+    /// The rows a windowed read of served rows ([`Self::served_after`]) answered, by the
+    /// offset of each entry's line and of its last edit's, with the memory each takes,
+    /// and their sum. Like [`Self::parsed`], a row is taken again only while the file
+    /// keeps its identity and the active path its branch; anything else drops them all.
+    served: HashMap<(u64, Option<u64>), (Arc<Value>, usize)>,
+    served_heap: usize,
 }
 
 impl Journal {
@@ -117,6 +128,8 @@ impl Journal {
             cache: Vec::new(),
             bytes_read: 0,
             parsed: HashMap::new(),
+            served: HashMap::new(),
+            served_heap: 0,
         }
     }
 
@@ -223,6 +236,136 @@ impl Journal {
                 None => None,
             };
             out.push(Found { entry, last_edit });
+        }
+        Ok(Ok(Some(out)))
+    }
+
+    /// The entries after entry `after` on the active path, as [`Self::path_after`] finds
+    /// them, each served by `serve` from the entry and the active path's last edit of it,
+    /// which also answers how much memory the served row takes; `None` when `after` isn't
+    /// on the active path. The rows a windowed read serves are kept and shared with the
+    /// answer, so the next read serves only entries new since, or whose last edit
+    /// changed, and hands the rest back as they are. They are dropped whenever what
+    /// [`Self::parsed`] keeps is (the file was replaced, shortened or rewritten), when the
+    /// active path moves to another branch, and when nothing is read after an entry:
+    /// a whole-path read keeps nothing. `serve`'s refusal is answered as
+    /// [`Error::Served`].
+    pub fn served_after<F>(&mut self, after: Option<&str>, serve: F) -> Result<Served, Error>
+    where
+        F: Fn(Value, Option<&Value>) -> Result<(Value, usize), String>,
+    {
+        let result = match self.serve_after(after, &serve) {
+            Err(Rewritten) => {
+                self.index = Index::default();
+                self.parsed.clear();
+                self.forget_served();
+                self.serve_after(after, &serve)
+                    .map_err(|_| Error::Invalid("journal changed while it was being read".into()))?
+            }
+            Ok(result) => result,
+        };
+        // A read that failed part way kept only some of its rows: none are kept.
+        if result.is_err() {
+            self.forget_served();
+        }
+        result
+    }
+
+    /// How much memory the rows [`Self::served_after`] keeps take, as its `serve` counted
+    /// them.
+    pub fn served_heap(&self) -> usize {
+        self.served_heap
+    }
+
+    /// Drop the rows [`Self::served_after`] keeps: the next read serves every entry again.
+    pub fn forget_served(&mut self) {
+        self.served.clear();
+        self.served_heap = 0;
+    }
+
+    fn serve_after<F>(
+        &mut self,
+        after: Option<&str>,
+        serve: &F,
+    ) -> Result<Result<Served, Error>, Rewritten>
+    where
+        F: Fn(Value, Option<&Value>) -> Result<(Value, usize), String>,
+    {
+        let mut file = match File::open(&self.path) {
+            Ok(file) => file,
+            // As in `read_after`: no file yet is an empty path.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.forget_served();
+                return Ok(Ok(after.is_none().then(Vec::new)));
+            }
+            Err(error) => return Ok(Err(error.into())),
+        };
+        self.cache.clear();
+        if let Err(error) = self.refresh(&mut file) {
+            return Ok(Err(error));
+        }
+        if let Err(error) = self.walk_until(&mut file, after) {
+            return Ok(Err(error));
+        }
+        let start = match after {
+            None => None,
+            Some(after) => match self.index.on_path.get(after) {
+                Some(at) => Some(*at),
+                None => return Ok(Ok(None)),
+            },
+        };
+        let mut path: Vec<(u64, &String)> = self
+            .index
+            .on_path
+            .iter()
+            .filter(|(_, at)| start.is_none_or(|start| **at > start))
+            .map(|(id, at)| (*at, id))
+            .collect();
+        path.sort_unstable();
+        let path: Vec<(u64, String, Option<u64>)> = path
+            .into_iter()
+            .map(|(at, id)| (at, id.clone(), self.index.edits.get(id).copied()))
+            .collect();
+        // The rows this read serves, which replace what was kept: rows before the window
+        // are never served again for it.
+        let mut kept = HashMap::with_capacity(path.len());
+        let mut heap = 0;
+        let mut out = Vec::with_capacity(path.len());
+        for (offset, id, edit) in path {
+            let key = (offset, edit);
+            let (row, size) = match self.served.remove(&key) {
+                Some(served) => served,
+                None => {
+                    let entry = match self.read_entry(&mut file, offset) {
+                        Ok(entry) => entry,
+                        Err(error) => return Ok(Err(error)),
+                    };
+                    if entry["id"].as_str() != Some(id.as_str()) {
+                        return Err(Rewritten);
+                    }
+                    let last_edit = match edit {
+                        Some(at) => match self.read_entry(&mut file, at) {
+                            Ok(edit) => Some(edit),
+                            Err(error) => return Ok(Err(error)),
+                        },
+                        None => None,
+                    };
+                    match serve(entry, last_edit.as_ref()) {
+                        Ok((served, size)) => (Arc::new(served), size),
+                        Err(reason) => return Ok(Err(Error::Served(reason))),
+                    }
+                }
+            };
+            heap += size;
+            out.push(row.clone());
+            kept.insert(key, (row, size));
+        }
+        if start.is_some() {
+            self.served = kept;
+            self.served_heap = heap;
+        } else {
+            // A whole-path read keeps nothing: it would hold the whole journal.
+            self.forget_served();
         }
         Ok(Ok(Some(out)))
     }
@@ -340,6 +483,7 @@ impl Journal {
         if self.index.identity.as_ref() != Some(&identity) || length < self.index.end {
             // A new or shortened file: what was parsed at an offset may not be there now.
             self.parsed.clear();
+            self.forget_served();
             self.index = Index {
                 identity: Some(identity),
                 ..Index::default()
@@ -357,6 +501,8 @@ impl Journal {
                 if fields.kind != "session" {
                     let id = fields.id.clone().unwrap_or_default();
                     if fields.parent_id != self.index.leaf {
+                        // Another branch: its rows are served afresh.
+                        self.forget_served();
                         self.index = Index {
                             identity: self.index.identity.take(),
                             ..Index::default()
@@ -562,6 +708,10 @@ impl Journal {
 }
 
 struct Rewritten;
+
+/// What [`Journal::served_after`] answers: the served rows, or `None` when the entry
+/// they follow isn't on the active path.
+pub type Served = Option<Vec<Arc<Value>>>;
 
 fn parse(line: &[u8]) -> Result<Option<Fields>, Error> {
     if line.iter().all(u8::is_ascii_whitespace) {

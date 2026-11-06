@@ -202,14 +202,17 @@ impl crate::runner::host::Host for ListingHost {
         _key: &str,
         _session: &thalamus_harness::contract::SessionId,
         after: Option<&str>,
-    ) -> Result<Option<Vec<Value>>, thalamus_harness::read_surface::ReadError> {
+    ) -> Result<
+        Option<Vec<crate::runner::store::harness_content::Row>>,
+        thalamus_harness::read_surface::ReadError,
+    > {
         if let Some(error) = self.fail_next_read.lock().unwrap().take() {
             return Err(error);
         }
-        Ok(crate::runner::store::harness_content::rows_after(
-            &self.rows.lock().unwrap(),
-            after,
-        ))
+        Ok(
+            crate::runner::store::harness_content::rows_after(&self.rows.lock().unwrap(), after)
+                .map(|rows| rows.into_iter().map(std::sync::Arc::new).collect()),
+        )
     }
     async fn model_limits(
         &self,

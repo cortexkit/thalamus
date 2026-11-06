@@ -17,6 +17,7 @@ use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::view::{View, ViewRefusal};
 use serde::Serialize;
 
+use super::session::mapped::PartSizes;
 use super::views::WindowBase;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -71,6 +72,17 @@ impl HostPlan {
 /// than the plan covers, at four bytes a token. A view that no longer fits is left out,
 /// as the step leaves it out. `window` says how `entries` were read ([`host_plan`]).
 pub fn rendered_tokens(entries: &[Entry], view: Option<&View>, window: Option<&WindowBase>) -> u64 {
+    rendered_tokens_sized(entries, view, window, None)
+}
+
+/// [`rendered_tokens`], counting each part's size from `sizes` when they are given for
+/// `entries` ([`plan_tokens_sized`]).
+pub fn rendered_tokens_sized(
+    entries: &[Entry],
+    view: Option<&View>,
+    window: Option<&WindowBase>,
+    sizes: Option<&PartSizes>,
+) -> u64 {
     // The plan version only decides which rides render, and the estimate counts each
     // kept part whole, rides included, so any version gives the same estimate.
     let version = cortexkit_compaction_view::PLAN_VERSION;
@@ -79,15 +91,30 @@ pub fn rendered_tokens(entries: &[Entry], view: Option<&View>, window: Option<&W
     else {
         return 0;
     };
-    plan_tokens(entries, &plan)
+    plan_tokens_sized(entries, &plan, sizes)
 }
 
 /// [`rendered_tokens`] of a request rendered from `plan`, a plan over `entries` under
 /// any plan version.
 pub fn plan_tokens(entries: &[Entry], plan: &HostPlan) -> u64 {
-    let by_mid: BTreeMap<&str, &Entry> = entries
+    plan_tokens_sized(entries, plan, None)
+}
+
+/// [`plan_tokens`], taking each part's encoded size from `sizes`, the sizes kept with
+/// `entries` when they were mapped, rather than encoding every part again: the same
+/// count, at a cost that follows the messages mapped since the last request. Sizes that
+/// aren't for `entries` are not used.
+pub fn plan_tokens_sized(entries: &[Entry], plan: &HostPlan, sizes: Option<&PartSizes>) -> u64 {
+    let sizes = sizes.filter(|sizes| sizes.cover(entries));
+    // Each part's size: the entry's index among `entries` and the part's among its parts.
+    let part = |index: usize, at: usize| match sizes {
+        Some(sizes) => sizes.of(index)[at],
+        None => encoded(&entries[index].parts[at]),
+    };
+    let by_mid: BTreeMap<&str, usize> = entries
         .iter()
-        .map(|entry| (entry.mid.as_str(), entry))
+        .enumerate()
+        .map(|(index, entry)| (entry.mid.as_str(), index))
         .collect();
     let mut bytes = 0usize;
     for item in &plan.items {
@@ -97,14 +124,15 @@ pub fn plan_tokens(entries: &[Entry], plan: &HostPlan) -> u64 {
                 bytes += images.iter().map(encoded).sum::<usize>();
             }
             PlanItem::Entry { mid, parts, .. } => {
-                let Some(entry) = by_mid.get(mid.as_str()) else {
+                let Some(&index) = by_mid.get(mid.as_str()) else {
                     continue;
                 };
-                bytes += entry
+                bytes += entries[index]
                     .parts
                     .iter()
-                    .filter(|part| parts.iter().any(|kept| kept.id == part.id))
-                    .map(encoded)
+                    .enumerate()
+                    .filter(|(_, part)| parts.iter().any(|kept| kept.id == part.id))
+                    .map(|(at, _)| part(index, at))
                     .sum::<usize>();
             }
         }
@@ -113,24 +141,32 @@ pub fn plan_tokens(entries: &[Entry], plan: &HostPlan) -> u64 {
         .through
         .as_deref()
         .and_then(|through| by_mid.get(through))
-        .map(|entry| entry.ordinal);
+        .map(|&index| entries[index].ordinal);
     bytes += entries
         .iter()
-        .filter(|entry| covered.is_none_or(|through| entry.ordinal > through))
-        .filter(|entry| {
+        .enumerate()
+        .filter(|(_, entry)| covered.is_none_or(|through| entry.ordinal > through))
+        .filter(|(_, entry)| {
             !plan
                 .items
                 .iter()
                 .any(|item| matches!(item, PlanItem::Entry { mid, .. } if *mid == entry.mid))
         })
-        .map(|entry| encoded(&entry.parts))
+        // A JSON array of the parts: its brackets, each part, and a comma between two.
+        .map(|(index, entry)| match sizes {
+            Some(_) => {
+                let count = entry.parts.len();
+                2 + count.saturating_sub(1) + (0..count).map(|at| part(index, at)).sum::<usize>()
+            }
+            None => encoded(&entry.parts),
+        })
         .sum::<usize>();
     u64::try_from(bytes / 4).unwrap_or(u64::MAX)
 }
 
 /// A value's size, JSON-encoded, in bytes: counted as it is written, without keeping the
 /// encoding.
-fn encoded<T: Serialize + ?Sized>(value: &T) -> usize {
+pub(crate) fn encoded<T: Serialize + ?Sized>(value: &T) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

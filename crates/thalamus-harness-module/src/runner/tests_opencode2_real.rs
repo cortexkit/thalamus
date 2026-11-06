@@ -5151,14 +5151,17 @@ async fn opencode2_turn_cost_by_turns_taken() {
 }
 
 /// Where two transcripts differ, briefly: their lengths and the first message that differs.
-fn first_difference(a: &[Value], b: &[Value]) -> String {
+fn first_difference(
+    a: &[crate::runner::store::harness_content::Row],
+    b: &[crate::runner::store::harness_content::Row],
+) -> String {
     let at = a.iter().zip(b).position(|(a, b)| a != b);
     format!(
         "{} vs {} messages, first differing at {at:?}: {} vs {}",
         a.len(),
         b.len(),
-        at.map_or(Value::Null, |at| a[at].clone()),
-        at.map_or(Value::Null, |at| b[at].clone())
+        at.map_or(Value::Null, |at| Value::clone(&a[at])),
+        at.map_or(Value::Null, |at| Value::clone(&b[at]))
     )
 }
 
@@ -5336,6 +5339,176 @@ async fn real_opencode2_kept_windows_are_the_windows_the_server_lists() {
         quiet.iter().all(|requests| *requests == 0),
         "reads of a kept window asked the server: {quiet:?}"
     );
+    rig.running.shutdown().await;
+}
+
+/// Append `extra` to every text part in `value`, so a copied message carries a coding
+/// session's amount of text rather than a probe's few words.
+fn lengthen_texts(value: &mut Value, extra: &str) {
+    match value {
+        Value::Object(fields) => {
+            if fields.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(Value::String(text)) = fields.get_mut("text") {
+                    text.push_str(extra);
+                }
+            }
+            fields
+                .values_mut()
+                .for_each(|field| lengthen_texts(field, extra));
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| lengthen_texts(item, extra)),
+        _ => {}
+    }
+}
+
+/// The fields of every `step answer` line the module logs, kept by [`StepAnswers`].
+static STEP_ANSWERS: std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A tracing subscriber that keeps the fields of the module's `step answer` lines, which
+/// an OpenCode 2 head logs on whichever thread serves the plugin's step, in
+/// [`STEP_ANSWERS`], and drops every other event.
+struct StepAnswers;
+
+impl tracing::Subscriber for StepAnswers {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "step_render"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Visit(std::collections::BTreeMap<String, String>);
+        impl tracing::field::Visit for Visit {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+        }
+        let mut fields = Visit(Default::default());
+        event.record(&mut fields);
+        if fields.0.get("message").map(String::as_str) == Some("step answer") {
+            STEP_ANSWERS.lock().unwrap().push(fields.0);
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// What each model request's step answer costs on an OpenCode 2 head, by the size of
+/// its window. Three heads hold the same 1,400-message history, each prompt and reply
+/// carrying about 3 KB of text; each is adopted under a compaction provider whose view
+/// keeps the newest 100, 500 or 1,000 messages. Every turn adds a prompt and a reply, and
+/// goes through the runner's `session.send` and the plugin's step route as in production;
+/// a new view cuts back to the same size every `COST_EVERY` turns. Each step's time is
+/// read from the `step answer` line the module logs for it (the whole answer, and its
+/// compaction part), and each turn's requests to the server from the reads of the
+/// window, with the module's CPU for the whole turn. `THALAMUS_COST_TURNS` measured turns
+/// per size (100 by default) after 3 warm-up turns; `THALAMUS_COST_WINDOWS`
+/// (comma-separated) measures only those window sizes. Prints the median and 95th
+/// percentile of each. Run it alone (`--exact`): it takes the process's tracing
+/// subscriber, so the module's other log lines don't print.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement: OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN, release mode, --nocapture"]
+async fn opencode2_step_compaction_cost_by_window_size() {
+    const SIZE: usize = 1_400;
+    const WARM_UP: usize = 3;
+    tracing::subscriber::set_global_default(StepAnswers)
+        .expect("another tracing subscriber is installed: run this measurement alone");
+    let turns: usize = std::env::var("THALAMUS_COST_TURNS")
+        .ok()
+        .and_then(|turns| turns.parse().ok())
+        .unwrap_or(100);
+    let windows: Vec<usize> = std::env::var("THALAMUS_COST_WINDOWS")
+        .map(|sizes| {
+            sizes
+                .split(',')
+                .map(|size| size.trim().parse().unwrap())
+                .collect()
+        })
+        .unwrap_or_else(|_| vec![100, 500, 1_000]);
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("opencode2-step-phases", Some(mc.clone())).await;
+    let (mut prompt, mut reply) = cost_shapes(&rig).await;
+    let prose: String = (0..3_000)
+        .map(|n| ["alpha ", "beta ", "gamma ", "delta "][n % 4])
+        .collect::<String>()[..3_000]
+        .to_owned();
+    lengthen_texts(&mut prompt, &format!(" {prose}"));
+    lengthen_texts(&mut reply, &format!(" {prose}"));
+    let id = |window: usize| format!("ses_cstwin{window:04}");
+    for window in &windows {
+        seed_cost_history(&rig, &id(*window), &prompt, &reply, SIZE);
+    }
+    let mut rig = rig;
+    rig.restart().await;
+    // A restart opens a new runner, which takes the scripted provider again.
+    super::test_providers::attach_to_runner(&rig.runner, &rig.store, &mc);
+    for window in windows {
+        let (mut head, _) = CostHead::start(&rig, &id(window), SIZE).await;
+        let native = native_of(&rig, &head.binding);
+        // The requests reads of the window made to the server, and the messages they took.
+        let reads = || {
+            crate::opencode2::WINDOW_READS
+                .lock()
+                .unwrap()
+                .get(&native)
+                .copied()
+                .unwrap_or_default()
+        };
+        head.hand_over_keeping(&rig, window).await;
+        for _ in 0..=WARM_UP {
+            head.turn(&rig).await;
+        }
+        STEP_ANSWERS.lock().unwrap().clear();
+        let mut measured: [Vec<u64>; 5] = Default::default();
+        for n in 0..turns {
+            if n > 0 && n % COST_EVERY == 0 {
+                head.hand_over_keeping(&rig, window).await;
+            }
+            let before = reads();
+            let (cpu, _) = head.turn(&rig).await;
+            let after = reads();
+            let answers = std::mem::take(&mut *STEP_ANSWERS.lock().unwrap());
+            assert_eq!(answers.len(), 1, "one model request per turn: {answers:?}");
+            let ms = |field: &str| answers[0][field].parse::<u64>().unwrap();
+            for (list, value) in measured.iter_mut().zip([
+                ms("elapsed_ms"),
+                ms("compaction_ms"),
+                (after.0 - before.0) as u64,
+                (after.1 - before.1) as u64,
+                cpu,
+            ]) {
+                list.push(value);
+            }
+        }
+        let label = format!("opencode2 step cost: window={window} turns={turns}");
+        for (name, values) in [
+            "step answer elapsed_ms",
+            "step answer compaction_ms",
+            "window read requests per turn",
+            "window read messages per turn",
+            "module cpu_us per turn",
+        ]
+        .iter()
+        .zip(&measured)
+        {
+            let (median, p95) = median_p95(values);
+            eprintln!(
+                "{label} {name}: median={median} p95={p95} total={}",
+                values.iter().sum::<u64>()
+            );
+        }
+    }
     rig.running.shutdown().await;
 }
 

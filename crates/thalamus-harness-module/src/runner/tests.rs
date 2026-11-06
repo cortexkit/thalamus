@@ -1200,6 +1200,63 @@ async fn a_queued_send_waits_for_the_turn_and_can_be_retracted_before_it_starts(
     assert_eq!(status["state"], "completed");
 }
 
+/// When a turn ends and the send queued behind it starts the next run in the same pass,
+/// the event log ends the first run before it delivers the send or starts the next run.
+/// A subscriber that follows one busy flag must end up busy with the new run.
+#[tokio::test]
+async fn a_run_ends_in_the_event_log_before_the_queued_send_starts_the_next() {
+    let f = fixture();
+    let first = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let queued = f
+        .call(&owner(), "session.send", send("then", "b"))
+        .await
+        .unwrap();
+    assert_eq!(queued["state"], "pending");
+    f.host.answer(&f.host.only(), "first done", None);
+    let next = f
+        .call(&owner(), "session.send", send("then", "b"))
+        .await
+        .unwrap();
+    assert_eq!(next["state"], "active", "{next}");
+    let key = owner().session_ref().unwrap();
+    let log: Vec<Value> = f
+        .runner
+        .store
+        .events_after(&key, None, 1000)
+        .unwrap()
+        .into_iter()
+        .map(|(_, event)| event)
+        .filter(|event| {
+            matches!(
+                event["event"].as_str(),
+                Some("run_started" | "run_ended" | "delivered")
+            )
+        })
+        .collect();
+    let at = |kind: &str, run: &Value| {
+        log.iter()
+            .position(|event| {
+                event["event"] == kind && (event["run_id"] == *run || event["ref"] == *run)
+            })
+            .unwrap_or_else(|| panic!("no {kind} for {run}: {log:?}"))
+    };
+    let ended = at("run_ended", &first["run_id"]);
+    assert!(ended < at("delivered", &next["run_id"]), "{log:?}");
+    assert!(ended < at("run_started", &next["run_id"]), "{log:?}");
+    let mut busy = false;
+    for event in &log {
+        match event["event"].as_str() {
+            Some("run_started") => busy = true,
+            Some("run_ended") => busy = false,
+            _ => {}
+        }
+    }
+    assert!(busy, "a one-flag follower ends idle: {log:?}");
+}
+
 #[tokio::test]
 async fn interrupt_cancels_the_running_turn_and_starts_the_new_message() {
     let f = fixture();

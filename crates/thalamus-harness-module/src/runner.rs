@@ -903,7 +903,7 @@ impl Binding {
     }
     /// The caller's daemon-attested module identity. A `direct` or unverified caller
     /// has none and can never be a session's owner.
-    fn attested(&self) -> Option<&Principal> {
+    pub(crate) fn attested(&self) -> Option<&Principal> {
         self.principal
             .as_ref()
             .filter(|p| matches!(p, Principal::Reserved { .. }))

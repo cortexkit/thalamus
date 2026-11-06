@@ -52,6 +52,36 @@ fn attached(id: &str, send_id: &str) -> Value {
     params["content"] = json!([{"type":"upload","upload_id":id}]);
     params
 }
+/// A send whose delivery list (`delivery: ["steer", ...]`) puts `steer` first, sent
+/// while a run is going, joins that run under a new delivery id. The host reads the send's files by that delivery, so its
+/// uploads must be found under it, or a photo sent mid-turn is posted as an empty message.
+#[tokio::test]
+async fn an_ordered_send_that_joins_the_running_run_keeps_its_uploads() {
+    let f = fixture();
+    admit(&f, &owner()).await;
+    let bytes = b"photo bytes";
+    let id = upload(&f, bytes).await;
+    let params = json!({"send_id":"photo", "prompt":"look at this", "delivery":["steer", "idle_start"],
+        "content":[{"type":"upload","upload_id":id}]});
+    f.call(&owner(), "session.send", params).await.unwrap();
+    f.runner.observe(&owner().session_ref().unwrap()).await;
+    let delivery: String = f
+        .store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT json_extract(record,'$.delivery_id') FROM harness_runner_send WHERE send_id LIKE '%\"photo\"%'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert!(delivery.ends_with(":join"), "{delivery}");
+    assert_eq!(
+        f.runner.delivery_uploads(&delivery).unwrap(),
+        vec![("image/png".to_owned(), bytes.to_vec())]
+    );
+}
+
 /// Rows in the upload, upload-send, upload-chunk, upload-digest and media-index tables.
 fn upload_rows(f: &Fixture) -> u64 {
     f.store.with_conn(|c|c.query_row("SELECT (SELECT count(*) FROM harness_runner_upload) + (SELECT count(*) FROM harness_runner_upload_send) + (SELECT count(*) FROM harness_runner_upload_chunk) + (SELECT count(*) FROM harness_runner_upload_digest) + (SELECT count(*) FROM harness_runner_media)", [], |r|r.get(0))).unwrap()
@@ -512,9 +542,11 @@ fn uploads_interleaved_tool_media_renders_in_stored_order() {
 /// a base64 `data:` URL. A default read serves each as the exact marker: the attached
 /// file as a text item in its place, the tool result as the one text block a text-only
 /// result is stored as, its texts and markers joined in order. The full digest is never
-/// served.
+/// served, and the served row has exactly the stored row's members: a user row has no
+/// `content` and an assistant row no `files`, and neither gains one.
 #[test]
 fn an_opencode2_default_read_serves_markers_for_attached_and_tool_result_media() {
+    let members = |row: &Value| row.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     let bytes = b"abc";
     let data = STANDARD.encode(bytes);
     let marker = "[media not shown: kind=image mime=image/png bytes=3 sha256=ba7816bf8f01 reason=not_requested]";
@@ -523,6 +555,7 @@ fn an_opencode2_default_read_serves_markers_for_attached_and_tool_result_media()
     let rendered = super::super::attachments::inline(&user, crate::opencode2::HARNESS).unwrap();
     assert_eq!(rendered["files"], json!([{"type":"text","text":marker}]));
     assert_eq!(rendered["text"], "Look.");
+    assert_eq!(members(&rendered), members(&user));
     let tool = json!({"id":"msg_a","type":"assistant","time":{"created":2},"content":[
         {"type":"text","text":"looking"},
         {"type":"tool","id":"call_1","name":"shot","state":{"status":"completed","input":{},"content":[
@@ -536,6 +569,7 @@ fn an_opencode2_default_read_serves_markers_for_attached_and_tool_result_media()
     );
     assert_eq!(rendered["content"][0], tool["content"][0]);
     assert_eq!(rendered["content"][1]["id"], "call_1");
+    assert_eq!(members(&rendered), members(&tool));
     let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(bytes);
     assert!(!rendered.to_string().contains(&sha256));
     // A text-only result is served as stored.

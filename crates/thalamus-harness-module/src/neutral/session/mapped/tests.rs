@@ -61,6 +61,11 @@ fn afresh(rows: &[Value], known: &Known) -> Vec<Entry> {
     entries
 }
 
+/// `rows` as the shared rows a host hands out.
+fn shared(rows: &[Value]) -> Vec<crate::runner::store::harness_content::Row> {
+    rows.iter().cloned().map(std::sync::Arc::new).collect()
+}
+
 /// The window's entries through `kept`, and how many rows were mapped.
 fn through(
     kept: &MappedWindows,
@@ -73,7 +78,7 @@ fn through(
         .entries(
             "s1",
             scope,
-            rows,
+            &shared(rows),
             8,
             20,
             |mid, entry| opencode2::inputs(mid, entry, known),
@@ -155,6 +160,48 @@ fn entries_whose_numbers_start_elsewhere_now_are_numbered_again() {
     assert_eq!(mapped, 1, "only the changed message is mapped again");
 }
 
+/// The part sizes answered with a window's entries are each part's JSON size, as the
+/// request's estimate would count it, also for a kept entry whose numbers moved: its
+/// numbers are part of its parts, and here one goes from two digits to one.
+#[test]
+fn part_sizes_are_the_sizes_of_the_parts_as_numbered_now() {
+    let kept = MappedWindows::default();
+    let known = Known::default();
+    let mut rows = rows();
+    // Numbered from 7, the second user message's part is 10.
+    let read = |rows: &[Value]| {
+        let (entries, sizes) = kept
+            .entries_sized(
+                "s1",
+                &scope(),
+                &shared(rows),
+                8,
+                6,
+                |mid, entry| opencode2::inputs(mid, entry, &known),
+                |index, row, ordinal| opencode2::entry(index, row, ordinal, &known),
+            )
+            .unwrap();
+        assert!(sizes.cover(&entries));
+        for (index, entry) in entries.iter().enumerate() {
+            let counted: Vec<usize> = entry
+                .parts
+                .iter()
+                .map(crate::neutral::plan::encoded)
+                .collect();
+            assert_eq!(sizes.of(index), counted.as_slice(), "{}", entry.mid);
+        }
+        entries
+    };
+    let first = read(&rows);
+    assert_eq!(first[2].mid, "m4");
+    assert_eq!(first[2].parts[0].tag, Some(10));
+    // The first step loses a part: the user message after it is numbered 9 now, and is
+    // taken from what was kept.
+    rows[1]["content"].as_array_mut().unwrap().remove(0);
+    let second = read(&rows);
+    assert_eq!(second[2].parts[0].tag, Some(9));
+}
+
 #[test]
 fn a_window_read_another_way_reuses_nothing() {
     let kept = MappedWindows::default();
@@ -201,7 +248,7 @@ fn kept_windows_stay_within_their_bounds() {
         kept.entries(
             session,
             &scope(),
-            &rows,
+            &shared(&rows),
             8,
             20,
             |mid, entry| opencode2::inputs(mid, entry, &known),
@@ -249,7 +296,7 @@ fn a_pi_call_is_mapped_again_when_its_result_arrives() {
             .entries(
                 "s1",
                 &scope(),
-                rows,
+                &shared(rows),
                 8,
                 20,
                 |mid, entry| pi::inputs(mid, entry, &known, &results),
