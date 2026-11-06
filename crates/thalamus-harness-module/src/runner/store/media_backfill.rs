@@ -29,8 +29,8 @@
 //!    never sees a message's description change within one history version
 //!    ([`Tx::finish_media_backfill`]). A session with nothing staged keeps its version.
 //!
-//! Builds from before this pass don't know its namespace and leave its tables alone; the
-//! records it rewrites have the shape every build reads.
+//! Builds from before this pass don't know its tables and leave them alone; the records
+//! it rewrites have the shape every build reads.
 use super::*;
 use crate::runner::media::MediaPart;
 
