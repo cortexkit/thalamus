@@ -908,6 +908,11 @@ impl Runner {
         let codec = store::entry_codec::for_session(session)?;
         let now = self.now();
         let settled = self.store.write(session_ref, |tx| {
+            // Read again under the write, so a turn recorded since the read above is kept.
+            let deferred = tx.transport()?.1[DEFERRED_TURNS]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             // One transaction holds the receipts still and reads them all: a delivery that
             // isn't awaiting its binding here has its entry named below, if it has one.
             let awaiting = tx.delivery_awaiting_binding()?;
