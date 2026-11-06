@@ -211,9 +211,9 @@ impl Rig {
 
     async fn call(&self, binding: &super::Binding, method: &str, params: Value) -> Value {
         let body = json!({"method": method, "params": params}).to_string();
-        let text = self
-            .runner
-            .dispatch(binding, body.as_bytes())
+        // Boxed: a send's dispatch is a deep future, and a test that waits on it beside
+        // other work (`sampling`) would otherwise hold it on the test thread's stack.
+        let text = Box::pin(self.runner.dispatch(binding, body.as_bytes()))
             .await
             .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
         serde_json::from_str(&text).unwrap()
@@ -1246,6 +1246,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "output_refs",
         "notices",
         "message_marks",
+        "history_intake",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
@@ -4771,11 +4772,13 @@ async fn sampling<T>(
 /// it with `harness.host_start` and adopts it at once. Adopt answers within a few seconds
 /// while the runner is still taking the history in, instead of after the whole intake,
 /// and the history then arrives whole and in the server's order, numbered from 1. The
-/// operation after adopt (`session.head` here; a send waits the same way) still waits for
-/// the intake and sees the whole history. Each size prints how long host start, adopt, that next
-/// operation and the whole intake took, and how much of the history the runner held when
-/// adopt answered. `THALAMUS_ADOPT_SIZES` (comma-separated) picks the sizes, 1,000 and
-/// 60,000 messages by default.
+/// calls core makes next answer within a few seconds too: `session.head`, which says the
+/// intake is still running while it is, and a `session.send`, accepted at once, whose run
+/// starts once the whole history is in, so its prompt is stored after it, and completes.
+/// Each size prints how long host start, adopt, the head, the send and the whole intake
+/// took, and how much of the history the runner held when adopt answered.
+/// `THALAMUS_ADOPT_SIZES` (comma-separated) picks the sizes, 1,000 and 60,000 messages by
+/// default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_adopt_answers_while_a_long_history_is_taken_in() {
@@ -4813,6 +4816,8 @@ async fn real_opencode2_adopt_answers_while_a_long_history_is_taken_in() {
         // `session.read`: an operation first brings the host's changes in, so a read would
         // wait for the intake it measures.
         let holding = || rig.runner.stored_mids(&reference).unwrap();
+        // The model requests made before adopt: laying down the seed, not this head's.
+        let model_calls_before = rig.captures().len();
         let adopt_at = std::time::Instant::now();
         // When the runner first held the whole history, sampled while the calls run too.
         let mut whole_at = None;
@@ -4829,8 +4834,8 @@ async fn real_opencode2_adopt_answers_while_a_long_history_is_taken_in() {
         .await;
         let adopt = adopt_at.elapsed();
         let held_at_adopt = holding().len();
-        // An operation after adopt still waits for the host's report, so it reads the
-        // whole history.
+        // The calls core makes after adopt answer while the intake still runs: the head,
+        // which says so, and a send, accepted at once.
         let head_at = std::time::Instant::now();
         let head = sampling(
             rig.call(&binding, "session.head", json!({})),
@@ -4840,6 +4845,32 @@ async fn real_opencode2_adopt_answers_while_a_long_history_is_taken_in() {
         )
         .await;
         let head_wait = head_at.elapsed();
+        let held_at_head = holding().len();
+        let head_intake =
+            serde_json::from_value::<cortexkit_role_llm_runner::read::HeadMeta>(head.clone())
+                .unwrap_or_else(|error| panic!("not a head ({error}): {head}"))
+                .history_intake;
+        let send_at = std::time::Instant::now();
+        let sent = sampling(
+            rig.call(
+                &binding,
+                "session.send",
+                json!({"send_id": "after-move", "prompt": "After the move."}),
+            ),
+            || holding().len() >= size,
+            adopt_at,
+            &mut whole_at,
+        )
+        .await;
+        let send_wait = send_at.elapsed();
+        let held_at_send = holding().len();
+        let model_calls_at_send = rig.captures().len();
+        eprintln!(
+            "opencode2 adopt: messages={size} adopt_ms={} held_at_adopt={held_at_adopt} head_ms={} held_at_head={held_at_head} send_ms={} held_at_send={held_at_send}; the intake goes on",
+            adopt.as_millis(),
+            head_wait.as_millis(),
+            send_wait.as_millis()
+        );
         let deadline = adopt_at + std::time::Duration::from_secs(1_800);
         let held = loop {
             let held = holding();
@@ -4854,18 +4885,37 @@ async fn real_opencode2_adopt_answers_while_a_long_history_is_taken_in() {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         };
         let intake = whole_at.unwrap_or_else(|| adopt_at.elapsed());
+        // The send's run starts once the intake has ended, and completes.
+        let run_id = loop {
+            let status = rig
+                .call(&binding, "send.status", json!({"send_id": "after-move"}))
+                .await;
+            if !status["run_id"].is_null() {
+                break status["run_id"].clone();
+            }
+            assert_eq!(status["state"], "pending", "{status}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the send's run never started: {status}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        };
+        let run = settle(&rig.runner, &binding, &run_id, 300).await;
+        let turn = adopt_at.elapsed();
         eprintln!(
-            "opencode2 adopt: messages={size} host_start_ms={} adopt_ms={} held_at_adopt={held_at_adopt} adopt_last_ordinal={} next_read_ms={} intake_ms={}",
+            "opencode2 adopt: messages={size} host_start_ms={} adopt_ms={} held_at_adopt={held_at_adopt} adopt_last_ordinal={} head_ms={head_ms} head_intake={} head_last_ordinal={} send_ms={send_ms} send_state={} intake_ms={} turn_done_ms={}",
             host_start.as_millis(),
             adopt.as_millis(),
             adopted.get("last_ordinal").unwrap_or(&Value::Null),
-            head_wait.as_millis(),
-            intake.as_millis()
+            head_intake.as_deref().unwrap_or("absent"),
+            head.get("last_ordinal").unwrap_or(&Value::Null),
+            sent["state"],
+            intake.as_millis(),
+            turn.as_millis(),
+            head_ms = head_wait.as_millis(),
+            send_ms = send_wait.as_millis(),
         );
-        assert!(
-            head["last_ordinal"].as_u64() >= Some(size as u64),
-            "a read after adopt went ahead of the history: {head}"
-        );
+        assert_eq!(run["state"], "completed", "{run}");
         assert_eq!(
             adopted["applied_plan_digest"], started["applied_plan_digest"],
             "{adopted}"
@@ -4878,16 +4928,53 @@ async fn real_opencode2_adopt_answers_while_a_long_history_is_taken_in() {
             adopt < ADOPT_BOUND,
             "adopt took {adopt:?} at {size} messages"
         );
+        assert!(
+            head_wait < ADOPT_BOUND,
+            "the head after adopt took {head_wait:?} at {size} messages"
+        );
+        assert!(
+            send_wait < ADOPT_BOUND,
+            "the send after adopt took {send_wait:?} at {size} messages"
+        );
         // Adopt names the newest entry committed when it answered, never one beyond.
         let named = adopted["last_ordinal"].as_u64().unwrap_or(0) as usize;
         assert!(
             named <= held_at_adopt,
             "{adopted} with {held_at_adopt} held"
         );
+        // A head that says the intake runs names part of the history; one that doesn't
+        // names all of it.
+        let head_names = head["last_ordinal"].as_u64().unwrap_or(0) as usize;
+        if head_intake.is_some() {
+            assert_eq!(head_intake.as_deref(), Some("running"), "{head}");
+            assert!(
+                head_names <= held_at_head,
+                "{head} with {held_at_head} held"
+            );
+        } else {
+            assert!(
+                head_names >= size,
+                "the head named part of the history: {head}"
+            );
+        }
         if size >= 10_000 {
             assert!(
                 held_at_adopt < size,
                 "the whole history was in when adopt answered: the intake didn't outlast it"
+            );
+            assert!(
+                head_intake.is_some(),
+                "the head after adopt doesn't say the intake runs: {head}"
+            );
+            assert!(
+                held_at_send < size,
+                "the intake ended before the send answered"
+            );
+            // Accepted, its run waiting for the intake's end: no model call yet.
+            assert_eq!(sent["state"], "pending", "{sent}");
+            assert_eq!(
+                model_calls_at_send, model_calls_before,
+                "the model was called during the intake"
             );
         }
         // The history arrives whole, in the server's order, numbered from 1: what a
@@ -4921,7 +5008,22 @@ async fn real_opencode2_adopt_answers_while_a_long_history_is_taken_in() {
         let rows = newest["messages"].as_array().unwrap();
         assert_eq!(rows[0]["ordinal"], json!(size), "{newest}");
         assert_eq!(rows[0]["mid"], json!(held[size - 1]), "{newest}");
-        // A repeat replays the first answer; a new adoption names the whole history.
+        // The send's prompt is stored after the whole history.
+        let after = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": size + 1, "limit": 20}),
+            )
+            .await;
+        let prompt = after["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["message"].to_string().contains("After the move."))
+            .unwrap_or_else(|| panic!("the send's prompt isn't after the history: {after}"));
+        assert!(prompt["ordinal"].as_u64() > Some(size as u64), "{prompt}");
+        // A repeat replays the first answer; a new adoption names the whole transcript.
         let replay = rig
             .call(
                 &binding,
@@ -4937,7 +5039,7 @@ async fn real_opencode2_adopt_answers_while_a_long_history_is_taken_in() {
                 json!({"send_id": "adopt-again", "plan": head_plan}),
             )
             .await;
-        assert_eq!(again["last_ordinal"], json!(held.len()), "{again}");
+        assert_eq!(again["last_ordinal"], json!(holding().len()), "{again}");
         rig.running.shutdown().await;
     }
 }
