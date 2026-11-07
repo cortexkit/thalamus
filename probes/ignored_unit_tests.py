@@ -237,6 +237,13 @@ LOCAL_HOST_BINARY = {
     # back by a plan-named reader.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_head_starts_idle_and_takes_its_first_message_from_a_plan_sender",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_head_refuses_another_plan_as_plan_drift",
+    # The same rig with the module's gateway between Claude Code and an in-process stand-in
+    # model, a stand-in vault and a stand-in router, as a module start wires them: a run's
+    # first model request goes out on the account routing chose for that run, and a turn
+    # ending on the provider's refusal carries the runner contract's class for it, a rate
+    # limit reaching routing for the account it chose.
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_first_request_goes_out_on_the_account_routing_chose",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",

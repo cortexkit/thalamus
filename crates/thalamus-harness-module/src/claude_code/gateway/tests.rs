@@ -93,6 +93,10 @@ struct Sessions {
     admissions: Mutex<VecDeque<Admission>>,
     calls: Mutex<Vec<(String, Value)>>,
     outcomes: Mutex<Vec<(String, ResponseOutcome)>>,
+    /// Every typed rate-limit report, with its session and sequence.
+    limits: Mutex<Vec<(String, u64, RateLimited)>>,
+    /// Every provider answer the gateway passed on: session, status and wait.
+    answered: Mutex<Vec<(String, u16, Option<f64>)>>,
 }
 
 impl Sessions {
@@ -158,11 +162,25 @@ impl GatewaySessions for Sessions {
             .unwrap()
             .push((session_ref.to_owned(), outcome.clone()));
     }
+
+    async fn rate_limited(&self, session_ref: &str, sequence: u64, limit: RateLimited) {
+        self.limits
+            .lock()
+            .unwrap()
+            .push((session_ref.to_owned(), sequence, limit));
+    }
+
+    fn provider_answered(&self, session_ref: &str, status: u16, retry_after_secs: Option<f64>) {
+        self.answered
+            .lock()
+            .unwrap()
+            .push((session_ref.to_owned(), status, retry_after_secs));
+    }
 }
 
 /// A vault holding one API key and two subscriptions. Each credential's reads return
 /// the tokens queued for it in turn, then the last one again.
-struct FakeVault {
+pub(crate) struct FakeVault {
     rows: Vec<ListedCredential>,
     tokens: Mutex<HashMap<String, VecDeque<(String, u64)>>>,
     reads: Mutex<Vec<String>>,
@@ -191,11 +209,11 @@ fn row(id: &str, account: &str, subscription: bool) -> ListedCredential {
 }
 
 const API_KEY: &str = "a-key:anthropic:paid";
-const ONE: &str = "oauth:anthropic:one";
-const TWO: &str = "oauth:anthropic:two";
+pub(crate) const ONE: &str = "oauth:anthropic:one";
+pub(crate) const TWO: &str = "oauth:anthropic:two";
 
 impl FakeVault {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let tokens = [
             (API_KEY, "sk-ant-api-paid"),
             (ONE, "token-one"),
@@ -291,16 +309,16 @@ impl CredentialResolver for FakeVault {
     }
 }
 
-struct Received {
-    path: String,
-    headers: HeaderMap,
-    body: Vec<u8>,
+pub(crate) struct Received {
+    pub(crate) path: String,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Vec<u8>,
 }
 
-struct Reply {
-    status: u16,
-    headers: Vec<(&'static str, String)>,
-    body: Vec<u8>,
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(&'static str, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 /// The stream the stand-in provider answers with unless told otherwise: text, then
@@ -350,13 +368,13 @@ fn default_reply() -> Reply {
 }
 
 /// A stand-in for Anthropic's API: records each request and answers from a queue.
-struct Provider {
-    authority: String,
-    received: Arc<Mutex<Vec<Received>>>,
-    replies: Arc<Mutex<VecDeque<Reply>>>,
+pub(crate) struct Provider {
+    pub(crate) authority: String,
+    pub(crate) received: Arc<Mutex<Vec<Received>>>,
+    pub(crate) replies: Arc<Mutex<VecDeque<Reply>>>,
 }
 
-async fn provider() -> Provider {
+pub(crate) async fn provider() -> Provider {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let authority = listener.local_addr().unwrap().to_string();
     let received: Arc<Mutex<Vec<Received>>> = Arc::default();
@@ -1011,6 +1029,9 @@ async fn a_routing_refusal_spends_no_account() {
     assert!(rig.vault.reads.lock().unwrap().is_empty());
 }
 
+/// A rate-limit refusal naming a spent subscription window goes to routing as a typed
+/// report, never in the plugins' report shape: the window in routing's name, and the
+/// reset the provider stated in its headers, with that source.
 #[tokio::test]
 async fn a_spent_subscription_window_is_reported_to_routing() {
     let rig = rig().await;
@@ -1031,14 +1052,205 @@ async fn a_spent_subscription_window_is_reported_to_routing() {
     let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
     assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(answer.body, body);
-    let report = eventually(|| rig.sessions.calls("report").pop()).await;
+    let (session, _, limit) = eventually(|| rig.sessions.limits.lock().unwrap().pop()).await;
+    assert_eq!(session, SESSION_REF);
     assert_eq!(
-        report["report"],
-        json!({"account_id": "acct-1", "credential_id": ONE, "outcome": "exhausted",
-               "window": "5h", "resets_at": 1_900_000_000_000u64})
+        limit,
+        RateLimited {
+            account: crate::routing::Choice {
+                account_id: "acct-1".into(),
+                credential_id: ONE.into(),
+            },
+            limit_window: Some("five_hour"),
+            resets_at: Some((1_900_000_000_000, crate::routing::ResetSource::Header)),
+            headers: [
+                ("anthropic-ratelimit-unified-status", "rejected"),
+                (
+                    "anthropic-ratelimit-unified-representative-claim",
+                    "five_hour"
+                ),
+                ("anthropic-ratelimit-unified-reset", "1900000000"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
+        }
     );
+    assert!(rig.sessions.calls("report").is_empty());
     let outcome = eventually(|| rig.sessions.outcomes.lock().unwrap().pop()).await;
     assert_eq!((outcome.1.status, outcome.1.complete), (429, false));
+}
+
+/// A 429 that names no spent window (a plain rate limit) is
+/// reported for the routed account all the same, as the whole account, with the reset
+/// worked out from `retry-after` and marked as such. The host hears the wait too.
+#[tokio::test]
+async fn a_plain_rate_limit_on_a_routed_account_is_reported_with_its_retry_after() {
+    let rig = rig().await;
+    rig.provider.replies.lock().unwrap().push_back(Reply {
+        status: 429,
+        headers: vec![
+            ("content-type", "application/json".to_owned()),
+            ("retry-after", "30".to_owned()),
+            ("anthropic-ratelimit-unified-status", "allowed".to_owned()),
+        ],
+        body: br#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}"#.to_vec(),
+    });
+    let before = millis(std::time::SystemTime::now());
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    let after = millis(std::time::SystemTime::now());
+    assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS);
+    let (_, _, limit) = eventually(|| rig.sessions.limits.lock().unwrap().pop()).await;
+    assert_eq!(limit.account.account_id, "acct-1");
+    assert_eq!(limit.account.credential_id, ONE);
+    assert_eq!(limit.limit_window, None);
+    let (at, source) = limit.resets_at.expect("a reset from retry-after");
+    assert_eq!(source, crate::routing::ResetSource::RetryAfter);
+    assert!(
+        (before + 30_000..=after + 30_000).contains(&at),
+        "{at} not 30 s after {before}..{after}"
+    );
+    assert_eq!(limit.headers["retry-after"], "30");
+    assert_eq!(
+        limit.headers["anthropic-ratelimit-unified-status"],
+        "allowed"
+    );
+    assert_eq!(
+        *rig.sessions.answered.lock().unwrap(),
+        [(SESSION_REF.to_owned(), 429, Some(30.0))]
+    );
+}
+
+/// The account the gateway chose itself (no router, or no run to admit for) was never
+/// routing's choice, so nothing about it is reported: not its rate limit, not its quota.
+#[tokio::test]
+async fn an_account_the_gateway_chose_itself_is_never_reported() {
+    for admission in [Admission::NoRun, Admission::NoRouter] {
+        let rig = rig().await;
+        rig.sessions.answer([admission]);
+        rig.provider.replies.lock().unwrap().extend([
+            Reply {
+                status: 429,
+                headers: vec![
+                    ("content-type", "application/json".to_owned()),
+                    ("retry-after", "30".to_owned()),
+                ],
+                body: br#"{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}"#
+                    .to_vec(),
+            },
+            default_reply(),
+        ]);
+        let refused = rig.send_captured(&main_requests()[0], |_| {}).await;
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        let served = rig.send_captured(&main_requests()[0], |_| {}).await;
+        assert_eq!(served.status, StatusCode::OK);
+        let _ =
+            eventually(|| (rig.sessions.outcomes.lock().unwrap().len() == 2).then_some(())).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rig.sessions.limits.lock().unwrap().is_empty());
+        assert!(rig.sessions.calls("report").is_empty());
+    }
+}
+
+/// Each model request logs one line once the provider answered: the session, the
+/// account's id (never its token), who chose the account and why the gateway did, and
+/// the status; a refusal is a warning naming the wait the provider asked for.
+#[tokio::test]
+async fn each_request_logs_one_line_naming_its_account_and_who_chose_it() {
+    let log = AnswerLines::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let rig = rig().await;
+    rig.sessions
+        .answer([chosen("acct-1", ONE), Admission::NoRun]);
+    rig.provider.replies.lock().unwrap().extend([
+        default_reply(),
+        Reply {
+            status: 429,
+            headers: vec![
+                ("content-type", "application/json".to_owned()),
+                ("retry-after", "30".to_owned()),
+            ],
+            body: br#"{"type":"error","error":{"type":"rate_limit_error","message":"limit"}}"#
+                .to_vec(),
+        },
+    ]);
+    rig.send_captured(&main_requests()[0], |_| {}).await;
+    rig.send_captured(&main_requests()[0], |_| {}).await;
+    let lines = std::mem::take(&mut *log.0.lock().unwrap());
+    let expected = |level, pairs: &[(&str, &str)]| {
+        (
+            level,
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )
+    };
+    assert_eq!(
+        lines,
+        [
+            expected(
+                tracing::Level::INFO,
+                &[
+                    ("session", SESSION_REF),
+                    ("account", "acct-1"),
+                    ("chosen_by", "routing"),
+                    ("why", "-"),
+                    ("status", "200"),
+                ]
+            ),
+            // The vault's first subscription in credential id order is ONE's account.
+            expected(
+                tracing::Level::WARN,
+                &[
+                    ("session", SESSION_REF),
+                    ("account", "acct-1"),
+                    ("chosen_by", "gateway"),
+                    ("why", "no_run"),
+                    ("status", "429"),
+                    ("retry_after", "30"),
+                ]
+            ),
+        ]
+    );
+    let logged = format!("{lines:?}");
+    assert!(!logged.contains("token-one"), "{logged}");
+}
+
+/// One captured "gateway request" line: its level and its fields by name.
+type AnswerLine = (tracing::Level, std::collections::BTreeMap<String, String>);
+
+/// The gateway's "gateway request" lines, each as its level and fields. Captured
+/// through the shared test dispatcher, as the relay's tests capture theirs.
+#[derive(Clone, Default)]
+struct AnswerLines(Arc<Mutex<Vec<AnswerLine>>>);
+
+impl crate::test_tracing::Capture for AnswerLines {
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Visit<'a>(&'a mut std::collections::BTreeMap<String, String>);
+        impl tracing::field::Visit for Visit<'_> {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().into(), value.into());
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+        }
+        let mut fields = std::collections::BTreeMap::new();
+        event.record(&mut Visit(&mut fields));
+        if fields.remove("message").as_deref() == Some("gateway request") {
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), fields));
+        }
+    }
+}
+
+fn millis(at: std::time::SystemTime) -> u64 {
+    at.duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 fn unauthorized_reply() -> Reply {
