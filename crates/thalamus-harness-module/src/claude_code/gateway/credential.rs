@@ -7,15 +7,18 @@
 //! Routing picks the account, as it does for the other hosts' auth plugins: the gateway
 //! asks the module (`account_for`) for the session's active run, and reports back what
 //! the provider said about that account (`report`), in the same relay shape the plugins
-//! use. When routing gives no choice (no router, or no active run), the gateway keeps the
-//! account it used last for the session, or takes the first subscription the vault
-//! lists, as an auth plugin keeps its own choice then.
+//! use. Only when routing has no say (no router, or no active run) does the gateway keep
+//! the account it used last for the session, or take the first subscription the vault
+//! lists. When routing refuses, holds past the gateway's wait, or can't answer, the
+//! request is refused: an account the gateway picked itself would bypass routing, which
+//! would never hear of it.
 
 use super::{GatewaySessions, Refusal};
+use crate::routing::Admission;
 use cortexkit_claustrum_client::{
     CredentialErrorClass, CredentialResolver, CredentialResolverError, ListedCredential,
 };
-use hyper::HeaderMap;
+use hyper::{HeaderMap, StatusCode};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -41,6 +44,10 @@ const MIN_TTL_MS: u64 = 10 * 60 * 1000;
 /// account. Claude Code gives up on a request that has no response headers after about
 /// six minutes; this hold plus the provider's own header timeout stays inside that.
 pub(super) const HOLD_WAIT_MAX: Duration = Duration::from_secs(200);
+
+/// The least time between two asks while routing holds the session, so a router that
+/// answers with a hold that has already ended isn't asked again in a tight loop.
+const HOLD_RECHECK_MIN: Duration = Duration::from_millis(100);
 
 /// One subscription the vault lets the module read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,31 +254,6 @@ pub(super) struct Chosen {
     pub routed: bool,
 }
 
-/// Routing's choice in the relay's shape: an account id, maybe a credential id, and
-/// maybe a hold to wait out on that account first.
-struct Routed {
-    account_id: String,
-    credential_id: Option<String>,
-    hold_ms: Option<u64>,
-}
-
-fn routed(answer: &Value) -> Option<Routed> {
-    let account_id = answer.get("account_id")?.as_str()?.to_owned();
-    let credential_id = match answer.get("credential_id") {
-        None | Some(Value::Null) => None,
-        Some(id) => Some(id.as_str()?.to_owned()),
-    };
-    let hold_ms = match answer.get("hold") {
-        None | Some(Value::Null) => None,
-        Some(hold) => Some(hold.get("retry_after_ms")?.as_f64()?.max(0.0) as u64),
-    };
-    Some(Routed {
-        account_id,
-        credential_id,
-        hold_ms,
-    })
-}
-
 /// Choose the account for one model request of `session_ref`.
 pub(super) async fn choose(
     sessions: &dyn GatewaySessions,
@@ -279,37 +261,55 @@ pub(super) async fn choose(
     session_ref: &str,
     model: &str,
 ) -> Result<Chosen, Refusal> {
-    let answer = sessions
-        .route_account(
-            session_ref,
-            json!({"op": "account_for", "provider": "anthropic", "model": model,
-                   "hold_wait_max_s": HOLD_WAIT_MAX.as_secs()}),
-        )
-        .await;
-    if let Some(choice) = routed(&answer) {
-        if let Some(hold) = choice.hold_ms {
-            tokio::time::sleep(Duration::from_millis(hold).min(HOLD_WAIT_MAX)).await;
+    let held_until = tokio::time::Instant::now() + HOLD_WAIT_MAX;
+    loop {
+        let admission = sessions
+            .account_for(session_ref, "anthropic", model, HOLD_WAIT_MAX.as_secs())
+            .await;
+        match admission {
+            Admission::Chosen(choice) => {
+                let roster = vault.roster().await?;
+                let account = roster
+                    .iter()
+                    .find(|account| {
+                        account.account_id == choice.account_id
+                            && account.credential_id == choice.credential_id
+                    })
+                    .ok_or_else(|| {
+                        Refusal::credential(
+                            "routing chose an account that isn't a Claude subscription the module can read",
+                        )
+                    })?;
+                return Ok(Chosen {
+                    lease: vault.lease(account, false).await?,
+                    routed: true,
+                });
+            }
+            // Routing keeps the session on a blocked account for now. Once the hold is
+            // over the gateway asks again, so the request goes out on an account routing
+            // admitted for it, never on one an earlier answer named.
+            Admission::Hold { retry_after_ms, .. } => {
+                let left = held_until.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    return Err(unanswered("routing is still holding the session's account"));
+                }
+                let wait = Duration::from_millis(retry_after_ms).max(HOLD_RECHECK_MIN);
+                tokio::time::sleep(wait.min(left)).await;
+            }
+            Admission::NoRouter | Admission::NoRun => return own(vault, session_ref).await,
+            Admission::Refused(code) => return Err(refused(&code)),
+            Admission::Unavailable(why) => {
+                return Err(unanswered(&format!(
+                    "routing could not choose an account ({why})"
+                )))
+            }
         }
-        let roster = vault.roster().await?;
-        let account = roster
-            .iter()
-            .find(|account| {
-                account.account_id == choice.account_id
-                    && choice
-                        .credential_id
-                        .as_ref()
-                        .is_none_or(|id| *id == account.credential_id)
-            })
-            .ok_or_else(|| {
-                Refusal::credential(
-                    "routing chose an account that isn't a Claude subscription the module can read",
-                )
-            })?;
-        return Ok(Chosen {
-            lease: vault.lease(account, false).await?,
-            routed: true,
-        });
     }
+}
+
+/// The account the session used last when routing had no say, or the first subscription
+/// the vault lists. Routing never chose it, so it is never reported to routing.
+async fn own(vault: &Vault, session_ref: &str) -> Result<Chosen, Refusal> {
     let roster = vault.roster().await?;
     let kept = vault
         .own
@@ -333,6 +333,29 @@ pub(super) async fn choose(
         lease: vault.lease(&account, false).await?,
         routed: false,
     })
+}
+
+/// Routing refused the session an account, with its refusal code. The request is
+/// refused with that code rather than sent on an account routing didn't choose.
+fn refused(code: &str) -> Refusal {
+    match code {
+        // Routing's word for a passing failure of its own: Claude Code may try again.
+        "account_selection_unavailable" => {
+            unanswered(&format!("routing could not choose an account ({code})"))
+        }
+        _ => Refusal::credential(&format!("routing refused the session an account ({code})")),
+    }
+}
+
+/// Routing gave no account for now. Claude Code may send the request again after its
+/// backoff, when routing is asked afresh.
+fn unanswered(message: &str) -> Refusal {
+    Refusal::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "overloaded_error",
+        message,
+        true,
+    )
 }
 
 /// What the provider's answer says about a routed account, in the relay's report shape:

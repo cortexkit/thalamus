@@ -4,6 +4,8 @@ pub(crate) struct Fake {
     pub calls: Mutex<Vec<(String, String, Value)>>,
     pub answer: Mutex<Result<Value, Value>>,
     pub module: Mutex<Option<String>>,
+    /// Discovery fails as when the daemon can't be reached.
+    pub unreachable: std::sync::atomic::AtomicBool,
     account_pending: std::sync::atomic::AtomicBool,
     observation_pending: std::sync::atomic::AtomicBool,
     observation_answer: Mutex<Result<Value, Value>>,
@@ -17,6 +19,7 @@ impl Fake {
                 json!({"account":{"account_id":"a","credential_id":"c"}}),
             )),
             module: Mutex::new(Some("router".into())),
+            unreachable: std::sync::atomic::AtomicBool::new(false),
             account_pending: std::sync::atomic::AtomicBool::new(false),
             observation_pending: std::sync::atomic::AtomicBool::new(false),
             observation_answer: Mutex::new(Ok(json!({"observation":{"duplicate":false}}))),
@@ -47,8 +50,15 @@ impl Fake {
 }
 #[async_trait]
 impl Provider for Fake {
-    async fn discover(&self) -> Option<String> {
-        self.module.lock().unwrap().clone()
+    async fn discover(&self) -> Result<String, Undiscovered> {
+        if self.unreachable.load(Ordering::Relaxed) {
+            return Err(Undiscovered::Unavailable);
+        }
+        self.module
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(Undiscovered::NoRouter)
     }
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, Value> {
         self.calls
@@ -123,15 +133,71 @@ async fn account_hold_maps_last_admitted_account_and_remaining_time() {
     );
 }
 
+/// A hold names no account: the relay may offer only the account routing admitted for
+/// the same run, provider and model. An account admitted for a finished run, another
+/// provider or another model is never offered with the hold.
 #[tokio::test]
-async fn every_other_refusal_and_discovery_failure_falls_back() {
+async fn a_hold_offers_only_the_same_runs_account_for_the_same_provider_and_model() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
+    let admit = |account: &str| {
+        *fake.answer.lock().unwrap() = Ok(
+            json!({"account":{"account_id":account,"credential_id":format!("{account}-secret")}}),
+        );
+    };
+    let hold = || {
+        *fake.answer.lock().unwrap() =
+            Err(json!({"code":"account_hold","detail":{"until_ms":200}}));
+    };
+    admit("old-anthropic");
     relay
-        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .account_for("s", "r1", "anthropic", "opus", None, || 100)
         .await;
+    relay.run_finished("s", "r1");
+    hold();
+    for (run, provider, model) in [("r2", "openai", "gpt"), ("r2", "anthropic", "opus")] {
+        assert_eq!(
+            relay
+                .account_for("s", run, provider, model, None, || 100)
+                .await,
+            Value::Null,
+            "{run} {provider}/{model} was offered the finished run's account"
+        );
+    }
+    admit("live-anthropic");
+    relay
+        .account_for("s", "r3", "anthropic", "opus", None, || 100)
+        .await;
+    hold();
+    for (provider, model) in [("openai", "gpt"), ("anthropic", "sonnet")] {
+        assert_eq!(
+            relay
+                .account_for("s", "r3", provider, model, None, || 100)
+                .await,
+            Value::Null,
+            "{provider}/{model} was offered another route's account"
+        );
+    }
+    assert_eq!(
+        relay
+            .account_for("s", "r3", "anthropic", "opus", None, || 100)
+            .await,
+        json!({"account_id":"live-anthropic","credential_id":"live-anthropic-secret","hold":{"retry_after_ms":100}})
+    );
+}
+
+/// Every answer but a choice, or a hold on the run's own account, reaches the auth
+/// plugins as null: their relay shape has no other non-choice. The typed admission keeps
+/// them apart: a refusal keeps routing's code and an unusable answer is unavailable.
+/// Only no router, or routing's own word that account selection is off, leaves the
+/// account to the host.
+#[tokio::test]
+async fn refusals_reach_the_plugins_as_null_but_never_as_no_router() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    let select = || relay.select("s", "r", "anthropic", "opus", None, None, || 100);
+    select().await;
     for code in [
-        "account_selection_disabled",
         "account_pool_exhausted",
         "account_not_authorized",
         "unknown",
@@ -146,36 +212,50 @@ async fn every_other_refusal_and_discovery_failure_falls_back() {
     ] {
         *fake.answer.lock().unwrap() =
             Err(json!({"code":code,"detail":{"until_ms":5100,"reset_at_ms":5100}}));
-        assert_eq!(
-            relay
-                .account_for("s", "r", "anthropic", "opus", None, || 100)
-                .await,
-            Value::Null,
-            "{code}"
-        );
+        let selection = select().await;
+        assert_eq!(selection.admission, Admission::Refused(code.into()));
+        assert_eq!(selection.refused.as_deref(), Some(code));
+        assert_eq!(selection.admission.choice(), Value::Null, "{code}");
     }
-    *fake.answer.lock().unwrap() = Err(Value::Null);
+    for (answer, expected) in [
+        (
+            Err(json!({"code":"account_selection_disabled"})),
+            Admission::NoRouter,
+        ),
+        (Err(Value::Null), Admission::Unavailable("unreachable")),
+        (
+            Err(json!({"code":"account_hold"})),
+            Admission::Unavailable("malformed"),
+        ),
+        (
+            Ok(json!({"account":{"account_id":"a"}})),
+            Admission::Unavailable("malformed"),
+        ),
+    ] {
+        *fake.answer.lock().unwrap() = answer.clone();
+        let admission = select().await.admission;
+        assert_eq!(admission, expected, "{answer:?}");
+        assert_eq!(admission.choice(), Value::Null, "{answer:?}");
+    }
+    // A daemon that can't be reached may still have a router installed.
+    fake.unreachable.store(true, Ordering::Relaxed);
     assert_eq!(
-        relay
-            .account_for("s", "r", "anthropic", "opus", None, || 100)
-            .await,
-        Value::Null
+        select().await.admission,
+        Admission::Unavailable("unreachable")
     );
+    fake.unreachable.store(false, Ordering::Relaxed);
     *fake.module.lock().unwrap() = None;
-    assert_eq!(
-        relay
-            .account_for("s", "r", "anthropic", "opus", None, || 100)
-            .await,
-        Value::Null
-    );
+    let admission = select().await.admission;
+    assert_eq!(admission, Admission::NoRouter);
+    assert_eq!(admission.choice(), Value::Null);
 }
 
 #[tokio::test(start_paused = true)]
-async fn provider_timeout_falls_back() {
+async fn a_router_that_never_answers_is_unavailable() {
     struct Hung;
     #[async_trait]
     impl Provider for Hung {
-        async fn discover(&self) -> Option<String> {
+        async fn discover(&self) -> Result<String, Undiscovered> {
             std::future::pending().await
         }
         async fn call(&self, _: &str, _: &str, _: Value) -> Result<Value, Value> {
@@ -183,12 +263,12 @@ async fn provider_timeout_falls_back() {
         }
     }
     let relay = Relay::new(Arc::new(Hung));
-    assert_eq!(
-        relay
-            .account_for("s", "r", "anthropic", "opus", None, || 100)
-            .await,
-        Value::Null
-    );
+    let admission = relay
+        .select("s", "r", "anthropic", "opus", None, None, || 100)
+        .await
+        .admission;
+    assert_eq!(admission, Admission::Unavailable("timeout"));
+    assert_eq!(admission.choice(), Value::Null);
 }
 
 #[tokio::test]
@@ -331,7 +411,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     assert_eq!(
         relay.snapshot(),
         json!({
-            "account_for":{"total":0,"chosen":0,"hold":0,"no_router":0,"refused":0,"timeout":0,"malformed":0},
+            "account_for":{"total":0,"chosen":0,"hold":0,"no_router":0,"refused":0,"unavailable":0,"timeout":0,"malformed":0},
             "reports":{"total":0,"served":0,"exhausted":0,"ignored_no_admission":0,"ignored_account_mismatch":0,"ignored_run_ended":0,"ignored_auth_failed":0},
             "observations":{"total":0,"sent":0,"failed":0,"dropped_queue_full":0},
         })
@@ -407,7 +487,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     assert_eq!(
         relay.snapshot()["account_for"],
         json!({
-            "total":11,"chosen":1,"hold":3,"no_router":3,"refused":1,"timeout":1,"malformed":2,
+            "total":11,"chosen":1,"hold":3,"no_router":3,"refused":1,"unavailable":0,"timeout":1,"malformed":2,
         })
     );
     let no_choice = log.0.lock().unwrap().clone();
@@ -486,7 +566,7 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
     assert_eq!(
         relay.snapshot(),
         json!({
-            "account_for":{"total":12,"chosen":2,"hold":3,"no_router":3,"refused":1,"timeout":1,"malformed":2},
+            "account_for":{"total":12,"chosen":2,"hold":3,"no_router":3,"refused":1,"unavailable":0,"timeout":1,"malformed":2},
             "reports":{"total":141,"served":2,"exhausted":133,"ignored_no_admission":1,"ignored_account_mismatch":2,"ignored_run_ended":1,"ignored_auth_failed":1},
             "observations":{"total":136,"sent":133,"failed":2,"dropped_queue_full":1},
         })

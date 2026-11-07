@@ -810,6 +810,24 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         })
     }
 
+    async fn account_for(
+        &self,
+        session_ref: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: u64,
+    ) -> crate::routing::Admission {
+        match self.runner() {
+            Some(runner) => {
+                runner
+                    .admit_account(session_ref, provider, model, Some(hold_wait_max_s))
+                    .await
+            }
+            // Without the runner there is no relay to routing, and no run either.
+            None => crate::routing::Admission::NoRouter,
+        }
+    }
+
     async fn route_account(&self, session_ref: &str, request: Value) -> Value {
         match self.runner() {
             Some(runner) => runner.route_account(session_ref, &request).await,
