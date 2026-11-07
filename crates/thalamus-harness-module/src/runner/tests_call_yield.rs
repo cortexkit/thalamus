@@ -1024,9 +1024,9 @@ async fn real_pi_the_persons_steer_hands_back_a_waiting_call() {
 }
 
 /// How long a person's Stop may take on real Pi, from the request to the run's stored
-/// end. Stopping takes Pi about a second; the bound leaves room for a slow build machine
-/// and stays well under the 30 s a model step waits on the module before Pi gives up on
-/// it, which is what a Stop that waits on the step would take.
+/// end. Stopping takes Pi well under a second; the bound leaves room for a slow build
+/// machine and stays well under the 30 s a model step waits on the module before Pi
+/// gives up on it, which is what a Stop that waits on the step would take.
 const PROMPT_STOP: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// On real Pi: a Stop while a plan tool call is out answers within seconds, and the run
