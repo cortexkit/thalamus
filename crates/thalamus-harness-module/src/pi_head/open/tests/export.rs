@@ -3,11 +3,11 @@
 //! runs, then exported held and idle. The file is a copy of Pi's journal up to its last
 //! complete line, the live journal only read, and the side file lists each send. With
 //! `THALAMUS_RECORD_DIR` set (a folder relative to the repository root), the export, its
-//! side file and the answer are recorded there under `pi/`, with the test's scratch
-//! folder replaced by `/scratch`.
+//! side file, the answer and every page of the session's `session.entries` are recorded
+//! there under `pi/`, with the test's scratch folder replaced by `/scratch`.
 use super::*;
 use crate::runner::export::{
-    record_sample,
+    record_entries, record_sample,
     test_folder::{self, highest_prefixed, written},
     SESSION_BUSY, SESSION_EXPORT, SESSION_NOT_HELD,
 };
@@ -199,7 +199,8 @@ async fn exports_for_broca() {
     }
     let status = run_end(&runner, &core, &held["run_id"]).await;
     assert_eq!(status["state"], "completed", "{status}");
-    // The steer is final once a model step carried it.
+    // Re-sending the steer now answers how it went out: a model step carried it, so its
+    // delivery is settled and the export's side file can list it.
     went_out(
         &runner,
         &core,
@@ -307,6 +308,12 @@ async fn exports_for_broca() {
         serde_json::to_string_pretty(&listed).unwrap()
     );
     record_sample("pi", &reply, &[pi.root.path()]);
+    let mut compaction = head_binding(&session, "magic-context");
+    compaction.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    record_entries(&runner, &compaction, "pi", &[pi.root.path()]).await;
 
     // Pi writes a line at a time: a line it hasn't finished is left out of the copy, and
     // the live journal keeps it.

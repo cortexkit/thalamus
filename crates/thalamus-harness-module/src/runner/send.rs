@@ -2277,7 +2277,30 @@ impl Runner {
         Ok(json!("retracted"))
     }
 
+    /// `run.cancel`, logging each call's caller, the run it named and the answer, so a
+    /// Stop that named a run other than the one running can be told from one that never
+    /// arrived. A caller admission refused never gets here.
     pub(super) async fn cancel(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
+        let answer = self.cancel_named_run(binding, params).await;
+        let outcome = match &answer {
+            Ok(value) => value.as_str().unwrap_or("answered").to_owned(),
+            Err(refusal) => format!("refused {}", refusal.code),
+        };
+        tracing::info!(
+            target: "runner",
+            session = binding.session_ref().ok().as_deref().unwrap_or("-"),
+            caller = ?binding.attested(),
+            run_id = params
+                .get("run_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("-"),
+            outcome = %outcome,
+            "run.cancel"
+        );
+        answer
+    }
+
+    async fn cancel_named_run(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         // Lenient on fields: `at` is not advertised, so it is ignored and the run is
         // cancelled now, as the contract describes for such runners.
         let request: RunCancelRequest =

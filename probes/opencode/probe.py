@@ -128,6 +128,13 @@ class Mock(BaseHTTPRequestHandler):
         elif last.get("role") == "user" and "TAG_ECHO" in json.dumps(last.get("content")):
             # A reply that echoes the tag notation its request showed, as models do.
             answer["choices"][0]["message"]["content"] = "\u00a735\u00a7 ok"
+        elif "THINK_USAGE" in asked:
+            # A reply that thinks before it answers, its thinking billed only inside the
+            # output count, as Anthropic reports it: no separate reasoning figure.
+            answer["choices"][0]["message"] = {"role": "assistant",
+                "reasoning_content": "Weigh the request before answering it.",
+                "content": "Thought it through."}
+            answer["usage"] = {"prompt_tokens": 1, "completion_tokens": 400, "total_tokens": 401}
         elif "EACH_TOOL" in asked:
             # One `bash` call in every turn that asks for it; TOOL_TURN asks only in a
             # session's first turn with a call.

@@ -1,5 +1,6 @@
 use super::*;
 use crate::routing::Admission;
+use thalamus_harness::ledger::ReceiptState;
 
 impl Runner {
     pub(crate) fn routing_relay_snapshot(&self) -> Option<Value> {
@@ -66,6 +67,26 @@ impl Runner {
         }
     }
 
+    /// The module's own gateway saw the provider refuse a request of `session`, sent on an
+    /// account routing chose, with a rate limit: routing hears it for the session's latest
+    /// admission (`Relay::rate_limited`). Without a relay there is no one to tell.
+    pub(crate) fn rate_limited(
+        &self,
+        session: &str,
+        sequence: u64,
+        limit: &crate::routing::RateLimited,
+    ) {
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(relay) = relay {
+            relay.rate_limited(session, sequence, limit);
+        }
+    }
+
     /// Routing's answer for one model request of `session` on `provider` and `model`,
     /// for the session's active run. Only `NoRouter` (no relay, or routing chooses no
     /// accounts here) and `NoRun` (no active run) leave the account to the host.
@@ -88,13 +109,7 @@ impl Runner {
         if provider.is_empty() || model.is_empty() {
             return Admission::Refused("invalid_request".into());
         }
-        let run = match self.store.snapshot(session, |tx| {
-            Ok(tx
-                .live_runs::<RunRecord>()?
-                .into_iter()
-                .rev()
-                .find(|r| r.state == "active"))
-        }) {
+        let run = match self.admitted_run(session) {
             Ok(Some(run)) => run,
             Ok(None) => return Admission::NoRun,
             // The store couldn't say whether a run is active: that is no reason for the
@@ -145,6 +160,52 @@ impl Runner {
                 Admission::Unavailable("store")
             }
         }
+    }
+    /// The run a model request of `session` belongs to, as account admission sees it: the
+    /// session's active run, or else the one pending run whose starting prompt the host
+    /// has already taken. A host may report a prompt delivered only once a model request
+    /// has carried it (Claude Code does), so that run's first request reaches routing
+    /// while the run is still pending, and the request is that run's own. A pending run
+    /// whose prompt the host hasn't taken can't have sent anything yet, and when two runs
+    /// qualify the request's run is unknown: neither case names a run to admit for.
+    fn admitted_run(&self, session: &str) -> Result<Option<RunRecord>, crate::Error> {
+        let (active, pending) = self.store.snapshot(session, |tx| {
+            let runs = tx.live_runs::<RunRecord>()?;
+            if let Some(active) = runs.iter().rev().find(|r| r.state == "active") {
+                return Ok((Some(active.clone()), Vec::new()));
+            }
+            let mut pending = Vec::new();
+            for run in runs.into_iter().filter(|r| r.state == "pending") {
+                if let Some(send) = tx.send::<SendRecord>(&run.send_id)? {
+                    pending.push((run, send.delivery_id));
+                }
+            }
+            Ok((None, pending))
+        })?;
+        if active.is_some() {
+            return Ok(active);
+        }
+        let mut taken = Vec::new();
+        for (run, delivery) in pending {
+            // Handed over, or already landed in a request the runner hasn't taken in yet:
+            // either way the host holds the prompt and its run is about to start.
+            let held = self
+                .receipts
+                .record(&DeliveryId(delivery))?
+                .is_some_and(|receipt| {
+                    matches!(
+                        receipt.state,
+                        ReceiptState::HandedToHost | ReceiptState::Landed { .. }
+                    )
+                });
+            if held {
+                taken.push(run);
+            }
+        }
+        Ok(match <[RunRecord; 1]>::try_from(taken) {
+            Ok([run]) => Some(run),
+            Err(_) => None,
+        })
     }
 }
 

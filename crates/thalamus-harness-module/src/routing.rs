@@ -45,6 +45,47 @@ pub struct Choice {
     pub credential_id: String,
 }
 
+/// Where a reset time came from, in routing's own words (`resets_at_source`). Routing
+/// takes a provider's stated reset as the end of the block, but a time worked out from a
+/// relative delay only as a hint for when to try again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetSource {
+    /// The provider stated the reset in a response header.
+    Header,
+    /// The provider stated an absolute reset in its refusal's body.
+    Body,
+    /// Worked out from a relative delay, such as a `retry-after` header.
+    RetryAfter,
+}
+
+impl ResetSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Body => "body",
+            Self::RetryAfter => "retry_after",
+        }
+    }
+}
+
+/// A provider's rate-limit refusal (HTTP 429) of a request sent on an account routing
+/// chose, as a host's own gateway saw it. Routing stops admitting that account for every
+/// runner (`account_limit_exhausted`). Only the module's own code builds one: the auth
+/// plugins' JSON reports can't name it, so their handling stays as it was.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RateLimited {
+    /// The account the refused request went out on.
+    pub account: Choice,
+    /// The subscription window the refusal names, in routing's names (`five_hour`,
+    /// `seven_day`); none when it names no window routing knows, which means the whole
+    /// account.
+    pub limit_window: Option<&'static str>,
+    /// When the limit lifts, in Unix milliseconds, with where that time came from.
+    pub resets_at: Option<(u64, ResetSource)>,
+    /// The refusal's rate-limit headers, names lowercased, values as received.
+    pub headers: BTreeMap<String, String>,
+}
+
 /// What routing's answer lets a host do for one model request. Only `NoRouter` and
 /// `NoRun` leave the account to the host's own choice. Every other outcome means routing
 /// is in charge of the request's account, so a host that can't use what routing said
@@ -573,6 +614,64 @@ impl Relay {
             }
             _ => {}
         }
+    }
+
+    /// A provider's rate-limit refusal of a request on a routed account, from the module's
+    /// own gateway: routing hears `account_limit_exhausted` for the session's latest
+    /// admission, under a report's checks (the refused account is that admission's, and
+    /// its run still holds it). It counts among the reports, as `exhausted`.
+    pub(crate) fn rate_limited(&self, session: &str, sequence: u64, limit: &RateLimited) {
+        let counters = &self.counters.reports;
+        counters.total.fetch_add(1, Ordering::Relaxed);
+        let Some(admission) = self
+            .latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session)
+            .cloned()
+        else {
+            counters
+                .ignored_no_admission
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if admission.account != limit.account {
+            counters
+                .ignored_account_mismatch
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // As for a report: queued ahead of the run's run_finished, and dropped once the
+        // run has released its admissions.
+        let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        if !admissions
+            .get(&(session.into(), admission.run.clone()))
+            .is_some_and(|list| list.iter().any(|a| a.id == admission.id))
+        {
+            counters.ignored_run_ended.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        counters.exhausted.fetch_add(1, Ordering::Relaxed);
+        let mut fields = json!({});
+        if let Some(window) = limit.limit_window {
+            fields["limit_window"] = json!(window);
+        }
+        if let Some((at_ms, source)) = limit.resets_at {
+            fields["resets_at_ms"] = json!(at_ms);
+            fields["resets_at_source"] = json!(source.as_str());
+        }
+        if !limit.headers.is_empty() {
+            fields["headers"] = json!(limit.headers);
+            if let Some(origin) = &admission.origin {
+                fields["upstream_origin"] = json!(origin);
+            }
+        }
+        self.observe(
+            &admission,
+            &sequence.to_string(),
+            "account_limit_exhausted",
+            fields,
+        );
     }
 
     pub(crate) fn run_finished(&self, session: &str, run: &str) {

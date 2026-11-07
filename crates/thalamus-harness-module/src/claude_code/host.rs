@@ -161,6 +161,12 @@ struct State {
     settle_until: Option<Instant>,
     /// The journal couldn't be read; the session's running turn was told so.
     stuck: bool,
+    /// The provider's last refusal of one of the session's model requests, as the gateway
+    /// saw it: its status and the wait it asked for. Claude Code's `result` names the
+    /// status of the error that ended a turn but not that wait, so a turn ending on that
+    /// same status takes the wait from here. A later answer replaces it, and a turn's end
+    /// clears it.
+    refusal: Option<(u16, Option<f64>)>,
 }
 
 /// The running process: its input, and the authority to signal it. The input has a lock
@@ -952,7 +958,15 @@ fn apply(state: &mut State, generation: u64, event: Event) {
     }
     match event {
         Event::TurnStarted => state.busy = true,
-        Event::TurnEnded(ending) => {
+        Event::TurnEnded(mut ending) => {
+            if let (TurnEnding::Failed(error), Some((status, Some(wait)))) =
+                (&mut ending, state.refusal)
+            {
+                if error.status == Some(status) {
+                    error.retry_after_secs = Some(wait);
+                }
+            }
+            state.refusal = None;
             state.turns += 1;
             let turn = state.turns;
             // Every prompt the turn took (folded in as a steer or not) ended with it.
@@ -1109,6 +1123,34 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         match self.runner() {
             Some(runner) => runner.route_account(session_ref, &request).await,
             None => Value::Null,
+        }
+    }
+
+    async fn rate_limited(
+        &self,
+        session_ref: &str,
+        sequence: u64,
+        limit: crate::routing::RateLimited,
+    ) {
+        if let Some(runner) = self.runner() {
+            runner.rate_limited(session_ref, sequence, &limit);
+        }
+    }
+
+    fn provider_answered(&self, session_ref: &str, status: u16, retry_after_secs: Option<f64>) {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|session| session.reference == session_ref)
+            .cloned();
+        if let Some(session) = session {
+            session
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .refusal = (!(200..300).contains(&status)).then_some((status, retry_after_secs));
         }
     }
 }

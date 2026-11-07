@@ -19,6 +19,7 @@ use cortexkit_role_compaction::part::{Delivered, Part};
 use cortexkit_role_compaction::read::{Entry, NoticeOrigin};
 use cortexkit_role_compaction::view::AppliedView;
 
+pub mod counts;
 pub mod notices;
 pub mod opencode2;
 pub mod pi;

@@ -524,6 +524,9 @@ pub struct Opencode2Host {
     /// person can attach a terminal to a session on it (`opencode --server`).
     attach_file: PathBuf,
     link: OnceLock<PluginLink>,
+    /// What the server's auth plugins get instead of a vault connection, while the
+    /// vault relay is switched on.
+    vault_relay: OnceLock<crate::vault_relay::HostVault>,
     /// The driver that brings each session's finished messages into the runner.
     driver: OnceLock<std::sync::Weak<driver::Driver>>,
     server: tokio::sync::Mutex<Option<Server>>,
@@ -866,6 +869,7 @@ impl Opencode2Host {
             inventory_dir: root.join("hosts"),
             attach_file: root.join("opencode2-attach.json"),
             link: OnceLock::new(),
+            vault_relay: OnceLock::new(),
             driver: OnceLock::new(),
             server: tokio::sync::Mutex::new(None),
             wanted: std::sync::atomic::AtomicBool::new(false),
@@ -1251,6 +1255,17 @@ impl Opencode2Host {
         let _ = self.link.set(link);
     }
 
+    /// Have every server this host starts reach the vault as `vault` says: through the
+    /// relay, or with the hosted marker alone when the relay didn't start.
+    pub fn set_vault_relay(&self, vault: crate::vault_relay::HostVault) {
+        let _ = self.vault_relay.set(vault);
+    }
+
+    /// The variables the server's plugins get ([`crate::vault_relay::host_environment`]).
+    pub(crate) fn host_env(&self) -> BTreeMap<String, String> {
+        crate::vault_relay::host_environment(&self.config.hosts.env, self.vault_relay.get())
+    }
+
     /// Whether a model request's step of `native` needs [`Self::bring_in`] before it
     /// reads the session, given `newest`, the newest message the request renders:
     /// `false` only when that message is already stored and no rewrite of a stored
@@ -1371,7 +1386,7 @@ impl Opencode2Host {
             state_dir: self.state_dir.clone(),
             inventory_dir: self.inventory_dir.clone(),
             plugins: self.config.hosts.plugins.clone(),
-            env: self.config.hosts.env.clone(),
+            env: self.host_env(),
             auth: self.config.hosts.auth.clone(),
             logins: self.config.hosts.logins.clone(),
         };

@@ -4,6 +4,7 @@ import { takeLaunchSettings } from "./launch.ts";
 import { registerLifecycle } from "./lifecycle.ts";
 import { registerManagedHead } from "./head/compose.ts";
 import type { ComposeOptions, HeadOptions } from "./head/compose.ts";
+import { installVault } from "./head/vault.ts";
 
 // What a test passes in place of the process's own: its environment, the head's options,
 // and the head composition's seams.
@@ -18,6 +19,8 @@ export type ThalamusOptions = {
 // bridge fences. `compose` passes test seams to the head composition, such as its
 // renderer loader.
 export default function thalamus(pi: ExtensionAPI, { env = process.env, headOptions, compose = {} }: ThalamusOptions = {}) {
+  // The head's auth plugins reach the vault through the module's relay, when it runs one.
+  installVault(env);
   const launched = Object.keys(env).some((key) => key.startsWith("THALAMUS_BRIDGE_")
     || key === "THALAMUS_PI_VERSION" || key === "THALAMUS_PI_LIFECYCLE_GENERATION");
   if (!launched) return registerManagedHead(pi, { ...compose, headOptions: { env, ...headOptions } });

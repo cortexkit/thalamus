@@ -552,8 +552,10 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
     let discovery = crate::pi_head::open::discovery_path()?;
     let listener = crate::pi_head::open::listen(endpoint, discovery.clone()).await?;
     // Heads listed with `pi-head add` start once the endpoint they attach to listens,
-    // and stop before it goes away.
-    let hosted = crate::pi_hosted::start(root.clone(), discovery, config.hosted_heads, pi_host);
+    // and stop before it goes away. thalamus-pi holds no vault grant, so it runs no vault
+    // relay; its heads keep the vault settings `hosted_heads.env` names.
+    let hosted =
+        crate::pi_hosted::start(root.clone(), discovery, config.hosted_heads, pi_host, None);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
     let mut writer_task = tokio::spawn(async move {
@@ -619,7 +621,7 @@ async fn run_inner(
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, runner, events, opencode2, claude_code) = match boot {
+    let (ledger, runner, events, opencode2, claude_code, _vault_relay) = match boot {
         Ok((store, ledger, root)) => {
             let high_water = ledger
                 .lock()
@@ -660,17 +662,32 @@ async fn run_inner(
                 nonce.as_ref(),
             )?;
             observe(events.clone());
+            // The vault relay, when the configuration turns it on: the hosts' auth plugins
+            // then reach the vault only through it. It lives until this start ends. One
+            // that can't start is logged and leaves the hosts the hosted marker alone, so
+            // their auth plugins refuse vault reads while every session is still served.
+            let vault_relay = crate::vault_relay::open_for_hosts(
+                &root,
+                || {
+                    Arc::new(crate::vault_relay::Live::new(
+                        connection_file_path.clone(),
+                        nonce.as_ref(),
+                    ))
+                },
+                opencode2.as_deref(),
+            )?;
             (
                 Some(ledger),
                 Some(runner),
                 Some(events),
                 opencode2,
                 claude_code,
+                vault_relay,
             )
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
-            (None, None, None, None, None)
+            (None, None, None, None, None, None)
         }
     };
     let opencode2 = match (&runner, opencode2) {
@@ -1232,14 +1249,12 @@ fn refusal_frame(request: &Frame, refusal: &crate::runner::Refusal) -> Result<Fr
     reply(request, FrameType::Error, serde_json::to_value(refusal)?)
 }
 
-/// Serve one `session.subscribe`: refuse a bad attach point, otherwise stream every
-/// durable event after it, then the current display and live updates, as STREAM_DATA
-/// frames until the caller cancels or the connection closes. Sequence numbers belong
-/// to the subscription, so both lanes use the same counter.
 /// The frame that ends a subscription whose next page failed with `e`, and the reason the
-/// stream's close line names. A caller that may no longer read the session (a plan change
-/// dropped it) gets the refusal a new subscribe would get, not a retryable error: a retry
-/// would only be refused again. Any other failure is retryable.
+/// stream's close line names. A caller that may no longer read the session gets the
+/// refusal a new subscribe would get, not a retryable error, since a retry would only be
+/// refused again. That happens once the session's plan stops listing the caller among its
+/// readers, or an adoption gives the session another owner. Any other failure is
+/// retryable.
 fn stream_end_frame(frame: &Frame, e: &crate::Error) -> (&'static str, Result<Frame, Error>) {
     match e.downcast_ref::<crate::runner::subscribe::ReadRevoked>() {
         Some(revoked) => ("read revoked", refusal_frame(frame, &revoked.0)),
@@ -1247,6 +1262,10 @@ fn stream_end_frame(frame: &Frame, e: &crate::Error) -> (&'static str, Result<Fr
     }
 }
 
+/// Serve one `session.subscribe`: refuse a bad attach point, otherwise stream every
+/// durable event after it, then the current display and live updates, as STREAM_DATA
+/// frames until the caller cancels or the connection closes. Sequence numbers belong
+/// to the subscription, so both lanes use the same counter.
 async fn subscribe_stream(
     runner: Arc<crate::runner::Runner>,
     binding: crate::runner::Binding,

@@ -1,0 +1,569 @@
+// The vault accessor an auth plugin finds on the process when Thalamus hosts it:
+// `globalThis[Symbol.for("cortexkit.vault")]`, a function of the plugin's id (its
+// enrollment-name prefix: `anthropic-auth`, `openai-auth`, `antigravity-auth` or
+// `claustrum-auth`) that answers a client of common-auth's `ClaustrumScopedClient` shape.
+// The client reaches the vault through the Thalamus module's vault relay, a Unix domain
+// socket (a named pipe on Windows) only this user can open, with the token of this module
+// start. The module answers under its own vault principal and gives each plugin only its
+// own share of the vault's rows; an unknown id gets a client whose every call is answered
+// `not_found`.
+//
+// The relay's address and token come from the launch environment, which the module builds
+// for each host it starts. They are read once, when the plugin loads, and removed from the
+// environment at once, so the tools an agent runs never inherit them. The hosted marker
+// (`CORTEXKIT_VAULT_HOST=thalamus`) stays: it tells every auth plugin it runs hosted.
+//
+// Replies pass through as the vault wrote them, decoded exactly as claustrum-client decodes
+// them, so a receipt carries the vault's own credential id, account id, project id, record
+// version and expiry, and nothing the relay made up.
+//
+// Errors are plain `Error`s with fixed messages, never request parameters or material:
+// - a vault refusal carries the vault's own `code`, `class` (`transient`, `permanent`,
+//   `auth_required`, `context_overflow`) and `action` (`gone`, `reauth`, `retry`,
+//   `reduce_and_retry`), as claustrum-client's `ClaustrumCredentialError` does;
+// - a relay that closed (a module restart, a lost socket) carries `code: "connection_closed"`,
+//   and one that didn't answer in time `code: "timeout"`, which common-auth reads as an
+//   unreachable vault, so plugins serve their last receipt as in a vault outage;
+// - a code the relay passed from the vault's error lane, or `unavailable` when the module
+//   couldn't reach the vault, carries only that `code`.
+//
+// opencode2-plugin/thalamus/vault.ts and pi-extension/thalamus/head/vault.ts are the same
+// file: each host loads its plugin from its own folder, so neither can import the other's
+// copy. Keep the two identical; the Pi extension's tests check that they are.
+import { connect } from "node:net";
+import type { Socket } from "node:net";
+
+export const RELAY_ENV = "THALAMUS_VAULT_RELAY";
+export const RELAY_TOKEN_ENV = "THALAMUS_VAULT_RELAY_TOKEN";
+const ACCESSOR = Symbol.for("cortexkit.vault");
+
+// How long a call waits for its answer. The module may read the vault's listing before it
+// answers, and gives each vault request 10 s.
+export const CALL_DEADLINE_MS = 25_000;
+// How long opening the connection may take, including the relay's answer to the token.
+export const CONNECT_DEADLINE_MS = 5_000;
+
+export type ReporterSource = "direct" | "relay_status_field" | "relay_message_parse";
+
+// What claustrum-client's `getScoped` answers.
+export type ServedCredential = {
+  material: string;
+  recordVersion: number;
+  expiresAtMs: number | null;
+  credentialId?: string;
+  projectId?: string;
+  accountId?: string;
+  email?: string;
+  orgName?: string;
+};
+
+export type ScopedInventoryRow = {
+  readonly id: string;
+  readonly categories: readonly string[];
+  readonly credentialType: string;
+  readonly serves: readonly string[];
+  readonly providerIds: readonly string[];
+  readonly planTier?: string;
+  readonly planTierSource?: "operator" | "detected";
+  readonly authMethod?: "apikey" | "chatgpt" | "antigravity" | "oauth";
+  readonly refreshAdapter?: string;
+  readonly state: string;
+  readonly recordVersion: number;
+  readonly operations: readonly string[];
+  readonly createdAtMs: number | null;
+  readonly accountId?: string;
+  readonly email?: string;
+  readonly orgName?: string;
+};
+
+export type ScopedGrantTuple = { readonly selectorKind: string; readonly selector: string; readonly operation: string };
+
+// What claustrum-client's `listScoped` answers.
+export type ScopedInventory = {
+  readonly rows: readonly ScopedInventoryRow[];
+  readonly view: string;
+  readonly grants: number | undefined;
+  readonly grantTuples: readonly ScopedGrantTuple[] | undefined;
+};
+
+export type ScopedWatchNotice = { kind: "changed"; epoch: string; seq: number; view: string; keys: string };
+export type ScopedWatchOutcome =
+  | { kind: "refused"; error: VaultError }
+  | { kind: "ended" }
+  | { kind: "not_accepting" }
+  | { kind: "transport_lost"; error: unknown }
+  | { kind: "unsupported" }
+  | { kind: "stopped" };
+export type ScopedWatch = { stop(): void; closed: Promise<ScopedWatchOutcome> };
+export type InsulaUsageWatch = { stop(): void; readonly closed: Promise<void> };
+
+// The client a plugin gets: common-auth's `ClaustrumScopedClient`.
+export type VaultClient = {
+  listScoped(enrollmentToken?: string): Promise<ScopedInventory>;
+  getScoped(input: { credentialId: string; enrollmentToken?: string; minTtlMs?: number }): Promise<ServedCredential>;
+  reportAuthFailureScoped(input: {
+    credentialId: string;
+    enrollmentToken?: string;
+    providerStatus: number;
+    recordVersion: number;
+    reporterSource: ReporterSource;
+  }): Promise<void>;
+  watchScoped(onNotice: (notice: ScopedWatchNotice) => void, options?: { enrollmentToken?: string }): ScopedWatch;
+  reportUsageScoped(input: { credentialId: string; reading: Record<string, unknown>; enrollmentToken?: string }): Promise<void>;
+  insula: {
+    connectionFile: string;
+    getUsage(): Promise<unknown>;
+    watchUsage(onNotice: (body: Uint8Array) => void): InsulaUsageWatch;
+  };
+  close(): void;
+};
+
+export type VaultAccessor = (pluginId: unknown) => VaultClient;
+
+const shared = globalThis as { [ACCESSOR]?: VaultAccessor };
+
+// Read the relay's address and token from `env`, remove both, and install the accessor.
+// Without both nothing is installed, and an accessor installed earlier in this process
+// stays. Answers whether it installed one.
+export function installVault(env: NodeJS.ProcessEnv = process.env) {
+  const address = env[RELAY_ENV];
+  const token = env[RELAY_TOKEN_ENV];
+  delete env[RELAY_ENV];
+  delete env[RELAY_TOKEN_ENV];
+  if (!address || !token) return false;
+  shared[ACCESSOR] = (pluginId) => createVaultClient({ address, token, plugin: typeof pluginId === "string" ? pluginId : "" });
+  return true;
+}
+
+// ---- Errors -------------------------------------------------------------------------
+
+const ERROR_CLASSES = ["transient", "permanent", "auth_required", "context_overflow"] as const;
+type ErrorClass = (typeof ERROR_CLASSES)[number];
+const ACTIONS: Record<ErrorClass, string> = {
+  permanent: "gone",
+  auth_required: "reauth",
+  context_overflow: "reduce_and_retry",
+  transient: "retry",
+};
+
+export type VaultError = Error & { code: string; class?: string; action?: string };
+
+function coded(message: string, fields: { code: string; class?: string; action?: string }): VaultError {
+  return Object.assign(new Error(message), fields);
+}
+
+// The relay closed, or couldn't be opened.
+function connectionClosed() {
+  return coded("the vault relay is not reachable", { code: "connection_closed" });
+}
+
+function timedOut() {
+  return coded("the vault relay did not answer in time", { code: "timeout" });
+}
+
+// A code the relay passed on without a reply body.
+function passedOn(code: unknown) {
+  return coded("the vault request failed", { code: typeof code === "string" ? code : "transport_error" });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasRefusal(response: unknown) {
+  return isRecord(response) && isRecord(response.result) && isRecord(response.result.error);
+}
+
+// The vault's refusal in `response`, as claustrum-client reads it: a known class with a
+// code, else `transient` with `fallback` for a missing code.
+function refusal(response: unknown, fallback = "invalid_response"): VaultError {
+  const result = isRecord(response) && isRecord(response.result) ? response.result : undefined;
+  const error = result && isRecord(result.error) ? result.error : undefined;
+  const rawClass = error?.class;
+  const rawCode = error?.code;
+  const known = typeof rawClass === "string" && (ERROR_CLASSES as readonly string[]).includes(rawClass);
+  const errorClass: ErrorClass = known && typeof rawCode === "string" ? rawClass as ErrorClass : "transient";
+  return coded("the vault refused the request", {
+    code: typeof rawCode === "string" ? rawCode : fallback,
+    class: errorClass,
+    action: ACTIONS[errorClass],
+  });
+}
+
+// ---- Decoding, as claustrum-client decodes the same replies --------------------------
+
+function recordVersion(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function optionalString(value: unknown): value is string | undefined {
+  return value === undefined || typeof value === "string";
+}
+
+export function decodeCredential(response: unknown): ServedCredential {
+  if (hasRefusal(response)) throw refusal(response);
+  const result = isRecord(response) && isRecord(response.result) ? response.result : undefined;
+  const payload = result?.payload;
+  if (!Array.isArray(payload) || payload.length === 0
+    || !payload.every((value) => typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 255)) {
+    throw refusal(response);
+  }
+  const version = recordVersion(result?.record_version);
+  if (version === undefined) throw refusal(response, "invalid_record_version");
+  const rawExpiry = result?.expires_at_ms;
+  const expiresAtMs = rawExpiry === undefined || rawExpiry === null
+    ? null
+    : typeof rawExpiry === "number" && Number.isFinite(rawExpiry) ? rawExpiry : undefined;
+  if (expiresAtMs === undefined) throw refusal(response, "invalid_expiry");
+  const credentialId = result?.credential_id;
+  const projectId = result?.project_id;
+  const accountId = result?.account_id;
+  const email = result?.email;
+  const orgName = result?.org_name;
+  if (!optionalString(credentialId) || !optionalString(projectId) || !optionalString(accountId)
+    || !optionalString(email) || !optionalString(orgName)) {
+    throw refusal(response);
+  }
+  let material: string;
+  try {
+    material = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(payload));
+  } catch {
+    throw refusal(response);
+  }
+  return { material, recordVersion: version, expiresAtMs, credentialId, projectId, accountId, email, orgName };
+}
+
+const GRANT_TUPLE_KEYS = ["operation", "selector", "selector_kind"] as const;
+
+export function decodeScopedInventory(response: unknown): ScopedInventory {
+  if (hasRefusal(response)) throw refusal(response);
+  const result = isRecord(response) && isRecord(response.result) ? response.result : undefined;
+  const rows = result?.credentials;
+  if (!Array.isArray(rows)) throw refusal(response);
+  const view = result?.view;
+  if (typeof view !== "string" || view.length === 0) throw refusal(response);
+  const decoded = rows.map<ScopedInventoryRow>((row) => {
+    if (!isRecord(row)) throw refusal(response);
+    const version = recordVersion(row.record_version);
+    if (version === undefined) throw refusal(response, "invalid_record_version");
+    const strings = (value: unknown): readonly string[] => {
+      if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) throw refusal(response);
+      return value;
+    };
+    if (typeof row.id !== "string" || typeof row.type !== "string" || typeof row.state !== "string") throw refusal(response);
+    const createdAtMs = row.created_at_ms === undefined || row.created_at_ms === null
+      ? null
+      : typeof row.created_at_ms === "number" && Number.isFinite(row.created_at_ms) ? row.created_at_ms : undefined;
+    if (createdAtMs === undefined) throw refusal(response);
+    const planTier = row.plan_tier;
+    if (planTier !== undefined && (typeof planTier !== "string" || !/^[a-z][a-z0-9_]{0,31}(?![\s\S])/.test(planTier))) {
+      throw refusal(response);
+    }
+    const authMethod = row.auth_method;
+    const planTierSource = row.plan_tier_source;
+    if (planTierSource !== undefined && planTierSource !== "operator" && planTierSource !== "detected") throw refusal(response);
+    if (authMethod !== undefined && authMethod !== "apikey" && authMethod !== "chatgpt"
+      && authMethod !== "antigravity" && authMethod !== "oauth") {
+      throw refusal(response);
+    }
+    if (!optionalString(row.refresh_adapter)) throw refusal(response);
+    if (!optionalString(row.account_id) || !optionalString(row.email) || !optionalString(row.org_name)) throw refusal(response);
+    return {
+      id: row.id,
+      categories: strings(row.categories),
+      credentialType: row.type,
+      serves: strings(row.serves),
+      providerIds: row.provider_ids === undefined ? [] : strings(row.provider_ids),
+      authMethod,
+      planTier,
+      planTierSource,
+      state: row.state,
+      refreshAdapter: row.refresh_adapter,
+      recordVersion: version,
+      operations: strings(row.operations),
+      createdAtMs,
+      accountId: row.account_id,
+      email: row.email,
+      orgName: row.org_name,
+    };
+  });
+  const rawGrants = result?.grants;
+  let grants: number | undefined;
+  if (rawGrants !== undefined) {
+    if (typeof rawGrants !== "number" || !Number.isSafeInteger(rawGrants) || rawGrants < 0) throw refusal(response);
+    grants = rawGrants;
+  }
+  const rawTuples = result?.grant_tuples;
+  let grantTuples: ScopedGrantTuple[] | undefined;
+  if (rawTuples !== undefined) {
+    if (!Array.isArray(rawTuples)) throw refusal(response);
+    grantTuples = rawTuples.map((tuple) => {
+      if (!isRecord(tuple) || Object.keys(tuple).length !== GRANT_TUPLE_KEYS.length
+        || !GRANT_TUPLE_KEYS.every((key) => typeof tuple[key] === "string")) {
+        throw refusal(response);
+      }
+      return { selectorKind: tuple.selector_kind as string, selector: tuple.selector as string, operation: tuple.operation as string };
+    });
+  }
+  return { rows: decoded, view, grants, grantTuples };
+}
+
+function decodeAccepted(response: unknown) {
+  if (hasRefusal(response)) throw refusal(response);
+  const result = isRecord(response) && isRecord(response.result) ? response.result : undefined;
+  if (result?.accepted !== true) throw refusal(response);
+}
+
+// A watch notice, exactly the vault's five fields.
+function decodeNotice(value: unknown): ScopedWatchNotice | undefined {
+  if (!isRecord(value) || Object.keys(value).sort().join(",") !== "epoch,keys,kind,seq,view"
+    || value.kind !== "changed" || typeof value.epoch !== "string" || value.epoch.length === 0
+    || !Number.isSafeInteger(value.seq) || (value.seq as number) <= 0
+    || typeof value.view !== "string" || typeof value.keys !== "string") {
+    return undefined;
+  }
+  return value as ScopedWatchNotice;
+}
+
+// ---- The connection to the relay ------------------------------------------------------
+
+type Pending = { resolve(reply: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
+type Streaming = { notice(value: unknown): void; end(end: Record<string, unknown>): void; lost(error: Error): void };
+
+type Link = {
+  socket: Socket;
+  ready: Promise<void>;
+  pending: Map<number, Pending>;
+  streams: Map<number, Streaming>;
+};
+
+export type RelayOptions = { address: string; token: string; plugin: string; deadlineMs?: number };
+
+export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DEADLINE_MS }: RelayOptions): VaultClient {
+  let link: Link | undefined;
+  let nextId = 1;
+  let closed = false;
+
+  function open(): Link {
+    const socket = connect(address);
+    const pending = new Map<number, Pending>();
+    const streams = new Map<number, Streaming>();
+    let buffered = "";
+    let settleReady: { resolve(): void; reject(error: Error): void } | undefined;
+    const ready = new Promise<void>((resolve, reject) => { settleReady = { resolve, reject }; });
+    // A caller that never awaits `ready` must not see an unhandled rejection.
+    ready.catch(() => {});
+    const opened: Link = { socket, ready, pending, streams };
+    const readyTimer = setTimeout(() => {
+      settleReady?.reject(timedOut());
+      socket.destroy();
+    }, CONNECT_DEADLINE_MS);
+    readyTimer.unref?.();
+    const lost = () => {
+      clearTimeout(readyTimer);
+      if (link === opened) link = undefined;
+      settleReady?.reject(connectionClosed());
+      settleReady = undefined;
+      for (const [, waiting] of pending) {
+        clearTimeout(waiting.timer);
+        waiting.reject(connectionClosed());
+      }
+      pending.clear();
+      for (const [, stream] of streams) stream.lost(connectionClosed());
+      streams.clear();
+    };
+    socket.setEncoding("utf8");
+    socket.on("connect", () => {
+      socket.write(JSON.stringify({ token, plugin }) + "\n");
+    });
+    socket.on("data", (chunk: string) => {
+      buffered += chunk;
+      let end: number;
+      while ((end = buffered.indexOf("\n")) >= 0) {
+        const text = buffered.slice(0, end);
+        buffered = buffered.slice(end + 1);
+        let line: Record<string, unknown>;
+        try {
+          const parsed: unknown = JSON.parse(text);
+          if (!isRecord(parsed)) continue;
+          line = parsed;
+        } catch {
+          continue;
+        }
+        if (line.ready === true) {
+          clearTimeout(readyTimer);
+          settleReady?.resolve();
+          settleReady = undefined;
+          continue;
+        }
+        const id = line.id;
+        if (typeof id !== "number") continue;
+        const waiting = pending.get(id);
+        if (waiting) {
+          pending.delete(id);
+          clearTimeout(waiting.timer);
+          if ("reply" in line) waiting.resolve(line.reply);
+          else waiting.reject(passedOn(isRecord(line.error) ? line.error.code : undefined));
+          continue;
+        }
+        const stream = streams.get(id);
+        if (!stream) continue;
+        if ("notice" in line) stream.notice(line.notice);
+        else if (isRecord(line.end)) {
+          streams.delete(id);
+          stream.end(line.end);
+        }
+      }
+    });
+    socket.on("error", () => {});
+    socket.on("close", lost);
+    return opened;
+  }
+
+  async function connected(): Promise<Link> {
+    if (closed) throw coded("the vault client is closed", { code: "client_closed" });
+    link ??= open();
+    const current = link;
+    await current.ready;
+    return current;
+  }
+
+  async function call(op: string, params: Record<string, unknown>): Promise<unknown> {
+    const current = await connected();
+    if (current.socket.destroyed) throw connectionClosed();
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        current.pending.delete(id);
+        reject(timedOut());
+      }, deadlineMs);
+      timer.unref?.();
+      current.pending.set(id, { resolve, reject, timer });
+      current.socket.write(JSON.stringify({ id, op, params }) + "\n");
+    });
+  }
+
+  // Start a watch on the relay; `stream` hears its notices and its end.
+  function watch(op: string, stream: Streaming, stopped: () => boolean) {
+    let id: number | undefined;
+    let current: Link | undefined;
+    void connected().then((opened) => {
+      if (stopped()) return;
+      current = opened;
+      id = nextId++;
+      opened.streams.set(id, stream);
+      opened.socket.write(JSON.stringify({ id, op, params: {} }) + "\n");
+    }, (error: Error) => stream.lost(error));
+    return () => {
+      if (current && id !== undefined && current.streams.delete(id) && !current.socket.destroyed) {
+        current.socket.write(JSON.stringify({ id, stop: true }) + "\n");
+      }
+    };
+  }
+
+  function watchScoped(onNotice: (notice: ScopedWatchNotice) => void): ScopedWatch {
+    let settled = false;
+    let resolve!: (outcome: ScopedWatchOutcome) => void;
+    let reject!: (error: Error) => void;
+    const closedPromise = new Promise<ScopedWatchOutcome>((yes, no) => { resolve = yes; reject = no; });
+    let unwatch = () => {};
+    const finish = (outcome: ScopedWatchOutcome | Error) => {
+      if (settled) return;
+      settled = true;
+      unwatch();
+      if (outcome instanceof Error) reject(outcome);
+      else resolve(outcome);
+    };
+    unwatch = watch("auth.watch_scoped", {
+      notice(value) {
+        if (settled) return;
+        const notice = decodeNotice(value);
+        if (!notice) {
+          finish(coded("the vault sent a notice it can't have sent", { code: "invalid_notice" }));
+          return;
+        }
+        try {
+          onNotice(notice);
+        } catch {
+          finish(coded("the watch's notice handler failed", { code: "callback_failed" }));
+        }
+      },
+      end(end) {
+        switch (end.kind) {
+          case "refused": finish({ kind: "refused", error: refusal(end.reply) }); break;
+          case "not_accepting": finish({ kind: "not_accepting" }); break;
+          case "unsupported": finish({ kind: "unsupported" }); break;
+          case "ended": finish({ kind: "ended" }); break;
+          default: finish({ kind: "transport_lost", error: connectionClosed() });
+        }
+      },
+      lost(error) {
+        finish({ kind: "transport_lost", error });
+      },
+    }, () => settled);
+    return { stop: () => finish({ kind: "stopped" }), closed: closedPromise };
+  }
+
+  function watchUsage(onNotice: (body: Uint8Array) => void): InsulaUsageWatch {
+    let settled = false;
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const closedPromise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
+    let unwatch = () => {};
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      unwatch();
+      if (error) reject(error);
+      else resolve();
+    };
+    unwatch = watch("usage.watch", {
+      notice(value) {
+        if (settled) return;
+        onNotice(new TextEncoder().encode(JSON.stringify(value)));
+      },
+      end(end) {
+        if (end.kind === "ended") finish();
+        else if (end.kind === "refused") finish(passedOn(end.code));
+        else finish(connectionClosed());
+      },
+      lost(error) {
+        finish(error);
+      },
+    }, () => settled);
+    return { stop: () => finish(), closed: closedPromise };
+  }
+
+  return {
+    async listScoped() {
+      return decodeScopedInventory(await call("credential.list_scoped", {}));
+    },
+    async getScoped(input) {
+      const params: Record<string, unknown> = { credential_id: input.credentialId };
+      if (input.minTtlMs !== undefined) params.min_ttl_ms = input.minTtlMs;
+      return decodeCredential(await call("credential.get_scoped", params));
+    },
+    async reportAuthFailureScoped(input) {
+      decodeAccepted(await call("credential.report_auth_failure", {
+        credential_id: input.credentialId,
+        provider_status: input.providerStatus,
+        record_version: input.recordVersion,
+        reporter_source: input.reporterSource,
+      }));
+    },
+    watchScoped,
+    async reportUsageScoped(input) {
+      decodeAccepted(await call("usage.report_scoped", { credential_id: input.credentialId, reading: input.reading }));
+    },
+    insula: {
+      connectionFile: address,
+      getUsage: () => call("usage.get", {}),
+      watchUsage,
+    },
+    close() {
+      closed = true;
+      link?.socket.destroy();
+      link = undefined;
+    },
+  };
+}

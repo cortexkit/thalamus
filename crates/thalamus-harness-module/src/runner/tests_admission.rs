@@ -117,3 +117,52 @@ async fn the_owners_principal_on_a_flow_or_run_route_is_not_the_owner() {
         .await
         .expect("the owner on a plain route reads its session");
 }
+
+/// Every `run.cancel` admission lets through logs one line naming the session, the caller,
+/// the run it named and the answer, whether it stopped a run or named one that isn't
+/// running, so a Stop that named the wrong run can be told from one that never arrived. A
+/// caller admission refuses never reaches it; the caller sees that refusal by code.
+#[tokio::test]
+async fn every_run_cancel_logs_the_run_it_named_and_the_answer() {
+    let (lines, _guard) = crate::logging::tests::Lines::of(&["run.cancel"]);
+    let f = fixture();
+    let reply = f
+        .call(&owner(), "session.send", send("hello there", "first"))
+        .await
+        .unwrap();
+    let running = reply["run_id"].as_str().unwrap().to_owned();
+    f.call(
+        &owner(),
+        "run.cancel",
+        json!({"run_id": "run_not_this_one"}),
+    )
+    .await
+    .unwrap();
+    f.call(&owner(), "run.cancel", json!({"run_id": running}))
+        .await
+        .unwrap();
+    let logged: Vec<(String, String)> = lines
+        .taken()
+        .into_iter()
+        .map(|line| {
+            assert_eq!(line.target, "runner", "{line:?}");
+            assert_eq!(
+                line.fields["session"],
+                owner().session_ref().unwrap(),
+                "{line:?}"
+            );
+            assert!(line.fields.contains_key("caller"), "{line:?}");
+            (
+                line.fields["run_id"].clone(),
+                line.fields["outcome"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        logged,
+        [
+            ("run_not_this_one".to_owned(), "not_active".to_owned()),
+            (running, "ack".to_owned()),
+        ]
+    );
+}

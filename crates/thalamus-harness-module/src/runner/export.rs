@@ -719,24 +719,14 @@ mod tests_opencode2_real;
 /// a real one. Nothing is recorded when the variable is unset.
 #[cfg(test)]
 pub(crate) fn record_sample(host: &str, reply: &Value, scratch: &[&Path]) {
-    let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") else {
+    let Some((repo, dir)) = sample_folder(host) else {
         return;
     };
-    let repo =
-        std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
-    let dir = repo.join(dir).join(host);
-    std::fs::create_dir_all(&dir).unwrap();
     let path = PathBuf::from(reply["path"].as_str().unwrap());
     let extension = path.extension().unwrap().to_str().unwrap().to_owned();
     let stem = path.file_stem().unwrap().to_str().unwrap();
     let side = path.with_file_name(format!("{stem}.sends.json"));
-    let scrub = |file: &Path| -> Vec<u8> {
-        let mut text = String::from_utf8(std::fs::read(file).unwrap()).unwrap();
-        for folder in scratch {
-            text = text.replace(folder.to_str().unwrap(), "/scratch");
-        }
-        text.replace(repo.to_str().unwrap(), "/repo").into_bytes()
-    };
+    let scrub = |file: &Path| scrub_sample(std::fs::read(file).unwrap(), &repo, scratch);
     let export = scrub(&path);
     std::fs::write(dir.join(format!("export.{extension}")), &export).unwrap();
     std::fs::write(dir.join("export.sends.json"), scrub(&side)).unwrap();
@@ -753,4 +743,68 @@ pub(crate) fn record_sample(host: &str, reply: &Value, scratch: &[&Path]) {
         serde_json::to_string_pretty(&reply).unwrap() + "\n",
     )
     .unwrap();
+}
+
+/// Records the session's `session.entries` beside its sample, as `provider` (the session's
+/// compaction provider) reads it: full detail from the first entry on, a page at a time
+/// following `next_after`, each page's answer written as the runner served it (the
+/// `result` member of the wire reply) to `entries-<n>.json`, numbered from 1. They are
+/// scrubbed as the export is, so the entries and the export a reader imports name the same
+/// folders. Nothing is recorded when `THALAMUS_RECORD_DIR` is unset.
+#[cfg(test)]
+pub(crate) async fn record_entries(
+    runner: &Runner,
+    provider: &Binding,
+    host: &str,
+    scratch: &[&Path],
+) {
+    use cortexkit_role_compaction::read::{Detail, ReadRequest, Select};
+    let Some((repo, dir)) = sample_folder(host) else {
+        return;
+    };
+    let mut after_ordinal = None;
+    for page in 1.. {
+        let select = Select::After {
+            after_ordinal,
+            limit: None,
+        };
+        let params = serde_json::to_value(ReadRequest::new(select, Detail::Full)).unwrap();
+        let body = json!({"method": "session.entries", "params": params}).to_string();
+        let served = Box::pin(runner.dispatch(provider, body.as_bytes()))
+            .await
+            .unwrap_or_else(|refusal| panic!("session.entries refused: {refusal:?}"));
+        std::fs::write(
+            dir.join(format!("entries-{page}.json")),
+            scrub_sample(served.clone().into_bytes(), &repo, scratch),
+        )
+        .unwrap();
+        let answer: Value = serde_json::from_str(&served).unwrap();
+        match answer["next_after"].as_u64() {
+            Some(next) => after_ordinal = Some(next),
+            None => break,
+        }
+    }
+}
+
+/// The repository's root and the folder `host`'s sample is recorded in, made if missing,
+/// or nothing when `THALAMUS_RECORD_DIR` is unset.
+#[cfg(test)]
+fn sample_folder(host: &str) -> Option<(PathBuf, PathBuf)> {
+    let dir = std::env::var_os("THALAMUS_RECORD_DIR")?;
+    let repo =
+        std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+    let dir = repo.join(dir).join(host);
+    std::fs::create_dir_all(&dir).unwrap();
+    Some((repo, dir))
+}
+
+/// `bytes` with each of the test's `scratch` folders written as `/scratch` and the
+/// repository's own folder as `/repo`.
+#[cfg(test)]
+fn scrub_sample(bytes: Vec<u8>, repo: &Path, scratch: &[&Path]) -> Vec<u8> {
+    let mut text = String::from_utf8(bytes).unwrap();
+    for folder in scratch {
+        text = text.replace(folder.to_str().unwrap(), "/scratch");
+    }
+    text.replace(repo.to_str().unwrap(), "/repo").into_bytes()
 }

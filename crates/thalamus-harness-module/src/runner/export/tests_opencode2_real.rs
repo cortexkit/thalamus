@@ -3,8 +3,9 @@
 //! send waits, then exported held and idle. The file is OpenCode's own export byte for
 //! byte, the answer's digest, count, newest message and tag floor match it, and the side
 //! file lists each send. With `THALAMUS_RECORD_DIR` set (a folder relative to the
-//! repository root), the export, its side file and the answer are recorded there under
-//! `opencode2/`, with the test's scratch folder replaced by `/scratch`.
+//! repository root), the export, its side file, the answer and every page of the
+//! session's `session.entries` are recorded there under `opencode2/`, with the test's
+//! scratch folder replaced by `/scratch`.
 use super::*;
 use crate::runner::tests::fakes::{FakeProvider, ProviderHandle};
 use crate::runner::tests::{owner, settle};
@@ -490,5 +491,11 @@ async fn real_opencode2_head_exports_for_broca() {
     );
 
     record_sample("opencode2", &reply, &[&rig.root]);
+    let mut compaction = mc.clone();
+    compaction.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    record_entries(&rig.runner, &compaction, "opencode2", &[&rig.root]).await;
     rig.running.shutdown().await;
 }
