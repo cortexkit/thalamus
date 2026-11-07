@@ -357,10 +357,15 @@ impl CompactionStore {
         let empty_outbox = serde_json::to_string(&Outbox::default())?;
         let empty_setup = serde_json::to_string(&SetupState::default())?;
         let waiting = span("store/wait");
-        self.0.with_conn(|conn| {
+        // Held from the last statement until the commit after it.
+        let committing = std::cell::Cell::new(None);
+        // Fenced, as every runner write is: during a deploy the draining process can still
+        // finish a notice or a step after its replacement took the store over, and must
+        // not put back an outbox, a Setup status or views the new process already moved
+        // past. Its write is refused instead.
+        self.0.with_conn_fenced(|tx| {
             drop(waiting);
-            let tx = conn.unchecked_transaction()?;
-            insert_numbers(&tx, session_ref, at_ms, numbers)?;
+            insert_numbers(tx, session_ref, at_ms, numbers)?;
             if let Some(views) = &views {
                 tx.execute(
                     "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES(?1,?2,?3,?4) \
@@ -376,9 +381,10 @@ impl CompactionStore {
                     params![session_ref, outbox, setup, requests],
                 )?;
             }
-            let _span = span("store/commit");
-            tx.commit()
+            committing.set(Some(span("store/commit")));
+            Ok(())
         })?;
+        drop(committing);
         Ok(())
     }
 
@@ -386,10 +392,10 @@ impl CompactionStore {
     /// The highest history version it served stays (the floor, see the module notes), so
     /// a session moved back under the same id never serves a version apps already hold.
     pub fn erase(&self, session_ref: &str) -> Result<(), crate::Error> {
-        self.0.with_conn(|conn| {
-            // One transaction: a progress row left without its views' row would come back
-            // as the state of a session moved here again under the same id.
-            let tx = conn.unchecked_transaction()?;
+        // One transaction: a progress row left without its views' row would come back as
+        // the state of a session moved here again under the same id. Fenced as
+        // [`Self::write`] is.
+        self.0.with_conn_fenced(|tx| {
             for table in [
                 "runner_compaction_session",
                 "runner_compaction_progress",
@@ -401,7 +407,7 @@ impl CompactionStore {
                     params![session_ref],
                 )?;
             }
-            tx.commit()
+            Ok(())
         })?;
         Ok(())
     }
@@ -449,17 +455,15 @@ impl CompactionStore {
             .iter()
             .map(|(mid, view)| Ok((mid.as_str(), serde_json::to_string(view)?)))
             .collect::<Result<_, serde_json::Error>>()?;
-        self.0.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            {
-                let mut insert = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO runner_reply_view(session_ref,mid,view) VALUES(?1,?2,?3)",
-                )?;
-                for (mid, view) in &encoded {
-                    insert.execute(params![session_ref, mid, view])?;
-                }
+        // Fenced as [`Self::write`] is.
+        self.0.with_conn_fenced(|tx| {
+            let mut insert = tx.prepare_cached(
+                "INSERT OR IGNORE INTO runner_reply_view(session_ref,mid,view) VALUES(?1,?2,?3)",
+            )?;
+            for (mid, view) in &encoded {
+                insert.execute(params![session_ref, mid, view])?;
             }
-            tx.commit()
+            Ok(())
         })?;
         Ok(())
     }
@@ -555,7 +559,8 @@ impl CompactionStore {
     /// Record that the session served `version`. The floor only rises.
     pub fn raise_history_floor(&self, session_ref: &str, version: u64) -> Result<(), crate::Error> {
         let version = i64::try_from(version).map_err(|_| "history_version_too_large")?;
-        self.0.with_conn(|conn| {
+        // Fenced as [`Self::write`] is.
+        self.0.with_conn_fenced(|conn| {
             conn.execute(
                 "INSERT INTO runner_history_floor(session_ref,history_version) VALUES(?1,?2) \
                  ON CONFLICT(session_ref) DO UPDATE SET history_version=MAX(history_version,excluded.history_version)",
@@ -603,4 +608,105 @@ fn insert_numbers(
         insert.execute(params![session_ref, number, at_ms, mid, part])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod superseded_writer {
+    use super::*;
+
+    /// Every row of the compaction state tables, in a fixed order.
+    fn rows(conn: &rusqlite::Connection) -> Vec<String> {
+        let mut rows = Vec::new();
+        for table in [
+            "runner_compaction_session",
+            "runner_compaction_progress",
+            "runner_part_number",
+            "runner_reply_view",
+            "runner_history_floor",
+        ] {
+            let mut query = conn
+                .prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2"))
+                .unwrap();
+            let width = query.column_count();
+            let found = query
+                .query_map([], |row| {
+                    (0..width)
+                        .map(|at| row.get::<_, rusqlite::types::Value>(at).map(|v| format!("{v:?}")))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .map(|values| format!("{table}: {}", values.join(" | ")))
+                })
+                .unwrap();
+            rows.extend(found.map(Result::unwrap));
+        }
+        rows
+    }
+
+    /// A newer writer that took the store over stamps a fence epoch above this store's,
+    /// as when a draining process is still running after its replacement took the lease.
+    /// Every compaction-state write the older process then makes is refused, and what the
+    /// newer process stored stays as it was.
+    #[test]
+    fn a_superseded_writer_changes_no_compaction_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let (store, _ledger) = crate::tests::open(&path);
+        let compaction = CompactionStore::open(store.clone()).unwrap();
+        let mut stored = Stored::default();
+        stored.outbox.wrote();
+        compaction.put("s1", &stored).unwrap();
+        compaction
+            .record_numbers("s1", 5, &[(1, "m1".into(), "p1".into())])
+            .unwrap();
+        compaction
+            .put_reply_views("s1", &[("m1".into(), AppliedView::new(1, "c"))])
+            .unwrap();
+        compaction.raise_history_floor("s1", 3).unwrap();
+
+        let newer = rusqlite::Connection::open(&path).unwrap();
+        newer
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS cortexkit_fence (
+                     id INTEGER PRIMARY KEY CHECK (id = 0), epoch INTEGER NOT NULL)",
+            )
+            .unwrap();
+        newer
+            .execute(
+                "INSERT INTO cortexkit_fence (id, epoch) VALUES (0, ?1)
+                 ON CONFLICT(id) DO UPDATE SET epoch = excluded.epoch",
+                [store.epoch() as i64 + 1],
+            )
+            .unwrap();
+        let before = rows(&newer);
+        assert!(!before.is_empty());
+
+        let mut changed = Stored::default();
+        changed.setup.ready = true;
+        let mut saved = compaction.load_to_change("s1").unwrap();
+        saved.stored.setup.ready = true;
+        let writes: [(&str, Result<(), crate::Error>); 6] = [
+            ("put", compaction.put("s1", &changed)),
+            ("save", compaction.save("s1", &mut saved)),
+            (
+                "record_numbers",
+                compaction.record_numbers("s1", 9, &[(2, "m2".into(), "p2".into())]),
+            ),
+            (
+                "put_reply_views",
+                compaction.put_reply_views("s1", &[("m2".into(), AppliedView::new(2, "d"))]),
+            ),
+            (
+                "raise_history_floor",
+                compaction.raise_history_floor("s1", 7),
+            ),
+            ("erase", compaction.erase("s1")),
+        ];
+        for (name, written) in writes {
+            let refused = written.expect_err(name).to_string();
+            assert!(
+                refused.contains("fenced write rejected"),
+                "{name} refused for the wrong reason: {refused}"
+            );
+        }
+        assert_eq!(rows(&newer), before);
+    }
 }
