@@ -76,6 +76,20 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Mark `mid` counted when `earlier` is: the same model step, stored again under a new
+    /// id (a Claude Code answer first stored under its content hash, now under its
+    /// provider message id), so storing it again counts nothing. The mark under `earlier`
+    /// stays, so a message stored later under that id doesn't count the step again
+    /// either. Whether `mid` was newly marked.
+    pub(crate) fn count_step_as(&self, earlier: &str, mid: &str) -> rusqlite::Result<bool> {
+        let marked = self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_usage_step(session_ref,mid)
+             SELECT session_ref,?3 FROM harness_runner_usage_step WHERE session_ref=?1 AND mid=?2",
+            params![self.session_ref, earlier, mid],
+        )?;
+        Ok(marked > 0)
+    }
+
     /// The index row of the newest user message the lineage holds (one row, never
     /// history), its body there only when the runner holds it: the caller reads the rest
     /// back from the harness after its transaction.

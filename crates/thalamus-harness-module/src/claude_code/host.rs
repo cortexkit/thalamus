@@ -789,6 +789,23 @@ impl ClaudeCodeHost {
             }
             Err(error) => return self.hold_up(&runner, session, &error.to_string()),
         };
+        // For tests: a session followed as builds before provider message ids followed it.
+        #[cfg(test)]
+        let entries = if HASH_IDS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&session.reference)
+        {
+            entries
+                .into_iter()
+                .map(|entry| super::journal::EntryRef {
+                    mid: entry.hash_mid.clone(),
+                    ..entry
+                })
+                .collect()
+        } else {
+            entries
+        };
         if let Err(error) = self.land(&journal, session) {
             tracing::warn!(target: "claude_code", session = %session.reference, %error, "a landing couldn't be recorded; the next pass tries again");
             session.retry_later();
@@ -879,18 +896,12 @@ impl ClaudeCodeHost {
         drop(journal);
         if rewritten {
             tracing::info!(target: "claude_code", session = %session.reference, kept = common, held = stored, "Claude Code rewrote the newest messages; keeping the ones before");
-            if let Err(error) = runner
-                .keep_surviving_prefix(&session.reference, common)
-                .await
-            {
-                tracing::warn!(target: "claude_code", session = %session.reference, %error, "the rewritten history wasn't taken in; the next pass tries again");
-                session.retry_later();
-                return;
-            }
         }
         if !fresh.is_empty() {
+            // A rewrite's survivors and the messages after them are taken in by one write.
+            let rewrite = rewritten.then_some(common);
             if let Err(error) = self
-                .hand_over(&runner, session, &fresh, bodies, responses)
+                .hand_over(&runner, session, &fresh, bodies, responses, rewrite)
                 .await
             {
                 tracing::warn!(target: "claude_code", session = %session.reference, %error, "new messages weren't taken in; the next pass tries again");
@@ -940,6 +951,9 @@ impl ClaudeCodeHost {
         Ok(())
     }
 
+    /// Hand `fresh`, the journal's entries the runner doesn't hold, to the runner. With
+    /// `rewrite`, Claude Code rewrote the session's history after its first so many
+    /// entries: the runner keeps those and stores `fresh` after them in one write.
     async fn hand_over(
         &self,
         runner: &Arc<Runner>,
@@ -947,6 +961,7 @@ impl ClaudeCodeHost {
         fresh: &[&super::journal::EntryRef],
         mut bodies: HashMap<String, Value>,
         step_facts: Vec<crate::bridge::shim_v4::StepFacts>,
+        rewrite: Option<usize>,
     ) -> Result<(), crate::Error> {
         use crate::bridge::shim_v4::{Batch, Message, Step, WindowIngest};
         let lineage = runner
@@ -970,26 +985,38 @@ impl ClaudeCodeHost {
                 message: body,
             });
         }
-        runner
-            .batch(
-                &session.reference,
-                Batch {
-                    lineage,
-                    base: None,
-                    messages,
-                    steps: if step_facts.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![Step {
-                            step_facts,
-                            ..Default::default()
-                        }]
-                    },
-                    refusal: None,
-                    resync: None,
-                },
-            )
-            .await?;
+        let batch = Batch {
+            lineage,
+            base: None,
+            messages,
+            steps: if step_facts.is_empty() {
+                Vec::new()
+            } else {
+                vec![Step {
+                    step_facts,
+                    ..Default::default()
+                }]
+            },
+            refusal: None,
+            resync: None,
+        };
+        match rewrite {
+            Some(count) => {
+                // An answer stored under its content hash before entries were keyed by
+                // provider message id is the same message stored again.
+                let earlier_ids = fresh
+                    .iter()
+                    .filter(|entry| entry.hash_mid != entry.mid)
+                    .map(|entry| (entry.mid.clone(), entry.hash_mid.clone()))
+                    .collect();
+                runner
+                    .replace_after_prefix(&session.reference, count, batch, earlier_ids)
+                    .await?;
+            }
+            None => {
+                runner.batch(&session.reference, batch).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1231,6 +1258,13 @@ static FOLLOW_PASSES: Mutex<std::collections::BTreeMap<uuid::Uuid, u64>> =
 #[cfg(test)]
 pub(crate) static INDEX_READS: Mutex<std::collections::BTreeMap<uuid::Uuid, u64>> =
     Mutex::new(std::collections::BTreeMap::new());
+
+/// For tests: sessions whose follower keys every entry by its content hash
+/// ([`super::journal::EntryRef::hash_mid`]), by session reference, as builds before
+/// provider message ids did, so a test can hold the history such a build stored.
+#[cfg(test)]
+pub(crate) static HASH_IDS: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
 
 /// Read `session`'s file whenever something may have changed it, and at a steady pace,
 /// until the session is detached.
