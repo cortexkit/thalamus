@@ -529,19 +529,19 @@ async fn a_held_call_survives_a_module_restart() {
     });
     let restarted = hosted.restarted();
     hosted.late_result("msg_1/call_11", "DEPLOYED");
-    let answer = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let answer = hosted
-                .call_on(&restarted, ToolOp::Execute, &call)
-                .await
-                .unwrap();
-            if answer != json!({"pending": true}) {
-                return answer;
-            }
+    // The new run waits for the call from its start, before the host asks again: the
+    // late result is recorded with no request in flight.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while hosted.record("msg_1/call_11").unwrap().state != CallState::Done {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("the late result reached the new run");
+    .expect("the new run took the late result");
+    let answer = hosted
+        .call_on(&restarted, ToolOp::Execute, &call)
+        .await
+        .unwrap();
     assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
     assert_eq!(
         answer["result"]["result"]["content"][0]["text"], "DEPLOYED",
@@ -741,5 +741,50 @@ async fn a_call_whose_result_the_history_holds_is_not_answered_again() {
         hosted.execute(call).await.unwrap(),
         json!({"accepted": false, "reason": super::durable::NO_LONGER_HELD})
     );
+    assert_eq!(hosted.runs("bash"), 1);
+}
+
+/// A held call's late result reaches the run that sent it: it is recorded as the
+/// call's outcome in the write that takes the feed's stored entries, then answered.
+#[tokio::test]
+async fn a_held_calls_late_result_is_recorded_before_it_is_answered() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"held": {"reason": "awaiting_consent"}}));
+    hosted
+        .provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    let call = bash("call_16", json!({"command": "deploy"}));
+    let (answer, ()) = tokio::join!(hosted.execute(call.clone()), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while hosted
+                .record("msg_1/call_16")
+                .is_none_or(|record| record.state != CallState::Held)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the provider held the call");
+        hosted.late_result("msg_1/call_16", "CONSENTED");
+    });
+    let answer = answer.unwrap();
+    assert_eq!(
+        answer["result"]["result"]["content"][0]["text"], "CONSENTED",
+        "{answer}"
+    );
+    let record = hosted.record("msg_1/call_16").unwrap();
+    assert_eq!(record.state, CallState::Done);
+    assert_eq!(record.outcome, Some(answer["result"].clone()));
+    assert!(hosted
+        .ledger
+        .lock()
+        .unwrap()
+        .late_entries("aft", "msg_1/call_16")
+        .unwrap()
+        .is_empty());
+    assert_eq!(hosted.execute(call).await.unwrap(), answer);
     assert_eq!(hosted.runs("bash"), 1);
 }

@@ -217,6 +217,19 @@ impl Endpoint {
         )
     }
 
+    /// [`Endpoint::request`], for tests.
+    #[cfg(test)]
+    pub(crate) async fn test_request(
+        &self,
+        key: &str,
+        reference: &str,
+        session: &str,
+        path: &str,
+        value: Value,
+    ) -> Result<Value, &'static str> {
+        self.request(key, reference, session, path, value).await
+    }
+
     async fn request(
         &self,
         key: &str,
@@ -615,6 +628,13 @@ pub struct Listener {
 }
 impl Drop for Listener {
     fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+impl Listener {
+    /// Stop accepting the plugin's connections, as the end of the module's process does.
+    #[cfg(test)]
+    pub(crate) fn stop(&self) {
         self.task.abort();
     }
 }
