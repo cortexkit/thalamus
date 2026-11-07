@@ -58,10 +58,11 @@ holds the integration tests, including `real_daemon_e2e.rs` against a real daemo
 ## Where to add code
 
 - **A runner op or capability group**: the op in `runner/`, its name in the host's list
-  in `runner.rs` (`OPS_OPENCODE2`, `GROUPS_OPENCODE2`, `OPS_PI`, `GROUPS_PI`) only once
+  in `runner.rs` (`OPS_OPENCODE2`, `GROUPS_OPENCODE2`, `OPS_PI`, `GROUPS_PI`,
+  `OPS_CLAUDE_CODE`, `GROUPS_CLAUDE_CODE`) only once
   the host serves it end to end, and [docs/harness-llm-runner.md](docs/harness-llm-runner.md).
   The `role.describe` tests pin each list.
-- **Host behaviour**: the host's module (`opencode2*`, `pi_head*`) behind
+- **Host behaviour**: the host's module (`opencode2*`, `pi_head*`, `claude_code*`) behind
   `runner::host::Host`, with the matching change in its plugin or extension. Keep the
   runner host-neutral.
 - **Compaction**: contract rules in `neutral/`, their wiring in `runner/compaction.rs`,
@@ -96,7 +97,8 @@ subconscious checkout must hold the daemon commit pinned in `Cargo.toml`'s
 6. `cargo nextest run --locked -p <crate> -E 'kind(test)' --run-ignored=all` for each
    crate with `tests/real_daemon_e2e.rs`, with `THALAMUS_SUBCONSCIOUS_ROOT` set to the
    pinned daemon tree;
-7. `npm ci` in `pi-extension/thalamus`, then every `node --test` line in `ci.yml`;
+7. `npm ci` and `npm run typecheck` in `pi-extension/thalamus` and
+   `opencode2-plugin/thalamus`, then every `node --test` line in `ci.yml`;
 8. `python3 probes/ckdev_test_names.py` and `python3 probes/ignored_unit_tests.py`;
 9. every `python3 -m unittest` line in `ci.yml` except the pin-reachability one.
 

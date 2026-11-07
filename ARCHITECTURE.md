@@ -114,8 +114,8 @@ Both modules:
 6. **Reads.** `session.read`, `session.history` and `session.head` page through the
    runner's index and read each body back from the server
    (`GET /api/session/{id}/message/{mid}`), checking it against the digest taken when
-   the message arrived. A body that no longer matches is refused, never served in its
-   place.
+   the message arrived; bodies read lately are kept in memory for repeat reads. A body
+   that no longer matches is refused, never served in its place.
 
 A **fork** answers a side question against a head's last served request, in an empty
 child session of the head that shares its prompt cache. The plugin rebuilds the head's
@@ -135,6 +135,10 @@ A Pi head runs the same runner with a different host:
   admits and freezes it, and answers a session-scoped token.
 - **Sends.** The owner sends turns with `session.send`. The extension watches the
   module for deliveries, claims each one and gives it to Pi.
+- **Control.** The module drives each hosted Pi over Pi's RPC: it reads run state
+  (`get_state`), stops a turn (`clear_queue`, then `abort`), and sets a run's model
+  (`set_model`, `set_thinking_level`). A Pi whose attach is refused, or doesn't arrive
+  within 30 s of its start, is stopped and started again.
 - **Model request.** The extension's `context` hook sends Pi's new session entries,
   then asks for the request's plan (`POST /pi/step`), renders the messages from Pi's
   own journal with it, and returns them to Pi.
@@ -211,17 +215,24 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   in-flight delivery `outcome_unknown`); pin the executable for host launches; write
   the backup catalog; open the runner, session events, routing and compaction (sessions
   a restore affected start a new history line, so no cursor or number handed out before
-  the restore is used again); start the host; serve.
+  the restore is used again); open the vault relay when configured; start the hosts
+  (OpenCode 2, then Claude Code's MCP server and gateway); serve. If Claude Code's
+  servers can't start, only Claude Code sessions are refused. A store that can't open
+  leaves the module answering with `Degraded` health and no runner.
 - **Hosts.** The OpenCode 2 server starts when a session needs it, or at start when
-  live sessions are recorded, and is replaced only after its process exits. Hosted Pi
-  heads are restarted after a delay of one second, doubling to at most a minute.
+  live sessions are recorded. A watcher starts it again when its process exits, and
+  replaces it when it has answered no liveness probe for 120 s (at least 8 in a row); a
+  server that is only slow is kept, because stopping it ends every session's turn in
+  flight. A hosted Pi that exits is started again after one second; while starts keep
+  failing or ending within a minute, the wait doubles, to at most a minute.
 - **Retention.** An idle session expires at its last activity plus its retention. The
   removal is journaled before its rows are erased. The harness's own copy of a finished
   session (its rows on the OpenCode 2 server, or its Claude Code folder) is erased only
   once Astrocyte, which reads it for billing, reports that it has read past the
   session's end. Heads are never erased.
 - **Stop.** When the daemon closes the control connection, the module stops the runner
-  and its hosts, sweeps the ledger again and closes high-water.
+  and its hosts within 25 s, sweeps the ledger again and closes high-water. Every turn
+  in flight ends with it.
 - **Health.** `health.check` answers `Ok` or `Degraded`, never `Failing`, while the
   process can answer.
 
