@@ -313,6 +313,11 @@ LOCAL_HOST_BINARY = {
     # changes no read, and the one that finishes raises the history version once and
     # counts no spend again.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write",
+    # A long mutating plan tool call is recorded under its key before its provider sees
+    # it, and run.cancel and an interrupting send stop it in the module's lane; a module
+    # restart sends a lost pure call again exactly once.
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_cancel_and_an_interrupt_stop_a_long_mutating_call",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_restart_sends_a_lost_pure_call_again_once",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",
