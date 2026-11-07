@@ -22,7 +22,7 @@ import type {
   ToolEditor,
 } from "./host.ts";
 import { rememberHostMedia } from "./host-media.ts";
-import { carriesRides, placePlanNotes, renderWithPlan, withRides } from "./render.ts";
+import { carriesRides, placePlanNotes, renderWithPlan, UNRECORDED_RENDER_EPOCH, withRides } from "./render.ts";
 import type { Message } from "./render.ts";
 import { restoreRow } from "./restore.ts";
 import { installRouting, rememberTurnNotes } from "./routing.ts";
@@ -88,8 +88,9 @@ function moduleFailure(answer: unknown): string | null {
 
 // How long a model request's render took, as the plugin reports it to the module: the
 // wait on the module's answer and the view the request rendered from. `missing` names the
-// plan notes whose anchor message the request didn't carry.
-type Timing = { wait_ms: number; view_version: number | null; missing: string[] };
+// plan notes whose anchor message the request didn't carry, and `cached` whether the
+// rows kept below the session's compaction marker came from the plugin's cache.
+type Timing = { wait_ms: number; view_version: number | null; missing: string[]; cached: boolean };
 
 // The messages a render hands back to OpenCode: OpenCode's own message objects, copies of
 // them with parts replaced, and inserted text messages, all in the shapes OpenCode itself
@@ -413,7 +414,7 @@ export function createThalamus({
     // part spent waiting on the module's answer, which includes any wait on the session's
     // compaction provider, and the view the request rendered from.
     const started = now();
-    const timing: Timing = { wait_ms: 0, view_version: null, missing: [] };
+    const timing: Timing = { wait_ms: 0, view_version: null, missing: [], cached: false };
     try {
       await render(ctx, event, timing);
     } catch (error) {
@@ -428,12 +429,13 @@ export function createThalamus({
       throw error;
     }
     // Sent after the hook has returned and never awaited, so the report holds no request
-    // up; a report that fails is dropped. The plugin renders every request afresh, never
-    // reusing an earlier one's output.
+    // up; a report that fails is dropped. The only part of a render the plugin reuses from
+    // an earlier request is the rows kept below a compaction marker (`keptBelow`), and
+    // `cached` says whether this one did.
     const report: StepRenderedBody = {
       session_id: event.sessionID, elapsed_ms: now() - started, wait_ms: timing.wait_ms,
       entries: Array.isArray(event.messages) ? event.messages.length : 0,
-      view_version: timing.view_version, cached: false,
+      view_version: timing.view_version, cached: timing.cached,
     };
     if (timing.missing.length) report.plan_notes_missing = timing.missing;
     setTimeout(() => {
@@ -446,6 +448,9 @@ export function createThalamus({
     const surface = await surfaceOf(event.sessionID, true, event.model, newestId(event.messages));
     timing.wait_ms = now() - asked;
     timing.view_version = Number.isSafeInteger(surface.view_version) ? surface.view_version! : null;
+    // The lowering rules the plan's view renders by. A session without a view's epoch
+    // renders by the rules every request was rendered by before epochs were recorded.
+    const epoch = Number.isSafeInteger(surface.render_epoch) ? surface.render_epoch! : UNRECORDED_RENDER_EPOCH;
     // The session's live turn notes, which the auth plugin reads through the routing
     // accessor's `turn_notes()` when it writes this request. The module has already taken
     // them out of the plan's rides, so none is appended to its tool result here.
@@ -478,10 +483,11 @@ export function createThalamus({
       // the module and rebuilt as OpenCode would build them.
       if (rows[0]?.type === "compaction") {
         const below = await keptBelow(event.sessionID, rows[0].id);
-        messages = [...below.flatMap((row) => restoreRow(row, event.model)), ...messages];
-        rows = [...below, ...rows];
+        timing.cached = below.cached;
+        messages = [...below.rows.flatMap((row) => restoreRow(row, event.model)), ...messages];
+        rows = [...below.rows, ...rows];
       }
-      event.messages = asRequestMessages(renderWithPlan(messages, rows, surface.plan, await clean()));
+      event.messages = asRequestMessages(renderWithPlan(messages, rows, surface.plan, await clean(), epoch));
     }
     // The sends the module delivered with a tool result follow that result, on this
     // request and every later one, so the request's bytes never change. They come only
@@ -490,7 +496,7 @@ export function createThalamus({
     const items = surface.plan?.items ?? surface.ride_plan?.items;
     if (carriesRides(items)) {
       rows ??= await ctx.session.context({ sessionID: event.sessionID });
-      event.messages = asRequestMessages(withRides(event.messages, rows, items));
+      event.messages = asRequestMessages(withRides(event.messages, rows, items, epoch));
     }
     // Plan notes go in last, after the user messages they follow, so nothing above sees
     // them as stored messages.
@@ -512,16 +518,27 @@ export function createThalamus({
     if (surface.install === true) await confirm(event.sessionID, surface.generation, true);
   }
 
-  // The rows the view keeps below compaction marker `marker`, oldest first. They don't
-  // change while the marker is the session's newest, so they're read once per marker.
+  // The rows the view keeps below compaction marker `marker`, oldest first, and whether
+  // they came from this cache. They don't change while the marker is the session's
+  // newest, so they're read once per marker. The module sends each row as the JSON text
+  // OpenCode served it, and a row is parsed here from that text, so its objects keep
+  // OpenCode's own key order: a message rebuilt from it is the same bytes OpenCode built
+  // for that row before the marker.
   const kept = new Map<string, { marker: string; rows: StoredRow[] }>();
   async function keptBelow(sessionID: string, marker: string) {
     const cached = kept.get(sessionID);
-    if (cached?.marker === marker) return cached.rows;
+    if (cached?.marker === marker) return { rows: cached.rows, cached: true };
     const answer = await call("/oc2/rows", { session_id: sessionID, marker });
-    if (!Array.isArray(answer?.rows)) throw failure("thalamus_rows_unavailable");
-    kept.set(sessionID, { marker, rows: answer.rows });
-    return answer.rows;
+    const texts = answer?.row_texts;
+    if (!Array.isArray(texts) || !texts.every((text) => typeof text === "string")) throw failure("thalamus_rows_unavailable");
+    let rows: StoredRow[];
+    try {
+      rows = texts.map((text) => JSON.parse(text) as StoredRow);
+    } catch {
+      throw failure("thalamus_rows_unavailable");
+    }
+    kept.set(sessionID, { marker, rows });
+    return { rows, cached: false };
   }
 
   // OpenCode writes a compaction marker only when the module asks it to (the module

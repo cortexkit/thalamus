@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { StoredRow } from "../host.ts";
-import { renderWithPlan, trace, withRides } from "../render.ts";
+import { RENDER_EPOCH_ERROR_RESULTS, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withRides } from "../render.ts";
 import type { Message, Part, ResultValue } from "../render.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import type { HostPlan, PlanItem, PlanPart, Ride } from "../wire.ts";
@@ -257,6 +257,62 @@ test("a planned request carries exactly the rides its plan lists, and a view may
     { type: "text", value: "[dropped]\n\nreminder" });
   // A view that names the delivered list renders, where OpenCode 2 used to refuse it.
   assert.deepEqual(render(plan({ replace: [{ field: "delivered", value: [] }] })), { type: "text", value: "file a" });
+});
+
+// A step whose tool call failed, as OpenCode 2.2.3 stores it and builds its request: the
+// result is `{type: "error", value: {error, content}}`, which every provider protocol
+// sends as the value's JSON text.
+const failedRows = fake<StoredRow[]>([
+  { id: "u1", type: "user", text: "Write it." },
+  { id: "a1", type: "assistant", content: [{ type: "tool", id: "call_1", name: "write",
+    state: { status: "error", input: { path: "a" }, error: { type: "unknown", message: "denied" }, content: [] } }] },
+]);
+const failedResult = { type: "error", value: { error: { type: "unknown", message: "denied" }, content: [] } };
+const failedMessages = fake<Message[]>([
+  { id: "u1", role: "user", content: [{ type: "text", text: "Write it." }] },
+  { id: "a1", role: "assistant", content: [{ type: "tool-call", id: "call_1", name: "write", input: { path: "a" } }] },
+  { role: "tool", content: [{ type: "tool-result", id: "call_1", name: "write", result: failedResult }] },
+]);
+// The failed call's part numbered 3, with a send riding its result.
+const failedPlan = (part: Partial<PlanPart>): HostPlan => ({
+  items: [
+    { item: "entry", mid: "u1", parts: [{ id: "text", prefix: false }] },
+    { item: "entry", mid: "a1", parts: [{ id: "0", prefix: true, tag: 3, rides: [
+      { index: 0, sender: "notifier", send_id: "s", forms: ["tool_result"], text: "Remember to reduce.", text_bytes: 19 },
+    ], ...part }] },
+  ],
+  drop: {},
+  through: "a1",
+  last_tag: 3,
+});
+// The failed call's result as a request rendered by `epoch` sends it.
+const failedSent = (plan: HostPlan, epoch?: number) =>
+  partOf(withRides(renderWithPlan(failedMessages, failedRows, plan, clean, epoch), failedRows, plan.items, epoch)[2], 0).result;
+const replaced = { replace: [{ field: "output", value: "[failed call trimmed]" }] };
+
+test("a view of the current render epoch numbers OpenCode's own failed result, keeps its ride, and replaces its output in its shape", () => {
+  // The text a provider is sent for the value, with the number in front and the ride after.
+  assert.deepEqual(failedSent(failedPlan({}), RENDER_EPOCH_ERROR_RESULTS), {
+    type: "error",
+    value: '\u00a73\u00a7 {"error":{"type":"unknown","message":"denied"},"content":[]}\n\nRemember to reduce.',
+  });
+  assert.deepEqual(failedSent(failedPlan(replaced), RENDER_EPOCH_ERROR_RESULTS),
+    { type: "error", value: "\u00a73\u00a7 [failed call trimmed]\n\nRemember to reduce." });
+  // With no number to show and nothing riding it, it goes out as OpenCode built it.
+  assert.equal(failedSent(failedPlan({ prefix: false, rides: [] }), RENDER_EPOCH_ERROR_RESULTS), failedResult);
+  assert.deepEqual(failedResult, { type: "error", value: { error: { type: "unknown", message: "denied" }, content: [] } },
+    "OpenCode's own result object is never changed");
+});
+
+test("a view of an earlier render epoch renders OpenCode's own failed result as the requests already sent had it", () => {
+  // A view served before epochs were recorded, and a session with no view, which names none.
+  for (const epoch of [UNRECORDED_RENDER_EPOCH, undefined]) {
+    // No number, and its ride left out.
+    assert.equal(failedSent(failedPlan({}), epoch), failedResult, `epoch ${epoch}`);
+    // A replaced output makes it a text result, which takes the number and the ride.
+    assert.deepEqual(failedSent(failedPlan(replaced), epoch),
+      { type: "text", value: "\u00a73\u00a7 [failed call trimmed]\n\nRemember to reduce." }, `epoch ${epoch}`);
+  }
 });
 
 

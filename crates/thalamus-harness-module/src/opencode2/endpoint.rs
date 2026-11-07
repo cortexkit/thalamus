@@ -49,7 +49,45 @@ pub struct Endpoint {
     /// The run whose last allowed model step each session is in, by session reference:
     /// a tool call that step asks for is not run (runner contract `max_steps`).
     final_steps: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// By OpenCode session id, the JSON text OpenCode wrote for each row the session
+    /// keeps below its compaction marker ([`Endpoint::row_texts`]).
+    row_texts: std::sync::Mutex<std::collections::HashMap<String, KeptTexts>>,
 }
+
+/// The JSON text OpenCode wrote for each row one session keeps below compaction marker
+/// `marker`, by message id.
+#[derive(Default)]
+struct KeptTexts {
+    marker: String,
+    texts: std::collections::HashMap<String, String>,
+}
+
+impl KeptTexts {
+    /// For each of `rows`, its kept text while that text still decodes to the row, and
+    /// `None` for a row to read afresh: one not kept yet, or one OpenCode rewrote since
+    /// its text was kept. Every text is taken out; the caller keeps the current ones again.
+    fn reuse(&mut self, rows: &[Value]) -> Vec<Option<String>> {
+        let mut texts = std::mem::take(&mut self.texts);
+        rows.iter()
+            .map(|row| {
+                let text = texts.remove(row["id"].as_str()?)?;
+                decodes_to(&text, row).then_some(text)
+            })
+            .collect()
+    }
+}
+
+/// Whether JSON `text` decodes to `row`.
+fn decodes_to(text: &str, row: &Value) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|decoded| decoded == *row)
+}
+
+/// How many rows' texts the endpoint read from the server, by OpenCode session id, for
+/// tests.
+#[cfg(test)]
+pub(crate) static ROW_TEXT_READS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// The code a model request past its run's step limit is refused with. The module makes
 /// this refusal itself, so the plugin doesn't report it back.
@@ -141,6 +179,7 @@ impl Endpoint {
             token: secret(),
             stepped: Default::default(),
             final_steps: Default::default(),
+            row_texts: Default::default(),
         })
     }
 
@@ -180,6 +219,8 @@ impl Endpoint {
                 surface["plan"] =
                     serde_json::to_value(&step.plan).map_err(|_| "shim_unavailable")?;
                 surface["view_version"] = json!(step.view_version);
+                // The lowering rules the plugin renders this view's requests by.
+                surface["render_epoch"] = json!(step.render_epoch);
                 Ok(Ok(Some(step.plan)))
             }
             Ok(None) => Ok(Ok(None)),
@@ -535,7 +576,8 @@ impl Endpoint {
                     .compaction_rows_below(reference, marker)
                     .await
                     .map_err(|_| "shim_unavailable")?;
-                Ok(json!({"rows": rows}))
+                let texts = self.row_texts(session, marker, &rows).await?;
+                Ok(json!({"row_texts": texts}))
             }
             _ => Err("unknown_route"),
         }
@@ -570,6 +612,89 @@ impl Endpoint {
             .await
             .map_err(|error| bring_in_failure(&error))?;
         Ok(true)
+    }
+
+    /// Each of `rows`, the runner's rows below compaction marker `marker` of OpenCode
+    /// session `native`, as the JSON text OpenCode wrote for it. The runner holds its rows
+    /// decoded, and a decoded object keeps no key order, while the plugin must rebuild
+    /// each message with exactly the bytes OpenCode built it with before the marker, or the
+    /// request after the marker rewrites the model provider's prompt cache. A text read
+    /// before is used again while it still decodes to the runner's row, so a request
+    /// asks the server nothing once the texts are kept; a row not read yet, or one
+    /// OpenCode rewrote since, is read again. Only the current marker's rows are kept, and
+    /// only for sessions the module still hosts.
+    async fn row_texts(
+        &self,
+        native: &str,
+        marker: &str,
+        rows: &[Value],
+    ) -> Result<Vec<String>, &'static str> {
+        use futures_util::StreamExt as _;
+        let lock = || self.row_texts.lock().unwrap_or_else(|p| p.into_inner());
+        let hosted: std::collections::HashSet<String> = self
+            .host
+            .hosted_sessions()
+            .into_iter()
+            .map(|(_, _, native)| native)
+            .collect();
+        let mut kept = {
+            let mut all = lock();
+            all.retain(|session, _| hosted.contains(session));
+            all.remove(native)
+                .filter(|kept| kept.marker == marker)
+                .unwrap_or_default()
+        };
+        let mut texts = kept.reuse(rows);
+        let missing: Vec<usize> = (0..rows.len()).filter(|&at| texts[at].is_none()).collect();
+        if !missing.is_empty() {
+            let client = self.host.client().await.map_err(|_| "shim_unavailable")?;
+            let mids: Vec<String> = missing
+                .iter()
+                .map(|&at| rows[at]["id"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            let reads = mids.into_iter().map(|mid| {
+                let client = client.clone();
+                async move { client.message_text(native, &mid).await }
+            });
+            let read: Vec<_> = futures_util::stream::iter(reads)
+                .buffered(8)
+                .collect()
+                .await;
+            #[cfg(test)]
+            {
+                *ROW_TEXT_READS
+                    .lock()
+                    .unwrap()
+                    .entry(native.to_owned())
+                    .or_default() += read.len() as u64;
+            }
+            for (at, text) in missing.into_iter().zip(read) {
+                let text = text
+                    .map_err(|_| "shim_unavailable")?
+                    .ok_or("shim_unavailable")?;
+                let decoded: Value = serde_json::from_str(&text).map_err(|_| "shim_unavailable")?;
+                if decoded["id"] != rows[at]["id"] {
+                    return Err("shim_unavailable");
+                }
+                // OpenCode rewrote the row since the runner last read it: what it serves
+                // now is what it would build the request from without the marker, and the
+                // runner reads the rewrite at its next pass.
+                if decoded != rows[at] {
+                    tracing::warn!(target: "opencode2", session = %native, message = %rows[at]["id"],
+                        "a row below the compaction marker differs from the runner's copy");
+                }
+                texts[at] = Some(text);
+            }
+        }
+        let texts: Vec<String> = texts.into_iter().map(Option::unwrap_or_default).collect();
+        kept.marker = marker.to_owned();
+        kept.texts = rows
+            .iter()
+            .zip(&texts)
+            .filter_map(|(row, text)| Some((row["id"].as_str()?.to_owned(), text.clone())))
+            .collect();
+        lock().insert(native.to_owned(), kept);
+        Ok(texts)
     }
 
     /// Put the run limits the session froze on a model request's surface, and answer a
@@ -768,6 +893,24 @@ mod tests {
         );
     }
 
+    /// A view applied now is served under the module's newest render epoch, which must be
+    /// the one from which the plugin renders OpenCode's own failed result in its shape,
+    /// and a view no epoch was recorded for under the one the plugin renders as before.
+    /// Both sides ship as source, so this is where they meet.
+    #[test]
+    fn the_plugin_renders_by_the_modules_render_epochs() {
+        use crate::neutral::views::{RENDER_EPOCH, UNRECORDED_RENDER_EPOCH};
+        let render = include_str!("../../../../opencode2-plugin/thalamus/render.ts");
+        assert_eq!(
+            declared_ms(render, "UNRECORDED_RENDER_EPOCH"),
+            u64::from(UNRECORDED_RENDER_EPOCH)
+        );
+        assert_eq!(
+            declared_ms(render, "RENDER_EPOCH_ERROR_RESULTS"),
+            u64::from(RENDER_EPOCH)
+        );
+    }
+
     /// A pass the runner refused as busy reaches the endpoint only as the driver's text
     /// for it, and answers the plugin a busy code, which it asks again on, never the
     /// generic failure. Any other failure is the module's own.
@@ -814,5 +957,38 @@ mod tests {
             "a run not yet recorded"
         );
         assert!(!runs_first_request(&mut stepped, "s1", run("r2")));
+    }
+
+    /// A row's text kept from an earlier read is served again, exactly as OpenCode wrote
+    /// it, only while it still decodes to the runner's copy of the row: a row OpenCode
+    /// rewrote since, or one never read, is read again.
+    #[test]
+    fn a_kept_row_text_is_reused_only_while_it_matches_the_runners_row() {
+        use serde_json::json;
+        // OpenCode's own key order, which a decoded `Value` doesn't keep.
+        let failed = r#"{"id":"m1","type":"assistant","error":{"type":"unknown","message":"x"}}"#;
+        let kept = |texts: &[(&str, &str)]| super::KeptTexts {
+            marker: "mk".into(),
+            texts: texts
+                .iter()
+                .map(|(id, text)| (id.to_string(), text.to_string()))
+                .collect(),
+        };
+        let rows = [
+            serde_json::from_str::<serde_json::Value>(failed).unwrap(),
+            json!({"id": "m2", "type": "user", "text": "now"}),
+            json!({"id": "m3", "type": "user", "text": "new"}),
+        ];
+        let mut texts = kept(&[
+            ("m1", failed),
+            ("m2", r#"{"id":"m2","type":"user","text":"before"}"#),
+            ("gone", "{}"),
+        ]);
+        assert_eq!(
+            texts.reuse(&rows),
+            vec![Some(failed.to_owned()), None, None],
+            "the unchanged row's own text, then a rewritten row and an unread one"
+        );
+        assert!(texts.texts.is_empty(), "every kept text is taken out");
     }
 }

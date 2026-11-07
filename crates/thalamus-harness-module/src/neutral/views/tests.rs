@@ -88,6 +88,50 @@ fn a_view_renders_at_the_plan_version_it_was_first_rendered_at() {
     );
 }
 
+/// A view keeps the host lowering rules it was first served under. Builds that didn't
+/// record them served every view, and every session without one, under epoch 1, so such
+/// a view and a session with no view stay there; the next view to apply records the
+/// current epoch, which survives a restart.
+#[test]
+fn a_view_is_served_under_the_render_epoch_it_was_first_served_under() {
+    use super::{RENDER_EPOCH, UNRECORDED_RENDER_EPOCH};
+    let entries = entries();
+    let rules = rules(SignedParts::None);
+    assert_eq!(UNRECORDED_RENDER_EPOCH, 1);
+    const { assert!(RENDER_EPOCH > UNRECORDED_RENDER_EPOCH) };
+    assert_eq!(
+        Views::default().applied_render_epoch(),
+        UNRECORDED_RENDER_EPOCH,
+        "a session with no view keeps the rules its requests went out under"
+    );
+    let first = View::seal(1, vec![drop(1, "u2", "t3")]);
+    let mut older: Views =
+        serde_json::from_value(json!({"applied": first, "plan_version": 2})).unwrap();
+    assert_eq!(older.applied_render_epoch(), UNRECORDED_RENDER_EPOCH);
+    // Unchanged state is stored as it was: no epoch is written for an older view.
+    assert!(serde_json::to_value(&older)
+        .unwrap()
+        .get("render_epoch")
+        .is_none());
+    let next = View::seal(2, vec![drop(1, "u2", "t3"), drop(2, "u1", "t1")]);
+    older.accept(next, &entries, None, &rules).unwrap();
+    assert_eq!(
+        older.applied_render_epoch(),
+        UNRECORDED_RENDER_EPOCH,
+        "a view waiting for the boundary isn't served yet"
+    );
+    assert_eq!(older.at_step_boundary(&entries, None, &rules), None);
+    assert_eq!(older.applied_render_epoch(), RENDER_EPOCH);
+    let stored = serde_json::to_value(&older).unwrap();
+    assert_eq!(stored["render_epoch"], RENDER_EPOCH);
+    let read: Views = serde_json::from_value(stored).unwrap();
+    assert_eq!(
+        read.applied_render_epoch(),
+        RENDER_EPOCH,
+        "the recorded epoch survives a restart"
+    );
+}
+
 #[test]
 fn a_tampered_or_older_view_is_refused_and_changes_nothing() {
     let entries = entries();

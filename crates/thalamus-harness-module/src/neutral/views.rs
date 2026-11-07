@@ -68,12 +68,31 @@ pub struct Views {
     /// Builds that didn't record it rendered under [`UNRECORDED_PLAN_VERSION`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_version: Option<u32>,
+    /// The host lowering rules ([`RENDER_EPOCH`]) the applied view was first served
+    /// under. A host renders the view's requests by those rules until the next view
+    /// applies, so a change in how the host lowers a request reaches only views applied
+    /// after it, never the bytes of requests a view already went out in. Builds that
+    /// didn't record it served under [`UNRECORDED_RENDER_EPOCH`]; an older build reading
+    /// state that holds it ignores the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_epoch: Option<u32>,
 }
 
 /// The plan version a view applied by a build that didn't record one renders under:
 /// those builds rendered every view with the view library's version 2, where the sends
 /// riding a tool result follow it even when the view replaced its output.
 pub const UNRECORDED_PLAN_VERSION: u32 = 2;
+
+/// The host lowering rules a view applied now is served under. Epoch 2: OpenCode 2's
+/// own failed tool result (`{type: "error", value}`) takes its number prefix, carries the
+/// sends riding it, and keeps that shape when the view replaces its output
+/// (`opencode2-plugin/thalamus/render.ts`).
+pub const RENDER_EPOCH: u32 = 2;
+
+/// The host lowering rules of a view applied by a build that didn't record them, and of
+/// a session with no applied view: the rules every request was served under before
+/// epochs were recorded.
+pub const UNRECORDED_RENDER_EPOCH: u32 = 1;
 
 /// The cut a session's window starts after. A step reads only the entries after
 /// `through`, numbered from `ordinal` + 1, their parts above `checkpoint`. Entries up
@@ -224,6 +243,16 @@ impl Views {
         match self.applied {
             Some(_) => self.plan_version.unwrap_or(UNRECORDED_PLAN_VERSION),
             None => PLAN_VERSION,
+        }
+    }
+
+    /// The host lowering rules the applied view is served under: the ones it was first
+    /// served under. A session with no applied view keeps the rules its requests have gone
+    /// out under so far, [`UNRECORDED_RENDER_EPOCH`], until its next view applies.
+    pub fn applied_render_epoch(&self) -> u32 {
+        match self.applied {
+            Some(_) => self.render_epoch.unwrap_or(UNRECORDED_RENDER_EPOCH),
+            None => UNRECORDED_RENDER_EPOCH,
         }
     }
 
@@ -381,6 +410,7 @@ impl Views {
             Ok(()) => {
                 self.applied = Some(pending);
                 self.plan_version = Some(PLAN_VERSION);
+                self.render_epoch = Some(RENDER_EPOCH);
                 None
             }
             Err(Fit::Outside(_)) => {

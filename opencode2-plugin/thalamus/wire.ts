@@ -6,7 +6,6 @@
 //
 // Every answer arrives over the network, so the plugin still checks each field it relies
 // on before using it: these types say what the module sends, not what has been verified.
-import type { StoredRow } from "./host.ts";
 
 // A session the module doesn't host gets `{managed: false}` from every route
 // (`Endpoint::exchange`). A route the module failed to answer for a session it hosts
@@ -101,6 +100,9 @@ export type Surface = {
   install?: boolean;
   plan?: HostPlan;
   view_version?: number;
+  // The lowering rules the plan's view renders by (`StepPlan::render_epoch`): the ones
+  // it was first served under. Absent with no plan.
+  render_epoch?: number;
   ride_plan?: RidePlan;
   // `limits.max_output_tokens` is the run's output cap (`Endpoint::step_limits`).
   limits?: { max_output_tokens?: number | null; final_step?: boolean };
@@ -143,9 +145,12 @@ export type MarkerAnswer = {
   checkpoint?: { checkpoint: number; through: string; session: string };
 };
 
-// POST /oc2/rows (`Runner::compaction_rows_below`): the stored rows the view keeps below
-// compaction marker `marker`, as OpenCode's HTTP API served them to the module.
+// POST /oc2/rows (`Runner::compaction_rows_below`, then `Endpoint::row_texts`): the
+// stored rows the view keeps below compaction marker `marker`, oldest first, each as the
+// JSON text OpenCode's HTTP API served it, so a row parsed here keeps OpenCode's own key
+// order.
 export type RowsBody = { session_id: string; marker: string };
+export type RowsAnswer = { row_texts?: string[] };
 
 // POST /oc2/step/refused: a model request the plugin refused, and why. Answers `{}`.
 export type StepRefusedBody = { session_id: string; reason: string; detail?: string };
@@ -156,6 +161,9 @@ export type StepRenderedBody = {
   wait_ms: number;
   entries: number;
   view_version: number | null;
+  // Whether the render took the rows kept below the session's compaction marker from the
+  // plugin's own cache rather than asking the module for them; false for a request with
+  // no marker, which has no such rows.
   cached: boolean;
   // The `after` of each plan note whose anchor message the request no longer carried.
   plan_notes_missing?: string[];
@@ -182,7 +190,7 @@ export type Routes = {
   "/oc2/tools/cancel": { body: ToolCallKey; answer: ToolReply };
   "/oc2/pre_user": { body: PreUserBody; answer: PreUserAnswer | Refused };
   "/oc2/marker": { body: { session_id: string }; answer: MarkerAnswer };
-  "/oc2/rows": { body: RowsBody; answer: { rows?: StoredRow[] } };
+  "/oc2/rows": { body: RowsBody; answer: RowsAnswer };
   "/oc2/step/refused": { body: StepRefusedBody; answer: unknown };
   "/oc2/step/rendered": { body: StepRenderedBody; answer: unknown };
   "/oc2/routing": { body: RoutingBody; answer: RoutingAnswer };
