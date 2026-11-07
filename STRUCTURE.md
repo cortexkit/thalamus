@@ -36,7 +36,7 @@ Inside `crates/thalamus-harness-module/src/`:
 
 | Path | What it holds |
 |---|---|
-| `main.rs`, `cli.rs`, `config.rs`, `config/` | Command line, offline commands and the module's configuration, its `pi` section included. |
+| `main.rs`, `cli.rs`, `config.rs` | Command line, offline commands and the module's configuration, its `pi` section included. |
 | `wire.rs`, `health.rs`, `logging.rs` | Daemon handshake and manifest, frame loop, health and logs. |
 | `runner.rs`, `runner/` | The llm-runner role: admission, sends, runs, reads, subscriptions, plan changes, retention, forks (`runner/fork*`), session exports (`runner/export.rs`) and stop everything (`runner/stop_all.rs`); `runner/store/` holds its records and the message index. |
 | `neutral/`, `runner/compaction.rs`, `compaction/` | The compaction contract: per-host entry mapping, Setup, notices, rides, views, render plans. |
