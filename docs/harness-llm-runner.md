@@ -256,8 +256,13 @@ part of it costs only a cache read.
   call. Another account, credential or tier, or a hold, is refused `fork_account_held`;
   any other routing refusal `fork_account_blocked`. Every admission is released with
   `run_finished`.
-- **Cleanup.** A fork's records and its child session are removed an hour after it ends
-  or expires, the next time a fork is prepared on the head.
+- **Billing and cleanup.** A fork's child session is declared to Astrocyte in the billing
+  roots file's shared entry before it is created, as its own item: `session_ref` is the
+  fork's id and `owner_principal` the head's owner. Once the fork takes no more questions
+  (ended, expired or revoked) and has none in flight, the item is marked `done` with
+  `done_at_ms`. The child is deleted only once Astrocyte's `watermark.get` is at or past
+  `done_at_ms` plus 60 s, never before, and then leaves the file. The fork's records go
+  once the child is gone and an hour has passed since the fork finished.
 
 ## Moving a head to Broca (`session.export`)
 

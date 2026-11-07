@@ -248,6 +248,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_anthropic_route",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_refuses_tool_calls_and_answers_model_failures",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_a_request_built_past_a_marker",
+    # The same server with a stand-in Astrocyte: a fork's child session is declared in the
+    # billing roots file before its first model request, and deleted only once Astrocyte's
+    # read watermark is past its done time plus the grace period.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_children_are_billed_before_they_go",
     # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.318, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module
     # starts each session's headless Claude Code with a private HOME and config folder and

@@ -25,7 +25,51 @@ pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
     Ok(())
 }
 
+/// What the billing roots file needs of a fork's record (`runner::fork::ForkRecord`).
+#[derive(serde::Deserialize)]
+struct BillingFork {
+    fork_id: String,
+    child: String,
+    #[serde(default)]
+    owner_principal: String,
+    #[serde(default)]
+    finished_at_ms: Option<u64>,
+    #[serde(default)]
+    child_deleted: bool,
+}
+
+/// Every fork child session still on the shared OpenCode 2 server, as the billing roots
+/// file declares it. A child is listed from before it is created until it is deleted.
+pub(crate) fn billing_forks(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<crate::runner::billing::ForkItem>> {
+    let records = conn
+        .prepare("SELECT record FROM harness_runner_fork ORDER BY fork_id")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .map(|text| decode::<BillingFork>(&text?))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(records
+        .into_iter()
+        .filter(|fork| !fork.child_deleted)
+        .map(|fork| crate::runner::billing::ForkItem {
+            child: fork.child,
+            fork_id: fork.fork_id,
+            owner_principal: fork.owner_principal,
+            finished: fork.finished_at_ms.is_some(),
+        })
+        .collect())
+}
+
 impl Tx<'_> {
+    /// Every fork's record, whichever head it belongs to.
+    pub(crate) fn all_forks<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
+        self.tx
+            .prepare("SELECT record FROM harness_runner_fork ORDER BY fork_id")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .map(|text| decode(&text?))
+            .collect()
+    }
+
     /// Fork `fork_id`'s record, whichever head it belongs to.
     pub(crate) fn fork<T: DeserializeOwned>(&self, fork_id: &str) -> rusqlite::Result<Option<T>> {
         self.tx

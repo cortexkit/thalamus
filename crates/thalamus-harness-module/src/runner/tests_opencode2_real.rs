@@ -9567,3 +9567,121 @@ async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
     );
     rig.running.shutdown().await;
 }
+
+/// A fork's child session is billed like any session on the shared server. It is declared
+/// to Astrocyte, as its own item of the shared store's entry under the fork's id and the
+/// head's owner, before its first model request. Once the fork has ended its item is
+/// done, and the child stays on the server, an hour later on the forks' clock too, until
+/// Astrocyte's read watermark is at least that time plus the grace period; then it is
+/// deleted, its item leaves the file, and the fork's records go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_fork_children_are_billed_before_they_go() {
+    let rig = Rig::start("real-opencode2-fork-billing").await;
+    let astrocyte = Arc::new(Astrocyte {
+        response: std::sync::Mutex::new(Ok(json!({"watermark_ms": null}))),
+    });
+    rig.runner
+        .enable_billing(&rig.root, Some(astrocyte.clone()))
+        .unwrap();
+    let binding = rig.binding("ses_fork_billing");
+    let mut head_plan = plan(&["aft", "prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Head turn.", "send_id": "head-1", "model": model(), "plan": head_plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+        .as_str()
+        .expect("a fork id")
+        .to_owned();
+    let child = format!("ses_fork{}", fork.trim_start_matches("fork_"));
+    // The fork's item in the billing roots file, if it is listed.
+    let item = || -> Option<Value> {
+        let roots: Value = serde_json::from_slice(
+            &std::fs::read(rig.root.join("opencode-sessions/roots.json")).unwrap(),
+        )
+        .unwrap();
+        roots["roots"]
+            .as_array()?
+            .iter()
+            .filter_map(|entry| entry["sessions"].as_array())
+            .flatten()
+            .find(|item| item["session_ref"] == fork.as_str())
+            .cloned()
+    };
+    let child_requests = || {
+        raw_requests(&rig)
+            .iter()
+            .filter(|request| request.headers["x-opencode-session-id"] == child.as_str())
+            .count()
+    };
+    assert_eq!(child_requests(), 0, "prepare made a model request");
+    assert_eq!(
+        item(),
+        Some(json!({"session": child, "session_ref": fork,
+            "owner_principal": "prefrontal-core", "state": "active", "done_at_ms": null})),
+        "the fork's child isn't declared before its first model request"
+    );
+    let answer = fork_ask(&rig, &binding, &fork, "first", "A billed question.")
+        .await
+        .unwrap();
+    assert_eq!(answer["finish"], "end_turn", "{answer}");
+    assert_eq!(child_requests(), 1);
+    assert_eq!(
+        rig.call(&binding, "session.fork_end", json!({"fork_id": fork}))
+            .await,
+        json!({"fork_id": fork, "ended": true})
+    );
+
+    let held = |rig: &Rig| {
+        server_api(rig, "GET", &format!("/api/session/{child}"), None)["data"]["id"]
+            == child.as_str()
+    };
+    rig.runner.sweep().await;
+    let done = item().expect("the ended fork's child is still declared");
+    assert_eq!(done["state"], "done", "{done}");
+    let done_at = done["done_at_ms"].as_u64().expect("done_at_ms");
+    assert!(held(&rig), "deleted before Astrocyte read it");
+
+    // An hour on, when the fork's own records may go, its child still waits for Astrocyte.
+    let forks = rig
+        .runner
+        .hosts
+        .get(crate::opencode2::HARNESS)
+        .and_then(|host| host.opencode2())
+        .unwrap()
+        .forks()
+        .clone();
+    forks.set_test_now_ms(forks.now_ms() + 3_600_000 + 1);
+    rig.runner.sweep().await;
+    assert!(
+        held(&rig),
+        "deleted on the fork's own timer, before Astrocyte read it"
+    );
+    assert!(item().is_some(), "an undeleted child left the roots file");
+
+    // A watermark short of the grace period still keeps it.
+    *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms": done_at + 59_999}));
+    rig.runner.billing_watermark_forget().await;
+    rig.runner.sweep().await;
+    assert!(held(&rig), "deleted inside the grace period");
+
+    *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms": done_at + 60_000}));
+    rig.runner.billing_watermark_forget().await;
+    rig.runner.sweep().await;
+    assert!(!held(&rig), "the fork's child outlived Astrocyte's read");
+    assert_eq!(item(), None, "a deleted child is still declared");
+    let gone = fork_ask(&rig, &binding, &fork, "first", "A billed question.")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        gone.code, "unknown_fork",
+        "the fork's records outlived its child"
+    );
+    rig.running.shutdown().await;
+}

@@ -118,6 +118,17 @@ pub(crate) struct ForkRecord {
     /// A plan change dropped the fork's principal: nothing about the fork is served again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revoked: bool,
+    /// The head's owner, as the bare module id the billing roots file records: the
+    /// fork's child session is declared to Astrocyte under it (`runner::billing`).
+    #[serde(default)]
+    pub owner_principal: String,
+    /// When the fork was found to take no more questions (ended, expired or revoked) with
+    /// none in flight. From then on its child session is declared done to Astrocyte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    /// The child session was deleted from the shared server, and is declared no more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub child_deleted: bool,
     /// The child session's messages that are the fork's earlier questions and answers, in
     /// order: a failed question and its partial answer are never among them.
     #[serde(default)]

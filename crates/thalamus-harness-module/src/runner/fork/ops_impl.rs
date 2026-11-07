@@ -27,7 +27,6 @@ impl Runner {
         }
         let host = self.fork_host().ok_or_else(unsupported)?;
         let forks = host.forks();
-        self.fork_sweep(host, &session_ref).await;
         let session = self
             .session(&session_ref)?
             .ok_or_else(|| base_unavailable("the session has no served request"))?;
@@ -68,16 +67,12 @@ impl Runner {
             }
             None => None,
         };
+        // The child session is declared to Astrocyte under the head's owner.
+        let owner_principal =
+            crate::runner::billing::owner_principal(&session).map_err(|_| unsupported())?;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let fork_id = format!("fork_{id}");
         let child = format!("ses_fork{id}");
-        host.create_fork_child(&session.key, &head, &child, base.model.clone())
-            .await
-            .map_err(|error| {
-                tracing::warn!(target: "runner", session = %session_ref, %error,
-                    "a fork's session couldn't be created on the OpenCode 2 server");
-                Refusal::transient("the fork's session couldn't be created")
-            })?;
         let now = forks.now_ms();
         let record = ForkRecord {
             fork_id: fork_id.clone(),
@@ -92,9 +87,40 @@ impl Runner {
             ended_at_ms: None,
             revoked: false,
             branch: Vec::new(),
+            owner_principal,
+            finished_at_ms: None,
+            child_deleted: false,
+        };
+        // Astrocyte reads the shared server's store only for the sessions the billing
+        // roots file declares, so the child is declared, through its fork's record, before
+        // it exists: every model call it makes is billed. A child that couldn't be created
+        // has its record and declaration dropped again; no question was ever posted to it,
+        // so it holds no spend.
+        let forget = || {
+            let _ = self
+                .store
+                .write(&session_ref, |tx| tx.remove_fork(&fork_id));
+            let _ = self.publish_billing(None);
         };
         self.store
             .write(&session_ref, |tx| tx.put_fork(&fork_id, &child, &record))?;
+        if let Err(error) = self.publish_billing(None) {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "a fork's session couldn't be declared for billing; no fork is prepared");
+            forget();
+            return Err(Refusal::transient(
+                "the fork's session couldn't be declared for billing",
+            ));
+        }
+        if let Err(error) = host
+            .create_fork_child(&session.key, &record.head, &child, base.model.clone())
+            .await
+        {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "a fork's session couldn't be created on the OpenCode 2 server");
+            forget();
+            return Err(Refusal::transient("the fork's session couldn't be created"));
+        }
         tracing::info!(target: "runner", session = %session_ref, fork = %fork_id, %child,
             "a fork was prepared");
         Ok(serde_json::to_value(ForkPrepareReply::new(fork_id)).expect("a reply is JSON"))
@@ -419,34 +445,92 @@ impl Runner {
         Ok(())
     }
 
-    /// Remove the forks of session `session_ref` that stopped taking questions more than
-    /// an hour ago, and their child sessions on the server: their stored answers have
-    /// been replayable for the hour the contract asks for.
-    async fn fork_sweep(&self, host: &crate::opencode2::Opencode2Host, session_ref: &str) {
-        let now = host.forks().now_ms();
-        let Ok(forks) = self
-            .store
-            .read(session_ref, |tx| tx.session_forks::<ForkRecord>())
-        else {
+    /// The watcher's pass over every fork (`Runner::sweep`). A fork that takes no more
+    /// questions (ended, expired or revoked) and has none in flight is marked finished,
+    /// which declares its child session done to Astrocyte. The child is deleted only once
+    /// Astrocyte's read watermark covers that ([`Runner::billing_permits_fork_delete`]),
+    /// never on a timer of its own: its rows hold the fork's model calls, which are
+    /// billed. The fork's records go once the child is gone and its answers have been
+    /// kept an hour.
+    pub(crate) async fn fork_retention(&self) {
+        let Some(host) = self.fork_host() else {
             return;
         };
-        for fork in forks {
-            let done = fork
-                .finished_at(now)
-                .is_some_and(|at| now.saturating_sub(at) >= ANSWERS_KEPT_MS);
-            if !done || host.forks().busy(&fork.fork_id) {
+        let forks = host.forks();
+        let Ok(records) = self.store.read("", |tx| tx.all_forks::<ForkRecord>()) else {
+            return;
+        };
+        for mut fork in records {
+            if forks.busy(&fork.fork_id) {
                 continue;
             }
-            if let Ok(client) = host.fork_client().await {
-                if let Err(error) = client.remove(&fork.child).await {
-                    tracing::warn!(target: "runner", fork = %fork.fork_id, %error,
-                        "a finished fork's session couldn't be removed; it is tried again later");
+            if fork.finished_at_ms.is_none() {
+                let now = forks.now_ms();
+                if !fork.revoked && fork.finished_at(now).is_none() {
+                    continue;
+                }
+                // A question in flight at a restart is settled first, its turn stopped,
+                // and it may move the fork's idle clock on.
+                if self.fork_recover(host, &fork).await.is_err() {
+                    continue;
+                }
+                let Ok(Some(current)) = self
+                    .store
+                    .read(&fork.session_ref, |tx| tx.fork::<ForkRecord>(&fork.fork_id))
+                else {
+                    continue;
+                };
+                fork = current;
+                if !fork.revoked && fork.finished_at(now).is_none() {
+                    continue;
+                }
+                fork.finished_at_ms = Some(now);
+                if self
+                    .store
+                    .write(&fork.session_ref, |tx| {
+                        tx.put_fork(&fork.fork_id, &fork.child, &fork)
+                    })
+                    .is_err()
+                {
                     continue;
                 }
             }
-            let _ = self
-                .store
-                .write(session_ref, |tx| tx.remove_fork(&fork.fork_id));
+            if !fork.child_deleted {
+                if !matches!(
+                    self.billing_permits_fork_delete(&fork.fork_id).await,
+                    Ok(true)
+                ) {
+                    continue;
+                }
+                // A server that isn't running isn't started for this; the child waits.
+                let Some(client) = host.running_client().await else {
+                    continue;
+                };
+                if let Err(error) = client.remove(&fork.child).await {
+                    tracing::debug!(target: "runner", fork = %fork.fork_id, %error,
+                        "a finished fork's session couldn't be deleted; it is tried again");
+                    continue;
+                }
+                fork.child_deleted = true;
+                if self
+                    .store
+                    .write(&fork.session_ref, |tx| {
+                        tx.put_fork(&fork.fork_id, &fork.child, &fork)
+                    })
+                    .is_err()
+                {
+                    continue;
+                }
+                let _ = self.publish_billing(None);
+                tracing::info!(target: "runner", fork = %fork.fork_id, child = %fork.child,
+                    "a finished fork's session was deleted after Astrocyte read it");
+            }
+            let finished = fork.finished_at_ms.unwrap_or_default();
+            if forks.now_ms().saturating_sub(finished) >= ANSWERS_KEPT_MS {
+                let _ = self
+                    .store
+                    .write(&fork.session_ref, |tx| tx.remove_fork(&fork.fork_id));
+            }
         }
     }
 

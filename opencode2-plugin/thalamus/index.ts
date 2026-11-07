@@ -657,6 +657,9 @@ export function createThalamus({
   }
 
   // No tool runs for a hosted session unless its plan names it, whatever asked for it.
+  // A fork's child session has no tool allowed at all (`renderFork`). Should one get past
+  // this gate anyway, the module refuses it too: `Endpoint::fork_request` answers a fork
+  // child's tool execute or wait as `tool_call_refused`, and never runs it.
   function gate(event: ToolCallEvent) {
     const names = allowed.get(event?.sessionID);
     if (!names || !names.has(event?.tool)) throw failure("tool_not_selected");

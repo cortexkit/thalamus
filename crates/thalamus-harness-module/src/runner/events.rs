@@ -2642,6 +2642,7 @@ impl Runner {
         if let Err(error) = self.recover_pending().await {
             tracing::warn!(target: "runner", reason = "recovery_scan_failed", error = %error, "session recovery scan will retry from the watcher");
         }
+        self.fork_retention().await;
         let Ok(refs) = self.store.session_refs() else {
             return;
         };

@@ -156,6 +156,9 @@ pub(crate) struct Forks {
     busy: Mutex<HashMap<String, Option<Arc<Flight>>>>,
     /// Per child OpenCode session: the question its fork is asking now.
     children: Mutex<HashMap<String, Arc<Flight>>>,
+    /// The forks' clock as an in-process test set it, in Unix milliseconds; 0 when unset.
+    #[cfg(test)]
+    test_now_ms: AtomicU64,
 }
 
 impl Forks {
@@ -254,7 +257,21 @@ impl Forks {
     /// The forks' clock, in Unix milliseconds: the wall clock, or the time a test set
     /// ([`test_clock_ms`]).
     pub(crate) fn now_ms(&self) -> u64 {
+        #[cfg(test)]
+        {
+            let set = self.test_now_ms.load(Ordering::SeqCst);
+            if set != 0 {
+                return set;
+            }
+        }
         test_clock_ms().unwrap_or_else(|| crate::now().0)
+    }
+
+    /// Stop the forks' clock at `ms` (Unix milliseconds), for an in-process test that
+    /// moves a fork past its lifetime without waiting it out.
+    #[cfg(test)]
+    pub(crate) fn set_test_now_ms(&self, ms: u64) {
+        self.test_now_ms.store(ms, Ordering::SeqCst);
     }
 }
 

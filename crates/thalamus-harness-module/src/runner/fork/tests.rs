@@ -145,6 +145,9 @@ fn a_fork_expires_after_its_idle_lifetime() {
         ended_at_ms: None,
         revoked: false,
         branch: Vec::new(),
+        owner_principal: "owner".into(),
+        finished_at_ms: None,
+        child_deleted: false,
     };
     let lifetime = FORK_IDLE_S * 1000;
     assert_eq!(fork.expires_at(), 1_000 + lifetime);
