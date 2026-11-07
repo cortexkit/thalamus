@@ -9685,3 +9685,144 @@ async fn real_opencode2_fork_children_are_billed_before_they_go() {
     );
     rig.running.shutdown().await;
 }
+
+/// A finished fork's child that someone deleted behind the runner's back is gone, which
+/// is all deleting it was for: its item leaves the billing roots file and the fork's
+/// records go, with no attempt repeated. A child whose delete keeps failing is tried
+/// again only after a growing wait, never on every pass of the watcher.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_gone_or_undeletable_fork_child_is_settled() {
+    let rig = Rig::start("real-opencode2-fork-delete").await;
+    let astrocyte = Arc::new(Astrocyte {
+        response: std::sync::Mutex::new(Ok(json!({"watermark_ms": u64::MAX / 2}))),
+    });
+    rig.runner
+        .enable_billing(&rig.root, Some(astrocyte.clone()))
+        .unwrap();
+    let binding = rig.binding("ses_fork_delete");
+    let mut head_plan = plan(&["aft", "prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Head turn.", "send_id": "head-1", "model": model(), "plan": head_plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // Only this test's own sweeps run the fork retention pass, so it counts attempts.
+    rig._watcher.abort();
+    let forks = rig
+        .runner
+        .hosts
+        .get(crate::opencode2::HARNESS)
+        .and_then(|host| host.opencode2())
+        .unwrap()
+        .forks()
+        .clone();
+    let start = forks.now_ms();
+    forks.set_test_now_ms(start);
+    let declared = |fork: &str| -> bool {
+        let roots: Value = serde_json::from_slice(
+            &std::fs::read(rig.root.join("opencode-sessions/roots.json")).unwrap(),
+        )
+        .unwrap();
+        roots["roots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["sessions"].as_array())
+            .flatten()
+            .any(|item| item["session_ref"] == fork)
+    };
+    let held = |child: &str| {
+        server_api(&rig, "GET", &format!("/api/session/{child}"), None)["data"]["id"] == child
+    };
+    let ended_fork = || async {
+        let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+            .as_str()
+            .expect("a fork id")
+            .to_owned();
+        assert_eq!(
+            rig.call(&binding, "session.fork_end", json!({"fork_id": fork}))
+                .await["ended"],
+            true
+        );
+        let child = format!("ses_fork{}", fork.trim_start_matches("fork_"));
+        (fork, child)
+    };
+
+    // Deleted behind the runner's back: the next pass settles it, once.
+    let (gone, gone_child) = ended_fork().await;
+    assert!(held(&gone_child));
+    server_api(&rig, "DELETE", &format!("/api/session/{gone_child}"), None);
+    assert!(!held(&gone_child));
+    rig.runner.sweep().await;
+    assert!(!declared(&gone), "a gone child is still declared");
+    let attempts = forks.test_delete_attempts();
+    rig.runner.sweep().await;
+    assert_eq!(
+        forks.test_delete_attempts(),
+        attempts,
+        "a settled child was tried again"
+    );
+    // An hour after the fork finished, its records go.
+    forks.set_test_now_ms(start + 3_600_001);
+    rig.runner.sweep().await;
+    let replay = fork_ask(&rig, &binding, &gone, "after", "Anything?")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        replay.code, "unknown_fork",
+        "the gone child's fork records stayed"
+    );
+
+    // A delete that keeps failing waits 2 s, then 4 s, between attempts.
+    forks.set_test_delete_failure(Some("injected"));
+    let (failing, failing_child) = ended_fork().await;
+    let now = start + 3_600_010;
+    forks.set_test_now_ms(now);
+    rig.runner.sweep().await;
+    let first = forks.test_delete_attempts();
+    assert_eq!(first, attempts + 1, "the finished child wasn't tried");
+    for (at, expected, why) in [
+        (now, first, "tried again on the next pass"),
+        (
+            now + 1_999,
+            first,
+            "tried again before its first wait was over",
+        ),
+        (
+            now + 2_000,
+            first + 1,
+            "not tried once its first wait was over",
+        ),
+        (
+            now + 5_999,
+            first + 1,
+            "tried again before its doubled wait was over",
+        ),
+        (
+            now + 6_000,
+            first + 2,
+            "not tried once its doubled wait was over",
+        ),
+    ] {
+        forks.set_test_now_ms(at);
+        rig.runner.sweep().await;
+        rig.runner.sweep().await;
+        assert_eq!(forks.test_delete_attempts(), expected, "{why}");
+    }
+    assert!(
+        held(&failing_child) && declared(&failing),
+        "a failed delete lost the child"
+    );
+
+    // Once deleting works again, the next attempt after the wait deletes it.
+    forks.set_test_delete_failure(None);
+    forks.set_test_now_ms(now + 6_000 + 8_000);
+    rig.runner.sweep().await;
+    assert!(!held(&failing_child), "the child outlived a working delete");
+    assert!(!declared(&failing), "a deleted child is still declared");
+    rig.running.shutdown().await;
+}

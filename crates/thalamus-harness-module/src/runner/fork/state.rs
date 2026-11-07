@@ -156,10 +156,32 @@ pub(crate) struct Forks {
     busy: Mutex<HashMap<String, Option<Arc<Flight>>>>,
     /// Per child OpenCode session: the question its fork is asking now.
     children: Mutex<HashMap<String, Arc<Flight>>>,
+    /// Per fork: its child session's failed deletes ([`Forks::delete_failed`]).
+    delete_retries: Mutex<HashMap<String, DeleteRetry>>,
     /// The forks' clock as an in-process test set it, in Unix milliseconds; 0 when unset.
     #[cfg(test)]
     test_now_ms: AtomicU64,
+    /// For an in-process test: the reason every child delete fails with, while set, and
+    /// how many deletes were tried.
+    #[cfg(test)]
+    test_delete_failure: Mutex<Option<String>>,
+    #[cfg(test)]
+    test_delete_attempts: AtomicU64,
 }
+
+/// A fork child session the server didn't delete: when it may be tried again, the wait
+/// before that, how many attempts failed, and the reason the last one gave.
+struct DeleteRetry {
+    next_at_ms: u64,
+    wait_ms: u64,
+    failures: u32,
+    reason: String,
+}
+
+/// The wait after a child's first failed delete. Each later failure doubles it, up to
+/// [`DELETE_RETRY_MAX_MS`].
+const DELETE_RETRY_FIRST_MS: u64 = 2_000;
+const DELETE_RETRY_MAX_MS: u64 = 300_000;
 
 impl Forks {
     /// Number the step answer `surface` for head session `native` and keep it, until the
@@ -265,6 +287,87 @@ impl Forks {
             }
         }
         test_clock_ms().unwrap_or_else(|| crate::now().0)
+    }
+
+    /// Whether fork `fork_id`'s child session may be tried for deletion at `now`: it never
+    /// failed, or its wait since the last failure is over.
+    pub(crate) fn delete_due(&self, fork_id: &str, now: u64) -> bool {
+        self.delete_retries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(fork_id)
+            .is_none_or(|retry| now >= retry.next_at_ms)
+    }
+
+    /// Fork `fork_id`'s child session failed to delete at `now`, for `reason`. The next
+    /// attempt waits twice as long as the last one did, two seconds at first and never
+    /// more than five minutes. Answers whether to log it: on the first failure, and when
+    /// the reason changes.
+    pub(crate) fn delete_failed(&self, fork_id: &str, now: u64, reason: &str) -> bool {
+        let mut retries = self
+            .delete_retries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match retries.get_mut(fork_id) {
+            None => {
+                retries.insert(
+                    fork_id.to_owned(),
+                    DeleteRetry {
+                        next_at_ms: now.saturating_add(DELETE_RETRY_FIRST_MS),
+                        wait_ms: DELETE_RETRY_FIRST_MS,
+                        failures: 1,
+                        reason: reason.to_owned(),
+                    },
+                );
+                true
+            }
+            Some(retry) => {
+                retry.wait_ms = retry.wait_ms.saturating_mul(2).min(DELETE_RETRY_MAX_MS);
+                retry.next_at_ms = now.saturating_add(retry.wait_ms);
+                retry.failures += 1;
+                let changed = retry.reason != reason;
+                if changed {
+                    reason.clone_into(&mut retry.reason);
+                }
+                changed
+            }
+        }
+    }
+
+    /// Fork `fork_id`'s child session is gone: forget its failed deletes. Answers how many
+    /// attempts failed before, if any did.
+    pub(crate) fn delete_done(&self, fork_id: &str) -> Option<u32> {
+        self.delete_retries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(fork_id)
+            .map(|retry| retry.failures)
+    }
+
+    /// For an in-process test: make every child delete fail with `reason`, or stop that.
+    #[cfg(test)]
+    pub(crate) fn set_test_delete_failure(&self, reason: Option<&str>) {
+        *self
+            .test_delete_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = reason.map(str::to_owned);
+    }
+
+    /// For an in-process test: count a child delete, and answer the reason it fails with,
+    /// if the test made deletes fail.
+    #[cfg(test)]
+    pub(crate) fn test_delete_attempt(&self) -> Option<String> {
+        self.test_delete_attempts.fetch_add(1, Ordering::SeqCst);
+        self.test_delete_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// For an in-process test: how many child deletes were tried.
+    #[cfg(test)]
+    pub(crate) fn test_delete_attempts(&self) -> u64 {
+        self.test_delete_attempts.load(Ordering::SeqCst)
     }
 
     /// Stop the forks' clock at `ms` (Unix milliseconds), for an in-process test that

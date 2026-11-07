@@ -496,6 +496,11 @@ impl Runner {
                 }
             }
             if !fork.child_deleted {
+                // After a failed delete the child waits out its backoff.
+                let now = forks.now_ms();
+                if !forks.delete_due(&fork.fork_id, now) {
+                    continue;
+                }
                 if !matches!(
                     self.billing_permits_fork_delete(&fork.fork_id).await,
                     Ok(true)
@@ -506,10 +511,24 @@ impl Runner {
                 let Some(client) = host.running_client().await else {
                     continue;
                 };
-                if let Err(error) = client.remove(&fork.child).await {
-                    tracing::debug!(target: "runner", fork = %fork.fork_id, %error,
-                        "a finished fork's session couldn't be deleted; it is tried again");
-                    continue;
+                match delete_child(forks, &client, &fork.child).await {
+                    Ok(()) => {
+                        if let Some(failures) = forks.delete_done(&fork.fork_id) {
+                            tracing::info!(target: "runner", fork = %fork.fork_id, failures,
+                                "a finished fork's session was deleted after failed attempts");
+                        }
+                    }
+                    Err(reason) => {
+                        // Logged once per reason: the pass runs every second, the backoff
+                        // decides when the next attempt is.
+                        if forks.delete_failed(&fork.fork_id, now, &reason) {
+                            tracing::warn!(target: "runner", fork = %fork.fork_id,
+                                child = %fork.child, %reason,
+                                "a finished fork's session couldn't be deleted; it is tried \
+                                 again, waiting twice as long each time, up to five minutes");
+                        }
+                        continue;
+                    }
                 }
                 fork.child_deleted = true;
                 if self
@@ -730,6 +749,25 @@ impl Runner {
             .flatten()
             .is_some()
     }
+}
+
+/// Delete fork child session `child` from the server. A child the server no longer holds
+/// (someone deleted it behind the runner's back) is gone already, which is all deleting
+/// it was for: the client answers the server's 404 as a successful delete. The error is
+/// the reason the delete failed.
+async fn delete_child(
+    _forks: &super::state::Forks,
+    client: &thalamus_harness_opencode::v2::Client,
+    child: &str,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(reason) = _forks.test_delete_attempt() {
+        return Err(reason);
+    }
+    client
+        .remove(child)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// The rows the fork's child session `child` stored after its question `question_mid`,

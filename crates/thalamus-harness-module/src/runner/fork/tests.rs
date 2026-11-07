@@ -343,3 +343,47 @@ async fn fork_prepare_admits_only_listed_callers() {
         .unwrap_err();
     assert_eq!(refused.code, errors::FORK_UNSUPPORTED);
 }
+
+/// A fork child whose delete fails is tried again only after a wait that starts at two
+/// seconds and doubles with each failure up to five minutes, never every second; its
+/// failure is worth a log line the first time and whenever the reason changes. A delete
+/// that succeeds forgets the failures and says how many there were.
+#[test]
+fn a_failing_child_delete_backs_off_and_is_logged_once_per_reason() {
+    let forks = Forks::default();
+    assert!(forks.delete_due("fork_1", 0), "never tried");
+    assert!(
+        forks.delete_failed("fork_1", 1_000, "transport"),
+        "the first failure"
+    );
+    assert!(!forks.delete_due("fork_1", 1_000 + 1_999));
+    assert!(forks.delete_due("fork_1", 1_000 + 2_000));
+    assert!(
+        !forks.delete_failed("fork_1", 3_000, "transport"),
+        "the same reason again"
+    );
+    assert!(!forks.delete_due("fork_1", 3_000 + 3_999));
+    assert!(forks.delete_due("fork_1", 3_000 + 4_000));
+    let mut now = 7_000;
+    for _ in 0..20 {
+        forks.delete_failed("fork_1", now, "transport");
+        now += 1_000_000;
+    }
+    let last = now - 1_000_000;
+    assert!(
+        !forks.delete_due("fork_1", last + 299_999),
+        "the wait is capped at 5 min"
+    );
+    assert!(forks.delete_due("fork_1", last + 300_000));
+    assert!(
+        forks.delete_failed("fork_1", now, "refused"),
+        "a new reason"
+    );
+    assert!(
+        forks.delete_due("fork_2", now),
+        "each fork waits on its own"
+    );
+    assert_eq!(forks.delete_done("fork_1"), Some(23));
+    assert!(forks.delete_due("fork_1", now));
+    assert_eq!(forks.delete_done("fork_2"), None);
+}
