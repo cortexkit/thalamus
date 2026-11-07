@@ -330,6 +330,15 @@ impl ContentSources {
             .insert(session_ref.to_owned(), cleans);
     }
 
+    /// Forget whether `session_ref` serves its replies cleaned, after an applied plan
+    /// change gave it a compaction item: its requests render tag numbers from then on.
+    pub(crate) fn forget_cleans(&self, session_ref: &str) {
+        self.cleans
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref);
+    }
+
     /// Read `session_ref`'s messages from `reader`, a stand-in for its harness.
     #[cfg(test)]
     pub(crate) fn install(&self, session_ref: &str, reader: Arc<dyn HarnessContent>) {

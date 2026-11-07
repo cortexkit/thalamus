@@ -18,6 +18,8 @@ export type Renderer = {
   render(event: { messages?: AgentMessage[] } | undefined, manager: EntryReader, timing?: Timing, model?: string):
     Promise<AgentMessage[] | undefined> | undefined;
   rendered(report: StepRenderedBody): void;
+  // A run is starting, so its first request asks the module again.
+  runStarted?(): void;
 };
 // A model request's or a turn end's handoff: why the window was resent whole, if it was,
 // and the entries handed over.
@@ -265,6 +267,7 @@ export function createWindow({ client, initial, persist = () => {}, queueOptions
       renderer?.render(event, manager, timing, model),
     // A rendered request's timing, reported to the module without waiting on it.
     rendered: (report: StepRenderedBody) => renderer?.rendered(report),
+    runStarted: () => renderer?.runStarted?.(),
     turnEnd: (_event: unknown, manager: EntryReader) => handoff(manager, false),
     branchChanged() { branchChanged = true; },
     parentMid,
@@ -286,6 +289,7 @@ export type ActiveWindow = {
   render(event: { messages?: AgentMessage[] } | undefined, manager: SessionManager, timing?: Timing, model?: string):
     Promise<AgentMessage[] | undefined> | undefined;
   rendered?(report: StepRenderedBody): void;
+  runStarted?(): void;
   turnEnd(event: unknown, manager: SessionManager): unknown;
   branchChanged(): void;
   queue: { close(): void };
@@ -350,6 +354,9 @@ export function registerWindow(pi: ExtensionAPI,
     return rendered.then(report, refuse);
   });
   pi.on("turn_end", (event, ctx) => { active(ctx)?.turnEnd(event, ctx.sessionManager); });
+  // A plan change applies only at a run's start, and may give the session a compaction
+  // provider, so each run's first request asks the module again (head/step.ts).
+  pi.on("agent_start", (_event, ctx) => { active(ctx)?.runStarted?.(); });
   pi.on("session_tree", (_event, ctx) => { active(ctx)?.branchChanged(); });
   pi.on("session_shutdown", (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();

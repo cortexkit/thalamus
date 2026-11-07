@@ -35,9 +35,11 @@ export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 // call's result, on this request and every later one, so a request's bytes never
 // change. Pi's stored result is never changed.
 //
-// A session the module says needn't ask (`per_request: false`: no compaction provider,
-// no such sends and no senders who could make one) learns so from its first answer, and
-// its later requests go out as Pi built them, without waiting on the module.
+// A run the module says needn't ask (`per_request: false`: no compaction provider, no
+// such sends and no senders who could make one) learns so from its first request's
+// answer, and its later requests go out as Pi built them, without waiting on the module.
+// Each run asks again before its first request: a plan change applied at a run's start
+// may give the session a compaction provider or senders.
 
 // How long a request waits for its entries to reach the module and for the module's
 // answer. The module may first wait on its compaction provider's Setup answer (10 s) and
@@ -378,6 +380,11 @@ export function createStep({ queue, connection, helpers, clean = libraryClean, n
   return {
     render(event: StepEvent, manager: EntryReader, timing: Timing = {}, model: string | undefined = undefined) {
       return asking ? step(event, manager, timing, model) : undefined;
+    },
+    // A run is starting: its first request asks the module, whose answer says whether
+    // the run's later requests must ask too.
+    runStarted() {
+      asking = true;
     },
     // A rendered request's timing, for the module's log. Sent after the context handler
     // has returned and never awaited, so it adds no wait to any request; a report that

@@ -124,6 +124,17 @@ impl Tx<'_> {
         Ok(())
     }
 
+    /// Have the session's reseal pass run again: its replies start being served cleaned
+    /// now (an applied plan change gave it a compaction item), and those stored before
+    /// were sealed over their uncleaned form.
+    pub(crate) fn unmark_replies_resealed(&self) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "DELETE FROM harness_runner_resealed_replies WHERE session_ref=?1",
+            [self.session_ref],
+        )?;
+        Ok(())
+    }
+
     /// Raise this session's history version by one without starting a new history
     /// line. Like every history change, it is counted in the store's high-water record,
     /// so a backup restored from before the raise is recognised and its sessions move to

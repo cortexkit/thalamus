@@ -365,8 +365,10 @@ impl Endpoint {
     /// part it rides, and the extension appends its text to that call's result on this
     /// and every later request. A session with no plan gets a rides-only plan
     /// (`ride_plan`) instead, when its history carries any. `per_request` says whether
-    /// the extension must ask before each request: while the session compacts, carries
-    /// rides, or names senders that may send with a tool result.
+    /// the extension must ask before each later request of the run: while the session
+    /// compacts, carries rides, or names senders that may send with a tool result. Every
+    /// run asks before its first request, so a plan change applied at a run's start that
+    /// adds a compaction provider or senders reaches that run's requests.
     async fn step(
         &self,
         reference: &str,

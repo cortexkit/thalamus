@@ -3303,18 +3303,12 @@ pub(crate) fn carry_concurrent_writes(
     carry!(awaiting_adopt);
     carry!(parked_recovery);
     carry!(restore_recovery);
+    // A plan change replaces the item's composition, or adds an item to a session that
+    // had none; the pass itself never changes it.
+    carry!(compaction);
     // Expiry counts from the session's last activity, so the pass never moves it back to
     // the time it read before a send that landed meanwhile.
     session.last_activity = session.last_activity.max(stored.last_activity);
-    if let (Some(into), Some(from), Some(read)) = (
-        session.compaction.as_mut(),
-        stored.compaction.as_ref(),
-        original.compaction.as_ref(),
-    ) {
-        if from.composition != read.composition {
-            into.composition = from.composition.clone();
-        }
-    }
 }
 
 /// The open id of a relaunch. A retried relaunch of the same launch reuses it, so the
