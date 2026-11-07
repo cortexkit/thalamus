@@ -3915,10 +3915,10 @@ fn pi_written_at(entry: &Value) -> u64 {
     u64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap()
 }
 
-/// Real Pi: each tool call is served with its key, `<reply entry id>/<call id>`, the
-/// schema pin it ran under, and its two times, when Pi stored the reply making the call
-/// and when it stored the call's result, on read display facts, display rows and live
-/// tool events. A send that rode the call's result is served as a notice on the result
+/// Real Pi: each tool call is served with its key, `<Pi session id>/<reply entry
+/// id>/<call id>`, the schema pin it ran under, and its two times, when Pi stored the
+/// reply making the call and when it stored the call's result, on read display facts,
+/// display rows and live tool events. A send that rode the call's result is served as a notice on the result
 /// entry that carried it, under the same key, and announced live when it landed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
@@ -3970,7 +3970,7 @@ async fn real_pi_head_serves_call_keys_times_and_ride_notices() {
         .find(|block| block["type"] == "toolCall")
         .unwrap();
     let call_id = call["id"].as_str().unwrap();
-    let key = format!("{}/{call_id}", reply["mid"].as_str().unwrap());
+    let key = format!("{session}/{}/{call_id}", reply["mid"].as_str().unwrap());
     let result = entries
         .iter()
         .find(|entry| entry["message"]["message"]["toolCallId"] == call_id)
