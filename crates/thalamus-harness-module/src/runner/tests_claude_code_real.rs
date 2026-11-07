@@ -758,3 +758,235 @@ async fn real_claude_code_head_refuses_another_plan_as_plan_drift() {
     assert_eq!(adopted["owner_bound"], true, "{adopted}");
     assert!(rig.requests().is_empty(), "no turn ran");
 }
+
+/// What `wire::start_claude_code` adds to a module start, on top of `Rig`: the module's
+/// gateway, serving the same host the runner drives, between Claude Code and the model,
+/// with routing in front of the account. Here the gateway's provider is an in-process
+/// stand-in, its vault lists two subscriptions (`ONE` first, which the gateway takes
+/// when routing has no say), and a stand-in router answers `route.account_for` with the
+/// other one, `TWO`.
+struct Routed {
+    fake: Arc<crate::routing::tests::Fake>,
+    upstream: crate::claude_code::gateway::tests::Provider,
+    _gateway: crate::claude_code::gateway::Gateway,
+}
+
+impl Rig {
+    async fn route_through_gateway(&self) -> Routed {
+        use crate::claude_code::gateway::{self, tests as stand_in};
+        let fake = crate::routing::tests::Fake::new();
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"account": {"account_id": "acct-2", "credential_id": stand_in::TWO}}));
+        self.runner
+            .set_routing(crate::routing::Relay::new(fake.clone()));
+        let upstream = stand_in::provider().await;
+        let gateway = gateway::Gateway::start(gateway::GatewayConfig {
+            upstream: gateway::Upstream::plain_http(&upstream.authority).unwrap(),
+            sessions: self.host.clone(),
+            vault: gateway::Vault::new(Arc::new(stand_in::FakeVault::new())),
+        })
+        .await
+        .unwrap();
+        self.host.set_gateway(gateway.base_url());
+        Routed {
+            fake,
+            upstream,
+            _gateway: gateway,
+        }
+    }
+}
+
+impl Routed {
+    /// The stand-in provider's next answers, in turn.
+    fn answer(&self, replies: impl IntoIterator<Item = crate::claude_code::gateway::tests::Reply>) {
+        self.upstream.replies.lock().unwrap().extend(replies);
+    }
+
+    /// The `route.account_for` calls routing received.
+    fn asked(&self) -> usize {
+        self.fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, method, _)| method == "route.account_for")
+            .count()
+    }
+
+    /// The token each request the provider received went out with.
+    fn tokens(&self) -> Vec<String> {
+        self.upstream
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|got| got.headers["authorization"].to_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+/// A model answer that only says `text` and ends the turn, streamed as Anthropic does.
+fn text_reply(text: &str) -> crate::claude_code::gateway::tests::Reply {
+    let events = [
+        json!({"type": "message_start", "message": {"id": "msg_routed", "type": "message",
+            "role": "assistant", "model": "claude-haiku-5-5", "content": [],
+            "stop_reason": null, "usage": {"input_tokens": 10, "output_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": text}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn",
+            "stop_sequence": null}, "usage": {"output_tokens": 5}}),
+        json!({"type": "message_stop"}),
+    ];
+    let body: String = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect();
+    crate::claude_code::gateway::tests::Reply {
+        status: 200,
+        headers: vec![
+            ("content-type", "text/event-stream".to_owned()),
+            ("anthropic-ratelimit-unified-status", "allowed".to_owned()),
+        ],
+        body: body.into_bytes(),
+    }
+}
+
+/// A refusal with `status` and Anthropic's error `kind`, which Claude Code is told not to
+/// retry, so the turn ends on it.
+fn refusal(
+    status: u16,
+    kind: &str,
+    extra: &[(&'static str, &str)],
+) -> crate::claude_code::gateway::tests::Reply {
+    let mut headers = vec![
+        ("content-type", "application/json".to_owned()),
+        ("x-should-retry", "false".to_owned()),
+    ];
+    headers.extend(
+        extra
+            .iter()
+            .map(|(name, value)| (*name, (*value).to_owned())),
+    );
+    crate::claude_code::gateway::tests::Reply {
+        status,
+        headers,
+        body:
+            json!({"type": "error", "error": {"type": kind, "message": format!("stand-in {kind}")}})
+                .to_string()
+                .into_bytes(),
+    }
+}
+
+/// Through the production wiring, a run's first model request is the run's own to
+/// routing: Claude Code's prompt lands only once that request has carried it, and still
+/// routing is asked, the request goes out on the account routing chose, and the answer
+/// it reports is the run's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_runs_first_request_goes_out_on_the_account_routing_chose() {
+    let rig = Rig::start("real-claude-code-routed-first-request").await;
+    let routed = rig.route_through_gateway().await;
+    // One answer per request the turn might make; the turn needs only the first.
+    routed.answer([
+        text_reply("Routed answer."),
+        text_reply("Routed answer."),
+        text_reply("Routed answer."),
+    ]);
+    let binding = rig.binding("cc-routed");
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "say something", "send_id": "cc-1", "model": model(),
+                "plan": plan()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(
+        routed.asked() >= 1,
+        "routing was asked for the run's account"
+    );
+    let tokens = routed.tokens();
+    assert_eq!(
+        tokens.first().map(String::as_str),
+        Some("Bearer token-two"),
+        "the first request went out on the account routing chose: {tokens:?}"
+    );
+    assert!(
+        tokens.iter().all(|token| token == "Bearer token-two"),
+        "{tokens:?}"
+    );
+    // The served answer was reported for the run's own admission.
+    let observed = routed.fake.observations(1).await;
+    let started = observed
+        .iter()
+        .find(|o| o["kind"] == "admission_started")
+        .unwrap_or_else(|| panic!("{observed:?}"));
+    assert_eq!(started["run_id"], run, "{observed:?}");
+}
+
+/// A turn that ends on the provider's refusal carries the runner contract's class for
+/// it, from the status Claude Code reports. A rate limit is `transient` with the wait the
+/// provider asked for, and routing hears it for the account it chose; a refused sign-in
+/// needs one; a refused request fails the same way again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
+    let rig = Rig::start("real-claude-code-refusal-classes").await;
+    let routed = rig.route_through_gateway().await;
+    let binding = rig.binding("cc-refusals");
+    let mut plan = Some(plan());
+    let mut turn = |send_id: &'static str| {
+        let mut send = json!({"prompt": format!("turn {send_id}"), "send_id": send_id,
+            "model": model()});
+        if let Some(plan) = plan.take() {
+            send["plan"] = plan;
+        }
+        let rig = &rig;
+        let binding = &binding;
+        async move { rig.turn(binding, send).await }
+    };
+
+    routed.answer([refusal(429, "rate_limit_error", &[("retry-after", "7")])]);
+    let limited = turn("cc-429").await;
+    assert_eq!(limited["state"], "error", "{limited}");
+    let error = &limited["error"];
+    assert_eq!(error["class"], "transient", "{limited}");
+    assert_eq!(error["provider_code"], "rate_limit", "{limited}");
+    assert_eq!(error["status"], 429, "{limited}");
+    assert_eq!(error["retry_after_secs"], 7.0, "{limited}");
+    let observed = routed.fake.observations(1).await;
+    let walled = observed
+        .iter()
+        .find(|o| o["kind"] == "account_limit_exhausted")
+        .unwrap_or_else(|| panic!("{observed:?}"));
+    assert_eq!(walled["resets_at_source"], "retry_after", "{walled}");
+    assert!(walled.get("limit_window").is_none(), "{walled}");
+    assert_eq!(walled["headers"]["retry-after"], "7", "{walled}");
+
+    routed.answer([refusal(401, "authentication_error", &[])]);
+    let unsigned = turn("cc-401").await;
+    assert_eq!(unsigned["state"], "error", "{unsigned}");
+    assert_eq!(unsigned["error"]["class"], "auth_required", "{unsigned}");
+    assert_eq!(unsigned["error"]["status"], 401, "{unsigned}");
+
+    // Claude Code 2.1.318 sends a main-thread request the provider refused as invalid
+    // again at once, several times, though told not to retry, so the stand-in refuses
+    // every try.
+    routed.answer((0..10).map(|_| refusal(400, "invalid_request_error", &[])));
+    let refused = turn("cc-400").await;
+    assert_eq!(refused["state"], "error", "{refused}");
+    assert_eq!(refused["error"]["class"], "permanent", "{refused}");
+    assert_eq!(
+        refused["error"]["provider_code"], "invalid_request",
+        "{refused}"
+    );
+}

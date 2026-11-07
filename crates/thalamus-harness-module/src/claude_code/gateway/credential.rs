@@ -461,14 +461,17 @@ pub(super) fn rate_limited(account: &Account, headers: &HeaderMap, now: SystemTi
                 Some("seven_day" | "7d") => Some("seven_day"),
                 _ => None,
             },
-            limit.resets_at_ms.zip(limit.resets_at_source).map(|(at, source)| {
-                let source = if source.as_str() == "header" {
-                    ResetSource::Header
-                } else {
-                    ResetSource::RetryAfter
-                };
-                (at, source)
-            }),
+            limit
+                .resets_at_ms
+                .zip(limit.resets_at_source)
+                .map(|(at, source)| {
+                    let source = if source.as_str() == "header" {
+                        ResetSource::Header
+                    } else {
+                        ResetSource::RetryAfter
+                    };
+                    (at, source)
+                }),
         ),
         None => (
             None,

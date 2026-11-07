@@ -180,7 +180,7 @@ impl GatewaySessions for Sessions {
 
 /// A vault holding one API key and two subscriptions. Each credential's reads return
 /// the tokens queued for it in turn, then the last one again.
-struct FakeVault {
+pub(crate) struct FakeVault {
     rows: Vec<ListedCredential>,
     tokens: Mutex<HashMap<String, VecDeque<(String, u64)>>>,
     reads: Mutex<Vec<String>>,
@@ -209,11 +209,11 @@ fn row(id: &str, account: &str, subscription: bool) -> ListedCredential {
 }
 
 const API_KEY: &str = "a-key:anthropic:paid";
-const ONE: &str = "oauth:anthropic:one";
-const TWO: &str = "oauth:anthropic:two";
+pub(crate) const ONE: &str = "oauth:anthropic:one";
+pub(crate) const TWO: &str = "oauth:anthropic:two";
 
 impl FakeVault {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let tokens = [
             (API_KEY, "sk-ant-api-paid"),
             (ONE, "token-one"),
@@ -309,16 +309,16 @@ impl CredentialResolver for FakeVault {
     }
 }
 
-struct Received {
-    path: String,
-    headers: HeaderMap,
-    body: Vec<u8>,
+pub(crate) struct Received {
+    pub(crate) path: String,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Vec<u8>,
 }
 
-struct Reply {
-    status: u16,
-    headers: Vec<(&'static str, String)>,
-    body: Vec<u8>,
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) headers: Vec<(&'static str, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 /// The stream the stand-in provider answers with unless told otherwise: text, then
@@ -368,13 +368,13 @@ fn default_reply() -> Reply {
 }
 
 /// A stand-in for Anthropic's API: records each request and answers from a queue.
-struct Provider {
-    authority: String,
-    received: Arc<Mutex<Vec<Received>>>,
-    replies: Arc<Mutex<VecDeque<Reply>>>,
+pub(crate) struct Provider {
+    pub(crate) authority: String,
+    pub(crate) received: Arc<Mutex<Vec<Received>>>,
+    pub(crate) replies: Arc<Mutex<VecDeque<Reply>>>,
 }
 
-async fn provider() -> Provider {
+pub(crate) async fn provider() -> Provider {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let authority = listener.local_addr().unwrap().to_string();
     let received: Arc<Mutex<Vec<Received>>> = Arc::default();
@@ -1065,7 +1065,10 @@ async fn a_spent_subscription_window_is_reported_to_routing() {
             resets_at: Some((1_900_000_000_000, crate::routing::ResetSource::Header)),
             headers: [
                 ("anthropic-ratelimit-unified-status", "rejected"),
-                ("anthropic-ratelimit-unified-representative-claim", "five_hour"),
+                (
+                    "anthropic-ratelimit-unified-representative-claim",
+                    "five_hour"
+                ),
                 ("anthropic-ratelimit-unified-reset", "1900000000"),
             ]
             .into_iter()
@@ -1108,7 +1111,10 @@ async fn a_plain_rate_limit_on_a_routed_account_is_reported_with_its_retry_after
         "{at} not 30 s after {before}..{after}"
     );
     assert_eq!(limit.headers["retry-after"], "30");
-    assert_eq!(limit.headers["anthropic-ratelimit-unified-status"], "allowed");
+    assert_eq!(
+        limit.headers["anthropic-ratelimit-unified-status"],
+        "allowed"
+    );
     assert_eq!(
         *rig.sessions.answered.lock().unwrap(),
         [(SESSION_REF.to_owned(), 429, Some(30.0))]
@@ -1138,7 +1144,8 @@ async fn an_account_the_gateway_chose_itself_is_never_reported() {
         assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
         let served = rig.send_captured(&main_requests()[0], |_| {}).await;
         assert_eq!(served.status, StatusCode::OK);
-        let _ = eventually(|| (rig.sessions.outcomes.lock().unwrap().len() == 2).then_some(())).await;
+        let _ =
+            eventually(|| (rig.sessions.outcomes.lock().unwrap().len() == 2).then_some(())).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(rig.sessions.limits.lock().unwrap().is_empty());
         assert!(rig.sessions.calls("report").is_empty());
@@ -1210,10 +1217,13 @@ async fn each_request_logs_one_line_naming_its_account_and_who_chose_it() {
     assert!(!logged.contains("token-one"), "{logged}");
 }
 
+/// One captured "gateway request" line: its level and its fields by name.
+type AnswerLine = (tracing::Level, std::collections::BTreeMap<String, String>);
+
 /// The gateway's "gateway request" lines, each as its level and fields. Captured
 /// through the shared test dispatcher, as the relay's tests capture theirs.
 #[derive(Clone, Default)]
-struct AnswerLines(Arc<Mutex<Vec<(tracing::Level, std::collections::BTreeMap<String, String>)>>>);
+struct AnswerLines(Arc<Mutex<Vec<AnswerLine>>>);
 
 impl crate::test_tracing::Capture for AnswerLines {
     fn event(&self, event: &tracing::Event<'_>) {
@@ -1238,7 +1248,9 @@ impl crate::test_tracing::Capture for AnswerLines {
 }
 
 fn millis(at: std::time::SystemTime) -> u64 {
-    at.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+    at.duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 fn unauthorized_reply() -> Reply {

@@ -24,7 +24,7 @@ mod request;
 mod scan;
 mod stream;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use credential::Vault;
 pub use forward::Upstream;
@@ -164,8 +164,7 @@ pub trait GatewaySessions: Send + Sync {
     /// The provider answered one of the session's model requests with `status`, asking
     /// for `retry_after_secs` before the next try when it said so. Called once for every
     /// request the provider answered, before its response is streamed back.
-    fn provider_answered(&self, _session_ref: &str, _status: u16, _retry_after_secs: Option<f64>) {
-    }
+    fn provider_answered(&self, _session_ref: &str, _status: u16, _retry_after_secs: Option<f64>) {}
 
     /// The render plan for one main-thread request. Asked before the credential is
     /// chosen, so a refusal costs no account.

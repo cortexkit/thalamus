@@ -350,6 +350,135 @@ async fn exhausted_maps_all_windows_and_optional_reset() {
     assert!(o[3].get("resets_at_source").is_none());
 }
 
+/// The module's own gateway reports a rate-limit refusal of the routed account as a typed
+/// report: routing hears `account_limit_exhausted` for the session's admission, with the
+/// window when one was named, the reset with its own source, and the refusal's headers
+/// as the provider's own. A refusal of another account, or one after the run released its
+/// admission, sends nothing.
+#[tokio::test]
+async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    let account = Choice {
+        account_id: "a".into(),
+        credential_id: "c".into(),
+    };
+    let headers: BTreeMap<String, String> = [("retry-after".to_owned(), "30".to_owned())].into();
+    relay.rate_limited(
+        "s",
+        1,
+        &RateLimited {
+            account: account.clone(),
+            limit_window: None,
+            resets_at: Some((130_000, ResetSource::RetryAfter)),
+            headers: headers.clone(),
+        },
+    );
+    relay.rate_limited(
+        "s",
+        2,
+        &RateLimited {
+            account: account.clone(),
+            limit_window: Some("seven_day"),
+            resets_at: Some((9_000, ResetSource::Header)),
+            headers: BTreeMap::new(),
+        },
+    );
+    relay.rate_limited(
+        "s",
+        3,
+        &RateLimited {
+            account: Choice {
+                account_id: "a".into(),
+                credential_id: "other".into(),
+            },
+            limit_window: None,
+            resets_at: None,
+            headers: BTreeMap::new(),
+        },
+    );
+    let o = fake.observations(2).await;
+    assert_eq!(
+        o[0],
+        json!({"kind": "account_limit_exhausted", "admission_id": o[0]["admission_id"],
+            "event_id": format!("{}:1:account_limit_exhausted", o[0]["admission_id"].as_str().unwrap()),
+            "resets_at_ms": 130_000, "resets_at_source": "retry_after",
+            "headers": {"retry-after": "30"}, "upstream_origin": "upstream"})
+    );
+    assert_eq!(o[1]["limit_window"], "seven_day");
+    assert_eq!(o[1]["resets_at_source"], "header");
+    assert!(o[1].get("headers").is_none());
+    relay.run_finished("s", "r");
+    relay.rate_limited(
+        "s",
+        4,
+        &RateLimited {
+            account,
+            limit_window: None,
+            resets_at: None,
+            headers,
+        },
+    );
+    let o = fake.observations(3).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let kinds: Vec<Value> = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, method, _)| method == "route.account_observe")
+        .map(|(_, _, params)| params["kind"].clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "account_limit_exhausted",
+            "account_limit_exhausted",
+            "run_finished"
+        ],
+        "{o:?}"
+    );
+    let reports = &relay.snapshot()["reports"];
+    assert_eq!(reports["exhausted"], 2);
+    assert_eq!(reports["ignored_account_mismatch"], 1);
+    assert_eq!(reports["ignored_run_ended"], 1);
+}
+
+/// The plugins' report shape can't make routing wall an account it doesn't name a window
+/// for: a windowless `exhausted`, or an outcome only the gateway's typed report has,
+/// sends routing nothing, as before the gateway reported rate limits.
+#[tokio::test]
+async fn a_plugin_report_without_a_window_still_walls_nothing() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    for (seq, outcome) in ["exhausted", "rate_limited", "account_limit_exhausted"]
+        .into_iter()
+        .enumerate()
+    {
+        relay.report(
+            "s",
+            seq as u64 + 1,
+            &json!({"account_id": "a", "credential_id": "c", "outcome": outcome,
+                "resets_at": 9000, "resets_at_source": "retry_after", "headers": {}}),
+        );
+    }
+    // A served report afterwards still arrives, so the ones before it were not queued.
+    relay.report(
+        "s",
+        4,
+        &json!({"account_id": "a", "credential_id": "c", "outcome": "served", "headers": {}}),
+    );
+    let o = fake.observations(2).await;
+    let kinds: Vec<&Value> = o.iter().map(|o| &o["kind"]).collect();
+    assert_eq!(kinds, ["admission_started", "attempt"], "{o:?}");
+}
+
 #[tokio::test]
 async fn auth_failed_sends_nothing_and_unknown_origins_keep_attempts() {
     let fake = Fake::new();

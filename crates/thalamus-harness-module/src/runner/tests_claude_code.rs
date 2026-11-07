@@ -409,6 +409,11 @@ struct ReportingHost {
     watching: std::sync::OnceLock<(std::sync::Weak<Runner>, String)>,
     /// `(asked locally, the session's lock was held)`, one per question.
     asked_how: std::sync::Mutex<Vec<(bool, bool)>>,
+    /// While set, a prompt is accepted but not taken, as by a host not ready to run it.
+    accept_only: std::sync::atomic::AtomicBool,
+    /// While set, the host says it refused each prompt it was handed, with this error,
+    /// once it is idle (`Host::refused_delivery`).
+    refusal: std::sync::Mutex<Option<Value>>,
 }
 
 impl ReportingHost {
@@ -423,6 +428,8 @@ impl ReportingHost {
             local: std::sync::atomic::AtomicBool::new(false),
             watching: std::sync::OnceLock::new(),
             asked_how: std::sync::Mutex::new(Vec::new()),
+            accept_only: std::sync::atomic::AtomicBool::new(false),
+            refusal: std::sync::Mutex::new(None),
         }
     }
 
@@ -508,7 +515,26 @@ impl host::Host for ReportingHost {
         use thalamus_harness::ledger::ReceiptState;
         let mut ledger = self.ledger.lock().unwrap();
         let id = request.delivery_id.clone();
-        ledger.accept(request, crate::now()).unwrap();
+        let accepted = ledger.accept(request, crate::now()).unwrap();
+        if self.accept_only.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(accepted.receipt);
+        }
+        if self.refusal.lock().unwrap().is_some() {
+            // A host names the prompt it refused by the message id it gave it.
+            ledger
+                .bind_host_metadata(
+                    &id,
+                    thalamus_harness::ledger::HostDeliveryMetadata {
+                        encoding: "test".into(),
+                        message_id: thalamus_harness::contract::MessageId(format!(
+                            "refused-{}",
+                            id.0
+                        )),
+                        part_id: String::new(),
+                    },
+                )
+                .unwrap();
+        }
         self.handed.lock().unwrap().push(id.clone());
         Ok(ledger
             .transition(&id, ReceiptState::HandedToHost, crate::now())
@@ -574,6 +600,15 @@ impl host::Host for ReportingHost {
     }
     async fn delete(&self, _key: &str, _session: &SessionId) -> bool {
         true
+    }
+    async fn refused_delivery(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _message: &str,
+        _since_ms: u64,
+    ) -> Option<Value> {
+        self.refusal.lock().unwrap().clone()
     }
     async fn stop(&self, _key: &str, _session: &SessionId) -> Result<(), crate::Error> {
         Ok(())
@@ -1031,5 +1066,178 @@ async fn a_host_answering_turn_endings_from_memory_is_asked_under_the_session_lo
     assert_eq!(
         reporting.asked_how.lock().unwrap().last(),
         Some(&(true, true))
+    );
+}
+
+/// A runner over `reporting`, with a stand-in router, and the owner's binding to one of
+/// its Claude Code sessions.
+fn routed_runner(
+    dir: &std::path::Path,
+    reporting: &Arc<ReportingHost>,
+    store: &Arc<cortexkit_store::SqliteStore>,
+    ledger: &crate::management::SharedLedger,
+    session: &str,
+) -> (
+    Arc<Runner>,
+    Arc<crate::routing::tests::Fake>,
+    Arc<crate::routing::Relay>,
+    Binding,
+) {
+    let runner = Runner::with_hosts(
+        store.clone(),
+        crate::high_water::test_handle(store),
+        ledger.clone(),
+        BTreeMap::from([(
+            crate::claude_code::HARNESS.into(),
+            reporting.clone() as Arc<dyn host::Host>,
+        )]),
+        None,
+    )
+    .unwrap();
+    let fake = crate::routing::tests::Fake::new();
+    let relay = crate::routing::Relay::new(fake.clone());
+    runner.set_routing(relay.clone());
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut binding = tests::owner();
+    binding.identity = subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, session);
+    binding.set_folder(&project);
+    (runner, fake, relay, binding)
+}
+
+async fn dispatch(runner: &Arc<Runner>, binding: &Binding, method: &str, params: Value) -> Value {
+    let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+    let reply = runner
+        .dispatch(binding, &body)
+        .await
+        .unwrap_or_else(|refusal| panic!("{method}: {refusal:?}"));
+    serde_json::from_str(&reply).unwrap()
+}
+
+/// Claude Code's prompt lands only once a model request has carried it, so a run's first
+/// request reaches the gateway while the run is still pending. Account admission takes
+/// that request as the run's own: routing is asked, its answer is bound to the run, and
+/// the run ending before it ever started (here the host refused its prompt) still
+/// releases it.
+#[tokio::test]
+async fn a_runs_first_request_is_admitted_for_it_before_its_prompt_lands() {
+    use crate::routing::{Admission, Choice};
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let reporting = Arc::new(ReportingHost::new(ledger.clone()));
+    let (runner, fake, relay, binding) = routed_runner(
+        dir.path(),
+        &reporting,
+        &store,
+        &ledger,
+        "routed-first-request",
+    );
+    let reference = binding.session_ref().unwrap();
+    let model = "claude-haiku-5-5";
+    let admit = || runner.admit_account(&reference, "anthropic", model, Some(200));
+    assert_eq!(admit().await, Admission::NoRun, "no run yet");
+    // The host is busy while it holds the prompt, so it isn't asked about a refusal yet.
+    *reporting.refusal.lock().unwrap() =
+        Some(json!({"name": "provider.invalid-request", "data": {"message": "refused"}}));
+    reporting
+        .busy
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    dispatch(
+        &runner,
+        &binding,
+        "session.send",
+        json!({"prompt": "hello", "send_id": "s-1",
+            "model": {"provider": "anthropic", "model": model}}),
+    )
+    .await;
+    let status = dispatch(
+        &runner,
+        &binding,
+        "session.send_status",
+        json!({"send_id": "s-1"}),
+    )
+    .await;
+    let run = status["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(reporting.handed.lock().unwrap().len(), 1);
+    assert_eq!(
+        reported_run_state(&runner, &reference, &run).as_deref(),
+        Some("pending"),
+        "the prompt hasn't landed"
+    );
+    let routed = Choice {
+        account_id: "a".into(),
+        credential_id: "c".into(),
+    };
+    assert_eq!(admit().await, Admission::Chosen(routed.clone()));
+    assert_eq!(
+        relay.run_choice(&reference, &run, "anthropic", model),
+        Some(routed),
+        "routing's answer is bound to the run"
+    );
+    let asked = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, method, _)| method == "route.account_for")
+        .count();
+    assert_eq!(asked, 1);
+    // The host turns out to have refused the prompt: the run ends from pending, and its
+    // admission is released.
+    reporting
+        .busy
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    runner.observe(&reference).await;
+    assert_eq!(
+        reported_run_state(&runner, &reference, &run).as_deref(),
+        Some("error")
+    );
+    let observed = fake.observations(1).await;
+    assert_eq!(observed[0]["kind"], "run_finished", "{observed:?}");
+    assert_eq!(observed[0]["run_id"], run.as_str());
+    assert_eq!(relay.run_choice(&reference, &run, "anthropic", model), None);
+    assert_eq!(admit().await, Admission::NoRun);
+}
+
+/// A pending run whose prompt the host hasn't taken yet has sent nothing, so a model
+/// request then is no request of its: admission still answers that there is no run.
+#[tokio::test]
+async fn a_run_whose_prompt_the_host_has_not_taken_has_no_request_to_admit() {
+    use crate::routing::Admission;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let reporting = Arc::new(ReportingHost::new(ledger.clone()));
+    let (runner, fake, _relay, binding) =
+        routed_runner(dir.path(), &reporting, &store, &ledger, "routed-untaken");
+    let reference = binding.session_ref().unwrap();
+    reporting
+        .accept_only
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    dispatch(
+        &runner,
+        &binding,
+        "session.send",
+        json!({"prompt": "hello", "send_id": "s-1",
+            "model": {"provider": "anthropic", "model": "claude-haiku-5-5"}}),
+    )
+    .await;
+    // The send names its run only once the run starts, so the run is read from its record.
+    let runs: Vec<RunRecord> = runner.store.read(&reference, |tx| tx.live_runs()).unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let run = runs[0].run_id.clone();
+    assert!(reporting.handed.lock().unwrap().is_empty());
+    assert_eq!(
+        reported_run_state(&runner, &reference, &run).as_deref(),
+        Some("pending")
+    );
+    assert_eq!(
+        runner
+            .admit_account(&reference, "anthropic", "claude-haiku-5-5", Some(200))
+            .await,
+        Admission::NoRun
+    );
+    assert!(
+        fake.calls.lock().unwrap().is_empty(),
+        "routing was never asked"
     );
 }

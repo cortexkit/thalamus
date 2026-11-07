@@ -158,7 +158,11 @@ fn api_error(result: &Value, message: &str) -> Option<cortexkit_role_llm_runner:
     let mut error = cortexkit_role_llm_runner::run::RunError::new(class, message, code);
     error.status = Some(status);
     error.provider_detail_code = kind
-        .or_else(|| result["api_error_code"].as_str().filter(|code| !code.is_empty()))
+        .or_else(|| {
+            result["api_error_code"]
+                .as_str()
+                .filter(|code| !code.is_empty())
+        })
         .or_else(|| (!reason.is_empty()).then_some(reason))
         .map(str::to_owned);
     Some(error)
@@ -245,10 +249,15 @@ mod tests {
             (long.class.as_str(), long.provider_code.as_str()),
             ("permanent", "context_overflow")
         );
-        assert_eq!(long.provider_detail_code.as_deref(), Some("prompt_too_long"));
+        assert_eq!(
+            long.provider_detail_code.as_deref(),
+            Some("prompt_too_long")
+        );
         // Claude Code's typed kind, or else the server's own code, is the finer detail.
-        let spent = failed(json!({"api_error_status": 429, "api_error": "usage_limit_reached",
-            "api_error_code": "rate_limited"}));
+        let spent = failed(
+            json!({"api_error_status": 429, "api_error": "usage_limit_reached",
+            "api_error_code": "rate_limited"}),
+        );
         assert_eq!(spent.class, "transient");
         assert_eq!(
             spent.provider_detail_code.as_deref(),
