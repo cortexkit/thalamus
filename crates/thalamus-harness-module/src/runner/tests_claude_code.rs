@@ -425,6 +425,27 @@ impl Rig {
         }
     }
 
+    /// Index `messages` under the numbers given, as a build before this one left them
+    /// behind when a move to a new line removed their entries.
+    fn left_behind(&self, messages: &[(&Value, u64)]) {
+        self._f
+            .store
+            .with_conn(|conn| {
+                for (message, ordinal) in messages {
+                    conn.execute(
+                        "INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,1)",
+                        rusqlite::params![
+                            self.reference(),
+                            crate::claude_code::journal::message_hash(message),
+                            ordinal
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
     async fn history_version(&self) -> u64 {
         let head = self.call("session.head", json!({})).await;
         head["history_version"]
@@ -521,8 +542,9 @@ async fn a_message_resent_after_a_dropped_turn_is_stored_on_the_new_line() {
 /// journal holds: a dropped turn left the message's number behind in the lifetime index,
 /// so the message was never stored on the line again, and every turn since rewrote the
 /// line from that message on, storing only the messages the index had never seen. Its
-/// next pass rewrites the line once, storing every message the journal holds, and the
-/// turn after that only extends it.
+/// next pass rewrites the line once, which forgets every number left behind (one of a
+/// message the journal no longer names among them), and stores every message the journal
+/// holds. The turn after that only extends the line.
 #[tokio::test]
 async fn a_line_missing_a_resent_message_is_rebuilt_whole_at_the_next_pass() {
     let rig = Rig::new("").await;
@@ -530,6 +552,7 @@ async fn a_line_missing_a_resent_message_is_rebuilt_whole_at_the_next_pass() {
     let reminder = says("system", "The deferred tools you can load.");
     let (answer, prompt) = (says("assistant", "An answer."), says("user", "And then?"));
     let (newest, next) = (says("assistant", "Another."), says("user", "Last one."));
+    let gone = says("user", "first try");
     // The line as the broken build left it: the first message, then only the newest turn.
     rig.append(&[
         blob(&first),
@@ -538,21 +561,9 @@ async fn a_line_missing_a_resent_message_is_rebuilt_whole_at_the_next_pass() {
         request("r0", None, 0, &[&first, &newest, &next]),
     ]);
     rig.catch_up().await;
-    let hash = crate::claude_code::journal::message_hash;
-    // The numbers the index kept for the messages it skipped, which entries of the line now
+    // The numbers the index kept for messages it skipped, which entries of the line now
     // hold: the reminder and the answer were both entry 2 on lines left behind.
-    rig._f
-        .store
-        .with_conn(|conn| {
-            for (mid, ordinal) in [(hash(&reminder), 2), (hash(&answer), 2), (hash(&prompt), 3)] {
-                conn.execute(
-                    "INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,1)",
-                    rusqlite::params![rig.reference(), mid, ordinal],
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
+    rig.left_behind(&[(&reminder, 2), (&answer, 2), (&prompt, 3), (&gone, 4)]);
     let version = rig.history_version().await;
     // The journal's newest request: every message, the newest turn last.
     rig.append(&[
@@ -570,6 +581,11 @@ async fn a_line_missing_a_resent_message_is_rebuilt_whole_at_the_next_pass() {
     rig.holds_the_journal("the pass after the fix").await;
     assert_eq!(rig.runner.stored_mids(&rig.reference()).unwrap().len(), 6);
     assert_eq!(rig.history_version().await, version + 1, "one rewrite");
+    let gone = crate::claude_code::journal::message_hash(&gone);
+    assert!(
+        !rig.runner.message_stored(&rig.reference(), &gone).unwrap(),
+        "the rewrite forgot the number a line left behind"
+    );
     let (reply, last) = (says("assistant", "Done."), says("user", "Thanks."));
     rig.append(&[
         blob(&reply),
@@ -583,6 +599,30 @@ async fn a_line_missing_a_resent_message_is_rebuilt_whole_at_the_next_pass() {
         version + 1,
         "the turn after only extends the line"
     );
+}
+
+/// The same broken state where the next pass needs no rewrite: the line holds the first
+/// message the journal names, and the message after it has a number a line left behind.
+/// Intake stores it as the line's next entry, and the history version stays.
+#[tokio::test]
+async fn a_message_whose_number_a_line_left_behind_is_stored_when_the_line_reaches_it() {
+    let rig = Rig::new("").await;
+    let first = says("user", "third try");
+    let reminder = says("system", "The deferred tools you can load.");
+    let answer = says("assistant", "An answer.");
+    rig.append(&[blob(&first), request("r0", None, 0, &[&first])]);
+    rig.catch_up().await;
+    rig.left_behind(&[(&reminder, 2)]);
+    let version = rig.history_version().await;
+    rig.append(&[
+        blob(&reminder),
+        blob(&answer),
+        request("r1", Some("r0"), 1, &[&reminder, &answer]),
+    ]);
+    rig.catch_up().await;
+    rig.holds_the_journal("the pass after the fix").await;
+    assert_eq!(rig.runner.stored_mids(&rig.reference()).unwrap().len(), 3);
+    assert_eq!(rig.history_version().await, version, "no rewrite");
 }
 
 /// A host whose stored messages don't say how a step ended, and which reports the end

@@ -839,13 +839,7 @@ impl Runner {
                 tx.put_transcript(&session, &snapshot, &attribution, &runs, None)?;
                 // The removed entries' numbers are unknown from here on, as after a cut in
                 // place: a host that sends one of them again gets it stored as a new entry.
-                tx.forget_removed_numbers(
-                    snapshot
-                        .entries
-                        .iter()
-                        .filter(|entry| !kept.contains(entry.mid.as_str()))
-                        .map(|entry| (entry.mid.as_str(), entry.ordinal)),
-                )?;
+                tx.forget_numbers_off_line(&session.lineage)?;
                 tx.put_session(&session, now)?;
                 // The new line's first stream event: a subscription `from: "start"`
                 // begins here, so no event of a removed message replays to it.

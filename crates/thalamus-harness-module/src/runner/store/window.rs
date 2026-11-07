@@ -165,20 +165,24 @@ impl Tx<'_> {
         Ok((assigned.ordinal < self.window_first(lineage)?).then_some(assigned))
     }
 
-    /// Forget the numbers of `removed` entries (each a message id and the number its entry
-    /// had) that a move to a new history line left behind, as cutting a line in place does
-    /// (`Tx::truncate_line`): only a row that still names that entry's number goes, so a
-    /// message the new line holds again under a new number keeps it.
-    pub(crate) fn forget_removed_numbers<'a>(
-        &self,
-        removed: impl IntoIterator<Item = (&'a str, u64)>,
-    ) -> rusqlite::Result<()> {
-        for (mid, ordinal) in removed {
-            self.tx.execute(
-                "DELETE FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2 AND ordinal=?3",
-                params![self.session_ref, mid, ordinal],
-            )?;
-        }
+    /// After the session moved to `lineage` by copying the entries that survived a host's
+    /// rewrite, forget every number the lifetime index holds for a message the line
+    /// doesn't hold: the removed entries' numbers, as cutting a line in place forgets them
+    /// (`Tx::truncate_line`), and any number an earlier move left behind (a build before
+    /// this one kept them all). A host that sends one of those messages again then has it
+    /// stored as new, and intake treats it as new throughout: its run, its events and its
+    /// calls. Numbers below the line's retained window stay, since a compaction cut removed
+    /// those entries from the window, not from the history. The work is one lookup per
+    /// index row the session holds from the window's first number on, which a copy (it
+    /// writes every surviving entry again) already exceeds.
+    pub(crate) fn forget_numbers_off_line(&self, lineage: &str) -> rusqlite::Result<()> {
+        let first = self.window_first(lineage)?;
+        self.tx.execute(
+            "DELETE FROM harness_runner_message_index WHERE session_ref=?1 AND ordinal>=?3
+             AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1
+                 AND e.lineage=?2 AND e.mid=harness_runner_message_index.mid)",
+            params![self.session_ref, lineage, first],
+        )?;
         Ok(())
     }
 
