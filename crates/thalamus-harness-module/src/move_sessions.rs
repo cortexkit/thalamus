@@ -456,10 +456,21 @@ fn chains(conn: &Connection) -> rusqlite::Result<BTreeMap<String, u32>> {
         .collect()
 }
 
+/// Migration chains an older build recorded and a later build deleted, with the highest
+/// version that build wrote. A store kept since then still records them, and their tables
+/// hold nothing a moved session needs. `runner_contract` listed the sessions from before
+/// llm-runner 0.8 (`harness_runner_pre_0_8`). The 0.8 build dropped it and started on a
+/// fresh store, but thalamus-pi's store was kept, so it still records the chain.
+const RETIRED_CHAINS: &[(&str, u32)] = &[("runner_contract", 1)];
+
 /// Refuses a store a newer build wrote: one recording a migration chain this build
-/// doesn't know, or a version above this build's.
+/// doesn't know, or a version above this build's. A chain this build retired
+/// ([`RETIRED_CHAINS`]) is an older build's, not a newer one's.
 fn not_ahead(conn: &Connection, which: &str) -> Result<(), String> {
-    let known: BTreeMap<&str, u32> = crate::cli::chain_versions().into_iter().collect();
+    let known: BTreeMap<&str, u32> = crate::cli::chain_versions()
+        .into_iter()
+        .chain(RETIRED_CHAINS.iter().copied())
+        .collect();
     for (namespace, version) in chains(conn).map_err(|e| format!("{which} store: {e}"))? {
         match known.get(namespace.as_str()) {
             Some(own) if version <= *own => {}

@@ -417,6 +417,29 @@ async fn a_refused_move_changes_nothing() {
     );
 }
 
+/// A source store kept since before llm-runner 0.8, as thalamus-pi's is, still records the
+/// retired `runner_contract` chain and its empty table. That is an older build's chain,
+/// so the move goes ahead, while a newer version of it is still refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_an_older_build_retired_does_not_stop_the_move() {
+    let stores = stores("thalamus-pi");
+    let conn = Connection::open(&stores.from).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE harness_runner_pre_0_8 (session_ref TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;
+         INSERT INTO cortexkit_schema_version (namespace, version, applied_at_unix) VALUES ('runner_contract', 1, 1793715660);",
+    )
+    .unwrap();
+    let report = move_sessions(&args(&stores, true)).unwrap();
+    assert_eq!(report.sessions[0].rows["harness_runner_session"], 1);
+    conn.execute(
+        "UPDATE cortexkit_schema_version SET version=2 WHERE namespace='runner_contract'",
+        [],
+    )
+    .unwrap();
+    let error = move_sessions(&args(&stores, true)).unwrap_err().to_string();
+    assert!(error.contains("runner_contract version 2"), "{error}");
+}
+
 /// A dry run reports what would move and writes nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dry_run_writes_nothing() {
