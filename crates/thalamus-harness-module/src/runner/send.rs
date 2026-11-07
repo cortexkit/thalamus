@@ -2292,7 +2292,8 @@ impl Runner {
 
     /// `run.cancel`, logging each call's caller, the run it named and the answer, so a
     /// Stop that named a run other than the one running can be told from one that never
-    /// arrived. A caller admission refused never gets here.
+    /// arrived. A call refused before this handler runs (a caller that may not act on the
+    /// session) is not logged here; its caller sees the refusal by code.
     pub(super) async fn cancel(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         let answer = self.cancel_named_run(binding, params).await;
         let outcome = match &answer {

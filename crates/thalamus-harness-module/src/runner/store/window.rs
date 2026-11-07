@@ -146,8 +146,8 @@ impl Tx<'_> {
     /// A message whose number belongs to no entry of `lineage` is not stored there, so a
     /// host that sends the same id again (Claude Code's ids are content hashes, so a prompt
     /// re-sent after a dropped turn comes back under its old id) gets it stored as a new
-    /// entry: the removed entry's number is unknown since the move raised the history
-    /// version, and the index then points at the new entry (llm-runner §4.2, §4.5).
+    /// entry. The removed entry's number no longer names anything on the current line, so
+    /// the index then points at the new entry (llm-runner §4.2, §4.5).
     pub(crate) fn line_assignment(
         &self,
         lineage: &str,

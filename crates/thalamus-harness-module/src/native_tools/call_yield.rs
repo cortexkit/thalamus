@@ -208,7 +208,8 @@ async fn ask(call: &Waiting) -> Option<YieldAnswer> {
 /// still recognized after a restart.
 #[derive(Clone, Debug)]
 pub(crate) struct HandedBack {
-    /// The carrier and the key the provider holds the call under.
+    /// The call as the provider knows it: the module that sent it to the provider (its
+    /// carrier) and the key the provider holds it under.
     pub call: YieldedCall,
     /// The provider module serving the call, which the notice is sent as.
     pub provider: String,
