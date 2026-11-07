@@ -550,8 +550,9 @@ fn count(f: &Fixture, table: &str, column: &str, mid: &str) -> i64 {
 /// What the store keeps only about an entry goes with it, in the cut's transaction, and
 /// the line's catalog then describes the entries that remain. What a kept entry owns
 /// stays, and so does which run each message belongs to. The store then opens as an
-/// ordinary shorter history: the build before this one runs the same open-time checks on
-/// the same schema (this change adds no store or ledger migration), and they pass.
+/// ordinary shorter history: a restarted runner passes the store's open-time checks
+/// and serves the kept messages. The cut adds no store or ledger migration, so an older
+/// build reading the same store runs those same checks on the same schema.
 #[tokio::test]
 async fn a_cut_removes_what_only_the_removed_entries_own_and_moves_the_catalog_back() {
     let mut h = history(3).await;

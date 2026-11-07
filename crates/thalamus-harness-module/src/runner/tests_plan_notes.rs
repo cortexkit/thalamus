@@ -72,8 +72,9 @@ fn edit_session(f: &Fixture, reference: &str, edit: impl FnOnce(&mut SessionReco
 }
 
 /// An undo or restore moves the session to a new history line, which keeps the first
-/// message as it was: the provider's cache up to it still holds, so the change keeps
-/// waiting.
+/// message as it was. The model provider's prompt cache covers the request up to that
+/// message and stays valid, so a rewrite gains nothing from applying the change, which
+/// keeps waiting.
 #[tokio::test]
 async fn a_history_rewrite_alone_is_no_reconcile_point() {
     let (f, reference) = idle_session().await;

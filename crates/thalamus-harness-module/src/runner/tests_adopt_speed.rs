@@ -545,8 +545,9 @@ impl host::Host for IntakeHost {
             fresh = rest;
         }
         if wrote {
-            // On a task of its own, as OpenCode 2's driver runs its pass: an observation is
-            // deep, and the operation waiting for this report already is.
+            // On a task of its own, as OpenCode 2's driver runs its pass: an observation's
+            // future nests many awaits, and running it inside the operation waiting for this
+            // report, itself deeply nested, could overflow the test thread's stack.
             let reference = reference.clone();
             tokio::spawn(async move { runner.host_reported(&reference).await })
                 .await
@@ -678,8 +679,8 @@ impl Rig {
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, Refusal> {
         let body = json!({"method": method, "params": params}).to_string();
-        // Boxed: a send's dispatch is a deep future, and a test's own future sits on its
-        // thread's stack.
+        // Boxed so the dispatch's large, deeply nested future lives on the heap: a test's
+        // own future sits on its thread's stack, which it could overflow.
         Box::pin(self.runner.dispatch(&owner(), body.as_bytes()))
             .await
             .map(|text| serde_json::from_str(&text).unwrap())
