@@ -268,6 +268,8 @@ impl Runner {
                 session.ended_reason = Some(reason.into());
                 self.store
                     .write(session_ref, |tx| tx.put_session(session, self.now()))?;
+                // The session ended for good: no request will touch its prompt cache.
+                self.forget_cache_facts(session_ref);
                 return Ok(());
             }
             Err(_) => return Err(Failure::transient("recovery_history_unavailable").into()),

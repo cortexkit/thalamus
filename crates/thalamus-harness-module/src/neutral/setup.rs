@@ -17,7 +17,7 @@ use cortexkit_role_compaction::rules::ProviderRules;
 use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
 use cortexkit_role_compaction::view::AppliedView;
 
-use super::rides::DETECTS;
+use super::rides::detects;
 
 /// What a session runs under, from its plan and the host's model limits.
 #[derive(Clone, Debug)]
@@ -26,6 +26,9 @@ pub struct Session<'a> {
     pub model: &'a ModelRef,
     pub context_window: u64,
     pub output_reserve: u64,
+    /// Whether the runner can prove the session's prompt cache expired, so Setup lists
+    /// `cache_expired` ([`super::rides::detects`]).
+    pub detects_cache_expiry: bool,
 }
 
 pub fn request(
@@ -40,7 +43,7 @@ pub fn request(
         session.context_window,
         session.output_reserve,
         rules(session.model),
-        DETECTS.to_vec(),
+        detects(session.detects_cache_expiry),
         now_ms,
     );
     if let Some(view) = applied_view {

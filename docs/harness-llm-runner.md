@@ -238,9 +238,17 @@ reports move.
   session's next report. The module keeps each session's newest touch, which sets its
   cache expiry (`at + ttl_ms`; none for `implicit`), and its newest stop with the reason
   as given. Both are kept in memory: after a module start the expiry is unknown until
-  the next touch. A `warm` touch moves only that clock: it is never a step, a notice or
-  spend, and never moves `last_prompt_tokens`. The runner doesn't yet put cache facts on
+  the next touch, and a session that expires, is deleted or ends for good drops them. A
+  `warm` touch moves only that clock: it is never a step, a notice or spend, and never
+  moves `last_prompt_tokens`. The runner doesn't yet put cache facts on
   `step.finished.v1`, which it doesn't publish.
+- **Cache expiry for compaction.** For a session whose model's provider is listed, the
+  compaction Setup lists `cache_expired` among the ride causes the runner detects (the
+  compaction contract's rule RD5), and a step rides with `cache_expired` exactly when the
+  clock proves expiry (its rule RD3): a touch arrived since the module started, the
+  newest one states a lifetime, and that lifetime has passed. An unknown clock or an
+  `implicit` lifetime proves nothing. Any other provider's Setup leaves `cache_expired`
+  out, since its plugin reports no touches the runner could trust.
 
 ## Reads
 

@@ -13,6 +13,7 @@ fn model(name: &str) -> ModelRef {
 fn warm<'a>(now: &'a ModelRef, previous: &'a ModelRef) -> Before<'a> {
     Before {
         now_ms: 10 * MINUTE,
+        cache_expired: false,
         model: now,
         previous_model: Some(previous),
         surface: "s1",
@@ -65,9 +66,10 @@ fn every_cause_that_applies_is_named_once() {
     );
 }
 
-/// The runner never claims the cache expired: the auth plugin decides how long it lives
-/// and may keep it warm, so neither a long idle gap nor a restart is evidence. A step
-/// after hours idle, or the first after a restart, rides only for a cause it can see.
+/// The runner never claims the cache expired from its own sense of time: the auth plugin
+/// decides how long it lives and may keep it warm, so neither a long idle gap nor a
+/// restart is evidence. A step after hours idle, or the first after a restart, rides only
+/// for a cause it can see, and the causes every Setup lists leave `cache_expired` out.
 #[test]
 fn idle_time_and_restarts_are_never_a_ride_cause() {
     let opus = model("claude-opus-5-5");
@@ -83,6 +85,37 @@ fn idle_time_and_restarts_are_never_a_ride_cause() {
     };
     assert_eq!(ride(&restarted), None);
     assert!(!super::DETECTS.contains(&RideCause::CacheExpired));
+    assert_eq!(super::detects(false), super::DETECTS);
+}
+
+/// Where the runner's clock proves the cache expired, a step rides with `cache_expired`,
+/// first among its causes, and Setup lists it.
+#[test]
+fn a_proven_expiry_rides_cache_expired() {
+    let opus = model("claude-opus-5-5");
+    let expired = Before {
+        cache_expired: true,
+        ..warm(&opus, &opus)
+    };
+    assert_eq!(
+        ride(&expired),
+        Some(Ride {
+            causes: vec![RideCause::CacheExpired],
+            deadline_ms: DEADLINE_MS,
+            request_tokens: None,
+        })
+    );
+    let changed = Before {
+        previous_surface: Some("s0"),
+        ..expired
+    };
+    assert_eq!(
+        ride(&changed).unwrap().causes,
+        vec![RideCause::CacheExpired, RideCause::SurfaceChange]
+    );
+    let mut listed = vec![RideCause::CacheExpired];
+    listed.extend(super::DETECTS);
+    assert_eq!(super::detects(true), listed);
 }
 
 #[test]

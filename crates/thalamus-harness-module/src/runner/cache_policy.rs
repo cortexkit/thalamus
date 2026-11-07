@@ -26,9 +26,11 @@
 //!   in milliseconds or `"implicit"`; and `{kind: "cache_warm_stopped", at, reason}`.
 //!   The newest touch sets the session's expiry clock (`at + ttl_ms`), and the newest stop
 //!   is kept beside it ([`Facts`]). Both live in memory only: after a module start the
-//!   clock is unknown until the next touch. A warm touch moves only that clock. It is
-//!   never a step, a notice or usage, and never moves `last_prompt_tokens`, all of which
-//!   come from the requests the host stores.
+//!   clock is unknown until the next touch, and a session that ends or expires drops
+//!   them. A warm touch moves only that clock. It is never a step, a notice or usage, and
+//!   never moves `last_prompt_tokens`, all of which come from the requests the host
+//!   stores. The clock is how a step proves `cache_expired` to the session's compaction
+//!   provider ([`Runner::cache_expired`], `neutral::rides`).
 //! - **Declaring.** OpenCode 2 declares the group only while its configuration names at
 //!   least one provider whose auth plugin reads `cache()` (`opencode2.hosts.cache_policy`).
 //!   Without it, `plan.cache` and a top-level `cache` are refused by name, as before, and
@@ -75,9 +77,6 @@ impl Facts {
     /// When the session's cache expires by the newest touch: `None` while that is unknown
     /// (no touch since this module started) or the provider caches without a stated
     /// lifetime.
-    // Only tests read the clock so far: its reader is llm-runner's step report
-    // (`StepFinished.cache`), and this runner doesn't publish step events yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn expires_at(&self) -> Option<u64> {
         self.touch.as_ref().and_then(Touch::expires_at)
     }
@@ -272,6 +271,42 @@ impl Runner {
                 .is_empty()
     }
 
+    /// Whether the configuration lists `provider` as one whose auth plugin reads the
+    /// session's request and reports its cache touches. Only then does a model request
+    /// to it get the request, and only then can the runner's clock prove its cache
+    /// expired.
+    pub(crate) fn lists_cache_provider(&self, provider: &str) -> bool {
+        self.mode != crate::config::ModuleMode::PiHeads
+            && self
+                .cache
+                .providers
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .any(|listed| listed == provider)
+    }
+
+    /// Whether the session's clock proves its prompt cache expired by `now_ms` (rule RD3
+    /// of the compaction contract): a touch arrived since this module started, the newest
+    /// one states its lifetime, and that lifetime has passed. An unknown clock and an
+    /// `implicit` lifetime prove nothing. Warming that stopped leaves the expiry at the
+    /// last touch plus its lifetime, which is where the clock already stands.
+    pub(crate) fn cache_expired(&self, session_ref: &str, now_ms: u64) -> bool {
+        self.cache_facts(session_ref)
+            .and_then(|facts| facts.expires_at())
+            .is_some_and(|expires_at| now_ms > expires_at)
+    }
+
+    /// Drops the session's cache facts, once it ended or expired: no later request can
+    /// touch its cache, and the map holds only sessions that may still run.
+    pub(crate) fn forget_cache_facts(&self, session_ref: &str) {
+        self.cache
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref);
+    }
+
     /// OpenCode 2's `role.describe`, with `cache_policy` among its capabilities while the
     /// group is declared.
     pub(crate) fn describe_cache_policy(&self, mut describe: Value) -> Value {
@@ -309,15 +344,7 @@ impl Runner {
         provider: Option<&str>,
         answer: &mut Value,
     ) -> Result<(), Error> {
-        let listed = self.mode != crate::config::ModuleMode::PiHeads
-            && provider.is_some_and(|provider| {
-                self.cache
-                    .providers
-                    .read()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .iter()
-                    .any(|listed| listed == provider)
-            });
+        let listed = provider.is_some_and(|provider| self.lists_cache_provider(provider));
         answer[FIELD] = if listed {
             let mut cache = self.request_cache(session_ref)?.unwrap_or_default();
             cache.keep_warm = Some(cache.keep_warm());
@@ -330,8 +357,6 @@ impl Runner {
 
     /// The session's cache facts since this module started, if the auth plugin reported
     /// any.
-    // Only tests read them so far, as for [`Facts::expires_at`].
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cache_facts(&self, session_ref: &str) -> Option<Facts> {
         self.cache
             .sessions

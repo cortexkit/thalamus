@@ -2620,8 +2620,10 @@ impl Runner {
             "expired"
         };
         let now = self.now();
-        // An ended lifetime has no step running, so no call of it is out.
+        // An ended lifetime has no step running, so no call of it is out, and no request
+        // will touch its prompt cache again.
         self.dispatched_calls.forget(session_ref);
+        self.forget_cache_facts(session_ref);
         // Journaled before anything is erased, so an older copy of the store that still
         // holds this lifetime loses it again when it is opened or placed. A journal record
         // whose erase finds the cleanup started is replayed the same way: as a no-op.

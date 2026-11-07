@@ -1,6 +1,7 @@
 //! Session cache policy (`cache_policy`) on OpenCode 2 sessions, run on the stand-in
 //! host: which requests are refused and naming what, how a request is frozen per run,
 //! what a model request's answer lists, and what the auth plugin's reports move.
+use super::super::compaction::rig::{surface, Rig, Shape};
 use super::super::tests::{fixture, owner, send, worker_plan, Fixture};
 use super::*;
 
@@ -547,4 +548,143 @@ async fn touches_move_only_the_clock_and_stops_are_recorded() {
     let mut f = f;
     f.restart();
     assert_eq!(f.runner.cache_facts(&reference), None);
+}
+
+/// A compaction session on OpenCode 2 whose model's provider is `anthropic`, with
+/// `listed` as the providers the configuration lists, recording what its compaction
+/// provider is asked.
+async fn compaction_rig(listed: &[&str]) -> Rig {
+    let rig = Rig::new(Shape::Opencode2, Shape::Opencode2.turns(0, 2, 2, 1_000)).await;
+    rig.runner
+        .declare_cache_policy(&listed.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>());
+    rig.mc
+        .unrecorded
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    rig
+}
+
+/// A cache touch for the rig's session, as the routing accessor forwards it.
+async fn touch(rig: &Rig, at: u64, ttl_ms: Value, source: &str) {
+    let answer = rig
+        .runner
+        .route_account(
+            &rig.key,
+            &json!({"op": "report", "sequence": 1, "report":
+                {"kind": "cache_touch", "at": at, "ttl_ms": ttl_ms, "source": source}}),
+        )
+        .await;
+    assert_eq!(answer, Value::Null);
+}
+
+/// The causes of each ride the compaction provider was asked for so far.
+fn rides(rig: &Rig) -> Vec<Value> {
+    rig.mc
+        .calls_to("compaction.ride")
+        .into_iter()
+        .map(|call| call["params"]["causes"].clone())
+        .collect()
+}
+
+/// For a provider whose auth plugin reports its cache touches, Setup lists
+/// `cache_expired`, and a step rides with it exactly when the runner's clock proves the
+/// cache expired: the newest touch since this module started states a lifetime that has
+/// passed. No touch yet, an implicit lifetime, a lifetime still running, or a warm that
+/// renewed it proves nothing, and the step goes out without a ride.
+#[tokio::test]
+async fn a_step_rides_cache_expired_only_when_the_clock_proves_it() {
+    let mut rig = compaction_rig(&[LISTED]).await;
+    let now = rig.runner.now();
+    let (system, tools) = surface();
+    rig.step(&system, &tools).await;
+    let setups = rig.mc.calls_to("compaction.setup");
+    assert_eq!(setups.len(), 1, "{setups:?}");
+    assert_eq!(
+        setups[0]["params"]["detects"],
+        json!([
+            "cache_expired",
+            "model_change",
+            "account_change",
+            "surface_change",
+            "over_limit"
+        ])
+    );
+    // No touch since this module started: the clock is unknown.
+    rig.step(&system, &tools).await;
+    assert_eq!(rides(&rig), Vec::<Value>::new());
+    // An implicit cache is never proven expired, however old its touch.
+    touch(&rig, 100, json!("implicit"), "response").await;
+    rig.step(&system, &tools).await;
+    assert_eq!(rides(&rig), Vec::<Value>::new());
+    // A lifetime still running.
+    touch(&rig, 200, json!(now), "response").await;
+    rig.step(&system, &tools).await;
+    assert_eq!(rides(&rig), Vec::<Value>::new());
+    // The newest touch's lifetime has passed.
+    touch(&rig, 300, json!(1_000), "response").await;
+    assert!(now > 1_300);
+    rig.step(&system, &tools).await;
+    assert_eq!(rides(&rig), vec![json!(["cache_expired"])]);
+    // A warm renews it: the next step goes out without a ride.
+    touch(&rig, 400, json!(now), "warm").await;
+    rig.step(&system, &tools).await;
+    assert_eq!(rides(&rig).len(), 1);
+}
+
+/// A provider the configuration doesn't list gives the runner no clock it can trust: its
+/// Setup leaves `cache_expired` out, and a touch whose lifetime has passed rides nothing.
+#[tokio::test]
+async fn an_unlisted_providers_session_never_detects_cache_expiry() {
+    for listed in [&[][..], &["openai"][..]] {
+        let mut rig = compaction_rig(listed).await;
+        let (system, tools) = surface();
+        rig.step(&system, &tools).await;
+        let setups = rig.mc.calls_to("compaction.setup");
+        assert_eq!(
+            setups[0]["params"]["detects"],
+            json!([
+                "model_change",
+                "account_change",
+                "surface_change",
+                "over_limit"
+            ]),
+            "{listed:?}"
+        );
+        touch(&rig, 300, json!(1_000), "response").await;
+        rig.step(&system, &tools).await;
+        assert_eq!(rides(&rig), Vec::<Value>::new(), "{listed:?}");
+    }
+}
+
+/// A session that expires drops its cache facts, so the map holds only sessions that may
+/// still run; another session's facts stay.
+#[tokio::test]
+async fn an_expired_session_drops_its_cache_facts() {
+    let f = declared();
+    let reference = session_ref();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    f.observe(&reference).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&reference).await;
+    report(
+        &f,
+        json!({"kind": "cache_touch", "at": 5_000, "ttl_ms": 3_600_000, "source": "response"}),
+    )
+    .await;
+    report(
+        &f,
+        json!({"kind": "cache_warm_stopped", "at": 6_000, "reason": "count-cap"}),
+    )
+    .await;
+    let other = "another-session";
+    assert!(f.runner.take_cache_report(
+        other,
+        &json!({"kind": "cache_touch", "at": 5_000, "ttl_ms": 1_000, "source": "warm"})
+    ));
+    assert!(f.runner.cache_facts(&reference).is_some());
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    f.runner.expire(&reference, session).await.unwrap();
+    assert_eq!(f.runner.cache_facts(&reference), None);
+    assert!(f.runner.cache_facts(other).is_some());
 }
