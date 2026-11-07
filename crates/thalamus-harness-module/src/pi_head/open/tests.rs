@@ -162,7 +162,7 @@ pub(crate) async fn head_request(
 ) -> Result<Value, &'static str> {
     let reference =
         cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-            runner: "thalamus-pi",
+            runner: "thalamus-harness",
             harness: "pi",
             session,
         });
@@ -244,7 +244,7 @@ fn launch_for_file(f: &Fixture, file: &Path) -> String {
 }
 fn reference(session: &str) -> String {
     cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-        runner: "thalamus-pi",
+        runner: "thalamus-harness",
         harness: "pi",
         session,
     })
@@ -333,7 +333,7 @@ async fn liveness_uses_bare_runner_and_detach_removes_row() {
     open(&f, "pi-one").await;
     assert_eq!(
         f.health.report().2["sessions"]["pi-one"],
-        json!({"runner":"thalamus-pi","session":"pi-one"})
+        json!({"runner":"thalamus-harness","session":"pi-one"})
     );
     let record = f
         .endpoint
@@ -768,7 +768,7 @@ async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi
         .with_test_writer()
         .try_init();
     let root = tempfile::tempdir().unwrap();
-    let discovery = root.path().join("thalamus-pi-heads.json");
+    let discovery = root.path().join("pi-heads.json");
     let listener = listen(f.endpoint.clone(), discovery.clone()).await.unwrap();
     eprintln!("pi head test: listening");
 

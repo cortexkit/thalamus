@@ -890,7 +890,7 @@ impl Runner {
                 "include_display_facts",
             ],
         )?;
-        let declared = super::groups_for_harness(self.mode, binding.harness());
+        let declared = super::groups_for_harness(binding.harness());
         request
             .check_display_facts(declared)
             .map_err(Refusal::invalid)?;
@@ -1850,7 +1850,7 @@ impl Runner {
         if let Some(model) = self.head_model(&session_ref, &session).await? {
             meta = meta.with_model(model);
         }
-        let declared = super::delivery_describe(self.mode, &session.harness)
+        let declared = super::delivery_describe(&session.harness)
             .delivery_order_modes
             .unwrap_or_default();
         if let Some(sender) = head_sender(binding, &session, &declared) {

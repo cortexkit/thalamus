@@ -112,7 +112,7 @@ fn an_export_name_is_unique_and_safe_on_every_file_system() {
     let second = export_name(crate::opencode2::HARNESS, "ses_a/b:c");
     assert_ne!(first, second);
     assert!(first.starts_with("thalamus-harness-ses_a_b_c-"), "{first}");
-    assert!(export_name("pi", "0190-pi").starts_with("thalamus-pi-0190-pi-"));
+    assert!(export_name("pi", "0190-pi").starts_with("thalamus-harness-0190-pi-"));
 }
 
 #[test]

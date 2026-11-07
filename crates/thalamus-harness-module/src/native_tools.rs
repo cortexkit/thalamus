@@ -39,7 +39,7 @@ fn module_identity() -> Result<ConsumerIdentity, Error> {
     let nonce =
         subc_os::launch_nonce()?.ok_or("native tools require supervised module identity")?;
     Ok(ConsumerIdentity {
-        module_id: crate::config::ModuleMode::running().module_id().into(),
+        module_id: crate::MODULE_ID.into(),
         launch_nonce: nonce.value().to_owned(),
     })
 }
@@ -182,14 +182,11 @@ pub trait Provider: Send + Sync {
 }
 
 /// The harness name a tool route binds with when it is for no hosted session (a plan's
-/// catalog read) or its session's identity isn't recorded: the harness this module
-/// hosts, `pi` on Pi heads and `opencode2` otherwise. A tool module may trust a
-/// (module, harness) pair, and no session of ours runs under any other harness.
+/// catalog read) or its session's identity isn't recorded: OpenCode 2, the module's
+/// default harness. A tool module may trust a (module, harness) pair, and every session
+/// with a recorded identity binds its own harness instead ([`tool_bind`]).
 pub(crate) fn tool_harness() -> &'static str {
-    match crate::config::ModuleMode::running() {
-        crate::config::ModuleMode::PiHeads => "pi",
-        crate::config::ModuleMode::OpenCode => "opencode2",
-    }
+    crate::opencode2::HARNESS
 }
 
 /// The identity a session's routes bind with: its harness and its session id, as its
@@ -1161,7 +1158,7 @@ impl Lane {
         // The module this process runs as is the one its routes attest, so providers name
         // it as the custodian of the late results of the calls it sends.
         Self::freeze_carried_by(
-            crate::config::ModuleMode::running().module_id(),
+            crate::MODULE_ID,
             provider,
             ledger,
             scope,

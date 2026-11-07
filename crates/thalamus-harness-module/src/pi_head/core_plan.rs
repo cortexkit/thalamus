@@ -39,7 +39,7 @@ impl CorePlanSource {
             connection_file,
             options: CallOptions {
                 consumer_identity: nonce.map(|nonce| ConsumerIdentity {
-                    module_id: crate::PI_MODULE_ID.into(),
+                    module_id: crate::MODULE_ID.into(),
                     launch_nonce: nonce.value().into(),
                 }),
                 timeout: CALL_TIMEOUT,

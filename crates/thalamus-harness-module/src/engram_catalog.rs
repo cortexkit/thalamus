@@ -41,24 +41,6 @@ pub const CATALOG_JSON: &str = concat!(
     r#"{"entry_id":"thalamus-harness/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"}]}"#
 );
 
-pub const PI_CATALOG_JSON: &str = concat!(
-    r#"{"schema_version":1,"module_id":"thalamus-pi","entries":["#,
-    r#"{"entry_id":"thalamus-pi/store","class":"portable","mechanism":"whole-db","path":"store.db","writer_interaction":"backup-api-live"},"#,
-    r#"{"entry_id":"thalamus-pi/store-high-water","class":"excluded","path":"store.high-water","reason":"rewind detector; must describe the live store, never a restored one"},"#,
-    r#"{"entry_id":"thalamus-pi/removals","class":"portable","mechanism":"filetree","path":"removals","capture":"after_databases"}]}"#
-);
-
-/// Publish only the Pi instance's durable store and deletion journal, under its own id.
-pub fn write_pi_at_start_in(data_dir: &Path) -> Option<String> {
-    let path = data_dir.join(FILE_NAME);
-    if std::fs::read(&path).is_ok_and(|existing| existing == PI_CATALOG_JSON.as_bytes()) {
-        return None;
-    }
-    replace_private(&path, PI_CATALOG_JSON.as_bytes())
-        .err()
-        .map(|error| failure_label(&error))
-}
-
 /// What [`write`] did to the data directory.
 #[derive(Debug, PartialEq, Eq)]
 pub enum WriteOutcome {

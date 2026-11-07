@@ -571,13 +571,13 @@ impl Runner {
         let mut _guard = Some(self.lock(&session_ref).await);
         let object = params.as_object().cloned().unwrap_or_default();
         super::attachments::upload_ids(&object)?;
-        let media_only_send = super::groups_for_harness(self.mode, binding.harness())
+        let media_only_send = super::groups_for_harness(binding.harness())
             .contains(&groups::MEDIA_ONLY_SEND);
         let request = delivery::request(&object, media_only_send)?;
         // Marks are checked first: the session may be awakened below, which writes.
         message_marks(
             binding,
-            super::groups_for_harness(self.mode, binding.harness()),
+            super::groups_for_harness(binding.harness()),
             &object,
         )?;
         let wire_send_id = object
@@ -635,7 +635,7 @@ impl Runner {
             return self.recorded_reply(&session_ref, &existing.send_id);
         }
         let mut prepared =
-            delivery::prepare(binding, record.as_ref(), &request, self.mode, || {
+            delivery::prepare(binding, record.as_ref(), &request, || {
                 numbering.clone()
             })?;
         if record
@@ -643,7 +643,7 @@ impl Runner {
             .is_some_and(|session| session.parked || session.parked_recovery)
         {
             record = self.awaken_guarded(&session_ref, &mut _guard).await?;
-            prepared = delivery::prepare(binding, record.as_ref(), &request, self.mode, || {
+            prepared = delivery::prepare(binding, record.as_ref(), &request, || {
                 numbering.clone()
             })?;
         }
@@ -751,7 +751,7 @@ impl Runner {
                     binding,
                     session,
                     &object,
-                    super::groups_for_harness(self.mode, binding.harness()),
+                    super::groups_for_harness(binding.harness()),
                 );
                 let reply = self
                     .follow(
@@ -974,7 +974,7 @@ impl Runner {
                 let spec = plan::PlanSpec::decode(
                     plan,
                     self.implements_compaction_for(&binding.identity.harness),
-                    super::groups_for_harness(self.mode, &binding.identity.harness),
+                    super::groups_for_harness(&binding.identity.harness),
                 )?;
                 compaction_item = spec.compaction.clone();
                 interactive = spec.interactive;
@@ -1248,7 +1248,7 @@ impl Runner {
             plan_identity,
             senders: delivery::plan_senders(
                 &object,
-                super::groups_for_harness(self.mode, &binding.identity.harness),
+                super::groups_for_harness(&binding.identity.harness),
             )?
             .into(),
             readers: delivery::plan_readers(&object)?,
@@ -1321,7 +1321,7 @@ impl Runner {
             super::attachments::upload_ids(&object)?,
             message_marks(
                 binding,
-                super::groups_for_harness(self.mode, binding.harness()),
+                super::groups_for_harness(binding.harness()),
                 &object,
             )?,
             guard,
@@ -1484,7 +1484,7 @@ impl Runner {
             super::attachments::upload_ids(&object)?,
             message_marks(
                 binding,
-                super::groups_for_harness(self.mode, binding.harness()),
+                super::groups_for_harness(binding.harness()),
                 &object,
             )?,
             guard,

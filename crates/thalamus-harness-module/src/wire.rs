@@ -1,4 +1,3 @@
-use crate::config::ModuleMode;
 use crate::{cli, health::Health, management::SharedLedger, Error, MODULE_ID};
 use cortexkit_store::SqliteStore;
 use cortexkit_store_types::StorageDescriptor;
@@ -78,7 +77,7 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
             },
         }))
         .role_declarations(routing_declarations(
-            crate::opencode2::HARNESS,
+            ROUTED_HARNESSES,
             OPENCODE2_PAIRS,
             Some(OPENCODE2_PROVIDERS),
         ))
@@ -122,60 +121,17 @@ const OPENCODE2_PROVIDERS: &[&str] = &[
 ];
 
 /// The pairs Pi heads can drive: the Pi extension relays account choices for
-/// anthropic-auth, the auth plugin Pi heads load.
-const PI_PAIRS: &[(&str, &str)] = &[("anthropic.messages", "oauth")];
+/// anthropic-auth, the auth plugin Pi heads load. OpenCode 2's pairs include it, so the
+/// one runner entry this module declares covers both.
+#[cfg(test)]
+pub(crate) const PI_PAIRS_FOR_TESTS: &[(&str, &str)] = &[("anthropic.messages", "oauth")];
+#[cfg(test)]
+pub(crate) const OPENCODE2_PAIRS_FOR_TESTS: &[(&str, &str)] = OPENCODE2_PAIRS;
 
-pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
-    if mode == ModuleMode::OpenCode {
-        return manifest(nonce);
-    }
-    // Pi heads claim no OpenCode reserved services or app surface. They declare routing
-    // for the `pi` harness: the Pi extension relays an auth plugin's account choice.
-    // They read no project from a route's binding: a Pi head's folder comes from Pi.
-    // They serve a compaction provider's calls on their sessions (`compaction-runner/v1`),
-    // as the harness module does. They publish the same session events as the harness
-    // module, under their own id, and serve their bodies through `events_get`.
-    ModuleManifest::builder(mode.module_id(), env!("CARGO_PKG_VERSION"))
-        .trust_tier(Some(TrustTier::FirstParty))
-        .capabilities(Some(CapabilityDeclarations {
-            // `flow-scopes/v1`: flows may call `events_get`, the one flow operation below,
-            // for a Pi turn event's body. A route a flow carries is never a session's owner
-            // here (`runner::Owner`), so a flow gets only what a plan grants it by name.
-            provides: vec![
-                subc_protocol::scope::FLOW_SCOPES_CAPABILITY.into(),
-                subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
-                cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES.into(),
-            ],
-            requires: vec![],
-            must_never_reach: vec![],
-        }))
-        .provides(vec![ProviderRole::ManagementSurface {
-            operations: vec![ManagementOperation {
-                name: "events_get".into(),
-                kind: ManagementOperationKind::Query,
-                description: None,
-            }],
-            config_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
-            observability: vec![],
-            identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
-            concurrency: Concurrency::ModuleManaged,
-        }])
-        .bindings(Some(Bindings {
-            storage: StorageBinding { kind: StorageKind::Sqlite, scope: StorageScope::Project, owns_schema: true },
-            vault_grants: vec![],
-            identity: IdentityBinding { requires: vec![], optional: vec![] },
-        }))
-        .role_declarations(routing_declarations("pi", PI_PAIRS, None))
-        .events(Some(
-            crate::session_events::EVENT_NAMES
-                .iter()
-                .map(|name| EventDeclaration::new(*name, 1).with_headers(vec!["session_ref".into(), "agent".into()]))
-                .collect(),
-        ))
-        .flow_operations(Some(vec!["events_get".into()]))
-        .provenance(Some(cli::provenance(nonce)))
-        .build()
-}
+/// The harnesses routing may select this runner for: OpenCode 2, the default, and Pi
+/// heads, whose relay lives in the Pi extension. Claude Code is not listed: its sessions
+/// take their accounts through the module's own gateway, not a routing account choice.
+const ROUTED_HARNESSES: &[&str] = &[crate::opencode2::HARNESS, "pi"];
 
 /// This runner's entry in the manifest's `role_declarations["routing/v1"]` slot, which
 /// the routing provider reads from the daemon catalog. Its shape and spellings come from
@@ -185,13 +141,14 @@ pub fn manifest_for(mode: ModuleMode, nonce: Option<subc_os::LaunchNonceSource>)
 /// example `oauth`); `pairs` are those the module's hosts can drive. The runner asks
 /// routing for each account choice through the `cortexkit.routing` relay its host
 /// plugin exposes, so it follows that choice. Routing selects this runner for a session
-/// only once its policy lists it. `harness` is the one harness the module hosts:
-/// `opencode2` for this module, `pi` for Pi heads, whose relay lives in the Pi
-/// extension. Pi heads are the person's own Pi processes, so routing can't ask that
-/// module to start a session. `providers`, when given, limits the runner to credentials
-/// of those providers (`standing_limits.explicit_providers`).
+/// only once its policy lists it. `harnesses` are the harnesses the module hosts that
+/// relay account choices, the first being the default. The runner starts OpenCode 2
+/// sessions when routing asks; a Pi head is the person's own Pi process, which routing
+/// can't start, so a runner listing only `pi` says it starts none. `providers`, when
+/// given, limits the runner to credentials of those providers
+/// (`standing_limits.explicit_providers`).
 pub(crate) fn routing_declarations(
-    harness: &str,
+    harnesses: &[&str],
     pairs: &[(&str, &str)],
     providers: Option<&[&str]>,
 ) -> std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>> {
@@ -202,9 +159,9 @@ pub(crate) fn routing_declarations(
     let slot = serde_json::json!({"runner": {
         "pairs": pairs,
         "follows_account_choice": true,
-        "starts_sessions": harness != "pi",
-        "harnesses": [harness],
-        "default_harness": harness,
+        "starts_sessions": harnesses.iter().any(|harness| *harness != "pi"),
+        "harnesses": harnesses,
+        "default_harness": harnesses.first(),
     }});
     let serde_json::Value::Object(mut slot) = slot else {
         unreachable!("a JSON object literal")
@@ -216,14 +173,13 @@ pub(crate) fn routing_declarations(
 }
 
 /// The runner's compaction: each session's provider state and the routes to
-/// providers, attesting `module_id`. Sessions a store restore affected move to fresh
-/// history lines first.
+/// providers, attesting this module's id. Sessions a store restore affected move to
+/// fresh history lines first.
 fn open_compaction(
     runner: &Arc<crate::runner::Runner>,
     store: &Arc<cortexkit_store::SqliteStore>,
     high_water: Arc<thalamus_high_water::HighWater>,
     connection_file: std::path::PathBuf,
-    module_id: &'static str,
     root: &std::path::Path,
 ) -> Result<(), Error> {
     let compaction = crate::runner::Compacting {
@@ -232,11 +188,11 @@ fn open_compaction(
         ),
         routes: Arc::new(crate::neutral::route::Routes::new(
             connection_file.clone(),
-            module_id,
+            MODULE_ID,
         )),
         modules: Arc::new(crate::compaction::client::SubcRoutes::new(
             connection_file,
-            module_id,
+            MODULE_ID,
         )),
         last_requests: Default::default(),
         notices: Default::default(),
@@ -271,16 +227,8 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     nonce: Option<&subc_os::LaunchNonce>,
 ) -> Result<ModuleHelloAckBody, Error> {
-    handshake_for(stream, nonce, ModuleMode::OpenCode).await
-}
-
-pub async fn handshake_for<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    nonce: Option<&subc_os::LaunchNonce>,
-    mode: ModuleMode,
-) -> Result<ModuleHelloAckBody, Error> {
     let body = serde_json::to_vec(&ModuleHelloBody {
-        manifest: manifest_for(mode, nonce.map(|n| n.source())),
+        manifest: manifest(nonce.map(|n| n.source())),
         protocol_ver: PROTOCOL_VERSION,
         control_ops: Some(vec![
             subc_protocol::session::MODULE_CONTROL_OP_HEALTH_CHECK.into()
@@ -306,16 +254,13 @@ pub async fn handshake_for<S: AsyncRead + AsyncWrite + Unpin>(
     .map_err(|_| "HELLO_ACK timed out")?
 }
 
-fn storage_descriptor_for(
-    ack: &ModuleHelloAckBody,
-    mode: ModuleMode,
-) -> Result<StorageDescriptor, Error> {
+fn storage_descriptor(ack: &ModuleHelloAckBody) -> Result<StorageDescriptor, Error> {
     let descriptor: StorageDescriptor = serde_json::from_value(
         ack.storage
             .clone()
             .ok_or("HELLO_ACK has no storage descriptor")?,
     )?;
-    if descriptor.module_id != mode.module_id() {
+    if descriptor.module_id != MODULE_ID {
         return Err("storage descriptor belongs to another module".into());
     }
     Ok(descriptor)
@@ -334,23 +279,8 @@ fn module_data_root(descriptor: &StorageDescriptor) -> Result<PathBuf, Error> {
 pub fn open_ledger(
     ack: &ModuleHelloAckBody,
 ) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
-    open_ledger_for(ack, ModuleMode::OpenCode)
-}
-
-pub fn open_ledger_for(
-    ack: &ModuleHelloAckBody,
-    mode: ModuleMode,
-) -> Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error> {
-    let descriptor = storage_descriptor_for(ack, mode)?;
+    let descriptor = storage_descriptor(ack)?;
     let root = module_data_root(&descriptor)?;
-    if mode == ModuleMode::PiHeads {
-        let paths = mode.paths(root.parent().ok_or("Pi data path has no parent")?);
-        if root != paths.data
-            || !matches!(&descriptor.backend, cortexkit_store_types::StorageBackend::Sqlite { path } if std::path::Path::new(path) == paths.store)
-        {
-            return Err("Pi storage must use thalamus-pi/store.db".into());
-        }
-    }
     // Opened with the removals journal, which replays every deletion the database has
     // not applied (a restored older copy) before anything reads it. A journal error
     // stops the start with its reason name on the storage health detail.
@@ -369,19 +299,21 @@ pub fn open_ledger_for(
     Ok((store, Arc::new(Mutex::new(ledger)), root))
 }
 
-/// Everything a start opens after the ledger: session events, the runner (with no
-/// host registered yet: a send naming a harness is refused `invalid_params
-/// {field: "harness"}` until one is), its routing relay and billing, and compaction.
-/// Each applies its own migration chains to the store, so a start's chains are the
-/// ones this function and [`open_ledger`] apply together.
+/// Everything a start opens after the ledger: session events, the runner with the hosts
+/// the configuration names (a send naming another harness is refused `invalid_params
+/// {field: "harness"}`), its routing relay and billing, and compaction. Each applies its
+/// own migration chains to the store, so a start's chains are the ones this function and
+/// [`open_ledger`] apply together.
 /// What a start opens after the ledger: the runner, its session-event publisher, and the
-/// OpenCode 2 and Claude Code hosts when the configuration names them.
-pub(crate) type OpenedRunner = (
-    Arc<crate::runner::Runner>,
-    Arc<crate::session_events::Publisher>,
-    Option<Arc<crate::opencode2::Opencode2Host>>,
-    Option<Arc<crate::claude_code::host::ClaudeCodeHost>>,
-);
+/// OpenCode 2, Claude Code and Pi hosts when the configuration names them.
+pub(crate) struct OpenedRunner {
+    pub runner: Arc<crate::runner::Runner>,
+    pub events: Arc<crate::session_events::Publisher>,
+    pub opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
+    pub claude_code: Option<Arc<crate::claude_code::host::ClaudeCodeHost>>,
+    /// The Pi host and the configuration's `pi` section, when it has one.
+    pub pi: Option<(Arc<crate::pi_head::PiHeadHost>, crate::config::PiConfig)>,
+}
 
 pub(crate) fn open_runner(
     store: &Arc<SqliteStore>,
@@ -422,6 +354,21 @@ pub(crate) fn open_runner(
     if let Some(host) = &claude_code {
         hosts.insert(crate::claude_code::HARNESS.into(), host.clone());
     }
+    // Pi heads, when the configuration has a `pi` section. Each head attaches through the
+    // Pi attach endpoint, which starts with the hosted-head supervisor in `start_pi`.
+    let pi = match crate::config::PiConfig::configured(root)? {
+        Some(config) => Some((
+            Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone())?),
+            config,
+        )),
+        None => None,
+    };
+    if let Some((host, _)) = &pi {
+        hosts.insert(
+            crate::pi_head::HARNESS.into(),
+            host.clone() as Arc<dyn crate::runner::host::Host>,
+        );
+    }
     let runner = crate::runner::Runner::with_hosts(
         store.clone(),
         high_water.clone(),
@@ -451,138 +398,69 @@ pub(crate) fn open_runner(
         store,
         high_water,
         connection_file_path.to_path_buf(),
-        crate::MODULE_ID,
         root,
     )?;
     if let Some(host) = &claude_code {
         host.attach_runner(&runner);
     }
-    Ok((runner, events, opencode2, claude_code))
+    Ok(OpenedRunner {
+        runner,
+        events,
+        opencode2,
+        claude_code,
+        pi,
+    })
+}
+
+/// A configured Pi host's attach endpoint and hosted-head supervisor, kept alive together:
+/// dropping the listener stops it taking attaches and removes its discovery file.
+struct Pi {
+    hosted: crate::pi_hosted::Hosted,
+    _listener: crate::pi_head::open::Listener,
+}
+
+/// Start the Pi attach endpoint for `host`, publishing its discovery file in `root`, and
+/// then the heads listed with `pi-head add`, which attach to it. Plans for attaching heads
+/// come from core, reached through the daemon under this module's attested identity.
+#[allow(clippy::too_many_arguments)]
+async fn start_pi(
+    runner: &Arc<crate::runner::Runner>,
+    host: Arc<crate::pi_head::PiHeadHost>,
+    config: crate::config::PiConfig,
+    root: &std::path::Path,
+    health: &Arc<Health>,
+    connection_file_path: &std::path::Path,
+    nonce: Option<&subc_os::LaunchNonce>,
+    vault: Option<crate::vault_relay::HostVault>,
+) -> Result<Pi, Error> {
+    let endpoint = crate::pi_head::open::Endpoint::new(
+        runner.clone(),
+        host.clone(),
+        Arc::new(crate::pi_head::core_plan::CorePlanSource::new(
+            connection_file_path.to_path_buf(),
+            nonce,
+        )),
+        Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
+    );
+    let discovery = crate::pi_head::open::discovery_path(root);
+    let listener = crate::pi_head::open::listen(endpoint, discovery.clone()).await?;
+    // Heads listed with `pi-head add` start once the endpoint they attach to listens,
+    // and stop before it goes away.
+    let hosted = crate::pi_hosted::start(
+        root.to_path_buf(),
+        discovery,
+        config.hosted_heads,
+        host,
+        vault,
+    );
+    Ok(Pi {
+        hosted,
+        _listener: listener,
+    })
 }
 
 pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
     run_inner(connection_file_path, |_| {}).await
-}
-
-pub async fn run_mode(connection_file_path: PathBuf, mode: ModuleMode) -> Result<(), Error> {
-    mode.enter();
-    match mode {
-        ModuleMode::OpenCode => run(connection_file_path).await,
-        ModuleMode::PiHeads => run_pi_heads(connection_file_path).await,
-    }
-}
-
-async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
-    let mode = ModuleMode::PiHeads;
-    let nonce = subc_os::launch_nonce()?;
-    let connection = connection_file::read(&connection_file_path)?;
-    let endpoint = connection
-        .endpoints
-        .first()
-        .ok_or("connection file has no endpoints")?;
-    let mut stream = tokio::time::timeout(
-        HELLO_TIMEOUT,
-        TcpStream::connect(format!("{}:{}", endpoint.host, endpoint.port)),
-    )
-    .await??;
-    authenticate_client(&mut stream, &connection, Duration::from_secs(2)).await?;
-    let ack = handshake_for(&mut stream, nonce.as_ref(), mode).await?;
-    let (store, ledger, root) =
-        tokio::task::spawn_blocking(move || open_ledger_for(&ack, mode)).await??;
-    let paths = mode.paths(root.parent().ok_or("Pi data path has no parent")?);
-    // This mode never reads OpenCode's environment-selected configuration.
-    let config = crate::config::PiHeadsConfig::read(&paths.config)?;
-    thalamus_host_supervisor::pin_self_executable(&paths.pin, &crate::supervisor_build_identity())?;
-    let health = Arc::new(Health::default());
-    health.connected(true);
-    health.engram_catalog(crate::engram_catalog::write_pi_at_start_in(&root));
-    health.watch_lease(&store);
-    let high_water = ledger
-        .lock()
-        .map_err(|_| "ledger mutex poisoned")?
-        .high_water()
-        .ok_or("high-water check missing")?;
-    health.high_water(high_water.report().metrics());
-    crate::high_water::start_top_up(&high_water);
-    health.storage(None);
-    let pi_host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone())?);
-    // Plans come from core and their tools from the providers they name, both reached
-    // through the daemon under this module's own attested identity.
-    let runner = crate::runner::Runner::pi_heads_with(
-        store.clone(),
-        high_water.clone(),
-        ledger.clone(),
-        pi_host.clone(),
-        Some(crate::native_tools::SubcProvider::shared(
-            connection_file_path.clone(),
-        )),
-    )?;
-    // Compaction, attesting this module's own identity. As in the OpenCode mode,
-    // restored sessions move to fresh history lines before any Pi head can attach.
-    open_compaction(
-        &runner,
-        &store,
-        high_water,
-        connection_file_path.clone(),
-        crate::PI_MODULE_ID,
-        &root,
-    )?;
-    runner.set_routing(crate::routing::Relay::live(
-        connection_file_path.clone(),
-        nonce.as_ref(),
-        crate::PI_MODULE_ID,
-    ));
-    // Pi heads' turn events, published under this module's own identity.
-    let events = crate::session_events::Publisher::open(store.clone(), &health)?;
-    events.start_with_bus(Arc::new(crate::session_events::live::LiveBus::new(
-        connection_file_path.clone(),
-        crate::PI_MODULE_ID,
-    )));
-    runner.set_step_publisher(events.clone());
-    health.runner(&runner);
-    let endpoint = crate::pi_head::open::Endpoint::new(
-        runner.clone(),
-        pi_host.clone(),
-        Arc::new(crate::pi_head::core_plan::CorePlanSource::new(
-            connection_file_path.clone(),
-            nonce.as_ref(),
-        )),
-        Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
-    );
-    let discovery = crate::pi_head::open::discovery_path()?;
-    let listener = crate::pi_head::open::listen(endpoint, discovery.clone()).await?;
-    // Heads listed with `pi-head add` start once the endpoint they attach to listens,
-    // and stop before it goes away. thalamus-pi holds no vault grant, so it runs no vault
-    // relay; its heads keep the vault settings `hosted_heads.env` names.
-    let hosted =
-        crate::pi_hosted::start(root.clone(), discovery, config.hosted_heads, pi_host, None);
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
-    let mut writer_task = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut writer, &frame)).await??;
-        }
-        Ok::<_, Error>(())
-    });
-    let result = tokio::select! {
-        result = serve_with_runner(&mut reader, &tx, health.clone(), Some(events), Some(runner.clone())) => result,
-        result = &mut writer_task => match result { Ok(result) => result, Err(error) => Err(error.into()) },
-    };
-    writer_task.abort();
-    hosted.shutdown().await;
-    drop(listener);
-    shutdown_with_hosts(Some(&runner), async {}).await;
-    health.connected(false);
-    tokio::task::spawn_blocking(move || -> Result<(), Error> {
-        let mut ledger = ledger.lock().map_err(|_| "ledger mutex poisoned")?;
-        ledger.restart_sweep(crate::now())?;
-        if let Some(handle) = ledger.high_water() {
-            handle.close()?;
-        }
-        Ok(())
-    })
-    .await??;
-    result
 }
 
 /// Run the normal module with an adapter-observation seam for private-bus tests.
@@ -621,7 +499,7 @@ async fn run_inner(
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, runner, events, opencode2, claude_code, _vault_relay) = match boot {
+    let (ledger, runner, events, opencode2, claude_code, pi, _vault_relay) = match boot {
         Ok((store, ledger, root)) => {
             let high_water = ledger
                 .lock()
@@ -652,7 +530,13 @@ async fn run_inner(
             health.engram_catalog(crate::engram_catalog::write_at_start_in(&root));
             // The Claude Code host (when configured) is registered with the runner here;
             // its gateway address and MCP server are wired in where those start, below.
-            let (runner, events, opencode2, claude_code) = open_runner(
+            let OpenedRunner {
+                runner,
+                events,
+                opencode2,
+                claude_code,
+                pi,
+            } = open_runner(
                 &store,
                 &ledger,
                 &root,
@@ -676,18 +560,44 @@ async fn run_inner(
                 },
                 opencode2.as_deref(),
             )?;
+            // A configured Pi host's attach endpoint and the heads it starts, which reach
+            // the vault through the relay while it is on. If the endpoint can't start, only
+            // Pi heads are lost: every other host's sessions keep being served.
+            let pi = match pi {
+                Some((host, config)) => match start_pi(
+                    &runner,
+                    host,
+                    config,
+                    &root,
+                    &health,
+                    &connection_file_path,
+                    nonce.as_ref(),
+                    vault_relay.as_ref().map(|opened| opened.hosts.clone()),
+                )
+                .await
+                {
+                    Ok(started) => Some(started),
+                    Err(error) => {
+                        tracing::error!(target: "lifecycle", %error,
+                            "the Pi attach endpoint didn't start; Pi heads can't attach");
+                        None
+                    }
+                },
+                None => None,
+            };
             (
                 Some(ledger),
                 Some(runner),
                 Some(events),
                 opencode2,
                 claude_code,
+                pi,
                 vault_relay,
             )
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
-            (None, None, None, None, None, None)
+            (None, None, None, None, None, None, None)
         }
     };
     let opencode2 = match (&runner, opencode2) {
@@ -737,13 +647,15 @@ async fn run_inner(
             claude_code.host.shutdown().await;
         }
     };
-    if tokio::time::timeout_at(
-        stop_deadline,
-        shutdown_with_hosts(runner.as_deref(), stop_opencode2),
-    )
-    .await
-    .is_err()
-    {
+    // The Pi heads this module started stop first, and their endpoint closes with them,
+    // so no head attaches or sends while the runner seals its runs.
+    let stop = async {
+        if let Some(pi) = pi {
+            pi.hosted.shutdown().await;
+        }
+        shutdown_with_hosts(runner.as_deref(), stop_opencode2).await;
+    };
+    if tokio::time::timeout_at(stop_deadline, stop).await.is_err() {
         tracing::warn!(target: "runner", reason = "host_shutdown_budget_exhausted", "shutdown sealing or host teardown exhausted the stop budget");
     }
     health.connected(false);
@@ -1047,14 +959,6 @@ pub async fn serve_with_runner<R: AsyncRead + Unpin>(
                             .await?;
                             continue;
                         };
-                        if !runner.serves_method(&method) {
-                            send(
-                                tx,
-                                refusal_frame(&frame, &crate::runner::Refusal::invalid("method"))?,
-                            )
-                            .await?;
-                            continue;
-                        }
                         let Some(identity) = binding
                             .as_ref()
                             .and_then(|(_, _, _, identity)| identity.clone())
@@ -1066,6 +970,15 @@ pub async fn serve_with_runner<R: AsyncRead + Unpin>(
                             .await?;
                             continue;
                         };
+                        // Each harness's sessions are served the ops of its own profile.
+                        if !runner.serves_method(&identity.harness, &method) {
+                            send(
+                                tx,
+                                refusal_frame(&frame, &crate::runner::Refusal::invalid("method"))?,
+                            )
+                            .await?;
+                            continue;
+                        }
                         // Subscriptions run in `runner_jobs` too; each is bounded on its own.
                         let streaming = method == cortexkit_role_llm_runner::ops::SESSION_SUBSCRIBE;
                         let full = if streaming {

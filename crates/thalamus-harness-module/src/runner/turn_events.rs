@@ -123,8 +123,8 @@ mod tests {
     }
 
     /// A run's start and end are a turn's, with the run's outcome; Pi heads publish
-    /// them under `thalamus-pi`, and OpenCode 2 heads name harness `opencode2`. A
-    /// harness v1 can't name publishes nothing.
+    /// them under this module, naming harness `pi`, and OpenCode 2 heads name harness
+    /// `opencode2`. A harness v1 can't name publishes nothing.
     #[tokio::test]
     async fn a_runs_start_and_end_are_its_turns_and_unnamed_harnesses_publish_none() {
         let pi = session(HarnessIdentity::Pi).await;
@@ -155,9 +155,9 @@ mod tests {
         let seqs: Vec<u64> = bodies.iter().map(|b| b["seq"].as_u64().unwrap()).collect();
         assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
         assert!(notices[1]
-            .subject_for("acme", crate::PI_MODULE_ID)
+            .subject_for("acme", crate::runner_module("pi"))
             .unwrap()
-            .contains("thalamus-pi"));
+            .contains("thalamus-harness"));
         assert_eq!(notices[0].agent, pi.launch.agent);
 
         let opencode2 = session(HarnessIdentity::Opencode2).await;
@@ -168,7 +168,7 @@ mod tests {
     }
 
     /// A Pi head's turn events carry the session reference every reader computes for it,
-    /// over the runner that hosts it (`thalamus-pi`), not one over `thalamus-harness`.
+    /// over the runner that hosts it, `thalamus-harness`.
     #[tokio::test]
     async fn a_pi_heads_turn_events_name_it_by_its_own_runner() {
         let mut pi = session(HarnessIdentity::Pi).await;
@@ -179,7 +179,7 @@ mod tests {
         assert_eq!(
             notices[0].session_ref,
             cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-                runner: crate::PI_MODULE_ID,
+                runner: "thalamus-harness",
                 harness: "pi",
                 session: native,
             })

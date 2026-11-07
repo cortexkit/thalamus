@@ -36,6 +36,10 @@ use thalamus_harness::{
     read_surface::{ReadError, Usage},
 };
 
+/// The harness name of Pi heads: the host's key in the runner and the harness a Pi head's
+/// routes bind with.
+pub const HARNESS: &str = "pi";
+
 /// The encoding recorded with a Pi landing: the receipt's message id is the id of
 /// the Pi session entry that stored the delivery, and there is no part id.
 pub const PI_ENTRY_ENCODING: &str = "pi-entry-v1";

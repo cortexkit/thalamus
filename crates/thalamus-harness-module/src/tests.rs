@@ -476,9 +476,11 @@ async fn runner_requests_are_routed_by_method_up_to_the_contract_frame_limit() {
 }
 
 /// The routing slot parses under `cortexkit-role-routing`'s own declaration parser,
-/// declares the wire-API and login-method pairs the shared OpenCode 2 server can drive,
-/// using values from that crate's `spellings` tables (the names every routing
-/// participant must use), and is published in the manifest.
+/// declares the wire-API and login-method pairs the shared OpenCode 2 server and Pi heads
+/// can drive, using values from that crate's `spellings` tables (the names every routing
+/// participant must use), and is published in the manifest. One runner entry lists both
+/// harnesses that relay account choices, OpenCode 2 first as the default; Claude Code,
+/// whose sessions take accounts through the module's own gateway, is not listed.
 #[test]
 fn manifest_declares_this_runner_to_routing() {
     let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
@@ -489,7 +491,7 @@ fn manifest_declares_this_runner_to_routing() {
     assert!(runner.starts_sessions);
     assert_eq!(
         runner.harnesses.as_deref(),
-        Some(&[crate::opencode2::HARNESS.to_owned()][..])
+        Some(&[crate::opencode2::HARNESS.to_owned(), "pi".to_owned()][..])
     );
     assert_eq!(
         runner.default_harness.as_deref(),
@@ -537,12 +539,23 @@ fn manifest_declares_this_runner_to_routing() {
     );
 }
 
-/// Pi heads declare routing for the `pi` harness under their own module, and never as a
-/// runner routing may ask to start a session: a Pi head is the person's own process.
+/// Pi heads relay anthropic-auth's account choices, and the manifest's one runner entry
+/// covers that pair. A runner listing only `pi` would start no session: a Pi head is the
+/// person's own Pi process.
 #[test]
-fn pi_heads_declare_their_harness_to_routing() {
+fn the_manifest_covers_pi_heads_routing() {
+    let pairs: Vec<(String, String)> = crate::wire::OPENCODE2_PAIRS_FOR_TESTS
+        .iter()
+        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+        .collect();
+    for (wire_api, auth_method) in crate::wire::PI_PAIRS_FOR_TESTS {
+        assert!(
+            pairs.contains(&((*wire_api).to_owned(), (*auth_method).to_owned())),
+            "{wire_api}/{auth_method} isn't declared"
+        );
+    }
     let declarations =
-        crate::wire::routing_declarations("pi", &[("anthropic.messages", "oauth")], None);
+        crate::wire::routing_declarations(&["pi"], &[("anthropic.messages", "oauth")], None);
     let slot = serde_json::Value::Object(
         declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone(),
     );
@@ -550,19 +563,7 @@ fn pi_heads_declare_their_harness_to_routing() {
         .unwrap()
         .runner
         .expect("a runner declaration");
-    assert!(runner.follows_account_choice);
     assert!(!runner.starts_sessions);
     assert_eq!(runner.harnesses.as_deref(), Some(&["pi".to_owned()][..]));
     assert_eq!(runner.default_harness.as_deref(), Some("pi"));
-    let manifest = serde_json::to_value(crate::wire::manifest_for(
-        crate::config::ModuleMode::PiHeads,
-        None,
-    ))
-    .unwrap();
-    assert_eq!(
-        manifest["role_declarations"][cortexkit_role_routing::ROLE_DECLARATIONS_KEY],
-        serde_json::Value::Object(
-            declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY].clone()
-        )
-    );
 }

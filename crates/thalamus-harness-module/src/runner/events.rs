@@ -1335,7 +1335,6 @@ impl Runner {
                     busy,
                     tool_due,
                     turn_system,
-                    self.mode,
                     &session.harness,
                 ) else {
                     continue;

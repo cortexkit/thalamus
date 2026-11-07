@@ -657,7 +657,7 @@ impl Route for TwoCustodians {
         Ok(json!(LateResultsReply {
             entries: vec![
                 entry(crate::MODULE_ID, "event-1"),
-                entry(crate::PI_MODULE_ID, "event-2"),
+                entry(OTHER_RUNNER, "event-2"),
             ],
             cursor: Cursor {
                 provider_incarnation: "first".into(),
@@ -669,13 +669,16 @@ impl Route for TwoCustodians {
     async fn close(&self) {}
 }
 
+/// Another runner module, which carries calls of its own on the same provider.
+const OTHER_RUNNER: &str = "other-runner";
+
 /// A provider names the module that sent a call, as its route attested it, the
-/// custodian of the call's late result: `thalamus-harness` for an OpenCode 2 head's call,
-/// `thalamus-pi` for a Pi head's. A held call takes only the result in its own
+/// custodian of the call's late result: `thalamus-harness` for this module's calls, and
+/// another runner's id for that runner's. A held call takes only the result in its own
 /// module's custody, under either module id.
 #[tokio::test]
 async fn a_held_call_takes_the_late_result_in_its_own_modules_custody() {
-    for carrier in [crate::MODULE_ID, crate::PI_MODULE_ID] {
+    for carrier in [crate::MODULE_ID, OTHER_RUNNER] {
         let (_root, ledger) = tests::freeze_ledger();
         let lane = Lane::freeze_carried_by(
             carrier,

@@ -283,7 +283,7 @@ impl Runner {
         // A turn note is possible here only for a send whose own text may take system
         // authority, and only on a model the auth plugin said takes notes.
         let notes_supported = session.turn_notes.supports(model);
-        let describe = super::delivery_describe(self.mode, &session.harness);
+        let describe = super::delivery_describe(&session.harness);
         // Only sends still waiting can land.
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
         let waiting: Vec<(usize, Mode)> = sends

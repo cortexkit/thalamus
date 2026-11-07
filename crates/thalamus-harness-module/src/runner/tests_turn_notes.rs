@@ -91,14 +91,13 @@ impl Rig {
             .unwrap();
         let pi = Arc::new(crate::pi_head::PiHeadHost::new(f.ledger.clone()).unwrap());
         let tick = f.clock.clone();
-        let runner = Runner::with_mode_and_clock(
+        let runner = Runner::with_hosts_and_clock(
             f.store.clone(),
             crate::high_water::test_handle(&f.store),
             f.ledger.clone(),
             BTreeMap::from([("pi".into(), pi.clone() as Arc<dyn host::Host>)]),
             None,
             Arc::new(move || tick.load(std::sync::atomic::Ordering::SeqCst)),
-            crate::config::ModuleMode::PiHeads,
         )
         .unwrap();
         pi.attach(
@@ -431,35 +430,34 @@ fn the_boundary_choice_takes_turn_system_only_where_a_note_is_possible() {
         )
         .unwrap()
     };
-    let mode = crate::config::ModuleMode::OpenCode;
     let harness = crate::opencode2::HARNESS;
     let list = ordered(json!(["turn_system", "steer"]));
     assert_eq!(
-        delivery::choose(&list, true, true, true, mode, harness),
+        delivery::choose(&list, true, true, true, harness),
         Some(Mode::TurnSystem)
     );
     assert_eq!(
-        delivery::choose(&list, true, true, false, mode, harness),
+        delivery::choose(&list, true, true, false, harness),
         Some(Mode::Steer),
         "a model that takes no notes falls through"
     );
     assert_eq!(
-        delivery::choose(&list, true, false, true, mode, harness),
+        delivery::choose(&list, true, false, true, harness),
         Some(Mode::Steer),
         "no tool result is due"
     );
     let only = ordered(json!(["turn_system"]));
     assert_eq!(
-        delivery::choose(&only, false, false, true, mode, harness),
+        delivery::choose(&only, false, false, true, harness),
         None
     );
     assert_eq!(
-        delivery::choose(&only, true, true, false, mode, harness),
+        delivery::choose(&only, true, true, false, harness),
         None
     );
     // A runner that doesn't declare `turn_system` (the OpenCode 1 runner) never chooses it.
     assert_eq!(
-        delivery::choose(&list, true, true, true, mode, "opencode"),
+        delivery::choose(&list, true, true, true, "opencode"),
         Some(Mode::Steer)
     );
 }
@@ -646,14 +644,13 @@ async fn a_models_answer_survives_a_restart_and_the_same_answer_writes_nothing()
         writes,
         "the same answer was written again"
     );
-    let restarted = Runner::with_mode_and_clock(
+    let restarted = Runner::with_hosts_and_clock(
         rig._f.store.clone(),
         crate::high_water::test_handle(&rig._f.store),
         rig._f.ledger.clone(),
         BTreeMap::new(),
         None,
         Arc::new(|| 2_000_000),
-        crate::config::ModuleMode::PiHeads,
     )
     .unwrap();
     let session = restarted.session(&rig.reference).unwrap().unwrap();
