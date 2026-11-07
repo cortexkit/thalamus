@@ -342,7 +342,9 @@ impl Provider for ProviderHandle {
         use std::sync::atomic::Ordering;
         let failing = &self.0.execution_modes_failing;
         if failing
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
             .is_ok()
         {
             return Err(Outcome::ProviderError {

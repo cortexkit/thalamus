@@ -639,7 +639,11 @@ async fn a_failed_catalog_read_is_asked_again_by_the_next_call() {
     let second = bash("call_32", json!({"command": "cat two"}));
     hosted.execute(second).await.unwrap();
     assert_eq!(
-        hosted.record("msg_1/call_32").unwrap().execution_mode.as_deref(),
+        hosted
+            .record("msg_1/call_32")
+            .unwrap()
+            .execution_mode
+            .as_deref(),
         Some("pure"),
         "a failed catalog read was kept for the session"
     );

@@ -140,7 +140,10 @@ async fn a_busy_sessions_follower_keeps_its_pace() {
     follower.await.unwrap();
     let passes = FOLLOW_PASSES.lock().unwrap()[&session.id];
     // One pass to start, then one per BUSY_POLL (200 ms): about six in a second.
-    assert!(passes <= 10, "{passes} passes in one second at a 200 ms pace");
+    assert!(
+        passes <= 10,
+        "{passes} passes in one second at a 200 ms pace"
+    );
 }
 
 #[tokio::test]

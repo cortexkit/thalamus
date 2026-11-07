@@ -764,11 +764,7 @@ async fn follow(host: Weak<ClaudeCodeHost>, session: Arc<Session>) {
     while !session.closed.load(Ordering::SeqCst) {
         #[cfg(test)]
         {
-            *FOLLOW_PASSES
-                .lock()
-                .unwrap()
-                .entry(session.id)
-                .or_default() += 1;
+            *FOLLOW_PASSES.lock().unwrap().entry(session.id).or_default() += 1;
         }
         let fast = {
             let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
