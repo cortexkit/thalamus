@@ -112,17 +112,28 @@ export function servedEntry(entry: SessionEntry, edit: EntryOf<"context_edit"> |
 // its `through`) instead, so a request reads the plan's window and the entries after
 // it, not a journal of many thousands of messages each time. Nothing older changes what
 // the plan renders: Pi appends a context edit after the entry it edits, and a tool
-// result after the message holding its call, so both are among these rows. A plan that
-// names an entry off the active path still walks to the session's first entry and is
-// refused as stale; one that covers nothing yet (no `through`) renders every entry.
+// result after the message holding its call, so both are among these rows. A plan whose
+// `through` is off the active path is stale. `through` is the newest entry the module
+// held when it answered, so the walk meets it within the few entries Pi appended since;
+// a walk that goes further without it also walks the entries before `through`, one for
+// each of its own steps, and ends once the two meet, short of `through` and of the
+// session's first entry, and the plan is refused. One that covers nothing yet (no
+// `through`) renders every entry.
 export function activeRows(manager: EntryReader, plan?: HostPlan): Row[] {
-  const named = plan?.through == null ? null
-    : new Set([plan.through, ...(plan.items ?? []).filter((item) => item.item !== "insert").map((item) => item.mid)]);
+  const through = plan?.through ?? null;
+  const named = through === null ? null
+    : new Set([through, ...(plan?.items ?? []).filter((item) => item.item !== "insert").map((item) => item.mid)]);
   const path: SessionEntry[] = [];
   const edits = new Map<string, EntryOf<"context_edit">>();
   const visited = new Set<string>();
+  // The entries before `through`, as far as walked beside the path: when `through` is on
+  // Pi's path, the walk from the leaf meets it before any of them.
+  const before = new Set<string>();
+  let beside = false;
+  let older: string | null = null;
+  let met = through === null;
   let id = manager.getLeafId();
-  while (id !== null && id !== undefined && !visited.has(id)) {
+  while (id !== null && id !== undefined && !visited.has(id) && (met || !before.has(id))) {
     visited.add(id);
     const entry = manager.getEntry(id);
     if (!entry) break;
@@ -130,10 +141,29 @@ export function activeRows(manager: EntryReader, plan?: HostPlan): Row[] {
     if (entry.type === "context_edit" && !edits.has(entry.targetId)) edits.set(entry.targetId, entry);
     path.push(entry);
     if (named?.delete(entry.id) && named.size === 0) break;
+    if (entry.id === through) met = true;
     id = entry.parentId;
+    if (met || visited.size < WALK_BEFORE_THROUGH) continue;
+    if (!beside) {
+      beside = true;
+      const cut = manager.getEntry(through!);
+      // A `through` Pi's session doesn't hold at all: no rows hold it.
+      if (!cut) break;
+      older = cut.parentId ?? null;
+    }
+    if (older === null) continue;
+    // The entries before `through` reach the path behind the walk: `through` isn't on it.
+    if (visited.has(older)) break;
+    before.add(older);
+    older = manager.getEntry(older)?.parentId ?? null;
   }
   return path.reverse().filter(counted).map((entry) => ({ id: entry.id, entry: servedEntry(entry, edits.get(entry.id)) }));
 }
+
+// How many entries a plan's walk takes from Pi's leaf before it also walks the entries
+// before the plan's `through` (`activeRows`): more than Pi appends between the module's
+// answer and the request it renders.
+const WALK_BEFORE_THROUGH = 64;
 
 // The sends riding each tool call of a plan's `items`, by the entry holding the call and
 // then the call's id (a Pi tool part's contract id): each tool part's `rides`, the sends

@@ -10,13 +10,16 @@
 //! The index holds, for entries on the active path walked so far, each entry's byte
 //! offset, and for each target the offset of the active path's last `context_edit`. It is
 //! built backward from the end of the file only as far as reads need, so a read near the
-//! leaf never touches older history, and grows forward with Pi's appends. Any sign that
+//! leaf never touches older history, and grows forward with Pi's appends. A walk for an
+//! entry that is no longer on the active path ends at that entry's own line, since the
+//! lines a walk passes between two entries of the path are noted as off it; only an id
+//! the journal doesn't hold at all is looked for back to the root. Any sign that
 //! the file was rewritten (it got shorter, its header or creation time changed, an
 //! indexed line no longer names its entry) or that the leaf moved to another branch drops
 //! the index and rebuilds it from the end.
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -24,6 +27,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 const BLOCK_BYTES: usize = 64 << 10;
+/// How much of the file's start a read takes for the session's header line, which every
+/// read checks; a longer header is read on from there.
+const HEADER_BYTES: u64 = 4 << 10;
 const MAX_LINE_BYTES: usize = 64 << 20;
 
 #[derive(Debug)]
@@ -87,12 +93,60 @@ struct Index {
     end: u64,
     /// The newest entry on the active path.
     leaf: Option<String>,
-    on_path: HashMap<String, u64>,
+    /// The entries on the active path walked so far, by id: each one's line offset.
+    on_path: HashMap<Arc<str>, u64>,
+    /// The same entries in path order, oldest first. A walk adds the parent of the oldest
+    /// one and Pi appends after the newest, so they are always one unbroken stretch of the
+    /// path ending at the leaf, in rising offsets, and the entries after one of them are
+    /// found from its offset alone. A window read so costs its window, however far back
+    /// point reads have walked.
+    order: VecDeque<(u64, Arc<str>)>,
+    /// The ids of the lines a backward walk passed that are not on the active path, such
+    /// as an abandoned branch's. Ids are unique in the journal, so an id found here is
+    /// answered as off the path without walking on to the root.
+    off_path: HashSet<String>,
     /// Target id to the offset of the active path's last edit of it.
     edits: HashMap<String, u64>,
     /// Where a backward walk resumes: the oldest walked entry's offset and the parent it
     /// still needs. `None` once the walk reached the root.
     frontier: Option<(u64, String)>,
+    /// How many indexed entries reads of the entries after one have looked at, for the
+    /// test that a window read costs its window.
+    #[cfg(test)]
+    examined: std::cell::Cell<usize>,
+}
+
+impl Index {
+    /// `id`, at `offset`, is the active path's new leaf.
+    fn push_newest(&mut self, id: &str, offset: u64) {
+        let id: Arc<str> = id.into();
+        self.on_path.insert(id.clone(), offset);
+        self.order.push_back((offset, id));
+    }
+
+    /// `id`, at `offset`, is the parent of the oldest entry walked so far.
+    fn push_oldest(&mut self, id: &str, offset: u64) {
+        let id: Arc<str> = id.into();
+        self.on_path.insert(id.clone(), offset);
+        self.order.push_front((offset, id));
+    }
+
+    /// The walked entries after the one whose line starts at `start` (all of them when
+    /// `None`), oldest first, each with its line offset.
+    fn after(&self, start: Option<u64>) -> Vec<(u64, Arc<str>)> {
+        let from = start.map_or(0, |start| {
+            self.order.partition_point(|(at, _)| *at <= start)
+        });
+        #[cfg(test)]
+        self.examined
+            .set(self.examined.get() + self.order.len() - from);
+        self.order.range(from..).cloned().collect()
+    }
+
+    /// Whether a walk already knows where `id` stands: on the active path, or off it.
+    fn placed(&self, id: &str) -> bool {
+        self.on_path.contains_key(id) || self.off_path.contains(id)
+    }
 }
 
 /// One session's journal, read on demand.
@@ -100,8 +154,9 @@ pub struct Journal {
     path: PathBuf,
     session: String,
     index: Index,
-    /// One block of the file, kept for the length of one lookup so a walk or a run of
-    /// neighbouring entries reads each byte once.
+    /// A stretch of the file, kept for the length of one lookup so a walk or a run of
+    /// neighbouring entries reads each byte once: one block, or, when a backward walk
+    /// meets a line that begins before the cached bytes, that line with the block before.
     cache_start: u64,
     cache: Vec<u8>,
     /// Bytes read from the file, for the cost test.
@@ -210,14 +265,7 @@ impl Journal {
             // A whole-path read keeps nothing: it would hold the whole journal.
             None => self.parsed.clear(),
         }
-        let mut path: Vec<(u64, String)> = self
-            .index
-            .on_path
-            .iter()
-            .filter(|(_, at)| start.is_none_or(|start| **at > start))
-            .map(|(id, at)| (*at, id.clone()))
-            .collect();
-        path.sort_unstable();
+        let path = self.index.after(start);
         let keep = start.is_some();
         let mut out = Vec::with_capacity(path.len());
         for (offset, id) in path {
@@ -225,10 +273,10 @@ impl Journal {
                 Ok(entry) => entry,
                 Err(error) => return Ok(Err(error)),
             };
-            if entry["id"].as_str() != Some(id.as_str()) {
+            if entry["id"].as_str() != Some(&*id) {
                 return Err(Rewritten);
             }
-            let last_edit = match self.index.edits.get(&id).copied() {
+            let last_edit = match self.index.edits.get(&*id).copied() {
                 Some(at) => match self.parsed_entry(&mut file, at, keep) {
                     Ok(edit) => Some(edit),
                     Err(error) => return Ok(Err(error)),
@@ -314,17 +362,14 @@ impl Journal {
                 None => return Ok(Ok(None)),
             },
         };
-        let mut path: Vec<(u64, &String)> = self
+        let path: Vec<(u64, Arc<str>, Option<u64>)> = self
             .index
-            .on_path
-            .iter()
-            .filter(|(_, at)| start.is_none_or(|start| **at > start))
-            .map(|(id, at)| (*at, id))
-            .collect();
-        path.sort_unstable();
-        let path: Vec<(u64, String, Option<u64>)> = path
+            .after(start)
             .into_iter()
-            .map(|(at, id)| (at, id.clone(), self.index.edits.get(id).copied()))
+            .map(|(at, id)| {
+                let edit = self.index.edits.get(&*id).copied();
+                (at, id, edit)
+            })
             .collect();
         // The rows this read serves, which replace what was kept: rows before the window
         // are never served again for it.
@@ -340,7 +385,7 @@ impl Journal {
                         Ok(entry) => entry,
                         Err(error) => return Ok(Err(error)),
                     };
-                    if entry["id"].as_str() != Some(id.as_str()) {
+                    if entry["id"].as_str() != Some(&*id) {
                         return Err(Rewritten);
                     }
                     let last_edit = match edit {
@@ -381,13 +426,25 @@ impl Journal {
         Ok(entry)
     }
 
-    /// Walk the active path backward, indexing every entry on it, until `stop` is
-    /// indexed or the path's first entry is (always, when `stop` is `None`).
+    /// Walk the active path backward, indexing every entry on it, until `stop` is placed
+    /// (indexed, or passed and found off the path) or the path's first entry is indexed
+    /// (always, when `stop` is `None`). A window that starts after an entry no longer on
+    /// the path is so answered from that entry's own line, the window's first offset,
+    /// rather than from the root.
     fn walk_until(&mut self, file: &mut File, stop: Option<&str>) -> Result<(), Error> {
-        while let Some((mut end, want)) = self.index.frontier.clone() {
-            if stop.is_some_and(|stop| self.index.on_path.contains_key(stop)) {
+        self.walk(file, &|index| stop.is_some_and(|stop| index.placed(stop)))
+    }
+
+    /// Walk the active path backward, one parent at a time, indexing every entry on it,
+    /// until `done` holds or the path's first entry is indexed. The lines between two
+    /// neighbouring entries of the path are off it; each one passed is noted
+    /// ([`Index::off_path`]), so a walk for an entry off the path ends at that entry's
+    /// line.
+    fn walk(&mut self, file: &mut File, done: &dyn Fn(&Index) -> bool) -> Result<(), Error> {
+        while !done(&self.index) {
+            let Some((mut end, want)) = self.index.frontier.clone() else {
                 return Ok(());
-            }
+            };
             let mut found = false;
             while let Some((offset, line)) = self.line_before(file, end)? {
                 end = offset;
@@ -395,9 +452,16 @@ impl Journal {
                     continue;
                 };
                 if fields.id.as_deref() != Some(want.as_str()) {
+                    if let Some(id) = fields.id.filter(|_| fields.kind != "session") {
+                        self.index.off_path.insert(id);
+                        if done(&self.index) {
+                            return Ok(());
+                        }
+                    }
                     continue;
                 }
-                self.index.on_path.insert(want.clone(), offset);
+                self.index.push_oldest(&want, offset);
+                // Walking backward, the first edit of a target met is the path's last.
                 if fields.kind == "context_edit" {
                     if let Some(target) = fields.target_id {
                         self.index.edits.entry(target).or_insert(offset);
@@ -465,6 +529,9 @@ impl Journal {
     fn refresh(&mut self, file: &mut File) -> Result<(), Error> {
         let metadata = file.metadata()?;
         let length = metadata.len();
+        // A session's header is a short line: read a little for it rather than a block,
+        // since every read checks it.
+        self.load(file, 0, HEADER_BYTES.min(length))?;
         let header = self
             .line_from(file, 0)?
             .map(|(line, _)| line)
@@ -514,7 +581,7 @@ impl Journal {
                             self.index.edits.insert(target, at);
                         }
                     }
-                    self.index.on_path.insert(id.clone(), at);
+                    self.index.push_newest(&id, at);
                     self.index.leaf = Some(id);
                 }
             }
@@ -537,7 +604,7 @@ impl Journal {
                 break;
             }
             let id = fields.id.clone().unwrap_or_default();
-            self.index.on_path.insert(id.clone(), offset);
+            self.index.push_newest(&id, offset);
             if fields.kind == "context_edit" {
                 if let Some(target) = fields.target_id {
                     self.index.edits.insert(target, offset);
@@ -550,40 +617,10 @@ impl Journal {
         Ok(())
     }
 
-    /// Walk the active path backward until every wanted id is indexed or the path ends.
+    /// Walk the active path backward until every wanted id is placed (indexed, or passed
+    /// and found off the path) or the path ends.
     fn walk_back(&mut self, file: &mut File, wanted: &HashSet<&str>) -> Result<(), Error> {
-        let missing = |index: &Index| wanted.iter().any(|id| !index.on_path.contains_key(*id));
-        while missing(&self.index) {
-            let Some((mut end, want)) = self.index.frontier.clone() else {
-                return Ok(());
-            };
-            let mut found = false;
-            while let Some((offset, line)) = self.line_before(file, end)? {
-                end = offset;
-                let Some(fields) = parse(&line)? else {
-                    continue;
-                };
-                if fields.id.as_deref() != Some(want.as_str()) {
-                    continue;
-                }
-                self.index.on_path.insert(want.clone(), offset);
-                // Walking backward, the first edit of a target met is the path's last.
-                if fields.kind == "context_edit" {
-                    if let Some(target) = fields.target_id {
-                        self.index.edits.entry(target).or_insert(offset);
-                    }
-                }
-                self.index.frontier = fields.parent_id.map(|parent| (offset, parent));
-                found = true;
-                break;
-            }
-            if !found {
-                return Err(Error::Invalid(format!(
-                    "entry {want} named as a parent is not in the journal"
-                )));
-            }
-        }
-        Ok(())
+        self.walk(file, &|index| wanted.iter().all(|id| index.placed(id)))
     }
 
     fn read_entry(&mut self, file: &mut File, offset: u64) -> Result<Value, Error> {
@@ -639,33 +676,49 @@ impl Journal {
         }
         // `end - 1` is the newline closing the line; find the newline before it.
         let content_end = end - 1;
-        let mut search_end = content_end;
+        if content_end == 0 {
+            return Ok(Some((0, Vec::new())));
+        }
+        self.block_before(file, content_end)?;
+        // The bytes from here to `content_end` hold no newline.
+        let mut searched = content_end;
         let line_start = loop {
-            if search_end == 0 {
+            let before = &self.cache[..(searched - self.cache_start) as usize];
+            if let Some(at) = before.iter().rposition(|b| *b == b'\n') {
+                break self.cache_start + at as u64 + 1;
+            }
+            if self.cache_start == 0 {
                 break 0;
             }
-            let (block_start, block) = self.block_before(file, search_end)?;
-            if let Some(at) = block.iter().rposition(|b| *b == b'\n') {
-                break block_start + at as u64 + 1;
-            }
-            if content_end - block_start > MAX_LINE_BYTES as u64 {
+            if content_end - self.cache_start > MAX_LINE_BYTES as u64 {
                 return Err(Error::Invalid("an entry is larger than 64 MiB".into()));
             }
-            search_end = block_start;
+            searched = self.cache_start;
+            self.extend_back(file, end)?;
         };
-        let mut line = Vec::with_capacity((content_end - line_start) as usize);
-        let mut at = line_start;
-        while at < content_end {
-            let (block_start, block) = self.block_from(file, at)?;
-            let skip = (at - block_start) as usize;
-            let take = (block.len() - skip).min((content_end - at) as usize);
-            if take == 0 {
-                return Err(Error::Invalid("the journal ended inside a line".into()));
-            }
-            line.extend_from_slice(&block[skip..skip + take]);
-            at += take as u64;
-        }
-        Ok(Some((line_start, line)))
+        let from = (line_start - self.cache_start) as usize;
+        let to = (content_end - self.cache_start) as usize;
+        Ok(Some((line_start, self.cache[from..to].to_vec())))
+    }
+
+    /// Read the block before the cached bytes into the cache, ahead of them, keeping the
+    /// cached bytes before `keep_until`. A backward walk that meets a line begun before
+    /// the cache so finds its start without reading its end again, and the next step back
+    /// finds the line before it already cached: the walk reads each byte once.
+    fn extend_back(&mut self, file: &mut File, keep_until: u64) -> Result<(), Error> {
+        let to = self.cache_start;
+        let from = to.saturating_sub(BLOCK_BYTES as u64);
+        let cached_end = self.cache_start + self.cache.len() as u64;
+        let kept = (keep_until.min(cached_end) - to) as usize;
+        let mut block = vec![0; (to - from) as usize];
+        file.seek(SeekFrom::Start(from))?;
+        file.read_exact(&mut block)
+            .map_err(|_| Error::Invalid("journal changed while it was being read".into()))?;
+        self.bytes_read += block.len() as u64;
+        block.extend_from_slice(&self.cache[..kept]);
+        self.cache = block;
+        self.cache_start = from;
+        Ok(())
     }
 
     /// Cached bytes from `at` onward: the cache when it covers `at`, else a block read

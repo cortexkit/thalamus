@@ -9,11 +9,13 @@
 //! answer repeats it, so answers are matched by id, never by order.
 //!
 //! Pi's stdout must always be read, since Pi waits for it to drain. Records are split on
-//! LF only: U+2028 and U+2029 are valid inside JSON strings and Pi doesn't escape them. A
-//! record longer than [`MAX_RECORD_BYTES`] is read but kept only in part: the records acted
-//! on are short, but a stored message or an answer can be long, and the count of stored
-//! messages and the settling of a call must not depend on its length, so the fields acted
-//! on are read from the part kept ([`LongRecord`]).
+//! LF only: U+2028 and U+2029 are valid inside JSON strings and Pi doesn't escape them.
+//! Pi writes a record for every delta of a streamed reply and repeats the whole reply in
+//! several more, so only the fields acted on are read from each record ([`Head`]), and
+//! only an answer is parsed whole. A record longer than [`MAX_RECORD_BYTES`] is read but
+//! kept only in part: the records acted on are short, but a stored message or an answer
+//! can be long, and the count of stored messages and the settling of a call must not
+//! depend on its length, so the fields acted on are read from the part kept.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -121,6 +123,9 @@ pub struct PiRpc {
     /// Every record Pi writes, for tests that follow Pi's events.
     #[cfg(test)]
     tap: Mutex<Option<std::sync::mpsc::Sender<Value>>>,
+    /// How many records were parsed whole, for the test that only answers are.
+    #[cfg(test)]
+    parsed_whole: std::sync::atomic::AtomicUsize,
 }
 
 impl PiRpc {
@@ -139,6 +144,8 @@ impl PiRpc {
             listener: Mutex::new(None),
             #[cfg(test)]
             tap: Mutex::new(None),
+            #[cfg(test)]
+            parsed_whole: Default::default(),
         });
         tokio::spawn(read(Arc::downgrade(&rpc), stdout));
         rpc
@@ -408,11 +415,11 @@ impl PiRpc {
     /// An extension asked Pi's user something (a choice, confirmation, text or editor).
     /// No person is there to answer, and Pi would wait for one, so it is answered as
     /// cancelled.
-    fn question(self: &Arc<Self>, record: &Value, method: &str) {
-        tracing::warn!(target: "pi_hosted", head = %self.name, method, title = ?record["title"].as_str(), "an extension asked the hosted Pi head a question; answered cancelled");
+    fn question(self: &Arc<Self>, record: &Head, method: &str) {
+        tracing::warn!(target: "pi_hosted", head = %self.name, method, title = ?record.title.as_deref(), "an extension asked the hosted Pi head a question; answered cancelled");
+        let id = record.id.clone().unwrap_or(Value::Null);
         let mut answer =
-            json!({"type": "extension_ui_response", "id": record["id"], "cancelled": true})
-                .to_string();
+            json!({"type": "extension_ui_response", "id": id, "cancelled": true}).to_string();
         answer.push('\n');
         // Written from its own task, so the reader never waits on Pi's stdin.
         let rpc = self.clone();
@@ -421,14 +428,25 @@ impl PiRpc {
         });
     }
 
-    fn record(self: &Arc<Self>, record: &Value) {
-        match (record["type"].as_str(), record["method"].as_str()) {
-            (Some("response"), _) => self.answered(record),
+    /// Act on one of Pi's records, `line`, from its fields the module acts on, `record`.
+    /// Only an answer is parsed whole, for its `data`: Pi writes every streamed delta of
+    /// a reply as a record, and repeats the whole reply in several more, none of which
+    /// the module needs beyond their first fields.
+    fn record(self: &Arc<Self>, record: &Head, line: &[u8]) {
+        match (record.kind.as_deref(), record.method.as_deref()) {
+            (Some("response"), _) => {
+                #[cfg(test)]
+                self.parsed_whole
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(answer) = serde_json::from_slice::<Value>(line) {
+                    self.answered(&answer);
+                }
+            }
             (Some("agent_start"), _) => {
                 self.set_busy(Some(true));
             }
             (Some("agent_settled"), _) => {
-                let aborted = record["aborted"] == true;
+                let aborted = record.aborted == Some(true);
                 if aborted {
                     tracing::info!(target: "pi_hosted", head = %self.name, "the hosted Pi head's turn was aborted");
                     self.observed.lock().unwrap().aborts += 1;
@@ -441,16 +459,16 @@ impl PiRpc {
                 }
             }
             (Some("message_end"), _)
-                if matches!(record["message"]["role"].as_str(), Some("user" | "custom")) =>
+                if matches!(record.role.as_deref(), Some("user" | "custom")) =>
             {
                 self.observed.lock().unwrap().stored += 1;
             }
             (Some("extension_ui_request"), Some("notify")) => {
-                let message = record["message"].as_str().unwrap_or_default();
-                if record["notifyType"] == "info" {
+                let message = record.text.as_deref().unwrap_or_default();
+                if record.notify_type.as_deref() == Some("info") {
                     tracing::info!(target: "pi_hosted", head = %self.name, %message, "hosted Pi head notice");
                 } else {
-                    tracing::warn!(target: "pi_hosted", head = %self.name, %message, kind = ?record["notifyType"].as_str(), "hosted Pi head notice");
+                    tracing::warn!(target: "pi_hosted", head = %self.name, %message, kind = ?record.notify_type.as_deref(), "hosted Pi head notice");
                 }
             }
             (
@@ -461,9 +479,9 @@ impl PiRpc {
                 tracing::warn!(
                     target: "pi_hosted",
                     head = %self.name,
-                    extension = ?record["extensionPath"].as_str(),
-                    event = ?record["event"].as_str(),
-                    error = ?record["error"].as_str(),
+                    extension = ?record.extension_path.as_deref(),
+                    event = ?record.event.as_deref(),
+                    error = ?record.error.as_deref(),
                     "hosted Pi head extension error"
                 );
             }
@@ -476,13 +494,13 @@ impl PiRpc {
     /// Pi stored for one it cleared, and an answer still settles its call, as
     /// [`RpcError::Unreadable`] unless Pi refused the command, rather than leaving it to
     /// time out.
-    fn long_record(&self, record: &LongRecord) {
+    fn long_record(&self, record: &Head) {
         match record.kind.as_deref() {
             Some("message_end") if matches!(record.role.as_deref(), Some("user" | "custom")) => {
                 self.observed.lock().unwrap().stored += 1;
             }
             Some("response") => {
-                let Some(id) = &record.id else {
+                let Some(id) = record.id.as_ref().and_then(Value::as_str) else {
                     return;
                 };
                 let Some(answer) = self.calls.lock().unwrap().waiting.remove(id) else {
@@ -518,29 +536,47 @@ impl PiRpc {
     }
 }
 
-/// The fields of a record too long to keep in full that the module acts on, read from the
-/// part kept. Pi builds an event with its `type` first and a message with its `role`
-/// before its content, and an answer with its `id`, `success` and `error` before its
-/// `data` (Pi 1.5.0 `modes/rpc/rpc-mode.js` `success`, `error`; `JSON.stringify` keeps
-/// that order), so they are in that part. Reading stops once they are found, so a long
-/// record costs only its first fields.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct LongRecord {
+/// The fields of one of Pi's records that the module acts on. They are read in place,
+/// in whatever order the record holds them, and reading stops once the fields its type
+/// needs are found ([`Head::complete`]), so a record costs only its first fields: Pi
+/// builds an event with its `type` first and a message with its `role` before its
+/// content, and an answer with its `id`, `success` and `error` before its `data` (Pi
+/// 1.5.0 `modes/rpc/rpc-mode.js` `success`, `error`; `JSON.stringify` keeps that order).
+/// That also makes them readable from the part kept of a record too long to keep whole.
+#[derive(Debug, Default, PartialEq)]
+struct Head {
     kind: Option<String>,
-    id: Option<String>,
+    /// As Pi wrote it: an answer's id is matched as text, and a question's is echoed.
+    id: Option<Value>,
     success: Option<bool>,
     error: Option<String>,
+    /// A message's role.
     role: Option<String>,
+    aborted: Option<bool>,
+    /// What an extension asked of Pi's user (`notify`, `confirm`, ...).
+    method: Option<String>,
+    /// A notice's text: an `extension_ui_request`'s `message`.
+    text: Option<String>,
+    notify_type: Option<String>,
+    title: Option<String>,
+    extension_path: Option<String>,
+    event: Option<String>,
 }
 
-impl LongRecord {
-    fn read(head: &[u8]) -> Self {
+impl Head {
+    /// The fields of the record `line`, and whether the read went as far as it needed:
+    /// `false` when the record isn't JSON where it was read. A record cut off at the size
+    /// limit is never whole, so its fields are only as many as were read before the cut.
+    fn read(line: &[u8]) -> (Self, bool) {
         let mut record = Self::default();
-        let mut reader = serde_json::Deserializer::from_slice(head);
-        // The part kept ends inside the record, and the read stops early on purpose, so it
-        // always ends in an error; what it found before that is kept.
-        let _ = serde::Deserializer::deserialize_map(&mut reader, Fields(&mut record));
-        record
+        let mut reader = serde_json::Deserializer::from_slice(line);
+        let read = serde::Deserializer::deserialize_map(&mut reader, Fields(&mut record));
+        // Reading stops on purpose with an error of its own, which serde counts as a
+        // data error; any other means the bytes read aren't JSON.
+        let whole = read
+            .as_ref()
+            .map_or_else(serde_json::Error::is_data, |_| true);
+        (record, whole)
     }
 
     /// Whether every field acted on for a record of its type has been read.
@@ -556,13 +592,16 @@ impl LongRecord {
                         None => false,
                     }
             }
+            Some("agent_settled") => self.aborted.is_some(),
+            // Rare and short: read whole.
+            Some("extension_ui_request" | "extension_error") => false,
             Some(_) => true,
         }
     }
 }
 
-/// Reads a record's own fields into a [`LongRecord`].
-struct Fields<'a>(&'a mut LongRecord);
+/// Reads a record's own fields into a [`Head`].
+struct Fields<'a>(&'a mut Head);
 
 impl<'de> serde::de::Visitor<'de> for Fields<'_> {
     type Value = ();
@@ -578,12 +617,18 @@ impl<'de> serde::de::Visitor<'de> for Fields<'_> {
             let Some(key) = map.next_key::<String>()? else {
                 return Ok(());
             };
-            match key.as_str() {
+            match &*key {
                 "type" => self.0.kind = text(map.next_value()?),
-                "id" => self.0.id = text(map.next_value()?),
+                "id" => self.0.id = Some(map.next_value()?),
                 "error" => self.0.error = text(map.next_value()?),
                 "success" => self.0.success = map.next_value::<Value>()?.as_bool(),
-                "message" => map.next_value_seed(Role(&mut *self.0))?,
+                "aborted" => self.0.aborted = map.next_value::<Value>()?.as_bool(),
+                "method" => self.0.method = text(map.next_value()?),
+                "notifyType" => self.0.notify_type = text(map.next_value()?),
+                "title" => self.0.title = text(map.next_value()?),
+                "extensionPath" => self.0.extension_path = text(map.next_value()?),
+                "event" => self.0.event = text(map.next_value()?),
+                "message" => map.next_value_seed(Message(&mut *self.0))?,
                 _ => {
                     map.next_value::<serde::de::IgnoredAny>()?;
                 }
@@ -593,18 +638,18 @@ impl<'de> serde::de::Visitor<'de> for Fields<'_> {
     }
 }
 
-/// Reads a message's `role` into a [`LongRecord`], and nothing after it.
-struct Role<'a>(&'a mut LongRecord);
+/// Reads a record's `message` into a [`Head`]: a message's `role`, or a notice's text.
+struct Message<'a>(&'a mut Head);
 
-impl<'de> serde::de::DeserializeSeed<'de> for Role<'_> {
+impl<'de> serde::de::DeserializeSeed<'de> for Message<'_> {
     type Value = ();
 
     fn deserialize<D: serde::Deserializer<'de>>(self, reader: D) -> Result<(), D::Error> {
-        reader.deserialize_map(self)
+        reader.deserialize_any(self)
     }
 }
 
-impl<'de> serde::de::Visitor<'de> for Role<'_> {
+impl<'de> serde::de::Visitor<'de> for Message<'_> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -616,10 +661,44 @@ impl<'de> serde::de::Visitor<'de> for Role<'_> {
         while let Some(key) = map.next_key::<String>()? {
             if key == "role" {
                 self.0.role = map.next_value::<Value>()?.as_str().map(str::to_owned);
-                return Err(A::Error::custom("read no further"));
+                // The rest of the message is its content, which nothing here reads.
+                if self.0.complete() {
+                    return Err(A::Error::custom("read no further"));
+                }
+                continue;
             }
             map.next_value::<serde::de::IgnoredAny>()?;
         }
+        Ok(())
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<(), E> {
+        self.0.text = Some(text.to_owned());
+        Ok(())
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
+        while items.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
         Ok(())
     }
 }
@@ -633,19 +712,22 @@ async fn read(rpc: std::sync::Weak<PiRpc>, stdout: impl AsyncRead + Unpin) {
         let Some(rpc) = rpc.upgrade() else {
             return;
         };
+        let (head, whole) = Head::read(&line);
         if !fits {
-            rpc.long_record(&LongRecord::read(&line));
+            rpc.long_record(&head);
             continue;
         }
-        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+        if !whole {
             continue;
-        };
-        rpc.record(&record);
+        }
+        rpc.record(&head, &line);
         #[cfg(test)]
         {
             let tap = rpc.tap.lock().unwrap().clone();
             if let Some(tap) = tap {
-                let _ = tap.send(record);
+                if let Ok(record) = serde_json::from_slice::<Value>(&line) {
+                    let _ = tap.send(record);
+                }
             }
         }
     }

@@ -446,3 +446,139 @@ async fn a_stop_completes_when_pis_answer_to_the_clear_is_too_long_to_read() {
     assert_eq!(pi.kinds(), ["clear_queue", "abort"]);
     assert_eq!(pi.rpc.busy(), Some(false));
 }
+
+/// Pi writes a record for every streamed delta and repeats a reply in several more, so the
+/// pipe reads each record's own fields only, in whatever order the record holds them,
+/// and parses only an answer whole: the stored messages are counted, an aborted turn is
+/// seen and an answer settles its call, with one record parsed whole.
+#[tokio::test]
+async fn only_an_answer_is_parsed_whole_and_fields_are_read_in_any_order() {
+    let (module, pi) = tokio::io::duplex(1 << 20);
+    let (stdout, stdin) = tokio::io::split(module);
+    let rpc = PiRpc::spawn("test", stdout, stdin);
+    let (mut pi_in, mut pi_out) = tokio::io::split(pi);
+    let asking = tokio::spawn({
+        let rpc = rpc.clone();
+        async move { rpc.get_state().await }
+    });
+    let mut command = Vec::new();
+    while !command.ends_with(b"\n") {
+        let mut chunk = [0u8; 256];
+        let read = pi_in.read(&mut chunk).await.unwrap();
+        command.extend_from_slice(&chunk[..read]);
+    }
+    let id = serde_json::from_slice::<Value>(&command).unwrap()["id"].clone();
+    let mut records = vec![r#"{"type":"agent_start"}"#.to_owned()];
+    for n in 0..50 {
+        records.push(format!(
+            r#"{{"type":"message_update","message":{{"role":"assistant","content":[]}},"assistantMessageEvent":{{"type":"text_delta","delta":"{n}"}}}}"#
+        ));
+    }
+    records.extend([
+        // The type after the message, and the role after the content.
+        r#"{"message":{"content":"late","role":"user"},"type":"message_end"}"#.to_owned(),
+        r#"{"type":"message_end","message":{"role":"custom","customType":"cortexkit:note"}}"#
+            .to_owned(),
+        r#"{"type":"message_end","message":{"role":"assistant","content":[]}}"#.to_owned(),
+        r#"{"type":"turn_end","message":{"role":"user","content":"not stored here"}}"#
+            .to_owned(),
+        r#"{"type":"extension_ui_request","id":"n1","method":"notify","message":"hello","notifyType":"info"}"#
+            .to_owned(),
+        r#"{"aborted":true,"type":"agent_settled"}"#.to_owned(),
+        format!(
+            r#"{{"data":{{"isStreaming":false,"thinkingLevel":"low"}},"success":true,"command":"get_state","type":"response","id":{id}}}"#
+        ),
+    ]);
+    pi_out
+        .write_all(format!("{}\n", records.join("\n")).as_bytes())
+        .await
+        .unwrap();
+    let answer = asking.await.unwrap().unwrap();
+    assert_eq!(
+        answer,
+        json!({"isStreaming": false, "thinkingLevel": "low"})
+    );
+    assert_eq!(
+        rpc.stored(),
+        2,
+        "the user and extension messages are counted"
+    );
+    assert_eq!(rpc.aborts(), 1);
+    assert_eq!(rpc.busy(), Some(false));
+    assert_eq!(
+        rpc.parsed_whole.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "records other than the answer were parsed whole"
+    );
+}
+
+/// What reading Pi's stdout costs the module, for a reply streamed in 1,000 and in 150,000
+/// deltas. Pi writes each delta as a `message_update` record of a few hundred bytes, and
+/// repeats the whole reply in `message_end`, `turn_end` and `agent_end` (the reply here is
+/// 156 KB, as a long one is). Each stream also holds the user message that started the
+/// turn and the answer to a `get_state`, so the reader still counts and answers what it
+/// acts on. Prints the read's time, the stream's bytes and the time per record. Run in
+/// release mode with `--nocapture`; `THALAMUS_COST_SIZES` (comma-separated) measures only
+/// those sizes.
+#[tokio::test]
+#[ignore = "a measurement: run in release mode with --nocapture"]
+async fn stdout_read_cost_at_1k_and_150k_records() {
+    let sizes: Vec<usize> = std::env::var("THALAMUS_COST_SIZES")
+        .map(|sizes| {
+            sizes
+                .split(',')
+                .map(|s| s.trim().parse().unwrap())
+                .collect()
+        })
+        .unwrap_or_else(|_| vec![1_000, 150_000]);
+    let reply_text = "word ".repeat(156_000 / 5);
+    let reply = json!({"role": "assistant", "content": [{"type": "text", "text": reply_text}],
+        "api": "anthropic-messages", "provider": "anthropic", "model": "claude",
+        "usage": {"input": 10, "output": 2000, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2010},
+        "stopReason": "stop", "timestamp": 1_762_000_000_000u64});
+    for size in sizes {
+        let mut lines = vec![
+            json!({"type": "agent_start"}),
+            json!({"type": "message_start", "message": {"role": "user", "content": "go"}}),
+            json!({"type": "message_end", "message": {"role": "user", "content": "go"}}),
+            json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+        ];
+        for n in 0..size {
+            lines.push(json!({"type": "message_update",
+                "message": {"role": "assistant", "content": [], "api": "anthropic-messages",
+                    "provider": "anthropic", "model": "claude", "stopReason": "stop",
+                    "timestamp": 1_762_000_000_000u64},
+                "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0,
+                    "delta": format!("delta {n:>32} ")}}));
+        }
+        lines.push(json!({"type": "message_end", "message": reply}));
+        lines.push(json!({"type": "turn_end", "message": reply, "toolResults": []}));
+        lines.push(json!({"type": "agent_end", "messages": [reply]}));
+        lines.push(json!({"type": "agent_settled", "aborted": false}));
+        lines.push(
+            json!({"id": "thalamus-1", "type": "response", "command": "get_state",
+            "success": true, "data": {"isStreaming": false, "thinkingLevel": "medium",
+                "model": {"provider": "anthropic", "id": "claude"}}}),
+        );
+        let records = lines.len();
+        let stream: Vec<u8> = lines
+            .iter()
+            .flat_map(|line| {
+                let mut text = pi_order(line).into_bytes();
+                text.push(b'\n');
+                text
+            })
+            .collect();
+        drop(lines);
+        let rpc = PiRpc::spawn("cost", tokio::io::empty(), tokio::io::sink());
+        let started = std::time::Instant::now();
+        read(Arc::downgrade(&rpc), &stream[..]).await;
+        let elapsed = started.elapsed();
+        assert_eq!(rpc.stored(), 1, "the user message is counted");
+        eprintln!(
+            "stdout read cost: deltas={size} records={records} bytes={} | {elapsed:?} | {:?} per record",
+            stream.len(),
+            elapsed / records as u32
+        );
+    }
+}

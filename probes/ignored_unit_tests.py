@@ -333,6 +333,12 @@ LOCAL_BENCHMARKS = {
     # How long the media backfill's scan of OpenCode 2's own database takes, page by page,
     # over one session of 160,000 messages in OpenCode 2.2.3's shape, with --nocapture.
     "thalamus-harness-module opencode2::stored_media::tests::scan_cost_on_a_160000_message_session",
+    # What reading a Pi head's journal costs at 1,000 and 150,000 entries, read by read:
+    # time and bytes read, in release mode with --nocapture.
+    "thalamus-harness-pi content::tests::journal_read_cost_at_1k_and_150k_entries",
+    # What reading a Pi head's stdout costs for a reply streamed as 1,000 and 150,000
+    # text-update records, in release mode with --nocapture.
+    "thalamus-harness-module pi_hosted::rpc::tests::stdout_read_cost_at_1k_and_150k_records",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
