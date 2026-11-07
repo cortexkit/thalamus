@@ -38,6 +38,7 @@ mod output_refs;
 pub mod plan;
 pub(crate) mod plan_notes;
 pub(crate) mod read;
+mod record_patch;
 mod recovery;
 pub(crate) mod request_rides;
 mod retention;

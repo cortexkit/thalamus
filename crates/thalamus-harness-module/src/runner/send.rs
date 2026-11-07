@@ -1,5 +1,6 @@
 //! `session.send` (admission and the three delivery modes), `session.adopt`,
 //! `session.retract` and `run.cancel`.
+use super::record_patch::RecordPatch;
 use super::*;
 use crate::management::{Bootstrap, OpenModel, SessionScope};
 use cortexkit_role_llm_runner::{
@@ -603,6 +604,36 @@ impl Runner {
         if record.is_none() {
             self.host_for_harness(binding.harness())?;
         }
+        // Then the key, before the send is checked against the plan: a retry repeats a
+        // send already accepted, and is answered from that send's record even when the
+        // plan changed since (a template it was rendered from was removed, say). The same
+        // key and payload answer the existing state; another payload under it is refused,
+        // naming the member that differs. The namespace includes the attested sender, not
+        // just the caller's key.
+        let caller = delivery::sender(binding)?;
+        let send_id = json!([caller, wire_send_id]).to_string();
+        let existing = self.existing_send(binding, record.as_ref(), &wire_send_id)?;
+        if let Some(existing) = existing {
+            if let Some(field) = reused_field(&existing.fields, &fields) {
+                return Err(Refusal::new(
+                    errors::SEND_ID_REUSE,
+                    "send_id was used for a different send",
+                    Some(json!({ "field": field })),
+                ));
+            }
+            Self::check_retracted(&existing)?;
+            if record.is_none() {
+                return Err(Refusal::transient("session record missing"));
+            }
+            if record
+                .as_ref()
+                .is_some_and(|session| session.parked || session.parked_recovery)
+            {
+                self.awaken_guarded(&session_ref, &mut _guard).await?;
+            }
+            self.observe_locked(&session_ref, &mut _guard).await;
+            return self.recorded_reply(&session_ref, &existing.send_id);
+        }
         let mut prepared =
             delivery::prepare(binding, record.as_ref(), &request, self.mode, || {
                 numbering.clone()
@@ -619,27 +650,6 @@ impl Runner {
         let (prompt, delivery, ordered) = prepared;
         super::directives::requested(&object)?;
         client_message_id(&object)?;
-        // The namespace includes the attested sender, not just the caller's key.
-        let caller = delivery::sender(binding)?;
-        let send_id = json!([caller, wire_send_id]).to_string();
-        // Then the key: the same key and payload answer the existing state; another
-        // payload under it is refused, naming the member that differs.
-        let existing = self.existing_send(binding, record.as_ref(), &wire_send_id)?;
-        if let Some(existing) = existing {
-            if let Some(field) = reused_field(&existing.fields, &fields) {
-                return Err(Refusal::new(
-                    errors::SEND_ID_REUSE,
-                    "send_id was used for a different send",
-                    Some(json!({ "field": field })),
-                ));
-            }
-            Self::check_retracted(&existing)?;
-            if record.is_none() {
-                return Err(Refusal::transient("session record missing"));
-            }
-            self.observe_locked(&session_ref, &mut _guard).await;
-            return self.recorded_reply(&session_ref, &existing.send_id);
-        }
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| object.contains_key(**f)) {
             return Err(Refusal::invalid(*name));
         }
@@ -1287,7 +1297,7 @@ impl Runner {
             send_id,
             delivery,
             fields,
-            true,
+            None,
             ordered,
             super::directives::requested(&object)?,
             client_message_id(&object)?,
@@ -1357,6 +1367,10 @@ impl Runner {
                 .session(session_ref)?
                 .ok_or_else(|| Refusal::transient("session vanished while applying a change"))?;
         }
+        // The record as this send read it. The send waits on its host below without the
+        // session's lock, so it writes back only the members it changes from here on
+        // ([`RecordPatch`]), never this copy whole.
+        let read = Box::new(session.clone());
         // A send never runs under settings other than the ones it named: anything it
         // names must be what the session froze. On a harness with head selection, a send's
         // model is instead the model of the run it starts (checked below).
@@ -1446,7 +1460,7 @@ impl Runner {
             send_id,
             delivery,
             fields,
-            false,
+            Some(read),
             ordered,
             super::directives::requested(&object)?,
             client_message_id(&object)?,
@@ -1477,7 +1491,7 @@ impl Runner {
         send_id: String,
         delivery: String,
         fields: BTreeMap<String, String>,
-        first: bool,
+        read: Option<Box<SessionRecord>>,
         ordered: Option<delivery::OrderedSend>,
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
         client_message_id: Option<String>,
@@ -1489,6 +1503,9 @@ impl Runner {
         marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<Value, Refusal> {
+        // `read` is the record a later send read before waiting on the host; the first
+        // send of a session makes its record, so it has none.
+        let first = read.is_none();
         if first && interactive.is_none() {
             return Err(super::user_commands::missing_policy());
         }
@@ -1499,34 +1516,31 @@ impl Runner {
         }
         // The host can finish between owner requests. Refresh its receipts and terminal
         // rows before a legacy steer chooses whether to join or start another run.
-        if !first {
-            let retention = session.retention;
-            // The send may have just learned the session's agent, a newer scope epoch, or a
-            // model the host switched to on its own (see `follow`).
-            let selection = session.head_selection.clone();
-            let agent = session.launch.agent.take();
-            let scope = session.launch.scope.clone();
-            if delivery == "steer" && ordered.is_none() {
-                Box::pin(self.refresh_ended_turn(session_ref, guard)).await?;
+        // `base` is then the record as stored, which this send's own changes are written
+        // onto: anything another operation committed while the send waited on the host
+        // (a plan change's model selection, say) stays.
+        let base = match read {
+            None => None,
+            Some(read) => {
+                // What the send changed on its copy so far (see `follow`): the agent and
+                // the newer scope version (`launch.agent`, `launch.scope`) that the daemon's
+                // stamp on the send's route named; a model the host switched to on its own;
+                // the send's retention.
+                let changes = RecordPatch::between(&read, &session);
+                if delivery == "steer" && ordered.is_none() {
+                    Box::pin(self.refresh_ended_turn(session_ref, guard)).await?;
+                }
+                self.observe_locked(session_ref, guard).await;
+                let base = Box::new(
+                    self.session(session_ref)?
+                        .ok_or_else(|| Refusal::transient("session record missing"))?,
+                );
+                session = (*base).clone();
+                changes.apply(&mut session);
+                session.last_activity = self.now();
+                Some(base)
             }
-            self.observe_locked(session_ref, guard).await;
-            session = self
-                .session(session_ref)?
-                .ok_or_else(|| Refusal::transient("session record missing"))?;
-            session.retention = retention;
-            session.head_selection = selection;
-            session.launch.agent = session.launch.agent.take().or(agent);
-            if scope.as_ref().is_some_and(|scope| {
-                session.launch.scope.as_ref().is_some_and(|stored| {
-                    stored.owner == scope.owner
-                        && stored.scope_ref == scope.scope_ref
-                        && scope.epoch > stored.epoch
-                })
-            }) {
-                session.launch.scope = scope;
-            }
-            session.last_activity = self.now();
-        }
+        };
         // A required plan change whose host restart failed at this boundary: nothing runs
         // on the old definitions, so this send's run ends `error` with
         // `host_relaunch_failed`, and the change stays pending for the next boundary.
@@ -1714,11 +1728,20 @@ impl Runner {
         let joins = joins && !blocked;
         let interrupting = interrupting && !blocked;
         let now = self.now();
-        self.store.write(session_ref, |tx| {
-            tx.put_session(&session, now)?;
+        // The send, its run and its events, written in the same transaction as the session.
+        let record_send = |tx: &mut super::store::Tx<'_>,
+                           session: &SessionRecord|
+         -> rusqlite::Result<()> {
             if first {
-                if let Some(interactive) = interactive { tx.reset_user_commands(interactive)?; }
-                if let Some(catalog) = &reference_slots { tx.put_output_ref_catalog(session.plan_identity.as_deref().unwrap_or_default(), catalog)?; }
+                if let Some(interactive) = interactive {
+                    tx.reset_user_commands(interactive)?;
+                }
+                if let Some(catalog) = &reference_slots {
+                    tx.put_output_ref_catalog(
+                        session.plan_identity.as_deref().unwrap_or_default(),
+                        catalog,
+                    )?;
+                }
                 tx.event(json!({"event": "admitted", "lineage_id": session.lineage}));
             }
             if let Some(order) = &send.ordered {
@@ -1726,12 +1749,24 @@ impl Runner {
                 // through their own index.
                 let previous: Vec<SendRecord> = tx.live_sends()?;
                 for mut old in previous {
-                    if old.lineage == session.lineage && old.state == SendState::Accepted && old.delivery.is_empty()
-                        && old.ordered.as_ref().is_some_and(|o| cortexkit_role_llm_runner::delivery_order::replaces(
-                            &order.sender, order.dedupe_key.as_deref(), &o.sender, o.dedupe_key.as_deref(), false)) {
+                    if old.lineage == session.lineage
+                        && old.state == SendState::Accepted
+                        && old.delivery.is_empty()
+                        && old.ordered.as_ref().is_some_and(|o| {
+                            cortexkit_role_llm_runner::delivery_order::replaces(
+                                &order.sender,
+                                order.dedupe_key.as_deref(),
+                                &o.sender,
+                                o.dedupe_key.as_deref(),
+                                false,
+                            )
+                        })
+                    {
                         // A staged send may already be in a rendered request. The
                         // shim's atomic swap acknowledgement decides which one wins.
-                        if old.ordered.as_ref().is_some_and(|o| o.offered) { continue; }
+                        if old.ordered.as_ref().is_some_and(|o| o.offered) {
+                            continue;
+                        }
                         old.state = SendState::Superseded;
                         old.prompt = None;
                         tx.put_send(&old.send_id, &old)?;
@@ -1823,7 +1858,23 @@ impl Runner {
                 tx.put_run(&current.run_id, &current)?;
             }
             Ok(())
-        })?;
+        };
+        match &base {
+            None => self.store.write(session_ref, |tx| {
+                tx.put_session(&session, now)?;
+                record_send(tx, &session)
+            })?,
+            Some(base) => {
+                session = self
+                    .write_patch(
+                        session_ref,
+                        &RecordPatch::between(base, &session),
+                        record_send,
+                    )?
+                    .ok_or_else(|| Refusal::transient("session record missing"))?
+                    .0;
+            }
+        }
         self.publish_billing(None)?;
         // The conformance kit's Admitted and SendRecorded crash points both fire here:
         // after the transaction above has durably written the session, this send and its
