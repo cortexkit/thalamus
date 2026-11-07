@@ -2181,7 +2181,7 @@ mod tests {
                 .insert(format!("ses_live_{n}"), queue.clone());
         }
         // No server answers here; with no kept transcript the driver reads no log.
-        let client = Client::new(thalamus_harness_opencode::runner::ServerEndpoint {
+        let client = Client::new(thalamus_harness_opencode::http::ServerEndpoint {
             base_url: "http://127.0.0.1:9/".into(),
             password: "unused".into(),
         })
@@ -2216,7 +2216,7 @@ mod tests {
                 });
             }
         });
-        Client::new(thalamus_harness_opencode::runner::ServerEndpoint {
+        Client::new(thalamus_harness_opencode::http::ServerEndpoint {
             base_url: format!("http://127.0.0.1:{port}/"),
             password: "unused".into(),
         })

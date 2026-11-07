@@ -112,6 +112,41 @@ impl Http {
     ) -> Result<Option<Value>, ClientError> {
         self.json_mode("GET", path, None, budget, cap).await
     }
+    /// The response body exactly as the server sent it, for readers that must pass its
+    /// rows on without re-encoding them (re-encoding would reorder an object's keys).
+    /// `None` when the server answers 404; a reply over `cap` bytes is refused as
+    /// [`ClientError::TooLarge`].
+    pub(crate) async fn raw_json(
+        &self,
+        path: &str,
+        budget: Duration,
+        cap: usize,
+    ) -> Result<Option<Bytes>, ClientError> {
+        tokio::time::timeout(budget, async {
+            let response = self.request("GET", path, None).await?;
+            if response.status() == 404 {
+                return Ok(None);
+            }
+            if !response.status().is_success() || !json_content_type(&response) {
+                return Err(ClientError::InvalidResponse);
+            }
+            Ok(Some(
+                Limited::new(response.into_body(), cap)
+                    .collect()
+                    .await
+                    .map_err(|error| {
+                        if error.is::<http_body_util::LengthLimitError>() {
+                            ClientError::TooLarge
+                        } else {
+                            ClientError::Transport
+                        }
+                    })?
+                    .to_bytes(),
+            ))
+        })
+        .await
+        .map_err(|_| ClientError::Transport)?
+    }
     async fn json_mode(
         &self,
         method: &str,

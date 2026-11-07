@@ -189,18 +189,18 @@ impl Client {
         &self,
         session: &str,
         mid: &str,
-    ) -> Result<Option<String>, RunnerError> {
+    ) -> Result<Option<String>, ClientError> {
         #[derive(serde::Deserialize)]
         struct Reply<'a> {
             #[serde(borrow)]
             data: &'a serde_json::value::RawValue,
         }
         let path = format!("/api/session/{}/message/{}", segment(session), segment(mid));
-        let Some(bytes) = self.http.raw_json(&path, BUDGET).await? else {
+        let Some(bytes) = self.http.raw_json(&path, BUDGET, MESSAGE_BYTES).await? else {
             return Ok(None);
         };
         let reply: Reply<'_> =
-            serde_json::from_slice(&bytes).map_err(|_| RunnerError::InvalidResponse)?;
+            serde_json::from_slice(&bytes).map_err(|_| ClientError::InvalidResponse)?;
         Ok(Some(reply.data.get().to_owned()))
     }
 
@@ -319,7 +319,7 @@ impl Client {
     /// was read through. A read that doesn't reach the marker within the budget, or whose
     /// events outgrow a page of messages, fails, so a caller never takes a partial log
     /// for the whole of it.
-    pub async fn session_log(&self, session: &str, after: u64) -> Result<SessionLog, RunnerError> {
+    pub async fn session_log(&self, session: &str, after: u64) -> Result<SessionLog, ClientError> {
         use http_body_util::BodyExt;
         let path = format!(
             "/api/experimental/session/{}/log?after={after}&follow=false",
@@ -335,15 +335,15 @@ impl Client {
             loop {
                 let frame = match body.frame().await {
                     Some(Ok(frame)) => frame,
-                    Some(Err(_)) => return Err(RunnerError::Transport),
-                    None => return Err(RunnerError::InvalidResponse),
+                    Some(Err(_)) => return Err(ClientError::Transport),
+                    None => return Err(ClientError::InvalidResponse),
                 };
                 let Some(bytes) = frame.data_ref() else {
                     continue;
                 };
                 read += bytes.len();
                 if read > PAGE_BYTES {
-                    return Err(RunnerError::TooLarge);
+                    return Err(ClientError::TooLarge);
                 }
                 pending.extend_from_slice(bytes);
                 let mut start = 0;
@@ -355,7 +355,7 @@ impl Client {
                         continue;
                     };
                     let item: Value =
-                        serde_json::from_slice(data).map_err(|_| RunnerError::InvalidResponse)?;
+                        serde_json::from_slice(data).map_err(|_| ClientError::InvalidResponse)?;
                     if item["type"] == "log.synced" {
                         return Ok(SessionLog {
                             events,
@@ -369,6 +369,6 @@ impl Client {
             }
         })
         .await
-        .map_err(|_| RunnerError::Transport)?
+        .map_err(|_| ClientError::Transport)?
     }
 }

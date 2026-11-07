@@ -3704,7 +3704,7 @@ async fn real_opencode2_a_step_with_nothing_new_asks_the_server_nothing() {
         async move { endpoint.exchange(endpoint.token(), SURFACE, body).await }
     };
     let before = asked();
-    let (status, answer) = step(newest).await;
+    let (status, answer) = step(newest.clone()).await;
     assert_eq!(status, hyper::StatusCode::OK, "{answer}");
     assert_eq!(answer["managed"], true, "{answer}");
     assert!(answer.get("refused").is_none(), "{answer}");
@@ -8146,7 +8146,7 @@ async fn a_step_needs_a_pass_unless_its_newest_message_is_stored_and_no_rewrite_
         .await
         .unwrap();
     assert!(reply["run_id"].is_string(), "{reply}");
-    f.host.answer(&f.host.only(), "the answer", None);
+    f.host.answer(&f.host.only(), "the answer");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let newest = loop {
         if let Some(newest) = f.runner.newest_stored_mid(&key).unwrap() {
