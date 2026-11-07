@@ -106,6 +106,30 @@ pub(crate) mod test_folder {
             })
             .clone()
     }
+
+    /// The files of `session`'s exports in the shared folder, staged or published: an
+    /// export's name holds its session id between dashes.
+    pub(crate) fn written(session: &str) -> Vec<String> {
+        let marker = format!("-{session}-");
+        std::fs::read_dir(shared())
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .filter(|name| name.contains(&marker))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The highest `§N§` number prefixed to a part in `text`, a model request as the
+    /// model received it: a number the model was shown.
+    pub(crate) fn highest_prefixed(text: &str) -> Option<u64> {
+        text.split('\u{a7}')
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter_map(|pair| pair[1].parse::<u64>().ok())
+            .max()
+    }
 }
 
 /// A file staged in the import folder under a temporary name: owner-only, created new
@@ -661,3 +685,51 @@ fn export_refusal(error: ExportError) -> Refusal {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_opencode2_real;
+
+/// Record a real export into `THALAMUS_RECORD_DIR` (a folder relative to the repository
+/// root), under `host/`: the export as `export.<extension>`, its side file as
+/// `export.sends.json` and the answer as `reply.json`. Each folder of `scratch` is
+/// written as `/scratch`, so no test machine's paths are kept; the answer's `path` names
+/// the file as Broca's import folder would hold it, and its digest (and a journal copy's
+/// size) are taken again over the bytes recorded, so the sample checks as a real one.
+/// Nothing is recorded when the variable is unset.
+#[cfg(test)]
+pub(crate) fn record_sample(host: &str, reply: &Value, scratch: &[&Path]) {
+    let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") else {
+        return;
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(dir)
+        .join(host);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = PathBuf::from(reply["path"].as_str().unwrap());
+    let extension = path.extension().unwrap().to_str().unwrap().to_owned();
+    let stem = path.file_stem().unwrap().to_str().unwrap();
+    let side = path.with_file_name(format!("{stem}.sends.json"));
+    let scrub = |file: &Path| -> Vec<u8> {
+        let mut text = String::from_utf8(std::fs::read(file).unwrap()).unwrap();
+        for folder in scratch {
+            text = text.replace(folder.to_str().unwrap(), "/scratch");
+        }
+        text.into_bytes()
+    };
+    let export = scrub(&path);
+    std::fs::write(dir.join(format!("export.{extension}")), &export).unwrap();
+    std::fs::write(dir.join("export.sends.json"), scrub(&side)).unwrap();
+    let mut reply = reply.clone();
+    reply["path"] = json!(format!(
+        "/data/cortexkit/broca/import-sources/export.{extension}"
+    ));
+    reply["sha256"] = json!(hex(&Sha256::digest(&export)));
+    if reply.get("bytes").is_some() {
+        reply["bytes"] = json!(export.len());
+    }
+    std::fs::write(
+        dir.join("reply.json"),
+        serde_json::to_string_pretty(&reply).unwrap() + "\n",
+    )
+    .unwrap();
+}

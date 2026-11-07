@@ -3,6 +3,8 @@ use crate::runner::plan::{HeadPlan, HeadPlanSource};
 use crate::runner::test_fakes as fakes;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+mod export;
+
 struct Source {
     calls: AtomicUsize,
     compaction: AtomicBool,

@@ -70,6 +70,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_renders_its_compaction_view_and_writes_a_marker",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_sends_a_reminder_with_the_next_tool_result",
+    # The same Pi: a head held and idle is exported for its move to Broca, as a copy of
+    # its journal to the last complete line beside a side file of its sends; a waiting
+    # send or a running turn refuses the export with nothing written.
+    "thalamus-harness-module pi_head::open::tests::export::real_pi_head_exports_for_broca",
     # The same Pi: each tool call is served with its key and the times Pi stored its reply
     # and its result, and a ride is a notice on the result entry that carried it.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_serves_call_keys_times_and_ride_notices",
@@ -155,6 +159,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_survives_a_module_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_honours_run_limits",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_send_rides_the_next_tool_result",
+    # The same server: a head held and idle is exported for its move to Broca, as the
+    # server's own export beside a side file of its sends; a waiting send or a running
+    # turn refuses the export with nothing written.
+    "thalamus-harness-module runner::export::tests_opencode2_real::real_opencode2_head_exports_for_broca",
     # The same server: a send listing tool_result before steer and idle_start, accepted
     # while a plan call is held, rides that call's result instead of being steered in,
     # and a run lists its tool calls from its stored replies.

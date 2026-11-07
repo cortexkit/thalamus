@@ -2,6 +2,7 @@
 //! the tag floor and the refusals, on the runner's OpenCode 2 stand-in host.
 use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use test_folder::written;
 
 /// A send record as the runner stores one, from its JSON members.
 fn send_record(members: Value) -> SendRecord {
@@ -235,19 +236,6 @@ fn bound(session: &str) -> Binding {
     let mut binding = owner();
     binding.identity = BindIdentity::new(crate::opencode2::HARNESS, session);
     binding
-}
-
-/// The files of `session`'s exports in the import folder, staged or published.
-fn written(session: &str) -> Vec<String> {
-    let marker = format!("-{session}-");
-    std::fs::read_dir(test_folder::shared())
-        .map(|entries| {
-            entries
-                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-                .filter(|name| name.contains(&marker))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 async fn export(f: &Fixture, binding: &Binding) -> Result<Value, Refusal> {
