@@ -303,6 +303,24 @@ pub(super) fn validate_senders(
     order::plan_senders(plan).map_err(Refusal::invalid)
 }
 
+/// [`person_steer`] for a send that follows up on `session`, answering the host session
+/// whose waiting calls the send hands back, if it does. The record is taken and given back
+/// by value so that the async send path calling this never borrows it: an async function
+/// keeps a local it once borrowed in its state across every later `.await`, even after
+/// the local is moved, and a session record is large. Borrowed there, it grew the send's
+/// state enough to overflow a debug build's 2 MiB stack on a real Pi test.
+pub(super) fn hand_back_target(
+    binding: &Binding,
+    session: SessionRecord,
+    object: &Map<String, Value>,
+    groups: &[&str],
+) -> (SessionRecord, Option<String>) {
+    let target = person_steer(binding, &session.senders, object, groups)
+        .then(|| session.host.as_ref().map(|host| host.id.0.clone()))
+        .flatten();
+    (session, target)
+}
+
 /// Whether the send in `object`, from the caller `binding` attests, is the person's own
 /// steer (llm-runner `call_yield`): the runner declares `call_yield` (`groups`), the
 /// sender is one the session's plan (`senders`) marks `person`, the send carries neither

@@ -747,14 +747,12 @@ impl Runner {
                 // (`call_yield`). That goes out only once the send is stored, on a task of
                 // its own: the reply never waits on a provider, and no provider is called
                 // under the session's lock.
-                let hand_back = delivery::person_steer(
+                let (session, hand_back) = delivery::hand_back_target(
                     binding,
-                    &session.senders,
+                    session,
                     &object,
                     super::groups_for_harness(self.mode, binding.harness()),
-                )
-                .then(|| session.host.as_ref().map(|host| host.id.0.clone()))
-                .flatten();
+                );
                 let reply = self
                     .follow(
                         binding,
