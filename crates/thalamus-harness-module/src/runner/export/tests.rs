@@ -363,6 +363,61 @@ async fn a_send_waiting_for_its_boundary_refuses_the_export_unheld() {
     assert!(written("export-unheld").is_empty());
 }
 
+/// A run whose prompt the host already has is running there, even before a step has
+/// confirmed its landing (Pi confirms it only once the turn's entries are written): it
+/// refuses the export busy. A run whose prompt still waits in the ledger is on its way to
+/// the session: not held.
+#[tokio::test]
+async fn a_pending_run_is_busy_once_its_prompt_is_with_the_host() {
+    let f = fixture();
+    let binding = bound("export-pending");
+    let key = binding.session_ref().unwrap();
+    let reply = f
+        .call(
+            &binding,
+            "session.send",
+            super::super::tests::send("hello", "first"),
+        )
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "hi");
+    f.observe(&key).await;
+    let run_id = reply["run_id"].as_str().unwrap().to_owned();
+    // The run as it stands before its landing is confirmed; its prompt is with the host.
+    let rewind = |delivery_id: Option<&str>| {
+        f.runner
+            .store
+            .write(&key, |tx| {
+                let mut run: RunRecord = tx.run(&run_id)?.unwrap();
+                run.state = "pending".into();
+                tx.put_run(&run_id, &run)?;
+                if let Some(delivery_id) = delivery_id {
+                    let mut send: SendRecord = tx.send(&run.send_id)?.unwrap();
+                    send.delivery_id = delivery_id.into();
+                    tx.put_send(&run.send_id, &send)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    rewind(None);
+    let refusal = export(&f, &binding).await.unwrap_err();
+    assert_eq!(
+        (refusal.code.as_str(), condition(&refusal)),
+        (SESSION_BUSY, "run_active"),
+        "{refusal:?}"
+    );
+    // Its send names a delivery the ledger never handed over.
+    rewind(Some("llmr:never-handed"));
+    let refusal = export(&f, &binding).await.unwrap_err();
+    assert_eq!(
+        (refusal.code.as_str(), condition(&refusal)),
+        (SESSION_NOT_HELD, "run_pending"),
+        "{refusal:?}"
+    );
+    assert!(written("export-pending").is_empty());
+}
+
 /// A held, idle session reaches its host, and a host that can't export refuses
 /// `unsupported`, leaving no staged file behind.
 #[tokio::test]
