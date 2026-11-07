@@ -53,6 +53,25 @@ INSERT INTO harness_runner_media_backfill_totals VALUES (0,0,0,0,0);",
 /// (no space after the colon). The pass reads back only messages carrying it.
 pub(crate) const DATA_URI: &str = "\"uri\":\"data:";
 
+/// The first scan page's naming of the messages whose bodies the runner itself holds
+/// with a tool result's inline media. It reads through the index of held bodies, so it
+/// visits the few entries the runner holds, not every entry the session ever stored.
+pub(crate) const HELD_CANDIDATES: &str =
+    "INSERT OR IGNORE INTO harness_runner_media_backfill_candidate(session_ref, mid)
+     SELECT session_ref, mid FROM harness_runner_entry INDEXED BY harness_runner_entry_held
+     WHERE session_ref=?1 AND raw IS NOT NULL AND instr(raw, ?2) > 0";
+
+/// The entries one message has in each of the session's lines, for
+/// [`Tx::media_backfill_batch`]. No index starts with a message id, so a condition on
+/// the session and the id alone reads every entry the session holds, once for each
+/// message of the batch. This goes through the session's lines instead, each line one
+/// seek of the `(session_ref, lineage, mid)` index.
+pub(crate) const CANDIDATE_ENTRIES: &str =
+    "SELECT e.lineage, e.ordinal, e.entry_digest, e.tag_rendered, e.raw
+     FROM harness_runner_lineage l CROSS JOIN harness_runner_entry e
+     WHERE l.session_ref=?1 AND e.session_ref=l.session_ref AND e.lineage=l.lineage AND e.mid=?2
+     ORDER BY e.lineage, e.ordinal";
+
 pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
     if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
         return Err("runner media backfill schema ahead".into());
@@ -271,12 +290,8 @@ impl Tx<'_> {
             |r| r.get(0),
         )?;
         if first {
-            self.tx.execute(
-                "INSERT OR IGNORE INTO harness_runner_media_backfill_candidate(session_ref, mid)
-                 SELECT session_ref, mid FROM harness_runner_entry
-                 WHERE session_ref=?1 AND raw IS NOT NULL AND instr(raw, ?2) > 0",
-                params![self.session_ref, DATA_URI],
-            )?;
+            self.tx
+                .execute(HELD_CANDIDATES, params![self.session_ref, DATA_URI])?;
         }
         for mid in found {
             self.tx.execute(
@@ -302,10 +317,7 @@ impl Tx<'_> {
             .query_map(params![self.session_ref, limit], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut entries = Vec::new();
-        let mut query = self.tx.prepare(
-            "SELECT lineage, ordinal, entry_digest, tag_rendered, raw FROM harness_runner_entry
-             WHERE session_ref=?1 AND mid=?2 ORDER BY lineage, ordinal",
-        )?;
+        let mut query = self.tx.prepare(CANDIDATE_ENTRIES)?;
         for mid in &mids {
             let rows = query.query_map(params![self.session_ref, mid], |r| {
                 Ok(Candidate {
@@ -487,3 +499,54 @@ impl Tx<'_> {
 #[cfg(test)]
 #[path = "media_backfill_tests.rs"]
 mod tests;
+
+/// The pass's lookups seek indexes; none walks the session's entries.
+#[cfg(test)]
+mod plans {
+    /// Each step of SQLite's plan for `sql`, with its `?` parameters bound to text.
+    fn plan(sql: &str) -> Vec<String> {
+        let f = crate::runner::tests::fixture();
+        f.store
+            .with_read(|conn| {
+                let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let count = statement.parameter_count();
+                let values = vec!["s"; count];
+                let rows =
+                    statement.query_map(rusqlite::params_from_iter(&values), |row| {
+                        row.get::<_, String>(3)
+                    })?;
+                rows.collect()
+            })
+            .unwrap()
+    }
+
+    /// A batch's message is looked up in each of the session's lines through the index
+    /// of entries by line and message id, not by reading every entry of the session.
+    #[test]
+    fn a_candidates_entries_are_sought_line_by_line_by_message_id() {
+        let plan = plan(super::CANDIDATE_ENTRIES);
+        assert!(
+            plan.iter().any(|step| step
+                == "SEARCH e USING INDEX harness_runner_entry_mid (session_ref=? AND lineage=? AND mid=?)"),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN")
+                || step.ends_with("USING PRIMARY KEY (session_ref=?)") && step.contains(" e ")),
+            "{plan:#?}"
+        );
+    }
+
+    /// The first scan page names the held bodies with inline media through the index of
+    /// held entries.
+    #[test]
+    fn held_candidates_are_read_through_the_index_of_held_entries() {
+        let plan = plan(super::HELD_CANDIDATES);
+        assert!(
+            plan.iter().any(|step| step.starts_with(
+                "SEARCH harness_runner_entry USING INDEX harness_runner_entry_held (session_ref=?)"
+            )),
+            "{plan:#?}"
+        );
+    }
+}
