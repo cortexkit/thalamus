@@ -325,10 +325,39 @@ pub struct Step {
     pub live: Option<Value>,
     #[serde(default)]
     pub passed: Vec<String>,
+    /// What hosts know about the model steps that wrote this batch's messages when the
+    /// message bodies can't say it (see [`StepFacts`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_facts: Vec<StepFacts>,
     /// Test-only rendered-window trace, requested only by a crash-hook build.
     #[cfg_attr(not(feature = "runner-crash-hooks"), serde(skip))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_input: Option<Value>,
+}
+/// What a host knows about the model step that wrote message `mid`, reported beside the
+/// message for a host whose message bodies can't carry it. A bare Messages API message,
+/// for example, names neither the model that answered nor the tokens it used. Intake fills
+/// in only what the message's codec couldn't read from the body itself: a provider or
+/// model the body doesn't name, and the usage of a body that reports none. The token
+/// counts mean what the runner contract's `StepUsage` fields mean, and a count the
+/// provider didn't report is absent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct StepFacts {
+    pub mid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AppliedLanding {

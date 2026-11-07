@@ -489,3 +489,45 @@ fn prompts_that_ended_long_ago_are_forgotten() {
     let kept: Vec<&String> = state.prompts.keys().collect();
     assert_eq!(kept, ["running"]);
 }
+
+/// An answer's step facts are its response's, in the runner contract's fields: Anthropic's
+/// uncached input, cache reads and writes, and output with its thinking, from Anthropic.
+/// A response that reported no count at all (Claude Code records the text of an API error
+/// it met as a response of its own, every count zero) leaves its counts unknown.
+#[test]
+fn an_answers_step_facts_are_its_responses_counts() {
+    let response = super::super::journal::Response {
+        model: "claude-haiku-5-5".into(),
+        usage: json!({"input_tokens": 12, "cache_read_input_tokens": 300,
+            "cache_creation_input_tokens": 0, "output_tokens": 9,
+            "output_tokens_details": {"thinking_tokens": 4}}),
+    };
+    assert_eq!(
+        step_facts("m", &response),
+        crate::bridge::shim_v4::StepFacts {
+            mid: "m".into(),
+            provider: "anthropic".into(),
+            model: "claude-haiku-5-5".into(),
+            input_tokens: Some(12),
+            cached_input_tokens: Some(300),
+            cache_write_tokens: Some(0),
+            output_tokens: Some(9),
+            reasoning_tokens: Some(4),
+        }
+    );
+    let made_up = super::super::journal::Response {
+        model: "<synthetic>".into(),
+        usage: json!({"input_tokens": 0, "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0, "output_tokens": 0}),
+    };
+    let facts = step_facts("m", &made_up);
+    assert_eq!(
+        (
+            facts.input_tokens,
+            facts.cached_input_tokens,
+            facts.cache_write_tokens,
+            facts.output_tokens
+        ),
+        (None, None, None, None)
+    );
+}

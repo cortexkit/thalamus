@@ -990,3 +990,170 @@ async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
         "{refused}"
     );
 }
+
+/// The ids of the entries `page` serves, oldest first.
+fn mids(page: &Value) -> Vec<Value> {
+    entries(page)
+        .iter()
+        .map(|entry| entry["mid"].clone())
+        .collect()
+}
+
+/// A turn that ends on the provider's 429 is one Claude Code drops: the next turn's
+/// request starts again from its first message, sending the new prompt and then the
+/// reminder (a `system` message) Claude Code sends with every request. The reminder's id
+/// is its content hash, so it comes back under the id the runner gave it before the turn
+/// was dropped. The history keeps every message of the newest request, in order, after the
+/// dropped turn and after each turn that follows, and the history version rises only for
+/// the dropped turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_keeps_every_turn_after_one_it_dropped() {
+    let rig = Rig::start("real-claude-code-dropped-turn").await;
+    let routed = rig.route_through_gateway().await;
+    let binding = rig.binding("cc-dropped");
+    let (on, as_owner) = (&rig, &binding);
+    let head = move || async move { on.call(as_owner, "session.head", json!({})).await };
+    let history = move || async move {
+        on.call(as_owner, "session.history", json!({"limit": 100}))
+            .await
+    };
+    routed.answer([refusal(429, "rate_limit_error", &[("retry-after", "1")])]);
+    let limited = rig
+        .turn(
+            &binding,
+            json!({"prompt": "turn one", "send_id": "cc-1", "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(limited["state"], "error", "{limited}");
+    let reference = binding.session_ref().unwrap();
+    let Some(super::store::harness_content::ContentLocator::ClaudeCode { file, .. }) = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.content_locator())
+        .unwrap()
+    else {
+        panic!("a Claude Code session names its session file");
+    };
+    let mut version = head().await["history_version"].as_u64().unwrap();
+    let mut held = mids(&history().await);
+    for (at, text) in ["turn two", "turn three", "turn four"]
+        .into_iter()
+        .enumerate()
+    {
+        routed.answer([text_reply(&format!("Answered {text}."))]);
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": text, "send_id": format!("cc-{}", at + 2), "model": model()}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{text}: {status}");
+        // The session file's entries: every message of the newest request, then its answer.
+        let mut journal = crate::claude_code::journal::Journal::new(&file);
+        journal.refresh().unwrap();
+        let journalled: Vec<String> = journal
+            .entries(true)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.mid)
+            .collect();
+        let shown = history().await;
+        let now = mids(&shown);
+        assert_eq!(now, journalled, "{text}: {shown}");
+        let read = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": 1, "limit": 100}),
+            )
+            .await;
+        assert_eq!(mids(&read), now, "{text}: session.read");
+        let wanted: Vec<&str> = journalled.iter().map(String::as_str).collect();
+        let bodies = journal.bodies(&wanted).unwrap();
+        for (position, entry) in entries(&read).iter().enumerate() {
+            assert_eq!(entry["ordinal"], position as u64 + 1, "{text}");
+            assert_eq!(
+                entry["message"], bodies[&journalled[position]],
+                "{text}: entry {position}"
+            );
+        }
+        let shown = shown.to_string();
+        for earlier in ["turn two", "turn three", "turn four"].iter().take(at + 1) {
+            assert!(
+                shown.contains(earlier),
+                "{text}: {earlier} is gone: {shown}"
+            );
+            assert!(
+                shown.contains(&format!("Answered {earlier}.")),
+                "{text}: the answer to {earlier} is gone: {shown}"
+            );
+        }
+        // Claude Code dropped the turn before only when its request didn't begin with
+        // what the history held after that turn.
+        let dropped = !now.starts_with(&held);
+        let after = head().await["history_version"].as_u64().unwrap();
+        if dropped {
+            assert!(
+                after > version,
+                "{text}: the dropped turn raised the version"
+            );
+        } else {
+            assert_eq!(
+                after, version,
+                "{text}: a turn that only extends rewrites nothing"
+            );
+        }
+        assert_eq!(dropped, at == 0, "{text}: only the 429 turn was dropped");
+        version = after;
+        held = now;
+    }
+}
+
+/// A Claude Code answer's body (a bare Messages API message) names neither the model
+/// that wrote it nor what it cost. The host reports each step's model and usage from the
+/// response Claude Code recorded with it, so the session's usage and the run's name the
+/// model and add up the counts the stand-in reported (1,000 input and 50 output tokens,
+/// no cache reads or writes) for each of the turn's two steps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_reports_each_steps_model_and_usage() {
+    let rig = Rig::start("real-claude-code-step-usage").await;
+    let binding = rig.binding("cc-usage");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] call echo please", "send_id": "cc-1",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rig.requests().len(), 2, "two steps");
+    let head = rig.call(&binding, "session.head", json!({})).await;
+    // Both steps' counts, under the one model that wrote them.
+    let counted = [
+        ("steps", 2),
+        ("unreported_steps", 0),
+        ("input_tokens", 2000),
+        ("cached_input_tokens", 0),
+        ("cache_write_tokens", 0),
+        ("output_tokens", 100),
+    ];
+    let usage = &head["usage"];
+    let run = &status["usage"];
+    for (name, totals) in [("session usage", usage), ("run usage", run)] {
+        let models = totals["by_model"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: {totals}"));
+        assert_eq!(models.len(), 1, "{name}: {totals}");
+        assert_eq!(models[0]["provider"], "anthropic", "{name}: {totals}");
+        assert_eq!(models[0]["model"], "claude-haiku-5-5", "{name}: {totals}");
+        for (field, count) in counted {
+            assert_eq!(totals[field], count, "{name}: {field}: {totals}");
+            assert_eq!(
+                models[0][field], count,
+                "{name}: the model's {field}: {totals}"
+            );
+        }
+    }
+}

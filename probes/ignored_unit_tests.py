@@ -252,6 +252,14 @@ LOCAL_HOST_BINARY = {
     # limit reaching routing for the account it chose.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_first_request_goes_out_on_the_account_routing_chose",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class",
+    # The same gateway rig: after a turn that ended on the provider's 429, which Claude Code
+    # drops, the history keeps every message of each later turn's request (one Claude Code
+    # sends again under an id the runner numbered before the drop included), and the
+    # history version rises only for the dropped turn.
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_keeps_every_turn_after_one_it_dropped",
+    # The first rig: each of a turn's steps reports its model and usage, from the response
+    # Claude Code recorded with the step's answer, in session usage and the run's usage.
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_reports_each_steps_model_and_usage",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",

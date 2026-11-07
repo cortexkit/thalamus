@@ -391,6 +391,200 @@ async fn a_rewritten_newest_message_keeps_what_came_before() {
     );
 }
 
+/// A journal line holding `message` under its hash, as Claude Code writes a message no
+/// conversation row holds (`claude_code::journal`).
+fn blob(message: &Value) -> String {
+    let hash = crate::claude_code::journal::message_hash(message);
+    json!({"type": "api-request-blob", "hash": hash, "message": message}).to_string()
+}
+
+/// A journal line for model request `id`: the first `keep` messages of request `base`,
+/// then `tail`.
+fn request(id: &str, base: Option<&str>, keep: usize, tail: &[&Value]) -> String {
+    let tail: Vec<String> = tail
+        .iter()
+        .map(|message| crate::claude_code::journal::message_hash(message))
+        .collect();
+    json!({"type": "api-request", "id": id, "base": base, "keep": keep, "tail": tail}).to_string()
+}
+
+fn says(role: &str, text: &str) -> Value {
+    json!({"role": role, "content": [{"type": "text", "text": text}]})
+}
+
+impl Rig {
+    /// Add `lines` to the session file, as Claude Code appends to it.
+    fn append(&self, lines: &[String]) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.file)
+            .unwrap();
+        for line in lines {
+            writeln!(file, "{line}").unwrap();
+        }
+    }
+
+    async fn history_version(&self) -> u64 {
+        let head = self.call("session.head", json!({})).await;
+        head["history_version"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{head}"))
+    }
+
+    /// The runner's entries match the journal's, in order, numbered from 1 up, and the
+    /// lifetime index gives each message the number its entry has.
+    async fn holds_the_journal(&self, when: &str) {
+        let expected: Vec<String> = self.journal_entries().into_iter().map(|e| e.mid).collect();
+        assert_eq!(
+            self.runner.stored_mids(&self.reference()).unwrap(),
+            expected,
+            "{when}"
+        );
+        let read = self
+            .call("session.read", json!({"from_ordinal": 1, "limit": 50}))
+            .await;
+        assert_eq!(mids(&read), expected, "{when}: session.read");
+        let history = self.call("session.history", json!({"limit": 50})).await;
+        assert_eq!(mids(&history), expected, "{when}: session.history");
+        for (at, entry) in read["messages"].as_array().unwrap().iter().enumerate() {
+            let mid = entry["mid"].as_str().unwrap();
+            assert_eq!(entry["ordinal"], at as u64 + 1, "{when}: {mid}");
+            let indexed = self
+                .runner
+                .store
+                .snapshot(&self.reference(), |tx| tx.message_assignment(mid))
+                .unwrap()
+                .map(|assigned| assigned.ordinal);
+            assert_eq!(indexed, Some(at as u64 + 1), "{when}: {mid}'s index row");
+        }
+    }
+}
+
+/// A turn that ends on an error (a provider's 429) is dropped by Claude Code: its next
+/// request starts again from nothing, with the new prompt and the same reminder (a
+/// `system` message) it sends with every request. The reminder's id is its content hash,
+/// so each such request sends it under the id the runner gave it on the line it just left.
+/// It is stored again on the new line each time, numbered after the new prompt, and the
+/// turns that extend the line then take their messages in without a rewrite.
+#[tokio::test]
+async fn a_message_resent_after_a_dropped_turn_is_stored_on_the_new_line() {
+    let rig = Rig::new("").await;
+    let reminder = says("system", "The deferred tools you can load.");
+    let mut version = None;
+    for (at, prompt) in ["first try", "second try", "third try"]
+        .into_iter()
+        .enumerate()
+    {
+        let prompt = says("user", prompt);
+        let mut lines = vec![blob(&prompt)];
+        if at == 0 {
+            lines.push(blob(&reminder));
+        }
+        lines.push(request(&format!("r{at}"), None, 0, &[&prompt, &reminder]));
+        rig.append(&lines);
+        rig.catch_up().await;
+        rig.holds_the_journal(&format!("request {at}")).await;
+        let now = rig.history_version().await;
+        if let Some(before) = version {
+            assert_eq!(now, before + 1, "request {at} dropped the turn before it");
+        }
+        version = Some(now);
+    }
+    let version = version.unwrap();
+    // Two turns extend the third request's line.
+    let (answer, next) = (says("assistant", "An answer."), says("user", "And then?"));
+    rig.append(&[
+        blob(&answer),
+        blob(&next),
+        request("r3", Some("r2"), 2, &[&answer, &next]),
+    ]);
+    rig.catch_up().await;
+    rig.holds_the_journal("the first turn after").await;
+    let (answer, next) = (says("assistant", "Another."), says("user", "Last one."));
+    rig.append(&[
+        blob(&answer),
+        blob(&next),
+        request("r4", Some("r3"), 4, &[&answer, &next]),
+    ]);
+    rig.catch_up().await;
+    rig.holds_the_journal("the second turn after").await;
+    assert_eq!(rig.runner.stored_mids(&rig.reference()).unwrap().len(), 6);
+    assert_eq!(
+        rig.history_version().await,
+        version,
+        "turns that only extend the line rewrite nothing"
+    );
+}
+
+/// A session a build before this one left with a history line missing a message the
+/// journal holds: a dropped turn left the message's number behind in the lifetime index,
+/// so the message was never stored on the line again, and every turn since rewrote the
+/// line from that message on, storing only the messages the index had never seen. Its
+/// next pass rewrites the line once, storing every message the journal holds, and the
+/// turn after that only extends it.
+#[tokio::test]
+async fn a_line_missing_a_resent_message_is_rebuilt_whole_at_the_next_pass() {
+    let rig = Rig::new("").await;
+    let first = says("user", "third try");
+    let reminder = says("system", "The deferred tools you can load.");
+    let (answer, prompt) = (says("assistant", "An answer."), says("user", "And then?"));
+    let (newest, next) = (says("assistant", "Another."), says("user", "Last one."));
+    // The line as the broken build left it: the first message, then only the newest turn.
+    rig.append(&[
+        blob(&first),
+        blob(&newest),
+        blob(&next),
+        request("r0", None, 0, &[&first, &newest, &next]),
+    ]);
+    rig.catch_up().await;
+    let hash = crate::claude_code::journal::message_hash;
+    // The numbers the index kept for the messages it skipped, which entries of the line now
+    // hold: the reminder and the answer were both entry 2 on lines left behind.
+    rig._f
+        .store
+        .with_conn(|conn| {
+            for (mid, ordinal) in [(hash(&reminder), 2), (hash(&answer), 2), (hash(&prompt), 3)] {
+                conn.execute(
+                    "INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,1)",
+                    rusqlite::params![rig.reference(), mid, ordinal],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let version = rig.history_version().await;
+    // The journal's newest request: every message, the newest turn last.
+    rig.append(&[
+        blob(&reminder),
+        blob(&answer),
+        blob(&prompt),
+        request(
+            "r1",
+            None,
+            0,
+            &[&first, &reminder, &answer, &prompt, &newest, &next],
+        ),
+    ]);
+    rig.catch_up().await;
+    rig.holds_the_journal("the pass after the fix").await;
+    assert_eq!(rig.runner.stored_mids(&rig.reference()).unwrap().len(), 6);
+    assert_eq!(rig.history_version().await, version + 1, "one rewrite");
+    let (reply, last) = (says("assistant", "Done."), says("user", "Thanks."));
+    rig.append(&[
+        blob(&reply),
+        blob(&last),
+        request("r2", Some("r1"), 6, &[&reply, &last]),
+    ]);
+    rig.catch_up().await;
+    rig.holds_the_journal("the turn after").await;
+    assert_eq!(
+        rig.history_version().await,
+        version + 1,
+        "the turn after only extends the line"
+    );
+}
+
 /// A host whose stored messages don't say how a step ended, and which reports the end
 /// of each turn itself: the test lands each delivery it was handed and says when the
 /// turns end, for every run (`ended`) or for the run whose newest prompt is a given

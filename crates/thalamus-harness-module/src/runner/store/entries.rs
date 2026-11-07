@@ -1043,7 +1043,10 @@ impl Tx<'_> {
                     served_raw.len()
                 ],
             )?;
-            self.tx.execute("INSERT OR IGNORE INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4)", params![self.session_ref,input.mid,ordinal,input.written_at])?;
+            // A message stored again after a move to a new line removed its entry takes its
+            // new number here (`Tx::line_assignment`); a message keeping its number, as the
+            // survivors of such a move do, keeps its row as it was.
+            self.tx.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET ordinal=excluded.ordinal,written_at=excluded.written_at WHERE ordinal<>excluded.ordinal", params![self.session_ref,input.mid,ordinal,input.written_at])?;
             if let Some(run) = input.run_id {
                 self.count_step_facts(input.mid, run, &decoded[offset].run_facts)?;
             }

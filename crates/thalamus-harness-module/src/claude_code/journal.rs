@@ -126,6 +126,15 @@ pub struct EntryRef {
     pub role: String,
 }
 
+/// What Claude Code recorded about a model response beside the answer it wrote: the model
+/// that answered and the provider's `usage` object as it came (`input_tokens`,
+/// `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, ...).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Response {
+    pub model: String,
+    pub usage: Value,
+}
+
 /// The journal of one session file, read incrementally.
 pub struct Journal {
     path: PathBuf,
@@ -703,6 +712,35 @@ impl Journal {
             .collect();
         late.sort();
         late
+    }
+
+    /// What Claude Code recorded about the model response that wrote the answer `mid`: the
+    /// model and the provider's `usage` from the last of the conversation rows holding it.
+    /// Claude Code writes the response's model and usage on each row of the response; the
+    /// last row carries the counts the response ended with. `None` for an id that names no
+    /// answer written as rows (a prompt, a blob, or a message the file doesn't hold).
+    pub fn response(&self, mid: &str) -> Result<Option<Response>, JournalError> {
+        let Some(indexed) = hash_of_mid(mid).and_then(|hash| self.messages.get(&hash)) else {
+            return Ok(None);
+        };
+        let ("assistant", Source::Rows(spans)) = (indexed.role.as_str(), &indexed.source) else {
+            return Ok(None);
+        };
+        let Some(last) = spans.last() else {
+            return Ok(None);
+        };
+        let line = Self::read_line(&mut self.open()?, *last)?;
+        let message = &line["message"];
+        if message["role"] != "assistant" {
+            return Err(JournalError::Changed(format!(
+                "the line at byte {} no longer holds an answer",
+                last.offset
+            )));
+        }
+        Ok(Some(Response {
+            model: message["model"].as_str().unwrap_or_default().to_owned(),
+            usage: message["usage"].clone(),
+        }))
     }
 
     fn open(&self) -> Result<File, JournalError> {

@@ -445,6 +445,48 @@ async fn a_cut_forgets_the_removed_numbers_and_expires_what_pointed_past_them() 
     );
 }
 
+/// Copying the survivors to a new history line forgets the removed entries' numbers, as
+/// the cut in place does: the lifetime index keeps no row for a removed message, so the
+/// runner no longer reports it stored, and a host sending it again would have it stored
+/// as a new entry. The survivors keep their numbers.
+#[tokio::test]
+async fn a_copy_to_a_new_line_forgets_the_removed_numbers_as_a_cut_does() {
+    let h = history(4).await;
+    let f = &h.f;
+    let all = listed(f);
+    let keep: Vec<String> = all[..all.len() - 2].to_vec();
+    let removed = tail(f, 2);
+    let kept = tail(f, 3).remove(0);
+    let line_before = f.runner.session(&key()).unwrap().unwrap().lineage;
+    undo_on_host(f, &keep);
+    f.runner
+        .keep_surviving_prefix(&key(), keep.len())
+        .await
+        .unwrap();
+    assert_ne!(
+        f.runner.session(&key()).unwrap().unwrap().lineage,
+        line_before,
+        "the copy moves to a new line"
+    );
+    for (_, mid) in &removed {
+        assert!(!f.runner.message_stored(&key(), mid).unwrap(), "{mid}");
+        assert_eq!(
+            count(f, "harness_runner_message_index", "mid", mid),
+            0,
+            "{mid}"
+        );
+    }
+    let (ordinal, mid) = kept;
+    let indexed = f
+        .runner
+        .store
+        .snapshot(&key(), |tx| tx.message_assignment(&mid))
+        .unwrap()
+        .map(|assigned| assigned.ordinal);
+    assert_eq!(indexed, Some(ordinal), "a survivor keeps its number");
+    assert_eq!(tail(f, 1), vec![(ordinal, mid)]);
+}
+
 /// The OpenCode 2 server can list a delivered prompt after its reply, while the runner
 /// stored the prompt first. When a person then undoes from that prompt, the first stored
 /// message a walk of the server meets is the reply, but the prompt numbered before it is
