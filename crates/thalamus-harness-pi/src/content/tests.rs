@@ -258,6 +258,160 @@ fn a_session_pi_has_not_written_yet_has_an_empty_path() {
     assert!(journal.path().unwrap().is_empty());
 }
 
+/// Writes a journal of `count` messages `m0`, `m1`, ... in one chain, about 200 bytes a
+/// line, with an abandoned branch entry after each entry `branches` names: `(id, n)` is
+/// entry `id`, a child of `m{n}`, written right after it. Answers the file's size.
+fn chain_journal(path: &Path, count: usize, branches: &[(&str, usize)]) -> u64 {
+    let text = "text ".repeat(30);
+    let mut lines = vec![header()];
+    for n in 0..count {
+        let parent = n.checked_sub(1).map(|p| format!("m{p}"));
+        lines.push(message(&format!("m{n}"), parent.as_deref(), &text));
+        for (id, _) in branches.iter().filter(|(_, at)| *at == n) {
+            lines.push(message(id, Some(&format!("m{n}")), "abandoned"));
+        }
+    }
+    write(path, &lines);
+    std::fs::metadata(path).unwrap().len()
+}
+
+/// A walk back to the oldest entry reads each byte of the journal once, and a whole-path
+/// read reads it twice (back for the path, then forward for the entries), however the
+/// lines fall on the blocks read: a line that begins before the bytes read so far is
+/// completed from the block before them, not by reading its end again.
+#[test]
+fn a_backward_walk_reads_each_byte_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let size = chain_journal(&path, 20_000, &[]);
+    let slack = 4 * BLOCK_BYTES as u64;
+    let mut journal = Journal::new(&path, SESSION);
+    assert!(journal.entries(&["m0"]).unwrap().contains_key("m0"));
+    assert!(
+        journal.bytes_read() < size + slack,
+        "walking back to the oldest entry read {} bytes of a {size}-byte journal",
+        journal.bytes_read()
+    );
+    let mut journal = Journal::new(&path, SESSION);
+    assert_eq!(journal.path().unwrap().len(), 20_000);
+    assert!(
+        journal.bytes_read() < 2 * size + slack,
+        "the whole path read {} bytes of a {size}-byte journal",
+        journal.bytes_read()
+    );
+}
+
+/// Lines longer than a block read back and forth whole, wherever they fall.
+#[test]
+fn lines_longer_than_a_block_read_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let mut lines = vec![header()];
+    for n in 0..12usize {
+        let parent = n.checked_sub(1).map(|p| format!("m{p}"));
+        // Alternately short, a little over a block, and several blocks long.
+        let text = "y".repeat([10, BLOCK_BYTES + 7, 3 * BLOCK_BYTES + 1][n % 3]);
+        lines.push(message(&format!("m{n}"), parent.as_deref(), &text));
+    }
+    write(&path, &lines);
+    let found = Journal::new(&path, SESSION).path().unwrap();
+    let entries: Vec<&Value> = found.iter().map(|found| &found.entry).collect();
+    assert_eq!(entries, lines[1..].iter().collect::<Vec<_>>());
+    let mut journal = Journal::new(&path, SESSION);
+    let found = journal.entries(&["m0", "m4", "m11"]).unwrap();
+    for id in ["m0", "m4", "m11"] {
+        let n: usize = id[1..].parse().unwrap();
+        assert_eq!(found[id].entry, lines[n + 1], "{id}");
+    }
+}
+
+/// An entry no longer on the active path is answered as off it from its own line: the
+/// walk ends there, not at the root, for a point read and for a window starting after it,
+/// and a reader that already passed its line answers at once.
+#[test]
+fn an_entry_off_the_path_is_answered_without_walking_to_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let size = chain_journal(&path, 20_000, &[("x", 19_800), ("y", 19_200)]);
+    let near = 4 * BLOCK_BYTES as u64;
+    let mut journal = Journal::new(&path, SESSION);
+    assert!(journal.entries(&["x"]).unwrap().is_empty());
+    assert!(
+        journal.bytes_read() < near,
+        "a point read of an entry 200 back and off the path read {} of {size} bytes",
+        journal.bytes_read()
+    );
+    let before = journal.bytes_read();
+    assert!(journal.path_after(Some("x")).unwrap().is_none());
+    assert!(
+        journal.bytes_read() - before < near,
+        "a window after it walked on"
+    );
+
+    // A reader whose window read already walked past `y`'s line answers at once.
+    let mut journal = Journal::new(&path, SESSION);
+    assert_eq!(
+        journal.path_after(Some("m19000")).unwrap().unwrap().len(),
+        999
+    );
+    let before = journal.bytes_read();
+    assert!(journal
+        .entries(&["y", "m19500"])
+        .unwrap()
+        .keys()
+        .eq(["m19500"]));
+    assert!(
+        journal.bytes_read() - before < near,
+        "a point read of an entry the window's walk passed read {} more bytes",
+        journal.bytes_read() - before
+    );
+
+    // The path moves to a branch from before the window's start: the window's start is
+    // off the path, which its own line shows.
+    append(&path, &[message("z", Some("m18000"), "branch")]);
+    let before = journal.bytes_read();
+    assert!(journal.path_after(Some("m19000")).unwrap().is_none());
+    assert!(
+        journal.bytes_read() - before < size / 4,
+        "a window whose start left the path read {} of {size} bytes",
+        journal.bytes_read() - before
+    );
+    // The new path is read as it is.
+    let window = journal.path_after(Some("m17999")).unwrap().unwrap();
+    let ids: Vec<&str> = window
+        .iter()
+        .map(|f| f.entry["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["m18000", "z"]);
+}
+
+/// A window read looks only at its own entries, however far back point reads have
+/// indexed the path: a read of the oldest entry doesn't make every later window read
+/// look through the whole path.
+#[test]
+fn a_window_read_costs_its_window_however_far_back_point_reads_walked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    chain_journal(&path, 20_000, &[]);
+    let mut journal = Journal::new(&path, SESSION);
+    assert_eq!(
+        journal.path_after(Some("m19700")).unwrap().unwrap().len(),
+        299
+    );
+    assert!(journal.entries(&["m0"]).unwrap().contains_key("m0"));
+    journal.index.examined.set(0);
+    let rows = journal
+        .served_after(Some("m19700"), |entry, _| Ok((entry, 0)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.len(), 299);
+    assert!(
+        journal.index.examined.get() <= 300,
+        "a 299-entry window read looked at {} indexed entries",
+        journal.index.examined.get()
+    );
+}
+
 /// What reading a long journal costs, at 1,000 and 150,000 entries of about 1 KB each,
 /// with the window a model request reads starting 700 entries before the leaf: each
 /// read's time and the bytes it read from the file. The journal also holds one abandoned
