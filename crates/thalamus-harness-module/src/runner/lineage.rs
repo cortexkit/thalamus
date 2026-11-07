@@ -751,11 +751,21 @@ pub(super) fn rewrite_step(session_ref: &str, step: RewriteStep) -> rusqlite::Re
             .contains(&key)
         {
             return Err(rusqlite::Error::InvalidParameterName(format!(
-                "rewrite interrupted after {step:?}"
+                "{INTERRUPTED} {step:?}"
             )));
         }
     }
     Ok(())
+}
+
+/// How [`rewrite_step`] names the interruption it makes.
+const INTERRUPTED: &str = "rewrite interrupted after";
+
+/// Whether a failed write's `detail` is a test's interruption of a rewrite
+/// ([`rewrite_step`]): the module counts as stopped there, as by a crash, so nothing
+/// records the failure. Never in a build that isn't a test.
+pub(super) fn rewrite_interrupted(detail: &str) -> bool {
+    cfg!(test) && detail.contains(INTERRUPTED)
 }
 
 /// A session's move to a new history line holding only the messages that survived a
@@ -770,14 +780,23 @@ pub(super) struct SurvivorMove {
     attribution: Vec<Option<String>>,
     /// The survivors' ids.
     kept: std::collections::BTreeSet<String>,
-    /// The entries the move removes from the line, by id, with the run each belonged to.
-    removed: std::collections::BTreeMap<String, Option<String>>,
+    /// The entries the move removes from the line, by id.
+    removed: std::collections::BTreeMap<String, RemovedEntry>,
     /// The new line's first retained number: the old line's compaction cut's, else its
     /// first survivor's.
     window_first: u64,
     /// The run of the newest survivor, if it belongs to one.
     newest_kept_run: Option<String>,
     now: u64,
+}
+
+/// What an entry a [`SurvivorMove`] removes held that the same message keeps when it is
+/// stored again after the survivors.
+pub(super) struct RemovedEntry {
+    /// The run it belonged to, if any.
+    pub(super) run_id: Option<String>,
+    /// When the runner first stored it.
+    pub(super) written_at: u64,
 }
 
 impl SurvivorMove {
@@ -815,10 +834,9 @@ impl SurvivorMove {
         Ok(())
     }
 
-    /// The run of the entry `mid` the move removes from the line (`Some(None)` when that
-    /// entry belongs to no run), or `None` when the move removes no entry `mid`.
-    pub(super) fn removed_run(&self, mid: &str) -> Option<Option<String>> {
-        self.removed.get(mid).cloned()
+    /// The entry `mid` the move removes from the line, or `None` when it removes none.
+    pub(super) fn removed(&self, mid: &str) -> Option<&RemovedEntry> {
+        self.removed.get(mid)
     }
 
     /// The run of the newest entry the new line holds, as
@@ -1017,7 +1035,15 @@ impl Runner {
         let removed = entries
             .iter()
             .filter(|entry| !kept.contains(&entry.mid))
-            .map(|entry| (entry.mid.clone(), entry.run_id.clone()))
+            .map(|entry| {
+                (
+                    entry.mid.clone(),
+                    RemovedEntry {
+                        run_id: entry.run_id.clone(),
+                        written_at: entry.written_at,
+                    },
+                )
+            })
             .collect();
         session.lineage_generation = session
             .lineage_generation

@@ -71,14 +71,12 @@ impl Runner {
             None => None,
         };
         // A message the rewrite stores again, under its id or under the id it was stored
-        // under before, keeps the run its removed entry had: `Some(None)` for none.
-        let restored = |mid: &str| -> Option<Option<String>> {
+        // under before, keeps the run its removed entry had and the time it was stored.
+        let restored = |mid: &str| -> Option<&super::lineage::RemovedEntry> {
             let (moving, earlier) = moving.as_ref()?;
-            moving.removed_run(mid).or_else(|| {
-                earlier
-                    .get(mid)
-                    .and_then(|earlier| moving.removed_run(earlier))
-            })
+            moving
+                .removed(mid)
+                .or_else(|| earlier.get(mid).and_then(|earlier| moving.removed(earlier)))
         };
         if session.harness == "pi" {
             for message in &mut batch.messages {
@@ -430,7 +428,7 @@ impl Runner {
             // A user row nobody took a turn with (a host's own switch note) belongs to the
             // run it happened in, as other rows do.
             let owner = if entry.role == Some("user") && entry.turn {
-                let earlier_run = restored(&m.mid);
+                let earlier_run = restored(&m.mid).map(|removed| removed.run_id.clone());
                 let mut owner = match &earlier_run {
                     Some(run) => run.clone(),
                     None => messages.get(&m.mid).cloned(),
@@ -460,8 +458,8 @@ impl Runner {
                     current = owner.clone();
                 }
                 owner
-            } else if let Some(run) = restored(&m.mid) {
-                run
+            } else if let Some(removed) = restored(&m.mid) {
+                removed.run_id.clone()
             } else if let Some(parent) = entry.parent_mid {
                 messages.get(parent).cloned()
             } else {
@@ -493,7 +491,10 @@ impl Runner {
                 |(((raw, tags), message), owner)| store::window::WindowInput {
                     entry: store::transcript::NewEntry {
                         raw,
-                        written_at: super::read::written_at(&message.message["info"]["time"], now),
+                        written_at: restored(&message.mid).map_or_else(
+                            || super::read::written_at(&message.message["info"]["time"], now),
+                            |removed| removed.written_at,
+                        ),
                         run_id: owner.as_deref(),
                         delivered_as: deliveries.get(&message.mid).map(String::as_str),
                         // A session answering its structured output as final text stores
@@ -535,7 +536,7 @@ impl Runner {
                     // A step counted under the id its message had before is the same
                     // step stored again: it isn't counted twice.
                     for (mid, earlier) in earlier {
-                        if mid != earlier && moving.removed_run(earlier).is_some() {
+                        if mid != earlier && moving.removed(earlier).is_some() {
                             tx.count_step_as(earlier, mid)?;
                         }
                     }
@@ -899,6 +900,10 @@ impl Runner {
             })
             .map_err(|error| {
                 let detail = error.to_string();
+                // A test stopped the module mid-write: nothing after that point runs.
+                if super::lineage::rewrite_interrupted(&detail) {
+                    return "rewrite_interrupted";
+                }
                 self.observation_errors
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())

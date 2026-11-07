@@ -36,10 +36,30 @@ struct Rig {
     file: std::path::PathBuf,
 }
 
+/// A Claude Code host's configuration naming no executable: the rig's host only reads
+/// session files.
+fn config() -> crate::claude_code::Config {
+    crate::claude_code::Config {
+        executable: "/nonexistent/claude".into(),
+        version: crate::claude_code::process::PINNED_VERSION.into(),
+        plugin: Some(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../claude-code-plugin/thalamus"),
+        ),
+    }
+}
+
 impl Rig {
     /// A Claude Code session registered with a host whose session file holds `text`. No
     /// Claude Code runs: the host only reads the file.
     async fn new(text: &str) -> Self {
+        Self::named(text, None).await
+    }
+
+    /// [`Self::new`], for the session `name` names when given: a test that marks its
+    /// session for a host's or runner's test hooks, which are kept by session reference,
+    /// names its own so that tests running alongside never meet those marks.
+    async fn named(text: &str, name: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
@@ -60,19 +80,12 @@ impl Rig {
             .unwrap();
         let mut binding = owner;
         binding.identity.harness = crate::claude_code::HARNESS.into();
+        if let Some(name) = name {
+            binding.identity.session = name.into();
+        }
         let reference = binding.session_ref().unwrap();
-        let host = crate::claude_code::host::ClaudeCodeHost::new(
-            f.ledger.clone(),
-            crate::claude_code::Config {
-                executable: "/nonexistent/claude".into(),
-                version: crate::claude_code::process::PINNED_VERSION.into(),
-                plugin: Some(
-                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../claude-code-plugin/thalamus"),
-                ),
-            },
-            dir.path(),
-        );
+        let host =
+            crate::claude_code::host::ClaudeCodeHost::new(f.ledger.clone(), config(), dir.path());
         let open_id = uuid::Uuid::new_v4();
         // A session the host ran before: its folder exists, so launching it (as after a
         // module restart) asks nothing of the Claude Code executable.
@@ -154,6 +167,43 @@ impl Rig {
 
     fn reference(&self) -> String {
         self.binding.session_ref().unwrap()
+    }
+
+    /// The module restarted: a new host and runner over the same store take the session
+    /// up again, knowing nothing of what the ones before read.
+    async fn restart(&mut self) {
+        self.host.shutdown().await;
+        let host = crate::claude_code::host::ClaudeCodeHost::new(
+            self._f.ledger.clone(),
+            config(),
+            self._dir.path(),
+        );
+        let launch = self
+            .runner
+            .session(&self.reference())
+            .unwrap()
+            .unwrap()
+            .launch;
+        let launched = host::Host::launch(host.as_ref(), &self.key, &launch, None)
+            .await
+            .unwrap();
+        let tick = self._f.clock.clone();
+        let runner = Runner::with_hosts_and_clock(
+            self._f.store.clone(),
+            crate::high_water::test_handle(&self._f.store),
+            self._f.ledger.clone(),
+            BTreeMap::from([(
+                crate::claude_code::HARNESS.into(),
+                host.clone() as Arc<dyn host::Host>,
+            )]),
+            None,
+            Arc::new(move || tick.load(std::sync::atomic::Ordering::SeqCst)),
+        )
+        .unwrap();
+        host.attach_runner(&runner);
+        self.host = host;
+        self.runner = runner;
+        self.handle = launched.session.id;
     }
 
     /// Let the host take in what its session file holds now.
@@ -1751,4 +1801,293 @@ async fn synthetic_rows_are_not_steps_or_final_replies_and_only_api_errors_set_e
         assert!(result["final_message"].is_null(), "{result}");
         assert_eq!(!result["error"].is_null(), api_error, "{result}");
     }
+}
+
+/// A session as a build before provider message ids stored it: two turns, a run each.
+/// The first turn's `echo` call answers; the second's is refused under
+/// `--permission-mode dontAsk`, its result row marked `permissionDecision` `deny`. Each
+/// answer is written as Claude Code writes it, under its `msg_…` id with its usage.
+/// Returns the file's text and the two prompts.
+fn pre_deploy_fixture() -> (String, Value, Value) {
+    let first = says("user", "first turn");
+    let second = says("user", "second turn");
+    let ok_call = json!({"type":"tool_use","id":"toolu_ok","name":"echo","input":{"text":"hi"}});
+    let ok_answer =
+        json!({"role":"assistant","content":[{"type":"text","text":"calling"},ok_call]});
+    let ok_result = json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"toolu_ok","content":"echo: hi"}]});
+    let ok_final = json!({"role":"assistant","content":[{"type":"text","text":"echoed"}]});
+    let deny_call =
+        json!({"type":"tool_use","id":"toolu_deny","name":"echo","input":{"text":"no"}});
+    let deny_answer =
+        json!({"role":"assistant","content":[{"type":"text","text":"trying"},deny_call]});
+    let deny_result = json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"toolu_deny","content":"not allowed","is_error":true}]});
+    let user_row = |message: &Value, second: u8, decision: Option<Value>| {
+        let mut row = json!({"type":"user",
+            "timestamp":format!("2026-01-01T00:00:{second:02}.000Z"),"message":message});
+        if let Some(decision) = decision {
+            row["permissionDecision"] = decision;
+        }
+        row.to_string()
+    };
+    let reply = |mid: &str, text: &str, second: u8, input: u64, output: u64, request: &str| {
+        let mut row: Value = serde_json::from_str(&facts_row(
+            mid,
+            json!([{"type":"text","text":text}]),
+            second,
+            "end_turn",
+            input,
+            output,
+        ))
+        .unwrap();
+        row["requestRef"] = json!(request);
+        row.to_string()
+    };
+    let text = [
+        user_row(&first, 0, None),
+        request("pre-1", None, 0, &[&first]),
+        facts_row(
+            "msg_ok",
+            json!([{"type":"text","text":"calling"}]),
+            1,
+            "tool_use",
+            10,
+            2,
+        ),
+        facts_row("msg_ok", json!([ok_call]), 2, "tool_use", 10, 2),
+        user_row(&ok_result, 3, Some(json!({"decision":"accept"}))),
+        request("pre-2", Some("pre-1"), 1, &[&ok_answer, &ok_result]),
+        reply("msg_ok_final", "echoed", 4, 20, 4, "pre-2"),
+        user_row(&second, 5, None),
+        request("pre-3", Some("pre-2"), 3, &[&ok_final, &second]),
+        facts_row(
+            "msg_deny",
+            json!([{"type":"text","text":"trying"}]),
+            6,
+            "tool_use",
+            30,
+            6,
+        ),
+        facts_row("msg_deny", json!([deny_call]), 7, "tool_use", 30, 6),
+        user_row(
+            &deny_result,
+            8,
+            Some(json!({"decision":"deny","source":"config","reasonType":"rule","ruleSource":"cliArg"})),
+        ),
+        request("pre-4", Some("pre-3"), 5, &[&deny_answer, &deny_result]),
+        reply("msg_deny_final", "refused", 9, 40, 8, "pre-4"),
+    ]
+    .join("\n")
+        + "\n";
+    (text, first, second)
+}
+
+/// Run `run_id`, ended, owns the turn `user` starts.
+fn own_turn(rig: &Rig, user: &Value, run_id: &str) {
+    let session = rig.runner.session(&rig.reference()).unwrap().unwrap();
+    rig.runner
+        .store
+        .write(&rig.reference(), |tx| {
+            let mid = crate::claude_code::journal::message_hash(user);
+            let run: RunRecord = serde_json::from_value(json!({"run_id":run_id,
+                "lineage":session.lineage, "send_id":"", "state":"completed", "start_message":mid}))
+            .unwrap();
+            tx.put_run_state(&run.run_id, &run)?;
+            tx.bind_mid_owner(&mid, &run.run_id, None)
+        })
+        .unwrap();
+}
+
+/// `entry` without what a call's result row says beside the call (its finish time and
+/// permission refusal), on each call of a page's tool times or a display row's parts.
+fn without_result_facts(mut entry: Value) -> Value {
+    let strip = |calls: Option<&mut Vec<Value>>| {
+        for call in calls.into_iter().flatten().filter_map(Value::as_object_mut) {
+            call.remove("finished_at");
+            call.remove("unanswered");
+        }
+    };
+    strip(entry.get_mut("tool_times").and_then(Value::as_array_mut));
+    strip(
+        entry
+            .get_mut("row")
+            .and_then(|row| row.get_mut("parts"))
+            .and_then(Value::as_array_mut),
+    );
+    entry
+}
+
+/// Everything a reader of the session sees: its history in every form, display facts
+/// included, its history version and spend, each of `runs`' spend, and the ids the
+/// runner holds.
+async fn everything_read(rig: &Rig, runs: &[&str]) -> Value {
+    let mut spent = Vec::new();
+    for run in runs {
+        spent.push(rig.call("run.status", json!({"run_id": run})).await["usage"].clone());
+    }
+    json!({
+        "read": rig.call("session.read", json!({"from_ordinal": 1, "limit": 50})).await,
+        "history": rig.call("session.history", json!({"limit": 50})).await,
+        "display": rig.call("session.history", json!({"form": "display", "limit": 50})).await,
+        "facts": facts_page(&rig.runner, &rig.binding).await,
+        "version": rig.history_version().await,
+        "usage": rig.call("session.head", json!({})).await["usage"],
+        "runs": spent,
+        "stored": rig.runner.stored_mids(&rig.reference()).unwrap(),
+    })
+}
+
+/// CCTEST's upgrade: a session stored before entries were keyed by provider message id
+/// holds every answer under its content hash. The first pass after the deploy keys each
+/// answer by its `msg_…` id in one write. Interrupted after any step of that write, it
+/// leaves every read as it was, history version and spend included. The next pass raises
+/// the history version once and serves every message as before under its new id, with
+/// its run, its times and its tool facts (the refused call still `denied`), no entry
+/// twice and no spend counted again; a restart after it changes nothing.
+#[tokio::test]
+async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
+    use super::lineage::{RewriteStep, INTERRUPT_REWRITE, REWRITE_STEPS};
+    let (text, first, second) = pre_deploy_fixture();
+    let mut rig = Rig::named(&text, Some("pre-deploy-upgrade")).await;
+    let reference = rig.reference();
+    let runs = ["pre-deploy-1", "pre-deploy-2"];
+    own_turn(&rig, &first, runs[0]);
+    own_turn(&rig, &second, runs[1]);
+    crate::claude_code::host::HASH_IDS
+        .lock()
+        .unwrap()
+        .insert(reference.clone());
+    rig.catch_up().await;
+    let journal = rig.journal_entries();
+    let hashed: Vec<String> = journal.iter().map(|entry| entry.hash_mid.clone()).collect();
+    assert_eq!(rig.runner.stored_mids(&reference).unwrap(), hashed);
+    let before = everything_read(&rig, &runs).await;
+    assert_eq!(before["usage"]["input_tokens"], 100, "{before}");
+    assert_eq!(before["usage"]["output_tokens"], 20, "{before}");
+    assert_eq!(before["runs"][0]["input_tokens"], 30, "{before}");
+    assert_eq!(before["runs"][1]["input_tokens"], 70, "{before}");
+    // The deploy: the follower keys answers by provider message id from here on.
+    crate::claude_code::host::HASH_IDS
+        .lock()
+        .unwrap()
+        .remove(&reference);
+    let steps = [
+        RewriteStep::Moved,
+        RewriteStep::Rekeyed,
+        RewriteStep::Stored,
+        RewriteStep::Finished,
+    ];
+    let reached = |step: RewriteStep| {
+        REWRITE_STEPS
+            .lock()
+            .unwrap()
+            .get(&(reference.clone(), step))
+            .copied()
+            .unwrap_or(0)
+    };
+    for (at, step) in steps.iter().enumerate() {
+        // The next interruption is set before the last is lifted, so no pass of the
+        // session's follower in between finishes the write.
+        let mut interrupt = INTERRUPT_REWRITE.lock().unwrap();
+        interrupt.insert((reference.clone(), *step));
+        if at > 0 {
+            interrupt.remove(&(reference.clone(), steps[at - 1]));
+        }
+        drop(interrupt);
+        let was = reached(*step);
+        rig.catch_up().await;
+        assert!(reached(*step) > was, "the write never reached {step:?}");
+        assert_eq!(
+            everything_read(&rig, &runs).await,
+            before,
+            "interrupted after {step:?}"
+        );
+    }
+    INTERRUPT_REWRITE
+        .lock()
+        .unwrap()
+        .remove(&(reference.clone(), RewriteStep::Finished));
+    rig.catch_up().await;
+    let after = everything_read(&rig, &runs).await;
+    assert_eq!(
+        after["version"].as_u64(),
+        Some(before["version"].as_u64().unwrap() + 1),
+        "one history version raise"
+    );
+    let ids: Vec<String> = journal.iter().map(|entry| entry.mid.clone()).collect();
+    assert_eq!(after["stored"], json!(ids));
+    assert_eq!(
+        ids.iter().filter(|mid| mid.starts_with("msg_")).count(),
+        4,
+        "{ids:?}"
+    );
+    assert_eq!(
+        ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        ids.len(),
+        "no entry twice: {ids:?}"
+    );
+    rig.holds_the_journal("after the upgrade").await;
+    // Each message reads as it did, under its new id: its body, number, run, the time
+    // it was stored, and the facts read from its own rows. While answers were keyed by
+    // content hash, a call couldn't be joined to the row holding its result, so the
+    // result's time and permission decision were missing; they are compared apart.
+    let mut renamed = before.to_string();
+    for entry in &journal {
+        renamed = renamed.replace(&entry.hash_mid, &entry.mid);
+    }
+    let renamed: Value = serde_json::from_str(&renamed).unwrap();
+    for form in ["read", "history", "display", "facts"] {
+        let (now, was) = (&after[form]["messages"], &renamed[form]["messages"]);
+        assert_eq!(
+            now.as_array().map(Vec::len),
+            was.as_array().map(Vec::len),
+            "{form}"
+        );
+        for (now, was) in now.as_array().unwrap().iter().zip(was.as_array().unwrap()) {
+            assert_eq!(
+                without_result_facts(now.clone()),
+                without_result_facts(was.clone()),
+                "{form}"
+            );
+        }
+    }
+    assert_eq!(after["usage"], before["usage"], "no spend counted again");
+    assert_eq!(after["runs"], before["runs"], "each run's spend as it was");
+    // Each call reads as its stored result gives, on the page's display facts and on
+    // the display history alike: the answered one finished, the refused one denied.
+    let tool = |form: &str, mid: &str| {
+        let entry = after[form]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == mid)
+            .unwrap_or_else(|| panic!("no {mid} in {form}"))
+            .clone();
+        match form {
+            "facts" => entry["tool_times"][0].clone(),
+            _ => entry["row"]["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|part| part["type"] == "tool_call")
+                .unwrap()
+                .clone(),
+        }
+    };
+    for form in ["facts", "display"] {
+        let answered = tool(form, "msg_ok");
+        assert_eq!(answered["call_key"], "msg_ok/toolu_ok", "{form}");
+        assert_eq!(answered["started_at"], 1_767_225_602_000u64, "{form}");
+        assert_eq!(answered["finished_at"], 1_767_225_603_000u64, "{form}");
+        assert!(answered["unanswered"].is_null(), "{form}: {answered}");
+        let refused = tool(form, "msg_deny");
+        assert_eq!(refused["call_key"], "msg_deny/toolu_deny", "{form}");
+        assert_eq!(refused["finished_at"], 1_767_225_608_000u64, "{form}");
+        assert_eq!(refused["unanswered"], "denied", "{form}");
+    }
+    // A further restart reads the whole index again and finds nothing to change.
+    rig.restart().await;
+    rig.catch_up().await;
+    assert_eq!(everything_read(&rig, &runs).await, after);
 }
