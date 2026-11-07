@@ -146,8 +146,9 @@ impl Rig {
             .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"))
     }
 
-    /// Send, replaying the send until it names its run, then wait for that run to end.
-    async fn turn(&self, binding: &Binding, send: Value) -> Value {
+    /// Send as `binding`, replaying the send until it names its run, then follow that
+    /// run as the session's owner, `owner`, until it ends.
+    async fn turn(&self, binding: &Binding, owner: &Binding, send: Value) -> Value {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
         let run_id = loop {
             let reply = self.call(binding, "session.send", send.clone()).await;
@@ -158,7 +159,7 @@ impl Rig {
             assert!(tokio::time::Instant::now() < deadline, "no run started: {reply}");
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         };
-        settle(&self.runner, binding, &run_id, 120).await
+        settle(&self.runner, owner, &run_id, 120).await
     }
 
     /// Hold the next plan tool call in the tool provider until the gate is opened. Each
@@ -297,6 +298,7 @@ async fn real_opencode2_head_exports_for_broca() {
     let status = rig
         .turn(
             &binding,
+            &binding,
             json!({"prompt": "Second turn.", "send_id": "second", "client_message_id": "cmid-2",
                 "speaks_for": {"agent_id": "agent-7"}}),
         )
@@ -306,6 +308,7 @@ async fn real_opencode2_head_exports_for_broca() {
     let status = rig
         .turn(
             &mc,
+            &binding,
             json!({"send_id": "note-3", "delivery": ["idle_start"], "notice": true,
                 "template": {"id": "note", "digest": digest, "slots": {"n": 3}}}),
         )
@@ -318,7 +321,7 @@ async fn real_opencode2_head_exports_for_broca() {
         .call(
             &binding,
             "session.send",
-            json!({"prompt": "TOOL_TURN busy.", "send_id": "busy"}),
+            json!({"prompt": "EACH_TOOL busy.", "send_id": "busy"}),
         )
         .await;
     rig.held(2).await;
@@ -373,7 +376,7 @@ async fn real_opencode2_head_exports_for_broca() {
     // OpenCode's own export, byte for byte: the `data` member of the same route, read
     // again straight from the server.
     let record = rig.runner.session(&reference).unwrap().unwrap();
-    let Some(crate::runner::store::harness_content::ContentLocator::Opencode2 { server, .. }) =
+    let Some(crate::runner::store::harness_content::ContentLocator::Opencode2 { server, session: native }) =
         &record.content
     else {
         panic!("no OpenCode 2 locator: {:?}", record.content);
@@ -385,7 +388,7 @@ async fn real_opencode2_head_exports_for_broca() {
             "-u",
             &format!("opencode:{}", endpoint.password),
             &format!(
-                "{}/api/experimental/session/{session}/export",
+                "{}/api/experimental/session/{native}/export",
                 endpoint.base_url.trim_end_matches('/')
             ),
         ])
@@ -397,7 +400,8 @@ async fn real_opencode2_head_exports_for_broca() {
         #[serde(borrow)]
         data: &'a serde_json::value::RawValue,
     }
-    let served: Served<'_> = serde_json::from_slice(&body).unwrap();
+    let served: Served<'_> = serde_json::from_slice(&body)
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&body)));
     assert_eq!(
         bytes,
         served.data.get().as_bytes(),
@@ -451,7 +455,7 @@ async fn real_opencode2_head_exports_for_broca() {
                 "delivered_as": "queue"}),
             json!({"mid": mid("NOTE 3"), "send_id": "note-3", "sender": "magic-context",
                 "marks": {"notice": true}, "template": "note", "delivered_as": "idle_start"}),
-            json!({"mid": mid("TOOL_TURN busy."), "send_id": "busy", "sender": "prefrontal-core",
+            json!({"mid": mid("EACH_TOOL busy."), "send_id": "busy", "sender": "prefrontal-core",
                 "delivered_as": "queue"}),
         ],
         "{}",
