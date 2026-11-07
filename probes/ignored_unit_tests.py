@@ -69,6 +69,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_deferred_plan_change_when_the_model_changes",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_renders_its_compaction_view_and_writes_a_marker",
+    # The same Pi: a step whose thinking is billed only inside its output tokens reads on
+    # the provider's page with a reasoning estimate, the output less its counted reply,
+    # under the token family the page and every counted notice name.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_pages_carry_a_steps_reasoning_estimate",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_sends_a_reminder_with_the_next_tool_result",
     # The same Pi: a head held and idle is exported for its move to Broca, as a copy of
     # its journal to the last complete line beside a side file of its sends; a waiting
@@ -117,6 +121,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sessions_each_get_their_own_plan_tools",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
+    # A step whose thinking is billed only inside its output tokens (OpenCode 2 stores
+    # `reasoning: 0`) reads on the provider's page with a reasoning estimate, the output
+    # less its counted reply, under the token family the page and every counted notice name.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_pages_carry_a_steps_reasoning_estimate",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_starts_without_a_turn_and_takes_its_first_send",
     # A head moved in with a long history is adopted within a few seconds while its
     # history is still being taken in, and the history then arrives whole and in order.

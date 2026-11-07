@@ -3386,6 +3386,115 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
     }
 }
 
+/// Real Pi under a compaction provider: a step that thinks before it answers, its
+/// thinking billed only inside its output tokens as Anthropic reports it
+/// (`THINK_USAGE`), so Pi stores no reasoning count. The provider's page carries the
+/// step's reasoning estimate, the output less its counted reply, under the family the
+/// page names: the provider weighs the kept thinking by what it costs, not by its short
+/// visible text. Every notice carrying a count names the same family.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_pages_carry_a_steps_reasoning_estimate() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let mut pi = start_real_pi(&f).await;
+    let session = pi.session.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let call = |binding: crate::runner::Binding, method: &'static str, params: Value| {
+        let runner = f.endpoint.runner.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            let reply = runner
+                .dispatch(&binding, &body)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+            serde_json::from_str::<Value>(&reply).unwrap()
+        }
+    };
+    let plan = head_plan(true, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call(
+        core.clone(),
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await;
+    let runner = f.endpoint.runner.clone();
+    core_turn(&runner, &core, &mut pi, "thinks", "THINK_USAGE, then answer.").await;
+
+    let mut provider = core.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    let page = call(
+        provider,
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await;
+    let family = page["token_family"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a page of counts names no family: {page}"))
+        .to_owned();
+    assert!(page["token_family_exact"].is_boolean(), "{page}");
+    let step = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"))
+        .iter()
+        .find(|entry| entry.to_string().contains("Thought it through."))
+        .unwrap_or_else(|| panic!("no reply: {page}"));
+    let parts = step["parts"].as_array().unwrap();
+    assert!(
+        parts.iter().any(|part| part["kind"] == "reasoning"
+            && part["text"] == "Weigh the request before answering it."
+            && part.get("tokens").is_none()),
+        "the step kept its thinking, which has no count of its own: {step}"
+    );
+    assert_eq!(step["usage"]["output_tokens"], 400, "{step}");
+    assert!(step["usage"].get("reasoning_tokens").is_none(), "{step}");
+    let text: u64 = parts
+        .iter()
+        .filter(|part| part["kind"] == "text")
+        .map(|part| {
+            part["tokens"]["count"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("an uncounted reply: {step}"))
+        })
+        .sum();
+    assert!(text > 0, "{step}");
+    assert_eq!(
+        step["reasoning_tokens"],
+        json!({"count": 400 - text, "measured": false}),
+        "{step}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while mc.calls_to("compaction.notice").is_empty() {
+        assert!(Instant::now() < deadline, "no notice: {:?}", mc.calls);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let notices = mc.calls_to("compaction.notice");
+    let mut counted_notices = 0;
+    for notice in &notices {
+        let params = &notice["params"];
+        let counted = params["conditions"].get("system_tokens").is_some()
+            || params["entries"].to_string().contains("\"tokens\"")
+            || params["entries"].to_string().contains("reasoning_tokens");
+        if counted {
+            counted_notices += 1;
+            assert_eq!(params["token_family"], json!(family), "{params}");
+        }
+    }
+    assert!(counted_notices > 0, "no notice carried a count: {notices:?}");
+}
+
 /// Core sends `prompt` and the test waits for Pi to settle the turn it starts, with no
 /// extension error on the way.
 async fn core_turn(
