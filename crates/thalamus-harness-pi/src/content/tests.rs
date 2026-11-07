@@ -257,3 +257,140 @@ fn a_session_pi_has_not_written_yet_has_an_empty_path() {
     let mut journal = Journal::new(&dir.path().join("session.jsonl"), SESSION);
     assert!(journal.path().unwrap().is_empty());
 }
+
+/// What reading a long journal costs, at 1,000 and 150,000 entries of about 1 KB each,
+/// with the window a model request reads starting 700 entries before the leaf: each
+/// read's time and the bytes it read from the file. The journal also holds one abandoned
+/// branch entry inside the window, as a person's `/tree` leaves behind. Prints a table and
+/// asserts only what each read answers. Run in release mode with `--nocapture`;
+/// `THALAMUS_COST_SIZES` (comma-separated) measures only those sizes.
+#[test]
+#[ignore = "a measurement: run in release mode with --nocapture"]
+fn journal_read_cost_at_1k_and_150k_entries() {
+    use std::time::{Duration, Instant};
+    const WINDOW: usize = 700;
+    const WARM_READS: usize = 50;
+    let sizes: Vec<usize> = std::env::var("THALAMUS_COST_SIZES")
+        .map(|sizes| {
+            sizes
+                .split(',')
+                .map(|s| s.trim().parse().unwrap())
+                .collect()
+        })
+        .unwrap_or_else(|_| vec![1_000, 150_000]);
+    let serve = |entry: Value, _: Option<&Value>| Ok((entry, 0));
+    let id = |n: usize| format!("m{n:06}");
+    for size in sizes {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.jsonl");
+        let body = "x".repeat(1_000);
+        let abandoned = size - WINDOW / 2;
+        let mut lines = vec![header()];
+        for n in 0..size {
+            let parent = n.checked_sub(1).map(id);
+            if n == abandoned {
+                lines.push(message("x", parent.as_deref(), "abandoned"));
+            }
+            lines.push(message(&id(n), parent.as_deref(), &body));
+        }
+        write(&base, &lines);
+        drop(lines);
+        let file_bytes = std::fs::metadata(&base).unwrap().len();
+        let after = id(size - WINDOW - 1);
+        let copy = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::copy(&base, &path).unwrap();
+            path
+        };
+        let mut rows: Vec<(&str, Duration, u64, String)> = Vec::new();
+        let mut timed = |name: &'static str,
+                         journal: &mut Journal,
+                         read: &mut dyn FnMut(&mut Journal) -> String| {
+            let bytes = journal.bytes_read();
+            let started = Instant::now();
+            let answer = read(journal);
+            rows.push((
+                name,
+                started.elapsed(),
+                journal.bytes_read() - bytes,
+                answer,
+            ));
+        };
+        let window =
+            |journal: &mut Journal| match journal.served_after(Some(&after), serve).unwrap() {
+                Some(rows) => format!("{} rows", rows.len()),
+                None => "not on the path".to_owned(),
+            };
+        let median = |journal: &mut Journal| {
+            let mut times: Vec<Duration> = (0..WARM_READS)
+                .map(|_| {
+                    let started = Instant::now();
+                    journal.served_after(Some(&after), serve).unwrap().unwrap();
+                    started.elapsed()
+                })
+                .collect();
+            times.sort_unstable();
+            format!("median of {WARM_READS}: {:?}", times[WARM_READS / 2])
+        };
+
+        let path = copy("window.jsonl");
+        let mut journal = Journal::new(&path, SESSION);
+        timed("first window read, new reader", &mut journal, &mut |j| {
+            window(j)
+        });
+        append(&path, &[message(&id(size), Some(&id(size - 1)), &body)]);
+        timed("window read after one append", &mut journal, &mut |j| {
+            window(j)
+        });
+        timed("warm window read, no append", &mut journal, &mut |j| {
+            median(j)
+        });
+        timed("point read of the oldest entry", &mut journal, &mut |j| {
+            format!("{} found", j.entries(&[&id(0)]).unwrap().len())
+        });
+        timed(
+            "warm window read after that point read",
+            &mut journal,
+            &mut |j| median(j),
+        );
+
+        let mut journal = Journal::new(&base, SESSION);
+        timed("whole-path read, new reader", &mut journal, &mut |j| {
+            format!("{} entries", j.path().unwrap().len())
+        });
+        let mut journal = Journal::new(&base, SESSION);
+        timed(
+            "lookup of an id off the path, new reader",
+            &mut journal,
+            &mut |j| format!("{} found", j.entries(&["x"]).unwrap().len()),
+        );
+        let mut journal = Journal::new(&base, SESSION);
+        timed(
+            "lookup of an id not in the journal, new reader",
+            &mut journal,
+            &mut |j| format!("{} found", j.entries(&["missing"]).unwrap().len()),
+        );
+
+        let path = copy("inside.jsonl");
+        let mut journal = Journal::new(&path, SESSION);
+        window(&mut journal);
+        append(&path, &[message("y", Some(&id(size - 100)), "branch")]);
+        timed("branch inside the window", &mut journal, &mut |j| window(j));
+
+        let path = copy("before.jsonl");
+        let mut journal = Journal::new(&path, SESSION);
+        window(&mut journal);
+        append(
+            &path,
+            &[message("z", Some(&id(size - WINDOW - 200)), "branch")],
+        );
+        timed("branch before the window's start", &mut journal, &mut |j| {
+            window(j)
+        });
+
+        eprintln!("journal read cost: entries={size} file_bytes={file_bytes}");
+        for (name, elapsed, bytes, answer) in rows {
+            eprintln!("journal read cost: entries={size} | {name} | {elapsed:?} | {bytes} bytes read | {answer}");
+        }
+    }
+}

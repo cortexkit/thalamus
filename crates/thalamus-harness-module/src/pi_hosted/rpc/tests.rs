@@ -446,3 +446,74 @@ async fn a_stop_completes_when_pis_answer_to_the_clear_is_too_long_to_read() {
     assert_eq!(pi.kinds(), ["clear_queue", "abort"]);
     assert_eq!(pi.rpc.busy(), Some(false));
 }
+
+/// What reading Pi's stdout costs the module, for a reply streamed in 1,000 and in 150,000
+/// deltas. Pi writes each delta as a `message_update` record of a few hundred bytes, and
+/// repeats the whole reply in `message_end`, `turn_end` and `agent_end` (the reply here is
+/// 156 KB, as a long one is). Each stream also holds the user message that started the
+/// turn and the answer to a `get_state`, so the reader still counts and answers what it
+/// acts on. Prints the read's time, the stream's bytes and the time per record. Run in
+/// release mode with `--nocapture`; `THALAMUS_COST_SIZES` (comma-separated) measures only
+/// those sizes.
+#[tokio::test]
+#[ignore = "a measurement: run in release mode with --nocapture"]
+async fn stdout_read_cost_at_1k_and_150k_records() {
+    let sizes: Vec<usize> = std::env::var("THALAMUS_COST_SIZES")
+        .map(|sizes| {
+            sizes
+                .split(',')
+                .map(|s| s.trim().parse().unwrap())
+                .collect()
+        })
+        .unwrap_or_else(|_| vec![1_000, 150_000]);
+    let reply_text = "word ".repeat(156_000 / 5);
+    let reply = json!({"role": "assistant", "content": [{"type": "text", "text": reply_text}],
+        "api": "anthropic-messages", "provider": "anthropic", "model": "claude",
+        "usage": {"input": 10, "output": 2000, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2010},
+        "stopReason": "stop", "timestamp": 1_762_000_000_000u64});
+    for size in sizes {
+        let mut lines = vec![
+            json!({"type": "agent_start"}),
+            json!({"type": "message_start", "message": {"role": "user", "content": "go"}}),
+            json!({"type": "message_end", "message": {"role": "user", "content": "go"}}),
+            json!({"type": "message_start", "message": {"role": "assistant", "content": []}}),
+        ];
+        for n in 0..size {
+            lines.push(json!({"type": "message_update",
+                "message": {"role": "assistant", "content": [], "api": "anthropic-messages",
+                    "provider": "anthropic", "model": "claude", "stopReason": "stop",
+                    "timestamp": 1_762_000_000_000u64},
+                "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0,
+                    "delta": format!("delta {n:>32} ")}}));
+        }
+        lines.push(json!({"type": "message_end", "message": reply}));
+        lines.push(json!({"type": "turn_end", "message": reply, "toolResults": []}));
+        lines.push(json!({"type": "agent_end", "messages": [reply]}));
+        lines.push(json!({"type": "agent_settled", "aborted": false}));
+        lines.push(
+            json!({"id": "thalamus-1", "type": "response", "command": "get_state",
+            "success": true, "data": {"isStreaming": false, "thinkingLevel": "medium",
+                "model": {"provider": "anthropic", "id": "claude"}}}),
+        );
+        let records = lines.len();
+        let stream: Vec<u8> = lines
+            .iter()
+            .flat_map(|line| {
+                let mut text = pi_order(line).into_bytes();
+                text.push(b'\n');
+                text
+            })
+            .collect();
+        drop(lines);
+        let rpc = PiRpc::spawn("cost", tokio::io::empty(), tokio::io::sink());
+        let started = std::time::Instant::now();
+        read(Arc::downgrade(&rpc), &stream[..]).await;
+        let elapsed = started.elapsed();
+        assert_eq!(rpc.stored(), 1, "the user message is counted");
+        eprintln!(
+            "stdout read cost: deltas={size} records={records} bytes={} | {elapsed:?} | {:?} per record",
+            stream.len(),
+            elapsed / records as u32
+        );
+    }
+}
