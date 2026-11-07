@@ -46,6 +46,7 @@ pub mod runner;
 pub mod session_events;
 pub mod session_rows;
 mod stream_digest;
+pub mod vault_relay;
 pub mod wire;
 
 pub const MODULE_ID: &str = "thalamus-harness";

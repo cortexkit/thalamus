@@ -447,6 +447,7 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
         poll: Duration::from_millis(100),
         host: std::sync::Arc::new(crate::pi_head::PiHeadHost::new(ledger).unwrap()),
         attach_within: Duration::from_secs(120),
+        vault_relay: None,
     }
 }
 
@@ -525,6 +526,93 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
     )
     .unwrap_err();
     assert!(error.contains("@cortexkit/pi-anthropic-auth"), "{error}");
+}
+
+/// With the vault relay, a head's launch carries the relay's address, its token and the
+/// hosted marker instead of any vault connection setting the configuration names; with
+/// none (above) it carries the configured settings, unchanged.
+#[test]
+fn a_head_launch_carries_the_vault_relay_instead_of_vault_settings() {
+    let layout = Layout::new("demo");
+    let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
+    let head = check(&layout.data, "demo", &layout.session_file).unwrap();
+    let extension = layout.data.join("pi-extension-012345678");
+    std::fs::create_dir_all(&extension).unwrap();
+    std::fs::write(extension.join("index.ts"), "export default () => {};\n").unwrap();
+    let mut settings = settings(&layout, &home, Some("012345678"));
+    settings.hosted.env.extend([
+        (
+            "PI_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE".to_owned(),
+            "/vault/enrollment.json".to_owned(),
+        ),
+        ("PI_OFFLINE".to_owned(), "1".to_owned()),
+    ]);
+    settings.vault_relay = Some(crate::vault_relay::HostVault::Relay(
+        crate::vault_relay::Launch {
+            address: "/data/vault-relay/relay.sock".into(),
+            token: "relay-token".into(),
+        },
+    ));
+    let launch = launch_for(&head, &settings, "the-launch-token").unwrap();
+    let env: std::collections::BTreeMap<String, OsString> = launch.env.into_iter().collect();
+    let names: Vec<&str> = env.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "CORTEXKIT_VAULT_HOST",
+            "PI_ANTHROPIC_AUTH_FILE",
+            "PI_OFFLINE",
+            "THALAMUS_HEAD_DISCOVERY_FILE",
+            "THALAMUS_HEAD_LAUNCH",
+            "THALAMUS_VAULT_RELAY",
+            "THALAMUS_VAULT_RELAY_TOKEN",
+        ]
+    );
+    assert_eq!(env["CORTEXKIT_VAULT_HOST"], "thalamus");
+    assert_eq!(env["THALAMUS_VAULT_RELAY"], "/data/vault-relay/relay.sock");
+    assert_eq!(env["THALAMUS_VAULT_RELAY_TOKEN"], "relay-token");
+}
+
+/// The module process for `vault_relay::identity_tests::a_started_pi_head_holds_no_daemon_identity`:
+/// it starts a hosted head's Pi (a stand-in that runs on until its stdin ends) as the
+/// module does, with the vault relay, and reports what that Pi holds.
+#[cfg(target_os = "linux")]
+pub(crate) mod identity {
+    use super::*;
+    use crate::vault_relay::identity_tests as module;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a module process that vault_relay's a_started_pi_head_holds_no_daemon_identity starts"]
+    async fn pi_head_module() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(report) = module::report_path() else {
+            return;
+        };
+        module::take_nonce();
+        let layout = Layout::new("demo");
+        let bin = layout.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("pi"), "#!/bin/sh\nexec /bin/cat > /dev/null\n").unwrap();
+        std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(layout.root.join("node")).unwrap();
+        let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
+        let extension = layout.data.join("pi-extension-012345678");
+        std::fs::create_dir_all(&extension).unwrap();
+        std::fs::write(extension.join("index.ts"), "export default () => {};\n").unwrap();
+        let relay = module::relay(&layout.data);
+        let mut settings = settings(&layout, &home, Some("012345678"));
+        settings.hosted.env = module::configured_env();
+        settings.vault_relay = Some(crate::vault_relay::HostVault::Relay(relay.launch()));
+        let head = check(&layout.data, "demo", &layout.session_file).unwrap();
+        let launch = launch_for(&head, &settings, "the-launch-token").unwrap();
+        let (mut pi, stdio) = thalamus_harness_pi::host::start_head(launch).await.unwrap();
+        let pid = pi.record().process.pid;
+        module::settled(pid, "/bin/cat").await;
+        module::write_report(&report, module::describe(pid));
+        drop(stdio);
+        let _ = pi.shutdown().await;
+        drop(relay);
+    }
 }
 
 #[cfg(target_os = "linux")]
