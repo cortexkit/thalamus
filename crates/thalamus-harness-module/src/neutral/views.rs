@@ -9,7 +9,9 @@
 //! so both sides agree on what the model sees. It is checked again when it comes to
 //! apply, because the transcript may have changed in between (a revert, a host edit);
 //! a view that no longer fits is dropped and reported, and the runner keeps rendering
-//! with the view it had (V6).
+//! with the view it had (V6). Both checks include rule PR6: a view that removes the turn
+//! the request ends on would leave the request ending on the model's own reply, which
+//! providers refuse, so it is refused as `final_turn_removed`.
 //!
 //! A long session is read as a window: the entries after the applied view's cut
 //! ([`WindowBase`]), which are all a request renders. So a step's work follows what the
@@ -504,6 +506,10 @@ pub fn cut_through(view: &View) -> Option<&String> {
 
 /// Whether `view`'s edits apply to `entries`, read as `window` says (their shape:
 /// every message, part, anchor and field they name) and keep the provider rules.
+///
+/// The library's `plan` checks the shape and also rule PR6 (its `check_final_turn`): the
+/// newest entry with parts keeps its last tool call, or one of its parts, and no cut
+/// reaches it. Calling `check_final_turn` here as well would only run that check twice.
 fn fits(
     view: &View,
     entries: &[Entry],

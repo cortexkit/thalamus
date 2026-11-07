@@ -1,7 +1,7 @@
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, RuleBreak, SignedParts};
 use cortexkit_role_compaction::view::{Edit, EditOp, View, ViewRefusal};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::{Fit, Views};
 use crate::neutral::{opencode2, Known};
@@ -10,7 +10,10 @@ fn rules(signed_parts: SignedParts) -> ProviderRules {
     ProviderRules::new(signed_parts, EditCost::Suffix)
 }
 
-/// A person's question, a reply with signed thinking, and a second question.
+/// A person's question, a reply with signed thinking, a second question and its answer.
+/// The transcript ends on that answer, so a view may drop the second question: the view
+/// library refuses a view that removes the turn the transcript ends on (the compaction
+/// contract's rule PR6).
 fn entries() -> Vec<Entry> {
     let messages = vec![
         json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "first"}),
@@ -18,6 +21,8 @@ fn entries() -> Vec<Entry> {
                "content": [{"type": "reasoning", "text": "thinking", "native": {"signature": "sig"}},
                            {"type": "text", "text": "answer"}]}),
         json!({"id": "u2", "type": "user", "time": {"created": 3}, "text": "second"}),
+        json!({"id": "a2", "type": "assistant", "time": {"created": 4},
+               "content": [{"type": "text", "text": "second answer"}]}),
     ];
     opencode2::entries(&messages, 1, &Known::default()).unwrap()
 }
@@ -231,6 +236,91 @@ fn a_pending_view_that_no_longer_fits_at_the_boundary_is_dropped_and_reported() 
     assert_eq!(
         views.at_step_boundary(reverted, None, &rules),
         Some((2, ViewRefusal::UnknownMessage { mid: "u2".into() }))
+    );
+    assert_eq!(views.applied.as_ref().map(|view| view.version), Some(1));
+    assert_eq!(views.pending, None);
+}
+
+/// The view library's own vectors for the compaction contract's rule PR6, which says a
+/// view never removes the turn the request ends on, copied unchanged into
+/// `final_turn_cases.json`. Each case's view goes through [`Views::accept`], as a
+/// `session.apply_view` or a ride's answer does. A view the library plans is kept for the
+/// next step boundary. A view it refuses gets the library's own refusal, in the wire
+/// form the provider reads, and leaves the views as they were. The refusals are compared
+/// as JSON, so this test also builds against a library without the rule and fails there.
+#[test]
+fn the_view_librarys_final_turn_vectors_are_what_accepting_a_view_answers() {
+    let file: Value = serde_json::from_str(include_str!("final_turn_cases.json")).unwrap();
+    let cases = file["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 7);
+    let rules = rules(SignedParts::None);
+    let mut refused = 0;
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let input = &case["input"];
+        let entries: Vec<Entry> = serde_json::from_value(input["entries"].clone()).unwrap();
+        let edits: Vec<Edit> = serde_json::from_value(input["edits"].clone()).unwrap();
+        let view = View::seal(1, edits);
+        let mut views = Views::default();
+        let answer = views.accept(view.clone(), &entries, None, &rules);
+        match case["output"].get("refused") {
+            Some(refusal) => {
+                let Err(Fit::Refused(got)) = answer else {
+                    panic!("{name}: expected the refusal {refusal}, got {answer:?}");
+                };
+                assert_eq!(serde_json::to_value(&got).unwrap(), *refusal, "{name}");
+                assert_eq!(
+                    views,
+                    Views::default(),
+                    "{name}: a refused view changes nothing"
+                );
+                refused += 1;
+            }
+            None => {
+                assert_eq!(answer, Ok(()), "{name}");
+                assert_eq!(views.pending, Some(view), "{name}");
+            }
+        }
+        // The copy still agrees with the library the module is built with.
+        assert_eq!(
+            cortexkit_compaction_view::vectors::call("plan", input.clone()),
+            case["output"],
+            "{name}"
+        );
+    }
+    assert_eq!(refused, 4);
+}
+
+/// A pending view is checked against rule PR6 again at the step boundary. Here a revert
+/// removed the answer that ended the transcript after the view was accepted, so the
+/// view's drop of the second question would now leave the request ending on the model's
+/// earlier reply. The view is dropped and reported as `final_turn_removed`, and the view
+/// already applied stays.
+#[test]
+fn a_pending_view_that_would_remove_the_final_turn_after_a_revert_is_refused_at_the_boundary() {
+    let entries = entries();
+    let rules = rules(SignedParts::None);
+    let mut views = Views::default();
+    views
+        .accept(View::seal(1, vec![]), &entries, None, &rules)
+        .unwrap();
+    views.at_step_boundary(&entries, None, &rules);
+    views
+        .accept(
+            View::seal(2, vec![drop(2, "u2", "text")]),
+            &entries,
+            None,
+            &rules,
+        )
+        .unwrap();
+    let reverted = &entries[..3];
+    let (version, refusal) = views
+        .at_step_boundary(reverted, None, &rules)
+        .expect("the pending view is refused");
+    assert_eq!(version, 2);
+    assert_eq!(
+        serde_json::to_value(&refusal).unwrap(),
+        json!({"code": "rule", "rule": "final_turn_removed", "index": 0})
     );
     assert_eq!(views.applied.as_ref().map(|view| view.version), Some(1));
     assert_eq!(views.pending, None);
