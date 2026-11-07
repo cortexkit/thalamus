@@ -987,7 +987,10 @@ impl HeadTools {
     /// provider's late-results feed; a lost read-only call is sent again at once. Old
     /// tombstones go.
     pub(super) fn resume(self: &Arc<Self>) {
-        if self.host.is_none() || tokio::runtime::Handle::try_current().is_err() {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
         if let Err(error) = self.runner.prune_tool_call_tombstones() {
@@ -1001,7 +1004,8 @@ impl HeadTools {
             }
         };
         for (reference, record) in open {
-            if record.incarnation == self.incarnation {
+            // Another host's call is that host's tools' to take up.
+            if record.incarnation == self.incarnation || !self.runner.runs_on(&reference, &host) {
                 continue;
             }
             if record.state == CallState::Dispatched && pure(&record) {
@@ -1024,13 +1028,13 @@ impl HeadTools {
                 self.attach(&reference, &record);
             }
         }
-        self.resume_notices();
+        self.resume_notices(&host);
     }
 
     /// Wait again for the late result of every call an earlier run of the module handed
     /// back on the person's steer whose notice wasn't sent, and send it as that notice.
     /// This only reads the provider's late-results feed: no call is sent again.
-    fn resume_notices(&self) {
+    fn resume_notices(&self, host: &Arc<dyn crate::runner::host::Host>) {
         let waiting = match self.runner.waiting_notices() {
             Ok(waiting) => waiting,
             Err(error) => {
@@ -1039,6 +1043,9 @@ impl HeadTools {
             }
         };
         for waiting in waiting {
+            if !self.runner.runs_on(&waiting.session_ref, host) {
+                continue;
+            }
             // A session that can no longer be reached is tried again at the next start;
             // a retired one's rows go with its other rows.
             let Some(source) = late_source(

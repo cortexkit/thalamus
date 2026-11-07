@@ -173,6 +173,21 @@ impl Runner {
         })
     }
 
+    /// Whether the session `session_ref` runs on `host`. One module can host several
+    /// harnesses over one store, and each host's plan tool calls are served by that host's
+    /// own [`crate::head_tools::HeadTools`], which takes up again at start only its own
+    /// sessions' calls: a call taken up by two of them would be sent again twice, and its
+    /// late notice delivered twice. A session the runner no longer holds runs on none.
+    pub(crate) fn runs_on(&self, session_ref: &str, host: &Arc<dyn host::Host>) -> bool {
+        matches!(self.session(session_ref), Ok(Some(record))
+            if self.host_for(&record).is_ok_and(|own| std::ptr::addr_eq(Arc::as_ptr(own), Arc::as_ptr(host))))
+    }
+
+    /// The host registered for `harness`'s sessions, if one is.
+    pub(crate) fn host_of_harness(&self, harness: &str) -> Option<Arc<dyn host::Host>> {
+        self.hosts.get(harness).cloned()
+    }
+
     /// Call `key` was handed back on the person's steer: record `outcome`, its interim
     /// result, and that its late result is owed to the session as a notice, in one
     /// transaction ([`store::Tx::settle_yielded_call`]).
