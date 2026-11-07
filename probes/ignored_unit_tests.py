@@ -255,7 +255,8 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_OPENCODE2_BIN: a private OpenCode 2.0.26 from `probes/opencode2/install.sh`, never
     # the operator's install. Readiness, auth, stop and failed-bridge refusal; the bridge token
     # stays out of the model's shell tool and the server's launch environment; and SIGKILL
-    # escalation reporting, not signalling, detached tool groups.
+    # escalation, which reports the process groups that tools started outside the server's
+    # own group without signalling them.
     "thalamus-harness-opencode host::tests::real_opencode2_private_host",
     "thalamus-harness-opencode host::tests::real_opencode2_bridge_token_stays_out_of_tool_shell",
     "thalamus-harness-opencode host::tests::real_opencode2_kill_escalation_reports_tool_groups",
