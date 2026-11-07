@@ -815,7 +815,11 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
         &owner,
         &scope.scope_ref,
         scope.epoch,
-        format!("reserved:{}", crate::MODULE_ID),
+        // The custodian is the module this process runs as, which carried the call.
+        format!(
+            "reserved:{}",
+            crate::config::ModuleMode::running().module_id()
+        ),
         &call_key,
         "consented-after-restart",
         1_780_000_000_000,

@@ -234,7 +234,9 @@ impl Hosted {
         let event = format!("event-{}", late.len());
         late.push(json!({
             "kind": "result", "owner": "reserved:core", "ref": "head-tools-test",
-            "scope_epoch": 1, "custodian": format!("reserved:{}", crate::MODULE_ID),
+            "scope_epoch": 1,
+            // The module this process runs as carries the calls.
+            "custodian": format!("reserved:{}", crate::config::ModuleMode::running().module_id()),
             "call_key": key, "event_id": event, "settled_at": 1,
             "result": {"content": [{"type": "text", "text": text}]},
         }));
