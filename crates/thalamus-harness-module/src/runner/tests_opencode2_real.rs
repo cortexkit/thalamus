@@ -1041,7 +1041,10 @@ async fn real_opencode2_pages_carry_a_steps_reasoning_estimate() {
             assert_eq!(params["token_family_exact"], false, "{params}");
         }
     }
-    assert!(counted_notices > 0, "no notice carried a count: {notices:?}");
+    assert!(
+        counted_notices > 0,
+        "no notice carried a count: {notices:?}"
+    );
     rig.running.shutdown().await;
 }
 

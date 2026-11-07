@@ -3423,7 +3423,14 @@ async fn real_pi_head_pages_carry_a_steps_reasoning_estimate() {
     )
     .await;
     let runner = f.endpoint.runner.clone();
-    core_turn(&runner, &core, &mut pi, "thinks", "THINK_USAGE, then answer.").await;
+    core_turn(
+        &runner,
+        &core,
+        &mut pi,
+        "thinks",
+        "THINK_USAGE, then answer.",
+    )
+    .await;
 
     let mut provider = core.clone();
     provider.principal = Some(subc_protocol::Principal::Reserved {
@@ -3492,7 +3499,10 @@ async fn real_pi_head_pages_carry_a_steps_reasoning_estimate() {
             assert_eq!(params["token_family"], json!(family), "{params}");
         }
     }
-    assert!(counted_notices > 0, "no notice carried a count: {notices:?}");
+    assert!(
+        counted_notices > 0,
+        "no notice carried a count: {notices:?}"
+    );
 }
 
 /// Core sends `prompt` and the test waits for Pi to settle the turn it starts, with no
