@@ -106,7 +106,10 @@ pub(super) fn list(
 pub(super) fn can_hand_back(tool: &CatalogTool, late_results: bool) -> bool {
     late_results
         && tool.result_format == Some(ResultFormat::ToolResultV1)
-        && tool.capabilities.iter().any(|tag| tag == CALL_YIELD_TOOL_TAG)
+        && tool
+            .capabilities
+            .iter()
+            .any(|tag| tag == CALL_YIELD_TOOL_TAG)
 }
 
 /// Whether a provider's reply is the held reply that answers a yield: `held: {reason:
@@ -140,7 +143,10 @@ pub(super) fn interim(reply: &Value) -> Value {
 /// keeps waiting under its ordinary limits, and is never cancelled or sent again here.
 /// `provider` is the runner's tool provider, which the session's calls were sent through.
 /// The returned task ends once every ask was answered or gave up.
-pub(crate) fn hand_back(provider: &Arc<dyn Provider>, session: &str) -> tokio::task::JoinHandle<()> {
+pub(crate) fn hand_back(
+    provider: &Arc<dyn Provider>,
+    session: &str,
+) -> tokio::task::JoinHandle<()> {
     let calls: Vec<Arc<Waiting>> = registry()
         .get(&(provider_key(provider), session.to_owned()))
         .into_iter()
@@ -230,9 +236,13 @@ pub(crate) async fn deliver_late_notice(
     let key = call.call.call_key.clone();
     let waiter = late_waiter(&ledger, &call.provider, &key, source);
     let result = loop {
-        if let Some(result) =
-            stored_late_result(&ledger, &call.provider, &key, &call.scope, &call.call.carrier)
-        {
+        if let Some(result) = stored_late_result(
+            &ledger,
+            &call.provider,
+            &key,
+            &call.scope,
+            &call.call.carrier,
+        ) {
             break result;
         }
         waiter.woken().await;

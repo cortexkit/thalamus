@@ -330,7 +330,12 @@ impl Rig {
         binding
     }
 
-    pub(super) async fn call(&self, binding: &super::Binding, method: &str, params: Value) -> Value {
+    pub(super) async fn call(
+        &self,
+        binding: &super::Binding,
+        method: &str,
+        params: Value,
+    ) -> Value {
         let body = json!({"method": method, "params": params}).to_string();
         // Boxed: a send's dispatch is a deep future, and a test that waits on it beside
         // other work (`sampling`) would otherwise hold it on the test thread's stack.
@@ -1423,6 +1428,8 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "notices",
         "message_marks",
         "history_intake",
+        "call_yield",
+        "stop_all",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),

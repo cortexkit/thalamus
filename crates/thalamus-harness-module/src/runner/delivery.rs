@@ -326,6 +326,8 @@ pub(super) fn person_steer(
         &sender,
         object.get("delivery").unwrap_or(&Value::Null),
         object.get("notice") == Some(&Value::Bool(true)),
-        object.get("speaks_for").is_some_and(|marks| !marks.is_null()),
+        object
+            .get("speaks_for")
+            .is_some_and(|marks| !marks.is_null()),
     )
 }

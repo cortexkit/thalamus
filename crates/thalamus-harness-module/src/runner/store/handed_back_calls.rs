@@ -47,7 +47,11 @@ fn waiting_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WaitingNotice> 
             provider: row.get(2)?,
             tool: row.get(5)?,
             scope: serde_json::from_str(&scope).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+                rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
             })?,
         },
     })

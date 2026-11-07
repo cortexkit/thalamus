@@ -32,7 +32,11 @@ impl Tx<'_> {
         stored
             .map(|reply| {
                 serde_json::from_str(&reply).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
                 })
             })
             .transpose()
@@ -50,6 +54,8 @@ impl Tx<'_> {
             "INSERT OR IGNORE INTO harness_runner_stop_all(session_ref,request_id,reply,stored_at) VALUES (?1,?2,?3,?4)",
             params![self.session_ref, request_id, reply.to_string(), now as i64],
         )?;
-        Ok(self.stop_all_reply(request_id)?.unwrap_or_else(|| reply.clone()))
+        Ok(self
+            .stop_all_reply(request_id)?
+            .unwrap_or_else(|| reply.clone()))
     }
 }

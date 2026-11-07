@@ -341,6 +341,20 @@ pub use bash_notices::ProviderNotice;
 mod call_yield;
 pub(crate) use call_yield::{deliver_late_notice, hand_back, HandedBack, NoticeDone};
 
+/// List call `call_key` of session `session`, sent to `module_id` on `route`, as a waiting
+/// call that can be handed back, as a running call of a tagged tool is: for tests of what
+/// asks for a hand-back. Dropping the answer takes the call off the list.
+#[cfg(test)]
+pub(crate) fn list_waiting_for_test(
+    provider: &Arc<dyn Provider>,
+    session: &str,
+    module_id: &str,
+    call_key: &str,
+    route: Arc<dyn Route>,
+) -> impl Drop {
+    call_yield::list(provider, session, module_id, call_key, route)
+}
+
 /// Where a provider's own notices for a session go.
 #[derive(Clone)]
 pub enum NoticeTarget {
@@ -1559,8 +1573,9 @@ impl OwnerLane {
             bind: context.bind,
             carrier: context.carrier,
             notified: Arc::default(),
-            late_results: catalog
-                .declares(cortexkit_role_tool_provider::catalog::session_capabilities::LATE_RESULTS),
+            late_results: catalog.declares(
+                cortexkit_role_tool_provider::catalog::session_capabilities::LATE_RESULTS,
+            ),
         }))
     }
 
@@ -1738,9 +1753,26 @@ impl OwnerLane {
                         && held_reason(tool, value).is_some()
                         && call_yield::is_yielded_reply(value)
                     {
-                        self.handed_back(target, &route, &session, tool, call_id, identity.log, &result)
+                        self.handed_back(
+                            target,
+                            &route,
+                            &session,
+                            tool,
+                            call_id,
+                            identity.log,
+                            &result,
+                        )
                     } else if let Some(reason) = held_reason(tool, value) {
-                        self.held.lock().unwrap_or_else(|p| p.into_inner()).insert(call_id.into(), cortexkit_role_llm_runner::run::HeldCall::new(call_id, name, &self.module_id, reason, crate::now().0));
+                        self.held.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                            call_id.into(),
+                            cortexkit_role_llm_runner::run::HeldCall::new(
+                                call_id,
+                                name,
+                                &self.module_id,
+                                reason,
+                                crate::now().0,
+                            ),
+                        );
                         if let Some(log) = identity.log {
                             log.held();
                         }

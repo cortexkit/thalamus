@@ -214,7 +214,10 @@ async fn rig(yielding: Arc<Yielding>) -> Rig {
     let (root, ledger) = tests::freeze_ledger();
     let provider: Arc<dyn Provider> = Arc::new(YieldingProvider(yielding.clone()));
     let selections =
-        vec![serde_json::from_value(json!({"module_id": "prefrontal-core", "allow": "all"})).unwrap()];
+        vec![
+            serde_json::from_value(json!({"module_id": "prefrontal-core", "allow": "all"}))
+                .unwrap(),
+        ];
     let lane = Lane::freeze_carried_by(
         crate::MODULE_ID,
         provider.clone(),
@@ -309,20 +312,34 @@ async fn a_handed_back_call_ends_on_its_interim_content_and_its_result_comes_as_
     let interim = Outcome::Completed {
         result: json!({"content": [{"type": "text", "text": "Still waiting on the worker."}]}),
     };
-    assert_eq!(outcome, interim, "the call ends on the held reply's content, without `held`");
-    assert!(rig.lane.held_calls().is_empty(), "a handed-back call is never a held call");
+    assert_eq!(
+        outcome, interim,
+        "the call ends on the held reply's content, without `held`"
+    );
+    assert!(
+        rig.lane.held_calls().is_empty(),
+        "a handed-back call is never a held call"
+    );
     assert!(!rig.log.held.load(Ordering::SeqCst));
     let (recorded, recorded_outcome) = rig.log.yielded.lock().unwrap().clone().unwrap();
     assert_eq!(recorded.call.carrier, crate::MODULE_ID);
     assert_eq!(recorded.call.call_key, "msg_1/call_1");
     assert_eq!(recorded.provider, "prefrontal-core");
     assert_eq!(recorded.tool, "work");
-    assert_eq!(recorded_outcome, interim, "the outcome is recorded with the identity");
+    assert_eq!(
+        recorded_outcome, interim,
+        "the outcome is recorded with the identity"
+    );
 
     rig.hand_back().await;
-    assert_eq!(rig.yielding.named("tool.yield").len(), 1, "a call is asked once");
+    assert_eq!(
+        rig.yielding.named("tool.yield").len(),
+        1,
+        "a call is asked once"
+    );
 
-    rig.yielding.finish("msg_1/call_1", "The worker finished: 3 files changed.");
+    rig.yielding
+        .finish("msg_1/call_1", "The worker finished: 3 files changed.");
     tokio::time::timeout(Duration::from_secs(10), async {
         while !rig.log.noticed.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(20)).await;

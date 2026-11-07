@@ -255,7 +255,13 @@ impl Route for FakeRoute {
             return Ok(answer);
         }
         if body["name"] == "tool.stop_session" {
-            if self.provider.stop_hangs.lock().unwrap().contains(&self.module) {
+            if self
+                .provider
+                .stop_hangs
+                .lock()
+                .unwrap()
+                .contains(&self.module)
+            {
                 std::future::pending::<()>().await;
             }
             return Ok(self
@@ -323,7 +329,13 @@ impl Route for FakeRoute {
             .unwrap_or_default();
         let mut answer = json!({"generation": "fake",
             "catalog_digest": format!("catalog-{}{salt}", self.module)});
-        if self.provider.late_results.lock().unwrap().contains(&self.module) {
+        if self
+            .provider
+            .late_results
+            .lock()
+            .unwrap()
+            .contains(&self.module)
+        {
             answer["capabilities"] = json!({"late_results": true});
         }
         if let Some(commands) = self.provider.commands.lock().unwrap().get(&self.module) {

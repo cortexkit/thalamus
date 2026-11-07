@@ -33,6 +33,8 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "notices",
         "message_marks",
         "head_selection",
+        "call_yield",
+        "stop_all",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =

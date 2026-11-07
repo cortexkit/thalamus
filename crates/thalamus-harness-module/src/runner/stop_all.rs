@@ -20,8 +20,8 @@ impl Runner {
         binding: &Binding,
         params: &Value,
     ) -> Result<Value, Refusal> {
-        let deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_millis(contract::BUDGET_MS);
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_millis(contract::BUDGET_MS);
         // A session on a runner without the group (a Claude Code session in the same
         // module, say) doesn't have the op.
         if !groups_for_harness(self.mode, binding.harness()).contains(&groups::STOP_ALL) {
@@ -100,23 +100,35 @@ impl Runner {
     }
 
     /// Wait until run `run_id`'s end is stored, or `deadline` passes. Answers whether it
-    /// ended.
+    /// ended. The host reports the cancelled turn's end on its own; asking it to catch up
+    /// and observing each time makes the end stored as soon as the host has it.
     async fn turn_end_stored(
         &self,
         session_ref: &str,
         run_id: &str,
         deadline: tokio::time::Instant,
     ) -> bool {
-        loop {
+        let ended = || {
             let run: Option<RunRecord> = self
                 .store
                 .read(session_ref, |tx| tx.run(run_id))
                 .ok()
                 .flatten();
-            if run.is_none_or(|run| run.terminal()) {
+            run.is_none_or(|run| run.terminal())
+        };
+        loop {
+            if ended() {
                 return true;
             }
-            if tokio::time::Instant::now() + TURN_END_POLL > deadline {
+            let observed = tokio::time::timeout_at(deadline, async {
+                self.catch_up(session_ref).await;
+                self.observe(session_ref).await;
+            })
+            .await;
+            if ended() {
+                return true;
+            }
+            if observed.is_err() || tokio::time::Instant::now() + TURN_END_POLL > deadline {
                 return false;
             }
             tokio::time::sleep(TURN_END_POLL).await;
@@ -142,21 +154,18 @@ impl Runner {
             return providers.iter().map(unreachable).collect();
         };
         // Only a provider whose manifest declares `stop-session/v1` serves the op.
-        let declared = match tokio::time::timeout_at(
-            deadline,
-            tools.modules_providing(STOP_SESSION_V1),
-        )
-        .await
-        {
-            Ok(Ok(declared)) => declared,
-            Ok(Err(_)) => return providers.iter().map(unreachable).collect(),
-            Err(_) => {
-                return providers
-                    .iter()
-                    .map(|provider| ProviderStop::new(provider, outcomes::NO_ANSWER))
-                    .collect()
-            }
-        };
+        let declared =
+            match tokio::time::timeout_at(deadline, tools.modules_providing(STOP_SESSION_V1)).await
+            {
+                Ok(Ok(declared)) => declared,
+                Ok(Err(_)) => return providers.iter().map(unreachable).collect(),
+                Err(_) => {
+                    return providers
+                        .iter()
+                        .map(|provider| ProviderStop::new(provider, outcomes::NO_ANSWER))
+                        .collect()
+                }
+            };
         // The route binds as the session's tool routes do, so the provider finds the
         // session's work by the bind's attested key, never by anything in the request.
         let bind = crate::native_tools::tool_bind(&host.native_id.0, Some(&session.session_bind()));
