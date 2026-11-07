@@ -1069,6 +1069,30 @@ fn open_source(path: &Path) -> Result<Connection, String> {
     .map_err(|e| format!("source store {}: {e}", path.display()))
 }
 
+/// The storage namespace the target store records for its owner (`cortexkit_owner`). The
+/// store refuses to open under any other as an ownership mismatch, and it isn't the same
+/// everywhere: the daemon's descriptor names `default` for this module's live store.
+/// A store another module owns is refused here, before anything is opened for writing.
+fn recorded_namespace(path: &Path) -> Result<String, crate::Error> {
+    let conn = open_source(path)?;
+    let (module, namespace): (String, String) = conn
+        .query_row(
+            "SELECT module_id, storage_namespace FROM cortexkit_owner",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| format!("target store {}: no recorded owner: {e}", path.display()))?;
+    if module != crate::MODULE_ID {
+        return Err(format!(
+            "target store {} belongs to {module}, not {}",
+            path.display(),
+            crate::MODULE_ID
+        )
+        .into());
+    }
+    Ok(namespace)
+}
+
 /// Move `args.sessions` from `args.from` into `args.to`, or with `args.dry_run` only
 /// report what would be copied.
 pub(crate) fn move_sessions(args: &Args) -> Result<Report, crate::Error> {
@@ -1116,7 +1140,7 @@ fn write(src: &Connection, args: &Args, plans: &[Plan]) -> Result<(), crate::Err
     }
     let descriptor = StorageDescriptor {
         module_id: crate::MODULE_ID.into(),
-        storage_namespace: crate::MODULE_ID.into(),
+        storage_namespace: recorded_namespace(&args.to)?,
         isolation: Isolation::Module,
         backend: StorageBackend::Sqlite {
             path: args.to.display().to_string(),

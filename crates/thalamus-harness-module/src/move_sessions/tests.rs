@@ -328,6 +328,39 @@ async fn a_moved_session_keeps_its_rows_under_its_new_reference() {
     drop((store, ledger, high_water));
 }
 
+/// The live store records the storage namespace the daemon's descriptor names for this
+/// module (`default`), not the module id the test stores use: the move opens the target
+/// under the namespace it records, and refuses a store another module owns.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_target_is_opened_under_the_owner_it_records() {
+    let live = stores("prefrontal-core");
+    Connection::open(&live.to)
+        .unwrap()
+        .execute("UPDATE cortexkit_owner SET storage_namespace='default'", [])
+        .unwrap();
+    // The live store's removals journal records the same owner as the store. This one
+    // was written under the test's owner, so it goes, and the open writes a new one.
+    std::fs::remove_dir_all(live.to.parent().unwrap().join("removals")).unwrap();
+    move_sessions(&args(&live, false)).unwrap();
+    let moved: i64 = read(&live.to)
+        .query_row(
+            "SELECT count(*) FROM harness_runner_session WHERE session_ref=?1",
+            [&live.to_ref],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(moved, 1);
+    let foreign = stores("prefrontal-core");
+    Connection::open(&foreign.to)
+        .unwrap()
+        .execute("UPDATE cortexkit_owner SET module_id='another-module'", [])
+        .unwrap();
+    let error = move_sessions(&args(&foreign, false))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("belongs to another-module"), "{error}");
+}
+
 /// An owner other than the old runner, such as core once it adopted the head, stays.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_adopted_heads_owner_stays() {
