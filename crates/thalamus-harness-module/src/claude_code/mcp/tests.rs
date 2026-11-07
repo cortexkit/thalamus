@@ -8,6 +8,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use std::time::Instant;
 
+mod keyed;
 mod real;
 
 /// Short enough that a test sees several progress notifications in well under a second.
@@ -924,6 +925,7 @@ pub(super) struct Hosted {
     pi: Arc<crate::pi_head::PiHeadHost>,
     pub(super) reference: String,
     pub(super) session: String,
+    ledger: crate::management::SharedLedger,
 }
 
 /// Hands out one plan to every head opened with it.
@@ -983,7 +985,7 @@ async fn hosted_with(session: &str, plan: Value) -> Hosted {
         .open_pi_head(&host, &Source(plan), &open_request(session))
         .await
         .unwrap();
-    let lane = ModuleLane::new(runner.clone(), ledger);
+    let lane = ModuleLane::new(runner.clone(), ledger.clone());
     Hosted {
         _dir: dir,
         runner,
@@ -993,6 +995,7 @@ async fn hosted_with(session: &str, plan: Value) -> Hosted {
         pi: host,
         reference,
         session: session.to_owned(),
+        ledger,
     }
 }
 

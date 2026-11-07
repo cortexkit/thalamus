@@ -783,3 +783,107 @@ fn a_normal_zero_usage_step_is_reported_not_synthetic() {
     assert_eq!(facts.input_tokens, Some(0));
     assert_eq!(facts.output_tokens, Some(0));
 }
+
+/// Add `rows` to the session file at `file`, as Claude Code appends to it.
+fn append_rows(file: &std::path::Path, rows: &[Value]) {
+    use std::io::Write;
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .unwrap();
+    for row in rows {
+        writeln!(out, "{row}").unwrap();
+    }
+}
+
+/// An answer row of response `mid` making the tool calls `ids`.
+fn calls_row(mid: &str, ids: &[&str]) -> Value {
+    let calls: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"type": "tool_use", "id": id, "name": "echo", "input": {}}))
+        .collect();
+    json!({"type": "assistant", "message": {"id": mid, "role": "assistant",
+        "model": "claude-haiku-5-5", "content": calls}})
+}
+
+/// A call's key is the response the gateway saw make its `tool_use` id, or, with that
+/// record gone (a module restart), the answer the session file holds it in. An id two
+/// responses made, as the gateway saw them or the file holds them, has no key. Whether
+/// the call's result is stored is read from the file.
+#[tokio::test]
+async fn a_calls_key_is_the_response_that_made_its_tool_use_id() {
+    use super::super::mcp::{CallKeys, Unkeyed};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let keys = SessionKeys {
+        session: Arc::downgrade(&session),
+    };
+    let gateway = host.as_ref() as &dyn super::super::gateway::GatewaySessions;
+    gateway.tool_use("ref", "msg_live", "toolu_live");
+    gateway.tool_use("ref", "msg_live", "toolu_split");
+    // Another session's response says nothing of this one's calls.
+    gateway.tool_use("other-ref", "msg_elsewhere", "toolu_live");
+    assert_eq!(
+        keys.key("toolu_live").await,
+        Ok("msg_live/toolu_live".to_owned())
+    );
+    append_rows(
+        &session.file,
+        &[
+            json!({"type": "api-request", "id": "r1"}),
+            calls_row("msg_file", &["toolu_file", "toolu_twice", "toolu_split"]),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_file", "content": "out"}]}}),
+            json!({"type": "api-request", "id": "r2"}),
+            calls_row("msg_again", &["toolu_twice"]),
+        ],
+    );
+    assert_eq!(
+        keys.key("toolu_file").await,
+        Ok("msg_file/toolu_file".to_owned())
+    );
+    assert_eq!(keys.key("toolu_twice").await, Err(Unkeyed::Ambiguous));
+    assert_eq!(
+        keys.key("toolu_split").await,
+        Err(Unkeyed::Ambiguous),
+        "the gateway and the file name different responses"
+    );
+    assert_eq!(keys.result_stored("msg_file/toolu_file").await, Ok(true));
+    assert_eq!(keys.result_stored("msg_again/toolu_twice").await, Ok(false));
+    assert_eq!(keys.result_stored("msg_live/toolu_live").await, Ok(false));
+}
+
+/// A `tool_use` id no response is known to hold is looked for in the session file for as
+/// long as a model request may go without its journal entry: a row Claude Code writes
+/// meanwhile keys the call, and an id still unheld then has no key.
+#[tokio::test]
+async fn an_unheld_tool_use_id_is_looked_for_until_the_journal_wait_ends() {
+    use super::super::mcp::{CallKeys, Unkeyed};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let keys = SessionKeys {
+        session: Arc::downgrade(&session),
+    };
+    let file = session.file.clone();
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        append_rows(
+            &file,
+            &[
+                json!({"type": "api-request", "id": "r1"}),
+                calls_row("msg_late", &["toolu_late"]),
+            ],
+        );
+    });
+    let started = Instant::now();
+    assert_eq!(
+        keys.key("toolu_late").await,
+        Ok("msg_late/toolu_late".to_owned())
+    );
+    assert!(started.elapsed() < JOURNAL_WAIT, "{:?}", started.elapsed());
+    writer.await.unwrap();
+    let started = Instant::now();
+    assert_eq!(keys.key("toolu_never").await, Err(Unkeyed::NotFound));
+    assert!(started.elapsed() >= JOURNAL_WAIT, "{:?}", started.elapsed());
+}
