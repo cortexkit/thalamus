@@ -1938,7 +1938,8 @@ async fn everything_read(rig: &Rig, runs: &[&str]) -> Value {
     })
 }
 
-/// CCTEST's upgrade: a session stored before entries were keyed by provider message id
+/// The upgrade of a Claude Code head that ran before deploy (as the first test head,
+/// CCTEST, did): a session stored before entries were keyed by provider message id
 /// holds every answer under its content hash. The first pass after the deploy keys each
 /// answer by its `msg_…` id in one write. Interrupted after any step of that write, it
 /// leaves every read as it was, history version and spend included. The next pass raises
@@ -1967,8 +1968,8 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
     assert_eq!(before["usage"]["output_tokens"], 20, "{before}");
     assert_eq!(before["runs"][0]["input_tokens"], 30, "{before}");
     assert_eq!(before["runs"][1]["input_tokens"], 70, "{before}");
-    // The deploy, a while later: the follower keys answers by provider message id from
-    // here on.
+    // The deploy, a while later: the host's file follower (`HASH_IDS` unset) keys answers
+    // by provider message id from here on.
     rig._f
         .clock
         .fetch_add(60_000, std::sync::atomic::Ordering::SeqCst);
@@ -1992,7 +1993,7 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
     };
     for (at, step) in steps.iter().enumerate() {
         // The next interruption is set before the last is lifted, so no pass of the
-        // session's follower in between finishes the write.
+        // host's file follower in between finishes the write.
         {
             let mut interrupt = INTERRUPT_REWRITE.lock().unwrap();
             interrupt.insert((reference.clone(), *step));
@@ -2114,7 +2115,8 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
         assert_eq!(refused["finished_at"], 1_767_225_608_000u64, "{form}");
         assert_eq!(refused["unanswered"], "denied", "{form}");
     }
-    // A further restart reads the whole index again and finds nothing to change.
+    // A further restart compares the runner's whole entry index with the session file
+    // again, and finds nothing to change.
     rig.restart().await;
     rig.catch_up().await;
     assert_eq!(everything_read(&rig, &runs).await, after);

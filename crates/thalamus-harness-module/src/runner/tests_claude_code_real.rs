@@ -1707,7 +1707,8 @@ async fn follow_again(rig: &Rig, reference: &str) {
     }
 }
 
-/// CCTEST's upgrade on real Claude Code 2.1.318. Three turns are stored as the build
+/// The upgrade of a Claude Code head that ran before deploy (as the first test head,
+/// CCTEST, did), on real Claude Code 2.1.318. Three turns are stored as the build
 /// before provider message ids stored them, each answer under its content hash: one
 /// whose plan tool answers, one calling a tool the plan doesn't offer, and one Claude
 /// Code interrupts on `run.cancel`. Then the module is deployed (restarted) with the
@@ -1811,7 +1812,8 @@ async fn real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write(
     }
     let before = everything_read(&rig, &binding, &runs).await;
     assert_eq!(before["stored"], json!(hashed));
-    // The deploy: the follower keys answers by provider message id from here on.
+    // The deploy: the host's file follower (`HASH_IDS` unset) keys answers by provider
+    // message id from here on.
     crate::claude_code::host::HASH_IDS
         .lock()
         .unwrap()
@@ -1940,7 +1942,8 @@ async fn real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write(
         calls >= 2,
         "the echo call and the call not offered: {after}"
     );
-    // A further restart reads the whole index again and finds nothing to change.
+    // A further restart compares the runner's whole entry index with the session file
+    // again, and finds nothing to change.
     rig.restart().await;
     follow_again(&rig, &reference).await;
     rig.runner.catch_up(&reference).await;
