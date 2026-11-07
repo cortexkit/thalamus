@@ -1967,7 +1967,11 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
     assert_eq!(before["usage"]["output_tokens"], 20, "{before}");
     assert_eq!(before["runs"][0]["input_tokens"], 30, "{before}");
     assert_eq!(before["runs"][1]["input_tokens"], 70, "{before}");
-    // The deploy: the follower keys answers by provider message id from here on.
+    // The deploy, a while later: the follower keys answers by provider message id from
+    // here on.
+    rig._f
+        .clock
+        .fetch_add(60_000, std::sync::atomic::Ordering::SeqCst);
     crate::claude_code::host::HASH_IDS
         .lock()
         .unwrap()
