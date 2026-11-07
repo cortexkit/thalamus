@@ -17,6 +17,7 @@ pub(crate) mod compaction;
 // Test-only crash points for the conformance kit; see the module's doc.
 mod admission;
 pub(crate) mod call_identity;
+mod call_records;
 #[cfg(feature = "runner-crash-hooks")]
 pub(crate) mod crash_hook;
 mod delivery;
@@ -414,6 +415,12 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // A send may carry uploads and no prompt; OpenCode 2 stores the message with its
     // files and no text.
     groups::MEDIA_ONLY_SEND,
+    // `media: "media_refs"` reads (`session.read` and raw `session.history`) serve each
+    // message as an inline read does, except that a photo or file carrying its bytes
+    // becomes, in place, the `media_ref` a descriptors read serves for it, taken from the
+    // same record made when the message was stored (`attachments::media_refs`). Readers
+    // fetch the bytes with `session.media_read`.
+    groups::MEDIA_REFS,
     // A reply's output references resolve once it is stored, against the part numbers
     // its own request showed the model, recorded when each part was first numbered.
     groups::OUTPUT_REFS,
@@ -1259,6 +1266,11 @@ pub struct Runner {
     /// may try again after a failed batch, so a failure never restarts it from the first
     /// reply on the next sweep.
     resealing: Mutex<std::collections::HashMap<String, Reseal>>,
+    /// Per session, when the media backfill ([`Self::backfill_media`]) may try again after
+    /// a step that couldn't read OpenCode 2; its progress itself is in the store.
+    media_backfill_retry: Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// Set once the media backfill is recorded finished, so later sweeps skip it.
+    media_backfill_done: std::sync::atomic::AtomicBool,
     recovery_priority: tokio::sync::Notify,
     relaunch_slots: tokio::sync::Semaphore,
     command_tasks: user_commands::Tasks,
@@ -1485,6 +1497,12 @@ impl Runner {
     ) -> Result<Arc<Self>, Error> {
         let wake = Arc::new(tokio::sync::Notify::new());
         let store = Store::open(store)?.with_high_water(high_water);
+        // A late result of a call whose record still waits for it is kept however old it
+        // gets, since the record takes it only once the module runs again.
+        ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keep_late_results_while(store::tool_call_records::LATE_KEPT_WHILE);
         // Incomplete transfers do not survive a runner lifetime. Keep their ids
         // as gone so a sender cannot mistake discarded bytes for a resumable upload.
         store.lose_open_uploads()?;
@@ -1531,6 +1549,8 @@ impl Runner {
             recovery_changed: tokio::sync::Notify::new(),
             released: Default::default(),
             resealing: Default::default(),
+            media_backfill_retry: Default::default(),
+            media_backfill_done: Default::default(),
             recovery_priority: tokio::sync::Notify::new(),
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
@@ -1772,6 +1792,18 @@ impl Runner {
             .or_default()
             .clone();
         gate.lock_owned().await
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    fn try_lock(&self, session_ref: &str) -> Option<session_lock::SessionGuard> {
+        self.locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_ref.to_owned())
+            .or_insert_with(|| Arc::new(session_lock::SessionMutex::new(session_ref)))
+            .clone()
+            .try_lock(std::panic::Location::caller())
     }
 
     /// One session's mutations run one at a time.

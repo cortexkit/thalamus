@@ -22,7 +22,16 @@ CREATE TABLE harness_runner_resealed_replies (session_ref TEXT PRIMARY KEY) WITH
 /// 3. Apps no longer show the entries earlier builds stored for sends delivered with a
 ///    tool result (`delivered_as.mode: "tool_result"`); the send's text rides inside the
 ///    tool result instead. Only sessions holding such an entry change ([`raised_by`]).
-pub(crate) const DISPLAY_RULES: u64 = 3;
+/// 4. A descriptors read serves an OpenCode 2 tool result's inline image as a
+///    `media_ref`. Which sessions hold one is known only once their messages are read
+///    back from the OpenCode 2 server, so this rule raises no session at start: it puts
+///    every live OpenCode 2 session on the media backfill's list, and that pass raises
+///    each session it changes once, when it puts the session's new records in place
+///    ([`super::media_backfill`]).
+pub(crate) const DISPLAY_RULES: u64 = 4;
+
+/// The first display rules whose change a start leaves to the media backfill.
+const MEDIA_BACKFILL_RULES: u64 = 4;
 
 /// Whether moving a store from display rules `applied` to this build's changes how
 /// `session_ref`'s stored messages are shown. `with_rides` lists the sessions holding an
@@ -75,13 +84,23 @@ impl Store {
                 raised += 1;
             }
         }
-        self.db.with_conn(|c| {
-            c.execute(
+        // The list is filled in the same transaction that records the rules, so a start
+        // that stops before it fills the list again next time.
+        let queued = self.db.with_conn_fenced(|tx| {
+            let queued = if applied < MEDIA_BACKFILL_RULES {
+                super::media_backfill::queue(tx)?
+            } else {
+                0
+            };
+            tx.execute(
                 "UPDATE harness_runner_display_rules SET applied=?1",
                 [i64::try_from(DISPLAY_RULES).unwrap_or(i64::MAX)],
-            )
-            .map(drop)
+            )?;
+            Ok(queued)
         })?;
+        if queued > 0 {
+            tracing::info!(target: "runner", queued, "OpenCode 2 sessions to check for tool-result images stored without media records");
+        }
         Ok(raised)
     }
 }

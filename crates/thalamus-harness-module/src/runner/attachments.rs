@@ -551,3 +551,93 @@ fn inline_opencode2(message: &Value) -> Option<Value> {
     }
     changed.then_some(result)
 }
+
+/// A `media: "media_refs"` read of `message`: exactly the stored message an inline read
+/// would start from, with each byte-backed media payload replaced in place by the
+/// `media_ref` the entry's descriptor record holds for it. `forced` is that record's
+/// always-replaced payloads (`Described::forced`), so each reference is byte for byte
+/// the one a descriptors read serves, hashed when the message was stored. Large text,
+/// tool arguments and reasoning stay as stored, and a file named only by URL stays too.
+pub(super) fn media_refs(
+    message: &Value,
+    harness: &str,
+    forced: &[crate::runner::descriptor::Payload],
+) -> Result<Value, String> {
+    let mut served = cortexkit_role_llm_runner::read::descriptors::media_refs(message, forced)?;
+    if harness == crate::opencode2::HARNESS {
+        unrecorded_opencode2_media(message, forced, &mut served)?;
+    }
+    Ok(served)
+}
+
+/// OpenCode 2 media whose bytes the entry's descriptor record doesn't name as media: a
+/// tool-result image stored before the OpenCode 2 codec took a data URL in `uri` as
+/// media. Its record kept the URL as text, so a descriptors read serves it as text: a
+/// `text_ref` when the URL is over `PART_INLINE_MAX`, else the URL itself. A media_refs
+/// read serves it the same way rather than hashing the bytes here, so both reads give
+/// the same answer, and both give the `media_ref` once the record names the media.
+fn unrecorded_opencode2_media(
+    message: &Value,
+    forced: &[crate::runner::descriptor::Payload],
+    served: &mut Value,
+) -> Result<(), String> {
+    use crate::runner::descriptor::{pointer, Reference};
+    let recorded = |at: &str| {
+        forced
+            .iter()
+            .any(|p| p.pointer == at && matches!(p.reference, Reference::MediaRef { .. }))
+    };
+    let mut blocks: Vec<(String, &Value)> = Vec::new();
+    for (index, file) in message["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        blocks.push((pointer("/files", &index.to_string()), file));
+    }
+    for (index, item) in message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if item["type"] != "tool" {
+            continue;
+        }
+        let at = pointer(&pointer("/content", &index.to_string()), "state");
+        for (block_index, block) in item["state"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            blocks.push((
+                pointer(&pointer(&at, "content"), &block_index.to_string()),
+                block,
+            ));
+        }
+    }
+    for (at, block) in blocks {
+        for member in ["data", "uri"] {
+            let at = pointer(&at, member);
+            if recorded(&at) {
+                continue;
+            }
+            let Some(payload) = forced.iter().find(|p| p.pointer == at) else {
+                continue;
+            };
+            // Only bytes the block carries are media; any other string the record
+            // replaced is large text, which stays as stored.
+            let held = super::store::entry_codec::opencode2::inline_media(block)
+                .is_some_and(|(held, _, _)| held == member);
+            if held {
+                *served
+                    .pointer_mut(&at)
+                    .ok_or_else(|| format!("unknown payload pointer {at}"))? =
+                    serde_json::to_value(&payload.reference).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}

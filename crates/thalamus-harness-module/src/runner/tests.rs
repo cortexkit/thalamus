@@ -111,6 +111,8 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     }
 }
 
+#[path = "tests_media_refs.rs"]
+mod media_refs_reads;
 #[path = "tests_output_refs.rs"]
 mod output_references;
 

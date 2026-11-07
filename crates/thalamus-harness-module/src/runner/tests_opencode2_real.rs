@@ -1274,6 +1274,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "call_identity",
         "attachments",
         "media_only_send",
+        "media_refs",
         "output_refs",
         "notices",
         "message_marks",
@@ -1487,7 +1488,8 @@ async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point(
         .unwrap()
         .insert("prefrontal-core".into(), "Changed OpenCode 2 system".into());
     let changed = without_tool(plan(&["aft", "prefrontal-core"]), "bash");
-    // The owner's note is required exactly when the system text changes.
+    // A refresh's `system_note` (the text the model reads about a new system text) is
+    // required exactly when the system text changes.
     let refused = rig
         .runner
         .dispatch(
@@ -1684,8 +1686,8 @@ async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_
         .cloned()
         .expect("no Claude request");
 
-    // Tools only: bash goes, the system text stays, so the owner sends no note: one
-    // would be refused.
+    // Tools only: bash goes and the system text stays, so the refresh carries no
+    // `system_note`; one would be refused.
     let tools_only = without_tool(plan(&["aft", "prefrontal-core"]), "bash");
     let refused = rig
         .runner
@@ -2125,6 +2127,119 @@ async fn real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back() {
         .await
         .expect_err("a model that takes no images was sent one");
     assert_eq!(refused.code, "media_unsupported", "{refused:?}");
+    rig.running.shutdown().await;
+}
+
+/// A photo stored by a real OpenCode 2.2.3 server reads back with `media: "media_refs"`
+/// as the `media_ref` a descriptors read serves for it, in place of the base64 the
+/// server keeps in the message's `files`, on `session.read` and raw `session.history`
+/// alike; the message's text is served as stored. Its bytes then come back through
+/// `session.media_read` under the digest the ref names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_stored_photo_reads_as_a_media_ref_whose_bytes_media_read_serves() {
+    use base64::Engine;
+    let rig = Rig::start("real-opencode2-media-refs").await;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap();
+    let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(&png);
+    let binding = rig.binding("ses_mediarefsphoto1");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First.", "send_id": "media-refs-1",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let id = upload(&rig, &binding, &png).await;
+    let photo = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Look at this photo.", "send_id": "media-refs-2",
+                "content": [{"type": "upload", "upload_id": id}]}),
+        )
+        .await;
+    assert_eq!(photo["state"], "completed", "{photo}");
+
+    // The stored photo message, as each read mode serves it.
+    let photo_entry = |page: &Value| -> Value {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["message"]["text"] == "Look at this photo.")
+            .cloned()
+            .unwrap_or_else(|| panic!("no photo message: {page}"))
+    };
+    let read = |media: &'static str| {
+        let rig = &rig;
+        let binding = &binding;
+        async move {
+            photo_entry(
+                &rig.call(
+                    binding,
+                    "session.read",
+                    json!({"from_ordinal": 1, "media": media}),
+                )
+                .await,
+            )
+        }
+    };
+    let referenced = read("media_refs").await;
+    let described = read("descriptors").await;
+    let stored = read("blocks").await;
+    let inline = read("inline").await;
+    let files = referenced["message"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{referenced}");
+    let reference = &files[0]["data"];
+    assert_eq!(
+        *reference,
+        json!({"type": "media_ref", "kind": "image", "mime": "image/png",
+            "byte_size": png.len(), "sha256": sha256, "width": 1, "height": 1}),
+        "{referenced}"
+    );
+    assert_eq!(
+        *reference, described["message"]["files"][0]["data"],
+        "the ref differs from the one descriptors serve"
+    );
+    // Put the stored base64 back where the ref stands: the rest is the stored message.
+    let mut restored = referenced["message"].clone();
+    restored["files"][0]["data"] = json!(PNG);
+    assert_eq!(restored, stored["message"]);
+    assert!(referenced.get("digest").is_none(), "{referenced}");
+    assert!(
+        inline["message"]["files"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("[media not shown: kind=image mime=image/png")),
+        "{inline}"
+    );
+
+    let history = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"from_ordinal": referenced["ordinal"], "limit": 1, "media": "media_refs"}),
+        )
+        .await;
+    assert_eq!(
+        history["messages"][0]["message"], referenced["message"],
+        "{history}"
+    );
+
+    let bytes = rig
+        .call(
+            &binding,
+            "session.media_read",
+            json!({"sha256": reference["sha256"], "offset": 0, "length": reference["byte_size"]}),
+        )
+        .await;
+    assert_eq!(
+        bytes,
+        json!({"size": png.len(), "mime": "image/png", "data": PNG}),
+        "{bytes}"
+    );
     rig.running.shutdown().await;
 }
 
@@ -3062,6 +3177,200 @@ async fn held_call_completes(rig_name: &str, session: &str, hold_secs: u64) {
                 .to_string()
                 .contains("CONSENTED")),
         "no request carried the late result"
+    );
+    rig.running.shutdown().await;
+}
+
+/// A call the provider holds survives a module crash and restart. The plugin's `execute`
+/// records the held call under OpenCode 2's own key (`<message id>/<call id>`); the
+/// module stops serving the plugin, as a crash does, and starts again over the same store
+/// (the server stops with it, the run is sealed and the plugin doesn't ask again, since
+/// hosts don't outlive the module yet); the provider's late result comes after the restart,
+/// and the restarted module records it from the waiter it starts for the call. An
+/// `execute` of the call after the restart, as a plugin that reconnects sends it, is
+/// answered that result, and the provider was asked to run the call once.
+///
+/// The rig restarts in-process: the first start's tasks can still run in the test
+/// process, so either start may record the late result. Each write names the start that
+/// sent the call and how many times it was sent, and only the first to land is kept. That
+/// the new start takes the result up alone is shown by
+/// `head_tools::tests::a_held_call_survives_a_module_restart`, whose first run's runtime
+/// is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_held_tool_call_survives_a_module_restart() {
+    use crate::runner::store::tool_call_records::CallState;
+    crate::head_tools::set_wait_slice_for_test(std::time::Duration::from_millis(500));
+    let mut rig = Rig::start("real-opencode2-held-restart").await;
+    rig.provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"held": {"reason": "waiting for consent"}}),
+    );
+    let session = "ses_heldrestart01";
+    let binding = rig.binding(session);
+    let reference = binding.session_ref().unwrap();
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN held across a restart.", "send_id": "held-restart-1",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert!(!started["run_id"].is_null(), "{started}");
+    let bash_requests = |provider: &FakeProvider| -> Vec<Value> {
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+            .map(|(_, body)| body.clone())
+            .collect()
+    };
+    // The plugin sent the call, and the provider holds it: its record says so.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let sent = loop {
+        let sent = bash_requests(&rig.provider).first().cloned();
+        if let Some(sent) = sent.filter(|sent| {
+            let key = sent["call_key"].as_str().unwrap_or_default();
+            rig.runner
+                .tool_call_record(&reference, key)
+                .unwrap()
+                .is_some_and(|record| record.state == CallState::Held)
+        }) {
+            break sent;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the call was never held"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    let call_key = sent["call_key"].as_str().unwrap().to_owned();
+    assert!(
+        call_key.starts_with("msg_") && call_key.contains('/'),
+        "not OpenCode 2's own key: {call_key}"
+    );
+    let scope = rig
+        .provider
+        .opened
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(module, _, _)| module == "aft")
+        .map(|(_, _, scope)| scope.clone())
+        .expect("a route to aft was opened");
+
+    // A crash: the module is gone before the server stops, so the plugin's cancel of the
+    // call, as its tool is aborted, reaches no module. (An orderly stop serves that cancel,
+    // and the call's record ends `cancelled`.)
+    rig.running.stop_serving();
+    rig.restart().await;
+
+    // The provider settles the call after the restart, for the scope it was sent under.
+    let owner = match &scope.owner {
+        subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
+        other => panic!("{other:?}"),
+    };
+    let entry = cortexkit_role_tool_provider::late_results::LateEntry::new(
+        "result",
+        &owner,
+        &scope.scope_ref,
+        scope.epoch,
+        // The custodian is the module this process runs as, which carried the call.
+        format!(
+            "reserved:{}",
+            crate::config::ModuleMode::running().module_id()
+        ),
+        &call_key,
+        "consented-after-restart",
+        1_780_000_000_000,
+    )
+    .with_result(json!({"content": [{"type": "text", "text": "CONSENTED_AFTER_RESTART"}]}));
+    let acks = |provider: &FakeProvider| {
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(module, body)| module == "aft" && body["name"] == "late_results.ack")
+            .count()
+    };
+    let acked_before = acks(&rig.provider);
+    rig.provider
+        .late
+        .lock()
+        .unwrap()
+        .push(serde_json::to_value(entry).unwrap());
+    // Taken up at start, with no request in flight.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let record = loop {
+        let record = rig
+            .runner
+            .tool_call_record(&reference, &call_key)
+            .unwrap()
+            .expect("the call's record outlived the restart");
+        if record.state == CallState::Done {
+            break record;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the restarted module never took the late result: {record:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        record.outcome.as_ref().unwrap()["result"]["content"][0]["text"],
+        "CONSENTED_AFTER_RESTART",
+        "{record:?}"
+    );
+    assert!(
+        acks(&rig.provider) > acked_before,
+        "the feed's page was never acknowledged"
+    );
+    assert!(
+        rig.ledger
+            .lock()
+            .unwrap()
+            .late_entries("aft", &call_key)
+            .unwrap()
+            .is_empty(),
+        "the late result is still stored after the call took it"
+    );
+    // The plugin asks again after reconnecting, with the same call.
+    let key = rig.runner.session(&reference).unwrap().unwrap().key;
+    let again = json!({"session_id": session, "call_id": sent["tool_call_id"],
+        "call_key": call_key, "tool": "bash", "args": sent["arguments"]});
+    let answer = rig
+        .running
+        .plugin_request(
+            &key,
+            &reference,
+            session,
+            crate::opencode2::endpoint::TOOLS_EXECUTE,
+            again,
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+    assert_eq!(
+        answer["result"]["result"]["content"][0]["text"], "CONSENTED_AFTER_RESTART",
+        "{answer}"
+    );
+    let calls: Vec<_> = bash_requests(&rig.provider)
+        .into_iter()
+        .filter(|body| body["call_key"] == call_key.as_str())
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "the provider was asked to run the call again"
     );
     rig.running.shutdown().await;
 }
@@ -4716,6 +5025,229 @@ async fn real_opencode2_refused_step_ends_its_run_without_a_model_call() {
             .iter()
             .any(|request| request["body"].to_string().contains("UNMANAGED_TURN")),
         "the turn reached the model without a view"
+    );
+    rig.running.shutdown().await;
+}
+
+/// A turn OpenCode 2 fails itself after a model step: a plugin refuses the turn's second
+/// model request, as the Anthropic auth plugin refuses a history it can't send, so
+/// OpenCode writes no reply for that step and records the error only on the session's
+/// failed `idle` row. A send queued behind the turn waits in the session's inbox, and
+/// OpenCode starts it at once, so the host is already busy again when the runner looks.
+/// The failed run still ends `error` with OpenCode's message within seconds, not
+/// `interrupted` as if its host had exited, nor at the idle backstop minutes later; the
+/// queued run then completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_turn_opencode_failed_ends_its_run_with_the_error() {
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let hosts = crate::opencode2::Hosts {
+        plugins: vec![repo.join("tests/fixtures/trailing-history-opencode2")],
+        ..Default::default()
+    };
+    let rig = Rig::start_hosting("real-opencode2-failed-turn", None, hosts).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_failedturn00001");
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN then REFUSE_AFTER_TOOL.", "send_id": "failing",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    let failing = started["run_id"].clone();
+    assert!(!failing.is_null(), "{started}");
+    // The model's one step asked for `bash`, and the call is held in the tool provider.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // The next send is queued behind the running turn.
+    let queued = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "The question after the failure.", "send_id": "next"}),
+        )
+        .await;
+    assert!(queued.get("code").is_none(), "{queued}");
+    let released = std::time::Instant::now();
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &failing, 120).await;
+    let ended_after = released.elapsed();
+    let native = native_of(&rig, &binding);
+    let rows = server_api(
+        &rig,
+        "GET",
+        &format!("/api/session/{native}/message?limit=50&order=asc"),
+        None,
+    );
+    let kinds: Vec<Value> = rows["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            json!({"id": row["id"], "type": row["type"], "created": row["time"]["created"],
+                "completed": row["time"]["completed"], "finish": row["finish"],
+                "outcome": row["outcome"], "error": row["error"]})
+        })
+        .collect();
+    eprintln!("failed turn: run {status}\nserver rows: {kinds:#?}");
+    // OpenCode recorded the failure on a failed `idle` row and wrote no reply carrying it.
+    let failed_idle = kinds
+        .iter()
+        .find(|row| row["type"] == "idle" && row["outcome"] == "failed")
+        .unwrap_or_else(|| panic!("OpenCode wrote no failed idle row: {kinds:#?}"));
+    assert!(
+        !kinds
+            .iter()
+            .any(|row| row["type"] == "assistant" && !row["error"].is_null()),
+        "a reply carries the error, so the run's own rows tell its end: {kinds:#?}"
+    );
+    assert_eq!(status["state"], "error", "{status}");
+    assert!(
+        status["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("the history ends on an assistant turn")),
+        "{status}"
+    );
+    assert_eq!(
+        status["error"]["message"], failed_idle["error"]["message"],
+        "{status}"
+    );
+    assert!(
+        ended_after < std::time::Duration::from_secs(30),
+        "the failed run took {ended_after:?} to end"
+    );
+    // The queued send's run started right behind the failure, and completes.
+    let next = loop {
+        let status = rig
+            .call(&binding, "send.status", json!({"send_id": "next"}))
+            .await;
+        if !status["run_id"].is_null() {
+            break status["run_id"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline + std::time::Duration::from_secs(60),
+            "the queued send's run never started: {status}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    let status = settle(&rig.runner, &binding, &next, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    rig.running.shutdown().await;
+}
+
+/// The same failure in a turn a person started on a head, by a prompt typed in an attached
+/// terminal: the run the head gives that turn has no send behind it, and it still ends
+/// `error` with OpenCode's message within seconds, not at the idle backstop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_persons_turn_opencode_failed_ends_its_run_with_the_error() {
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let hosts = crate::opencode2::Hosts {
+        plugins: vec![repo.join("tests/fixtures/trailing-history-opencode2")],
+        ..Default::default()
+    };
+    let rig = Rig::start_hosting("real-opencode2-failed-person-turn", None, hosts).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    // Started as a head, which keeps the session id its owner chose, so OpenCode's API
+    // finds it under that id: only a head's rows can start a person's run.
+    let id = "ses_failed_person_turn";
+    let binding = rig.binding(id);
+    let head_plan = plan(&["aft", "prefrontal-core"]);
+    let started = rig
+        .call(
+            &binding,
+            "harness.host_start",
+            json!({"send_id": "start", "plan": head_plan, "model": model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    rig.call(
+        &binding,
+        "session.adopt",
+        json!({"send_id": "adopt", "plan": head_plan}),
+    )
+    .await;
+    // As a terminal does: the person's prompt goes in through OpenCode's own route.
+    let posted = std::time::Instant::now();
+    server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{id}/prompt"),
+        Some(&json!({"id": crate::opencode2::message_id(),
+            "text": "TOOL_TURN then REFUSE_AFTER_TOOL, typed by the person.",
+            "delivery": "queue"})),
+    );
+    let deadline = posted + std::time::Duration::from_secs(60);
+    let head = loop {
+        let head = rig.call(&binding, "session.head", json!({})).await;
+        let state = &head["last_run_state"]["state"];
+        if state.is_string() && state != "active" && state != "pending" {
+            break head;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the person's run never ended: {head}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let ended_after = posted.elapsed();
+    eprintln!(
+        "failed person turn: {} / {} after {ended_after:?}",
+        head["last_run_state"], head["last_run_error"]
+    );
+    assert_eq!(head["last_run_state"]["state"], "error", "{head}");
+    assert_eq!(head["last_run_error"]["class"], "permanent", "{head}");
+    // The head names only the error's class; the run carries OpenCode's message.
+    let status = rig
+        .call(
+            &binding,
+            "run.status",
+            json!({"run_id": head["last_run_state"]["run_id"]}),
+        )
+        .await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert!(
+        status["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("the history ends on an assistant turn")),
+        "{status}"
+    );
+    // The tool call ran before the refused step: the turn failed after a model step.
+    assert!(
+        rig.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(module, body)| module == "aft" && body["name"] == "bash"),
+        "the person's turn never called its tool"
+    );
+    assert!(
+        ended_after < std::time::Duration::from_secs(30),
+        "the failed run took {ended_after:?} to end"
     );
     rig.running.shutdown().await;
 }
@@ -7209,6 +7741,171 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
     assert!(
         !facts.to_string().contains("\"mode\":\"turn_system\""),
         "the note became a message of its own: {facts}"
+    );
+    rig.running.shutdown().await;
+}
+
+/// An image a tool answered with, stored while the OpenCode 2 codec didn't read a tool
+/// result's `data:` URL as media, has no media record: a descriptors read serves the URL
+/// itself and `session.media_read` knows no such image. At the next start the runner's
+/// sweep finds the message in the server's own database, reads it back from the server
+/// and puts in place the record and media index rows intake gives it now: the read then
+/// serves its `media_ref` and its bytes. The session's history version rises exactly once;
+/// a session whose tool answered with text alone keeps its version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_tool_result_image_stored_without_a_media_record_gets_one() {
+    use base64::Engine;
+    let mut rig = Rig::start("real-opencode2-media-backfill").await;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap();
+    let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(&png);
+    let reply = |content: Value| {
+        rig.provider
+            .tool_replies
+            .lock()
+            .unwrap()
+            .insert(("aft".into(), "bash".into()), json!({"content": content}));
+    };
+    reply(json!([{"type": "text", "text": "PROBE_TOOL"}]));
+    let plain = rig.binding("ses_mediabackfill02");
+    let status = rig
+        .turn(
+            &plain,
+            json!({"prompt": "TOOL_TURN, then answer.", "send_id": "plain-1",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    reply(json!([{"type": "text", "text": "PROBE_TOOL"},
+        {"type": "image", "data": PNG, "mimeType": "image/png"}]));
+    let binding = rig.binding("ses_mediabackfill01");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TOOL_TURN, then answer.", "send_id": "image-1",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let plain_reference = plain.session_ref().unwrap();
+    let uri = |page: &Value| -> (String, Value) {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["message"]["content"][0]["type"] == "tool")
+            .map(|entry| {
+                (
+                    entry["mid"].as_str().unwrap().to_owned(),
+                    entry["message"]["content"][0]["state"]["content"][1]["uri"].clone(),
+                )
+            })
+            .unwrap_or_else(|| panic!("no tool result read: {page}"))
+    };
+    let described = json!({"from_ordinal": 0, "limit": 50, "media": "descriptors"});
+    let (mid, served) = uri(&rig.call(&binding, "session.read", described.clone()).await);
+    assert_eq!(served["sha256"], sha256.as_str(), "{served}");
+
+    // The record an earlier build wrote: no reference where the image is, and no media
+    // index row.
+    rig.store
+        .with_conn(|c| {
+            let (lineage, ordinal, payloads): (String, i64, String) = c.query_row(
+                "SELECT m.lineage, m.ordinal, m.payloads FROM harness_runner_entry_media m
+                 JOIN harness_runner_entry e USING(session_ref, lineage, ordinal)
+                 WHERE e.session_ref=?1 AND e.mid=?2",
+                [reference.as_str(), mid.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let mut payloads: Vec<Value> = serde_json::from_str(&payloads).unwrap();
+            payloads.retain(|payload| payload["reference"]["type"] != "media_ref");
+            c.execute(
+                "UPDATE harness_runner_entry_media SET payloads=?4
+                 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                rusqlite::params![
+                    reference,
+                    lineage,
+                    ordinal,
+                    Value::from(payloads).to_string()
+                ],
+            )?;
+            c.execute(
+                "DELETE FROM harness_runner_media WHERE session_ref=?1 AND mid=?2",
+                [reference.as_str(), mid.as_str()],
+            )?;
+            // A store last served by a build before the backfill.
+            c.execute_batch(
+                "UPDATE harness_runner_display_rules SET applied=3;
+                 UPDATE harness_runner_media_backfill_totals SET finished=0;",
+            )
+        })
+        .unwrap();
+    let (_, served) = uri(&rig.call(&binding, "session.read", described.clone()).await);
+    assert!(
+        served
+            .as_str()
+            .is_some_and(|url| url.starts_with("data:image/png")),
+        "{served}"
+    );
+    let media_read = json!({"sha256": sha256, "offset": 0, "length": png.len()});
+    let refused = rig
+        .runner
+        .dispatch(
+            &binding,
+            json!({"method": "session.media_read", "params": media_read})
+                .to_string()
+                .as_bytes(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, super::errors::UNKNOWN_MEDIA, "{refused:?}");
+    let version = |rig: &Rig, reference: &str| {
+        rig.runner
+            .session(reference)
+            .unwrap()
+            .unwrap()
+            .history_version
+    };
+    let before = (version(&rig, &reference), version(&rig, &plain_reference));
+
+    rig.restart().await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.media_backfill_step())
+        .unwrap()
+        .is_some()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the media backfill never finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    // A few more sweeps change nothing.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(
+        version(&rig, &reference),
+        before.0 + 1,
+        "the fixed session's history version must rise exactly once"
+    );
+    assert_eq!(
+        version(&rig, &plain_reference),
+        before.1,
+        "a session with no image was raised"
+    );
+    let (_, served) = uri(&rig.call(&binding, "session.read", described).await);
+    assert_eq!(served["type"], "media_ref", "{served}");
+    assert_eq!(served["sha256"], sha256.as_str(), "{served}");
+    let read = rig.call(&binding, "session.media_read", media_read).await;
+    assert_eq!(
+        read,
+        json!({"size": png.len(), "mime": "image/png", "data": PNG}),
+        "{read}"
     );
     rig.running.shutdown().await;
 }

@@ -463,6 +463,56 @@ fn daemon_catalog_selects_only_declared_tool_provider_roles() {
     assert!(subc_route::provider_modules(&json!({"modules":[{"module_id":"broken"}]})).is_err());
 }
 
+/// Each tool's execution mode is read from the `tool_provider` role a module registered
+/// with the daemon, as `catalog.list` relays it: the role is built here with the
+/// manifest's own types, so the shape read is the shape the daemon sends. A tool whose
+/// mode doesn't decode is left out, so it counts as mutating.
+#[test]
+fn daemon_catalog_gives_each_tools_declared_execution_mode() {
+    use subc_protocol::manifest::{Concurrency, ExecutionMode, ProviderRole, Tool};
+    let tool = |name: &str, mode| Tool {
+        name: name.into(),
+        description: None,
+        execution_mode: mode,
+        schema: json!({"type": "object"}),
+    };
+    let role = serde_json::to_value(ProviderRole::ToolProvider {
+        tools: vec![
+            tool("read", ExecutionMode::Pure),
+            tool("write", ExecutionMode::Mutating),
+            tool("bash", ExecutionMode::Unfenceable),
+        ],
+        identity_scope: vec![],
+        concurrency: Concurrency::ModuleManaged,
+        emits_push: false,
+        sub_supervises: false,
+    })
+    .unwrap();
+    let mut odd = role.clone();
+    odd["tools"] = json!([{"name": "future", "execution_mode": "someday"}]);
+    let modes = subc_route::declared_execution_modes(&json!({"modules": [
+        {"module_id": "aft", "roles": [role]},
+        {"module_id": "not-a-tool", "roles": [{"role": "management_surface"}]},
+        {"module_id": "newer", "roles": [odd]},
+    ]}));
+    assert_eq!(
+        modes,
+        vec![
+            ("aft".to_owned(), "read".to_owned(), ExecutionMode::Pure),
+            (
+                "aft".to_owned(),
+                "write".to_owned(),
+                ExecutionMode::Mutating
+            ),
+            (
+                "aft".to_owned(),
+                "bash".to_owned(),
+                ExecutionMode::Unfenceable
+            ),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn native_allow_filter_drops_unknown_names() {
     let (_root, ledger) = freeze_ledger();

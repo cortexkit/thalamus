@@ -679,10 +679,19 @@ async fn run_inner(
     };
     // A configured Claude Code host needs the two loopback servers its sessions talk
     // to: the MCP server that serves their plan tools, and the gateway every model
-    // request of theirs goes through. Both live as long as this module serves.
+    // request of theirs goes through. Both live as long as this module serves. If
+    // either fails to start, only Claude Code is lost: the host refuses to launch a
+    // session without them, while every other host's sessions keep being served.
     let claude_code = match (&runner, &ledger, claude_code) {
         (Some(runner), Some(ledger), Some(host)) => {
-            Some(start_claude_code(runner, ledger, host, &connection_file_path).await?)
+            match start_claude_code(runner, ledger, host, &connection_file_path).await {
+                Ok(started) => Some(started),
+                Err(error) => {
+                    tracing::error!(target: "lifecycle", %error,
+                        "Claude Code's MCP server or gateway didn't start; its sessions are refused");
+                    None
+                }
+            }
         }
         _ => None,
     };

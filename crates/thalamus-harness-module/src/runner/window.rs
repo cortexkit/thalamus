@@ -473,6 +473,32 @@ impl Runner {
         self.store
             .snapshot(session_ref, |tx| tx.newest_host_mid(&session.lineage))
     }
+
+    /// The newest prompt of the run that the stored host message `mid` belongs to: the
+    /// prompt whose turn `mid` is part of, as the runner reads a run's latest prompt when
+    /// it decides how the run ended. `None` when `mid` isn't stored or belongs to no run
+    /// (a person's own turn, say). Read from the index alone.
+    pub(crate) fn turn_prompt(
+        &self,
+        session_ref: &str,
+        mid: &str,
+    ) -> Result<Option<String>, crate::Error> {
+        let Some(session) = self
+            .session(session_ref)
+            .map_err(|refusal| refusal.message)?
+        else {
+            return Ok(None);
+        };
+        self.store.snapshot(session_ref, |tx| {
+            let Some(run) = tx
+                .entry_index_by_mid(&session.lineage, mid)?
+                .and_then(|entry| entry.run_id)
+            else {
+                return Ok(None);
+            };
+            tx.latest_native_user_mid(&session.lineage, &run)
+        })
+    }
 }
 
 #[async_trait]

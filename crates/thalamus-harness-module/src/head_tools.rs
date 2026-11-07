@@ -48,30 +48,68 @@ pub(crate) struct HeadTools {
     runner: Arc<Runner>,
     transport: Arc<Transport>,
     ledger: SharedLedger,
+    /// The host whose sessions' keyed calls these are, when they have keys. A provider's
+    /// notices about a call sent with no request of the host's behind it (a lost
+    /// read-only call sent again when the module starts) go to the call's session on it.
+    /// Without one, no call is taken up again at start: a host whose calls have no keys
+    /// has none recorded.
+    host: Option<Arc<dyn crate::runner::host::Host>>,
     /// Each session's lane, by native session id.
     lanes: Mutex<BTreeMap<String, Arc<Lane>>>,
+    /// Each session's tools' execution modes, by native session id, read from the daemon
+    /// once for each lane ([`HeadTools::execution_mode`]).
+    modes: Mutex<BTreeMap<String, Arc<durable::Modes>>>,
     running: Running,
+    /// This instance's name in the call records it writes: a call another instance sent
+    /// has no task waiting for it here, and its provider's direct answer went with that
+    /// instance.
+    incarnation: String,
+    /// Keyed calls this instance waits on, by session reference and call key.
+    keyed: durable::Keyed,
+    /// The module this process runs as, which carries its calls to their providers: the
+    /// custodian a provider names on their late results.
+    carrier: &'static str,
 }
 
 impl HeadTools {
+    /// Plan tool calls for `host`'s sessions. With a host, the keyed calls an earlier run
+    /// of the module sent and still waits for are taken up again at once
+    /// ([`HeadTools::resume`]).
     pub(crate) fn new(
         runner: Arc<Runner>,
         transport: Arc<Transport>,
         ledger: SharedLedger,
-    ) -> Self {
-        Self {
+        host: Option<Arc<dyn crate::runner::host::Host>>,
+    ) -> Arc<Self> {
+        let tools = Arc::new(Self {
             runner,
             transport,
             ledger,
+            host,
             lanes: Mutex::new(BTreeMap::new()),
+            modes: Mutex::new(BTreeMap::new()),
             running: Arc::default(),
-        }
+            incarnation: uuid::Uuid::new_v4().to_string(),
+            keyed: Arc::default(),
+            carrier: crate::config::ModuleMode::running().module_id(),
+        });
+        tools.resume();
+        tools
     }
 
     /// Forget `session`'s lane, so its next call freezes it again from the plan in effect:
     /// after a verified plan change, new tools run and dropped ones don't.
     pub(crate) fn forget(&self, session: &str) {
         self.lanes.lock().unwrap().remove(session);
+        self.modes.lock().unwrap().remove(session);
+    }
+
+    /// Whether the call `value` names by its key was already sent: then every request for
+    /// it is answered from its record, before any check of the session's runs or plan.
+    pub(crate) fn recorded(&self, reference: &str, value: &Value) -> bool {
+        value["call_key"]
+            .as_str()
+            .is_some_and(|key| matches!(self.runner.tool_call_record(reference, key), Ok(Some(_))))
     }
 
     /// The session's tool lane, frozen on first use from the plan its record holds.
@@ -127,12 +165,19 @@ impl HeadTools {
             .as_str()
             .filter(well_formed)
             .ok_or("invalid_request")?;
-        // The call's durable key, when the host names it apart from the model's call id
-        // (OpenCode 2, where a model may reuse a call id); otherwise the call id itself.
-        let key = match value.get("call_key") {
-            None | Some(Value::Null) => call,
-            Some(key) => key.as_str().filter(well_formed).ok_or("invalid_request")?,
-        };
+        // A call the host names by a durable key apart from the model's call id (a model
+        // may reuse a call id) is recorded, and runs at most once whatever replies are
+        // lost (`durable`). One without is known by its call id, in memory only.
+        match value.get("call_key") {
+            None | Some(Value::Null) => {}
+            Some(key) => {
+                let key = key.as_str().filter(well_formed).ok_or("invalid_request")?;
+                return self
+                    .keyed_call(target, reference, session, op, call, key, value)
+                    .await;
+            }
+        }
+        let key = call;
         let running_key = (session.to_owned(), key.to_owned());
         match op {
             ToolOp::Cancel => {
@@ -210,6 +255,7 @@ impl HeadTools {
                         tool_call_id: &call,
                         call_key: &key,
                         record: Some(&dispatch),
+                        log: None,
                     },
                     args,
                 )
@@ -340,5 +386,6 @@ enum Admitted {
     Answer(Value),
 }
 
+mod durable;
 #[cfg(test)]
 mod tests;

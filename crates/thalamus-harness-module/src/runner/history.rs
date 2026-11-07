@@ -105,6 +105,10 @@ impl Runner {
             ],
         )?;
         request.mode().map_err(Refusal::invalid)?;
+        super::read::check_media_refs(
+            request.media,
+            super::groups_for_harness(self.mode, binding.harness()),
+        )?;
         let reference = binding.session_ref()?;
         let mut guard = Some(self.lock(&reference).await);
         for attempt in 0..=HISTORY_RETRIES {
@@ -317,14 +321,19 @@ impl Runner {
                 .map_err(|_| Refusal::transient("history reply unavailable"))?
                 .len() as u64
                 + FRAME_HEADER;
-            if encoded.len() <= cap && framed <= FRAME_LIMIT {
+            // `max_bytes` is soft for one entry, as on `session.read` (llm-runner §4.2; §4.6
+            // gives history the read's oversize and `reply_too_large` rules): an entry over
+            // the cap is served alone. Only the transport frame is hard.
+            if framed <= FRAME_LIMIT && (encoded.len() <= cap || entries.len() <= 1) {
                 return Ok(encoded);
             }
             if entries.len() <= 1 {
+                let ordinal = entries.first().map_or(from, |entry| entry.ordinal);
                 return Err(Refusal::new(
                     errors::REPLY_TOO_LARGE,
-                    "history entry exceeds the reply byte limit",
-                    None,
+                    "the message does not fit one transport frame",
+                    Some(json!({"bytes": framed, "limit": FRAME_LIMIT,
+                        "subject": {"kind": "message", "session": reference, "ordinal": ordinal}})),
                 ));
             }
             // Keep the entries nearest the page's bound: a forward page keeps its
@@ -494,5 +503,138 @@ impl Runner {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::stand_in::{fixture, owner, Fixture};
+    use store::entries::{EntryInput, SourceCheckpoint};
+
+    /// A finished OpenCode 2 reply saying `text`, written at `ordinal`.
+    fn reply(mid: &str, ordinal: u64, text: &str) -> Value {
+        json!({"id": mid, "type": "assistant", "finish": "stop",
+            "time": {"created": ordinal, "completed": ordinal},
+            "content": [{"type": "text", "text": text}]})
+    }
+
+    /// Store `row` after the session's entries, and give the host the same row.
+    fn append(f: &Fixture, row: Value, ordinal: u64) {
+        let key = owner().session_ref().unwrap();
+        let session = f.runner.session(&key).unwrap().unwrap();
+        let raw = row.to_string();
+        let mid = row["id"].as_str().unwrap().to_owned();
+        f.runner
+            .store
+            .write(&key, |tx| {
+                tx.append_entries_as(
+                    crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+                    &session.lineage,
+                    &[EntryInput {
+                        mid: &mid,
+                        raw: &raw,
+                        written_at: ordinal,
+                        role: "assistant",
+                        parent_mid: None,
+                        origin: "host",
+                        host_semantic_digest: "seed",
+                        entry_digest: &format!("digest-{ordinal}"),
+                        run_id: None,
+                        delivered_as: None,
+                        anchor_mid: None,
+                        tag_rendered: false,
+                    }],
+                    SourceCheckpoint::default(),
+                )
+            })
+            .unwrap();
+        f.host.push(row);
+    }
+
+    /// A session holding a prompt, its answer and replies through ordinal `count`, each
+    /// named after its ordinal; the host holds the same rows.
+    async fn seeded(count: u64) -> Fixture {
+        let f = fixture();
+        f.call(
+            &owner(),
+            "session.send",
+            json!({"prompt": "hello", "send_id": "start"}),
+        )
+        .await
+        .unwrap();
+        f.host.answer(&f.host.only(), "answer");
+        let key = owner().session_ref().unwrap();
+        f.observe(&key).await;
+        let session = f.runner.session(&key).unwrap().unwrap();
+        let start = f
+            .runner
+            .store
+            .snapshot(&key, |tx| tx.entry_catalog(&session.lineage))
+            .unwrap()
+            .end;
+        for ordinal in start..=count {
+            append(
+                &f,
+                reply(
+                    &format!("seed-{ordinal}"),
+                    ordinal,
+                    &format!("step {ordinal}"),
+                ),
+                ordinal,
+            );
+        }
+        f
+    }
+
+    async fn history(f: &Fixture, params: Value) -> Result<Value, Refusal> {
+        f.call(&owner(), "session.history", params).await
+    }
+
+    fn ordinals(page: &Value) -> Vec<u64> {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["ordinal"].as_u64().unwrap())
+            .collect()
+    }
+
+    /// `max_bytes` is soft for one entry, as on `session.read`: an entry larger than the
+    /// cap is served alone, with a cursor to the entries past it, forward and backward. An
+    /// entry too large for one transport frame is still refused `reply_too_large`, and the
+    /// refusal names it.
+    #[tokio::test]
+    async fn an_entry_over_the_byte_cap_is_served_alone_but_one_over_the_frame_is_refused() {
+        let f = seeded(10).await;
+        let forward = history(&f, json!({"from_ordinal": 5, "limit": 5, "max_bytes": 1}))
+            .await
+            .unwrap();
+        assert_eq!(ordinals(&forward), [5]);
+        let next = history(&f, json!({"cursor": forward["newer"], "limit": 2}))
+            .await
+            .unwrap();
+        assert_eq!(ordinals(&next), [6, 7]);
+        let newest = history(&f, json!({"limit": 5, "max_bytes": 1}))
+            .await
+            .unwrap();
+        assert_eq!(ordinals(&newest), [10]);
+        let older = history(&f, json!({"cursor": newest["older"], "limit": 2}))
+            .await
+            .unwrap();
+        assert_eq!(ordinals(&older), [8, 9]);
+
+        append(
+            &f,
+            reply("seed-huge", 11, &"x".repeat(FRAME_LIMIT as usize)),
+            11,
+        );
+        let refused = history(&f, json!({"from_ordinal": 11, "limit": 1}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, errors::REPLY_TOO_LARGE);
+        let detail = refused.detail.unwrap();
+        assert_eq!(detail["limit"], FRAME_LIMIT);
+        assert_eq!(detail["subject"]["ordinal"], 11, "{detail}");
     }
 }

@@ -69,6 +69,11 @@ pub struct FakeProvider {
     /// While set, requests and route opens are answered but not kept in `requests` and
     /// `opened`, so a long measurement's memory counts the runner, not this log.
     pub unrecorded: std::sync::atomic::AtomicBool,
+    /// The execution modes the daemon's catalog declares, as `(module, tool, mode)`.
+    pub execution_modes: Mutex<Vec<(String, String, subc_protocol::manifest::ExecutionMode)>>,
+    /// How many more catalog reads of the execution modes fail, as an unreachable daemon
+    /// would make them.
+    pub execution_modes_failing: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeProvider {
@@ -322,6 +327,25 @@ impl Provider for ProviderHandle {
             .iter()
             .cloned()
             .collect())
+    }
+    async fn execution_modes(
+        &self,
+    ) -> Result<Vec<(String, String, subc_protocol::manifest::ExecutionMode)>, Outcome> {
+        use std::sync::atomic::Ordering;
+        let failing = &self.0.execution_modes_failing;
+        if failing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(Outcome::ProviderError {
+                code: "daemon_unreachable".into(),
+                message: "the daemon's catalog could not be read".into(),
+                detail: serde_json::Value::Null,
+            });
+        }
+        Ok(self.0.execution_modes.lock().unwrap().clone())
     }
     async fn open(
         &self,

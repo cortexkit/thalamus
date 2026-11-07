@@ -125,6 +125,27 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
     session
 }
 
+/// While a turn runs, the follower reads the file at its busy pace, not in a tight loop.
+/// A timed pass used to mark the session, which also woke the follower, so the next pass
+/// started at once: one busy session spun as fast as passes completed.
+#[tokio::test]
+async fn a_busy_sessions_follower_keeps_its_pace() {
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    session.state.lock().unwrap().busy = true;
+    let follower = tokio::spawn(follow(Arc::downgrade(&host), session.clone()));
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    session.closed.store(true, Ordering::SeqCst);
+    session.wake.notify_one();
+    follower.await.unwrap();
+    let passes = FOLLOW_PASSES.lock().unwrap()[&session.id];
+    // One pass to start, then one per BUSY_POLL (200 ms): about six in a second.
+    assert!(
+        passes <= 10,
+        "{passes} passes in one second at a 200 ms pace"
+    );
+}
+
 #[tokio::test]
 async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
     let (dir, host) = host();
@@ -145,7 +166,7 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
     let ending = |ids: Vec<DeliveryId>| {
         let host = host.clone();
         let handle = handle.clone();
-        async move { host.turn_ending("key", &handle, &ids).await }
+        async move { host.turn_ending("key", &handle, &ids, None).await }
     };
     assert_eq!(ending(vec![prompt_id.clone()]).await, None);
     apply(
@@ -184,7 +205,7 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
     assert_eq!(ending(vec![unknown]).await, None);
     // Another session's handle is not this one's.
     assert_eq!(
-        host.turn_ending("key", &SessionId("other".into()), &[prompt_id])
+        host.turn_ending("key", &SessionId("other".into()), &[prompt_id], None)
             .await,
         None
     );

@@ -66,7 +66,7 @@ pub struct Endpoint {
     boot: String,
     sessions: Mutex<BTreeMap<String, String>>,
     /// Each attached session's plan tools, which Pi calls through `/pi/tools/execute`.
-    tools: crate::head_tools::HeadTools,
+    tools: Arc<crate::head_tools::HeadTools>,
     liveness: Arc<dyn Liveness>,
 }
 impl Endpoint {
@@ -89,8 +89,12 @@ impl Endpoint {
             let reference = reference.to_owned();
             tokio::spawn(async move { runner.host_reported(&reference).await });
         }));
-        let tools =
-            crate::head_tools::HeadTools::new(runner.clone(), transport.clone(), host.ledger());
+        let tools = crate::head_tools::HeadTools::new(
+            runner.clone(),
+            transport.clone(),
+            host.ledger(),
+            Some(host.clone() as Arc<dyn crate::runner::host::Host>),
+        );
         Arc::new(Self {
             runner,
             host,

@@ -631,3 +631,77 @@ async fn a_cancel_while_the_route_opens_stops_the_call() {
         "the cancelled call reached its provider"
     );
 }
+
+/// A feed holding one late result for `held-call` from each of two custodians, the
+/// harness module and the Pi module, each saying whose custody it was in.
+struct TwoCustodians;
+#[async_trait]
+impl Route for TwoCustodians {
+    async fn request(&self, body: Value, _: Duration) -> Result<Value, Outcome> {
+        if body["name"] == "late_results.ack" {
+            return Ok(json!({}));
+        }
+        let entry = |custodian: &str, event: &str| {
+            LateEntry::new(
+                "result",
+                "reserved:prefrontal-core",
+                "agent-scope",
+                9,
+                format!("reserved:{custodian}"),
+                "held-call",
+                event,
+                100,
+            )
+            .with_result(json!({"content":[{"type":"text","text":custodian}]}))
+        };
+        Ok(json!(LateResultsReply {
+            entries: vec![
+                entry(crate::MODULE_ID, "event-1"),
+                entry(crate::PI_MODULE_ID, "event-2"),
+            ],
+            cursor: Cursor {
+                provider_incarnation: "first".into(),
+                seq: 2
+            },
+            more: false
+        }))
+    }
+    async fn close(&self) {}
+}
+
+/// A provider names the module that sent a call, as its route attested it, the
+/// custodian of the call's late result: `thalamus-harness` for an OpenCode 2 head's call,
+/// `thalamus-pi` for a Pi head's. A held call takes only the result in its own
+/// module's custody, under either module id.
+#[tokio::test]
+async fn a_held_call_takes_the_late_result_in_its_own_modules_custody() {
+    for carrier in [crate::MODULE_ID, crate::PI_MODULE_ID] {
+        let (_root, ledger) = tests::freeze_ledger();
+        let lane = Lane::freeze_carried_by(
+            carrier,
+            tests::FakeAft::new(1000),
+            ledger,
+            tests::scope(),
+            &tests::selections(),
+            None,
+        )
+        .await
+        .unwrap();
+        let session = SessionHandle {
+            id: SessionId("s".into()),
+            native_id: NativeSessionId("native".into()),
+            host: HostHandle {
+                id: HostId("h".into()),
+                harness: HarnessIdentity::Opencode2,
+            },
+        };
+        let route: Arc<dyn Route> = Arc::new(TwoCustodians);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            lane.entries[0].await_held(&route, &session, "held-call"),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{carrier}'s held call never took its result"));
+        assert_eq!(result["content"][0]["text"], carrier);
+    }
+}

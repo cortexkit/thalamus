@@ -111,9 +111,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_plan_change_applies_at_the_next_run",
     # The same server, with the stand-in also answering Anthropic Messages under Claude ids:
     # a plan change waiting as a note keeps each request's system text and tools byte for
-    # byte, across runs and a module restart, until a flush applies it; a route without a
-    # note form applies a system-text change at once and holds a tools-only one; a model
-    # change applies a waiting change.
+    # byte, across runs and a module restart, until a flush applies it; on a provider route
+    # with no way to carry a note mid-conversation (no in-array system message or developer
+    # item), a system-text change applies at the next run's start and a tools-only one
+    # waits; a model change applies a waiting change.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_holds_tools",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_model_change_applies_a_waiting_plan_change",
@@ -127,6 +128,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_on_an_idle_session_cost_a_few_messages",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_replay_reads_tool_calls_by_page",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_step_ends_its_run_without_a_model_call",
+    # A turn OpenCode itself fails after a model step, with a send queued behind it, ends
+    # `error` with OpenCode's message within seconds, and the queued run completes; so
+    # does a person's turn on a head, which has no send behind it.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_turn_opencode_failed_ends_its_run_with_the_error",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_persons_turn_opencode_failed_ends_its_run_with_the_error",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_subscription_carries_typed_run_message_and_tool_events",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_survives_a_module_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_honours_run_limits",
@@ -148,6 +154,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back",
+    # A stored photo reads back with media: "media_refs" as the descriptors media_ref, on
+    # session.read and raw session.history, and its bytes by that ref's digest.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_stored_photo_reads_as_a_media_ref_whose_bytes_media_read_serves",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reply_references_resolve_to_shown_outputs",
     # The same server: a compaction provider's read of entries before its view's window
     # (the message its cut names, a page from that message on, other named messages, or
@@ -169,6 +178,10 @@ LOCAL_HOST_BINARY = {
     # lists, through turns, new views, an undo, a reconnected event stream and an
     # eviction, and a read of a kept window asks the server nothing.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_kept_windows_are_the_windows_the_server_lists",
+    # The same server: a tool result's image stored with the record an earlier build wrote
+    # (no media_ref, no media index row) gets its record from the media backfill after a
+    # module restart, and its session's history version rises once.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_image_stored_without_a_media_record_gets_one",
     # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.318, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module
     # starts each session's headless Claude Code with a private HOME and config folder and
@@ -283,6 +296,9 @@ LOCAL_BENCHMARKS = {
     # 6,000-message session of OpenCode 2 and Pi rows on an in-memory host, against the
     # whole-transcript read each replaces, in release mode with --nocapture.
     "thalamus-harness-module runner::compaction::before_tests::reads_before_the_window_on_a_6000_message_session",
+    # How long the media backfill's scan of OpenCode 2's own database takes, page by page,
+    # over one session of 160,000 messages in OpenCode 2.2.3's shape, with --nocapture.
+    "thalamus-harness-module opencode2::stored_media::tests::scan_cost_on_a_160000_message_session",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
