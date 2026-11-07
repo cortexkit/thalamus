@@ -146,6 +146,26 @@ fn fixture_with(
         pi,
     }
 }
+/// The fake tool provider `f`'s module reaches, which a restarted module reaches too.
+pub(crate) fn provider(f: &Fixture) -> Arc<fakes::FakeProvider> {
+    f.provider.clone()
+}
+/// A request the extension sends to `path` for its attached session `session`, as
+/// `endpoint` serves it once the session's credential is checked.
+pub(crate) async fn head_request(
+    endpoint: &Endpoint,
+    session: &str,
+    path: &str,
+    value: Value,
+) -> Result<Value, &'static str> {
+    let reference =
+        cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+            runner: "thalamus-pi",
+            harness: "pi",
+            session,
+        });
+    endpoint.request(&reference, session, path, value).await
+}
 /// The runner behind `f`'s endpoint, for tests outside this module that send to a head.
 pub(crate) fn runner(f: &Fixture) -> Arc<Runner> {
     f.endpoint.runner.clone()

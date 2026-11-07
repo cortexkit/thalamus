@@ -703,6 +703,195 @@ async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
     hosted.shutdown().await;
 }
 
+/// A call the provider holds survives a module crash and restart on real Pi. The
+/// extension's `execute` records the held call under the key it derives from Pi's
+/// session entry (`<assistant entry id>/<call id>`); the module stops serving the head,
+/// as a crash does, and starts again over the same store (Pi stops with it, since hosts
+/// don't outlive the module yet, so the turn ends and the extension doesn't ask again);
+/// the provider's late result comes after the restart, and the restarted module records
+/// it from the waiter it starts for the call. An `execute` of the call after the
+/// restart, as an extension that reconnects sends it, is answered that result, and the
+/// provider was asked to run the call once.
+///
+/// The module restarts in-process: the first start's tasks can still run in the test
+/// process, so either start may record the late result (both writes are fenced on the
+/// sending, and one wins). That the new start takes the result up alone is shown by
+/// `head_tools::tests::a_held_call_survives_a_module_restart`, whose first run's runtime
+/// is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
+    use crate::runner::store::tool_call_records::CallState;
+    crate::head_tools::set_wait_slice_for_test(Duration::from_millis(500));
+    let mut rig = rig().await;
+    let provider = open_tests::provider(&rig.f);
+    provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"held": {"reason": "waiting for consent"}}),
+    );
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let reference = rig.reference();
+    open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "held-restart", "prompt": "TOOL_TURN held across a restart"}),
+    )
+    .await;
+    let bash_requests = || -> Vec<Value> {
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+            .map(|(_, body)| body.clone())
+            .collect()
+    };
+    // The extension sent the call, and the provider holds it: its record says so.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let sent = loop {
+        let sent = bash_requests().first().cloned();
+        if let Some(sent) = sent.filter(|sent| {
+            runner
+                .tool_call_record(&reference, sent["call_key"].as_str().unwrap_or_default())
+                .unwrap()
+                .is_some_and(|record| record.state == CallState::Held)
+        }) {
+            break sent;
+        }
+        assert!(Instant::now() < deadline, "the call was never held");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let call_key = sent["call_key"].as_str().unwrap().to_owned();
+    let call_id = sent["tool_call_id"].as_str().unwrap().to_owned();
+    assert!(
+        call_key.ends_with(&format!("/{call_id}")) && call_key != call_id,
+        "not a key from Pi's session entry: {call_key}"
+    );
+    let scope = provider
+        .opened
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(module, _, _)| module == "aft")
+        .map(|(_, _, scope)| scope.clone())
+        .expect("a route to aft was opened");
+
+    // A crash: the module is gone before Pi stops, so nothing the extension sends as its
+    // tool is aborted reaches a module.
+    drop(rig.listener.take());
+    hosted.shutdown().await;
+    let restarted = open_tests::restarted(&rig.f);
+    let (runner, host) = open_tests::parts(&restarted);
+    let _listener = listen(restarted.clone(), rig.discovery.clone())
+        .await
+        .unwrap();
+    tokio::spawn(runner.background_recovery());
+    let hosted = start_with(rig.settings(host.clone()));
+    until(
+        "the head to attach to the restarted module",
+        60,
+        &rig.stderr,
+        || open_tests::attached_to(&restarted, &rig.session),
+    )
+    .await;
+
+    // The provider settles the call after the restart, for the scope it was sent under.
+    let owner = match &scope.owner {
+        subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
+        other => panic!("{other:?}"),
+    };
+    let entry = cortexkit_role_tool_provider::late_results::LateEntry::new(
+        "result",
+        &owner,
+        &scope.scope_ref,
+        scope.epoch,
+        format!("reserved:{}", crate::MODULE_ID),
+        &call_key,
+        "consented-after-restart",
+        1_780_000_000_000,
+    )
+    .with_result(json!({"content": [{"type": "text", "text": "CONSENTED_AFTER_RESTART"}]}));
+    let acks = || {
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(module, body)| module == "aft" && body["name"] == "late_results.ack")
+            .count()
+    };
+    let acked_before = acks();
+    provider
+        .late
+        .lock()
+        .unwrap()
+        .push(serde_json::to_value(entry).unwrap());
+    // Taken up at start, with no request in flight.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let record = loop {
+        let record = runner
+            .tool_call_record(&reference, &call_key)
+            .unwrap()
+            .expect("the call's record outlived the restart");
+        if record.state == CallState::Done {
+            break record;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the restarted module never took the late result: {record:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        record.outcome.as_ref().unwrap()["result"]["content"][0]["text"],
+        "CONSENTED_AFTER_RESTART",
+        "{record:?}"
+    );
+    assert!(
+        acks() > acked_before,
+        "the feed's page was never acknowledged"
+    );
+    assert!(
+        host.ledger()
+            .lock()
+            .unwrap()
+            .late_entries("aft", &call_key)
+            .unwrap()
+            .is_empty(),
+        "the late result is still stored after the call took it"
+    );
+    // The extension asks again after reconnecting, with the same call.
+    let answer = open_tests::head_request(
+        &restarted,
+        &rig.session,
+        crate::bridge::shim_v4::PI_TOOLS_EXECUTE,
+        json!({"session_id": rig.session, "call_id": call_id, "call_key": call_key,
+            "tool": "bash", "args": sent["arguments"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+    assert_eq!(
+        answer["result"]["result"]["content"][0]["text"], "CONSENTED_AFTER_RESTART",
+        "{answer}"
+    );
+    let calls = bash_requests()
+        .into_iter()
+        .filter(|body| body["call_key"] == call_key.as_str())
+        .count();
+    assert_eq!(calls, 1, "the provider was asked to run the call again");
+    hosted.shutdown().await;
+}
+
 /// A send naming another model than the session's selection has Pi switch to it over
 /// RPC before its prompt goes out, for that run only: the model call names the send's
 /// model, and a later send naming none runs under the selection again.
