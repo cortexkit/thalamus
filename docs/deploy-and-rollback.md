@@ -1,11 +1,10 @@
 # Deploy and roll back
 
 This guide replaces a running `ck-thalamus-harness` with a new build, and puts the
-previous build back if needed. Both modules, `thalamus-harness` and `thalamus-pi`, run
-the same executable, so one placement updates both; each module has its own store and
-needs its own check. Paths are placeholders: `<placed binary>` is the `program` path in
-the daemon's module entries, and `<store>` is a module's `store.db`, by default
-`<data home>/cortexkit/<module id>/store.db`.
+previous build back if needed. The executable runs as one module, `thalamus-harness`,
+with one store. Paths are placeholders: `<placed binary>` is the `program` path in the
+daemon's module entry, and `<store>` is the module's `store.db`, by default
+`<data home>/cortexkit/thalamus-harness/store.db`.
 
 The checks below read the binary that will actually run and the store it will open. A
 check against a copy proves nothing about the placed file.
@@ -18,12 +17,12 @@ target/release/ck-thalamus-harness --version
 ```
 
 The version line names the commit (`ck-thalamus-harness <version> (commit <sha>)`). A
-build from a modified tree prints `(dirty)`; do not deploy it. `thalamus-pi` starts
-hosted heads only for a build that names its commit.
+build from a modified tree prints `(dirty)`; do not deploy it. The module starts
+hosted Pi heads only for a build that names its commit.
 
 ## 2. Check the rollback floor
 
-Keep the currently placed binary as the rollback copy, then run, for each module's
+Keep the currently placed binary as the rollback copy, then run, for the module's
 live store:
 
 ```sh
@@ -48,9 +47,9 @@ The check opens the store read-only, so it is safe against a live store. Its rul
 1. Copy the staged binary to `<placed binary>`.
 2. Place the host code the build expects: the OpenCode 2 plugin folder that
    `thalamus-harness`'s configuration names in `opencode2.plugin`, and, for hosted Pi
-   heads, `pi-extension/thalamus/` as `<thalamus-pi data folder>/pi-extension-<first
+   heads, `pi-extension/thalamus/` as `<module data folder>/pi-extension-<first
    nine hex digits of the commit>/`.
-3. Have the daemon restart both modules. A module whose daemon connection closes stops
+3. Have the daemon restart the module. A module whose daemon connection closes stops
    its runner and hosts and releases its store lease for its replacement.
 
 A module that keeps running across the copy still launches hosts from its own build:
@@ -60,10 +59,10 @@ on Linux it re-executes its running image, and elsewhere it pinned its executabl
 ## 4. Verify
 
 - `<placed binary> --version` names the new commit.
-- The daemon's `health.check` for each module answers `Ok`, or `Degraded` with a detail
+- The daemon's `health.check` for the module answers `Ok`, or `Degraded` with a detail
   you expect (see [module surface](module-surface.md#5-health)). `store`, `lease` and
   `migration` must be ready.
-- The module's log in `<data home>/cortexkit/<module id>/logs/` records the start.
+- The module's log in `<data home>/cortexkit/thalamus-harness/logs/` records the start.
 
 Signing or otherwise rewriting a placed file changes its bytes, so compare `--version`
 output, never file digests.
@@ -71,7 +70,7 @@ output, never file digests.
 ## 5. Roll back
 
 1. Copy the rollback copy back to `<placed binary>`, with the host code it expects.
-2. Have the daemon restart both modules.
+2. Have the daemon restart the module.
 3. Verify as in §4, with the earlier commit in `--version`.
 
 Rolling back is safe only if §2 passed for the deployment being undone. If a chain was

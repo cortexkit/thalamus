@@ -90,7 +90,7 @@ LOCAL_HOST_BINARY = {
     # valid call reaches it exactly as the model wrote it.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_runs_plan_tools_only_on_the_arguments_the_model_wrote",
     # PI_BIN (Pi 1.5.0), Node on PATH, python3 (loopback model) and a clean
-    # build (the extension folder is named by its commit): thalamus-pi starts a listed head's
+    # build (the extension folder is named by its commit): the module starts a listed head's
     # Pi headless, the head attaches and completes a runner send, a killed Pi is started and
     # attached again, and `pi-head remove` stops it with no Pi left.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_restarts_and_stops",

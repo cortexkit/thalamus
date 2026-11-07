@@ -750,16 +750,16 @@ fn v1_decoder_refuses_omp_for_every_event_kind() {
 }
 
 /// A session's reference is computed over the runner that hosts it, so a Pi head hosted
-/// by `thalamus-pi` gets the same reference the runner and every reader give that session,
-/// not one computed over `thalamus-harness`.
+/// by another runner gets the same reference that runner and every reader give that
+/// session, not one computed over `thalamus-harness`.
 #[test]
 fn a_session_ref_names_the_runner_hosting_the_session() {
-    let pi = SessionBinding::new("thalamus-pi", HarnessIdentity::Pi, "pi-session-42", None)
+    let pi = SessionBinding::new("other-runner", HarnessIdentity::Pi, "pi-session-42", None)
         .expect("v1 fixture identity");
     assert_eq!(
         pi.session_ref.as_str(),
         cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-            runner: "thalamus-pi",
+            runner: "other-runner",
             harness: "pi",
             session: "pi-session-42",
         })

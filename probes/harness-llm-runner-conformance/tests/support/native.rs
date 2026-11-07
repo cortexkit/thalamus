@@ -104,6 +104,47 @@ pub fn session_rows(root: &Path, name: &str) -> Result<Vec<u8>, HarnessError> {
     Ok(out)
 }
 
+/// Records on kit session `name`'s runner record that its call keyed `own` here was keyed
+/// `key` by runner `carrier`, the way `ck-thalamus-harness move-sessions` records the calls
+/// of a session it copied in from another runner: the record's `imported_calls`, which every
+/// read surface serves the call by. Written into the module's store beside the running
+/// module, as the command writes it beside a stopped one; the module reads the record
+/// from the store on every request.
+pub fn import_call(
+    root: &Path,
+    name: &str,
+    own: &str,
+    carrier: &str,
+    key: &str,
+) -> Result<(), HarnessError> {
+    let name = bound_name(name);
+    let binding = thalamus_harness_module::runner::Binding {
+        identity: subc_protocol::BindIdentity::new("opencode2", &name),
+        principal: None,
+        stamp: None,
+        role_versions: None,
+    };
+    let conn = Connection::open(root.join("data/cortexkit/thalamus-harness/store.db"))
+        .map_err(error)?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))
+        .map_err(error)?;
+    let imported = json!([{"carrier": carrier, "keys": {own: key}}]);
+    let changed = conn
+        .execute(
+            "UPDATE harness_runner_session SET record=json_set(record,'$.imported_calls',json(?2)) \
+             WHERE session_ref=?1",
+            rusqlite::params![
+                binding.session_ref().map_err(|r| error(r.message))?,
+                imported.to_string()
+            ],
+        )
+        .map_err(error)?;
+    if changed != 1 {
+        return Err(error("the module's store holds no record for the session"));
+    }
+    Ok(())
+}
+
 /// A client for the shared server and the kit session's OpenCode 2 id.
 fn host(root: &Path, name: &str) -> Result<(Client, String), HarnessError> {
     let attach: Value = serde_json::from_slice(

@@ -211,7 +211,7 @@ token!(
 impl SessionRef {
     /// The llm-runner session reference (llm-runner contract §14.1) over `runner`, the
     /// module id of the runner that hosts the session (the same one every other module
-    /// uses to name that session: `thalamus-harness` or `thalamus-pi`), `harness`'s wire
+    /// uses to name that session, `thalamus-harness`), `harness`'s wire
     /// name and `session`, the host's native session id. The project folder is not an
     /// input, so every spelling of one folder names the same session.
     pub fn of(runner: &str, harness: Harness, session: &str) -> Self {

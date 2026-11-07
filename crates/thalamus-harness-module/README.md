@@ -1,15 +1,16 @@
 # thalamus-harness-module
 
-`ck-thalamus-harness`, the binary that runs as the `thalamus-harness` module (OpenCode 2
-sessions on one shared server) and the `thalamus-pi` module (Pi heads). Each serves
-`llm-runner/v1` for its sessions, records every delivery in the receipt ledger and
-applies Magic Context, CortexKit's context manager, through the compaction contract.
+`ck-thalamus-harness`, the binary that runs as the `thalamus-harness` module, which
+hosts OpenCode 2 sessions on one shared server, Pi heads and Claude Code sessions. It
+serves `llm-runner/v1` for its sessions, records every delivery in the receipt ledger
+and applies Magic Context, CortexKit's context manager, through the compaction
+contract.
 
-- [Architecture](../../docs/architecture.md): the modules, one turn's flow, compaction,
-  storage and lifecycle.
+- [Architecture](../../docs/architecture.md): the module and its hosts, one turn's flow,
+  compaction, storage and lifecycle.
 - [Structure](../../docs/structure.md#crates): what each folder of this crate holds.
-- [The llm-runner surface](../../docs/harness-llm-runner.md): what each module declares
-  and how it behaves.
+- [The llm-runner surface](../../docs/harness-llm-runner.md): what the module declares
+  to each harness's sessions and how it behaves.
 - [Module surface](../../docs/module-surface.md): command line, configuration, data
   folders, management operations and health.
 - [Delivery receipt contract](../../docs/delivery-receipt-contract.md).

@@ -1,28 +1,28 @@
 # The llm-runner surface
 
-Both modules serve the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.8.17` in `Cargo.toml`): `thalamus-harness`
-for OpenCode 2 sessions and `thalamus-pi` for Pi heads. This document says what each
-declares and how this runner behaves where the contract leaves a choice; the
-contract crate defines every op, member and code.
+The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
+`cortexkit-role-llm-runner` (pinned at `=0.8.17` in `Cargo.toml`), for OpenCode 2
+sessions and Pi heads alike. This document says what it declares to each harness's
+sessions and how this runner behaves where the contract leaves a choice; the contract
+crate defines every op, member and code.
 
 Every op is a `{method, params}` request on a session-bound management route. The
 route's binding names the harness and the native session; the runner keys the session
 by its `session_ref`, computed by the contract's `session_ref` from the module id
-(`thalamus-harness` or `thalamus-pi`), the harness and the native session id, never
-the folder. A reply is the contract's `{result: reply}` envelope; a refusal is an error
+(`thalamus-harness`), the harness and the native session id, never the folder. A reply is the contract's `{result: reply}` envelope; a refusal is an error
 frame with the bare `{code, message, detail?}` body, and records nothing of the refused
 request. Any method not
 listed here or in the [module surface](module-surface.md#4-management-operations) is
 refused as `invalid_request`.
 
-The runner is shared by both hosts (`crates/thalamus-harness-module/src/runner/`).
-What it declares for each comes from the lists in `runner.rs`, and the `role.describe`
-tests pin them.
+The runner is shared by every host (`crates/thalamus-harness-module/src/runner/`).
+What it declares follows the harness of the session a route is bound to: its
+`role.describe`, the ops it serves and the capability groups a send may ask for come
+from that harness's lists in `runner.rs`, and the `role.describe` tests pin them.
 
 ## What `role.describe` declares
 
-| Member | `thalamus-harness` (OpenCode 2) | `thalamus-pi` (Pi heads) |
+| Member | OpenCode 2 sessions | Pi heads |
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.export`, `session.stop_all` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.export`, `session.stop_all` |
@@ -34,7 +34,7 @@ tests pin them.
 | `step_hooks` | `["pre_user"]` | `["pre_user"]` |
 | `extensions` | `["harness.host_start"]` | none |
 
-Both modules also serve the `compaction-runner/v1` ops (`session.entries`,
+The module also serves the `compaction-runner/v1` ops (`session.entries`,
 `session.apply_view`, `session.applied_view`) to a session's own compaction provider
 (see [Compaction](#compaction)). A group joins a host's list only once that host serves
 it end to end; anything else is refused when a send or plan asks for it.
@@ -55,7 +55,7 @@ it end to end; anything else is refused when a send or plan asks for it.
   the role, starts the head for the native session the route is bound to and applies
   its plan. It records the caller as owner, writes no message and starts no run;
   `session.adopt` then confirms the same plan. An exact repeat replays the first reply.
-- **Pi heads.** `thalamus-pi` runs each listed head's Pi headless, and the Thalamus
+- **Pi heads.** The module runs each listed head's Pi headless, and the Thalamus
   extension in it opens the session (see the
   [architecture](architecture.md#a-pi-head)); the module asks core for its plan then.
   Core adopts it with `session.adopt` and the plan it answered.
@@ -202,6 +202,14 @@ anchored to an entry and the session's history version. A rewrite of history (a 
 a resync, a store restore) raises the history version, and a cursor whose anchor moved
 is `cursor_expired`. `session.head` carries the history identity, the latest run's
 state, usage and the caller's own sender grant.
+
+A tool call is named by its `call_key` wherever it is served: display rows, display
+facts, notices, send receipts and live events. On OpenCode 2 it is
+`<message id>/<tool item id>`; on Pi it is `<Pi session id>/<assistant entry id>/<call
+id>`, which the Pi extension sends too when it runs the call in the module. A session
+moved here from another runner with `move-sessions` keeps that runner's keys for the
+calls it held, and each such call is served with `call_carrier` naming that runner (`call_identity`, `imported_call_carrier`). A call made after the move has this
+module's key and no carrier.
 
 ## Subscriptions
 

@@ -1,11 +1,12 @@
 # Data model
 
-Each module, `thalamus-harness` and `thalamus-pi`, keeps its durable state in one
-SQLite store that the daemon provisions and names in the storage descriptor of its
+The `thalamus-harness` module keeps its durable state, for every harness it hosts, in
+one SQLite store that the daemon provisions and names in the storage descriptor of its
 `HELLO_ACK`. The module checks that the descriptor names its own module and a SQLite
 store, then opens it through `cortexkit-store` under the daemon's single-writer lease.
-The two modules never open each other's store. Their data folders are listed in the
-[module surface](module-surface.md).
+Its data folder is listed in the [module surface](module-surface.md). Sessions another
+runner hosted come into the store only through the offline `move-sessions` command
+([module surface](module-surface.md#33-moving-sessions-in-from-another-runner)).
 
 ## 1. What the store holds, and what it doesn't
 
