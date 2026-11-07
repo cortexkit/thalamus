@@ -9,12 +9,33 @@ use tokio::io::AsyncReadExt;
 pub(crate) struct FakeState {
     pub streaming: bool,
     pub model: (String, String),
-    /// The models `set_model` takes and `get_available_models` lists.
+    /// The models `set_model` takes and `get_available_models` lists; one whose
+    /// `reasoning` is false runs only at thinking level `off`.
     pub models: Vec<Value>,
     /// Keep the answer to commands of this type back until [`FakePi::release_held`]; the
     /// events the command writes (Pi settling, for `abort`) still go out at once. Real
     /// Pi can answer `abort` well after it settled.
     pub hold: Option<&'static str>,
+    /// The user texts waiting in Pi's queue, which `clear_queue` removes and lists. Pi
+    /// queues an extension's own message too, but never lists it.
+    pub queued: Vec<String>,
+    /// The thinking level Pi runs.
+    pub level: String,
+    /// The level Pi's settings give a model (`defaultThinkingLevel`), if they give one.
+    /// `set_model` applies it, and keeps the current level when there is none.
+    pub settings_level: Option<String>,
+}
+
+impl FakeState {
+    /// `level`, as Pi clamps it to what the model it runs supports.
+    fn clamped(&self, level: &str) -> String {
+        let reasoning = self
+            .models
+            .iter()
+            .find(|found| found["provider"] == self.model.0 && found["id"] == self.model.1)
+            .is_some_and(|found| found["reasoning"] != false);
+        if reasoning { level } else { "off" }.to_owned()
+    }
 }
 
 /// A stand-in for Pi's RPC mode on an in-memory pipe: it records every command the
@@ -34,6 +55,34 @@ pub(crate) fn model(provider: &str, id: &str) -> Value {
         "contextWindow": 4000, "maxTokens": 300})
 }
 
+/// `value` written as Pi writes it: an object's `id`, `type`, `command`, `success`,
+/// `error` and `role` first, in that order, as Pi builds its records, then the rest. A
+/// record too long to keep is read from its first fields, so the order matters.
+pub(crate) fn pi_order(value: &Value) -> String {
+    const FIRST: [&str; 6] = ["id", "type", "command", "success", "error", "role"];
+    match value {
+        Value::Object(object) => {
+            let mut keys: Vec<&String> = object.keys().collect();
+            keys.sort_by_key(|key| {
+                FIRST
+                    .iter()
+                    .position(|first| first == key)
+                    .unwrap_or(FIRST.len())
+            });
+            let fields: Vec<String> = keys
+                .into_iter()
+                .map(|key| format!("{}:{}", Value::String(key.clone()), pi_order(&object[key])))
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(pi_order).collect();
+            format!("[{}]", items.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
 impl FakePi {
     pub fn start() -> Self {
         let (module, pi) = tokio::io::duplex(1 << 20);
@@ -43,7 +92,7 @@ impl FakePi {
         let (out, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<Value>();
         tokio::spawn(async move {
             while let Some(record) = outgoing.recv().await {
-                let mut line = record.to_string();
+                let mut line = pi_order(&record);
                 line.push('\n');
                 if pi_out.write_all(line.as_bytes()).await.is_err() {
                     break;
@@ -56,6 +105,9 @@ impl FakePi {
             model: ("test".into(), "pi-model".into()),
             models: vec![model("test", "pi-model"), model("test", "other-model")],
             hold: None,
+            queued: Vec::new(),
+            level: "medium".into(),
+            settings_level: None,
         }));
         let held = Arc::new(Mutex::new(Vec::new()));
         let (seen, answers, replies, holding) =
@@ -153,10 +205,14 @@ fn answer(command: &Value, state: &Mutex<FakeState>) -> Vec<Value> {
     let mut state = state.lock().unwrap();
     match kind {
         "get_state" => vec![ok(Some(json!({
-            "isStreaming": state.streaming, "pendingMessageCount": 0, "thinkingLevel": "off",
+            "isStreaming": state.streaming, "pendingMessageCount": state.queued.len(),
+            "thinkingLevel": state.level,
             "model": {"provider": state.model.0, "id": state.model.1},
         })))],
-        "clear_queue" => vec![ok(Some(json!({"steering": [], "followUp": []})))],
+        "clear_queue" => {
+            let steering = std::mem::take(&mut state.queued);
+            vec![ok(Some(json!({"steering": steering, "followUp": []})))]
+        }
         "abort" => {
             // Pi answers `abort` only once the turn it stops has settled.
             let mut records = Vec::new();
@@ -179,13 +235,21 @@ fn answer(command: &Value, state: &Mutex<FakeState>) -> Vec<Value> {
             {
                 Some(found) => {
                     state.model = (provider.to_owned(), model.to_owned());
+                    // Pi 1.5.0 `setModel`: the level its settings give the model, else
+                    // the one it runs now, clamped to the new model.
+                    let level = state.settings_level.clone().unwrap_or(state.level.clone());
+                    state.level = state.clamped(&level);
                     vec![ok(Some(found))]
                 }
                 None => vec![json!({"id": id, "type": "response", "command": kind,
                     "success": false, "error": format!("Model not found: {provider}/{model}")})],
             }
         }
-        "set_thinking_level" => vec![ok(None)],
+        "set_thinking_level" => {
+            let level = command["level"].as_str().unwrap_or_default().to_owned();
+            state.level = state.clamped(&level);
+            vec![ok(None)]
+        }
         "get_available_models" => vec![ok(Some(json!({"models": state.models})))],
         _ => vec![
             json!({"id": id, "type": "response", "command": kind, "success": false,
@@ -282,9 +346,9 @@ async fn answers_are_matched_by_id_and_a_refusal_carries_pis_error() {
     assert_eq!(rpc.busy(), Some(true));
 }
 
-/// Stored user and extension messages are counted, an extension's question is answered
-/// as cancelled, a record over the size limit is dropped, and the end of Pi's stdout
-/// fails a waiting call and makes the run state unknown again.
+/// Stored user and extension messages are counted, a long one too, though a record over
+/// the size limit is otherwise dropped; an extension's question is answered as cancelled,
+/// and the end of Pi's stdout fails a waiting call and makes the run state unknown again.
 #[tokio::test]
 async fn messages_are_counted_questions_cancelled_and_the_end_of_stdout_fails_calls() {
     let (module, pi) = tokio::io::duplex(1 << 22);
@@ -293,17 +357,20 @@ async fn messages_are_counted_questions_cancelled_and_the_end_of_stdout_fails_ca
     let (mut pi_in, mut pi_out) = tokio::io::split(pi);
     let long = "x".repeat(MAX_RECORD_BYTES + 10);
     let records = [
-        json!({"type": "agent_start"}).to_string(),
-        json!({"type": "message_end", "message": {"role": "user", "content": "one"}}).to_string(),
-        json!({"type": "message_end", "message": {"role": "assistant", "content": []}})
-            .to_string(),
-        json!({"type": "message_end", "message": {"role": "custom", "customType": "cortexkit:note"}})
-            .to_string(),
-        // Too long to keep: dropped, and the records after it still read.
-        json!({"type": "message_end", "message": {"role": "user", "content": long}}).to_string(),
-        json!({"type": "extension_ui_request", "id": "q1", "method": "confirm", "title": "Proceed?"})
-            .to_string(),
-    ];
+        json!({"type": "agent_start"}),
+        json!({"type": "message_end", "message": {"role": "user", "content": "one"}}),
+        json!({"type": "message_end", "message": {"role": "assistant", "content": []}}),
+        json!({"type": "message_end", "message": {"role": "custom", "customType": "cortexkit:note"}}),
+        // Too long to keep, but still a stored message: counted, and the records after
+        // it still read.
+        json!({"type": "message_end", "message": {"role": "user", "content": long}}),
+        // A long reply isn't one.
+        json!({"type": "message_end", "message": {"role": "assistant", "content": long}}),
+        json!({"type": "extension_ui_request", "id": "q1", "method": "confirm", "title": "Proceed?"}),
+    ]
+    .iter()
+    .map(pi_order)
+    .collect::<Vec<_>>();
     pi_out
         .write_all(format!("{}\n", records.join("\n")).as_bytes())
         .await
@@ -318,7 +385,7 @@ async fn messages_are_counted_questions_cancelled_and_the_end_of_stdout_fails_ca
         serde_json::from_slice::<Value>(answer.strip_suffix(b"\n").unwrap()).unwrap(),
         json!({"type": "extension_ui_response", "id": "q1", "cancelled": true})
     );
-    assert_eq!(rpc.stored(), 2);
+    assert_eq!(rpc.stored(), 3);
     assert_eq!(rpc.busy(), Some(true));
     let waiting = tokio::spawn({
         let rpc = rpc.clone();
@@ -355,4 +422,27 @@ async fn close_ends_pis_stdin() {
             .await,
         Err(RpcError::Closed)
     );
+}
+
+/// A stop with a message longer than the size limit still in Pi's queue completes: Pi's
+/// answer to the clear lists that message, so it is over the limit too, and is taken as
+/// an answer whose list can't be read rather than left to time out.
+#[tokio::test]
+async fn a_stop_completes_when_pis_answer_to_the_clear_is_too_long_to_read() {
+    let pi = FakePi::start();
+    pi.emit(json!({"type": "agent_start"}));
+    pi.until_busy(Some(true)).await;
+    pi.state
+        .lock()
+        .unwrap()
+        .queued
+        .push("x".repeat(MAX_RECORD_BYTES + 10));
+    let started = tokio::time::Instant::now();
+    assert_eq!(pi.rpc.stop_turn(|| "noted").await, Ok("noted"));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the stop waited out its deadline"
+    );
+    assert_eq!(pi.kinds(), ["clear_queue", "abort"]);
+    assert_eq!(pi.rpc.busy(), Some(false));
 }

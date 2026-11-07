@@ -87,6 +87,13 @@ fn unavailable(message: impl Into<String>) -> Refusal {
 impl Runner {
     /// The session's provider, preset, model and the model's limits, or `None` when its
     /// plan names no compaction provider.
+    ///
+    /// The model is the one the session's run runs on: a send may name its run's model,
+    /// and the host switches to it for that run, so the model the host reported at launch
+    /// would size the run's steps by another model's window, and its ride would miss the
+    /// model change. The run stepping is the oldest one not yet ended: the active run, else
+    /// the one whose prompt is going out. With no such run, or one that recorded no model,
+    /// the host's model.
     pub(super) async fn compaction_facts(
         &self,
         session: &SessionRecord,
@@ -94,9 +101,28 @@ impl Runner {
         let Some(item) = &session.compaction else {
             return Ok(None);
         };
-        let model = session
-            .host_model
-            .clone()
+        let reference =
+            cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+                runner: crate::runner_module(&session.harness),
+                harness: &session.harness,
+                session: &session.session,
+            });
+        let running = self
+            .store
+            .read(&reference, |tx| {
+                Ok(tx
+                    .live_runs::<super::RunRecord>()?
+                    .into_iter()
+                    .next()
+                    .and_then(|run| run.model))
+            })
+            .map_err(|error| unavailable(format!("the session's runs are unreadable: {error}")))?;
+        let model = running
+            .map(|run| crate::management::OpenModel {
+                provider: run.provider,
+                id: run.model,
+            })
+            .or_else(|| session.host_model.clone())
             .or_else(|| session.launch.model.clone())
             .ok_or_else(|| unavailable("the session has no model"))?;
         let handle = session
