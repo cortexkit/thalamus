@@ -160,6 +160,10 @@ LOCAL_HOST_BINARY = {
     # and a run lists its tool calls from its stored replies.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_send_listing_tool_result_first_rides_the_held_calls_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_runs_tool_calls_are_listed",
+    # The same server: a background command's completion a tool provider pushes, for a
+    # session started by a send, reaches the model as AFT's notice text, riding the next
+    # tool result or starting a run on an idle session, never as raw JSON.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_background_completion_reaches_the_model_as_afts_notice",
     # The same server: rides are served as notices on their carrying message and
     # announced live, and a send's display marks are kept, served and refused before any
     # write.

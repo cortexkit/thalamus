@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use subc_client_rs::ConsumerIdentity;
-use thalamus_harness::{contract::*, ledger::*};
+use thalamus_harness::contract::*;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 // The provider protocol recommends no wait budget for ordinary tools. Use this
@@ -327,23 +327,42 @@ impl Provider for SubcProvider {
     }
 }
 
-/// Where a provider's own notices for a session go: to the session's host, which
-/// delivers each one as a message. The ledger refuses a notice unless this session
-/// called the provider that sent it.
+mod bash_notices;
+pub use bash_notices::ProviderNotice;
+
+/// Where a provider's own notices for a session go.
 #[derive(Clone)]
 pub enum NoticeTarget {
-    /// A session on a host the runner drives, by the session's host key: a person's own
-    /// Pi process attached to the runner, or a session on the module's OpenCode 2 server.
+    /// A session on a host the runner drives, by the session's host key, as the host's
+    /// endpoint names it: a person's own Pi process attached to the runner, or a session
+    /// on the module's OpenCode 2 server. A lane sends no notice here: a notice is a send
+    /// of the runner's, which checks the plan's sender grants and keeps the notice's
+    /// marks, so the module's tool calls carry [`NoticeTarget::Runner`] instead.
     Host(Arc<dyn crate::runner::host::Host>, String),
+    /// The runner's own send path for one session.
+    Runner(Arc<dyn NoticeSender>),
 }
 impl NoticeTarget {
-    async fn submit(&self, request: DeliveryRequest) {
+    /// Send `notice` from provider `module_id`. Answers whether it was sent.
+    async fn send(&self, module_id: &str, notice: &ProviderNotice) -> bool {
         match self {
-            Self::Host(host, key) => {
-                let _ = host.deliver(key, request).await;
+            Self::Host(..) => {
+                tracing::debug!(target: "native_tools", module_id, send_id = %notice.send_id,
+                    "a provider notice was dropped: its lane has no runner to send it through");
+                false
             }
+            Self::Runner(sender) => sender.send(module_id, notice).await,
         }
     }
+}
+
+/// Sends a tool provider's notices to one session through the runner, as a send from
+/// that provider.
+#[async_trait]
+pub trait NoticeSender: Send + Sync {
+    /// Send `notice` as provider `module_id`'s own. Answers whether the runner took the
+    /// send, or already held it.
+    async fn send(&self, module_id: &str, notice: &ProviderNotice) -> bool;
 }
 
 pub struct Lane {
@@ -1088,6 +1107,10 @@ struct OwnerLane {
     bind: Option<SessionBind>,
     /// The module that carries this lane's calls ([`OwnerContext::carrier`]).
     carrier: String,
+    /// What this module's pushes reported in a notice the runner took, by
+    /// [`ProviderNotice::keys`]: AFT pushes each completion it still holds again whenever
+    /// a route to it opens, and a session hears of each one once.
+    notified: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 impl Lane {
     /// Freeze a session's tools from `selections`. `bind` is the session's own identity,
@@ -1513,6 +1536,7 @@ impl OwnerLane {
             scope: context.scope,
             bind: context.bind,
             carrier: context.carrier,
+            notified: Arc::default(),
         }))
     }
 
@@ -1553,14 +1577,32 @@ impl OwnerLane {
         let opened = self.open_for(&session).await?;
         let route = opened.route.clone();
         let mut pushes = opened.pushes;
-        let scope = self.scope.ledger_id();
+        // A provider names the session a push is for by the identity the route was bound
+        // with, which it echoes; for a session the runner started from a send, the host's
+        // own session id is a different one.
+        let bound = tool_bind(&session.native_id.0, self.bind.as_ref()).session;
         let module_id = self.module_id.clone();
+        let notified = self.notified.clone();
         tokio::spawn(async move {
-            while let Some(push) = pushes.recv().await {
-                if let Some(request) = notice_request(&module_id, &session, &scope, &push) {
-                    // Ledger::accept checks the persisted provider/session/scope
-                    // tuple, refusing a notice unless this session called the owner.
-                    runner.submit(request).await;
+            while let Some(first) = pushes.recv().await {
+                // Every push already waiting is one batch, and each kind in it one notice,
+                // as AFT's own plugin showed together what one drain of its completions
+                // returned.
+                let mut batch = vec![first];
+                while let Ok(push) = pushes.try_recv() {
+                    batch.push(push);
+                }
+                let notices = {
+                    let notified = notified.lock().unwrap_or_else(|p| p.into_inner());
+                    bash_notices::notices(&bound, &batch, |key| notified.contains(key))
+                };
+                for notice in notices {
+                    if runner.send(&module_id, &notice).await {
+                        notified
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .extend(notice.keys);
+                    }
                 }
             }
         });
@@ -1718,43 +1760,6 @@ impl OwnerLane {
             route.close().await;
         }
     }
-}
-
-pub fn notice_request(
-    module_id: &str,
-    session: &SessionHandle,
-    scope: &ScopeId,
-    push: &Value,
-) -> Option<DeliveryRequest> {
-    let kind = push["type"].as_str()?;
-    if !matches!(
-        kind,
-        "bash_completed" | "bash_long_running" | "bash_pattern_match"
-    ) || push["session_id"].as_str()? != session.native_id.0
-    {
-        return None;
-    }
-    let task = push["task_id"].as_str()?;
-    let key = match kind {
-        "bash_long_running" => format!("{kind}:{task}:{}", push["elapsed_ms"]),
-        "bash_pattern_match" => format!("{kind}:{task}:{}", push["watch_id"]),
-        _ => format!("{kind}:{task}"),
-    };
-    Some(DeliveryRequest {
-        delivery_id: DeliveryId(format!("{module_id}:{}:{key}", session.id.0)),
-        session: session.id.clone(),
-        class: DeliveryClass::Steer,
-        origin: DeliveryOrigin::SystemNotice,
-        text: format!("<system_notice provider=\"{module_id}\">{push}</system_notice>"),
-        template: None,
-        caller: DeliveryCaller::Provider {
-            provider: ProviderId(module_id.into()),
-            delivery_id: key,
-            scope: scope.clone(),
-        },
-        hold_limit: None,
-        model: None,
-    })
 }
 
 #[cfg(test)]

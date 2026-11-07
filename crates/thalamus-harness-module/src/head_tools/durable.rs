@@ -604,6 +604,7 @@ impl HeadTools {
         let ledger = self.ledger.clone();
         let keyed = self.keyed.clone();
         let carrier = self.carrier;
+        let calling = self.calling(&handle.native_id.0, &sending.provider_key, &lane);
         // From here the call is out, and the session's next model request carries its
         // result, which decides how a queued send may go out (`runner::dispatched_calls`).
         runner.plan_call_dispatched(&sending.reference, &sending.key);
@@ -652,6 +653,7 @@ impl HeadTools {
                     args,
                 )
                 .await;
+            drop(calling);
             if let Err(error) = runner.settle_tool_call(
                 &sent.reference,
                 &sent.key,
@@ -826,12 +828,7 @@ impl HeadTools {
         let Ok(lane) = self.lane(reference, &handle.native_id.0).await else {
             return Resend::Later;
         };
-        let Some(target) = target.or_else(|| {
-            let host = self.host.clone()?;
-            Some(NoticeTarget::Host(host, session.key.clone()))
-        }) else {
-            return Resend::Later;
-        };
+        let target = target.unwrap_or_else(|| self.notice_target(reference));
         if !lane
             .dispatch_facts(&record.tool, &args)
             .is_some_and(|facts| {
@@ -902,10 +899,13 @@ impl HeadTools {
             .as_ref()
             .is_none_or(|record| record.state.open() && record.incarnation == self.incarnation);
         if running_here {
-            let lane = self.lane(reference, session).await?;
-            // The lane knows a running call by the key its provider was sent.
-            lane.cancel(record.as_ref().map_or(key, |record| &record.provider_key))
-                .await;
+            // The lane the call runs in knows it by the key its provider was sent; after
+            // a plan change that is no longer the session's lane.
+            self.cancel_running(
+                session,
+                record.as_ref().map_or(key, |record| &record.provider_key),
+            )
+            .await;
         }
         Ok(json!({"accepted": true}))
     }

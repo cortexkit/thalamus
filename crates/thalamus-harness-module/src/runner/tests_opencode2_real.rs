@@ -22,6 +22,8 @@ struct Rig {
     runner: Arc<Runner>,
     running: crate::opencode2::Running,
     provider: Arc<FakeProvider>,
+    /// What the stand-in tool provider pushes on a session's tool route.
+    pushes: Arc<Pushes>,
     root: std::path::PathBuf,
     port: u16,
     store: Arc<cortexkit_store::SqliteStore>,
@@ -53,6 +55,73 @@ fn stand_in_model(repo: &std::path::Path) -> (Kill, u16) {
         .parse()
         .expect("the stand-in model published no port");
     (Kill(model), port)
+}
+
+/// The push side of each session tool route the stand-in tool provider opened, by module
+/// and the session the route was bound for.
+#[derive(Default)]
+struct Pushes(std::sync::Mutex<Vec<(String, String, tokio::sync::mpsc::Sender<Value>)>>);
+
+impl Pushes {
+    /// Push `frame` on the newest route `module` opened for bound session `session`, as
+    /// a tool provider pushes a frame on its own.
+    async fn push(&self, module: &str, session: &str, frame: Value) {
+        let route = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, s, _)| m == module && s == session)
+            .map(|(_, _, route)| route.clone())
+            .unwrap_or_else(|| panic!("{module} opened no route for {session}"));
+        route.send(frame).await.unwrap();
+    }
+}
+
+/// The stand-in tool provider, keeping the push side of each session's route open so a
+/// test can push frames on it, as AFT pushes a background command's completion.
+struct Pushing {
+    inner: ProviderHandle,
+    pushes: Arc<Pushes>,
+}
+
+#[async_trait::async_trait]
+impl crate::native_tools::Provider for Pushing {
+    async fn modules(&self) -> Result<Vec<String>, crate::native_tools::Outcome> {
+        self.inner.modules().await
+    }
+    async fn system_text_default_modules(
+        &self,
+    ) -> Result<Vec<String>, crate::native_tools::Outcome> {
+        self.inner.system_text_default_modules().await
+    }
+    async fn execution_modes(
+        &self,
+    ) -> Result<
+        Vec<(String, String, subc_protocol::manifest::ExecutionMode)>,
+        crate::native_tools::Outcome,
+    > {
+        self.inner.execution_modes().await
+    }
+    async fn open(
+        &self,
+        module_id: &str,
+        bind: Option<&BindIdentity>,
+        scope: Option<&crate::management::SessionScope>,
+    ) -> Result<crate::native_tools::OpenedRoute, crate::native_tools::Outcome> {
+        let mut opened = self.inner.open(module_id, bind, scope).await?;
+        if let Some(bind) = bind {
+            let (pushes, received) = tokio::sync::mpsc::channel(64);
+            opened.pushes = received;
+            self.pushes.0.lock().unwrap().push((
+                module_id.to_owned(),
+                bind.session.clone(),
+                pushes,
+            ));
+        }
+        Ok(opened)
+    }
 }
 
 impl Rig {
@@ -149,12 +218,22 @@ impl Rig {
             .lock()
             .unwrap()
             .insert("prefrontal-core".into(), "Frozen OpenCode 2 system".into());
-        let (runner, running, watcher) =
-            Self::open(&store, &ledger, &config, &root, &provider, mc.as_ref()).await;
+        let pushes = Arc::new(Pushes::default());
+        let (runner, running, watcher) = Self::open(
+            &store,
+            &ledger,
+            &config,
+            &root,
+            &provider,
+            &pushes,
+            mc.as_ref(),
+        )
+        .await;
         Self {
             runner,
             running,
             provider,
+            pushes,
             root,
             port,
             store,
@@ -174,6 +253,7 @@ impl Rig {
         config: &crate::opencode2::Config,
         root: &std::path::Path,
         provider: &Arc<FakeProvider>,
+        pushes: &Arc<Pushes>,
         mc: Option<&Arc<super::test_providers::Mc>>,
     ) -> (
         Arc<Runner>,
@@ -193,7 +273,10 @@ impl Rig {
                 crate::opencode2::HARNESS.to_owned(),
                 host.clone() as Arc<dyn super::host::Host>,
             )]),
-            Some(Arc::new(ProviderHandle(provider.clone()))),
+            Some(Arc::new(Pushing {
+                inner: ProviderHandle(provider.clone()),
+                pushes: pushes.clone(),
+            })),
         )
         .unwrap();
         if let Some(mc) = mc {
@@ -221,6 +304,7 @@ impl Rig {
             &self.config,
             &self.root,
             &self.provider,
+            &self.pushes,
             self.mc.as_ref(),
         )
         .await;
@@ -2595,6 +2679,176 @@ async fn real_opencode2_a_send_listing_tool_result_first_rides_the_held_calls_re
         );
     }
     rig.running.shutdown().await;
+}
+
+/// A background command's completion, which AFT pushes on the session's tool route for
+/// the session the route was bound for, reaches the model as AFT's own notice text and
+/// never as a message of raw JSON. The session here was started by a send, so OpenCode 2
+/// runs it under a session id of its own, apart from the bound one AFT echoes. A
+/// completion pushed while the turn's tool call runs rides that call's result; one
+/// pushed while the session is idle starts a run, and its message reads back as `aft`'s
+/// notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_background_completion_reaches_the_model_as_afts_notice() {
+    let rig = Rig::start("real-opencode2-bash-notice").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let bound = "ses_bashnotice01";
+    let binding = rig.binding(bound);
+    let reference = binding.session_ref().unwrap();
+    let mut named = plan(&["aft", "prefrontal-core"]);
+    named["senders"] = json!([{"module": "aft", "idle_start": true}]);
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN with a background command.", "send_id": "bg-1",
+                "model": model(), "plan": named}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    let native = rig
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id
+        .0;
+    assert_ne!(
+        native, bound,
+        "the host runs the session under the bound id"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let completion = |task: &str, output: &str| {
+        json!({"type": "bash_completed", "task_id": task, "session_id": bound,
+            "status": "completed", "exit_code": 0, "command": "make", "output_preview": output,
+            "output_truncated": false, "tokens_skipped": false, "live_descendants": null})
+    };
+    let notice = |task: &str, output: &str| {
+        format!("<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task {task} (exit 0)\n    {output}\n</system-reminder>")
+    };
+    let aft_sends = || -> usize {
+        let sends: Vec<Value> = rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
+        sends.iter().filter(|send| send["sender"] == "aft").count()
+    };
+    rig.pushes
+        .push("aft", bound, completion("bgb-ride", "RIDE_OUTPUT"))
+        .await;
+    wait_until("the runner never took the notice", || aft_sends() == 1).await;
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let ride = serde_json::to_string(&format!(
+        "PROBE_TOOL\n\n{}",
+        notice("bgb-ride", "RIDE_OUTPUT")
+    ))
+    .unwrap();
+    let ride = ride.trim_matches('"');
+    let with_result: Vec<String> = rig
+        .captures()
+        .iter()
+        .map(|request| request["body"]["messages"].to_string())
+        .filter(|messages| messages.contains("PROBE_TOOL"))
+        .collect();
+    assert!(
+        !with_result.is_empty(),
+        "no request carried the tool result"
+    );
+    for messages in &with_result {
+        assert!(
+            messages.contains(ride),
+            "a request sent the tool result without the notice after it: {messages}"
+        );
+        assert_eq!(
+            messages.matches("RIDE_OUTPUT").count(),
+            1,
+            "the notice went out apart from the tool result: {messages}"
+        );
+    }
+
+    // Idle now: the next completion starts a run of its own.
+    rig.pushes
+        .push("aft", bound, completion("bgb-idle", "IDLE_OUTPUT"))
+        .await;
+    wait_until("the runner never took the idle notice", || aft_sends() == 2).await;
+    let idle = serde_json::to_string(&notice("bgb-idle", "IDLE_OUTPUT")).unwrap();
+    let idle = idle.trim_matches('"');
+    wait_until("no model request carried the idle notice", || {
+        rig.captures()
+            .iter()
+            .any(|request| request["body"]["messages"].to_string().contains(idle))
+    })
+    .await;
+    // Every model request is free of raw pushes, and of the old wrapping around them.
+    for request in rig.captures() {
+        let messages = request["body"]["messages"].to_string();
+        assert!(
+            !messages.contains("bash_completed") && !messages.contains("system_notice"),
+            "a request carried a raw push: {messages}"
+        );
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let entry = loop {
+        let page = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+            )
+            .await;
+        let messages = page["messages"].as_array().cloned().unwrap_or_default();
+        assert!(
+            messages
+                .iter()
+                .all(|entry| !entry["message"].to_string().contains("bash_completed")),
+            "a stored message holds a raw push: {page}"
+        );
+        if let Some(entry) = messages
+            .into_iter()
+            .find(|entry| entry["message"].to_string().contains("IDLE_OUTPUT"))
+        {
+            break entry;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the idle notice was never stored: {page}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    assert_eq!(entry["sender"], "aft", "{entry}");
+    assert_eq!(entry["notice"], true, "{entry}");
+    rig.running.shutdown().await;
+}
+
+/// Wait up to a minute for `done`, failing with `what` after that.
+async fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 /// An OpenCode 2 run's tool calls are its call records (`run.tool_calls`): OpenCode 2

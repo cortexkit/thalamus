@@ -44,6 +44,41 @@ pub(crate) enum ToolOp {
 /// answer it settles to.
 type Running = Arc<Mutex<BTreeMap<(String, String), tokio::sync::watch::Receiver<Option<Value>>>>>;
 
+/// The lane each call sent to its provider runs in, by native session id and the key the
+/// provider was sent, while the call runs. A stop reaches the call through the lane that
+/// holds it, even after a plan change replaced the session's lane.
+type CallLanes = Arc<Mutex<BTreeMap<(String, String), Arc<Lane>>>>;
+
+/// How often the lanes of sessions that ended are let go ([`HeadTools::let_go`]).
+const LET_GO_EVERY: Duration = Duration::from_secs(60);
+
+/// A session's lane, with the runner's reference for the session it was frozen for.
+struct Frozen {
+    reference: String,
+    lane: Arc<Lane>,
+}
+
+/// A call's place in [`CallLanes`], taken when the call is sent and given up when its
+/// outcome is known.
+pub(super) struct CallLane {
+    lanes: CallLanes,
+    key: (String, String),
+    lane: Arc<Lane>,
+}
+
+impl Drop for CallLane {
+    fn drop(&mut self) {
+        let mut lanes = self.lanes.lock().unwrap_or_else(|p| p.into_inner());
+        // A later call sent under the same key holds the place now.
+        if lanes
+            .get(&self.key)
+            .is_some_and(|lane| Arc::ptr_eq(lane, &self.lane))
+        {
+            lanes.remove(&self.key);
+        }
+    }
+}
+
 pub(crate) struct HeadTools {
     runner: Arc<Runner>,
     transport: Arc<Transport>,
@@ -55,7 +90,7 @@ pub(crate) struct HeadTools {
     /// has none recorded.
     host: Option<Arc<dyn crate::runner::host::Host>>,
     /// Each session's lane, by native session id.
-    lanes: Mutex<BTreeMap<String, Arc<Lane>>>,
+    lanes: Mutex<BTreeMap<String, Frozen>>,
     /// Each session's tools' execution modes, by native session id, read from the daemon
     /// once for each lane ([`HeadTools::execution_mode`]).
     modes: Mutex<BTreeMap<String, Arc<durable::Modes>>>,
@@ -69,6 +104,8 @@ pub(crate) struct HeadTools {
     /// The module this process runs as, which carries its calls to their providers: the
     /// custodian a provider names on their late results.
     carrier: &'static str,
+    calling: CallLanes,
+    unnamed: notices::Unnamed,
 }
 
 impl HeadTools {
@@ -92,14 +129,121 @@ impl HeadTools {
             incarnation: uuid::Uuid::new_v4().to_string(),
             keyed: Arc::default(),
             carrier: crate::config::ModuleMode::running().module_id(),
+            calling: Arc::default(),
+            unnamed: Arc::default(),
         });
         tools.resume();
+        tools.keep_letting_go();
         tools
+    }
+
+    /// Every [`LET_GO_EVERY`], let go of the lanes of sessions that ended, for as long as
+    /// these tools are in use.
+    fn keep_letting_go(self: &Arc<Self>) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let tools = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(LET_GO_EVERY).await;
+                let Some(tools) = tools.upgrade() else {
+                    return;
+                };
+                tools.let_go().await;
+            }
+        });
+    }
+
+    /// Forget and close the lane of every session the runner no longer serves: one it
+    /// ended, expired or deleted, or one whose host now runs it under another session id.
+    /// Closing a lane closes its routes to its providers and their push forwarders. A
+    /// lane with a call still running stays until that call's outcome is known, so this
+    /// never stops a call.
+    pub(crate) async fn let_go(&self) {
+        let frozen: Vec<(String, String)> = self
+            .lanes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(session, frozen)| (session.clone(), frozen.reference.clone()))
+            .collect();
+        for (session, reference) in frozen {
+            let served = match self.runner.session(&reference) {
+                Ok(Some(record)) => {
+                    record.ended_reason.is_none()
+                        && record.expired_at.is_none()
+                        && record
+                            .host
+                            .as_ref()
+                            .is_none_or(|host| host.native_id.0 == session)
+                }
+                Ok(None) => false,
+                // The store can't say now; the next pass asks again.
+                Err(_) => true,
+            };
+            if served {
+                continue;
+            }
+            let lane = {
+                let calling = self.calling.lock().unwrap();
+                let mut lanes = self.lanes.lock().unwrap();
+                let Some(frozen) = lanes.get(&session) else {
+                    continue;
+                };
+                if calling.values().any(|lane| Arc::ptr_eq(lane, &frozen.lane)) {
+                    continue;
+                }
+                self.modes.lock().unwrap().remove(&session);
+                lanes.remove(&session).map(|frozen| frozen.lane)
+            };
+            if let Some(lane) = lane {
+                lane.close().await;
+            }
+        }
+    }
+
+    /// The runner's send path for session `reference`'s provider notices.
+    pub(crate) fn notice_target(&self, reference: &str) -> NoticeTarget {
+        NoticeTarget::Runner(Arc::new(notices::RunnerNotices {
+            runner: self.runner.clone(),
+            reference: reference.to_owned(),
+            unnamed: self.unnamed.clone(),
+        }))
+    }
+
+    /// Take `key`'s place in [`CallLanes`] for a call of session `session` sent in `lane`.
+    pub(super) fn calling(&self, session: &str, key: &str, lane: &Arc<Lane>) -> CallLane {
+        let key = (session.to_owned(), key.to_owned());
+        self.calling
+            .lock()
+            .unwrap()
+            .insert(key.clone(), lane.clone());
+        CallLane {
+            lanes: self.calling.clone(),
+            key,
+            lane: lane.clone(),
+        }
+    }
+
+    /// Stop the call sent as `key` for session `session`, in the lane it was sent in. A
+    /// call not running here has nothing to stop.
+    pub(super) async fn cancel_running(&self, session: &str, key: &str) {
+        let lane = self
+            .calling
+            .lock()
+            .unwrap()
+            .get(&(session.to_owned(), key.to_owned()))
+            .cloned();
+        if let Some(lane) = lane {
+            lane.cancel(key).await;
+        }
     }
 
     /// Forget `session`'s lane, so its next call freezes it again from the plan in effect:
     /// after a verified plan change, new tools run and dropped ones don't.
     pub(crate) fn forget(&self, session: &str) {
+        // A call still running in the lane keeps it until the call ends ([`CallLanes`]).
         self.lanes.lock().unwrap().remove(session);
         self.modes.lock().unwrap().remove(session);
     }
@@ -114,8 +258,8 @@ impl HeadTools {
 
     /// The session's tool lane, frozen on first use from the plan its record holds.
     async fn lane(&self, reference: &str, session: &str) -> Result<Arc<Lane>, &'static str> {
-        if let Some(lane) = self.lanes.lock().unwrap().get(session) {
-            return Ok(lane.clone());
+        if let Some(frozen) = self.lanes.lock().unwrap().get(session) {
+            return Ok(frozen.lane.clone());
         }
         let record = self
             .runner
@@ -138,14 +282,21 @@ impl HeadTools {
             .lock()
             .unwrap()
             .entry(session.into())
-            .or_insert(lane)
+            .or_insert(Frozen {
+                reference: reference.to_owned(),
+                lane,
+            })
+            .lane
             .clone())
     }
 
     /// One plan tool call: started, waited on again, or stopped. The runner's committed
     /// lifetime is read first, so an ended session never reaches its provider, and a tool
     /// dropped by a plan change the session's owner sent, accepted but not yet in effect,
-    /// is refused. Provider notices go to `target`.
+    /// is refused. `_host` names the session on its host, as the host's endpoint knows it;
+    /// provider notices about the call go through the runner's send path for `reference`
+    /// instead ([`NoticeTarget::Runner`]), so a notice's sender, marks and delivery are a
+    /// send's.
     ///
     /// The call runs in the module apart from the request that started it. Each `execute`
     /// or `wait` request answers within one slice ([`WAIT_SLICE_MS`]): the call's answer
@@ -153,12 +304,13 @@ impl HeadTools {
     /// `wait`. No request stays open longer than a slice, however long the call is held.
     pub(crate) async fn call(
         &self,
-        target: NoticeTarget,
+        _host: NoticeTarget,
         reference: &str,
         session: &str,
         op: ToolOp,
         value: &Value,
     ) -> Result<Value, &'static str> {
+        let target = self.notice_target(reference);
         let well_formed =
             |id: &&str| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control);
         let call = value["call_id"]
@@ -183,9 +335,9 @@ impl HeadTools {
             ToolOp::Cancel => {
                 // The host stopped waiting for the call, so no result of it follows.
                 self.runner.plan_call_cancelled(reference, key);
-                let lane = self.lane(reference, session).await?;
-                // The lane knows a running call by its key.
-                lane.cancel(key).await;
+                // The lane the call runs in knows it by its key; after a plan change that
+                // is no longer the session's lane.
+                self.cancel_running(session, key).await;
                 return Ok(json!({"accepted": true}));
             }
             ToolOp::Wait => {
@@ -237,6 +389,7 @@ impl HeadTools {
         let reference = reference.to_owned();
         let (call, key, args) = (call.to_owned(), key.to_owned(), value["args"].clone());
         let forget = running_key.clone();
+        let calling = self.calling(session, &key, &lane);
         // From here the call is out, and the session's next model request carries its
         // result, which decides how a queued send may go out (`runner::dispatched_calls`).
         runner.plan_call_dispatched(&reference, &key);
@@ -260,6 +413,7 @@ impl HeadTools {
                     args,
                 )
                 .await;
+            drop(calling);
             if matches!(outcome, Outcome::Cancelled) {
                 runner.plan_call_cancelled(&reference, &key);
             }
@@ -387,5 +541,6 @@ enum Admitted {
 }
 
 mod durable;
+mod notices;
 #[cfg(test)]
 mod tests;
