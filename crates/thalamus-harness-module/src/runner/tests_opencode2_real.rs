@@ -7040,7 +7040,7 @@ async fn replaced_server(rig: &Rig, old: u32, seconds: u64) -> u32 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_an_exited_server_is_started_again_unasked() {
-    let rig = Rig::start("real-opencode2-exited-server").await;
+    let mut rig = Rig::start("real-opencode2-exited-server").await;
     let binding = rig.binding("ses_exited_server");
     let status = rig
         .turn(
@@ -7051,12 +7051,16 @@ async fn real_opencode2_an_exited_server_is_started_again_unasked() {
         .await;
     assert_eq!(status["state"], "completed", "{status}");
     let pid = rig.running.server_pid().await.expect("a running server");
+    // The runner's watcher asks after the session's state now and then, which starts a
+    // server too; it stops here, so nothing but the host's own watch starts one.
+    rig._watcher.abort();
     let killed = std::process::Command::new("kill")
         .args(["-KILL", &pid.to_string()])
         .status()
         .unwrap();
     assert!(killed.success());
     let new = replaced_server(&rig, pid, 60).await;
+    rig._watcher = rig.runner.spawn_watcher();
     let status = rig
         .turn(
             &binding,
