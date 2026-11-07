@@ -75,6 +75,8 @@ mod tests_claude_code;
 #[cfg(test)]
 mod tests_claude_code_real;
 #[cfg(test)]
+mod tests_fill_reading;
+#[cfg(test)]
 mod tests_message_marks;
 #[cfg(test)]
 mod tests_notices;
