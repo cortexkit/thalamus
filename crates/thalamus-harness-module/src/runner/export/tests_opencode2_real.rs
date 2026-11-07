@@ -133,7 +133,12 @@ impl Rig {
         binding
     }
 
-    async fn dispatch(&self, binding: &Binding, method: &str, params: Value) -> Result<Value, Refusal> {
+    async fn dispatch(
+        &self,
+        binding: &Binding,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Refusal> {
         let body = json!({"method": method, "params": params}).to_string();
         Box::pin(self.runner.dispatch(binding, body.as_bytes()))
             .await
@@ -156,7 +161,10 @@ impl Rig {
                 break reply["run_id"].clone();
             }
             assert_eq!(reply["state"], "pending", "{reply}");
-            assert!(tokio::time::Instant::now() < deadline, "no run started: {reply}");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no run started: {reply}"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         };
         settle(&self.runner, owner, &run_id, 120).await
@@ -186,7 +194,10 @@ impl Rig {
             if calls >= count {
                 return;
             }
-            assert!(std::time::Instant::now() < deadline, "the tool call never started");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the tool call never started"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
@@ -213,12 +224,7 @@ fn head_plan(template: &cortexkit_role_llm_runner::delivery_order::Template) -> 
         "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
     ))
     .unwrap();
-    let keep = |item: &Value| {
-        matches!(
-            item["provider"].as_str(),
-            Some("aft" | "prefrontal-core")
-        )
-    };
+    let keep = |item: &Value| matches!(item["provider"].as_str(), Some("aft" | "prefrontal-core"));
     for list in ["tool_items", "system_text_items"] {
         let items: Vec<Value> = plan[list]
             .as_array()
@@ -351,7 +357,10 @@ async fn real_opencode2_head_exports_for_broca() {
         .await
         .unwrap_err();
     assert_eq!(refusal.code, SESSION_NOT_HELD, "{refusal:?}");
-    assert_eq!(refusal.detail.as_ref().unwrap()["condition"], "send_waiting");
+    assert_eq!(
+        refusal.detail.as_ref().unwrap()["condition"],
+        "send_waiting"
+    );
     assert!(written(session).is_empty(), "{:?}", written(session));
     rig.call(
         &binding,
@@ -376,8 +385,10 @@ async fn real_opencode2_head_exports_for_broca() {
     // OpenCode's own export, byte for byte: the `data` member of the same route, read
     // again straight from the server.
     let record = rig.runner.session(&reference).unwrap().unwrap();
-    let Some(crate::runner::store::harness_content::ContentLocator::Opencode2 { server, session: native }) =
-        &record.content
+    let Some(crate::runner::store::harness_content::ContentLocator::Opencode2 {
+        server,
+        session: native,
+    }) = &record.content
     else {
         panic!("no OpenCode 2 locator: {:?}", record.content);
     };
@@ -425,7 +436,9 @@ async fn real_opencode2_head_exports_for_broca() {
         .filter_map(|capture| highest_prefixed(&capture["body"]["messages"].to_string()))
         .max()
         .expect("no request showed a part number");
-    let floor = reply["tag_floor"].as_u64().expect("a numbered session has a floor");
+    let floor = reply["tag_floor"]
+        .as_u64()
+        .expect("a numbered session has a floor");
     assert!(floor >= shown, "floor {floor} is below the shown {shown}");
 
     // The side file lists every send that wrote a message, by that message, and the ride

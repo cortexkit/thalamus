@@ -318,10 +318,7 @@ impl Client {
     /// is given checks OpenCode's own text; decoding into a `Value` would sort every
     /// object's keys. `None` when the server holds no such session. The whole history
     /// comes in one reply, so this reads longer and larger replies than any other route.
-    pub async fn session_export(
-        &self,
-        session: &str,
-    ) -> Result<Option<bytes::Bytes>, ClientError> {
+    pub async fn session_export(&self, session: &str) -> Result<Option<bytes::Bytes>, ClientError> {
         /// A head holding months of messages and their photos exports in one reply.
         const EXPORT_BUDGET: Duration = Duration::from_secs(300);
         const EXPORT_BYTES: usize = 2 * 1024 * 1024 * 1024;

@@ -10,8 +10,7 @@ use crate::{
     runner::{
         export::ExportFile,
         host::{
-            ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched,
-            ModelsUnknown,
+            ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched, ModelsUnknown,
         },
         store::{harness_content::ContentLocator, Store, Tx},
     },
@@ -1534,7 +1533,11 @@ impl Host for PiHeadHost {
         newest: Option<&str>,
         mut file: ExportFile,
     ) -> Result<(ExportFile, HostExport), ExportError> {
-        let Some(ContentLocator::Pi { file: journal, session }) = content else {
+        let Some(ContentLocator::Pi {
+            file: journal,
+            session,
+        }) = content
+        else {
             return Err(ExportError::Gone);
         };
         let (journal, session) = (journal.clone(), session.clone());

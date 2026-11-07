@@ -13,11 +13,10 @@ use crate::runner::store::harness_content::{kept_row_heap, Row, KEPT_WINDOWS_HEA
 use crate::{
     management::{OpenModel, SharedLedger},
     runner::{
-        host::{
-            ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched,
-            SteerHandoff,
-        },
         export::ExportFile,
+        host::{
+            ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched, SteerHandoff,
+        },
         store::harness_content::ContentLocator,
     },
 };

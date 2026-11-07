@@ -142,13 +142,19 @@ fn a_message_row_names_its_message_sender_ids_marks_and_template() {
         send_record(json!({"send_id": "[\"prefrontal-core\",\"one\"]",
             "client_message_id": "c-1"})),
         send_record(json!({"send_id": "[\"prefrontal-core\",\"two\"]", "delivery": "interrupt"})),
-        send_record(json!({"send_id": "[\"aft\",\"three\"]", "sender": "aft", "delivery": "steer",
-            "marks": {"speaks_for": {"agent_id": "agent-7"}}})),
-        send_record(json!({"send_id": "[\"magic-context\",\"four\"]", "sender": "magic-context",
+        send_record(
+            json!({"send_id": "[\"aft\",\"three\"]", "sender": "aft", "delivery": "steer",
+            "marks": {"speaks_for": {"agent_id": "agent-7"}}}),
+        ),
+        send_record(
+            json!({"send_id": "[\"magic-context\",\"four\"]", "sender": "magic-context",
             "ordered": ordered("magic-context", Some("idle_start"), Some("note")),
-            "marks": {"notice": true}})),
-        send_record(json!({"send_id": "[\"magic-context\",\"five\"]", "sender": "magic-context",
-            "delivery": "steer", "ordered": ordered("magic-context", Some("steer"), None)})),
+            "marks": {"notice": true}}),
+        ),
+        send_record(
+            json!({"send_id": "[\"magic-context\",\"five\"]", "sender": "magic-context",
+            "delivery": "steer", "ordered": ordered("magic-context", Some("steer"), None)}),
+        ),
     ];
     assert_eq!(
         rows(crate::opencode2::HARNESS, &sends, ""),
@@ -175,8 +181,10 @@ fn a_ride_is_listed_by_its_call_with_the_text_it_carried() {
     let ride = |sender: &str| {
         let mut order = ordered(sender, Some("tool_result"), Some("reminder"));
         order["tool_result"] = landing("m-assistant", "m-assistant/call-1", "Remember\nthis.");
-        send_record(json!({"send_id": "[\"magic-context\",\"r\"]", "sender": sender,
-            "delivery": "tool_result", "ordered": order}))
+        send_record(
+            json!({"send_id": "[\"magic-context\",\"r\"]", "sender": sender,
+            "delivery": "tool_result", "ordered": order}),
+        )
     };
     assert_eq!(
         rows(crate::opencode2::HARNESS, &[ride("magic-context")], ""),
@@ -185,11 +193,14 @@ fn a_ride_is_listed_by_its_call_with_the_text_it_carried() {
             "text": "Remember\nthis."})]
     );
     let mut pi = ride("magic-context");
-    pi.ordered.as_mut().unwrap().tool_result.as_mut().unwrap().call_key = "call-1".into();
-    assert_eq!(
-        rows("pi", &[pi], "")[0]["call_key"],
-        "m-assistant/call-1"
-    );
+    pi.ordered
+        .as_mut()
+        .unwrap()
+        .tool_result
+        .as_mut()
+        .unwrap()
+        .call_key = "call-1".into();
+    assert_eq!(rows("pi", &[pi], "")[0]["call_key"], "m-assistant/call-1");
 }
 
 /// A turn note shows only until the next user message, and an export is taken while the
@@ -201,7 +212,10 @@ fn a_landed_turn_note_has_no_row() {
     let note = send_record(json!({"send_id": "[\"magic-context\",\"n\"]",
         "sender": "magic-context", "delivery": "turn_system", "ordered": order}));
     assert!(super::super::turn_notes::is_note(&note));
-    assert_eq!(rows(crate::opencode2::HARNESS, &[note], ""), Vec::<Value>::new());
+    assert_eq!(
+        rows(crate::opencode2::HARNESS, &[note], ""),
+        Vec::<Value>::new()
+    );
 }
 
 /// Only what the export holds is listed: no send of an earlier history line, no send
@@ -216,8 +230,10 @@ fn rows_name_only_what_the_history_still_holds() {
         send_record(json!({"send_id": "[\"prefrontal-core\",\"withdrawn\"]",
             "state": "retracted"})),
         send_record(json!({"send_id": "[\"prefrontal-core\",\"undone\"]"})),
-        send_record(json!({"send_id": "[\"magic-context\",\"rode\"]", "sender": "magic-context",
-            "delivery": "tool_result", "ordered": order})),
+        send_record(
+            json!({"send_id": "[\"magic-context\",\"rode\"]", "sender": "magic-context",
+            "delivery": "tool_result", "ordered": order}),
+        ),
         send_record(json!({"send_id": "[\"prefrontal-core\",\"kept\"]"})),
     ];
     let listed = side_rows(
@@ -248,14 +264,20 @@ async fn export(f: &Fixture, binding: &Binding) -> Result<Value, Refusal> {
 }
 
 fn condition(refusal: &Refusal) -> &str {
-    refusal.detail.as_ref().unwrap()["condition"].as_str().unwrap()
+    refusal.detail.as_ref().unwrap()["condition"]
+        .as_str()
+        .unwrap()
 }
 
 /// A session with one finished turn, held and idle.
 async fn idle_session(f: &Fixture, binding: &Binding) {
-    f.call(binding, "session.send", super::super::tests::send("hello", "first"))
-        .await
-        .unwrap();
+    f.call(
+        binding,
+        "session.send",
+        super::super::tests::send("hello", "first"),
+    )
+    .await
+    .unwrap();
     f.host.answer(&f.host.only(), "hi");
     f.observe(&binding.session_ref().unwrap()).await;
 }
@@ -298,7 +320,11 @@ async fn a_running_turn_refuses_the_export_busy() {
     let f = fixture();
     let binding = bound("export-busy");
     let reply = f
-        .call(&binding, "session.send", super::super::tests::send("hello", "first"))
+        .call(
+            &binding,
+            "session.send",
+            super::super::tests::send("hello", "first"),
+        )
         .await
         .unwrap();
     let refusal = export(&f, &binding).await.unwrap_err();
@@ -391,4 +417,77 @@ async fn the_tag_floor_is_the_highest_number_shown_or_the_moved_checkpoint() {
     record(503, "m-undone", 20);
     record(502, "m-again", 30);
     assert_eq!(f.runner.tag_floor(&key, &session).unwrap(), Some(503));
+}
+
+/// The published sample (`test-vectors/session-export-v1`), which Broca reads as its
+/// fixture, checks against its own files: each answer's digest and count are its
+/// export's, its newest message is in the export, and each side-file row has the agreed
+/// members.
+#[test]
+fn the_published_sample_checks_against_its_own_files() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/session-export-v1");
+    for (host, extension) in [("opencode2", "json"), ("pi", "jsonl")] {
+        let export = std::fs::read(dir.join(host).join(format!("export.{extension}"))).unwrap();
+        let reply: Value =
+            serde_json::from_slice(&std::fs::read(dir.join(host).join("reply.json")).unwrap())
+                .unwrap();
+        assert_eq!(reply["sha256"], hex(&Sha256::digest(&export)), "{host}");
+        assert!(reply["tag_floor"].as_u64().is_some(), "{host}: {reply}");
+        let ids: Vec<Value> = if host == "opencode2" {
+            let export: Value = serde_json::from_slice(&export).unwrap();
+            let messages = export["messages"].as_array().unwrap().clone();
+            assert_eq!(reply["messages"], json!(messages.len()), "{host}");
+            messages.iter().map(|row| row["id"].clone()).collect()
+        } else {
+            assert_eq!(reply["bytes"], json!(export.len()), "{host}");
+            assert_eq!(export.last(), Some(&b'\n'), "{host}");
+            export
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice::<Value>(line).unwrap()["id"].clone())
+                .collect()
+        };
+        assert!(ids.contains(&reply["newest_mid"]), "{host}: {reply}");
+        let rows: Vec<Map<String, Value>> = serde_json::from_slice(
+            &std::fs::read(dir.join(host).join("export.sends.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 6, "{host}");
+        for row in &rows {
+            let by_call = row.contains_key("call_key");
+            assert_ne!(by_call, row.contains_key("mid"), "{host}: {row:?}");
+            assert_eq!(by_call, row.contains_key("text"), "{host}: {row:?}");
+            if let Some(mid) = row.get("mid") {
+                assert!(ids.contains(mid), "{host}: {row:?}");
+            }
+            assert!(
+                row["sender"].is_string() && row["send_id"].is_string(),
+                "{row:?}"
+            );
+            assert!(
+                matches!(
+                    row["delivered_as"].as_str(),
+                    Some("queue" | "steer" | "idle_start" | "tool_result")
+                ),
+                "{row:?}"
+            );
+            for name in row.keys() {
+                assert!(
+                    [
+                        "mid",
+                        "call_key",
+                        "send_id",
+                        "client_message_id",
+                        "sender",
+                        "marks",
+                        "delivered_as",
+                        "template",
+                        "text"
+                    ]
+                    .contains(&name.as_str()),
+                    "{host}: {name} in {row:?}"
+                );
+            }
+        }
+    }
 }

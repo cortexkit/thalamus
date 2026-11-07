@@ -77,7 +77,10 @@ async fn real_pi_head_exports_for_broca() {
     assert_eq!(waiting["state"], "pending", "{waiting}");
     let refusal = export(&runner, &core).await.unwrap_err();
     assert_eq!(refusal.code, SESSION_NOT_HELD, "{refusal:?}");
-    assert_eq!(refusal.detail.as_ref().unwrap()["condition"], "send_waiting");
+    assert_eq!(
+        refusal.detail.as_ref().unwrap()["condition"],
+        "send_waiting"
+    );
     assert!(written(&session).is_empty(), "{:?}", written(&session));
 
     // The first turn calls a tool, whose result the reminder rides.
@@ -89,7 +92,9 @@ async fn real_pi_head_exports_for_broca() {
     )
     .await;
     assert_eq!(status["state"], "completed", "{status}");
-    let rode = call_as(&runner, &notifier, "session.send", ride).await.unwrap();
+    let rode = call_as(&runner, &notifier, "session.send", ride)
+        .await
+        .unwrap();
     let call_key = rode["delivered"]["call_key"].clone();
     assert!(call_key.is_string(), "the reminder rode no call: {rode}");
     // The second turn, with the caller's own id.
@@ -113,7 +118,13 @@ async fn real_pi_head_exports_for_broca() {
     .await;
     {
         let RealPi { rx, events, .. } = &mut pi;
-        wait(events, rx, |e| e["type"] == "agent_settled", "the note's turn", mark);
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "the note's turn",
+            mark,
+        );
     }
     let status = run_end(&runner, &core, &note["run_id"]).await;
     assert_eq!(status["state"], "completed", "{status}");
@@ -156,7 +167,13 @@ async fn real_pi_head_exports_for_broca() {
             mark,
         );
         release_held_reply(port);
-        wait(events, rx, |e| e["type"] == "agent_settled", "core's held turn", mark);
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "core's held turn",
+            mark,
+        );
     }
     let status = run_end(&runner, &core, &held["run_id"]).await;
     assert_eq!(status["state"], "completed", "{status}");
@@ -179,7 +196,9 @@ async fn real_pi_head_exports_for_broca() {
         panic!("no Pi journal recorded: {:?}", record.content);
     };
     let live = std::fs::read(&journal).unwrap();
-    let reply = export(&runner, &core).await.unwrap_or_else(|refusal| panic!("{refusal:?}"));
+    let reply = export(&runner, &core)
+        .await
+        .unwrap_or_else(|refusal| panic!("{refusal:?}"));
     let mut members: Vec<&String> = reply.as_object().unwrap().keys().collect();
     members.sort();
     assert_eq!(
@@ -194,7 +213,11 @@ async fn real_pi_head_exports_for_broca() {
     // Pi is idle, so its journal ends with a complete line, and the copy is all of it.
     assert_eq!(live.last(), Some(&b'\n'));
     assert_eq!(copy, live, "the copy isn't Pi's journal");
-    assert_eq!(std::fs::read(&journal).unwrap(), live, "the live journal changed");
+    assert_eq!(
+        std::fs::read(&journal).unwrap(),
+        live,
+        "the live journal changed"
+    );
     let hex = |bytes: &[u8]| -> String {
         Sha256::digest(bytes)
             .iter()
@@ -211,7 +234,9 @@ async fn real_pi_head_exports_for_broca() {
     let newest = runner.newest_stored_mid(&reference).unwrap();
     assert_eq!(reply["newest_mid"], json!(newest), "{reply}");
     assert!(
-        entries.iter().any(|entry| entry["id"] == reply["newest_mid"]),
+        entries
+            .iter()
+            .any(|entry| entry["id"] == reply["newest_mid"]),
         "the copy lacks the newest entry: {reply}"
     );
     let shown = captures(port)
@@ -219,7 +244,9 @@ async fn real_pi_head_exports_for_broca() {
         .filter_map(|capture| highest_prefixed(&capture["body"]["messages"].to_string()))
         .max()
         .expect("no request showed a part number");
-    let floor = reply["tag_floor"].as_u64().expect("a numbered session has a floor");
+    let floor = reply["tag_floor"]
+        .as_u64()
+        .expect("a numbered session has a floor");
     assert!(floor >= shown, "floor {floor} is below the shown {shown}");
 
     // The side file lists every send that wrote an entry, by that entry, and the ride by
@@ -267,11 +294,17 @@ async fn real_pi_head_exports_for_broca() {
         .open(&journal)
         .and_then(|mut file| std::io::Write::write_all(&mut file, torn))
         .unwrap();
-    let reply = export(&runner, &core).await.unwrap_or_else(|refusal| panic!("{refusal:?}"));
+    let reply = export(&runner, &core)
+        .await
+        .unwrap_or_else(|refusal| panic!("{refusal:?}"));
     let cut = std::fs::read(reply["path"].as_str().unwrap()).unwrap();
     assert_eq!(cut, live, "the copy took the unfinished line");
     assert_eq!(reply["bytes"], json!(live.len()));
     let mut kept = live.clone();
     kept.extend_from_slice(torn);
-    assert_eq!(std::fs::read(&journal).unwrap(), kept, "the live journal changed");
+    assert_eq!(
+        std::fs::read(&journal).unwrap(),
+        kept,
+        "the live journal changed"
+    );
 }

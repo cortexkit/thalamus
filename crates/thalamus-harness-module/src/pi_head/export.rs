@@ -17,8 +17,9 @@ pub(crate) fn copy_journal(
     newest: Option<&str>,
     file: &mut ExportFile,
 ) -> Result<(), ExportError> {
-    let unreadable =
-        |error: std::io::Error| ExportError::Unavailable(format!("the journal is unreadable: {error}"));
+    let unreadable = |error: std::io::Error| {
+        ExportError::Unavailable(format!("the journal is unreadable: {error}"))
+    };
     let live = match std::fs::File::open(journal) {
         Ok(live) => live,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

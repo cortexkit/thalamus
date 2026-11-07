@@ -711,19 +711,19 @@ mod tests_opencode2_real;
 /// Record a real export into `THALAMUS_RECORD_DIR` (a folder relative to the repository
 /// root), under `host/`: the export as `export.<extension>`, its side file as
 /// `export.sends.json` and the answer as `reply.json`. Each folder of `scratch` is
-/// written as `/scratch`, so no test machine's paths are kept; the answer's `path` names
-/// the file as Broca's import folder would hold it, and its digest (and a journal copy's
-/// size) are taken again over the bytes recorded, so the sample checks as a real one.
-/// Nothing is recorded when the variable is unset.
+/// written as `/scratch` and the repository's own folder as `/repo` (Pi's system entry
+/// names its documentation there), so no test machine's paths are kept; the answer's
+/// `path` names the file as Broca's import folder would hold it, and its digest (and a
+/// journal copy's size) are taken again over the bytes recorded, so the sample checks as
+/// a real one. Nothing is recorded when the variable is unset.
 #[cfg(test)]
 pub(crate) fn record_sample(host: &str, reply: &Value, scratch: &[&Path]) {
     let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") else {
         return;
     };
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(dir)
-        .join(host);
+    let repo =
+        std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+    let dir = repo.join(dir).join(host);
     std::fs::create_dir_all(&dir).unwrap();
     let path = PathBuf::from(reply["path"].as_str().unwrap());
     let extension = path.extension().unwrap().to_str().unwrap().to_owned();
@@ -734,7 +734,7 @@ pub(crate) fn record_sample(host: &str, reply: &Value, scratch: &[&Path]) {
         for folder in scratch {
             text = text.replace(folder.to_str().unwrap(), "/scratch");
         }
-        text.into_bytes()
+        text.replace(repo.to_str().unwrap(), "/repo").into_bytes()
     };
     let export = scrub(&path);
     std::fs::write(dir.join(format!("export.{extension}")), &export).unwrap();
