@@ -340,8 +340,8 @@ LOCAL_BENCHMARKS = {
     # What reading a Pi head's journal costs at 1,000 and 150,000 entries, read by read:
     # time and bytes read, in release mode with --nocapture.
     "thalamus-harness-pi content::tests::journal_read_cost_at_1k_and_150k_entries",
-    # What reading a Pi head's stdout costs for a reply streamed in 1,000 and 150,000
-    # deltas, in release mode with --nocapture.
+    # What reading a Pi head's stdout costs for a reply streamed as 1,000 and 150,000
+    # text-update records, in release mode with --nocapture.
     "thalamus-harness-module pi_hosted::rpc::tests::stdout_read_cost_at_1k_and_150k_records",
 }
 

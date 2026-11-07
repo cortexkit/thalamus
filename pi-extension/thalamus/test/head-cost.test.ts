@@ -83,7 +83,8 @@ test("extension walk cost at 1k and 150k entries", { skip: process.env.THALAMUS_
     await measure("rows of a plan cut 700 entries back", manager, () => `${activeRows(manager, current).length} rows`);
 
     // A head the module holds up to its newest entry, attaching after Pi started. The
-    // module's open answer names its newest entry, never every entry it holds.
+    // module's reply to the extension's open call names the newest entry it holds as
+    // `acked`; it never lists every entry it holds.
     const acknowledged = { lineage: "line", first_ordinal: 1, acked: { mid: id(size - 1), ordinal: size } };
     const before = heap();
     const recovered = windowOf(acknowledged);
