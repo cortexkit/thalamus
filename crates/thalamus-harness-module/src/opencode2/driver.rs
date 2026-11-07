@@ -201,6 +201,22 @@ impl Driver {
         queue.push(live::slim(event));
     }
 
+    /// The event stream connected, at the start or again after it dropped, and the events
+    /// published meanwhile are lost. Changes made while it was down may include ones no
+    /// pass reads, which the host's kept transcripts account for; a reply being written
+    /// may have started content items no live task saw; and every hosted session gets a
+    /// pass, which reads what the lost events announced.
+    async fn connected(self: &Arc<Self>) {
+        self.host.events_connected().await;
+        let queues: Vec<Arc<live::Queue>> = self.live.lock().unwrap().values().cloned().collect();
+        for queue in queues {
+            queue.reconnected();
+        }
+        for (_, _, native) in self.host.hosted_sessions() {
+            self.wake(&native);
+        }
+    }
+
     /// Drop everything the driver keeps for `native`, which is no longer hosted here: its
     /// schedule and live task end, and what it remembered of the last pass goes.
     pub(crate) fn forget(&self, native: &str) {
@@ -377,12 +393,23 @@ impl Driver {
         // The host's kept transcript takes what the pass read, so a step's read of the
         // window needs nothing from the server. After an undo this also drops the removed
         // messages from it, in the same pass that cuts them from the runner's line.
+        // The kept rows after the survivor are replaced by what the pass read only when
+        // the survivor is the runner's newest message or an undo removed the ones after
+        // it. When the server lists the runner's messages in another order, rows after the
+        // survivor can be stored messages the server still holds (listed older than it
+        // now), which the pass never read: the kept transcript is dropped instead, and
+        // read from the server when next needed.
+        let placed = if removed || survivor == newest_held {
+            survivor.as_deref()
+        } else {
+            None
+        };
         // Both are boxed so that the pass's own future, already large in a debug build,
         // doesn't grow by theirs.
         let rewritten = Box::pin(self.read_rewritten(&client, native, &fresh)).await;
         Box::pin(
             self.host
-                .passed(native, survivor.as_deref(), &fresh, rewritten.as_deref()),
+                .passed(native, placed, &fresh, rewritten.as_deref()),
         )
         .await;
         let hashes: HashMap<String, u64> = fresh
@@ -842,11 +869,7 @@ async fn follow(driver: Weak<Driver>) {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             continue;
         };
-        // Changes made while the stream was down may include ones no pass reads.
-        current.host.events_connected().await;
-        for (_, _, native) in current.host.hosted_sessions() {
-            current.wake(&native);
-        }
+        current.connected().await;
         drop(current);
         let end = read_events(body, EVENTS_IDLE, |event| {
             let Some(session) = event_session(&event) else {
@@ -894,7 +917,7 @@ async fn read_events<B>(
 where
     B: hyper::body::Body<Data = bytes::Bytes> + Unpin,
 {
-    let mut pending = Vec::new();
+    let mut lines = Lines::default();
     loop {
         let frame = match tokio::time::timeout(idle, body.frame()).await {
             Err(_) => return StreamEnd::Silent,
@@ -904,19 +927,72 @@ where
         let Some(bytes) = frame.data_ref() else {
             continue;
         };
-        pending.extend_from_slice(bytes);
-        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = pending.drain(..=end).collect();
+        let going = lines.feed(bytes, |line| {
             let Some(data) = line.strip_prefix(b"data:") else {
-                continue;
+                return true;
             };
             let Ok(value) = serde_json::from_slice::<Value>(data) else {
-                continue;
+                return true;
             };
-            if !event(value) {
-                return StreamEnd::Stopped;
+            event(value)
+        });
+        if !going {
+            return StreamEnd::Stopped;
+        }
+    }
+}
+
+/// The lines of a stream that arrives in pieces of any size. One large event (a long
+/// tool result, a replaced reply) can arrive in hundreds of small pieces, and the one task
+/// reading the stream serves every session's events: so each byte is searched for a line
+/// end once, from where the last search stopped, and the lines a piece completes leave
+/// the buffer together. The work then grows with the bytes that arrive, never with the
+/// bytes times the pieces or the lines they carry.
+#[derive(Default)]
+struct Lines {
+    /// The start of a line whose end hasn't arrived yet.
+    pending: Vec<u8>,
+    /// How much of `pending` was already searched for a line end and holds none.
+    searched: usize,
+    /// For tests: the bytes searched and the bytes moved within the buffer so far.
+    #[cfg(test)]
+    work: usize,
+}
+
+impl Lines {
+    /// Take `bytes`, handing each line they complete to `line` without its `\n`, oldest
+    /// first. Answers `false` as soon as `line` does, handing it nothing more.
+    fn feed(&mut self, bytes: &[u8], mut line: impl FnMut(&[u8]) -> bool) -> bool {
+        self.pending.extend_from_slice(bytes);
+        let mut start = 0;
+        let mut from = self.searched;
+        let mut going = true;
+        while going {
+            let Some(end) = self.pending[from..].iter().position(|byte| *byte == b'\n') else {
+                break;
+            };
+            #[cfg(test)]
+            {
+                self.work += end + 1;
+            }
+            let end = from + end;
+            going = line(&self.pending[start..end]);
+            start = end + 1;
+            from = start;
+        }
+        // Past the last line end, the bytes were searched to the end unless `line` stopped
+        // the search first.
+        let searched = if going { self.pending.len() } else { from };
+        #[cfg(test)]
+        {
+            self.work += searched - from;
+            if start > 0 {
+                self.work += self.pending.len() - start;
             }
         }
+        self.pending.drain(..start);
+        self.searched = searched - start;
+        going
     }
 }
 
@@ -1235,6 +1311,37 @@ mod live {
             drop(waiting);
             self.ready.notify_one();
         }
+
+        /// Mark where the server's event stream dropped and connected again, in order
+        /// with the events around it: what was published in between never arrives
+        /// ([`batch`]).
+        pub(super) fn reconnected(&self) {
+            self.push(json!({"type": RECONNECTED}));
+        }
+    }
+
+    /// The type of the marker [`Queue::reconnected`] queues. No OpenCode event has it.
+    const RECONNECTED: &str = "thalamus.events.reconnected";
+
+    /// The live frames `events` make, in order, and whether words a reader was being shown
+    /// went missing. Where the stream connected again, the events published while it was
+    /// down are lost: a reply being written may have started content items there, so the
+    /// positions its later fragments would be counted from no longer hold, and its words
+    /// from that time were never streamed. The positions of every reply are forgotten, so
+    /// the reply in flight streams nothing more (readers get it once it is stored), and
+    /// readers are told words are missing when a reply's positions were known.
+    pub(super) fn batch(replies: &mut HashMap<String, Reply>, events: &[Value]) -> (Vec<Value>, bool) {
+        let mut made = Vec::new();
+        let mut lost = false;
+        for event in events {
+            if event["type"] == RECONNECTED {
+                lost |= !replies.is_empty();
+                replies.clear();
+            } else {
+                made.extend(frames(replies, event));
+            }
+        }
+        (made, lost)
     }
 
     /// Where a reply's streamed fragments sit in its content. OpenCode 2 adds one content
@@ -1309,14 +1416,13 @@ mod live {
     }
 
     /// Turn `native`'s events into live frames and hand them to the runner in order, as
-    /// many at once as have arrived, with a display gap when streamed text was dropped.
+    /// many at once as have arrived, with a display gap when streamed text was dropped or
+    /// lost while the stream was down.
     pub(super) async fn follow(driver: Weak<Driver>, native: String, queue: Arc<Queue>) {
         let mut replies: HashMap<String, Reply> = HashMap::new();
-        while let Some((events, gap)) = queue.take().await {
-            let batch: Vec<Value> = events
-                .iter()
-                .flat_map(|event| frames(&mut replies, event))
-                .collect();
+        while let Some((events, dropped)) = queue.take().await {
+            let (batch, lost) = batch(&mut replies, &events);
+            let gap = dropped || lost;
             if batch.is_empty() && !gap {
                 continue;
             }
@@ -1482,6 +1588,58 @@ mod live {
                 );
             }
             assert_eq!(replies.keys().collect::<Vec<_>>(), ["msg_3"]);
+        }
+
+        /// Where the event stream dropped and connected again, the reply being written
+        /// streams nothing more: a content item it started while the stream was down
+        /// would put its later fragments under the wrong part. Readers are told words are
+        /// missing. The next reply streams as usual, and a reconnect with no reply's
+        /// positions known tells readers nothing.
+        #[tokio::test]
+        async fn a_reconnected_stream_stops_the_reply_in_flight_and_marks_a_gap() {
+            let queue = Queue::default();
+            let push = |kind: &str, data: Value| queue.push(slim(&event(kind, data)));
+            let at = |mid: &str, ordinal: u64| json!({"assistantMessageID": mid, "ordinal": ordinal});
+            let delta = |mid: &str, ordinal: u64, text: &str| {
+                json!({"assistantMessageID": mid, "ordinal": ordinal, "delta": text})
+            };
+            let deltas = |frames: &[Value]| -> Vec<Value> {
+                frames
+                    .iter()
+                    .filter(|frame| frame["event"]["type"] == "text_delta")
+                    .map(|frame| frame["event"].clone())
+                    .collect()
+            };
+            let mut replies = HashMap::new();
+            push("session.step.started", json!({"assistantMessageID": "msg_a"}));
+            push("session.text.started", at("msg_a", 0));
+            push("session.text.delta", delta("msg_a", 0, "Hel"));
+            queue.reconnected();
+            // While the stream was down the reply started a tool input, its content item 1,
+            // so its next text is item 2.
+            push("session.text.started", at("msg_a", 1));
+            push("session.text.delta", delta("msg_a", 1, "lo"));
+            let (events, dropped) = queue.take().await.unwrap();
+            assert!(!dropped);
+            let (frames, lost) = batch(&mut replies, &events);
+            assert!(lost, "readers weren't told words are missing");
+            assert_eq!(
+                deltas(&frames),
+                [json!({"type": "text_delta", "mid": "msg_a", "part": "0", "delta": "Hel"})]
+            );
+            push("session.step.started", json!({"assistantMessageID": "msg_b"}));
+            push("session.text.started", at("msg_b", 0));
+            push("session.text.delta", delta("msg_b", 0, "next"));
+            let (events, _) = queue.take().await.unwrap();
+            let (frames, lost) = batch(&mut replies, &events);
+            assert!(!lost);
+            assert_eq!(
+                deltas(&frames),
+                [json!({"type": "text_delta", "mid": "msg_b", "part": "0", "delta": "next"})]
+            );
+            queue.reconnected();
+            let (events, _) = queue.take().await.unwrap();
+            assert_eq!(batch(&mut HashMap::new(), &events), (Vec::new(), false));
         }
     }
 }
@@ -1714,6 +1872,57 @@ mod tests {
         assert_eq!((end, handled), (StreamEnd::Stopped, 1));
     }
 
+    /// One long event arriving in many small pieces, and many short events arriving in
+    /// one piece, each cost work in proportion to their bytes: each byte is searched for a
+    /// line end once, and the lines a piece completes leave the buffer together. Lines
+    /// split across pieces come out whole, and a handler that stops is handed nothing more.
+    #[test]
+    fn splitting_the_event_stream_into_lines_costs_each_byte_once() {
+        let long = format!("data: {{\"text\":\"{}\"}}\n", "x".repeat(1 << 20));
+        let mut lines = Lines::default();
+        let mut seen = Vec::new();
+        for piece in long.as_bytes().chunks(1024) {
+            assert!(lines.feed(piece, |line| {
+                seen.push(line.len());
+                true
+            }));
+        }
+        assert_eq!(seen, [long.len() - 1]);
+        assert!(
+            lines.work <= 2 * long.len(),
+            "{} bytes of work for one line of {} bytes in 1 KB pieces",
+            lines.work,
+            long.len()
+        );
+
+        let short: String = (0..4000).map(|n| format!("data: {{\"n\":{n}}}\n")).collect();
+        let mut lines = Lines::default();
+        let mut count = 0;
+        assert!(lines.feed(short.as_bytes(), |_| {
+            count += 1;
+            true
+        }));
+        assert_eq!(count, 4000);
+        assert!(
+            lines.work <= 2 * short.len(),
+            "{} bytes of work for 4,000 lines of {} bytes in one piece",
+            lines.work,
+            short.len()
+        );
+
+        let mut lines = Lines::default();
+        let mut got: Vec<String> = Vec::new();
+        let mut take = |line: &[u8]| {
+            got.push(String::from_utf8(line.to_vec()).unwrap());
+            line != b"stop"
+        };
+        assert!(lines.feed(b"data: a", &mut take));
+        assert!(lines.feed(b"b\ndata: c\nda", &mut take));
+        assert!(lines.feed(b"ta: d\n", &mut take));
+        assert!(!lines.feed(b"x\nstop\nnever\n", &mut take));
+        assert_eq!(got, ["data: ab", "data: c", "data: d", "x", "stop"]);
+    }
+
     /// A session that stops being hosted takes its schedule, live queue and handed rows
     /// with it, and its tasks end.
     #[tokio::test]
@@ -1758,6 +1967,41 @@ mod tests {
                 "a forgotten session's task kept running"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// When the event stream connects again, every session's live queue learns where, in
+    /// order with its events, so a reply its task was streaming stops there.
+    #[tokio::test]
+    async fn a_reconnect_reaches_every_live_queue() {
+        let root = crate::tests::scratch::scratch("opencode2-driver-reconnect");
+        let (_store, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = Arc::new(Opencode2Host::new(
+            ledger,
+            super::super::Config {
+                executable: root.join("opencode"),
+                plugin: root.join("plugin"),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            &root,
+        ));
+        let driver = Driver::start(host, Weak::new());
+        let queues: Vec<Arc<live::Queue>> = (0..2).map(|_| Arc::default()).collect();
+        for (n, queue) in queues.iter().enumerate() {
+            driver
+                .live
+                .lock()
+                .unwrap()
+                .insert(format!("ses_live_{n}"), queue.clone());
+        }
+        driver.connected().await;
+        for queue in queues {
+            let (events, _) = queue.take().await.unwrap();
+            let mut replies = HashMap::from([("msg_a".to_owned(), live::Reply::default())]);
+            let (frames, lost) = live::batch(&mut replies, &events);
+            assert!(frames.is_empty() && lost, "{events:?}");
+            assert!(replies.is_empty());
         }
     }
 }

@@ -791,8 +791,11 @@ impl Opencode2Host {
     }
 
     /// The driver's pass over `native` read `fresh`: every message the server lists after
-    /// `survivor`, the newest message the runner stores, oldest first (`None` when the
-    /// pass met no stored message). `rewritten` are the messages OpenCode rewrote since
+    /// `survivor`, the newest message the runner stores, oldest first. `survivor` is
+    /// `None` when the pass can't say what the kept rows after it became: it met no stored
+    /// message, or the server lists the runner's messages in another order, so rows kept
+    /// after the one it met may be stored messages the server still holds. `rewritten` are
+    /// the messages OpenCode rewrote since
     /// the pass before, as the server serves them now (`None` when they couldn't be read).
     /// The kept transcript takes them ([`Held::rewrite`], [`Held::passed`]), and stays
     /// what reading the server would answer. One that can't take them (it doesn't hold
