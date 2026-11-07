@@ -1081,7 +1081,7 @@ async fn a_spent_subscription_window_is_reported_to_routing() {
     assert_eq!((outcome.1.status, outcome.1.complete), (429, false));
 }
 
-/// A 429 that names no spent window (a plain rate limit, as CCTEST's first turn met) is
+/// A 429 that names no spent window (a plain rate limit) is
 /// reported for the routed account all the same, as the whole account, with the reset
 /// worked out from `retry-after` and marked as such. The host hears the wait too.
 #[tokio::test]

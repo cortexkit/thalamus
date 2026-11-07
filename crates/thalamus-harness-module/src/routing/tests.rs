@@ -449,7 +449,7 @@ async fn a_gateway_rate_limit_reaches_routing_as_account_limit_exhausted() {
 
 /// The plugins' report shape can't make routing wall an account it doesn't name a window
 /// for: a windowless `exhausted`, or an outcome only the gateway's typed report has,
-/// sends routing nothing, as before the gateway reported rate limits.
+/// sends routing nothing.
 #[tokio::test]
 async fn a_plugin_report_without_a_window_still_walls_nothing() {
     let fake = Fake::new();
