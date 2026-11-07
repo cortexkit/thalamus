@@ -1993,12 +1993,13 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
     for (at, step) in steps.iter().enumerate() {
         // The next interruption is set before the last is lifted, so no pass of the
         // session's follower in between finishes the write.
-        let mut interrupt = INTERRUPT_REWRITE.lock().unwrap();
-        interrupt.insert((reference.clone(), *step));
-        if at > 0 {
-            interrupt.remove(&(reference.clone(), steps[at - 1]));
+        {
+            let mut interrupt = INTERRUPT_REWRITE.lock().unwrap();
+            interrupt.insert((reference.clone(), *step));
+            if at > 0 {
+                interrupt.remove(&(reference.clone(), steps[at - 1]));
+            }
         }
-        drop(interrupt);
         let was = reached(*step);
         rig.catch_up().await;
         assert!(reached(*step) > was, "the write never reached {step:?}");
@@ -2058,6 +2059,29 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
     }
     assert_eq!(after["usage"], before["usage"], "no spend counted again");
     assert_eq!(after["runs"], before["runs"], "each run's spend as it was");
+    // Each answer's step stays marked counted under its content-hash id as well, so a
+    // message Claude Code sends again under that id counts nothing either.
+    for entry in journal.iter().filter(|entry| entry.mid != entry.hash_mid) {
+        let marks: Vec<String> = rig
+            ._f
+            .store
+            .with_conn(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT mid FROM harness_runner_usage_step WHERE session_ref=?1 AND mid IN (?2,?3) ORDER BY mid",
+                )?;
+                let marks = query
+                    .query_map(
+                        rusqlite::params![reference, entry.hash_mid, entry.mid],
+                        |row| row.get(0),
+                    )?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(marks)
+            })
+            .unwrap();
+        let mut both = vec![entry.hash_mid.clone(), entry.mid.clone()];
+        both.sort();
+        assert_eq!(marks, both, "{}", entry.mid);
+    }
     // Each call reads as its stored result gives, on the page's display facts and on
     // the display history alike: the answered one finished, the refused one denied.
     let tool = |form: &str, mid: &str| {

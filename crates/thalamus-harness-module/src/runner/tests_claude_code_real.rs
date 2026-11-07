@@ -1833,12 +1833,13 @@ async fn real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write(
     for (at, step) in steps.iter().enumerate() {
         // The next interruption is set before the last is lifted, so no pass in between
         // finishes the write.
-        let mut interrupt = INTERRUPT_REWRITE.lock().unwrap();
-        interrupt.insert((reference.clone(), *step));
-        if at > 0 {
-            interrupt.remove(&(reference.clone(), steps[at - 1]));
+        {
+            let mut interrupt = INTERRUPT_REWRITE.lock().unwrap();
+            interrupt.insert((reference.clone(), *step));
+            if at > 0 {
+                interrupt.remove(&(reference.clone(), steps[at - 1]));
+            }
         }
-        drop(interrupt);
         let was = reached(*step);
         rig.restart().await;
         follow_again(&rig, &reference).await;
