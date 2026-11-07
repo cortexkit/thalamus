@@ -105,6 +105,8 @@ struct OpenRun {
     rows: Vec<Span>,
     hasher: Sha256,
     blocks: usize,
+    visible_hasher: Sha256,
+    visible_blocks: usize,
 }
 
 /// Right after a compaction boundary Claude Code re-sends a summary that no request
@@ -124,6 +126,7 @@ enum Priming {
 pub struct EntryRef {
     pub mid: String,
     pub role: String,
+    pub body_hash: String,
 }
 
 /// What Claude Code recorded about a model response beside the answer it wrote: the model
@@ -133,6 +136,42 @@ pub struct EntryRef {
 pub struct Response {
     pub model: String,
     pub usage: Value,
+    pub facts: crate::bridge::shim_v4::StepFacts,
+}
+
+impl Response {
+    pub(crate) fn step_facts(&self, mid: &str) -> crate::bridge::shim_v4::StepFacts {
+        let count = |key: &str| self.usage[key].as_u64();
+        let counts = [
+            count("input_tokens"),
+            count("cache_read_input_tokens"),
+            count("cache_creation_input_tokens"),
+            count("output_tokens"),
+        ];
+        let reported = self.model != "<synthetic>"
+            && !matches!(
+                self.facts.row_kind,
+                Some(
+                    crate::bridge::shim_v4::RowKind::Synthetic
+                        | crate::bridge::shim_v4::RowKind::ApiError
+                )
+            )
+            && counts.iter().any(Option::is_some);
+        let reading = |count: Option<u64>| count.filter(|_| reported);
+        crate::bridge::shim_v4::StepFacts {
+            mid: mid.into(),
+            provider: "anthropic".into(),
+            model: self.model.clone(),
+            input_tokens: reading(counts[0]),
+            cached_input_tokens: reading(counts[1]),
+            cache_write_tokens: reading(counts[2]),
+            output_tokens: reading(counts[3]),
+            reasoning_tokens: reading(
+                self.usage["output_tokens_details"]["thinking_tokens"].as_u64(),
+            ),
+            ..self.facts.clone()
+        }
+    }
 }
 
 /// The journal of one session file, read incrementally.
@@ -143,6 +182,16 @@ pub struct Journal {
     /// How many complete lines were read.
     lines: u64,
     messages: HashMap<Hash, Indexed>,
+    /// Provider identities remain distinct even when their bodies are identical.
+    assistant_ids: HashMap<Hash, Vec<String>>,
+    assistant_bodies: HashMap<String, Hash>,
+    assistant_rows: HashMap<String, Vec<Span>>,
+    tool_messages: HashMap<String, std::collections::BTreeSet<String>>,
+    latest_tool_message: HashMap<String, String>,
+    tool_result_rows: HashMap<(String, String), Span>,
+    visible_fingerprints: HashMap<String, Hash>,
+    unlinked_blobs: std::collections::HashSet<Hash>,
+    logged_unlinked: std::sync::Mutex<std::collections::HashSet<(Hash, usize)>>,
     requests: Vec<Request>,
     by_id: HashMap<String, usize>,
     run: Option<OpenRun>,
@@ -152,11 +201,13 @@ pub struct Journal {
     deliveries: HashMap<String, u64>,
     /// The assistant run answering each request, by request id: its newest prefix.
     replies: HashMap<String, Hash>,
+    reply_ids: HashMap<String, String>,
     /// Request ids that assistant rows name (`requestRef`) but no `api-request` entry has
     /// had yet, with when the reader first met each.
     unjournalled: HashMap<String, Instant>,
     /// The newest request's messages, by hash.
     latest: Result<Vec<Hash>, JournalError>,
+    latest_mids: Vec<String>,
 }
 
 fn hex(hash: &Hash) -> String {
@@ -326,14 +377,25 @@ impl Journal {
             read_to: 0,
             lines: 0,
             messages: HashMap::new(),
+            assistant_ids: HashMap::new(),
+            assistant_bodies: HashMap::new(),
+            assistant_rows: HashMap::new(),
+            tool_messages: HashMap::new(),
+            tool_result_rows: HashMap::new(),
+            latest_tool_message: HashMap::new(),
+            visible_fingerprints: HashMap::new(),
+            unlinked_blobs: Default::default(),
+            logged_unlinked: Default::default(),
             requests: Vec::new(),
             by_id: HashMap::new(),
             run: None,
             priming: Priming::Off,
             deliveries: HashMap::new(),
             replies: HashMap::new(),
+            reply_ids: HashMap::new(),
             unjournalled: HashMap::new(),
             latest: Ok(Vec::new()),
+            latest_mids: Vec::new(),
         }
     }
 
@@ -406,6 +468,37 @@ impl Journal {
                         role: role.to_owned(),
                         source: Source::Blob(span),
                     });
+                    if role == "assistant" {
+                        let blocks = as_blocks(&entry["message"]["content"]);
+                        let has_tool = blocks.iter().any(|block| block["type"] == "tool_use");
+                        let mut ids: std::collections::BTreeSet<_> = blocks
+                            .iter()
+                            .filter(|block| block["type"] == "tool_use")
+                            .filter_map(|block| block["id"].as_str())
+                            .filter_map(|id| self.tool_messages.get(id))
+                            .flatten()
+                            .cloned()
+                            .collect();
+                        if !has_tool {
+                            let fingerprint: Hash =
+                                Sha256::digest(serde_json::to_vec(&blocks).expect("JSON blocks"))
+                                    .into();
+                            ids.extend(
+                                self.visible_fingerprints
+                                    .iter()
+                                    .filter(|(_, hash)| **hash == fingerprint)
+                                    .map(|(mid, _)| mid.clone()),
+                            );
+                        }
+                        if ids.len() == 1 {
+                            self.unlinked_blobs.remove(&hash);
+                            self.name_assistant(hash, ids.into_iter().next().unwrap());
+                        } else {
+                            // Equal body hashes can already name distinct responses. An
+                            // unlinked blob must not inherit one of those identities.
+                            self.unlinked_blobs.insert(hash);
+                        }
+                    }
                 }
             }
             Some("api-request") => self.take_request(&entry, line),
@@ -430,9 +523,11 @@ impl Journal {
     }
 
     fn take_request(&mut self, entry: &Value, line: u64) {
+        self.run = None;
         let Some(id) = entry["id"].as_str() else {
             return;
         };
+        let previous_mids = std::mem::take(&mut self.latest_mids);
         let tail: Option<Vec<Hash>> = entry["tail"]
             .as_array()
             .map(|tail| {
@@ -479,10 +574,28 @@ impl Journal {
             Some(path) => Ok(path),
             None => self.path_of(latest_index),
         };
+        if let Ok(path) = &self.latest {
+            self.latest_mids = self.mids(path, self.reply_ids.get(id).map(String::as_str));
+            // A copied prefix names the same entries, not merely equal bodies.
+            // New response rows must not rename those already identified entries.
+            if extends && keep <= previous_mids.len() && keep <= self.latest_mids.len() {
+                self.latest_mids[..keep].clone_from_slice(&previous_mids[..keep]);
+            }
+        }
     }
 
     fn take_row(&mut self, entry: &Value, span: Span) {
         let message = &entry["message"];
+        for block in as_blocks(&message["content"]) {
+            if block["type"] == "tool_result" {
+                if let Some(id) = block["tool_use_id"].as_str() {
+                    if let Some(mid) = self.latest_tool_message.get(id) {
+                        self.tool_result_rows
+                            .insert((mid.clone(), id.to_owned()), span);
+                    }
+                }
+            }
+        }
         let (Some(role), false) = (message["role"].as_str(), message["content"].is_null()) else {
             self.run = None;
             self.priming = Priming::Off;
@@ -527,10 +640,26 @@ impl Journal {
                 rows: Vec::new(),
                 hasher,
                 blocks: 0,
+                visible_hasher: {
+                    let mut hash = Sha256::new();
+                    hash.update(b"[");
+                    hash
+                },
+                visible_blocks: 0,
             });
         }
         let run = self.run.as_mut().expect("a run was opened above");
         for block in as_blocks(&message["content"]) {
+            if !matches!(
+                block["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            ) {
+                if run.visible_blocks > 0 {
+                    run.visible_hasher.update(b",");
+                }
+                run.visible_hasher.update(block.to_string().as_bytes());
+                run.visible_blocks += 1;
+            }
             if run.blocks > 0 {
                 run.hasher.update(b",");
             }
@@ -548,6 +677,30 @@ impl Journal {
             source: Source::Rows(run.rows.clone()),
         });
         if role == "assistant" {
+            if message["model"] != "<synthetic>" {
+                if let Some(mid) = message_id.filter(|id| id.starts_with("msg_")) {
+                    if let Some(request) = entry["requestRef"].as_str() {
+                        self.reply_ids.insert(request.to_owned(), mid.clone());
+                    }
+                    self.assistant_rows.insert(mid.clone(), run.rows.clone());
+                    let mut visible = run.visible_hasher.clone();
+                    visible.update(b"]");
+                    self.visible_fingerprints
+                        .insert(mid.clone(), visible.finalize().into());
+                    for block in as_blocks(&message["content"]) {
+                        if block["type"] == "tool_use" {
+                            if let Some(id) = block["id"].as_str() {
+                                self.latest_tool_message.insert(id.to_owned(), mid.clone());
+                                self.tool_messages
+                                    .entry(id.to_owned())
+                                    .or_default()
+                                    .insert(mid.clone());
+                            }
+                        }
+                    }
+                    self.name_assistant(hash, mid);
+                }
+            }
             if let Some(request) = entry["requestRef"].as_str() {
                 self.replies.insert(request.to_owned(), hash);
                 if !self.by_id.contains_key(request) {
@@ -556,6 +709,80 @@ impl Journal {
                         .or_insert_with(Instant::now);
                 }
             }
+        }
+    }
+
+    fn name_assistant(&mut self, hash: Hash, mid: String) {
+        let ids = self.assistant_ids.entry(hash).or_default();
+        if !ids.contains(&mid) {
+            ids.push(mid.clone());
+        }
+        self.assistant_bodies.insert(mid, hash);
+    }
+
+    fn mids(&self, path: &[Hash], exclude: Option<&str>) -> Vec<String> {
+        let mut totals = HashMap::<Hash, usize>::new();
+        for hash in path {
+            *totals.entry(*hash).or_default() += 1;
+        }
+        let mut seen = HashMap::<Hash, usize>::new();
+        let mut candidates = HashMap::<Hash, Vec<&String>>::new();
+        path.iter()
+            .zip(mids_of(path))
+            .map(|(hash, fallback)| {
+                let occurrence = seen.entry(*hash).or_default();
+                let mid = if self.unlinked_blobs.contains(hash) {
+                    fallback
+                } else {
+                    let ids = candidates.entry(*hash).or_insert_with(|| {
+                        self.assistant_ids
+                            .get(hash)
+                            .map(|ids| {
+                                ids.iter()
+                                    .filter(|mid| Some(mid.as_str()) != exclude)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    });
+                    if ids.len() > totals[hash] {
+                        fallback
+                    } else {
+                        ids.get(*occurrence)
+                            .map(|mid| (*mid).clone())
+                            .unwrap_or(fallback)
+                    }
+                };
+                *occurrence += 1;
+                mid
+            })
+            .collect()
+    }
+
+    fn hash_for_mid(&self, mid: &str) -> Option<Hash> {
+        self.assistant_bodies
+            .get(mid)
+            .copied()
+            .or_else(|| hash_of_mid(mid))
+    }
+
+    fn row_spans(&self, mid: &str) -> Option<&[Span]> {
+        if let Some(spans) = self.assistant_rows.get(mid) {
+            return Some(spans);
+        }
+        let hash = hash_of_mid(mid)?;
+        if self.unlinked_blobs.contains(&hash) {
+            return None;
+        }
+        if self
+            .assistant_ids
+            .get(&hash)
+            .is_some_and(|ids| ids.len() > 1)
+        {
+            return None;
+        }
+        match &self.messages.get(&hash)?.source {
+            Source::Rows(spans) => Some(spans),
+            Source::Blob(_) => None,
         }
     }
 
@@ -628,16 +855,34 @@ impl Journal {
                 path.push(*reply);
             }
         }
-        let mids = mids_of(&path);
+        let mut mids = self.latest_mids.clone();
+        if mids.len() < path.len() {
+            mids.push(mid_at(&path, path.len() - 1));
+        }
+        if with_reply {
+            // The appended reply has explicit requestRef ownership, even if its
+            // body equals an older response no longer present in this request.
+            if let Some(mid) = self.latest_request().and_then(|id| self.reply_ids.get(id)) {
+                if let Some(reply) = mids.last_mut() {
+                    *reply = mid.clone();
+                }
+            }
+        }
         path.iter()
             .zip(mids)
-            .map(|(hash, mid)| {
+            .enumerate()
+            .map(|(slot, (hash, mid))| {
                 let indexed = self.messages.get(hash).ok_or_else(|| {
                     JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
                 })?;
+                if indexed.role == "assistant" && (self.unlinked_blobs.contains(hash) || self.assistant_ids.get(hash).is_some_and(|ids| ids.len() > 1)) && !self.assistant_rows.contains_key(&mid)
+                    && self.logged_unlinked.lock().unwrap_or_else(|poison| poison.into_inner()).insert((*hash, slot)) {
+                    tracing::warn!(target: "claude_code", session = ?self.path.file_stem(), slot = slot + 1, "assistant blob has no unique provider identity");
+                }
                 Ok(EntryRef {
                     mid,
                     role: indexed.role.clone(),
+                    body_hash: hex(hash),
                 })
             })
             .collect()
@@ -665,7 +910,7 @@ impl Journal {
         }
         let mut file = self.open()?;
         for &mid in mids {
-            let Some(hash) = hash_of_mid(mid) else {
+            let Some(hash) = self.hash_for_mid(mid) else {
                 continue;
             };
             if !self.messages.contains_key(&hash) {
@@ -720,10 +965,16 @@ impl Journal {
     /// last row carries the counts the response ended with. `None` for an id that names no
     /// answer written as rows (a prompt, a blob, or a message the file doesn't hold).
     pub fn response(&self, mid: &str) -> Result<Option<Response>, JournalError> {
-        let Some(indexed) = hash_of_mid(mid).and_then(|hash| self.messages.get(&hash)) else {
+        let Some(indexed) = self
+            .hash_for_mid(mid)
+            .and_then(|hash| self.messages.get(&hash))
+        else {
             return Ok(None);
         };
-        let ("assistant", Source::Rows(spans)) = (indexed.role.as_str(), &indexed.source) else {
+        if indexed.role != "assistant" {
+            return Ok(None);
+        }
+        let Some(spans) = self.row_spans(mid) else {
             return Ok(None);
         };
         let Some(last) = spans.last() else {
@@ -740,7 +991,108 @@ impl Journal {
         Ok(Some(Response {
             model: message["model"].as_str().unwrap_or_default().to_owned(),
             usage: message["usage"].clone(),
+            facts: self.row_facts(mid, spans)?,
         }))
+    }
+
+    /// Facts stay beside the entry, never in the Messages API body sent to the model.
+    pub fn entry_facts(
+        &self,
+        mid: &str,
+    ) -> Result<crate::bridge::shim_v4::StepFacts, JournalError> {
+        if let Some(response) = self.response(mid)? {
+            return Ok(response.step_facts(mid));
+        }
+        match self.row_spans(mid) {
+            Some(spans) => self.row_facts(mid, spans),
+            None => Ok(crate::bridge::shim_v4::StepFacts {
+                mid: mid.into(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// A page also shows result-row facts beside the call that produced that result.
+    pub fn display_facts(
+        &self,
+        mid: &str,
+    ) -> Result<crate::bridge::shim_v4::StepFacts, JournalError> {
+        let mut facts = self.entry_facts(mid)?;
+        for call in &mut facts.tool_calls {
+            if call.started_at_ms.is_some() {
+                if let Some(span) = self
+                    .tool_result_rows
+                    .get(&(mid.to_owned(), call.call_id.clone()))
+                {
+                    let result = self.row_facts("", &[*span])?;
+                    if let Some(result) = result
+                        .tool_calls
+                        .iter()
+                        .find(|result| result.call_id == call.call_id)
+                    {
+                        call.finished_at_ms = result.finished_at_ms;
+                        call.permission_decision
+                            .clone_from(&result.permission_decision);
+                    }
+                }
+            }
+        }
+        Ok(facts)
+    }
+
+    fn row_facts(
+        &self,
+        mid: &str,
+        spans: &[Span],
+    ) -> Result<crate::bridge::shim_v4::StepFacts, JournalError> {
+        use crate::bridge::shim_v4::{PermissionDecisionFacts, RowKind, StepFacts, ToolCallFacts};
+        let mut facts = StepFacts {
+            mid: mid.into(),
+            ..Default::default()
+        };
+        let mut file = self.open()?;
+        for span in spans {
+            let row = Self::read_line(&mut file, *span)?;
+            let message = &row["message"];
+            let at = row["timestamp"]
+                .as_str()
+                .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
+                .and_then(|time| u64::try_from(time.unix_timestamp_nanos() / 1_000_000).ok());
+            if message["role"] == "assistant" {
+                facts.completed_at_ms = at;
+                facts.finish_reason = message["stop_reason"].as_str().map(str::to_owned);
+                facts.row_kind = Some(if row["isApiErrorMessage"] == true {
+                    RowKind::ApiError
+                } else if message["model"] == "<synthetic>" {
+                    RowKind::Synthetic
+                } else {
+                    RowKind::Normal
+                });
+            }
+            for block in as_blocks(&message["content"]) {
+                let (id, start) = match block["type"].as_str() {
+                    Some("tool_use") => (block["id"].as_str(), true),
+                    Some("tool_result") => (block["tool_use_id"].as_str(), false),
+                    _ => continue,
+                };
+                if let Some(id) = id {
+                    facts.tool_calls.push(ToolCallFacts {
+                        call_id: id.into(),
+                        started_at_ms: if start { at } else { None },
+                        finished_at_ms: if start { None } else { at },
+                        permission_decision: if start {
+                            None
+                        } else {
+                            serde_json::from_value::<PermissionDecisionFacts>(
+                                row["permissionDecision"].clone(),
+                            )
+                            .ok()
+                        },
+                    });
+                }
+            }
+        }
+        Ok(facts)
     }
 
     fn open(&self) -> Result<File, JournalError> {

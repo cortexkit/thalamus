@@ -595,12 +595,19 @@ pub(super) fn opencode2_unanswered(item: &Value) -> Option<&'static str> {
 /// What [`Runner::beside`] finds to serve beside an entry.
 #[derive(Default)]
 struct Beside {
+    completed_at: Option<u64>,
     client_message_id: Option<String>,
     sender: Option<String>,
     speaks_for: Option<cortexkit_role_llm_runner::message_marks::SpeaksFor>,
     notice: bool,
     tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
     notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
+}
+
+pub(super) fn claude_denied(call: &crate::bridge::shim_v4::ToolCallFacts) -> bool {
+    call.permission_decision.as_ref().is_some_and(|permission| {
+        matches!(permission.decision.as_str(), "deny" | "denied" | "reject")
+    })
 }
 
 #[derive(Serialize)]
@@ -1142,10 +1149,11 @@ impl Runner {
                 written_at: stored.written_at,
                 delivered_as,
                 tool_calls: self.store.snapshot(session_ref, |tx| {
-                    super::call_identity::attribution(
+                    super::call_identity::attribution_for_entry(
                         tx,
                         &serde_json::from_str(row.raw.get())
                             .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        &row.id,
                     )
                 })?,
                 run,
@@ -1156,7 +1164,7 @@ impl Runner {
                 notice: beside.notice,
                 notices: beside.notices,
                 tool_times: beside.tool_times,
-                completed_at,
+                completed_at: completed_at.or(beside.completed_at),
                 created_at,
                 message: exposed.as_deref().unwrap_or(&row.raw),
                 digest: found.as_ref().map(|found| found.digest.as_str()),
@@ -1556,6 +1564,32 @@ impl Runner {
         if !options.display_facts {
             return Ok(beside);
         }
+        if session.harness == crate::claude_code::HARNESS {
+            let facts = self.claude_display_facts(session_ref, mid)?;
+            beside.completed_at = facts.completed_at_ms;
+            beside.tool_times = facts
+                .tool_calls
+                .iter()
+                .filter(|call| call.started_at_ms.is_some())
+                .map(|call| {
+                    let mut time = cortexkit_role_llm_runner::read::ToolTime::new(&call.call_id)
+                        .with_call_key(format!("{mid}/{}", call.call_id));
+                    if let Some(at) = call.started_at_ms {
+                        time = time.with_started_at(at);
+                    }
+                    if let Some(at) = call.finished_at_ms {
+                        time = time.with_finished_at(at);
+                    }
+                    if claude_denied(call) {
+                        time = time.with_unanswered(
+                            cortexkit_role_llm_runner::live::tool_outcomes::DENIED,
+                        );
+                    }
+                    time
+                })
+                .collect();
+            return Ok(beside);
+        }
         let answers = if session.harness == "pi" && role == "assistant" {
             self.pi_answer_times(
                 session_ref,
@@ -1581,6 +1615,22 @@ impl Runner {
             beside.notices = self.notices_on(session_ref, session, ordinal, message)?;
         }
         Ok(beside)
+    }
+
+    /// Read row-only facts through the persisted content locator, even without a host.
+    pub(super) fn claude_display_facts(
+        &self,
+        session_ref: &str,
+        mid: &str,
+    ) -> Result<crate::bridge::shim_v4::StepFacts, Refusal> {
+        self.store
+            .snapshot(session_ref, |tx| {
+                tx.content_reader()?
+                    .entry_facts(&[mid])
+                    .map(|mut facts| facts.remove(mid).unwrap_or_default())
+                    .map_err(rusqlite::Error::InvalidParameterName)
+            })
+            .map_err(Into::into)
     }
 
     /// One descriptors-mode page entry, from the entry's envelope columns and its
@@ -1673,7 +1723,7 @@ impl Runner {
             written_at: found.written_at,
             delivered_as,
             tool_calls: self.store.snapshot(session_ref, |tx| {
-                super::call_identity::attribution(tx, base)
+                super::call_identity::attribution_for_entry(tx, base, mid)
             })?,
             run,
             rich_ui,
@@ -1683,7 +1733,7 @@ impl Runner {
             notice: beside.notice,
             notices: beside.notices,
             tool_times: beside.tool_times,
-            completed_at,
+            completed_at: completed_at.or(beside.completed_at),
             created_at,
             message: &placeholder,
             digest: Some(&found.digest),
@@ -2126,7 +2176,11 @@ impl Runner {
         }
         // The final message is the run's newest assistant entry without an error; when
         // there is none, the run's newest entry of any role.
-        let index = facts.final_assistant.or(facts.last_entry);
+        let index = facts.final_assistant.or_else(|| {
+            (session.harness != crate::claude_code::HARNESS)
+                .then_some(facts.last_entry)
+                .flatten()
+        });
         let final_row = match (run.state == "completed", index) {
             (true, Some(index)) => {
                 Some((index, self.entry_row(session_ref, session, index).await?))

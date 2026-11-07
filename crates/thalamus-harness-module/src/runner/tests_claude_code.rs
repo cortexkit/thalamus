@@ -277,7 +277,7 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
     // runner's index can show).
     let probe = rig.file.with_extension("probe");
     let mut cuts = Vec::new();
-    let mut named: Vec<String> = Vec::new();
+    let mut named: Vec<(String, String)> = Vec::new();
     let mut rewrites: u64 = 0;
     for end in 1..=lines.len() {
         let text = lines[..end].join("\n") + "\n";
@@ -285,7 +285,7 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
         let mut journal = Journal::new(&probe);
         journal.refresh().unwrap();
         if let Ok(entries) = journal.entries(true) {
-            let mids: Vec<String> = entries.into_iter().map(|e| e.mid).collect();
+            let mids: Vec<_> = entries.into_iter().map(|e| (e.mid, e.body_hash)).collect();
             if mids.len() > named.len() {
                 if !mids.starts_with(&named) {
                     rewrites += 1;
@@ -1474,4 +1474,281 @@ async fn a_run_whose_prompt_the_host_has_not_taken_has_no_request_to_admit() {
         fake.calls.lock().unwrap().is_empty(),
         "routing was never asked"
     );
+}
+
+fn facts_row(mid: &str, content: Value, second: u8, stop: &str, input: u64, output: u64) -> String {
+    json!({"type":"assistant", "timestamp":format!("2026-01-01T00:00:{second:02}.000Z"),
+        "message":{"id":mid,"role":"assistant","model":"claude-haiku-5-5","content":content,
+        "stop_reason":stop,"usage":{"input_tokens":input,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":output}}}).to_string()
+}
+
+fn facts_fixture() -> String {
+    let user = says("user", "facts please");
+    let call = json!({"type":"tool_use","id":"toolu_facts","name":"echo","input":{"text":"hi"}});
+    let answer = json!({"role":"assistant","content":[{"type":"text","text":"calling"},call]});
+    let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_facts","content":"not allowed","is_error":true}]});
+    [
+        json!({"type":"user","message":user}).to_string(),
+        request("facts-1", None, 0, &[&user]),
+        facts_row("msg_facts_call", json!([{"type":"text","text":"calling"}]), 1, "tool_use", 999, 999),
+        facts_row("msg_facts_call", json!([call]), 2, "tool_use", 10, 2),
+        json!({"type":"user","timestamp":"2026-01-01T00:00:03.000Z","message":result,
+            "permissionDecision":{"decision":"deny","source":"config","reasonType":"rule","ruleSource":"cliArg"}}).to_string(),
+        request("facts-2", Some("facts-1"), 1, &[&answer,&result]),
+        { let mut row: Value = serde_json::from_str(&facts_row("msg_facts_final", json!([{"type":"text","text":"finished"}]), 4, "end_turn", 20, 4)).unwrap(); row["requestRef"] = json!("facts-2"); row.to_string() },
+    ].join("\n") + "\n"
+}
+
+fn own_fact_turn(rig: &Rig, user: &Value) {
+    let session = rig.runner.session(&rig.reference()).unwrap().unwrap();
+    rig.runner
+        .store
+        .write(&rig.reference(), |tx| {
+            let mid = crate::claude_code::journal::message_hash(user);
+            let run: RunRecord =
+                serde_json::from_value(json!({"run_id":"facts-run", "lineage":session.lineage,
+                "send_id":"", "state":"active", "start_message":mid}))
+                .unwrap();
+            tx.put_run_state(&run.run_id, &run)?;
+            tx.bind_mid_owner(&mid, &run.run_id, None)
+        })
+        .unwrap();
+}
+
+// Public session.read refuses display facts while that capability is undeclared.
+// Test the shared page serializer without changing capability declarations.
+async fn facts_page(runner: &Arc<Runner>, binding: &Binding) -> Value {
+    let reference = binding.session_ref().unwrap();
+    let session = runner.session(&reference).unwrap().unwrap();
+    let page = runner
+        .page(
+            &reference,
+            &session,
+            cortexkit_role_llm_runner::read::ReadMode::Range { from_ordinal: 1 },
+            50,
+            1_000_000,
+            cortexkit_role_llm_runner::read::MediaMode::Inline,
+            read::ReadOptions {
+                display_facts: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    serde_json::from_str(&page).unwrap()
+}
+
+#[tokio::test]
+async fn claude_row_facts_survive_cold_reads_without_storing_row_data() {
+    let rig = Rig::new(&facts_fixture()).await;
+    own_fact_turn(&rig, &says("user", "facts please"));
+    rig.catch_up().await;
+    let read = facts_page(&rig.runner, &rig.binding).await;
+    let rows = read["messages"].as_array().unwrap();
+    let call = rows
+        .iter()
+        .find(|entry| entry["mid"] == "msg_facts_call")
+        .unwrap();
+    let codec =
+        store::entry_codec::for_profile(crate::compaction::ANTHROPIC_SERIALIZER_PROFILE).unwrap();
+    assert_eq!(
+        store::entry_codec::decode_with_id(codec, &call["message"], "msg_facts_call").created,
+        0
+    );
+    assert_eq!(call["completed_at"], 1_767_225_602_000u64);
+    assert_eq!(call["tool_times"][0]["started_at"], 1_767_225_602_000u64);
+    assert_eq!(call["tool_times"][0]["finished_at"], 1_767_225_603_000u64);
+    assert_eq!(
+        call["tool_times"][0]["call_key"],
+        "msg_facts_call/toolu_facts"
+    );
+    assert_eq!(call["tool_times"][0]["unanswered"], "denied");
+    assert_eq!(
+        call["tool_calls"][0]["call_key"],
+        "msg_facts_call/toolu_facts"
+    );
+    assert!(!call["message"].to_string().contains("usage"));
+    assert!(!call["message"].to_string().contains("permissionDecision"));
+    let run_id = call["run"]["run_id"]
+        .as_str()
+        .expect("the observed turn owns the answer");
+    let status = rig.call("run.status", json!({"run_id":run_id})).await;
+    assert_eq!(status["usage"]["steps"], 2);
+    assert_eq!(status["usage"]["input_tokens"], 30);
+    assert_eq!(status["usage"]["output_tokens"], 6);
+    let display = rig
+        .call("session.history", json!({"form":"display","limit":50}))
+        .await;
+    let shown = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == "msg_facts_call")
+        .unwrap();
+    assert_eq!(shown["row"]["model"], "claude-haiku-5-5");
+    let tool = shown["row"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["type"] == "tool_call")
+        .unwrap();
+    assert_eq!(tool["call_key"], "msg_facts_call/toolu_facts");
+    assert_eq!(tool["started_at"], call["tool_times"][0]["started_at"]);
+    assert_eq!(tool["finished_at"], call["tool_times"][0]["finished_at"]);
+    assert_eq!(tool["unanswered"], "denied");
+    let before_usage = rig.call("session.head", json!({})).await["usage"].clone();
+    assert_eq!(before_usage["input_tokens"], 30);
+    let lineage = rig
+        .runner
+        .session(&rig.reference())
+        .unwrap()
+        .unwrap()
+        .lineage;
+    let aggregates = |runner: &Arc<Runner>| {
+        runner
+            .store
+            .snapshot(&rig.reference(), |tx| {
+                Ok((tx.run_facts(&lineage, run_id)?, json!(tx.session_usage()?)))
+            })
+            .unwrap()
+    };
+    let before_aggregates = aggregates(&rig.runner);
+    assert_eq!(
+        before_aggregates
+            .0
+            .as_ref()
+            .unwrap()
+            .final_finish
+            .as_deref(),
+        Some("end_turn")
+    );
+    let cold = Runner::with_hosts(
+        rig._f.store.clone(),
+        crate::high_water::test_handle(&rig._f.store),
+        rig._f.ledger.clone(),
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let again = facts_page(&cold, &rig.binding).await;
+    assert_eq!(again["messages"], read["messages"]);
+    assert_eq!(aggregates(&cold), before_aggregates);
+}
+
+#[tokio::test]
+async fn one_provider_id_with_a_new_body_rewrites_once_and_keeps_call_keys_and_usage() {
+    let user = says("user", "rewrite please");
+    let tool = json!({"type":"tool_use","id":"toolu_stable","name":"echo","input":{"text":"hi"}});
+    let old = json!({"role":"assistant","content":[{"type":"text","text":"old"},tool]});
+    let new = json!({"role":"assistant","content":[{"type":"text","text":"new"},tool]});
+    let mut row: Value = serde_json::from_str(&facts_row(
+        "msg_stable",
+        old["content"].clone(),
+        1,
+        "tool_use",
+        10,
+        2,
+    ))
+    .unwrap();
+    row["requestRef"] = json!("rewrite-1");
+    let text = [
+        json!({"type":"user","message":user}).to_string(),
+        request("rewrite-1", None, 0, &[&user]),
+        row.to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let rig = Rig::new(&text).await;
+    own_fact_turn(&rig, &user);
+    rig.catch_up().await;
+    let before = facts_page(&rig.runner, &rig.binding).await;
+    let call_key = before["messages"][1]["tool_times"][0]["call_key"].clone();
+    assert_eq!(call_key, "msg_stable/toolu_stable");
+    let run_id = before["messages"][1]["run"]["run_id"].as_str().unwrap();
+    let usage = rig.call("run.status", json!({"run_id":run_id})).await["usage"].clone();
+    assert_eq!(usage["input_tokens"], 10);
+    let session_usage = rig.call("session.head", json!({})).await["usage"].clone();
+    let version = rig.history_version().await;
+    rig.append(&[
+        request("rewrite-source", None, 0, &[&user]),
+        facts_row("msg_stable", new["content"].clone(), 2, "tool_use", 10, 2),
+        request("rewrite-2", None, 0, &[&user, &new]),
+    ]);
+    rig.catch_up().await;
+    let after = facts_page(&rig.runner, &rig.binding).await;
+    assert_eq!(after["messages"][1]["mid"], "msg_stable");
+    assert_eq!(after["messages"][1]["message"], new);
+    assert_eq!(after["messages"][1]["tool_times"][0]["call_key"], call_key);
+    assert_eq!(rig.history_version().await, version + 1);
+    rig.catch_up().await;
+    assert_eq!(rig.history_version().await, version + 1);
+    let lineage = rig
+        .runner
+        .session(&rig.reference())
+        .unwrap()
+        .unwrap()
+        .lineage;
+    rig.runner
+        .store
+        .write(&rig.reference(), |tx| tx.reproject_runs(&lineage, [run_id]))
+        .unwrap();
+    assert_eq!(
+        rig.call("run.status", json!({"run_id":run_id})).await["usage"],
+        usage
+    );
+    assert_eq!(
+        rig.call("session.head", json!({})).await["usage"],
+        session_usage
+    );
+}
+
+#[tokio::test]
+async fn synthetic_rows_are_not_steps_or_final_replies_and_only_api_errors_set_error() {
+    for api_error in [false, true] {
+        let user = says("user", "synthetic please");
+        let row = json!({"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","isApiErrorMessage":api_error,
+            "requestRef":"synthetic-request", "message":{"id":"synthetic-id","role":"assistant","model":"<synthetic>",
+            "content":[{"type":"text","text":if api_error {"API Error: unavailable"} else {"No response requested."}}],
+            "stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}});
+        let text = [
+            json!({"type":"user","message":user}).to_string(),
+            request("synthetic-request", None, 0, &[&user]),
+            row.to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let rig = Rig::new(&text).await;
+        own_fact_turn(&rig, &user);
+        rig.catch_up().await;
+        let read = rig
+            .call("session.read", json!({"from_ordinal":1,"limit":50}))
+            .await;
+        let run_id = read["messages"][1]["run"]["run_id"].as_str().unwrap();
+        let lineage = rig
+            .runner
+            .session(&rig.reference())
+            .unwrap()
+            .unwrap()
+            .lineage;
+        let facts = rig
+            .runner
+            .store
+            .snapshot(&rig.reference(), |tx| tx.run_facts(&lineage, run_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(facts.usage.steps, 0);
+        assert!(facts.final_assistant.is_none());
+        rig.runner
+            .store
+            .write(&rig.reference(), |tx| {
+                let mut run = tx.run_state::<RunRecord>(run_id)?.unwrap();
+                assert_eq!(run.error.is_some(), api_error);
+                run.state = if api_error { "error" } else { "completed" }.into();
+                tx.put_run_state(run_id, &run)
+            })
+            .unwrap();
+        let result = rig.call("run.result", json!({"run_id":run_id})).await;
+        assert!(result["final_message"].is_null(), "{result}");
+        assert_eq!(!result["error"].is_null(), api_error, "{result}");
+    }
 }

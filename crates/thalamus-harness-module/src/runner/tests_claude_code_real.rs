@@ -103,6 +103,10 @@ fn standin(out: &Path) -> (Kill, u16) {
 
 impl Rig {
     async fn start(label: &str) -> Self {
+        Self::start_with_hook(label, None).await
+    }
+
+    async fn start_with_hook(label: &str, hook: Option<&str>) -> Self {
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
             .ok()
             .and_then(|level| level.parse().ok())
@@ -120,10 +124,34 @@ impl Rig {
         let out = root.join("standin");
         let (server, port) = standin(&out);
         let (store, ledger) = crate::tests::open(&root.join("store.db"));
+        let plugin = if let Some(hook) = hook {
+            let plugin = root.join("test-plugin");
+            std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+            std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+            std::fs::write(
+                plugin.join(".claude-plugin/plugin.json"),
+                include_str!("../../../../claude-code-plugin/thalamus/.claude-plugin/plugin.json"),
+            )
+            .unwrap();
+            std::fs::write(
+                plugin.join("hooks/hooks.json"),
+                r#"{"modules":["./thalamus.mjs"]}"#,
+            )
+            .unwrap();
+            let source = include_str!("../../../../claude-code-plugin/thalamus/hooks/thalamus.mjs")
+                .replace(
+                    "export function register(on) {",
+                    &format!("export function register(on) {{\n{hook}\n"),
+                );
+            std::fs::write(plugin.join("hooks/thalamus.mjs"), source).unwrap();
+            plugin
+        } else {
+            repo().join("claude-code-plugin/thalamus")
+        };
         let config = crate::claude_code::Config {
             executable,
             version: crate::claude_code::process::PINNED_VERSION.into(),
-            plugin: Some(repo().join("claude-code-plugin/thalamus")),
+            plugin: Some(plugin),
         };
         let provider = FakeProvider::with_modules(&["prefrontal-core"]);
         provider
@@ -1146,7 +1174,12 @@ async fn real_claude_code_keeps_every_turn_after_one_it_dropped() {
         .into_iter()
         .enumerate()
     {
-        routed.answer([text_reply(&format!("Answered {text}."))]);
+        let mut reply = text_reply(&format!("Answered {text}."));
+        reply.body = String::from_utf8(reply.body)
+            .unwrap()
+            .replace("msg_routed", &format!("msg_routed_{}", at + 2))
+            .into_bytes();
+        routed.answer([reply]);
         let status = rig
             .turn(
                 &binding,
@@ -1280,4 +1313,285 @@ async fn real_claude_code_reports_each_steps_model_and_usage() {
             );
         }
     }
+}
+
+/// A model switch can remove earlier thinking blocks. Identity must come from a row
+/// or a tool-use id, never from the earlier assistant's position in the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_model_switch_records_rewritten_rows_and_blobs() {
+    let hook = r#"
+    let turns = 0;
+    on("turn.start", async ($, e, next) => {
+      if (e.agentId === undefined) turns += 1;
+      return next(e);
+    });
+    on("turn.step", async function* ($, e, next) {
+      return yield* next(e.agentId === undefined && turns >= 2
+        ? { ...e, model: "claude-opus-4-5" } : e);
+    });
+    "#;
+    let rig = Rig::start_with_hook("real-claude-code-model-rewrite", Some(hook)).await;
+    let binding = rig.binding("cc-model-rewrite");
+    let first = rig.turn(&binding, json!({"prompt":"[[script:one-tool]] first thinking answer", "send_id":"first", "model":model(), "plan":plan()})).await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let reference = binding.session_ref().unwrap();
+    let locator = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.content_locator())
+        .unwrap()
+        .unwrap();
+    let super::store::harness_content::ContentLocator::ClaudeCode { file, .. } = locator else {
+        panic!("not Claude Code")
+    };
+    let before: Vec<Value> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt":"[[script:cc-echo]] after model switch", "send_id":"second"}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    assert!(
+        rig.requests()
+            .iter()
+            .any(|request| request["model"] == "claude-opus-4-5"),
+        "the hook did not change the model"
+    );
+    let after: Vec<Value> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let old_ids: std::collections::BTreeSet<_> = before
+        .iter()
+        .filter(|row| row["type"] == "assistant")
+        .filter_map(|row| row["message"]["id"].as_str())
+        .collect();
+    let replacement_rows: Vec<_> = after
+        .iter()
+        .skip(before.len())
+        .filter(|row| {
+            row["type"] == "assistant"
+                && row["message"]["id"]
+                    .as_str()
+                    .is_some_and(|id| old_ids.contains(id))
+        })
+        .collect();
+    let blobs: Vec<_> = after
+        .iter()
+        .skip(before.len())
+        .filter(|row| row["type"] == "api-request-blob" && row["message"]["role"] == "assistant")
+        .collect();
+    eprintln!(
+        "MODEL_SWITCH original_assistant_rows={}",
+        json!(before
+            .iter()
+            .filter(|row| row["type"] == "assistant")
+            .collect::<Vec<_>>())
+    );
+    eprintln!(
+        "MODEL_SWITCH replacement_rows={} assistant_blobs={}",
+        json!(replacement_rows),
+        json!(blobs)
+    );
+    let mut journal = crate::claude_code::journal::Journal::new(&file);
+    journal.refresh().unwrap();
+    for entry in journal
+        .entries(true)
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.role == "assistant")
+    {
+        assert!(entry.mid.starts_with("msg_"), "unlinked model-switch assistant: session={reference} mid={} body_hash={}; rows and blobs are above", entry.mid, entry.body_hash);
+    }
+}
+
+fn thinking_text_reply() -> crate::claude_code::gateway::tests::Reply {
+    let events = [
+        json!({"type":"message_start","message":{"id":"msg_text_thinking","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"considering the answer"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"test-signature"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"text-only first answer"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ];
+    let mut reply = text_reply("");
+    reply.body = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect::<String>()
+        .into_bytes();
+    reply
+}
+
+async fn read_when_answered(rig: &Rig, binding: &super::Binding, text: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let read = rig
+            .call(
+                binding,
+                "session.read",
+                json!({"from_ordinal":1,"limit":100}),
+            )
+            .await;
+        if entries(&read)
+            .last()
+            .is_some_and(|entry| entry["message"].to_string().contains(text))
+        {
+            return read;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the answer never reached the index: {read}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_text_only_thinking_rewrite_keeps_provider_identity_once() {
+    let hook = r#"
+    let turns = 0;
+    on("turn.start", async ($, e, next) => { if (e.agentId === undefined) turns += 1; return next(e); });
+    on("turn.step", async function* ($, e, next) {
+      return yield* next(e.agentId === undefined && turns >= 2 ? { ...e, model: "claude-opus-4-5" } : e);
+    });
+    "#;
+    let rig = Rig::start_with_hook("real-claude-code-text-rewrite", Some(hook)).await;
+    let routed = rig.route_through_gateway().await;
+    let mut second = text_reply("answer after switch");
+    second.body = String::from_utf8(second.body)
+        .unwrap()
+        .replace("msg_routed", "msg_after_switch")
+        .replace("claude-haiku-5-5", "claude-opus-4-5")
+        .into_bytes();
+    routed.answer([thinking_text_reply(), second]);
+    let binding = rig.binding("cc-text-rewrite");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt":"first turn","send_id":"first","model":model(),"plan":plan()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let before = read_when_answered(&rig, &binding, "text-only first answer").await;
+    let old = entries(&before)
+        .into_iter()
+        .find(|entry| entry["mid"] == "msg_text_thinking")
+        .unwrap();
+    assert!(old["message"].to_string().contains("thinking"));
+    let version = rig.call(&binding, "session.head", json!({})).await["history_version"].clone();
+    let second = rig
+        .turn(&binding, json!({"prompt":"switch now","send_id":"second"}))
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    let after = read_when_answered(&rig, &binding, "answer after switch").await;
+    let new = entries(&after)
+        .into_iter()
+        .find(|entry| entry["mid"] == "msg_text_thinking")
+        .expect("the text-only answer lost its provider id");
+    assert_eq!(
+        new["message"],
+        json!({"role":"assistant","content":[{"type":"text","text":"text-only first answer"}]})
+    );
+    assert_eq!(
+        entries(&after)
+            .iter()
+            .filter(|entry| entry["mid"] == "msg_text_thinking")
+            .count(),
+        1
+    );
+    let head = rig.call(&binding, "session.head", json!({})).await;
+    assert_eq!(
+        head["history_version"].as_u64().unwrap(),
+        version.as_u64().unwrap() + 1
+    );
+    let reference = binding.session_ref().unwrap();
+    let locator = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.content_locator())
+        .unwrap()
+        .unwrap();
+    let super::store::harness_content::ContentLocator::ClaudeCode { file, .. } = locator else {
+        panic!("not Claude Code")
+    };
+    let rows: Vec<Value> = std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    eprintln!(
+        "TEXT_ONLY_SWITCH rows_and_blobs={}",
+        json!(rows
+            .iter()
+            .filter(|row| row["message"]["id"] == "msg_text_thinking"
+                || row["type"] == "api-request-blob" && row["message"]["role"] == "assistant")
+            .collect::<Vec<_>>())
+    );
+    assert_eq!(
+        rig.call(&binding, "session.head", json!({})).await["history_version"],
+        head["history_version"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_retry_usage_is_counted_once_and_survives_restart() {
+    let mut rig = Rig::start("real-claude-code-retry-usage").await;
+    let routed = rig.route_through_gateway().await;
+    let mut retry = refusal(429, "rate_limit_error", &[]);
+    retry.headers.retain(|(name, _)| *name != "x-should-retry");
+    retry.headers.push(("x-should-retry", "true".into()));
+    retry.headers.push(("retry-after", "0".into()));
+    routed.answer([retry, text_reply("successful retry")]);
+    let binding = rig.binding("cc-retry-usage");
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt":"retry once","send_id":"retry","model":model(),"plan":plan()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    read_when_answered(&rig, &binding, "successful retry").await;
+    assert_eq!(routed.upstream.received.lock().unwrap().len(), 2);
+    let usage = rig
+        .call(&binding, "run.status", json!({"run_id":run}))
+        .await["usage"]
+        .clone();
+    assert_eq!(usage["steps"], 1);
+    assert_eq!(usage["input_tokens"], 10);
+    assert_eq!(usage["output_tokens"], 5);
+    let session_usage = rig.call(&binding, "session.head", json!({})).await["usage"].clone();
+    rig.restart().await;
+    let reread = read_when_answered(&rig, &binding, "successful retry").await;
+    assert!(entries(&reread)
+        .iter()
+        .any(|entry| entry["mid"] == "msg_routed"));
+    assert_eq!(
+        rig.call(&binding, "run.status", json!({"run_id":run}))
+            .await["usage"],
+        usage
+    );
+    assert_eq!(
+        rig.call(&binding, "session.head", json!({})).await["usage"],
+        session_usage
+    );
 }

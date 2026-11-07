@@ -497,6 +497,7 @@ fn prompts_that_ended_long_ago_are_forgotten() {
 #[test]
 fn an_answers_step_facts_are_its_responses_counts() {
     let response = super::super::journal::Response {
+        facts: Default::default(),
         model: "claude-haiku-5-5".into(),
         usage: json!({"input_tokens": 12, "cache_read_input_tokens": 300,
             "cache_creation_input_tokens": 0, "output_tokens": 9,
@@ -513,9 +514,11 @@ fn an_answers_step_facts_are_its_responses_counts() {
             cache_write_tokens: Some(0),
             output_tokens: Some(9),
             reasoning_tokens: Some(4),
+            ..Default::default()
         }
     );
     let made_up = super::super::journal::Response {
+        facts: Default::default(),
         model: "<synthetic>".into(),
         usage: json!({"input_tokens": 0, "cache_read_input_tokens": 0,
             "cache_creation_input_tokens": 0, "output_tokens": 0}),
@@ -765,4 +768,16 @@ async fn deleting_a_session_waits_for_astrocytes_acknowledgement_and_an_hour() {
             .await
     );
     assert!(unknown_folder.exists());
+}
+
+#[test]
+fn a_normal_zero_usage_step_is_reported_not_synthetic() {
+    let response = super::super::journal::Response {
+        model: "model".into(),
+        usage: json!({"input_tokens":0,"output_tokens":0}),
+        facts: Default::default(),
+    };
+    let facts = super::step_facts("msg_zero", &response);
+    assert_eq!(facts.input_tokens, Some(0));
+    assert_eq!(facts.output_tokens, Some(0));
 }
