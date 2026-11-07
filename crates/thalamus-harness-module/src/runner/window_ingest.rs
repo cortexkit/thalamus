@@ -157,13 +157,20 @@ impl Runner {
         }
         let now = self.now();
         let codec = store::entry_codec::for_session(&session).map_err(unreadable!())?;
-        let decoded: Vec<_> = batch
+        let mut decoded: Vec<_> = batch
             .messages
             .iter()
             .map(|message| {
                 store::entry_codec::decode_with_id(codec, &message.message, &message.mid)
             })
             .collect();
+        for facts in batch.steps.iter().flat_map(|step| &step.step_facts) {
+            for (message, entry) in batch.messages.iter().zip(&mut decoded) {
+                if message.mid == facts.mid {
+                    fill_step_facts(&mut entry.run_facts, facts);
+                }
+            }
+        }
         let raw: Vec<_> = batch
             .messages
             .iter()
@@ -1063,6 +1070,121 @@ impl Runner {
     pub(crate) fn person_run_of(&self, session_ref: &str, mid: &str) -> String {
         let lineage = self.session(session_ref).unwrap().unwrap().lineage;
         person_run_id(session_ref, &lineage, mid)
+    }
+}
+
+/// Lay the facts a host reported about the model step that wrote a message (see
+/// [`crate::bridge::shim_v4::StepFacts`]) over what the message's codec read from its body,
+/// filling only what the body didn't say: a body that names its provider or model keeps
+/// it, and one that reports any usage keeps all of its usage, so one step's counts never
+/// come from two sources.
+fn fill_step_facts(
+    entry: &mut super::usage::EntryFacts,
+    facts: &crate::bridge::shim_v4::StepFacts,
+) {
+    if entry.provider.is_empty() {
+        entry.provider.clone_from(&facts.provider);
+    }
+    if entry.model.is_empty() {
+        entry.model.clone_from(&facts.model);
+    }
+    if entry.usage == cortexkit_role_llm_runner::run::StepUsage::unreported() {
+        let usage = &mut entry.usage;
+        usage.input_tokens = facts.input_tokens;
+        usage.cached_input_tokens = facts.cached_input_tokens;
+        usage.cache_write_tokens = facts.cache_write_tokens;
+        usage.output_tokens = facts.output_tokens;
+        usage.reasoning_tokens = facts.reasoning_tokens;
+    }
+}
+
+#[cfg(test)]
+mod step_facts_tests {
+    use super::*;
+    use crate::bridge::shim_v4::StepFacts;
+    use cortexkit_role_llm_runner::run::StepUsage;
+
+    /// Facts a host reports for message `m`, each unlike what any body below says.
+    fn reported() -> StepFacts {
+        StepFacts {
+            mid: "m".into(),
+            provider: "reported".into(),
+            model: "reported-model".into(),
+            input_tokens: Some(1),
+            cached_input_tokens: Some(2),
+            cache_write_tokens: Some(3),
+            output_tokens: Some(4),
+            reasoning_tokens: Some(5),
+        }
+    }
+
+    fn summary(facts: &super::super::usage::EntryFacts) -> (String, String, StepUsage) {
+        (facts.provider.clone(), facts.model.clone(), facts.usage)
+    }
+
+    /// OpenCode 2 messages and Pi entries name their step's model and usage, so facts
+    /// reported beside them change nothing, not even a count the body leaves out (a Pi
+    /// entry's reasoning): their run facts are what their codecs read.
+    #[test]
+    fn reported_facts_never_replace_what_a_body_says() {
+        let opencode2 = json!({"id": "m", "type": "assistant", "agent": "build",
+            "model": {"providerID": "anthropic", "id": "claude-opus-5-5"},
+            "time": {"created": 10, "completed": 20}, "finish": "stop",
+            "content": [{"type": "text", "text": "hi"}],
+            "tokens": {"input": 5, "output": 7, "reasoning": 3, "cache": {"read": 100, "write": 20}}});
+        let pi = json!({"type": "message", "id": "m", "timestamp": "2026-01-01T00:00:00Z",
+            "message": {"role": "assistant", "content": [], "stopReason": "stop",
+                "provider": "probe", "model": "probe-model",
+                "usage": {"input": 11, "cacheRead": 0, "cacheWrite": 0, "output": 2}}});
+        for (profile, body) in [
+            (crate::compaction::OPENCODE2_SERIALIZER_PROFILE, &opencode2),
+            (crate::compaction::PI_SERIALIZER_PROFILE, &pi),
+        ] {
+            let codec = store::entry_codec::for_profile(profile).unwrap();
+            let read = store::entry_codec::decode_with_id(codec, body, "m");
+            assert!(read.run_facts.step, "{profile}");
+            assert!(!read.run_facts.model.is_empty(), "{profile}");
+            assert!(read.run_facts.usage.output_tokens.is_some(), "{profile}");
+            let mut filled = store::entry_codec::decode_with_id(codec, body, "m");
+            fill_step_facts(&mut filled.run_facts, &reported());
+            assert_eq!(
+                summary(&filled.run_facts),
+                summary(&read.run_facts),
+                "{profile}"
+            );
+        }
+    }
+
+    /// A bare Messages API message names no model and no usage: the facts its host
+    /// reported fill them, and a count the host didn't report stays unknown.
+    #[test]
+    fn reported_facts_fill_what_a_bare_message_cannot_say() {
+        let codec =
+            store::entry_codec::for_profile(crate::compaction::ANTHROPIC_SERIALIZER_PROFILE)
+                .unwrap();
+        let body = json!({"role": "assistant", "content": [{"type": "text", "text": "hi"}]});
+        let mut entry = store::entry_codec::decode_with_id(codec, &body, "m");
+        assert_eq!(
+            summary(&entry.run_facts),
+            (String::new(), String::new(), StepUsage::unreported())
+        );
+        let facts = StepFacts {
+            reasoning_tokens: None,
+            ..reported()
+        };
+        fill_step_facts(&mut entry.run_facts, &facts);
+        assert_eq!(
+            summary(&entry.run_facts),
+            (
+                "reported".into(),
+                "reported-model".into(),
+                StepUsage::unreported()
+                    .with_input_tokens(1)
+                    .with_cached_input_tokens(2)
+                    .with_cache_write_tokens(3)
+                    .with_output_tokens(4)
+            )
+        );
     }
 }
 

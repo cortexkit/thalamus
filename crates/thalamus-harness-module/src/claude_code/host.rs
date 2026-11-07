@@ -68,6 +68,37 @@ const SETTLE: Duration = Duration::from_secs(4);
 /// journal: the reason the runner gives a transcript it can't read.
 const UNREADABLE: &str = "transcript_unreadable";
 
+/// The provider every model request of a Claude Code session goes to.
+const PROVIDER: &str = "anthropic";
+
+/// The step facts of the answer `mid`, from the response Claude Code recorded with it. The
+/// counts are Anthropic's: input apart from cache reads and cache writes, and output with
+/// any thinking in it, which is also counted on its own. A response whose four counts are
+/// all zero reported none, as Claude Code records a response it wrote itself (an API
+/// error's text), so its counts stay unknown.
+fn step_facts(mid: &str, response: &super::journal::Response) -> crate::bridge::shim_v4::StepFacts {
+    let usage = &response.usage;
+    let count = |key: &str| usage[key].as_u64();
+    let counts = [
+        count("input_tokens"),
+        count("cache_read_input_tokens"),
+        count("cache_creation_input_tokens"),
+        count("output_tokens"),
+    ];
+    let reported = counts.iter().flatten().any(|count| *count > 0);
+    let reading = |count: Option<u64>| count.filter(|_| reported);
+    crate::bridge::shim_v4::StepFacts {
+        mid: mid.to_owned(),
+        provider: PROVIDER.into(),
+        model: response.model.clone(),
+        input_tokens: reading(counts[0]),
+        cached_input_tokens: reading(counts[1]),
+        cache_write_tokens: reading(counts[2]),
+        output_tokens: reading(counts[3]),
+        reasoning_tokens: reading(usage["output_tokens_details"]["thinking_tokens"].as_u64()),
+    }
+}
+
 /// The module's MCP server for the sessions' plan tools, and the tool lane their calls
 /// run in. The server serves each session the tool definitions the runner froze for it
 /// (the session's surface), which the host also allows Claude Code to call.
@@ -687,14 +718,25 @@ impl ClaudeCodeHost {
         let rewritten = common < stored && common < entries.len();
         let held = if rewritten { common } else { stored };
         let fresh: Vec<&super::journal::EntryRef> = entries.iter().skip(held).collect();
-        let bodies = if fresh.is_empty() {
-            HashMap::new()
+        let (bodies, responses) = if fresh.is_empty() {
+            (HashMap::new(), Vec::new())
         } else {
             let mids: Vec<&str> = fresh.iter().map(|entry| entry.mid.as_str()).collect();
-            match journal.bodies(&mids) {
+            let bodies = match journal.bodies(&mids) {
                 Ok(bodies) => bodies,
                 Err(error) => return self.hold_up(&runner, session, &error.to_string()),
+            };
+            // What each new answer's response cost, which its body (a bare Messages API
+            // message) can't say.
+            let mut responses = Vec::new();
+            for entry in fresh.iter().filter(|entry| entry.role == "assistant") {
+                match journal.response(&entry.mid) {
+                    Ok(Some(response)) => responses.push(step_facts(&entry.mid, &response)),
+                    Ok(None) => {}
+                    Err(error) => return self.hold_up(&runner, session, &error.to_string()),
+                }
             }
+            (bodies, responses)
         };
         drop(journal);
         if rewritten {
@@ -709,7 +751,10 @@ impl ClaudeCodeHost {
             }
         }
         if !fresh.is_empty() {
-            if let Err(error) = self.hand_over(&runner, session, &fresh, bodies).await {
+            if let Err(error) = self
+                .hand_over(&runner, session, &fresh, bodies, responses)
+                .await
+            {
                 tracing::warn!(target: "claude_code", session = %session.reference, %error, "new messages weren't taken in; the next pass tries again");
                 session.retry_later();
                 return;
@@ -763,8 +808,9 @@ impl ClaudeCodeHost {
         session: &Session,
         fresh: &[&super::journal::EntryRef],
         mut bodies: HashMap<String, Value>,
+        step_facts: Vec<crate::bridge::shim_v4::StepFacts>,
     ) -> Result<(), crate::Error> {
-        use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
+        use crate::bridge::shim_v4::{Batch, Message, Step, WindowIngest};
         let lineage = runner
             .session(&session.reference)
             .map_err(|refusal| refusal.message)?
@@ -793,7 +839,14 @@ impl ClaudeCodeHost {
                     lineage,
                     base: None,
                     messages,
-                    steps: Vec::new(),
+                    steps: if step_facts.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Step {
+                            step_facts,
+                            ..Default::default()
+                        }]
+                    },
                     refusal: None,
                     resync: None,
                 },
@@ -1190,7 +1243,7 @@ impl Host for ClaudeCodeHost {
 
     /// Model requests go to Anthropic, through the module's gateway.
     fn serves_provider(&self, provider: &str) -> bool {
-        provider == "anthropic"
+        provider == PROVIDER
     }
 
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {

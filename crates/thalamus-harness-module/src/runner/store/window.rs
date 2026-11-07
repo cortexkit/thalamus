@@ -137,6 +137,55 @@ impl Tx<'_> {
         self.tx.query_row("SELECT ordinal,written_at FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2", params![self.session_ref,mid], |r| Ok(Assigned { mid: mid.to_owned(), ordinal: r.get(0)?, written_at: r.get(1)? })).optional()
     }
 
+    /// `mid`'s number when it names an entry of `lineage`: the line holds an entry with
+    /// that id, or the number is below the line's retained window, where a compaction cut
+    /// removed the entry but the lifetime index keeps its number ([`Self::advance_window`]).
+    ///
+    /// The index has one row per message for the session's whole life, and a session that
+    /// moved to a new line may have left that row behind with an entry the move removed.
+    /// A message whose number belongs to no entry of `lineage` is not stored there, so a
+    /// host that sends the same id again (Claude Code's ids are content hashes, so a prompt
+    /// re-sent after a dropped turn comes back under its old id) gets it stored as a new
+    /// entry: the removed entry's number is unknown since the move raised the history
+    /// version, and the index then points at the new entry (llm-runner §4.2, §4.5).
+    pub(crate) fn line_assignment(
+        &self,
+        lineage: &str,
+        mid: &str,
+    ) -> rusqlite::Result<Option<Assigned>> {
+        let Some(assigned) = self.message_assignment(mid)? else {
+            return Ok(None);
+        };
+        if let Some(ordinal) = self.entry_ordinal(lineage, mid)? {
+            return Ok(Some(Assigned {
+                ordinal,
+                ..assigned
+            }));
+        }
+        Ok((assigned.ordinal < self.window_first(lineage)?).then_some(assigned))
+    }
+
+    /// After the session moved to `lineage` by copying the entries that survived a host's
+    /// rewrite, forget every number the lifetime index holds for a message the line
+    /// doesn't hold: the removed entries' numbers, as cutting a line in place forgets them
+    /// (`Tx::truncate_line`), and any number an earlier move left behind. A host that sends
+    /// one of those messages again then has it stored as new, and intake treats it as new
+    /// throughout: its run, its events and its calls. Numbers below the line's retained
+    /// window stay, since a compaction cut removed those entries from the window, not from
+    /// the history. The work is one lookup per index row the session holds from the
+    /// window's first number on: one per entry the copy wrote again, plus one per message
+    /// the line no longer holds.
+    pub(crate) fn forget_numbers_off_line(&self, lineage: &str) -> rusqlite::Result<()> {
+        let first = self.window_first(lineage)?;
+        self.tx.execute(
+            "DELETE FROM harness_runner_message_index WHERE session_ref=?1 AND ordinal>=?3
+             AND NOT EXISTS(SELECT 1 FROM harness_runner_entry e WHERE e.session_ref=?1
+                 AND e.lineage=?2 AND e.mid=harness_runner_message_index.mid)",
+            params![self.session_ref, lineage, first],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn page_ordinals(
         &self,
         lineage: &str,
@@ -248,7 +297,7 @@ impl Tx<'_> {
         let mut unfinished = std::collections::BTreeSet::new();
         let mut outside = std::collections::BTreeSet::new();
         for (mid, fence) in &pending {
-            if self.message_assignment(mid)?.is_some() {
+            if self.line_assignment(lineage, mid)?.is_some() {
                 continue;
             }
             if let Some(at) = positions.get(mid.as_str()) {
@@ -267,7 +316,9 @@ impl Tx<'_> {
                     self.tx.execute("UPDATE harness_runner_crash_edit SET native_position=CASE WHEN content_digest IS NULL OR content_digest=?5 THEN ?4 ELSE NULL END WHERE session_ref=?1 AND native_mid=?2 AND part_key=?3", params![self.session_ref,mid,part.id,part.wire,part.digest])?;
                 }
             }
-            if let Some(existing) = self.message_assignment(mid)? {
+            // A message the line holds already: a retry, or a host resending its history.
+            // One whose number belongs to an entry another line removed is stored again.
+            if let Some(existing) = self.line_assignment(lineage, mid)? {
                 assigned.push(existing);
                 continue;
             }

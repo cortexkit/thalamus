@@ -332,3 +332,46 @@ fn canonical_json_sorts_keys_keeps_text_and_drops_cache_markers() {
         message_hash(&json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}))
     );
 }
+
+/// An answer's response as Claude Code recorded it on the answer's rows: the model, and
+/// the usage on the last row, which carries the counts the response ended with. A prompt
+/// and an id the file doesn't hold have none.
+#[test]
+fn an_answer_names_the_model_and_usage_its_response_ended_with() {
+    let prompt = json!({"role": "user", "content": [{"type": "text", "text": "hi"}]});
+    let row = |block: Value, output: u64| {
+        json!({"type": "assistant", "uuid": format!("a{output}"), "requestRef": "r1",
+            "message": {"id": "msg_1", "type": "message", "role": "assistant",
+                "model": "claude-haiku-5-5", "content": [block],
+                "usage": {"input_tokens": 12, "cache_read_input_tokens": 300,
+                    "cache_creation_input_tokens": 40, "output_tokens": output}}})
+        .to_string()
+    };
+    let text = [
+        blob(&prompt),
+        request("r1", None, 0, &[&prompt]),
+        row(json!({"type": "text", "text": "Calling."}), 1),
+        row(
+            json!({"type": "tool_use", "id": "t1", "name": "echo", "input": {}}),
+            9,
+        ),
+    ]
+    .join("\n")
+        + "\n";
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(&dir, &text);
+    let entries = journal.entries(true).unwrap();
+    assert_eq!(entries.len(), 2, "the prompt and the two-row answer");
+    let response = journal.response(&entries[1].mid).unwrap().unwrap();
+    assert_eq!(response.model, "claude-haiku-5-5");
+    assert_eq!(response.usage["output_tokens"], 9, "the last row's count");
+    assert_eq!(response.usage["input_tokens"], 12);
+    assert_eq!(response.usage["cache_read_input_tokens"], 300);
+    assert_eq!(response.usage["cache_creation_input_tokens"], 40);
+    assert_eq!(journal.response(&entries[0].mid).unwrap(), None, "a prompt");
+    assert_eq!(
+        journal.response(&"0".repeat(64)).unwrap(),
+        None,
+        "an id the file lacks"
+    );
+}
