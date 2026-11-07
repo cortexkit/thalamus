@@ -913,7 +913,8 @@ impl HeadTools {
     /// The execution mode `module` declared for `tool` in the daemon's catalog, as read
     /// once for the session's lane: a call records it when it is sent, and only a call of
     /// a `pure` tool is ever sent again. `None` when the daemon declares none or can't be
-    /// read, which counts as mutating.
+    /// read, which counts as mutating. A failed read is not kept, so the next call asks
+    /// the daemon again rather than counting every later call as mutating.
     async fn execution_mode(
         &self,
         session: &str,
@@ -925,15 +926,19 @@ impl HeadTools {
             Some(modes) => modes,
             None => {
                 let read = match self.runner.plan_provider() {
-                    Some(plans) => plans.execution_modes().await.unwrap_or_default(),
-                    None => Vec::new(),
+                    Some(plans) => plans.execution_modes().await.ok(),
+                    None => None,
                 };
-                self.modes
-                    .lock()
-                    .unwrap()
-                    .entry(session.to_owned())
-                    .or_insert_with(|| Arc::new(read))
-                    .clone()
+                match read {
+                    Some(read) => self
+                        .modes
+                        .lock()
+                        .unwrap()
+                        .entry(session.to_owned())
+                        .or_insert_with(|| Arc::new(read))
+                        .clone(),
+                    None => Arc::new(Vec::new()),
+                }
             }
         };
         modes

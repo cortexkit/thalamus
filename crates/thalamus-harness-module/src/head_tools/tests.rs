@@ -621,6 +621,30 @@ async fn a_lost_pure_call_is_sent_again_once_under_a_derived_key() {
     assert_eq!(hosted.runs("bash"), 2);
 }
 
+/// A catalog read that fails while a session's first call is sent counts that call as
+/// mutating, but isn't kept: the session's next call reads the catalog again and records
+/// the mode the provider declares.
+#[tokio::test]
+async fn a_failed_catalog_read_is_asked_again_by_the_next_call() {
+    let hosted = hosted().await;
+    hosted.bash_is(ExecutionMode::Pure);
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "READ"}]}));
+    hosted
+        .provider
+        .execution_modes_failing
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let first = bash("call_31", json!({"command": "cat one"}));
+    hosted.execute(first).await.unwrap();
+    assert_eq!(hosted.record("msg_1/call_31").unwrap().execution_mode, None);
+    let second = bash("call_32", json!({"command": "cat two"}));
+    hosted.execute(second).await.unwrap();
+    assert_eq!(
+        hosted.record("msg_1/call_32").unwrap().execution_mode.as_deref(),
+        Some("pure"),
+        "a failed catalog read was kept for the session"
+    );
+}
+
 /// A lost pure call whose provider kept the first sending's result on its late-results
 /// feed is answered that result at the next start, and isn't sent again.
 #[tokio::test]
