@@ -341,11 +341,11 @@ impl Provider for ProviderHandle {
     ) -> Result<Vec<(String, String, subc_protocol::manifest::ExecutionMode)>, Outcome> {
         use std::sync::atomic::Ordering;
         let failing = &self.0.execution_modes_failing;
-        if failing
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
+        let left = failing.load(Ordering::SeqCst);
+        if left > 0
+            && failing
+                .compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
         {
             return Err(Outcome::ProviderError {
                 code: "daemon_unreachable".into(),
