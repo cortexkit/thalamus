@@ -621,6 +621,56 @@ async fn a_lost_pure_call_is_sent_again_once_under_a_derived_key() {
     assert_eq!(hosted.runs("bash"), 2);
 }
 
+/// One module hosts several harnesses over one store, each with tool calls of its own.
+/// When the module starts again, a host's tools take up only the calls of their own
+/// host's sessions: another host's tools leave a lost pure call alone, so it is sent
+/// again once, by its own host's tools, and never twice.
+#[tokio::test]
+async fn another_hosts_tools_leave_a_lost_call_alone_at_start() {
+    let hosted = hosted().await;
+    hosted.bash_is(ExecutionMode::Pure);
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "READ"}]}));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *hosted.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let call = bash("call_40", json!({"command": "cat notes"}));
+    let provider = hosted.provider.clone();
+    hosted.earlier_run(call.clone(), move || {
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["name"] == "bash")
+    });
+    // The other host's tools start first, over the same store.
+    let other: Arc<dyn crate::runner::host::Host> =
+        Arc::new(crate::pi_head::PiHeadHost::new(hosted.ledger.clone()).unwrap());
+    let _other = HeadTools::new(
+        hosted.runner.clone(),
+        hosted.transport.clone(),
+        hosted.ledger.clone(),
+        Some(other),
+    );
+    let resent = tokio::time::timeout(Duration::from_millis(500), async {
+        while hosted.runs("bash") < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(resent.is_err(), "another host's tools sent the call again");
+    gate.add_permits(10);
+    let restarted = hosted.restarted();
+    let answer = hosted
+        .call_on(&restarted, ToolOp::Execute, &call)
+        .await
+        .unwrap();
+    assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+    assert_eq!(
+        hosted.sent_keys("bash"),
+        vec!["msg_1/call_40", "msg_1/call_40#rerun-1"]
+    );
+}
+
 /// A catalog read that fails while a session's first call is sent counts that call as
 /// mutating, but isn't kept: the session's next call reads the catalog again and records
 /// the mode the provider declares.
