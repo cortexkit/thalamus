@@ -465,8 +465,8 @@ fn imported_through(rig: &Rig, through: &str) {
         .unwrap();
 }
 
-/// Each served key of reply e1's calls and of the ride on its result, with its carrier,
-/// from the read facts, the display rows and the notice.
+/// The served key and carrier of each of reply e1's calls, from the read facts and the
+/// display rows, and of the notice on e3 that rode the call's result.
 async fn served_keys(rig: &Rig) -> Vec<Value> {
     let facts = rig
         .call(

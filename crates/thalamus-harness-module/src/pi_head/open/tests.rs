@@ -3916,7 +3916,8 @@ fn pi_written_at(entry: &Value) -> u64 {
 }
 
 /// Real Pi: each tool call is served with its key, `<Pi session id>/<reply entry
-/// id>/<call id>`, the schema pin it ran under, and its two times, when Pi stored the
+/// id>/<call id>`, the schema pin it ran under (the digest of the tool definition the
+/// plan froze for it), and its two times, when Pi stored the
 /// reply making the call and when it stored the call's result, on read display facts,
 /// display rows and live tool events. A send that rode the call's result is served as a notice on the result
 /// entry that carried it, under the same key, and announced live when it landed.

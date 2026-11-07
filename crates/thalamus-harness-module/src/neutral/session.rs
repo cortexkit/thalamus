@@ -1229,8 +1229,9 @@ pub const STALE_WINDOW: &str = "the window no longer starts at the applied view'
 /// Log a view the runner refused after the provider handed it over, with the refusal
 /// the next notice carries (`view_refused`). A refused view throws away the provider's
 /// work on it, so the reason has to be readable on the runner's side too. `when` names
-/// where the refusal came from: a ride's answer, a pending view checked at a step
-/// boundary, or the applied view no longer fitting the transcript.
+/// where the refusal came from: a view the provider answered when the runner asked for
+/// one before a step (a ride), a pending view checked at a step boundary, or the applied
+/// view no longer fitting the transcript.
 fn log_refused(
     session_ref: &str,
     version: u64,

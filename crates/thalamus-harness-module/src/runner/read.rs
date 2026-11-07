@@ -481,7 +481,8 @@ pub(super) fn pi_entry_time(entry: &Value) -> Option<u64> {
         .and_then(|stamp| u64::try_from(stamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok())
 }
 
-/// Finds the schema pin a call ran under, by its served key and its call id.
+/// Finds the schema pin a call ran under (the digest of the tool definition the plan
+/// froze for it), by its served key and its call id.
 type PinOf<'a> = &'a dyn Fn(&super::call_identity::Keyed, &str) -> Result<Option<String>, Refusal>;
 
 /// Each tool call's times in `message`, with its key, carrier and schema pin. `served` is

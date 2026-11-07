@@ -538,8 +538,9 @@ pub(crate) fn moved_record(
 }
 
 /// A session event body moved under `to`: its top-level `session_ref` member is the new
-/// reference, and every other byte is as it was. A body naming no session (a step hint)
-/// is copied as it is; one naming another session is refused.
+/// reference, and every other byte is as it was. A body without a `session_ref` (the
+/// module's step hints carry none) is copied as it is; one naming another session is
+/// refused.
 pub(crate) fn moved_event_body(body: &str, from: &str, to: &str) -> Result<String, String> {
     let parsed: Value =
         serde_json::from_str(body).map_err(|e| format!("an event body isn't JSON: {e}"))?;

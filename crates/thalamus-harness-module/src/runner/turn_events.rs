@@ -124,7 +124,8 @@ mod tests {
 
     /// A run's start and end are a turn's, with the run's outcome; Pi heads publish
     /// them under this module, naming harness `pi`, and OpenCode 2 heads name harness
-    /// `opencode2`. A harness v1 can't name publishes nothing.
+    /// `opencode2`. A session whose harness has no name in the turn-event format (Oh My
+    /// Pi) publishes none.
     #[tokio::test]
     async fn a_runs_start_and_end_are_its_turns_and_unnamed_harnesses_publish_none() {
         let pi = session(HarnessIdentity::Pi).await;

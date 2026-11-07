@@ -71,7 +71,8 @@ fn unknown_flag_is_refused_before_any_io() {
 }
 
 /// The module runs as one identity, whatever its environment says: there is no flag or
-/// variable that selects a second one, and the flag that used to is refused by name.
+/// variable that selects a second one, and `--pi-heads`, which once selected
+/// thalamus-pi, is refused by name.
 #[test]
 fn the_module_has_one_identity() {
     use std::ffi::OsString;

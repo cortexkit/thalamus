@@ -1098,7 +1098,8 @@ impl LlmRunnerSubject for Subject {
     }
     /// The seeded call is one the session's history holds from before it moved here: the
     /// model makes it in one more turn, and the session's record then marks the call as
-    /// keyed `call_key` by `call_carrier`, as `move-sessions` marks the calls of a session
+    /// one the previous runner ran: `call_key` is the key that runner gave it, and
+    /// `call_carrier` names that runner, as `move-sessions` marks the calls of a session
     /// it copies in. The turn runs the call through the runner like any other, which the
     /// kit can't tell from a call another runner ran: what it checks is how the call is
     /// served after the mark.

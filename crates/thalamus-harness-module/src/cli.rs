@@ -333,7 +333,8 @@ mod tests {
             parse(["move-sessions", "--dry-run"].map(OsString::from)).unwrap(),
             Command::MoveSessions(vec!["--dry-run".into()])
         );
-        // One module mode: the flag that chose a second identity is unknown.
+        // There is one module mode: `--pi-heads`, which once started the module as
+        // thalamus-pi, is refused as an unknown flag.
         assert!(parse(["--pi-heads", "--subc", "x"].map(OsString::from)).is_err());
     }
     #[test]

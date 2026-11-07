@@ -107,8 +107,8 @@ fn rows_of(path: &Path, table: &str, session_ref: &str) -> Vec<Vec<rusqlite::typ
 /// - its reads after the move are the reads before it, message for message, with the same
 ///   ordinals and digests, except that each call made before the move now names
 ///   `thalamus-pi` as its `call_carrier`;
-/// - its compaction state is copied as it was: the applied view, the window's tag
-///   checkpoint and the stored applied-view records, apart from the session reference
+/// - its compaction state is copied as it was: the applied view, the window checkpoint
+///   (`window_base`) and the stored applied-view records, apart from the session reference
 ///   they are keyed by, and the next model request renders from that view;
 /// - it takes a turn, and a call it makes after the move has this module's key
 ///   (`<Pi session id>/<entry id>/<call id>`) and no carrier, while the call before the move

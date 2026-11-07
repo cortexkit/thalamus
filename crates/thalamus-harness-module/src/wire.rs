@@ -971,7 +971,7 @@ pub async fn serve_with_runner<R: AsyncRead + Unpin>(
                             .await?;
                             continue;
                         };
-                        // Each harness's sessions are served the ops of its own profile.
+                        // A session is served only the methods listed for its harness.
                         if !runner.serves_method(&identity.harness, &method) {
                             send(
                                 tx,
