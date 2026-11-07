@@ -6,6 +6,8 @@ use subc_protocol::{BindIdentity, RouteTarget};
 #[derive(Debug)]
 enum Failure {
     Transport,
+    /// No module provides the capability asked for.
+    Unprovided,
     Refusal(Value),
 }
 
@@ -15,9 +17,10 @@ fn failure(error: CallError) -> Failure {
     }
     match error {
         CallError::Module(body) => Failure::Refusal(json!({"code":body.code,"detail":body.detail})),
-        CallError::CapabilityUnprovided { .. }
-        | CallError::CapabilityAmbiguous { .. }
-        | CallError::InvalidCapabilityIdentifier { .. } => Failure::Refusal(Value::Null),
+        CallError::CapabilityUnprovided { .. } => Failure::Unprovided,
+        CallError::CapabilityAmbiguous { .. } | CallError::InvalidCapabilityIdentifier { .. } => {
+            Failure::Refusal(Value::Null)
+        }
         _ => Failure::Transport,
     }
 }
@@ -184,10 +187,17 @@ impl Live {
 
 #[async_trait]
 impl Provider for Live {
-    async fn discover(&self) -> Option<String> {
-        self.identity.as_ref()?;
+    async fn discover(&self) -> Result<String, Undiscovered> {
+        // Without the launch identity routing can't be asked at all: the module wasn't
+        // started by a daemon that routes its accounts.
+        if self.identity.is_none() {
+            return Err(Undiscovered::NoRouter);
+        }
         let _discovering = self.discovering.lock().await;
-        let connection = self.connection().await.ok()?;
+        let connection = self
+            .connection()
+            .await
+            .map_err(|_| Undiscovered::Unavailable)?;
         if let Some(module) = self
             .cached
             .lock()
@@ -195,7 +205,7 @@ impl Provider for Live {
             .provider
             .clone()
         {
-            return Some(module);
+            return Ok(module);
         }
         let mut flight = InFlight {
             live: self,
@@ -204,7 +214,12 @@ impl Provider for Live {
         };
         let result = connection.resolve_provider().await;
         flight.armed = matches!(&result, Err(Failure::Transport));
-        let module = result.ok()?;
+        // Only a daemon that says no module provides routing means there is no router;
+        // any other failure leaves routing unanswered, not absent.
+        let module = result.map_err(|failure| match failure {
+            Failure::Unprovided => Undiscovered::NoRouter,
+            Failure::Transport | Failure::Refusal(_) => Undiscovered::Unavailable,
+        })?;
         let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
         if cached
             .connection
@@ -213,7 +228,7 @@ impl Provider for Live {
         {
             cached.provider = Some(module.clone());
         }
-        Some(module)
+        Ok(module)
     }
 
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, Value> {
@@ -250,7 +265,7 @@ impl Provider for Live {
                 }
                 body
             }
-            Failure::Transport => Value::Null,
+            Failure::Transport | Failure::Unprovided => Value::Null,
         })?;
         let body: Value = serde_json::from_slice(&reply).map_err(|_| Value::Null)?;
         if body.as_object().is_none_or(|o| o.len() != 1) {

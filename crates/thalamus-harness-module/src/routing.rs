@@ -1,5 +1,8 @@
-//! Best-effort runner account relay, authorized by the manifest's routing/v1
-//! runner declaration. Routing failures leave account selection to the host.
+//! Runner account relay, authorized by the manifest's routing/v1 runner declaration.
+//! Each account request gets a typed [`Admission`]: only a missing router or a turn
+//! outside a run leaves account selection to the host. A refusal, a hold or a router that
+//! can't answer never does, since an account the host picked itself would bypass
+//! routing's decision and routing would never hear of it.
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{
@@ -20,14 +23,83 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 #[async_trait]
 pub(crate) trait Provider: Send + Sync {
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, Value>;
-    async fn discover(&self) -> Option<String>;
+    /// The routing module to ask, or why there is none to ask.
+    async fn discover(&self) -> Result<String, Undiscovered>;
+}
+
+/// Why no routing module could be asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Undiscovered {
+    /// No module provides routing to this one, so nothing chooses its accounts.
+    NoRouter,
+    /// The daemon couldn't be reached or couldn't name one routing module. A router may
+    /// well be installed, so this is no reason for a host to choose for itself.
+    Unavailable,
+}
+
+/// An account routing admitted: routing's account id and the vault credential that
+/// serves it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub account_id: String,
+    pub credential_id: String,
+}
+
+/// What routing's answer lets a host do for one model request. Only `NoRouter` and
+/// `NoRun` leave the account to the host's own choice. Every other outcome means routing
+/// is in charge of the request's account, so a host that can't use what routing said
+/// must not send on an account of its own instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// Routing chose this account.
+    Chosen(Choice),
+    /// Routing holds the conversation on a blocked account: wait `retry_after_ms`, then
+    /// ask again. `account` is the account routing admitted earlier for the same run,
+    /// provider and model, which the hold is on; none when the run has no such admission.
+    Hold {
+        retry_after_ms: u64,
+        account: Option<Choice>,
+    },
+    /// Routing refused, with its refusal code.
+    Refused(String),
+    /// Routing was asked but gave no usable answer: why, for logs and messages.
+    Unavailable(&'static str),
+    /// No routing module chooses accounts here, or routing has account selection off.
+    NoRouter,
+    /// The session has no active run, or its run ended while routing answered.
+    NoRun,
+}
+
+impl Admission {
+    /// The admission in the relay shape the auth plugins read: the chosen account, or
+    /// the account a hold is on with how long to wait, and null for everything else.
+    /// That shape has no refusal: a plugin given null keeps its own choice.
+    pub(crate) fn choice(&self) -> Value {
+        match self {
+            Admission::Chosen(account) => {
+                json!({"account_id":account.account_id,"credential_id":account.credential_id})
+            }
+            Admission::Hold {
+                retry_after_ms,
+                account: Some(account),
+            } => json!({
+                "account_id":account.account_id,"credential_id":account.credential_id,
+                "hold":{"retry_after_ms":retry_after_ms},
+            }),
+            _ => Value::Null,
+        }
+    }
 }
 
 #[derive(Clone)]
-struct Admission {
+struct Admitted {
     id: String,
-    account: Value,
+    account: Choice,
     run: String,
+    /// The route the account was admitted for. An answer is reused only for this same
+    /// provider and model: another route's account may belong to another provider.
+    provider: String,
+    model: String,
     module: String,
     origin: Option<String>,
 }
@@ -39,6 +111,8 @@ struct AccountForCounters {
     hold: AtomicU64,
     no_router: AtomicU64,
     refused: AtomicU64,
+    /// Routing couldn't be reached, or its refusal named no code.
+    unavailable: AtomicU64,
     timeout: AtomicU64,
     malformed: AtomicU64,
 }
@@ -71,20 +145,21 @@ struct Counters {
 
 enum AccountForError {
     NoRouter,
+    Unavailable,
     Refused(Value),
 }
 
-/// What routing answered for one account request: the choice the auth plugin gets
-/// (null when there is none), and routing's refusal code when it refused.
+/// What routing answered for one account request, and routing's refusal code when it
+/// refused (a hold's `account_hold` included).
 pub(crate) struct Selection {
-    pub choice: Value,
+    pub admission: Admission,
     pub refused: Option<String>,
 }
 
 pub(crate) struct Relay {
     provider: Arc<dyn Provider>,
-    latest: Mutex<BTreeMap<String, Admission>>,
-    admissions: Mutex<BTreeMap<(String, String), Vec<Admission>>>,
+    latest: Mutex<BTreeMap<String, Admitted>>,
+    admissions: Mutex<BTreeMap<(String, String), Vec<Admitted>>>,
     reports: tokio::sync::mpsc::Sender<(String, Value)>,
     counters: Arc<Counters>,
     // Retain keys after run end so late replies cannot log the same run again.
@@ -164,6 +239,7 @@ impl Relay {
                 "hold": a.hold.load(Ordering::Relaxed),
                 "no_router": a.no_router.load(Ordering::Relaxed),
                 "refused": a.refused.load(Ordering::Relaxed),
+                "unavailable": a.unavailable.load(Ordering::Relaxed),
                 "timeout": a.timeout.load(Ordering::Relaxed),
                 "malformed": a.malformed.load(Ordering::Relaxed),
             },
@@ -197,17 +273,27 @@ impl Relay {
     ) -> Value {
         self.select(session, run, provider, model, hold_wait_max_s, None, now)
             .await
-            .choice
+            .admission
+            .choice()
     }
 
-    /// The account routing most recently chose for `run`, if it chose one.
-    pub(crate) fn run_choice(&self, session: &str, run: &str) -> Option<Value> {
+    /// The account routing last admitted for `run` on `provider` and `model`, while the
+    /// run lasts. An answer is reused only for the route it was given for.
+    pub(crate) fn run_choice(
+        &self,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+    ) -> Option<Choice> {
         self.admissions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&(session.to_owned(), run.to_owned()))
-            .and_then(|admissions| admissions.last())
-            .map(|admission| admission.account.clone())
+            .get(&(session.to_owned(), run.to_owned()))?
+            .iter()
+            .rev()
+            .find(|admitted| admitted.provider == provider && admitted.model == model)
+            .map(|admitted| admitted.account.clone())
     }
 
     /// Asks routing for the account of `run`, under the caller's routing decision when
@@ -237,11 +323,10 @@ impl Relay {
         };
         let id = uuid::Uuid::new_v4().to_string();
         let result = tokio::time::timeout(TIMEOUT, async {
-            let module = self
-                .provider
-                .discover()
-                .await
-                .ok_or(AccountForError::NoRouter)?;
+            let module = self.provider.discover().await.map_err(|why| match why {
+                Undiscovered::NoRouter => AccountForError::NoRouter,
+                Undiscovered::Unavailable => AccountForError::Unavailable,
+            })?;
             let mut params = json!({
                 "provider":provider,"model":model,"conversation_key":session,"admission_id":id
             });
@@ -266,56 +351,97 @@ impl Relay {
             Ok(Err(AccountForError::Refused(error))) => error["code"].as_str().map(str::to_owned),
             _ => None,
         };
-        let (outcome, counter, choice) = match result {
+        let (outcome, counter, admission) = match result {
             Ok(Ok((module, answer))) => {
                 let account = &answer["account"];
-                if !account["account_id"].is_string() || !account["credential_id"].is_string() {
-                    ("malformed", &counters.malformed, Value::Null)
-                } else {
-                    let choice = json!({"account_id":account["account_id"],"credential_id":account["credential_id"]});
-                    let admission = Admission {
-                        id,
-                        account: choice.clone(),
-                        run: run.into(),
-                        module,
-                        origin,
-                    };
-                    self.latest
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(session.into(), admission.clone());
-                    self.admissions
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .entry((session.into(), run.into()))
-                        .or_default()
-                        .push(admission);
-                    ("chosen", &counters.chosen, choice)
-                }
-            }
-            Ok(Err(AccountForError::Refused(error))) if error["code"] == "account_hold" => {
-                let choice = error["detail"]["until_ms"]
-                    .as_u64()
-                    .and_then(|until| {
+                match (
+                    account["account_id"].as_str(),
+                    account["credential_id"].as_str(),
+                ) {
+                    (Some(account_id), Some(credential_id)) => {
+                        let choice = Choice {
+                            account_id: account_id.to_owned(),
+                            credential_id: credential_id.to_owned(),
+                        };
+                        let admitted = Admitted {
+                            id,
+                            account: choice.clone(),
+                            run: run.into(),
+                            provider: provider.into(),
+                            model: model.into(),
+                            module,
+                            origin,
+                        };
                         self.latest
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .get(session)
-                            .map(|a| (until, a.account.clone()))
-                    })
-                    .map(|(until, mut choice)| {
-                        choice["hold"] = json!({"retry_after_ms":until.saturating_sub(now())});
-                        choice
-                    })
-                    .unwrap_or(Value::Null);
-                ("hold", &counters.hold, choice)
+                            .insert(session.into(), admitted.clone());
+                        self.admissions
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .entry((session.into(), run.into()))
+                            .or_default()
+                            .push(admitted);
+                        ("chosen", &counters.chosen, Admission::Chosen(choice))
+                    }
+                    _ => (
+                        "malformed",
+                        &counters.malformed,
+                        Admission::Unavailable("malformed"),
+                    ),
+                }
             }
-            Ok(Err(AccountForError::NoRouter)) => ("no_router", &counters.no_router, Value::Null),
-            Ok(Err(AccountForError::Refused(_))) => ("refused", &counters.refused, Value::Null),
-            Err(_) => ("timeout", &counters.timeout, Value::Null),
+            Ok(Err(AccountForError::Refused(error))) if error["code"] == "account_hold" => {
+                let admission = match error["detail"]["until_ms"].as_u64() {
+                    // A hold names no account: it is on the one routing admitted for this
+                    // same run and route, if there is one. An account admitted for a run
+                    // that has ended, or for another provider or model, is never offered.
+                    Some(until) => Admission::Hold {
+                        retry_after_ms: until.saturating_sub(now()),
+                        account: self.run_choice(session, run, provider, model),
+                    },
+                    // A hold that doesn't say until when can't be waited out.
+                    None => Admission::Unavailable("malformed"),
+                };
+                ("hold", &counters.hold, admission)
+            }
+            // Routing's own word that it chooses no accounts here, and the caller should use
+            // its own credential: the same as having no router.
+            Ok(Err(AccountForError::Refused(error)))
+                if error["code"] == "account_selection_disabled" =>
+            {
+                ("selection_disabled", &counters.refused, Admission::NoRouter)
+            }
+            Ok(Err(AccountForError::Refused(error))) => match error["code"].as_str() {
+                Some(code) => (
+                    "refused",
+                    &counters.refused,
+                    Admission::Refused(code.to_owned()),
+                ),
+                // No routing code: the call never reached routing, or its reply was
+                // unreadable.
+                None => (
+                    "unavailable",
+                    &counters.unavailable,
+                    Admission::Unavailable("unreachable"),
+                ),
+            },
+            Ok(Err(AccountForError::NoRouter)) => {
+                ("no_router", &counters.no_router, Admission::NoRouter)
+            }
+            Ok(Err(AccountForError::Unavailable)) => (
+                "unavailable",
+                &counters.unavailable,
+                Admission::Unavailable("unreachable"),
+            ),
+            Err(_) => (
+                "timeout",
+                &counters.timeout,
+                Admission::Unavailable("timeout"),
+            ),
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        if choice.is_null()
+        if admission.choice().is_null()
             && self
                 .no_choice_logged
                 .lock()
@@ -324,10 +450,10 @@ impl Relay {
         {
             tracing::info!(target: "routing", session_ref = session, run_id = run, outcome, "account selection returned no choice");
         }
-        Selection { choice, refused }
+        Selection { admission, refused }
     }
 
-    fn observe(&self, admission: &Admission, sequence: &str, kind: &str, mut fields: Value) {
+    fn observe(&self, admission: &Admitted, sequence: &str, kind: &str, mut fields: Value) {
         let counters = &self.counters.observations;
         counters.total.fetch_add(1, Ordering::Relaxed);
         fields["kind"] = json!(kind);
@@ -365,10 +491,10 @@ impl Relay {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
-        if report["account_id"] != admission.account["account_id"]
+        if report["account_id"] != admission.account.account_id.as_str()
             || (report
                 .get("credential_id")
-                .is_some_and(|c| !c.is_null() && *c != admission.account["credential_id"]))
+                .is_some_and(|c| !c.is_null() && *c != admission.account.credential_id.as_str()))
         {
             counters
                 .ignored_account_mismatch

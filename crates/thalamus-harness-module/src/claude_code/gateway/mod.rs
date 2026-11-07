@@ -30,6 +30,7 @@ pub use credential::Vault;
 pub use forward::Upstream;
 pub use stream::{ResponseOutcome, Usage};
 
+use crate::routing::Admission;
 use async_trait::async_trait;
 use bytes::Bytes;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
@@ -130,11 +131,22 @@ pub trait GatewaySessions: Send + Sync {
     /// module hosts no such session (its requests are then refused).
     fn session(&self, claude_session_id: &str) -> Option<HostedSession>;
 
-    /// One routing call for the session, in the relay shape the hosts' auth plugins use:
-    /// `{"op":"account_for","provider","model","hold_wait_max_s"}`, answered with the
-    /// account choice (`{"account_id","credential_id","hold"?}`) or `null`, and
-    /// `{"op":"report","sequence","report"}`, whose answer is ignored. The module answers
-    /// both as it answers the plugins, for the session's active run.
+    /// Routing's answer for one model request of the session on `provider` and `model`,
+    /// for the session's active run: the account routing chose, a hold to wait out before
+    /// asking again, a refusal, or why routing couldn't answer. Only `Admission::NoRouter`
+    /// and `Admission::NoRun` leave the account to the gateway.
+    /// `hold_wait_max_s` caps how long routing may hold the session on a blocked account.
+    async fn account_for(
+        &self,
+        session_ref: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: u64,
+    ) -> Admission;
+
+    /// One routing report for the session, in the relay shape the hosts' auth plugins
+    /// use: `{"op":"report","sequence","report"}`, whose answer is ignored. The module
+    /// takes it as it takes the plugins' reports, for the session's active run.
     async fn route_account(&self, session_ref: &str, request: Value) -> Value;
 
     /// The render plan for one main-thread request. Asked before the credential is

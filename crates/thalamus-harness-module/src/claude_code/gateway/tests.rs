@@ -88,8 +88,9 @@ fn model_view(original: &str) -> String {
 #[derive(Default)]
 struct Sessions {
     hosted: Mutex<HashMap<String, HostedSession>>,
-    /// What routing answers `account_for` with.
-    choice: Mutex<Value>,
+    /// What routing answers `account_for` with, in turn; the last one again once the
+    /// others are used.
+    admissions: Mutex<VecDeque<Admission>>,
     calls: Mutex<Vec<(String, Value)>>,
     outcomes: Mutex<Vec<(String, ResponseOutcome)>>,
 }
@@ -104,6 +105,17 @@ impl Sessions {
             .map(|(_, call)| call.clone())
             .collect()
     }
+
+    fn answer(&self, admissions: impl IntoIterator<Item = Admission>) {
+        *self.admissions.lock().unwrap() = admissions.into_iter().collect();
+    }
+}
+
+fn chosen(account_id: &str, credential_id: &str) -> Admission {
+    Admission::Chosen(crate::routing::Choice {
+        account_id: account_id.to_owned(),
+        credential_id: credential_id.to_owned(),
+    })
 }
 
 #[async_trait]
@@ -112,17 +124,32 @@ impl GatewaySessions for Sessions {
         self.hosted.lock().unwrap().get(claude_session_id).cloned()
     }
 
-    async fn route_account(&self, session_ref: &str, request: Value) -> Value {
-        let answer = if request["op"] == "account_for" {
-            self.choice.lock().unwrap().clone()
+    async fn account_for(
+        &self,
+        session_ref: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: u64,
+    ) -> Admission {
+        self.calls.lock().unwrap().push((
+            session_ref.to_owned(),
+            json!({"op": "account_for", "provider": provider, "model": model,
+                   "hold_wait_max_s": hold_wait_max_s}),
+        ));
+        let mut admissions = self.admissions.lock().unwrap();
+        if admissions.len() > 1 {
+            admissions.pop_front().unwrap()
         } else {
-            Value::Null
-        };
+            admissions.front().cloned().unwrap_or(Admission::NoRouter)
+        }
+    }
+
+    async fn route_account(&self, session_ref: &str, request: Value) -> Value {
         self.calls
             .lock()
             .unwrap()
             .push((session_ref.to_owned(), request));
-        answer
+        Value::Null
     }
 
     fn response_finished(&self, session_ref: &str, outcome: &ResponseOutcome) {
@@ -396,7 +423,7 @@ async fn rig() -> Rig {
             launch_secret: secret.clone(),
         },
     );
-    *sessions.choice.lock().unwrap() = json!({"account_id": "acct-1", "credential_id": ONE});
+    sessions.answer([chosen("acct-1", ONE)]);
     let vault = Arc::new(FakeVault::new());
     let gateway = Gateway::start(GatewayConfig {
         upstream: Upstream::plain_http(&provider.authority).unwrap(),
@@ -736,12 +763,14 @@ async fn a_request_without_its_sessions_launch_secret_is_refused() {
     assert!(rig.sessions.calls.lock().unwrap().is_empty());
 }
 
+/// Routing has no say when no router chooses accounts here or the session has no active
+/// run. Only then does the session keep one subscription of its own, never an API key.
 #[tokio::test]
-async fn without_a_routing_choice_the_session_keeps_one_subscription_and_never_an_api_key() {
+async fn without_a_router_or_a_run_the_session_keeps_one_subscription_and_never_an_api_key() {
     let rig = rig().await;
-    *rig.sessions.choice.lock().unwrap() = Value::Null;
     let main = &main_requests()[0];
-    for _ in 0..2 {
+    for admission in [Admission::NoRouter, Admission::NoRun] {
+        rig.sessions.answer([admission]);
         assert_eq!(rig.send_captured(main, |_| {}).await.status, StatusCode::OK);
     }
     for got in rig.provider.received.lock().unwrap().iter() {
@@ -751,8 +780,7 @@ async fn without_a_routing_choice_the_session_keeps_one_subscription_and_never_a
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(rig.sessions.calls("report").is_empty());
 
-    *rig.sessions.choice.lock().unwrap() =
-        json!({"account_id": "acct-paid", "credential_id": API_KEY});
+    rig.sessions.answer([chosen("acct-paid", API_KEY)]);
     let refused = rig.send_captured(main, |_| {}).await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST);
     assert_eq!(rig.received(), 2);
@@ -765,19 +793,181 @@ async fn without_a_routing_choice_the_session_keeps_one_subscription_and_never_a
         .any(|id| id == API_KEY));
 }
 
+/// A refusal is answered with routing's code and no retry; routing that couldn't answer
+/// is answered for Claude Code to retry later. Neither spends an account.
 #[tokio::test]
-async fn routing_holds_then_sends_with_the_account_it_chose() {
+async fn routing_refusals_and_outages_are_refused_without_an_account() {
     let rig = rig().await;
-    *rig.sessions.choice.lock().unwrap() =
-        json!({"account_id": "acct-2", "credential_id": TWO, "hold": {"retry_after_ms": 150}});
+    let main = &main_requests()[0];
+    for (admission, status, retry, says) in [
+        (
+            Admission::Refused("account_pool_exhausted".into()),
+            StatusCode::BAD_REQUEST,
+            false,
+            "account_pool_exhausted",
+        ),
+        (
+            Admission::Refused("account_selection_unavailable".into()),
+            StatusCode::SERVICE_UNAVAILABLE,
+            true,
+            "account_selection_unavailable",
+        ),
+        (
+            Admission::Unavailable("timeout"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            true,
+            "timeout",
+        ),
+    ] {
+        rig.sessions.answer([admission.clone()]);
+        let answer = rig.send_captured(main, |_| {}).await;
+        assert_eq!(answer.status, status, "{admission:?}");
+        assert_eq!(
+            answer.headers.get("x-should-retry").is_none(),
+            retry,
+            "{admission:?}"
+        );
+        let error: Value = serde_json::from_slice(&answer.body).unwrap();
+        assert!(
+            error["error"]["message"].as_str().unwrap().contains(says),
+            "{error}"
+        );
+    }
+    assert_eq!(rig.received(), 0);
+    assert!(rig.vault.reads.lock().unwrap().is_empty());
+}
+
+/// Routing holds the session on its account: the gateway waits the hold out, then asks
+/// again and sends on the account routing admits then, not on the one the hold named.
+#[tokio::test]
+async fn routing_holds_then_the_gateway_asks_again_and_sends_with_the_account_admitted() {
+    let rig = rig().await;
+    rig.sessions.answer([
+        Admission::Hold {
+            retry_after_ms: 150,
+            account: Some(crate::routing::Choice {
+                account_id: "acct-1".to_owned(),
+                credential_id: ONE.to_owned(),
+            }),
+        },
+        chosen("acct-2", TWO),
+    ]);
     let started = Instant::now();
     let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
     assert_eq!(answer.status, StatusCode::OK);
     assert!(started.elapsed() >= Duration::from_millis(150));
+    assert_eq!(rig.sessions.calls("account_for").len(), 2);
     assert_eq!(
         rig.provider.received.lock().unwrap()[0].headers["authorization"],
         "Bearer token-two"
     );
+}
+
+/// The module's side as the runner answers it, through the real routing relay: the
+/// session's one active run asks routing, whose answers the test sets.
+struct Relayed {
+    hosted: HostedSession,
+    relay: Arc<crate::routing::Relay>,
+}
+
+#[async_trait]
+impl GatewaySessions for Relayed {
+    fn session(&self, claude_session_id: &str) -> Option<HostedSession> {
+        (claude_session_id == SESSION).then(|| self.hosted.clone())
+    }
+
+    async fn account_for(
+        &self,
+        session_ref: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: u64,
+    ) -> Admission {
+        self.relay
+            .select(
+                session_ref,
+                "run",
+                provider,
+                model,
+                Some(hold_wait_max_s),
+                None,
+                || 100,
+            )
+            .await
+            .admission
+    }
+
+    async fn route_account(&self, _session_ref: &str, _request: Value) -> Value {
+        Value::Null
+    }
+}
+
+/// When routing refuses, can't answer, or holds a session it has admitted no account
+/// for, the request is refused: the gateway never spends a subscription routing didn't
+/// choose, which routing would never hear about.
+#[tokio::test]
+async fn a_routing_refusal_spends_no_account() {
+    let provider = provider().await;
+    let router = crate::routing::tests::Fake::new();
+    let secret = LaunchSecret::generate();
+    let vault = Arc::new(FakeVault::new());
+    let gateway = Gateway::start(GatewayConfig {
+        upstream: Upstream::plain_http(&provider.authority).unwrap(),
+        sessions: Arc::new(Relayed {
+            hosted: HostedSession {
+                session_ref: SESSION_REF.to_owned(),
+                launch_secret: secret.clone(),
+            },
+            relay: crate::routing::Relay::new(router.clone()),
+        }),
+        vault: Vault::new(vault.clone()),
+    })
+    .await
+    .unwrap();
+    let rig = Rig {
+        gateway,
+        provider,
+        sessions: Arc::default(),
+        vault,
+        secret,
+    };
+    for answer in [
+        Err(json!({"code": "account_pool_exhausted", "detail": {}})),
+        Err(json!({"code": "account_not_authorized"})),
+        Ok(json!({"account": {"account_id": "acct-1"}})),
+    ] {
+        *router.answer.lock().unwrap() = answer.clone();
+        let refused = rig.send_captured(&main_requests()[0], |_| {}).await;
+        assert_ne!(refused.status, StatusCode::OK, "{answer:?}");
+        assert_eq!(rig.received(), 0, "{answer:?}");
+    }
+    // A hold on a session routing has admitted no account for: the gateway waits and
+    // asks again, and never sends on an account of its own meanwhile.
+    let asked = || {
+        router
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, method, _)| method == "route.account_for")
+            .count()
+    };
+    let before = asked();
+    *router.answer.lock().unwrap() =
+        Err(json!({"code": "account_hold", "detail": {"until_ms": 150}}));
+    let main = &main_requests()[0];
+    let (held, ()) = tokio::join!(rig.send_captured(main, |_| {}), async {
+        eventually(|| (asked() > before).then_some(())).await;
+        *router.answer.lock().unwrap() = Err(json!({"code": "account_not_authorized"}));
+    });
+    assert_ne!(held.status, StatusCode::OK);
+    assert_eq!(rig.received(), 0);
+    assert_eq!(
+        asked(),
+        before + 2,
+        "the gateway asked routing again after the hold"
+    );
+    assert!(rig.vault.reads.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
