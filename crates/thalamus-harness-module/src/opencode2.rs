@@ -89,6 +89,8 @@ pub struct Running {
     host: Arc<Opencode2Host>,
     _listener: endpoint::Listener,
     _driver: Arc<driver::Driver>,
+    #[cfg(test)]
+    endpoint: Arc<endpoint::Endpoint>,
 }
 
 impl Running {
@@ -96,6 +98,30 @@ impl Running {
     #[cfg(test)]
     pub(crate) fn host(&self) -> &Arc<Opencode2Host> {
         &self.host
+    }
+
+    /// A plugin request to `path` for session `reference`, which OpenCode 2 calls
+    /// `session` and the host knows by `key`, through this start's endpoint, as the plugin
+    /// sends it once the endpoint knows the session.
+    #[cfg(test)]
+    pub(crate) async fn plugin_request(
+        &self,
+        key: &str,
+        reference: &str,
+        session: &str,
+        path: &str,
+        value: Value,
+    ) -> Result<Value, &'static str> {
+        self.endpoint
+            .test_request(key, reference, session, path, value)
+            .await
+    }
+
+    /// Stop serving the plugin, as a module that crashed does: the server and its plugin
+    /// run on, and reach no module.
+    #[cfg(test)]
+    pub(crate) fn stop_serving(&self) {
+        self._listener.stop();
     }
 
     /// Stop the shared server.
@@ -137,7 +163,7 @@ pub async fn start(
 ) -> Result<Running, crate::Error> {
     let endpoint = endpoint::Endpoint::new(runner.clone(), host.clone());
     let token = endpoint.token().to_owned();
-    let listener = endpoint::listen(endpoint).await?;
+    let listener = endpoint::listen(endpoint.clone()).await?;
     host.set_link(PluginLink {
         url: listener.url.clone(),
         token,
@@ -162,6 +188,8 @@ pub async fn start(
         host,
         _listener: listener,
         _driver: driver,
+        #[cfg(test)]
+        endpoint,
     })
 }
 

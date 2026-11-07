@@ -41,7 +41,7 @@ pub struct Endpoint {
     runner: Arc<Runner>,
     host: Arc<Opencode2Host>,
     transport: Arc<Transport>,
-    tools: crate::head_tools::HeadTools,
+    tools: Arc<crate::head_tools::HeadTools>,
     token: String,
     /// The run whose first model request each session last served, by session
     /// reference: a pending plan change is offered only on a run's first request.
@@ -102,8 +102,12 @@ impl Endpoint {
     pub fn new(runner: Arc<Runner>, host: Arc<Opencode2Host>) -> Arc<Self> {
         let transport = Arc::new(Transport::default());
         transport.set_ingest(runner.clone());
-        let tools =
-            crate::head_tools::HeadTools::new(runner.clone(), transport.clone(), host.ledger());
+        let tools = crate::head_tools::HeadTools::new(
+            runner.clone(),
+            transport.clone(),
+            host.ledger(),
+            Some(host.clone() as Arc<dyn crate::runner::host::Host>),
+        );
         Arc::new(Self {
             runner,
             host,
@@ -211,6 +215,19 @@ impl Endpoint {
             StatusCode::OK,
             result.unwrap_or_else(|reason| json!({"accepted": false, "reason": reason})),
         )
+    }
+
+    /// [`Endpoint::request`], for tests.
+    #[cfg(test)]
+    pub(crate) async fn test_request(
+        &self,
+        key: &str,
+        reference: &str,
+        session: &str,
+        path: &str,
+        value: Value,
+    ) -> Result<Value, &'static str> {
+        self.request(key, reference, session, path, value).await
     }
 
     async fn request(
@@ -396,8 +413,9 @@ impl Endpoint {
             }
             TOOLS_EXECUTE | TOOLS_WAIT | TOOLS_CANCEL => {
                 // A call the run's last allowed step asked for is never run: the run ends
-                // `max_steps` once the step is stored, with this call failed unrun.
-                if path == TOOLS_EXECUTE {
+                // `max_steps` once the step is stored, with this call failed unrun. A call
+                // already sent is answered from its record instead.
+                if path == TOOLS_EXECUTE && !self.tools.recorded(reference, &value) {
                     let last = self
                         .final_steps
                         .lock()
@@ -610,6 +628,13 @@ pub struct Listener {
 }
 impl Drop for Listener {
     fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+impl Listener {
+    /// Stop accepting the plugin's connections, as the end of the module's process does.
+    #[cfg(test)]
+    pub(crate) fn stop(&self) {
         self.task.abort();
     }
 }

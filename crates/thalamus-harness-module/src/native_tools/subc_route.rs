@@ -20,6 +20,12 @@ pub(super) async fn system_text_default_modules(connection: &Path) -> Result<Vec
     system_text_default_providers(&catalog(connection).await?)
 }
 
+pub(super) async fn execution_modes(
+    connection: &Path,
+) -> Result<Vec<(String, String, subc_protocol::manifest::ExecutionMode)>, Outcome> {
+    Ok(declared_execution_modes(&catalog(connection).await?))
+}
+
 async fn catalog(connection: &Path) -> Result<Value, Outcome> {
     timeout(Duration::from_millis(DISCOVERY_MS), async {
         let config = connection_file::read(connection).map_err(|_| Outcome::unavailable())?;
@@ -83,6 +89,35 @@ pub(super) fn system_text_default_providers(catalog: &Value) -> Result<Vec<Strin
         })
         .filter_map(|row| row["module_id"].as_str().map(str::to_owned))
         .collect())
+}
+
+/// Each tool's execution mode as its module's `tool_provider` role declares it in the
+/// catalog: `(module id, tool name, mode)`. A tool whose mode doesn't decode is left out,
+/// so it counts as mutating.
+pub(super) fn declared_execution_modes(
+    catalog: &Value,
+) -> Vec<(String, String, subc_protocol::manifest::ExecutionMode)> {
+    let mut modes = Vec::new();
+    for row in catalog["modules"].as_array().into_iter().flatten() {
+        let Some(module) = row["module_id"].as_str() else {
+            continue;
+        };
+        for role in row["roles"].as_array().into_iter().flatten() {
+            if role["role"] != "tool_provider" {
+                continue;
+            }
+            for tool in role["tools"].as_array().into_iter().flatten() {
+                let (Some(name), Ok(mode)) = (
+                    tool["name"].as_str(),
+                    serde_json::from_value(tool["execution_mode"].clone()),
+                ) else {
+                    continue;
+                };
+                modes.push((module.to_owned(), name.to_owned(), mode));
+            }
+        }
+    }
+    modes
 }
 
 pub(super) fn provider_modules(catalog: &Value) -> Result<Vec<String>, Outcome> {

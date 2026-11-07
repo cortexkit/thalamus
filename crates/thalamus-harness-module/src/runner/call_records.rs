@@ -1,0 +1,296 @@
+//! The runner's side of the durable records of the plan tool calls a host plugin runs in
+//! the module (`head_tools`, [`store::tool_call_records`]).
+use super::*;
+use store::entry_codec::{CallState as HostCallState, EntryCodec};
+use store::tool_call_records::ToolCallRecord;
+
+/// A finished host message was stored now: the calls whose results it holds no longer
+/// need their outcomes kept ([`store::Tx::tombstone_tool_calls`]). OpenCode 2 keeps a
+/// call's result in the assistant message's tool part, under the call's key; Pi keeps it
+/// in a `toolResult` entry of its own, which names only the model's call id.
+pub(super) fn results_stored(
+    tx: &store::Tx<'_>,
+    codec: &dyn EntryCodec,
+    message: &Value,
+    now: u64,
+) -> rusqlite::Result<()> {
+    let keys: Vec<String> = codec
+        .tool_calls(message)
+        .into_iter()
+        .filter(|call| matches!(call.state, HostCallState::Completed | HostCallState::Failed))
+        .filter_map(|call| call.call_key)
+        .collect();
+    let pi_result = call_identity::is_pi_entry(message)
+        && message["type"] == "message"
+        && message["message"]["role"] == "toolResult";
+    let call_ids: Vec<String> = pi_result
+        .then(|| message["message"]["toolCallId"].as_str())
+        .flatten()
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    tx.tombstone_tool_calls(&keys, &call_ids, now)
+}
+
+impl Runner {
+    /// The session's record of call `key`, if one was written.
+    pub(crate) fn tool_call_record(
+        &self,
+        session_ref: &str,
+        key: &str,
+    ) -> Result<Option<ToolCallRecord>, Error> {
+        self.store
+            .snapshot(session_ref, |tx| tx.tool_call_record(key))
+    }
+
+    /// Record a call about to be sent, unless its key is already recorded; answers
+    /// whether it was recorded here ([`store::Tx::record_tool_call`]).
+    pub(crate) fn record_tool_call(
+        &self,
+        session_ref: &str,
+        record: &ToolCallRecord,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.record_tool_call(record, crate::now().0)
+        })
+    }
+
+    /// The provider holds call `key` ([`store::Tx::tool_call_held`]).
+    pub(crate) fn tool_call_held(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.tool_call_held(key, incarnation, dispatches, crate::now().0)
+        })
+    }
+
+    /// Record call `key`'s outcome and take its stored late results, in one transaction
+    /// ([`store::Tx::settle_tool_call`]).
+    pub(crate) fn settle_tool_call(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.settle_tool_call(key, incarnation, dispatches, outcome, crate::now().0)
+        })
+    }
+
+    /// The provider answered call `key`'s withdrawal ([`store::Tx::record_withdrawal`]).
+    pub(crate) fn record_withdrawal(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        answer: &Value,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.record_withdrawal(key, incarnation, dispatches, answer, crate::now().0)
+        })
+    }
+
+    /// Call `key`'s result was lost ([`store::Tx::lose_tool_call`]).
+    pub(crate) fn lose_tool_call(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.lose_tool_call(key, incarnation, dispatches, crate::now().0)
+        })
+    }
+
+    /// Send call `key` again ([`store::Tx::resend_tool_call`]).
+    pub(crate) fn resend_tool_call(
+        &self,
+        session_ref: &str,
+        key: &str,
+        from: (&str, u64),
+        incarnation: &str,
+        deadline_at: u64,
+    ) -> Result<Option<String>, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.resend_tool_call(key, from, incarnation, deadline_at, crate::now().0)
+        })
+    }
+
+    /// Every recorded call still waiting for its outcome, with its session reference.
+    pub(crate) fn open_tool_calls(&self) -> Result<Vec<(String, ToolCallRecord)>, Error> {
+        self.store.open_tool_calls()
+    }
+
+    /// Drop the tombstones of calls whose results the host has held for long enough.
+    pub(crate) fn prune_tool_call_tombstones(&self) -> Result<usize, Error> {
+        self.store.prune_tool_call_tombstones(crate::now().0)
+    }
+
+    /// End the session as its owner would, for tests.
+    #[cfg(test)]
+    pub(crate) fn end_session_for_test(&self, session_ref: &str) {
+        self.store
+            .write(session_ref, |tx| {
+                let mut record = tx.session::<SessionRecord>()?.expect("a session");
+                record.ended_reason = Some("closed".into());
+                tx.put_session(&record, crate::now().0)
+            })
+            .unwrap();
+    }
+
+    /// Move call `key`'s answer deadline to `at`, as time passing would, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_tool_call_deadline_for_test(&self, session_ref: &str, key: &str, at: u64) {
+        self.store
+            .write(session_ref, |tx| tx.set_tool_call_deadline(key, at))
+            .unwrap();
+    }
+
+    /// The host stored `message` in the session's history, as the runner sees it when it
+    /// stores the host's messages, for tests.
+    #[cfg(test)]
+    pub(crate) fn results_stored_for_test(&self, session_ref: &str, message: &Value) {
+        self.store
+            .write(session_ref, |tx| {
+                let session = tx.session::<SessionRecord>()?.expect("a session");
+                let codec = store::entry_codec::for_session(&session)?;
+                results_stored(tx, codec, message, crate::now().0)
+            })
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(key: &str, call: &str) -> ToolCallRecord {
+        ToolCallRecord {
+            call_key: key.into(),
+            tool_call_id: call.into(),
+            incarnation: "run-1".into(),
+            provider: "aft".into(),
+            tool: "bash".into(),
+            schema_pin: "pin".into(),
+            args_digest: "digest".into(),
+            args: None,
+            execution_mode: None,
+            scope: "{}".into(),
+            deadline_at: 1,
+            state: store::tool_call_records::CallState::Dispatched,
+            outcome: None,
+            provider_key: key.into(),
+            dispatches: 1,
+            withdrawal: None,
+        }
+    }
+
+    /// A call's outcome is kept until the host's history holds the call's result: an
+    /// OpenCode 2 reply's finished tool part names the call by its key, a Pi
+    /// `toolResult` entry by the model's call id. The record then keeps only that the
+    /// call ran, for 30 days. A call still out is left alone.
+    #[test]
+    fn a_stored_result_turns_a_finished_calls_record_into_a_tombstone_for_30_days() {
+        use store::tool_call_records::{CallState, TOMBSTONE_KEPT_MS};
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let store = store::Store::open(db).unwrap();
+        let outcome = json!({"outcome": "completed", "result": "RAN"});
+        store
+            .write("s", |tx| {
+                for (key, call) in [
+                    ("msg_a/call_1", "call_1"),
+                    ("msg_a/call_3", "call_3"),
+                    ("e1/call_2", "call_2"),
+                ] {
+                    assert!(tx.record_tool_call(&record(key, call), 10)?);
+                }
+                assert!(tx.settle_tool_call("msg_a/call_1", "run-1", 1, &outcome, 20)?);
+                assert!(tx.settle_tool_call("e1/call_2", "run-1", 1, &outcome, 20)?);
+                Ok(())
+            })
+            .unwrap();
+        let state = |key: &str| {
+            store
+                .read("s", |tx| tx.tool_call_record(key))
+                .unwrap()
+                .map(|record| (record.state, record.outcome.is_some()))
+        };
+        let opencode2 = json!({"id": "msg_a", "time": {"completed": 5}, "content": [
+            {"type": "tool", "id": "call_1", "name": "bash", "state": {"status": "completed", "content": []}},
+            {"type": "tool", "id": "call_3", "name": "bash", "state": {"status": "completed", "content": []}}]});
+        let pi = json!({"type": "message", "id": "e2", "parentId": "e1",
+            "timestamp": "2026-11-06T00:00:00.000Z",
+            "message": {"role": "toolResult", "toolCallId": "call_2", "content": []}});
+        let now = 1_000;
+        store
+            .write("s", |tx| {
+                results_stored(
+                    tx,
+                    store::entry_codec::for_harness(crate::opencode2::HARNESS)?,
+                    &opencode2,
+                    now,
+                )?;
+                results_stored(tx, store::entry_codec::for_harness("pi")?, &pi, now)
+            })
+            .unwrap();
+        assert_eq!(state("msg_a/call_1"), Some((CallState::Tombstone, false)));
+        assert_eq!(state("e1/call_2"), Some((CallState::Tombstone, false)));
+        assert_eq!(
+            state("msg_a/call_3"),
+            Some((CallState::Dispatched, false)),
+            "a call still out"
+        );
+        // Kept for 30 days, then gone.
+        store
+            .prune_tool_call_tombstones(now + TOMBSTONE_KEPT_MS)
+            .unwrap();
+        assert_eq!(state("msg_a/call_1"), Some((CallState::Tombstone, false)));
+        store
+            .prune_tool_call_tombstones(now + TOMBSTONE_KEPT_MS + 1)
+            .unwrap();
+        assert_eq!(state("msg_a/call_1"), None);
+        assert_eq!(state("e1/call_2"), None);
+        assert_eq!(state("msg_a/call_3"), Some((CallState::Dispatched, false)));
+    }
+
+    /// A late result stored for a call whose record still waits for it is kept however
+    /// old it gets (the module may be away for longer than the hour others are kept), and
+    /// it goes in the same write that records it as the call's outcome.
+    #[test]
+    fn a_late_result_of_an_open_call_is_kept_until_the_call_takes_it() {
+        use thalamus_harness::ledger::LATE_RESULT_KEPT_MS;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let store = store::Store::open(db).unwrap();
+        let mut ledger = ledger.lock().unwrap();
+        ledger.keep_late_results_while(store::tool_call_records::LATE_KEPT_WHILE);
+        store
+            .write("s", |tx| tx.record_tool_call(&record("m/open", "open"), 0))
+            .unwrap();
+        let entry = |key: &str| (format!("event-{key}"), key.to_owned(), "{}".to_owned());
+        ledger
+            .store_late_page("aft", &[entry("m/open"), entry("m/other")], "1", 0)
+            .unwrap();
+        ledger
+            .store_late_page("aft", &[], "2", LATE_RESULT_KEPT_MS + 1)
+            .unwrap();
+        assert_eq!(ledger.late_entries("aft", "m/open").unwrap().len(), 1);
+        assert!(ledger.late_entries("aft", "m/other").unwrap().is_empty());
+        let outcome = json!({"outcome": "completed", "result": "LATE"});
+        store
+            .write("s", |tx| {
+                tx.settle_tool_call("m/open", "run-1", 1, &outcome, 5)
+            })
+            .unwrap();
+        assert!(ledger.late_entries("aft", "m/open").unwrap().is_empty());
+    }
+}

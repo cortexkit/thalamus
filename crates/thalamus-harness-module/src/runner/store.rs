@@ -41,6 +41,7 @@ pub(crate) mod records;
 pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>);
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
+pub(crate) mod tool_call_records;
 pub(crate) mod transcript;
 pub(crate) mod truncate;
 pub(crate) mod unread_rows;
@@ -921,6 +922,7 @@ impl Store {
         display_rules::enable(&store)?;
         media_backfill::enable(&store)?;
         session_parts::enable(&store)?;
+        tool_call_records::enable(&store)?;
         let opened = Self {
             db: store,
             content,

@@ -10,7 +10,7 @@ use std::sync::Arc;
 /// The module's tool lane for the Claude Code sessions one server serves.
 pub struct ModuleLane {
     runner: Arc<Runner>,
-    tools: HeadTools,
+    tools: Arc<HeadTools>,
 }
 
 impl ModuleLane {
@@ -20,7 +20,9 @@ impl ModuleLane {
         let transport = Arc::new(crate::bridge::shim_v4::Transport::default());
         transport.set_ingest(runner.clone());
         Arc::new(Self {
-            tools: HeadTools::new(runner.clone(), transport, ledger),
+            // Claude Code names its calls only by their call ids, so they are tracked in memory
+            // rather than written to durable call records.
+            tools: HeadTools::new(runner.clone(), transport, ledger, None),
             runner,
         })
     }

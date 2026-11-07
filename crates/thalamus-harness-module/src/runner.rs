@@ -17,6 +17,7 @@ pub(crate) mod compaction;
 // Test-only crash points for the conformance kit; see the module's doc.
 mod admission;
 pub(crate) mod call_identity;
+mod call_records;
 #[cfg(feature = "runner-crash-hooks")]
 pub(crate) mod crash_hook;
 mod delivery;
@@ -1570,6 +1571,12 @@ impl Runner {
     ) -> Result<Arc<Self>, Error> {
         let wake = Arc::new(tokio::sync::Notify::new());
         let store = Store::open(store)?.with_high_water(high_water);
+        // A late result of a call whose record still waits for it is kept however old it
+        // gets, since the record takes it only once the module runs again.
+        ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keep_late_results_while(store::tool_call_records::LATE_KEPT_WHILE);
         // Incomplete transfers do not survive a runner lifetime. Keep their ids
         // as gone so a sender cannot mistake discarded bytes for a resumable upload.
         store.lose_open_uploads()?;

@@ -77,6 +77,8 @@ pub struct FakeProvider {
     /// While set, requests and route opens are answered but not kept in `requests` and
     /// `opened`, so a long measurement's memory counts the runner, not this log.
     pub unrecorded: std::sync::atomic::AtomicBool,
+    /// The execution modes the daemon's catalog declares, as `(module, tool, mode)`.
+    pub execution_modes: Mutex<Vec<(String, String, subc_protocol::manifest::ExecutionMode)>>,
 }
 
 impl FakeProvider {
@@ -330,6 +332,11 @@ impl Provider for ProviderHandle {
             .iter()
             .cloned()
             .collect())
+    }
+    async fn execution_modes(
+        &self,
+    ) -> Result<Vec<(String, String, subc_protocol::manifest::ExecutionMode)>, Outcome> {
+        Ok(self.0.execution_modes.lock().unwrap().clone())
     }
     async fn open(
         &self,

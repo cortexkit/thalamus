@@ -57,6 +57,19 @@ pub const LATE_RESULTS_MIGRATIONS: &[Migration] = &[Migration {
 /// aren't tied to a session, so this also bounds how long a late result outlives an
 /// erased session.
 pub const LATE_RESULT_KEPT_MS: u64 = 60 * 60 * 1000;
+
+/// Drop `provider`'s stored late-results entries for `call_key` in the caller's
+/// transaction, so a caller that records what it took from them commits both at once.
+pub fn forget_late_in(
+    connection: &Connection,
+    provider: &str,
+    call_key: &str,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "DELETE FROM harness_late_result WHERE provider = ?1 AND call_key = ?2",
+        params![provider, call_key],
+    )
+}
 pub const MIGRATION_VERSION: u32 = 5;
 pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
@@ -376,6 +389,9 @@ pub struct Ledger {
     default_hold_limit: HoldLimit,
     listener: Option<ReceiptListener>,
     high_water: Option<Arc<thalamus_high_water::HighWater>>,
+    /// A condition on a `harness_late_result` row under which it is kept past
+    /// [`LATE_RESULT_KEPT_MS`] ([`Ledger::keep_late_results_while`]).
+    late_kept_while: Option<&'static str>,
 }
 impl Ledger {
     /// Identify the shared store for the dispatcher's per-reference lock domain.
@@ -393,6 +409,7 @@ impl Ledger {
             default_hold_limit: self.default_hold_limit,
             listener: None,
             high_water: self.high_water.clone(),
+            late_kept_while: self.late_kept_while,
         }
     }
     /// Attach to the caller's store and record migration versions in `cortexkit_schema_version`,
@@ -418,7 +435,17 @@ impl Ledger {
             default_hold_limit,
             listener: None,
             high_water: None,
+            late_kept_while: None,
         })
+    }
+
+    /// Keep every stored late result for which the SQL `condition` holds past
+    /// [`LATE_RESULT_KEPT_MS`], however old it is. The condition is evaluated on the
+    /// `harness_late_result` row being pruned, and may name the tables of the store's
+    /// other owners: the runner keeps the late results of the calls it still waits on,
+    /// whose waiters may be away for longer than an hour (the module was stopped).
+    pub fn keep_late_results_while(&mut self, condition: &'static str) {
+        self.late_kept_while = Some(condition);
     }
 
     /// Install the module's checked reservations before a sweep or adapter can write.
@@ -682,7 +709,8 @@ impl Ledger {
     /// transaction, so the page can then be acknowledged: every entry is kept until the
     /// call or command it belongs to reads it. `entries` are `(event_id, call_key, entry
     /// JSON)`; an entry already stored is kept as it was. Entries stored longer than
-    /// [`LATE_RESULT_KEPT_MS`] before `now_ms` are dropped.
+    /// [`LATE_RESULT_KEPT_MS`] before `now_ms` are dropped, except the ones
+    /// [`Ledger::keep_late_results_while`] keeps.
     pub fn store_late_page(
         &mut self,
         provider: &str,
@@ -702,8 +730,16 @@ impl Ledger {
                  ON CONFLICT(provider) DO UPDATE SET cursor = excluded.cursor",
                 params![provider, cursor],
             )?;
+            let prune = match self.late_kept_while {
+                Some(kept) => format!(
+                    "DELETE FROM harness_late_result WHERE provider = ?1 AND stored_at < ?2 \
+                     AND NOT ({kept})"
+                ),
+                None => "DELETE FROM harness_late_result WHERE provider = ?1 AND stored_at < ?2"
+                    .to_owned(),
+            };
             tx.execute(
-                "DELETE FROM harness_late_result WHERE provider = ?1 AND stored_at < ?2",
+                &prune,
                 params![provider, now_ms.saturating_sub(LATE_RESULT_KEPT_MS) as i64],
             )?;
             Ok(())
@@ -727,10 +763,7 @@ impl Ledger {
     /// taken what it needs.
     pub fn forget_late(&mut self, provider: &str, call_key: &str) -> Result<()> {
         self.fenced(|tx| {
-            tx.execute(
-                "DELETE FROM harness_late_result WHERE provider = ?1 AND call_key = ?2",
-                params![provider, call_key],
-            )?;
+            forget_late_in(tx, provider, call_key)?;
             Ok(())
         })
     }
