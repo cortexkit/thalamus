@@ -155,6 +155,15 @@ impl Session {
         }
         self.wake.notify_one();
     }
+
+    /// Have the follower's next timed pass read the file again, without waking it now.
+    /// A pass that couldn't finish uses this: waking the follower from within its own
+    /// pass would start the next pass at once, so a store that stays busy, or a request
+    /// not yet whole in the file, would be retried in a tight loop instead of at the
+    /// follower's pace.
+    fn retry_later(&self) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).dirty = true;
+    }
 }
 
 pub struct ClaudeCodeHost {
@@ -441,9 +450,8 @@ impl ClaudeCodeHost {
             Ok(grew) => grew,
             Err(error) => return self.hold_up(&runner, session, &error.to_string()),
         };
-        if !grew && !dirty {
-            return;
-        }
+        // Checked on every pass, file grown or not: a journal entry that never comes is
+        // noticed by time alone.
         let late = journal.unjournalled(JOURNAL_WAIT);
         if !late.is_empty() {
             return self.hold_up(
@@ -452,20 +460,23 @@ impl ClaudeCodeHost {
                 &format!("model requests {late:?} have no journal entry"),
             );
         }
+        if !grew && !dirty {
+            return;
+        }
         let entries = match journal.entries(!busy) {
             Ok(entries) => entries,
             Err(JournalError::Unresolved(detail)) if busy => {
                 // A request whose messages aren't all in the file yet: Claude Code writes
                 // them around the request, so the next pass reads it.
                 tracing::debug!(target: "claude_code", session = %session.reference, %detail, "a request isn't complete in the file yet");
-                session.mark(|_| {});
+                session.retry_later();
                 return;
             }
             Err(error) => return self.hold_up(&runner, session, &error.to_string()),
         };
         if let Err(error) = self.land(&journal, session) {
             tracing::warn!(target: "claude_code", session = %session.reference, %error, "a landing couldn't be recorded; the next pass tries again");
-            session.mark(|_| {});
+            session.retry_later();
         }
         let stored = match runner.stored_mids(&session.reference) {
             Ok(stored) => stored,
@@ -501,14 +512,14 @@ impl ClaudeCodeHost {
                 .await
             {
                 tracing::warn!(target: "claude_code", session = %session.reference, %error, "the rewritten history wasn't taken in; the next pass tries again");
-                session.mark(|_| {});
+                session.retry_later();
                 return;
             }
         }
         if !fresh.is_empty() {
             if let Err(error) = self.hand_over(&runner, session, &fresh, bodies).await {
                 tracing::warn!(target: "claude_code", session = %session.reference, %error, "new messages weren't taken in; the next pass tries again");
-                session.mark(|_| {});
+                session.retry_later();
                 return;
             }
         }
@@ -742,10 +753,23 @@ async fn wait_for_exit(
     });
 }
 
+/// For tests: how many passes each session's follower has made, by session id.
+#[cfg(test)]
+static FOLLOW_PASSES: Mutex<std::collections::BTreeMap<uuid::Uuid, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
 /// Read `session`'s file whenever something may have changed it, and at a steady pace,
 /// until the session is detached.
 async fn follow(host: Weak<ClaudeCodeHost>, session: Arc<Session>) {
     while !session.closed.load(Ordering::SeqCst) {
+        #[cfg(test)]
+        {
+            *FOLLOW_PASSES
+                .lock()
+                .unwrap()
+                .entry(session.id)
+                .or_default() += 1;
+        }
         let fast = {
             let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
             state.busy
@@ -764,10 +788,8 @@ async fn follow(host: Weak<ClaudeCodeHost>, session: Arc<Session>) {
         let Some(host) = host.upgrade() else {
             return;
         };
-        if fast {
-            // The journal may have grown without an event saying so.
-            session.mark(|_| {});
-        }
+        // A timed pass needs no mark: `sync` reads what the file grew by, and does the
+        // whole pass only when it grew or something marked the session.
         host.sync(&session).await;
     }
 }
