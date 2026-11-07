@@ -495,7 +495,16 @@ async fn every_session_keyed_table_is_classified() {
         unclassified.is_empty(),
         "tables keyed by a session that move-sessions doesn't classify: {unclassified:?}"
     );
-    // Every table keyed by `session_ref` has its rows moved, or a refusal or reason.
+    // Every table the list names is one a store has: a misspelled name would leave the
+    // real table unclassified.
+    let unknown: Vec<&str> = TABLES
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !tables.contains_key(*name))
+        .collect();
+    assert!(unknown.is_empty(), "classified tables no store has: {unknown:?}");
+    // A table keyed by `session_ref` holds only sessions' rows: they are moved, or the
+    // command refuses a session that has any. None is left behind unread.
     for (table, columns) in &tables {
         if columns.iter().any(|column| column == "session_ref") {
             assert!(
@@ -506,9 +515,10 @@ async fn every_session_keyed_table_is_classified() {
                             | Treatment::SessionRecord
                             | Treatment::EventBodies
                             | Treatment::ByTrigger
+                            | Treatment::Refused(_)
                     )
                 ),
-                "{table} is keyed by session_ref but its rows aren't moved"
+                "{table} is keyed by session_ref but its rows are neither moved nor refused"
             );
         }
     }

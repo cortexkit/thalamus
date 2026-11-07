@@ -23,9 +23,12 @@ const WATCH_DEADLINE_MS = 27_000;
 // token for an open, the session's own token after it.
 export type Credentials = { origin: string; token: string };
 
+// The module tells every head it starts where its discovery file is. Without that, the
+// file is where the module keeps it in its default data folder,
+// `<data home>/cortexkit/thalamus-harness/pi-heads.json`.
 export function discoveryPath(env: NodeJS.ProcessEnv = process.env) {
   return env.THALAMUS_HEAD_DISCOVERY_FILE
-    ?? join(env.XDG_RUNTIME_DIR ?? join(homedir(), ".local", "share", "cortexkit"), "thalamus-pi-heads.json");
+    ?? join(env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "cortexkit", "thalamus-harness", "pi-heads.json");
 }
 
 // Windows mode bits do not describe access. Require a protected discretionary

@@ -271,6 +271,22 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("harness_agent_payload", NotMoved("agent-data moves, by cut")),
         ("harness_agent_probe", NotMoved("agent-data moves, by cut")),
         (
+            "harness_runner_media_backfill",
+            Refused("an OpenCode 2 media repair, which only OpenCode 2 sessions have"),
+        ),
+        (
+            "harness_runner_media_backfill_candidate",
+            Refused("an OpenCode 2 media repair, which only OpenCode 2 sessions have"),
+        ),
+        (
+            "harness_runner_media_backfill_staged",
+            Refused("an OpenCode 2 media repair, which only OpenCode 2 sessions have"),
+        ),
+        (
+            "harness_runner_media_backfill_totals",
+            NotMoved("the OpenCode 2 media repair's totals over every session"),
+        ),
+        (
             "high_water_affected",
             Refused("a restore repair the old runner hasn't finished for the session"),
         ),

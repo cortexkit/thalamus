@@ -493,7 +493,7 @@ async fn a_note_lands_once_and_every_later_request_lists_every_note_in_order() {
             delivered.r#ref.as_deref(),
             delivered.call_key.as_deref()
         ),
-        ("step", Some("toolu_1"), Some("e1/toolu_1"))
+        ("step", Some("toolu_1"), Some("s1/e1/toolu_1"))
     );
     assert!(
         landed.prompt.is_none(),
@@ -627,7 +627,7 @@ async fn a_skip_report_ends_a_note_and_leaves_its_record_as_it_was() {
     );
     // The send's receipt still names how and where it went out.
     let receipt = rig.send("note-1").delivered.unwrap();
-    assert_eq!(receipt.call_key.as_deref(), Some("e1/toolu_1"));
+    assert_eq!(receipt.call_key.as_deref(), Some("s1/e1/toolu_1"));
 }
 
 /// The auth plugin reports a model once, and again only when its answer changes, so the
@@ -697,7 +697,7 @@ async fn a_note_is_a_notice_on_the_result_entry_of_its_call() {
     };
     assert_eq!(
         entry("e2")["notices"],
-        json!([{"part": 0, "call_key": "e1/toolu_1", "send_id": "note-1", "sender": "notifier",
+        json!([{"part": 0, "call_key": "s1/e1/toolu_1", "send_id": "note-1", "sender": "notifier",
             "text": "First note.", "delivered_as": "turn_system"}])
     );
     assert!(entry("e1").get("notices").is_none());
