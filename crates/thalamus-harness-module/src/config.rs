@@ -151,9 +151,77 @@ impl HostedHeadsConfig {
     }
 }
 
+/// The `vault_relay` section of thalamus-harness's configuration file: whether the auth
+/// plugins in the hosts this module starts reach the vault through the module
+/// ([`crate::vault_relay`]). A missing file, a missing section and `{}` all leave it off.
+/// It may only be turned on together with auth plugin releases that read the relay: a
+/// plugin that doesn't is cut off from the vault while it is on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultRelayConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl VaultRelayConfig {
+    /// Read the section from the module's configuration file: the file
+    /// `THALAMUS_HARNESS_CONFIG` names, or `config.json` in the data folder `root`, as
+    /// the other sections are read. Other sections are not read here.
+    pub fn read(root: &Path) -> Result<Self, crate::Error> {
+        let path = std::env::var_os("THALAMUS_HARNESS_CONFIG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("config.json"));
+        Self::read_file(&path)
+    }
+
+    fn read_file(path: &Path) -> Result<Self, crate::Error> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default())
+            }
+            Err(error) => return Err(format!("module config {}: {error}", path.display()).into()),
+        };
+        let file: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("module config {}: {error}", path.display()))?;
+        match file.get("vault_relay") {
+            None | Some(serde_json::Value::Null) => Ok(Self::default()),
+            Some(section) => Ok(serde_json::from_value(section.clone()).map_err(|error| {
+                format!("module config {}: vault_relay: {error}", path.display())
+            })?),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_vault_relay_is_off_unless_the_configuration_turns_it_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let read = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            VaultRelayConfig::read_file(&path).map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            VaultRelayConfig::read_file(&dir.path().join("absent.json")).unwrap(),
+            VaultRelayConfig { enabled: false }
+        );
+        assert_eq!(read("{}").unwrap(), VaultRelayConfig { enabled: false });
+        assert_eq!(
+            read(r#"{"opencode2": {}, "vault_relay": {}}"#).unwrap(),
+            VaultRelayConfig { enabled: false }
+        );
+        assert_eq!(
+            read(r#"{"vault_relay": {"enabled": true}}"#).unwrap(),
+            VaultRelayConfig { enabled: true }
+        );
+        let refused = read(r#"{"vault_relay": {"enabled": true, "socket": "/tmp/x"}}"#)
+            .unwrap_err();
+        assert!(refused.contains("socket"), "{refused}");
+    }
 
     fn read(text: &str) -> Result<PiHeadsConfig, String> {
         let dir = tempfile::tempdir().unwrap();

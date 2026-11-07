@@ -552,8 +552,9 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
     let discovery = crate::pi_head::open::discovery_path()?;
     let listener = crate::pi_head::open::listen(endpoint, discovery.clone()).await?;
     // Heads listed with `pi-head add` start once the endpoint they attach to listens,
-    // and stop before it goes away.
-    let hosted = crate::pi_hosted::start(root.clone(), discovery, config.hosted_heads, pi_host);
+    // and stop before it goes away. thalamus-pi holds no vault grant, so it runs no vault
+    // relay; its heads keep the vault settings `hosted_heads.env` names.
+    let hosted = crate::pi_hosted::start(root.clone(), discovery, config.hosted_heads, pi_host, None);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
     let mut writer_task = tokio::spawn(async move {
@@ -619,7 +620,7 @@ async fn run_inner(
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, runner, events, opencode2, claude_code) = match boot {
+    let (ledger, runner, events, opencode2, claude_code, _vault_relay) = match boot {
         Ok((store, ledger, root)) => {
             let high_water = ledger
                 .lock()
@@ -660,17 +661,26 @@ async fn run_inner(
                 nonce.as_ref(),
             )?;
             observe(events.clone());
+            // The vault relay, when the configuration turns it on: the hosts' auth plugins
+            // then reach the vault only through it. It lives until this start ends.
+            let vault_relay = crate::vault_relay::open_configured(&root, || {
+                Arc::new(crate::vault_relay::Live::new(connection_file_path.clone(), nonce.as_ref()))
+            })?;
+            if let (Some(relay), Some(host)) = (&vault_relay, &opencode2) {
+                host.set_vault_relay(relay.launch());
+            }
             (
                 Some(ledger),
                 Some(runner),
                 Some(events),
                 opencode2,
                 claude_code,
+                vault_relay,
             )
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
-            (None, None, None, None, None)
+            (None, None, None, None, None, None)
         }
     };
     let opencode2 = match (&runner, opencode2) {

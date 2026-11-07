@@ -347,6 +347,7 @@ impl Rig {
             poll: Duration::from_millis(200),
             host,
             attach_within: ATTACH_WITHIN,
+            vault_relay: None,
         }
     }
 

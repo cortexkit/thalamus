@@ -1,0 +1,899 @@
+//! The relay's channel and what it answers.
+//!
+//! The channel is a Unix domain socket, `vault-relay/relay.sock` in the module's data
+//! folder: the folder is made owner-only (0700) and the socket 0600, so only this user
+//! can connect. On Windows it is a named pipe that refuses remote clients; a pipe's
+//! default security grants write access only to its creator, administrators and the
+//! system, and read access alone can't say the token. Never loopback TCP.
+//!
+//! Each start makes a new token, which a connection must name first, compared in
+//! constant time; a connection naming another is closed without an answer. The token
+//! and the socket's address reach a host only through its launch environment.
+//!
+//! The protocol is one JSON object per line. A connection opens with
+//! `{"token", "plugin"}`, the plugin's id ([`super::share::Plugin`]), and is answered
+//! `{"ready": true}`. Then, each with an `id` the plugin picks:
+//!
+//! - `{"id", "op", "params"}`: `op` is `credential.list_scoped`,
+//!   `credential.get_scoped`, `credential.status`, `credential.report_auth_failure`,
+//!   `usage.report_scoped` or `usage.get`. The answer is `{"id", "reply"}`, the reply
+//!   body exactly as the vault or insula wrote it (a listing or a usage read keeps only
+//!   the plugin's share), or `{"id", "error": {"code"}}` when there was none: the vault
+//!   answered on its error lane with that code, or couldn't be reached (`unavailable`).
+//! - `{"id", "op": "auth.watch_scoped" | "usage.watch"}` starts the plugin's watch:
+//!   `{"id", "notice"}` per notice, as the service sent it, then `{"id", "end"}` naming
+//!   how the shared watch ended ([`super::fanout::Ending`]). `{"id", "stop": true}` stops
+//!   it.
+//!
+//! A request names only fields the relay reads; it never forwards an enrollment token or
+//! anything else the plugin sends. Each request is answered as soon as the vault answers,
+//! on its own task, so no request waits behind another.
+
+use super::fanout::{Ending, Event, Fanout, Subscription};
+use super::share::{Plugin, Row};
+use super::vault::{Failure, Service, Vault};
+use super::Launch;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+/// How long a new connection has to name its token and plugin.
+const HELLO_WITHIN: Duration = Duration::from_secs(5);
+/// The longest line a plugin may send. A usage reading is at most 15,360 bytes.
+const MAX_LINE: usize = 256 * 1024;
+/// How long a listing decides shares before it is read again.
+const LISTING_FRESH_FOR: Duration = Duration::from_secs(60);
+
+/// The listing request: the route principal's, with no parameters.
+pub(crate) const LIST_REQUEST: &[u8] = br#"{"method":"credential.list_scoped","params":{}}"#;
+/// Claustrum's uniform refusal of a credential the caller may not read, byte for byte as
+/// `credential.list_scoped`, `credential.get_scoped`, `usage.report_scoped` and
+/// `auth.watch_scoped` answer it (claustrum `crates/credentials-module/tests/fixtures/
+/// enrollment_wire_contract.json`, and `docs/wire-contract-v1.md` §5a). A plugin asking
+/// about a credential outside its share, or a client of an unknown plugin, gets exactly
+/// this, so the relay can't be used to find out what the vault holds.
+pub const NOT_FOUND: &str = r#"{"result":{"error":{"class":"permanent","code":"not_found"}}}"#;
+/// The same refusal as `credential.report_auth_failure` answers it: not accepted, with
+/// the error beside it (claustrum `read_surface.rs`, `report_auth_failure`).
+pub const REPORT_NOT_FOUND: &str =
+    r#"{"result":{"accepted":false,"error":{"class":"permanent","code":"not_found"}}}"#;
+/// What `credential.status` answers for a credential id it doesn't resolve for the
+/// caller: an ordinary status, with no id or version (the fixture's unresolved case).
+pub const STATUS_NOT_FOUND: &str =
+    r#"{"result":{"last_error_code":"not_found","lease_held":true,"ready":false}}"#;
+
+/// What every connection shares: the vault, the listing that decides shares, and the
+/// two watches.
+pub(crate) struct Shared {
+    vault: Arc<dyn Vault>,
+    listing: Mutex<Option<Arc<Listing>>>,
+    /// The newest `view` a vault watch notice named: a listing with another view is
+    /// out of date.
+    newest_view: Arc<Mutex<Option<String>>>,
+    listing_read: tokio::sync::Mutex<()>,
+    auth: Arc<Fanout>,
+    usage: Arc<Fanout>,
+}
+
+/// One listing of the module's whole reach, as the shares are decided from it.
+pub(crate) struct Listing {
+    at: Instant,
+    view: Option<String>,
+    /// `None` when the vault refused the listing.
+    rows: Option<Vec<Row>>,
+}
+
+impl Listing {
+    fn rows_of(&self, plugin: Plugin) -> impl Iterator<Item = &Row> {
+        self.rows
+            .iter()
+            .flatten()
+            .filter(move |row| plugin.shares(row))
+    }
+
+    fn holds(&self, plugin: Plugin, credential_id: &str) -> bool {
+        self.rows_of(plugin).any(|row| row.id == credential_id)
+    }
+
+    /// The credential ids and account ids in `plugin`'s share.
+    fn share(&self, plugin: Plugin) -> (HashSet<String>, HashSet<String>) {
+        let mut ids = HashSet::new();
+        let mut accounts = HashSet::new();
+        for row in self.rows_of(plugin) {
+            ids.insert(row.id.clone());
+            if let Some(account) = row.account_id.as_ref().filter(|a| !a.is_empty()) {
+                accounts.insert(account.clone());
+            }
+        }
+        (ids, accounts)
+    }
+}
+
+impl Shared {
+    pub(crate) fn new(vault: Arc<dyn Vault>) -> Arc<Self> {
+        let newest_view: Arc<Mutex<Option<String>>> = Arc::default();
+        let seen = newest_view.clone();
+        let auth = Fanout::new(
+            Service::Claustrum,
+            vault.clone(),
+            Box::new(move |body| {
+                let view = serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|notice| notice["view"].as_str().map(str::to_owned));
+                if view.is_some() {
+                    *seen.lock().unwrap_or_else(|p| p.into_inner()) = view;
+                }
+            }),
+        );
+        let usage = Fanout::new(Service::Insula, vault.clone(), Box::new(|_| {}));
+        Arc::new(Self {
+            vault,
+            listing: Mutex::new(None),
+            newest_view,
+            listing_read: tokio::sync::Mutex::new(()),
+            auth,
+            usage,
+        })
+    }
+
+    fn close(&self) {
+        self.auth.close();
+        self.usage.close();
+    }
+
+    fn cached(&self) -> Option<Arc<Listing>> {
+        self.listing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn fresh(&self, listing: &Listing) -> bool {
+        let newest = self.newest_view.lock().unwrap_or_else(|p| p.into_inner());
+        listing.at.elapsed() < LISTING_FRESH_FOR
+            && newest.as_ref().is_none_or(|view| listing.view.as_ref() == Some(view))
+    }
+
+    /// Keep the listing in `body` (a `credential.list_scoped` reply) for share decisions.
+    fn remember(&self, body: &[u8]) -> Arc<Listing> {
+        let value: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        let rows = value["result"]["credentials"].as_array().map(|rows| {
+            rows.iter()
+                .filter_map(|row| serde_json::from_value::<Row>(row.clone()).ok())
+                .collect()
+        });
+        let listing = Arc::new(Listing {
+            at: Instant::now(),
+            view: value["result"]["view"].as_str().map(str::to_owned),
+            rows,
+        });
+        *self.listing.lock().unwrap_or_else(|p| p.into_inner()) = Some(listing.clone());
+        listing
+    }
+
+    /// A listing read now, or by a read that started after this call did.
+    async fn read_listing(&self) -> Result<Arc<Listing>, Failure> {
+        let asked = Instant::now();
+        let _reading = self.listing_read.lock().await;
+        if let Some(listing) = self.cached().filter(|listing| listing.at >= asked) {
+            return Ok(listing);
+        }
+        let body = self.vault.call(Service::Claustrum, LIST_REQUEST.to_vec()).await?;
+        Ok(self.remember(&body))
+    }
+
+    /// A listing fresh enough to decide shares by.
+    async fn current_listing(&self) -> Result<Arc<Listing>, Failure> {
+        match self.cached() {
+            Some(listing) if self.fresh(&listing) => Ok(listing),
+            _ => self.read_listing().await,
+        }
+    }
+
+    /// Whether `credential_id` is in `plugin`'s share. A credential the kept listing
+    /// shares is answered at once; one it doesn't is decided by a new listing, so a
+    /// credential added since is found.
+    async fn holds(self: &Arc<Self>, plugin: Plugin, credential_id: &str) -> Result<bool, Failure> {
+        if let Some(listing) = self.cached() {
+            if listing.holds(plugin, credential_id) {
+                if !self.fresh(&listing) {
+                    let shared = self.clone();
+                    tokio::spawn(async move {
+                        let _ = shared.read_listing().await;
+                    });
+                }
+                return Ok(true);
+            }
+        }
+        Ok(self.read_listing().await?.holds(plugin, credential_id))
+    }
+}
+
+/// A request line.
+#[derive(Deserialize)]
+struct Request {
+    id: u64,
+    #[serde(default)]
+    op: Option<String>,
+    #[serde(default)]
+    params: Option<Box<RawValue>>,
+    #[serde(default)]
+    stop: bool,
+}
+
+/// The fields a credential request may name, as Claustrum's scoped requests name them.
+/// Values pass on as written.
+#[derive(Deserialize, Default)]
+struct Params {
+    #[serde(default)]
+    credential_id: Option<serde_json::Value>,
+    #[serde(default)]
+    min_ttl_ms: Option<Box<RawValue>>,
+    #[serde(default)]
+    provider_status: Option<Box<RawValue>>,
+    #[serde(default)]
+    record_version: Option<Box<RawValue>>,
+    #[serde(default)]
+    reporter_source: Option<Box<RawValue>>,
+    #[serde(default)]
+    reading: Option<Box<RawValue>>,
+}
+
+/// What one request is answered with.
+enum Answer {
+    Reply(Vec<u8>),
+    Error(String),
+}
+
+fn line(id: u64, answer: Answer) -> String {
+    match answer {
+        Answer::Reply(body) => match std::str::from_utf8(&body)
+            .ok()
+            .and_then(|text| serde_json::from_str::<&RawValue>(text).ok())
+        {
+            Some(raw) => format!(r#"{{"id":{id},"reply":{}}}"#, raw.get()),
+            None => line(id, Answer::Error("invalid_response".into())),
+        },
+        Answer::Error(code) => {
+            serde_json::json!({"id": id, "error": {"code": code}}).to_string()
+        }
+    }
+}
+
+fn from_failure(failure: Failure) -> Answer {
+    match failure {
+        Failure::Refused(code) => Answer::Error(code),
+        Failure::Unreachable => Answer::Error("unavailable".into()),
+    }
+}
+
+fn json_string(text: &str) -> String {
+    serde_json::Value::String(text.to_owned()).to_string()
+}
+
+/// A request body for Claustrum or insula: `method` and the parameters, as written.
+fn request(method: &str, params: &[(&str, Option<&str>)]) -> Vec<u8> {
+    let fields: Vec<String> = params
+        .iter()
+        .filter_map(|(name, value)| value.map(|value| format!("{}:{value}", json_string(name))))
+        .collect();
+    format!(
+        r#"{{"method":{},"params":{{{}}}}}"#,
+        json_string(method),
+        fields.join(",")
+    )
+    .into_bytes()
+}
+
+/// A parameter's value as the plugin wrote it.
+fn raw(value: &Option<Box<RawValue>>) -> Option<&str> {
+    value.as_deref().map(RawValue::get)
+}
+
+/// The scoped credential operations, which name one credential.
+#[derive(Clone, Copy)]
+enum Scoped {
+    Get,
+    Status,
+    Report,
+    Usage,
+}
+
+impl Scoped {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Get => "credential.get_scoped",
+            Self::Status => "credential.status",
+            Self::Report => "credential.report_auth_failure",
+            Self::Usage => "usage.report_scoped",
+        }
+    }
+
+    /// What the vault answers a caller asking about a credential it may not read.
+    fn not_found(self) -> &'static str {
+        match self {
+            Self::Get | Self::Usage => NOT_FOUND,
+            Self::Status => STATUS_NOT_FOUND,
+            Self::Report => REPORT_NOT_FOUND,
+        }
+    }
+}
+
+async fn answer(shared: &Arc<Shared>, plugin: Option<Plugin>, op: &str, params: Params) -> Answer {
+    let scoped = match op {
+        "credential.list_scoped" => return list(shared, plugin).await,
+        "usage.get" => return usage(shared, plugin).await,
+        "credential.get_scoped" => Scoped::Get,
+        "credential.status" => Scoped::Status,
+        "credential.report_auth_failure" => Scoped::Report,
+        "usage.report_scoped" => Scoped::Usage,
+        _ => return Answer::Error("unknown_method".into()),
+    };
+    let Some(serde_json::Value::String(credential_id)) = &params.credential_id else {
+        return Answer::Error("invalid_params".into());
+    };
+    let Some(plugin) = plugin else {
+        return Answer::Reply(scoped.not_found().as_bytes().to_vec());
+    };
+    match shared.holds(plugin, credential_id).await {
+        Ok(true) => {}
+        Ok(false) => return Answer::Reply(scoped.not_found().as_bytes().to_vec()),
+        Err(failure) => return from_failure(failure),
+    }
+    let id = json_string(credential_id);
+    let (service, body) = match scoped {
+        // The plugin's own `min_ttl_ms`, unchanged: the vault refreshes on read to meet
+        // it. The module never refreshes anything itself.
+        Scoped::Get => (
+            Service::Claustrum,
+            request(
+                scoped.method(),
+                &[
+                    ("credential_id", Some(&id)),
+                    ("min_ttl_ms", raw(&params.min_ttl_ms)),
+                ],
+            ),
+        ),
+        Scoped::Status => (
+            Service::Claustrum,
+            request(scoped.method(), &[("credential_id", Some(&id))]),
+        ),
+        Scoped::Report => {
+            // The vault records the module as the reporter, so this says which plugin
+            // reported, for which credential and record version. Never any material.
+            tracing::info!(target: "vault_relay", plugin = plugin.id(), credential = %credential_id,
+                record_version = raw(&params.record_version).unwrap_or("-"),
+                provider_status = raw(&params.provider_status).unwrap_or("-"),
+                "an auth plugin reported a credential the provider refused");
+            (
+                Service::Claustrum,
+                request(
+                    scoped.method(),
+                    &[
+                        ("credential_id", Some(&id)),
+                        ("provider_status", raw(&params.provider_status)),
+                        ("record_version", raw(&params.record_version)),
+                        ("reporter_source", raw(&params.reporter_source)),
+                    ],
+                ),
+            )
+        }
+        // Only a credential in the plugin's share: the vault vouches for the reading as
+        // the module's, and insula trusts that whoever sent it may read the credential.
+        Scoped::Usage => (
+            Service::Claustrum,
+            request(
+                scoped.method(),
+                &[("credential_id", Some(&id)), ("reading", raw(&params.reading))],
+            ),
+        ),
+    };
+    match shared.vault.call(service, body).await {
+        Ok(reply) => Answer::Reply(reply),
+        Err(failure) => from_failure(failure),
+    }
+}
+
+/// The plugin's share of a listing: the vault's reply with only the plugin's rows, every
+/// row and every other field as the vault wrote them.
+async fn list(shared: &Arc<Shared>, plugin: Option<Plugin>) -> Answer {
+    let Some(plugin) = plugin else {
+        return Answer::Reply(NOT_FOUND.as_bytes().to_vec());
+    };
+    let body = match shared.vault.call(Service::Claustrum, LIST_REQUEST.to_vec()).await {
+        Ok(body) => body,
+        Err(failure) => return from_failure(failure),
+    };
+    shared.remember(&body);
+    match share_of_listing(&body, plugin) {
+        Some(share) => Answer::Reply(share),
+        // A refusal lists nothing, and goes to the plugin as the vault wrote it.
+        None if super::fanout::refusal(&body) => Answer::Reply(body),
+        // A listing the relay can't read could hold other plugins' rows.
+        None => Answer::Error("invalid_response".into()),
+    }
+}
+
+/// `body` with only `plugin`'s rows, or `None` when it lists no rows (a refusal, or a
+/// reply the plugin's client refuses as it is).
+pub(crate) fn share_of_listing(body: &[u8], plugin: Plugin) -> Option<Vec<u8>> {
+    let mut reply: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body).ok()?;
+    let mut result: BTreeMap<String, Box<RawValue>> =
+        serde_json::from_str(reply.get("result")?.get()).ok()?;
+    let rows: Vec<Box<RawValue>> = serde_json::from_str(result.get("credentials")?.get()).ok()?;
+    let kept: Vec<Box<RawValue>> = rows
+        .into_iter()
+        .filter(|row| {
+            serde_json::from_str::<Row>(row.get()).is_ok_and(|row| plugin.shares(&row))
+        })
+        .collect();
+    result.insert(
+        "credentials".into(),
+        serde_json::value::to_raw_value(&kept).ok()?,
+    );
+    reply.insert("result".into(), serde_json::value::to_raw_value(&result).ok()?);
+    serde_json::to_vec(&reply).ok()
+}
+
+/// insula's usage read, keeping each entry whose account (vault account id) or
+/// `credentialRef` (vault credential id) is in the plugin's share. Never by email.
+async fn usage(shared: &Arc<Shared>, plugin: Option<Plugin>) -> Answer {
+    let Some(plugin) = plugin else {
+        return Answer::Error("not_found".into());
+    };
+    let listing = match shared.current_listing().await {
+        Ok(listing) => listing,
+        Err(failure) => return from_failure(failure),
+    };
+    let body = match shared
+        .vault
+        .call(Service::Insula, br#"{"method":"usage.get","params":{}}"#.to_vec())
+        .await
+    {
+        Ok(body) => body,
+        Err(failure) => return from_failure(failure),
+    };
+    let (ids, accounts) = listing.share(plugin);
+    match share_of_usage(&body, &ids, &accounts) {
+        Some(share) => Answer::Reply(share),
+        // A read the relay can't sort could hold other plugins' accounts.
+        None => Answer::Error("invalid_response".into()),
+    }
+}
+
+/// `body` (a `usage.get` reply, `{"result": [entries], ...}`) with only the entries
+/// naming a credential in `ids` or an account in `accounts`, or `None` when it lists no
+/// entries.
+pub(crate) fn share_of_usage(
+    body: &[u8],
+    ids: &HashSet<String>,
+    accounts: &HashSet<String>,
+) -> Option<Vec<u8>> {
+    #[derive(Deserialize)]
+    struct Names {
+        #[serde(default)]
+        account: Option<serde_json::Value>,
+        #[serde(default, rename = "credentialRef")]
+        credential: Option<serde_json::Value>,
+    }
+    let mut reply: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body).ok()?;
+    let entries: Vec<Box<RawValue>> = serde_json::from_str(reply.get("result")?.get()).ok()?;
+    let kept: Vec<Box<RawValue>> = entries
+        .into_iter()
+        .filter(|entry| {
+            serde_json::from_str::<Names>(entry.get()).is_ok_and(|names| {
+                let named = |value: &Option<serde_json::Value>, set: &HashSet<String>| {
+                    value
+                        .as_ref()
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|name| set.contains(name.trim()))
+                };
+                named(&names.account, accounts) || named(&names.credential, ids)
+            })
+        })
+        .collect();
+    reply.insert("result".into(), serde_json::value::to_raw_value(&kept).ok()?);
+    serde_json::to_vec(&reply).ok()
+}
+
+/// Whether an insula notice may go to `plugin`: one naming no account (the first notice
+/// of a watch names none), or one naming an account in its share by the kept listing.
+fn usage_notice_for(shared: &Shared, plugin: Plugin, body: &[u8]) -> bool {
+    let account = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|notice| notice["account"].as_str().map(str::to_owned));
+    let Some(account) = account else {
+        return true;
+    };
+    shared
+        .cached()
+        .is_some_and(|listing| listing.share(plugin).1.contains(account.trim()))
+}
+
+fn ending_line(id: u64, ending: &Ending) -> String {
+    let end = match ending {
+        Ending::TransportLost => serde_json::json!({"kind": "transport_lost"}),
+        Ending::Ended => serde_json::json!({"kind": "ended"}),
+        Ending::NotAccepting => serde_json::json!({"kind": "not_accepting"}),
+        Ending::Refused(code) if code == "unknown_method" => {
+            serde_json::json!({"kind": "unsupported", "code": code})
+        }
+        Ending::Refused(code) => serde_json::json!({"kind": "refused", "code": code}),
+        Ending::RefusedReply(body) => {
+            let reply = std::str::from_utf8(body)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .unwrap_or_default();
+            serde_json::json!({"kind": "refused", "reply": reply})
+        }
+    };
+    serde_json::json!({"id": id, "end": end}).to_string()
+}
+
+/// Forward one plugin's watch to its connection until the watch ends.
+async fn forward(
+    shared: Arc<Shared>,
+    plugin: Plugin,
+    service: Service,
+    id: u64,
+    mut subscription: Subscription,
+    out: mpsc::Sender<String>,
+) {
+    loop {
+        let event = subscription.events.recv().await;
+        let line = match event {
+            Some(Event::Notice(body)) => {
+                if service == Service::Insula && !usage_notice_for(&shared, plugin, &body) {
+                    continue;
+                }
+                match std::str::from_utf8(&body)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<&RawValue>(text).ok())
+                {
+                    Some(raw) => format!(r#"{{"id":{id},"notice":{}}}"#, raw.get()),
+                    None => continue,
+                }
+            }
+            Some(Event::End(ending)) => {
+                let _ = out.send(ending_line(id, &ending)).await;
+                return;
+            }
+            // Dropped for falling behind.
+            None => {
+                let _ = out.send(ending_line(id, &Ending::TransportLost)).await;
+                return;
+            }
+        };
+        if out.send(line).await.is_err() {
+            return;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Hello {
+    token: String,
+    plugin: String,
+}
+
+/// Equal in time that doesn't depend on where the two first differ.
+fn same_token(given: &[u8], expected: &[u8]) -> bool {
+    if given.len() != expected.len() {
+        return false;
+    }
+    given
+        .iter()
+        .zip(expected)
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+
+/// Read one line of at most [`MAX_LINE`] bytes; `None` at end of stream, on a read
+/// error or on a longer line.
+async fn read_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Option<String> {
+    let mut bytes = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.ok()?;
+        if available.is_empty() {
+            return None;
+        }
+        match available.iter().position(|b| *b == b'\n') {
+            Some(at) => {
+                bytes.extend_from_slice(&available[..at]);
+                reader.consume(at + 1);
+                break;
+            }
+            None => {
+                let taken = available.len();
+                bytes.extend_from_slice(available);
+                reader.consume(taken);
+            }
+        }
+        if bytes.len() > MAX_LINE {
+            return None;
+        }
+    }
+    if bytes.len() > MAX_LINE {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Serve one connection until the plugin closes it or the relay stops.
+pub(crate) async fn serve<S>(stream: S, shared: Arc<Shared>, token: Arc<str>)
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let (read, mut write) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read);
+    let hello = match tokio::time::timeout(HELLO_WITHIN, read_line(&mut reader)).await {
+        Ok(Some(line)) => serde_json::from_str::<Hello>(&line).ok(),
+        _ => None,
+    };
+    let Some(hello) = hello.filter(|hello| same_token(hello.token.as_bytes(), token.as_bytes()))
+    else {
+        return;
+    };
+    let plugin = Plugin::from_id(&hello.plugin);
+    if plugin.is_none() {
+        tracing::warn!(target: "vault_relay", plugin = %hello.plugin.escape_debug(),
+            "a host asked for a vault client for a plugin the relay doesn't know; it answers not_found");
+    }
+    let (out, mut lines) = mpsc::channel::<String>(256);
+    let writer = tokio::spawn(async move {
+        while let Some(mut line) = lines.recv().await {
+            line.push('\n');
+            if write.write_all(line.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    });
+    if out.send(r#"{"ready":true}"#.to_owned()).await.is_err() {
+        return;
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut watches: HashMap<u64, tokio::task::AbortHandle> = HashMap::new();
+    while let Some(text) = read_line(&mut reader).await {
+        let Ok(request) = serde_json::from_str::<Request>(&text) else {
+            continue;
+        };
+        let id = request.id;
+        if request.stop {
+            if let Some(watch) = watches.remove(&id) {
+                watch.abort();
+            }
+            continue;
+        }
+        let op = request.op.unwrap_or_default();
+        let service = match op.as_str() {
+            "auth.watch_scoped" => Some(Service::Claustrum),
+            "usage.watch" => Some(Service::Insula),
+            _ => None,
+        };
+        if let Some(service) = service {
+            let Some(plugin) = plugin else {
+                let ending = match service {
+                    Service::Claustrum => Ending::RefusedReply(NOT_FOUND.as_bytes().to_vec()),
+                    Service::Insula => Ending::Refused("not_found".into()),
+                };
+                let _ = out.send(ending_line(id, &ending)).await;
+                continue;
+            };
+            let subscription = match service {
+                Service::Claustrum => shared.auth.subscribe(),
+                Service::Insula => shared.usage.subscribe(),
+            };
+            let handle = tasks.spawn(forward(
+                shared.clone(),
+                plugin,
+                service,
+                id,
+                subscription,
+                out.clone(),
+            ));
+            if let Some(previous) = watches.insert(id, handle) {
+                previous.abort();
+            }
+            continue;
+        }
+        let params: Params = request
+            .params
+            .as_deref()
+            .and_then(|params| serde_json::from_str(params.get()).ok())
+            .unwrap_or_default();
+        let (shared, out) = (shared.clone(), out.clone());
+        tasks.spawn(async move {
+            let answer = answer(&shared, plugin, &op, params).await;
+            let _ = out.send(line(id, answer)).await;
+        });
+        // Finished tasks are collected as the connection goes on.
+        while tasks.try_join_next().is_some() {}
+    }
+    tasks.abort_all();
+    drop(out);
+    let _ = writer.await;
+}
+
+/// A running relay: its listener, and every connection it serves. Dropping it closes
+/// the socket and every connection, and ends every watch: plugins see the relay lost.
+pub struct Relay {
+    launch: Launch,
+    shared: Arc<Shared>,
+    accept: tokio::task::JoinHandle<()>,
+    #[cfg(unix)]
+    socket: std::path::PathBuf,
+}
+
+/// A new token: 32 bytes from the operating system's generator, as 64 hex characters.
+fn new_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl Relay {
+    /// Open the relay's channel for this start, in the data folder `data`, answering
+    /// from `vault`.
+    pub fn start(data: &Path, vault: Arc<dyn Vault>) -> Result<Self, crate::Error> {
+        let shared = Shared::new(vault);
+        let token: Arc<str> = new_token().into();
+        #[cfg(unix)]
+        {
+            let (listener, socket) = bind(data)?;
+            let accept = tokio::spawn(accept_unix(listener, shared.clone(), token.clone()));
+            Ok(Self {
+                launch: Launch {
+                    address: socket.to_string_lossy().into_owned(),
+                    token: token.to_string(),
+                },
+                shared,
+                accept,
+                socket,
+            })
+        }
+        #[cfg(windows)]
+        {
+            let _ = data;
+            let name = format!(r"\\.\pipe\thalamus-harness-vault-relay-{}", &new_token()[..32]);
+            let first = tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&name)?;
+            let accept = tokio::spawn(accept_pipe(
+                first,
+                name.clone(),
+                shared.clone(),
+                token.clone(),
+            ));
+            Ok(Self {
+                launch: Launch {
+                    address: name,
+                    token: token.to_string(),
+                },
+                shared,
+                accept,
+            })
+        }
+    }
+
+    /// What a host's launch environment carries to reach this relay.
+    pub fn launch(&self) -> Launch {
+        self.launch.clone()
+    }
+
+    /// Stop serving: the socket closes, and every plugin sees its connection lost.
+    pub fn shutdown(self) {
+        drop(self);
+    }
+
+    /// The shared state, for tests.
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.accept.abort();
+        self.shared.close();
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Shared {
+    pub(crate) fn watching(&self, service: Service) -> usize {
+        match service {
+            Service::Claustrum => self.auth.watching(),
+            Service::Insula => self.usage.watching(),
+        }
+    }
+}
+
+/// The relay's folder in `data`, owner-only, and its socket in it, owner-only. A socket
+/// an earlier start left behind is replaced.
+#[cfg(unix)]
+fn bind(data: &Path) -> std::io::Result<(tokio::net::UnixListener, std::path::PathBuf)> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let folder = data.join("vault-relay");
+    match std::fs::symlink_metadata(&folder) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(std::io::Error::other(format!(
+                "{} isn't a folder",
+                folder.display()
+            )))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new().mode(0o700).create(&folder)?;
+        }
+        Err(error) => return Err(error),
+    }
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))?;
+    let socket = folder.join("relay.sock");
+    match std::fs::remove_file(&socket) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let listener = tokio::net::UnixListener::bind(&socket)?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    Ok((listener, socket))
+}
+
+#[cfg(unix)]
+async fn accept_unix(listener: tokio::net::UnixListener, shared: Arc<Shared>, token: Arc<str>) {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                connections.spawn(serve(stream, shared.clone(), token.clone()));
+            }
+            Err(error) => {
+                tracing::warn!(target: "vault_relay", %error, "the vault relay could not take a connection");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        while connections.try_join_next().is_some() {}
+    }
+}
+
+#[cfg(windows)]
+async fn accept_pipe(
+    mut server: tokio::net::windows::named_pipe::NamedPipeServer,
+    name: String,
+    shared: Arc<Shared>,
+    token: Arc<str>,
+) {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        if let Err(error) = server.connect().await {
+            tracing::warn!(target: "vault_relay", %error, "the vault relay could not take a connection");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        let next = match ServerOptions::new().reject_remote_clients(true).create(&name) {
+            Ok(next) => next,
+            Err(error) => {
+                tracing::error!(target: "vault_relay", %error, "the vault relay could not open its next pipe instance; it stops taking connections");
+                connections.spawn(serve(server, shared.clone(), token.clone()));
+                while connections.join_next().await.is_some() {}
+                return;
+            }
+        };
+        let connected = std::mem::replace(&mut server, next);
+        connections.spawn(serve(connected, shared.clone(), token.clone()));
+        while connections.try_join_next().is_some() {}
+    }
+}

@@ -51,6 +51,9 @@ pub(crate) struct Settings {
     pub host: Arc<PiHeadHost>,
     /// [`ATTACH_WITHIN`], shorter in tests.
     pub attach_within: Duration,
+    /// Where each head's auth plugins reach the vault relay, when the module runs one:
+    /// the head's launch then carries the relay instead of any vault connection setting.
+    pub vault_relay: Option<crate::vault_relay::Launch>,
 }
 
 /// The running supervisor; [`Hosted::shutdown`] stops every head it started.
@@ -102,12 +105,14 @@ pub(crate) fn commit_of(revision: &str, state: &str) -> Option<String> {
 /// Start the heads listed in `data`'s hosted-head folder, and keep them running until
 /// [`Hosted::shutdown`]. Only the thalamus-pi module runs hosted heads; without a
 /// `hosted_heads` section in its configuration none starts, which is logged once. Each
-/// head's extension attaches to `host`, which controls the head's Pi once it has.
+/// head's extension attaches to `host`, which controls the head's Pi once it has. With
+/// `vault_relay`, each head's plugins reach the vault through that relay.
 pub fn start(
     data: PathBuf,
     discovery: PathBuf,
     config: Option<HostedHeadsConfig>,
     host: Arc<PiHeadHost>,
+    vault_relay: Option<crate::vault_relay::Launch>,
 ) -> Hosted {
     if crate::config::ModuleMode::running() != crate::config::ModuleMode::PiHeads {
         tracing::warn!(target: "pi_hosted", "hosted Pi heads run only in the thalamus-pi module; none is started");
@@ -138,6 +143,7 @@ pub fn start(
         poll: POLL,
         host,
         attach_within: ATTACH_WITHIN,
+        vault_relay,
     })
 }
 
@@ -273,11 +279,9 @@ pub(crate) fn launch_for(
         ),
     ];
     env.extend(
-        settings
-            .hosted
-            .env
-            .iter()
-            .map(|(name, value)| (name.clone(), OsString::from(value))),
+        crate::vault_relay::host_environment(&settings.hosted.env, settings.vault_relay.as_ref())
+            .into_iter()
+            .map(|(name, value)| (name, OsString::from(value))),
     );
     Ok(HeadLaunch {
         executable: settings.hosted.pi.clone(),
