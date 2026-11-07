@@ -182,6 +182,28 @@ impl Client {
             .map(|reply| reply["data"].clone()))
     }
 
+    /// One stored message's JSON text exactly as the server wrote it (the reply's `data`),
+    /// or `None` when it holds none by that id. Decoding into a `Value` would sort every
+    /// object's keys, so a caller that passes the message on byte for byte reads it here.
+    pub async fn message_text(
+        &self,
+        session: &str,
+        mid: &str,
+    ) -> Result<Option<String>, RunnerError> {
+        #[derive(serde::Deserialize)]
+        struct Reply<'a> {
+            #[serde(borrow)]
+            data: &'a serde_json::value::RawValue,
+        }
+        let path = format!("/api/session/{}/message/{}", segment(session), segment(mid));
+        let Some(bytes) = self.http.raw_json(&path, BUDGET).await? else {
+            return Ok(None);
+        };
+        let reply: Reply<'_> =
+            serde_json::from_slice(&bytes).map_err(|_| RunnerError::InvalidResponse)?;
+        Ok(Some(reply.data.get().to_owned()))
+    }
+
     /// One page of the session's messages as the server decodes them, in `order` (`asc`
     /// or `desc`) or continuing from `cursor`, with the cursors for the next page.
     pub async fn messages(

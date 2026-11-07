@@ -286,6 +286,44 @@ impl Rig {
             .cloned()
             .unwrap_or_default()
     }
+
+    /// Every request the stand-in model received, each as its messages' JSON texts with
+    /// every object's keys in the order the request carried them. [`Self::captures`]
+    /// decodes the requests, which sorts every object's keys, so it can't show a change in
+    /// their order.
+    fn captured_messages(&self) -> Vec<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct Captured {
+            captures: Vec<Capture>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Capture {
+            body: Body,
+        }
+        #[derive(serde::Deserialize)]
+        struct Body {
+            #[serde(default)]
+            messages: Vec<Box<serde_json::value::RawValue>>,
+        }
+        let body = std::process::Command::new("curl")
+            .args(["-s", &format!("http://127.0.0.1:{}/", self.port)])
+            .output()
+            .unwrap()
+            .stdout;
+        serde_json::from_slice::<Captured>(&body)
+            .unwrap()
+            .captures
+            .into_iter()
+            .map(|capture| {
+                capture
+                    .body
+                    .messages
+                    .iter()
+                    .map(|message| message.get().to_owned())
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 fn model() -> Value {
@@ -4632,7 +4670,8 @@ async fn real_opencode2_a_photo_below_a_marker_survives_a_server_restart() {
 /// T3), and the next notice reports it. From then on OpenCode builds requests only from
 /// the marker on, and the plugin rebuilds the kept messages below it from their stored
 /// rows: the next request starts with exactly the messages the last one before the
-/// marker had, tool calls and results included, a failed call's too.
+/// marker had, byte for byte, tool calls and results included, a failed call's too. The
+/// request after that asks the server nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_messages() {
@@ -4775,32 +4814,21 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
         .await;
     assert_eq!(status["state"], "completed", "{status}");
     let requests = rig.captures();
-    let last_with = |marker: &str| -> Vec<Value> {
-        requests
-            .iter()
-            .rfind(|request| request["body"]["messages"].to_string().contains(marker))
-            .unwrap_or_else(|| panic!("no request carried {marker}"))["body"]["messages"]
-            .as_array()
-            .unwrap()
-            .clone()
-    };
-    let before = requests
+    // The same requests with each message as the JSON text the request carried: decoding
+    // sorts every object's keys, which would hide a change in their order.
+    let texts = rig.captured_messages();
+    let carries =
+        |request: &Value, text: &str| request["body"]["messages"].to_string().contains(text);
+    let before_at = requests
         .iter()
-        .filter(|request| {
-            request["body"]["messages"]
-                .to_string()
-                .contains("Fourth turn.")
-        })
-        .find(|request| {
-            !request["body"]["messages"]
-                .to_string()
-                .contains("Fifth turn.")
-        })
-        .expect("the fourth turn's request")["body"]["messages"]
-        .as_array()
-        .unwrap()
-        .clone();
-    let after = last_with("Fifth turn.");
+        .position(|request| carries(request, "Fourth turn.") && !carries(request, "Fifth turn."))
+        .expect("the fourth turn's request");
+    let after_at = requests
+        .iter()
+        .rposition(|request| carries(request, "Fifth turn."))
+        .expect("the fifth turn's request");
+    let messages_of = |at: usize| requests[at]["body"]["messages"].as_array().unwrap().clone();
+    let (before, after) = (messages_of(before_at), messages_of(after_at));
     assert!(
         before
             .iter()
@@ -4817,38 +4845,77 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
         after.len() > before.len(),
         "the request after the marker is shorter: {after:?}"
     );
-    // A tool result whose text is a JSON object (a failed call's `{error, content}`) can
-    // come back with its keys in another order: the module hands the plugin rows it has
-    // parsed, which keeps no key order. The request carries the same values, so that one
-    // difference is let through here; every other message must match byte for byte.
-    let same_values = |after: &Value, before: &Value| {
-        let parsed = |message: &Value| {
-            (message["role"] == "tool")
-                .then(|| serde_json::from_str::<Value>(message["content"].as_str()?).ok())
-                .flatten()
-        };
-        let mut after = after.clone();
-        let mut before = before.clone();
-        match (parsed(&after), parsed(&before)) {
-            (Some(a), Some(b)) if a.is_object() && a == b => {
-                after["content"] = Value::Null;
-                before["content"] = Value::Null;
-                after == before
-            }
-            _ => false,
-        }
-    };
+    // This build applied the view, so its requests render OpenCode's own failed result
+    // like any other result: numbered, in front of the text the provider is sent.
+    assert!(
+        before.iter().any(|message| message["role"] == "tool"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with('\u{a7}') && text.contains("\"error\""))),
+        "the failed call's result isn't numbered: {before:?}"
+    );
+    // Every message the request before the marker carried goes out again with the same
+    // bytes, the keys of every object in the same order, the failed call's included.
+    let (before_texts, after_texts) = (&texts[before_at], &texts[after_at]);
+    assert_eq!(before_texts.len(), before.len());
     // Name the first message that changed: the requests are long.
-    if let Some(at) = (0..before.len())
-        .find(|&at| after[at] != before[at] && !same_values(&after[at], &before[at]))
-    {
+    if let Some(at) = (0..before_texts.len()).find(|&at| after_texts[at] != before_texts[at]) {
         panic!(
             "the request after the marker changed message {at} of {}:\n after: {}\nbefore: {}",
-            before.len(),
-            after[at],
-            before[at]
+            before_texts.len(),
+            after_texts[at],
+            before_texts[at]
         );
     }
+    // The request after that asks the server nothing: the plugin keeps the rows below the
+    // marker, and the module keeps OpenCode's text of each. A session started by a send
+    // has an OpenCode id derived from its launch.
+    let native = handle.native_id.0.clone();
+    let row_reads = || {
+        crate::opencode2::endpoint::ROW_TEXT_READS
+            .lock()
+            .unwrap()
+            .get(&native)
+            .copied()
+            .unwrap_or(0)
+    };
+    assert!(
+        row_reads() > 0,
+        "the rows below the marker weren't read as OpenCode wrote them"
+    );
+    let reads = (window_requests(&native), row_reads());
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Sixth turn.", "send_id": "marker-6"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(
+        (window_requests(&native), row_reads()),
+        reads,
+        "the second request after the marker read the server (window requests, row texts)"
+    );
+    // Asked again, as another copy of the plugin would, the module answers the rows from
+    // the texts it kept.
+    let answer = rig
+        .running
+        .plugin_request(
+            &session.key,
+            &reference,
+            &native,
+            crate::opencode2::endpoint::ROWS,
+            json!({"session_id": native, "marker": marker["id"]}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        answer["row_texts"]
+            .as_array()
+            .is_some_and(|texts| !texts.is_empty()),
+        "{answer}"
+    );
+    assert_eq!(row_reads(), reads.1, "the kept row texts were read again");
     // The next notice reports the marker.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     while !mc
@@ -4870,8 +4937,6 @@ async fn real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_message
     // newest message. OpenCode starts its requests at the imported marker, which is older
     // than the window after that cut: no rows below it need restoring, and the turn
     // renders from the moved view.
-    // A session started by a send has an OpenCode id derived from its launch.
-    let native = handle.native_id.0.clone();
     let listed = server_api(
         &rig,
         "GET",

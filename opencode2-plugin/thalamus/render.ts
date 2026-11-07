@@ -40,19 +40,30 @@ type ToolTextContent = Extract<Extract<ToolResultValue, { type: "content" }>["va
 // A failed call's result as `{error, content}`, with no `type`. restore.ts used to
 // rebuild failed calls below a compaction marker in this shape, but OpenCode refuses a
 // request carrying it, so restore.ts now gives OpenCode's own form. The branches below
-// that read this shape stay until the gap that follows is fixed, which rewrites them.
+// that read this shape are kept as they were.
 //
-// Known gap: OpenCode 2.2.3 builds its own failed results in another shape,
-// `{type: "error", value: {error, content}}` (to-llm-message.ts passes `{error, content}`
-// with `resultType: "error"` to `ToolResultPart.make`, whose `ToolResultValue.make` in
-// packages/ai/src/schema/messages.ts wraps it). That shape is the `type: "error"` member
-// of `ToolResultValue`, and the rendering below handles it as it always has: an output
-// replacement turns it into a text result, it takes no number prefix, and the sends
-// riding it are dropped. Handling it would change the bytes of requests already sent to
-// the model, which would break their prompt cache, so the fix may apply only from a
-// session's next compaction view, never to a view already being served.
+// OpenCode 2.2.3 builds its own failed results as `{type: "error", value: {error,
+// content}}` (to-llm-message.ts passes `{error, content}` with `resultType: "error"` to
+// `ToolResultPart.make`, whose `ToolResultValue.make` in packages/ai/src/schema/messages.ts
+// wraps it): the `type: "error"` member of `ToolResultValue`. How that shape is rendered
+// depends on the request's render epoch (`RENDER_EPOCH_ERROR_RESULTS`).
 export type RestoredErrorResult = { readonly type?: undefined; readonly error: unknown; readonly content?: unknown };
 export type ResultValue = ToolResultValue | RestoredErrorResult;
+
+// The lowering rules a request is rendered by: its compaction view's render epoch, which
+// the module records when the view first applies (`neutral::views::RENDER_EPOCH`) and
+// keeps for every request rendered from that view. A rule change therefore reaches only
+// views applied after it: a request already sent keeps its bytes, and so the model
+// provider's prompt cache. A session with no view, or with no compaction plan, renders
+// by `UNRECORDED_RENDER_EPOCH`, the rules every request was rendered by before epochs
+// were recorded. In that epoch OpenCode's own failed result is left as it is: an output
+// replacement turns it into a text result, it takes no number prefix, and the sends
+// riding it are dropped.
+export const UNRECORDED_RENDER_EPOCH = 1;
+// From this epoch on, OpenCode's own failed result is rendered like any other result,
+// in its own shape: a replaced output stays a failed result, the number prefix goes in
+// front of its text, and the sends riding it follow that text.
+export const RENDER_EPOCH_ERROR_RESULTS = 2;
 // restore.ts also marks a restored failed call's result part `resultType: "error"`.
 export type ResultPart = Omit<ToolResultPart, "result"> & { readonly result: ResultValue; readonly resultType?: "error" };
 // A content part as this plugin handles it: OpenCode's own, or a tool result restore.ts
@@ -264,17 +275,55 @@ export function trace(messages: readonly Message[], rows: readonly StoredRow[]):
 // failed result (`{type: "error", value}`) is not one; see `RestoredErrorResult`.
 const isRestoredError = (result: ResultValue | undefined): result is RestoredErrorResult => "error" in (result ?? {});
 
+// OpenCode's own failed result (`{type: "error", value}`), when `epoch` renders it like
+// any other result.
+const isOwnError = (result: ResultValue | undefined, epoch: number): result is Extract<ToolResultValue, { type: "error" }> =>
+  epoch >= RENDER_EPOCH_ERROR_RESULTS && result?.type === "error";
+
+// Whether `value` is JSON data, as OpenCode's `Schema.Json` check reads it (effect's
+// `isJson`): null, strings, booleans and finite numbers, in arrays and plain objects,
+// with no cycle.
+function isJson(value: unknown, path = new Set<object>()): boolean {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value !== "object" || path.has(value)) return false;
+  if (!Array.isArray(value)) {
+    const proto = Object.getPrototypeOf(value);
+    // A plain object from another realm has another `Object.prototype`, whose own
+    // prototype is still null.
+    if (proto !== null && proto !== Object.prototype && Object.getPrototypeOf(proto) !== null) return false;
+  }
+  path.add(value);
+  // `Array.from` reads a missing array slot as undefined, which isn't JSON.
+  const ok = (Array.isArray(value) ? Array.from(value) : Object.values(value)).every((item) => isJson(item, path));
+  path.delete(value);
+  return ok;
+}
+
+// The text a provider is sent for a failed result's `value`, as OpenCode 2.2.3 lowers it
+// for every protocol (`toolResultText` in @opencode/ai's protocols/shared.js): a string
+// as it is, a plain object or array holding JSON data as its JSON, anything else as
+// `String` writes it. A failed result whose value is this text as a string is sent as
+// the same text, so a prefix or a ride can be put on the text itself.
+function errorText(value: unknown): string {
+  if (typeof value === "string") return value;
+  const plain = typeof value === "object" && value !== null
+    && (Array.isArray(value) || [Object.prototype, null].includes(Object.getPrototypeOf(value)));
+  return plain && isJson(value) ? JSON.stringify(value) : String(value);
+}
+
 // A tool result with `instruction` applied: the replaced output, the kept attachments,
 // then the number prefix in front of the result text. The instruction is the tool part's
 // whole one, so a replaced input field (`input.<name>`) is applied to the call in the
-// assistant message instead, and is skipped here. OpenCode's own failed result is the
-// known gap described at `RestoredErrorResult`: a replaced output makes it a text result,
-// and it takes no prefix.
-function renderResult(part: ResultPart, instruction: PlanPart): ResultPart {
+// assistant message instead, and is skipped here. How OpenCode's own failed result is
+// rendered depends on `epoch` (see `UNRECORDED_RENDER_EPOCH`).
+function renderResult(part: ResultPart, instruction: PlanPart, epoch: number): ResultPart {
   let result: ResultValue = part.result;
   for (const { field, value } of instruction.replace ?? []) {
     if (field === "output") {
-      result = isRestoredError(result) ? { ...result, error: value } : { type: "text", value };
+      result = isRestoredError(result)
+        ? { ...result, error: value }
+        : isOwnError(result, epoch) ? { type: "error", value } : { type: "text", value };
     } else if (field === "attachments" && result?.type === "content") {
       const keep = new Set(value);
       result = { ...result, value: result.value.filter((item, index) => item.type === "text" || keep.has(String(index))) };
@@ -288,6 +337,7 @@ function renderResult(part: ResultPart, instruction: PlanPart): ResultPart {
     const tag = prefix(instruction.tag);
     if (isRestoredError(result)) result = { ...result, error: tag + String(result.error ?? "") };
     else if (result?.type === "text") result = { ...result, value: tag + result.value };
+    else if (isOwnError(result, epoch)) result = { ...result, value: tag + errorText(result.value) };
     else if (result?.type === "content") {
       const first = result.value.findIndex((item) => item.type === "text");
       const value = [...result.value];
@@ -306,6 +356,7 @@ function renderMessage(
   instructions: Map<string, PlanPart>,
   dropped: Set<string>,
   clean: Clean,
+  epoch: number,
 ): Message | null {
   const assistant = message.role === "assistant";
   const prefixed = new Set<string>();
@@ -316,7 +367,7 @@ function renderMessage(
     if (dropped.has(id)) return;
     const instruction = instructions.get(id);
     if (!instruction) return out.push(part);
-    if (part.type === "tool-result") return out.push(renderResult(part, instruction));
+    if (part.type === "tool-result") return out.push(renderResult(part, instruction, epoch));
     let rendered: Part = part;
     for (const { field, value } of instruction.replace ?? []) {
       if (field === "text") rendered = { type: "text", text: value as string };
@@ -346,13 +397,14 @@ function inserted(item: PlanInsert): Message {
 
 // A tool result with `text` after it: the text follows the result's own text, its error
 // text, or its content's last text item (a new text item when the content ends in
-// another kind, such as an image). A result of another shape can't carry it and is left
-// as it is: a JSON result, and OpenCode's own failed result (`{type: "error", value}`),
-// the known gap described at `RestoredErrorResult`. Only restore.ts's `{error, content}`
-// carries error text here.
-function appendTo(result: ResultValue, text: string): ResultValue {
+// another kind, such as an image). A JSON result can't carry it and is left as it is.
+// OpenCode's own failed result (`{type: "error", value}`) carries it after the text its
+// value is sent as when `epoch` renders it like any other result, and is left as it is
+// before that epoch (see `UNRECORDED_RENDER_EPOCH`).
+function appendTo(result: ResultValue, text: string, epoch: number): ResultValue {
   if (result && "error" in result) return { ...result, error: String(result.error ?? "") + text };
   if (result?.type === "text") return { ...result, value: result.value + text };
+  if (isOwnError(result, epoch)) return { ...result, value: errorText(result.value) + text };
   if (result?.type === "content") {
     const value = [...result.value];
     const last = value.length - 1;
@@ -397,11 +449,13 @@ export const rideText = (rides: readonly Ride[]) => rides.map((ride) => `\n\n${r
 // (`rows`, OpenCode's session context) and the call's position in that row's content,
 // which is the tool part's contract id. The row is the one whose message the result
 // follows (`CallFinder`), so a call id a model used again in a later step takes each
-// step's own rides. A ride whose result this request doesn't carry is left out.
+// step's own rides. A ride whose result this request doesn't carry is left out. `epoch`
+// is the request's render epoch (see `UNRECORDED_RENDER_EPOCH`).
 export function withRides(
   messages: readonly Message[],
   rows: readonly StoredRow[],
   items: readonly PlanItem[] | undefined,
+  epoch: number = UNRECORDED_RENDER_EPOCH,
 ): readonly Message[] {
   const rides = ridesOf(items);
   if (rides.size === 0) return messages;
@@ -416,7 +470,7 @@ export function withRides(
       const listed = call && rides.get(placeOf(call.owner, call.id));
       if (listed === undefined) return part;
       changed = true;
-      return { ...part, result: appendTo(part.result, rideText(listed)) };
+      return { ...part, result: appendTo(part.result, rideText(listed), epoch) };
     });
     return changed ? { ...message, content } : message;
   });
@@ -426,12 +480,14 @@ export function withRides(
 // request was built from (OpenCode's session context), and `clean` removes from a reply
 // the `§N§` numbers the model wrote into it itself (the view library's `clean_reply`).
 // Rows up to `through` that no item names are left out; newer rows go out as OpenCode
-// built them.
+// built them. `epoch` is the render epoch of the plan's view (see
+// `UNRECORDED_RENDER_EPOCH`).
 export function renderWithPlan(
   messages: readonly Message[],
   rows: readonly StoredRow[],
   plan: HostPlan,
   clean: Clean,
+  epoch: number = UNRECORDED_RENDER_EPOCH,
 ): Message[] {
   const traced = trace(messages, rows);
   const position = new Map(rows.map((row, index) => [row.id, index]));
@@ -453,7 +509,7 @@ export function renderWithPlan(
     const instructions = new Map(item.parts.map((part) => [part.id, part]));
     const dropped = new Set(plan.drop?.[item.mid] ?? []);
     for (const entry of groups.get(item.mid) ?? []) {
-      const rendered = renderMessage(entry, instructions, dropped, clean);
+      const rendered = renderMessage(entry, instructions, dropped, clean, epoch);
       if (rendered) out.push(rendered);
     }
   }

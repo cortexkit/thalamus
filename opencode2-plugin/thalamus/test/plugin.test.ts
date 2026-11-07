@@ -565,6 +565,75 @@ test("each rendered request reports its timing once, after the hook returns and 
   assert.equal(reports().length, 1);
 });
 
+// A session whose newest compaction marker is `msg_mk`: OpenCode builds its requests from
+// the marker on, and the view keeps `msg_a` below it, a step whose tool call failed.
+// `msg_a` as OpenCode's HTTP API serves it, in OpenCode's own key order, which isn't
+// alphabetical: a row decoded and encoded again in another order would change the bytes
+// of the message rebuilt from it.
+const failedRowText = '{"id":"msg_a","type":"assistant","model":{"providerID":"probe","id":"probe"},'
+  + '"content":[{"type":"tool","id":"call_1","name":"write","executed":false,"state":{"status":"error",'
+  + '"input":{"path":"a","content":"b"},"error":{"type":"unknown","message":"denied"},"content":[]}}]}';
+const afterMarker = () => {
+  const ctx = context();
+  ctx.rows = [
+    { id: "msg_mk", type: "compaction", summary: "What came before." },
+    { id: "msg_u2", type: "user", text: "Next turn." },
+  ];
+  return ctx;
+};
+const markerRequest = () => request({
+  sessionID: "ses_mk",
+  tools: { board: {} },
+  model: { providerID: "probe", id: "probe" },
+  messages: [
+    { id: "msg_mk", role: "user", content: [{ type: "text", text: "What came before." }] },
+    { id: "msg_u2", role: "user", content: [{ type: "text", text: "Next turn." }] },
+  ],
+});
+// A plan keeping `msg_a` and numbering its failed call 5.
+const markerPlan = { items: [{ item: "entry", mid: "msg_a", parts: [{ id: "0", prefix: true, tag: 5 }] }], drop: {}, through: "msg_a", last_tag: 5 };
+
+test("rows kept below a compaction marker are rebuilt from OpenCode's own JSON text, and a request reports when it reused them", async () => {
+  const endpoint = module({
+    "/oc2/surface": { ...plan, plan: markerPlan, view_version: 1 },
+    "/oc2/rows": { row_texts: [failedRowText] },
+    "/oc2/step/rendered": {},
+  });
+  const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
+  const first = markerRequest();
+  await thalamus.context(afterMarker(), first);
+  const sent = JSON.stringify(first.messages);
+  // The failed call and its result rebuilt with OpenCode's own key order.
+  assert.ok(sent.includes('"input":{"path":"a","content":"b"}'), sent);
+  assert.ok(sent.includes('"value":{"error":{"type":"unknown","message":"denied"},"content":[]}'), sent);
+  const second = markerRequest();
+  await thalamus.context(afterMarker(), second);
+  assert.equal(JSON.stringify(second.messages), sent, "the next request carries the same bytes");
+  assert.equal(endpoint.calls.filter((c) => c.path === "/oc2/rows").length, 1, "the rows are asked for once per marker");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(endpoint.calls.filter((c) => c.path === "/oc2/step/rendered").map((c) => c.body.cached), [false, true]);
+  // A module that answers rows in any other form refuses the request.
+  const old = createThalamus({ call: module({ "/oc2/surface": { ...plan, plan: markerPlan }, "/oc2/rows": { rows: [JSON.parse(failedRowText)] },
+    "/oc2/step/refused": {} }).call, clean: async () => (text: string) => text });
+  await assert.rejects(old.context(afterMarker(), markerRequest()), { code: "thalamus_rows_unavailable" });
+});
+
+test("a request renders by its view's render epoch, and by the earliest without one", async () => {
+  const failed = async (surface: object) => {
+    const endpoint = module({ "/oc2/surface": { ...plan, plan: markerPlan, ...surface }, "/oc2/rows": { row_texts: [failedRowText] },
+      "/oc2/step/rendered": {} });
+    const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
+    const event = markerRequest();
+    await thalamus.context(afterMarker(), event);
+    return (event.messages[1]!.content[0] as ToolResultPart).result;
+  };
+  assert.deepEqual(await failed({ render_epoch: 2 }),
+    { type: "error", value: '\u00a75\u00a7 {"error":{"type":"unknown","message":"denied"},"content":[]}' });
+  const unnumbered = { type: "error", value: { error: { type: "unknown", message: "denied" }, content: [] } };
+  assert.deepEqual(await failed({ render_epoch: 1 }), unnumbered);
+  assert.deepEqual(await failed({}), unnumbered);
+});
+
 
 test("a tool call still running in the module is asked for again until it settles, and is stopped by its key", async () => {
   const ctx = context();

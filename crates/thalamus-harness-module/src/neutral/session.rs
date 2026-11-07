@@ -170,6 +170,9 @@ pub struct StepPlan {
     pub plan: HostPlan,
     /// The version of the view the plan applies; `None` before the provider's first.
     pub view_version: Option<u64>,
+    /// The host lowering rules the applied view was first served under
+    /// ([`super::views::Views::applied_render_epoch`]).
+    pub render_epoch: u32,
     /// Whether the provider manages the session: its Setup answered `ready`, or a view
     /// is applied. A step on an unmanaged session must not reach the model (W1.3a).
     pub managed: bool,
@@ -970,6 +973,7 @@ impl Compaction {
         Ok(StepPlan {
             plan,
             view_version,
+            render_epoch: stored.views.applied_render_epoch(),
             managed,
             estimate,
         })
