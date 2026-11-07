@@ -133,7 +133,11 @@ async fn real_pi_head_moved_from_thalamus_pi_keeps_its_history_view_and_calls() 
     let target = dir.path().join("store.db");
     {
         let (store, ledger) = crate::tests::open(&target);
-        crate::runner::store::Store::open(store.clone()).unwrap();
+        // A first start records the display rules it serves under.
+        crate::runner::store::Store::open(store.clone())
+            .unwrap()
+            .raise_history_for_display_rules(1)
+            .unwrap();
         crate::neutral::store::CompactionStore::open(store.clone()).unwrap();
         crate::session_events::store::Bodies::open(store.clone()).unwrap();
         let high_water = ledger.lock().unwrap().high_water().unwrap();
@@ -148,10 +152,7 @@ async fn real_pi_head_moved_from_thalamus_pi_keeps_its_history_view_and_calls() 
         dry_run: false,
     })
     .unwrap();
-    eprintln!(
-        "PI_MOVE_REPORT {}",
-        serde_json::to_string(&report).unwrap()
-    );
+    eprintln!("PI_MOVE_REPORT {}", serde_json::to_string(&report).unwrap());
     // The stored compaction state is the old runner's, row for row, apart from the
     // reference it is keyed by.
     for table in [
@@ -177,7 +178,10 @@ async fn real_pi_head_moved_from_thalamus_pi_keeps_its_history_view_and_calls() 
     attach_to_runner(&f.endpoint.runner, &f.store, &mc);
     let cwd = PathBuf::from(before["cwd"].as_str().unwrap());
     std::fs::create_dir_all(&cwd).unwrap();
-    let file = input.join("session.jsonl");
+    // Pi resumes a copy, so the first half's file stays as it left it.
+    let journal = tempfile::tempdir().unwrap();
+    let file = journal.path().join("session.jsonl");
+    std::fs::copy(input.join("session.jsonl"), &file).unwrap();
     let mut pi = start_real_pi_in(&f, &["--session".into(), file.into()], Some(&cwd)).await;
     assert_eq!(pi.session, session, "Pi resumed another session");
     let port = pi.port;
@@ -216,20 +220,26 @@ async fn real_pi_head_moved_from_thalamus_pi_keeps_its_history_view_and_calls() 
         .await
     );
     for (name, after) in [("read", &read), ("history", &history)] {
-        let (stripped, carriers) = without_carriers(after);
+        // Kept beside the first half's reads, for a person comparing the two.
+        std::fs::write(
+            input.join(format!("after-{name}.json")),
+            serde_json::to_vec_pretty(after).unwrap(),
+        )
+        .unwrap();
+        let (mut stripped, carriers) = without_carriers(after);
         let mut expected = before[name].clone();
-        if name == "history" {
-            // History cursors are opaque and name the session's reference.
-            for page in expected.as_array_mut().unwrap() {
-                page.as_object_mut().unwrap().remove("older");
-                page.as_object_mut().unwrap().remove("newer");
-            }
-        }
-        let mut stripped = stripped;
-        if name == "history" {
-            for page in stripped.as_array_mut().unwrap() {
-                page.as_object_mut().unwrap().remove("older");
-                page.as_object_mut().unwrap().remove("newer");
+        // Positions a reader resumes from are opaque, and each names the session by a
+        // digest of its reference: a read's `head` and history's `older` and `newer`.
+        // A reader holding one from before the move reads again from a message instead.
+        for pages in [&mut stripped, &mut expected] {
+            for page in pages.as_array_mut().unwrap() {
+                let page = page.as_object_mut().unwrap();
+                for position in ["older", "newer"] {
+                    page.remove(position);
+                }
+                if let Some(head) = page.get_mut("head").and_then(Value::as_object_mut) {
+                    head.remove("session");
+                }
             }
         }
         assert_eq!(stripped, expected, "{name} changed in the move");
@@ -278,7 +288,11 @@ async fn real_pi_head_moved_from_thalamus_pi_keeps_its_history_view_and_calls() 
     core_turn(&runner, &core, &mut pi, "sixth", "SIXTH_TURN").await;
     let request = captures(port)
         .iter()
-        .rfind(|request| request["body"]["messages"].to_string().contains("SIXTH_TURN"))
+        .rfind(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("SIXTH_TURN")
+        })
         .expect("the turn after the move reached the model")["body"]["messages"]
         .clone();
     let last = before["last_request"].as_array().unwrap();
@@ -294,7 +308,14 @@ async fn real_pi_head_moved_from_thalamus_pi_keeps_its_history_view_and_calls() 
 
     // A call made after the move has this module's key and no carrier; the one before it
     // keeps its old key and its carrier.
-    core_turn(&runner, &core, &mut pi, "tool-after", "TOOL_TURN after the move").await;
+    core_turn(
+        &runner,
+        &core,
+        &mut pi,
+        "tool-after",
+        "TOOL_TURN after the move",
+    )
+    .await;
     let read = json!(
         pages(
             &runner,

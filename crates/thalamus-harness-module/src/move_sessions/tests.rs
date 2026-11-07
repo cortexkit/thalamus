@@ -12,7 +12,11 @@ const SESSION: &str = "0190f2c4-pi-session";
 fn store_at(path: &Path) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let (store, ledger) = crate::tests::open(path);
-    crate::runner::store::Store::open(store.clone()).unwrap();
+    // A first start records the display rules it serves under.
+    crate::runner::store::Store::open(store.clone())
+        .unwrap()
+        .raise_history_for_display_rules(1)
+        .unwrap();
     crate::neutral::store::CompactionStore::open(store.clone()).unwrap();
     crate::session_events::store::Bodies::open(store.clone()).unwrap();
     let high_water = ledger.lock().unwrap().high_water().unwrap();
@@ -387,6 +391,16 @@ async fn a_refused_move_changes_nothing() {
             "still dispatched or held: e2/toolu_9",
         );
     }
+    // A target served under other display rules than the source.
+    refused(
+        &|stores| {
+            Connection::open(&stores.to)
+                .unwrap()
+                .execute("UPDATE harness_runner_display_rules SET applied=0", [])
+                .unwrap();
+        },
+        "display rules",
+    );
     // A table the command doesn't know, holding a row for the session.
     refused(
         &|stores| {

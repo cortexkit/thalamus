@@ -773,11 +773,7 @@ async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi
 
 /// [`start_real_pi_with`], with Pi run in `cwd` when one is named, such as the folder a
 /// session file it resumes was started in.
-async fn start_real_pi_in(
-    f: &Fixture,
-    extra: &[std::ffi::OsString],
-    cwd: Option<&Path>,
-) -> RealPi {
+async fn start_real_pi_in(f: &Fixture, extra: &[std::ffi::OsString], cwd: Option<&Path>) -> RealPi {
     let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
     // The module's warnings, such as a refused Pi request, print with the test output.
     let _ = tracing_subscriber::fmt()

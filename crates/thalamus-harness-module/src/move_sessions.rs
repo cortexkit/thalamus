@@ -742,6 +742,32 @@ fn plan(src: &Connection, args: &Args) -> Result<Vec<Plan>, String> {
 /// Refuses a target that already holds any moved session, or lacks a column a copied
 /// table has in the source.
 fn check_target(src: &Connection, target: &Connection, plans: &[Plan]) -> Result<(), String> {
+    // A session's history version is raised once when a build shows stored messages
+    // differently (`runner::store::display_rules`). Under other rules in the target, a
+    // moved session would keep a version that no longer says how its messages are shown.
+    let rules = |conn: &Connection, which: &str| -> Result<Option<i64>, String> {
+        conn.query_row(
+            "SELECT applied FROM harness_runner_display_rules",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .or_else(|error| match error {
+            rusqlite::Error::SqliteFailure(_, Some(ref message))
+                if message.starts_with("no such table") =>
+            {
+                Ok(None)
+            }
+            error => Err(error),
+        })
+        .map_err(|e| format!("{which} store: {e}"))
+    };
+    let (from, to) = (rules(src, "source")?, rules(target, "target")?);
+    if from != to {
+        return Err(format!(
+            "the source store was last served under display rules {from:?} and the target under {to:?}; start this build on the target once first, and move only from a store served under the same rules"
+        ));
+    }
     for plan in plans {
         for (table, treatment) in TABLES {
             let column = match treatment {
