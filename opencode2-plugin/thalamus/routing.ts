@@ -3,11 +3,14 @@
 // accessor relays the plugin's request to the module, which asks routing for the
 // session's active run. Any failure answers `null`, and the plugin keeps its own choice.
 // The same handle lists the session's turn notes (`turn_notes()`), which the Anthropic
-// auth plugin places in the request it writes, and takes its reports about them.
+// auth plugin places in the request it writes, and takes its reports about them. It also
+// answers the session's cache policy (`cache()`) and whether a plan tool call is running
+// (`tool_wait()`), which the auth plugins read to choose a cache lifetime and to keep the
+// cache warm, and takes their cache reports (`cache_touch`, `cache_warm_stopped`).
 //
 // A caller may pass a shorter deadline, `{ deadlineMs }`. No call waits longer than
 // MAX_DEADLINE_MS, because an account choice sits in front of the provider request.
-import type { ModuleCall, RoutingBody, RoutingChoice, TurnNote } from "./wire.ts";
+import type { CachePolicy, ModuleCall, RoutingBody, RoutingChoice, TurnNote } from "./wire.ts";
 
 export const MAX_DEADLINE_MS = 2000;
 
@@ -21,6 +24,8 @@ export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number }): Promise<RoutingChoice | null>;
   report(report: unknown): void;
   turn_notes(): TurnNote[];
+  cache(): CachePolicy | null;
+  tool_wait(): { since: number } | null;
 };
 // The accessor an auth plugin finds on the process.
 export type RoutingAccessor = (sessionId: unknown) => RoutingHandle | null;
@@ -28,13 +33,29 @@ export type RoutingAccessor = (sessionId: unknown) => RoutingHandle | null;
 // Each session's live turn notes, as the module listed them in its answer to the
 // session's newest model request. Kept on the process, not on one plugin instance:
 // OpenCode 2 sets the plugin up once per project folder, and the accessor any of them
-// installed last serves every session.
+// installed last serves every session. So are each session's cache policy, from the same
+// answer, and its plan tool calls running in the module, by when each was handed over.
 const NOTES = Symbol.for("thalamus.opencode2.turnNotes");
+const CACHES = Symbol.for("thalamus.opencode2.cachePolicy");
+const TOOL_WAITS = Symbol.for("thalamus.opencode2.toolWaits");
 const ACCESSOR = Symbol.for("cortexkit.routing");
-const shared = globalThis as { [NOTES]?: Map<string, TurnNote[]>; [ACCESSOR]?: RoutingAccessor };
+const shared = globalThis as {
+  [NOTES]?: Map<string, TurnNote[]>;
+  [CACHES]?: Map<string, CachePolicy>;
+  [TOOL_WAITS]?: Map<string, Set<{ since: number }>>;
+  [ACCESSOR]?: RoutingAccessor;
+};
 function notesBySession() {
   shared[NOTES] ??= new Map();
   return shared[NOTES];
+}
+function cachesBySession() {
+  shared[CACHES] ??= new Map();
+  return shared[CACHES];
+}
+function toolWaits() {
+  shared[TOOL_WAITS] ??= new Map();
+  return shared[TOOL_WAITS];
 }
 
 function validNote(note: unknown): note is TurnNote {
@@ -55,6 +76,62 @@ export function rememberTurnNotes(sessionId: string, notes: unknown) {
   else sessions.delete(sessionId);
 }
 
+// A copy of `policy` with only the members it has. A member is never present with an
+// `undefined` value: common-auth's `sessionCachePolicy` checks members by key, and refuses
+// the whole policy for an `hours` key beside any mode but `hours`.
+function copyPolicy(policy: CachePolicy): CachePolicy {
+  const copy: CachePolicy = {};
+  if (policy.ttl !== undefined) copy.ttl = policy.ttl;
+  if (policy.keep_warm !== undefined) copy.keep_warm = policy.keep_warm;
+  if (policy.hours !== undefined) copy.hours = { ...policy.hours };
+  return copy;
+}
+
+function validPolicy(policy: unknown): policy is CachePolicy {
+  if (typeof policy !== "object" || policy === null || Array.isArray(policy)) return false;
+  const { ttl, keep_warm, hours } = policy as Record<string, unknown>;
+  const text = (value: unknown) => value === undefined || typeof value === "string";
+  const window = hours as Record<string, unknown> | null | undefined;
+  return text(ttl) && text(keep_warm) && (hours === undefined
+    || (typeof window === "object" && window !== null && typeof window.from === "string"
+      && typeof window.to === "string" && typeof window.tz === "string"));
+}
+
+// Keeps the cache policy the module listed for `sessionId` in a model request's answer
+// (`cache`), for the accessor's `cache()`. The module has checked it against the
+// contract; an answer listing `null`, or nothing usable, clears the session's.
+export function rememberCache(sessionId: string, policy: unknown) {
+  if (validPolicy(policy)) cachesBySession().set(sessionId, copyPolicy(policy));
+  else cachesBySession().delete(sessionId);
+}
+
+// Counts a plan tool call of `sessionId` as running from `at` (now by default), until the
+// function it answers is called, once the module answered the call or the plugin gave
+// up on it.
+export function toolCallStarted(sessionId: string | undefined, at = Date.now()): () => void {
+  if (typeof sessionId !== "string" || !sessionId) return () => {};
+  const waits = toolWaits();
+  const call = { since: at };
+  let calls = waits.get(sessionId);
+  if (!calls) {
+    calls = new Set();
+    waits.set(sessionId, calls);
+  }
+  calls.add(call);
+  return () => {
+    const running = waits.get(sessionId);
+    running?.delete(call);
+    if (running?.size === 0) waits.delete(sessionId);
+  };
+}
+
+// A cache touch the plugin reported, and whether its delivery to the module failed.
+type Touch = { report: Record<string, unknown>; failed: boolean };
+function isTouch(report: unknown): report is Record<string, unknown> {
+  return typeof report === "object" && report !== null
+    && (report as { kind?: unknown }).kind === "cache_touch";
+}
+
 function deadline(options: { deadlineMs?: number } | undefined) {
   const asked = options?.deadlineMs;
   return Number.isFinite(asked) ? Math.min(MAX_DEADLINE_MS, Math.max(0, asked!)) : MAX_DEADLINE_MS;
@@ -70,6 +147,26 @@ function valid(choice: RoutingChoice | null | undefined): choice is RoutingChoic
 export function installRouting(call: ModuleCall) {
   // Reports are numbered per session, in the order the plugin made them.
   const sequences = new Map<string, number>();
+  // Per session, the newest cache touch the plugin reported, until the module has it.
+  // Only the newest touch matters, so a newer one replaces it; one whose delivery failed
+  // goes again, under a new number, just before the session's next report.
+  const touches = new Map<string, Touch>();
+  function send(sessionId: string, report: unknown) {
+    const sequence = (sequences.get(sessionId) ?? 0) + 1;
+    sequences.set(sessionId, sequence);
+    return call(ROUTING, { session_id: sessionId, op: "report", sequence, report });
+  }
+  function deliver(sessionId: string, touch: Touch) {
+    touch.failed = false;
+    void send(sessionId, touch.report).then(
+      () => {
+        if (touches.get(sessionId) === touch) touches.delete(sessionId);
+      },
+      () => {
+        if (touches.get(sessionId) === touch) touch.failed = true;
+      },
+    );
+  }
   shared[ACCESSOR] = (sessionId) => {
     if (typeof sessionId !== "string" || !sessionId) return null;
     return {
@@ -84,11 +181,18 @@ export function installRouting(call: ModuleCall) {
         }
       },
       // Fire and forget: an options argument is accepted and ignored, since nothing waits.
+      // The plugin never retries; a cache touch the module didn't get goes again here.
       report(report) {
         try {
-          const sequence = (sequences.get(sessionId) ?? 0) + 1;
-          sequences.set(sessionId, sequence);
-          void call(ROUTING, { session_id: sessionId, op: "report", sequence, report }).catch(() => {});
+          const waiting = touches.get(sessionId);
+          if (isTouch(report)) {
+            const touch: Touch = { report: { ...report }, failed: false };
+            touches.set(sessionId, touch);
+            deliver(sessionId, touch);
+            return;
+          }
+          if (waiting?.failed) deliver(sessionId, waiting);
+          void send(sessionId, report).catch(() => {});
         } catch {}
       },
       // Every live turn note the module placed in this session, in landing order, as
@@ -97,6 +201,22 @@ export function installRouting(call: ModuleCall) {
       // the session's newest model request; each call answers fresh copies.
       turn_notes() {
         return (notesBySession().get(sessionId) ?? []).map((note) => ({ ...note }));
+      },
+      // The cache policy of the session's current run, exactly the members the module
+      // listed in its answer to the session's newest model request, or `null` when it
+      // listed none or answered no request since this server started: the auth plugin
+      // then keeps its own settings. Synchronous; each call answers a fresh copy.
+      cache() {
+        const policy = cachesBySession().get(sessionId);
+        return policy ? copyPolicy(policy) : null;
+      },
+      // `{since}`, the start in epoch milliseconds of the oldest plan tool call of this
+      // session the plugin has handed to the module and not had answered, or `null` while
+      // none runs. Every plan tool runs through the plugin, and built-in tools are denied.
+      tool_wait() {
+        const calls = toolWaits().get(sessionId);
+        if (!calls?.size) return null;
+        return { since: Math.min(...[...calls].map((started) => started.since)) };
       },
     };
   };

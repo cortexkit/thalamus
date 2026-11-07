@@ -23,7 +23,8 @@ use thalamus_harness::{
 /// Per-send members this runner cannot honour yet. Each is refused
 /// `invalid_params` naming it, before anything is written, so the owner strips it by
 /// capability rather than have it silently ignored. `tools`, `generation` and
-/// `stop_when` are decoded by [`super::run_params`] instead.
+/// `stop_when` are decoded by [`super::run_params`] instead, and `cache` is taken while the
+/// runner declares `cache_policy` for the session's host ([`super::cache_policy`]).
 pub(crate) const REFUSED_FIELDS: &[&str] = &[
     "budget",
     "tool_choice",
@@ -63,6 +64,9 @@ const ACCEPTED_FIELDS: &[&str] = &[
     "tools",
     "generation",
     "stop_when",
+    // A planless session's cache policy, on a runner declaring `cache_policy`; otherwise
+    // refused with [`REFUSED_FIELDS`] first.
+    "cache",
     // Display marks, refused by `message_marks` unless the runner declares the group.
     "speaks_for",
     "notice",
@@ -573,7 +577,16 @@ impl Runner {
         super::attachments::upload_ids(&object)?;
         let media_only_send = super::groups_for_harness(self.mode, binding.harness())
             .contains(&groups::MEDIA_ONLY_SEND);
-        let request = delivery::request(&object, media_only_send)?;
+        // A top-level `cache` is checked on its own below, naming its own field
+        // (`cache_policy`): decoded with the rest of the send, a malformed one would refuse
+        // the whole send under another name.
+        let request = if object.contains_key(super::cache_policy::FIELD) {
+            let mut rest = object.clone();
+            rest.remove(super::cache_policy::FIELD);
+            delivery::request(&rest, media_only_send)?
+        } else {
+            delivery::request(&object, media_only_send)?
+        };
         // Marks are checked first: the session may be awakened below, which writes.
         message_marks(
             binding,
@@ -634,6 +647,15 @@ impl Runner {
             self.observe_locked(&session_ref, &mut _guard).await;
             return self.recorded_reply(&session_ref, &existing.send_id);
         }
+        // A top-level cache policy is checked before anything is written, the wake of a
+        // parked session below included: only a planless session's creating send carries
+        // one (`cache_policy`). A send to an expired session creates it afresh.
+        if self.declares_cache_policy(binding.harness()) {
+            let creating = record.as_ref().is_none_or(|session| {
+                session.expired_at.is_some() || self.expiry(&session_ref, session).is_some()
+            });
+            super::cache_policy::check_send(&object, creating)?;
+        }
         let mut prepared =
             delivery::prepare(binding, record.as_ref(), &request, self.mode, || {
                 numbering.clone()
@@ -650,7 +672,11 @@ impl Runner {
         let (prompt, delivery, ordered) = prepared;
         super::directives::requested(&object)?;
         client_message_id(&object)?;
-        if let Some(name) = REFUSED_FIELDS.iter().find(|f| object.contains_key(**f)) {
+        // A runner declaring `cache_policy` takes `cache`, checked above.
+        let takes_cache = self.declares_cache_policy(binding.harness());
+        if let Some(name) = REFUSED_FIELDS.iter().find(|f| {
+            object.contains_key(**f) && !(takes_cache && **f == super::cache_policy::FIELD)
+        }) {
             return Err(Refusal::invalid(*name));
         }
         if let Some(name) = object.keys().find(|name| {
@@ -963,6 +989,15 @@ impl Runner {
         let mut plan_model = None;
         let limits = super::run_params::parse(&object)?;
         let mut step_items = Vec::new();
+        // The session's cache policy (`cache_policy`): a planless session's own `cache`,
+        // or its plan's, taken from the plan below. Checked here too, since a head's host
+        // start reaches admission without a send's checks.
+        let cache_policy = self.declares_cache_policy(binding.harness());
+        let mut cache = if cache_policy {
+            super::cache_policy::check_send(&object, true)?
+        } else {
+            None
+        };
         let (admitted, plan_identity) = match &plan {
             None => (None, None),
             Some(plan) => {
@@ -971,11 +1006,13 @@ impl Runner {
                 if bootstrap.system.is_some() {
                     return Err(Refusal::invalid("system"));
                 }
-                let spec = plan::PlanSpec::decode(
+                let spec = plan::PlanSpec::decode_with(
                     plan,
                     self.implements_compaction_for(&binding.identity.harness),
                     super::groups_for_harness(self.mode, &binding.identity.harness),
+                    cache_policy,
                 )?;
+                cache = spec.cache.clone();
                 compaction_item = spec.compaction.clone();
                 interactive = spec.interactive;
                 let scope = scope.as_ref().ok_or_else(|| {
@@ -1214,6 +1251,7 @@ impl Runner {
             frozen.insert(super::session_change::HOST_TOOLS.into(), host_tools);
         }
         super::rich_ui::freeze(&mut frozen, rich_ui.as_ref());
+        super::cache_policy::accept(&mut frozen, cache.as_ref());
         if let Some(value) = object
             .get(cortexkit_role_llm_runner::structured_output::FIELD)
             .filter(|v| !v.is_null())
@@ -1829,6 +1867,8 @@ impl Runner {
                         rich_ui: None,
                         route_decision_id: route_decision_id.clone(),
                         model: run_model.clone(),
+                        // The run never starts.
+                        cache: None,
                     },
                 )?;
                 tx.event(json!({"event": "run_ended", "run_id": run_id, "state": "error"}));
@@ -1862,6 +1902,8 @@ impl Runner {
                         rich_ui: super::rich_ui::of_frozen(&session.frozen),
                         route_decision_id: route_decision_id.clone(),
                         model: run_model.clone(),
+                        // Provisional like the stamp: landing fixes it as the run starts.
+                        cache: super::cache_policy::of_frozen(&session.frozen),
                     },
                 )?;
             }

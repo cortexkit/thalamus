@@ -8791,6 +8791,219 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
     rig.running.shutdown().await;
 }
 
+/// A stand-in for an auth plugin that applies the session cache policy, written into the
+/// folder `THALAMUS_TEST_CACHE_POLICY` names and loaded into the shared server the way the
+/// real auth plugins are (`opencode2.hosts.plugins`). On each primary model request it
+/// reads the routing handle's `cache()` and `tool_wait()`, logs both to `seen.jsonl`, and
+/// reports a `response` touch with a one-hour lifetime. While one of the session's plan tool
+/// calls is held, it logs `tool_wait()` once per call, and once a `warm` file appears in
+/// the folder it reports one `warm` touch for that call and logs the touch's `at`, as a
+/// plugin keeping the cache warm through a long tool wait does.
+const CACHE_POLICY_AUTH_STAND_IN: &str = r#"import { appendFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+
+const folder = process.env.THALAMUS_TEST_CACHE_POLICY;
+const TTL_MS = 3_600_000;
+const watched = new Set();
+const waits = new Set();
+const warmed = new Set();
+const log = (line) => appendFileSync(join(folder, "seen.jsonl"), `${JSON.stringify(line)}\n`);
+const handleFor = (session) => globalThis[Symbol.for("cortexkit.routing")]?.(session);
+
+function watch(session) {
+  if (watched.has(session)) return;
+  watched.add(session);
+  setInterval(() => {
+    const handle = handleFor(session);
+    const wait = handle?.tool_wait();
+    if (!wait) return;
+    const key = `${session}\n${wait.since}`;
+    if (!waits.has(key)) {
+      waits.add(key);
+      log({ session, kind: "tool_wait", tool_wait: wait });
+    }
+    if (existsSync(join(folder, "warm")) && !warmed.has(key)) {
+      warmed.add(key);
+      const at = Date.now();
+      handle.report({ kind: "cache_touch", at, ttl_ms: TTL_MS, source: "warm" });
+      log({ session, kind: "warm", at });
+    }
+  }, 100).unref?.();
+}
+
+export default {
+  id: "cache-policy-auth-stand-in",
+  async setup(ctx) {
+    if (!folder) return;
+    await ctx.session.hook("http.request", async (draft) => {
+      if (draft.kind !== "primary") return;
+      const handle = handleFor(draft.sessionID);
+      if (!handle) return;
+      const at = Date.now();
+      log({ session: draft.sessionID, kind: "request", cache: handle.cache(), tool_wait: handle.tool_wait(), at });
+      handle.report({ kind: "cache_touch", at, ttl_ms: TTL_MS, source: "response" });
+      watch(draft.sessionID);
+    }, { providerID: "probe" });
+  },
+};
+"#;
+
+/// The session cache policy on a real OpenCode 2 server, with a stand-in auth plugin
+/// ([`CACHE_POLICY_AUTH_STAND_IN`]) and a configuration listing the stand-in model's
+/// provider, so the module declares `cache_policy`. A session whose plan carries `cache`
+/// hands it to the plugin through `cache()` on every request of its run, exactly as the
+/// plan carries it. While the run's plan tool call is held, `tool_wait()` names when the
+/// call was handed to the module, and is `null` on every model request, when none runs.
+/// The plugin's touches move the module's cache clock: a `response` touch at each request,
+/// and a `warm` one during the tool wait, which counts as no step and no spend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_cache_policy_reaches_the_auth_plugin_and_its_touches_move_the_clock() {
+    let folder = crate::tests::scratch::scratch("real-opencode2-cache-policy-auth");
+    let plugin = folder.join("plugin");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("package.json"),
+        r#"{"name": "cache-policy-auth-stand-in", "private": true, "type": "module", "main": "./index.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(plugin.join("index.mjs"), CACHE_POLICY_AUTH_STAND_IN).unwrap();
+    let hosts = crate::opencode2::Hosts {
+        plugins: vec![plugin],
+        env: std::collections::BTreeMap::from([(
+            "THALAMUS_TEST_CACHE_POLICY".to_owned(),
+            folder.to_string_lossy().into_owned(),
+        )]),
+        cache_policy: vec!["probe".into()],
+        ..Default::default()
+    };
+    let rig = Rig::start_hosting("real-opencode2-cache-policy", None, hosts).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_cachepolicy01");
+    let reference = binding.session_ref().unwrap();
+    let describe = rig.call(&binding, "role.describe", json!({})).await;
+    assert!(
+        describe["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("cache_policy")),
+        "{describe}"
+    );
+    let policy = json!({"ttl": "long", "keep_warm": "auto"});
+    let mut named = plan(&["aft", "prefrontal-core"]);
+    named["cache"] = policy.clone();
+    let seen = || -> Vec<Value> {
+        std::fs::read_to_string(folder.join("seen.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    // Waits up to a minute for `done`, failing the test naming `what`.
+    async fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !done() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{what} never happened"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    let touch = || {
+        rig.runner
+            .cache_facts(&reference)
+            .and_then(|facts| facts.touch)
+    };
+
+    let before = crate::now().0;
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN with a cache policy.", "send_id": "turn-1",
+                "model": model(), "plan": named}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    // The tool call is held in the module: the plugin sees it as a tool wait.
+    wait_for("the tool wait", || {
+        seen().iter().any(|line| line["kind"] == "tool_wait")
+    })
+    .await;
+    let wait = seen()
+        .into_iter()
+        .find(|line| line["kind"] == "tool_wait")
+        .unwrap();
+    let since = wait["tool_wait"]["since"].as_u64().unwrap();
+    assert!(since >= before && since <= crate::now().0, "{wait}");
+    // The request that asked for the call touched the cache.
+    let response = touch().expect("no touch reached the module");
+    assert_eq!(response.source, super::cache_policy::Source::Response);
+    assert_eq!(
+        response.expires_at(),
+        Some(response.at + 3_600_000),
+        "{response:?}"
+    );
+    // A warm during the wait moves the clock.
+    std::fs::write(folder.join("warm"), "").unwrap();
+    wait_for("the warm", || {
+        touch().is_some_and(|touch| touch.source == super::cache_policy::Source::Warm)
+    })
+    .await;
+    let warm_at = seen()
+        .into_iter()
+        .find(|line| line["kind"] == "warm")
+        .unwrap()["at"]
+        .as_u64()
+        .unwrap();
+    let warm = touch().unwrap();
+    assert_eq!(warm.at, warm_at);
+    assert!(warm.at >= response.at);
+    assert_eq!(warm.expires_at(), Some(warm_at + 3_600_000));
+
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // Every request of the run read the plan's policy, and no tool wait: none ran then.
+    let requests: Vec<Value> = seen()
+        .into_iter()
+        .filter(|line| line["kind"] == "request" && line["session"] == wait["session"])
+        .collect();
+    assert!(requests.len() >= 2, "{requests:?}");
+    for request in &requests {
+        assert_eq!(request["cache"], policy, "{requests:?}");
+        assert_eq!(request["tool_wait"], Value::Null, "{requests:?}");
+    }
+    // The warm was no step and no spend: the session counted one step per model request,
+    // and its run the same.
+    let head = rig.call(&binding, "session.head", json!({})).await;
+    assert_eq!(
+        head["usage"]["steps"].as_u64(),
+        Some(requests.len() as u64),
+        "{head}"
+    );
+    let result = rig
+        .call(&binding, "run.result", json!({"run_id": run_id}))
+        .await;
+    assert_eq!(
+        result["usage"]["steps"].as_u64(),
+        Some(requests.len() as u64),
+        "{result}"
+    );
+    // The run's last request touched the cache after the warm.
+    let last = touch().unwrap();
+    assert_eq!(last.source, super::cache_policy::Source::Response);
+    assert!(last.at >= warm_at, "{last:?}");
+    rig.running.shutdown().await;
+}
+
 /// An image a tool answered with, stored while the OpenCode 2 codec didn't read a tool
 /// result's `data:` URL as media, has no media record: a descriptors read serves the URL
 /// itself and `session.media_read` knows no such image. At the next start the runner's

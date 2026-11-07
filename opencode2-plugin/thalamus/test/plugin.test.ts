@@ -511,6 +511,42 @@ test("a request names its model, and the module's turn notes reach the routing a
   assert.deepEqual(handle.turn_notes(), []);
 });
 
+test("a request's cache policy reaches the routing accessor, and a plan tool call running in the module is a tool wait", async () => {
+  const ctx = context();
+  const policy = { ttl: "long", keep_warm: "auto" };
+  let answer: unknown = { ...plan, cache: policy };
+  let settle: (value: unknown) => void = () => {};
+  const settled = new Promise((resolve) => { settle = resolve; });
+  const endpoint = module({
+    "/oc2/surface": () => answer,
+    "/oc2/tools/execute": { pending: true },
+    "/oc2/tools/wait": () => settled,
+  });
+  const thalamus = createThalamus({ call: endpoint.call });
+  const accessor = (globalThis as { [key: symbol]: unknown })[Symbol.for("cortexkit.routing")] as RoutingAccessor;
+  const handle = accessor("ses_cache")!;
+  const fields = { sessionID: "ses_cache", tools: { board: {} }, model: { providerID: "anthropic", id: "claude-opus-5-5" },
+    messages: [{ role: "user", content: "go" }] };
+  await thalamus.context(ctx, request(fields));
+  assert.deepEqual(handle.cache(), policy);
+  // A later answer listing none leaves the auth plugin its own settings.
+  answer = { ...plan, cache: null };
+  await thalamus.context(ctx, request(fields));
+  assert.equal(handle.cache(), null);
+
+  await thalamus.prompt(ctx, prompted({ sessionID: "ses_cache", prompt: { text: "hi" }, metadata: { [DELIVERY_KEY]: { mode: "idle_start" } } }));
+  const board = ctx.registered.get("board")!;
+  assert.equal(handle.tool_wait(), null);
+  const before = Date.now();
+  const running = board.execute({ path: "a" }, { sessionID: "ses_cache", id: "call_1", messageID: "msg_1" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const wait = handle.tool_wait();
+  assert.ok(wait && wait.since >= before && wait.since <= Date.now(), JSON.stringify(wait));
+  settle({ result: { outcome: "completed", result: { content: [{ type: "text", text: "done" }] } } });
+  await running;
+  assert.equal(handle.tool_wait(), null, "an answered call is no longer waited on");
+});
+
 test("plan notes follow the user message that started their run, on every request, and a lost anchor is reported", async () => {
   const notes = [
     { after: "msg_u1", texts: ["The persona now answers in French.", 'Tool "board" is no longer available. Do not call it.'] },

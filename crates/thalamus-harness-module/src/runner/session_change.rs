@@ -382,10 +382,11 @@ impl Runner {
         if let Some(answer) = standing(&session, &request, &identity)? {
             return Ok(answer);
         }
-        let spec = plan::PlanSpec::decode(
+        let spec = plan::PlanSpec::decode_with(
             &request.plan,
             self.implements_compaction_for(&session.harness),
             super::groups_for_harness(self.mode, &session.harness),
+            self.declares_cache_policy(&session.harness),
         )?;
         // The plan's model is checked before anything is accepted (`head_selection`).
         let plan_model = self
@@ -544,6 +545,11 @@ impl Runner {
         // rung's point. Sends already admitted under the earlier list stand.
         session.senders = pending.senders.clone();
         session.readers = pending.readers.clone();
+        // So does the cache policy (`cache_policy`): the next run to start takes it, and
+        // a run in progress keeps the one it started with.
+        if self.declares_cache_policy(&session.harness) {
+            super::cache_policy::accept(session.frozen.make_mut(), spec.cache.as_ref());
+        }
         // So does the selected model: a changed `plan.model` governs the next run, with
         // no wait for a tools or text rebuild. An unchanged or absent one records nothing.
         if session.head_selection.plan_accepted(plan_model, self.now()) {

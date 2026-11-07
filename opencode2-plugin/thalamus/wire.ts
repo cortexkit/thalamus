@@ -78,6 +78,14 @@ export type RidePlan = { items: PlanItem[] };
 // result.
 export type TurnNote = { after_tool_use_id: string; text: string };
 
+// llm-runner's `cache::Cache`: a session's cache policy for its current run, as the module
+// lists it (`runner::cache_policy`).
+export type CachePolicy = {
+  ttl?: "none" | "short" | "long";
+  keep_warm?: "off" | "hours" | "always" | "auto";
+  hours?: { from: string; to: string; tz: string };
+};
+
 // `runner::plan_notes::ListedNote`: a plan note, placed as system messages (one per text)
 // right after the user message `after`, which started the run it was delivered in.
 export type PlanNote = { after: string; texts: string[] };
@@ -108,6 +116,9 @@ export type Surface = {
   limits?: { max_output_tokens?: number | null; final_step?: boolean };
   turn_notes?: TurnNote[];
   plan_notes?: PlanNote[];
+  // The cache policy the request's run renders under, `null` for a provider whose auth
+  // plugin the module doesn't hand one to.
+  cache?: CachePolicy | null;
 };
 
 // POST /oc2/surface/confirm (`Runner::confirm_surface`): the surface after the

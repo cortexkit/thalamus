@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 Both modules serve the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.8.17` in `Cargo.toml`): `thalamus-harness`
+`cortexkit-role-llm-runner` (pinned at `=0.8.19` in `Cargo.toml`): `thalamus-harness`
 for OpenCode 2 sessions and `thalamus-pi` for Pi heads. This document says what each
 declares and how this runner behaves where the contract leaves a choice; the
 contract crate defines every op, member and code.
@@ -39,7 +39,10 @@ Both modules also serve the `compaction-runner/v1` ops (`session.entries`,
 (see [Compaction](#compaction)). A group joins a host's list only once that host serves
 it end to end; anything else is refused when a send or plan asks for it.
 `session.export` is a Thalamus extension, not an llm-runner op (see
-[Moving a head to Broca](#moving-a-head-to-broca-sessionexport)).
+[Moving a head to Broca](#moving-a-head-to-broca-sessionexport)). `thalamus-harness` adds
+`cache_policy` to its capabilities only while its configuration lists a provider whose
+auth plugin reads the policy, which none does by default (see
+[Session cache policy](#session-cache-policy-cache_policy)).
 
 ## Sessions
 
@@ -184,6 +187,60 @@ prompt.
   stored before it is sent, and a repeated `request_id` gets that reply back without
   stopping anything new. The runner lists none of its own work yet (`runner.items` is
   empty).
+
+## Session cache policy (`cache_policy`)
+
+On OpenCode 2 a caller may ask how a session's prompt cache lives and is kept warm
+(llm-runner §9.3.5): `cache: {ttl?, keep_warm?, hours?: {from, to, tz}}`. The runner
+never caches or warms anything itself. It carries the request to the auth plugins inside
+the OpenCode 2 server, which write each provider request, and keeps the clock their
+reports move.
+
+- **Declaring.** `thalamus-harness` declares `cache_policy` only while
+  `opencode2.hosts.cache_policy` in its configuration lists at least one provider, by the
+  provider id OpenCode 2 uses (for example `"cache_policy": ["anthropic"]`). List a
+  provider only once the auth plugin release loaded for it reads the policy through the
+  routing accessor's `cache()`: declaring tells callers their request reaches a plugin
+  that acts on it. The list is empty by default, and no release reads `cache()` yet, so
+  nothing is declared. Undeclared, a plan's `cache` is refused naming `plan.cache` and a
+  send's top-level `cache` naming `cache`, as before the group existed. Pi heads don't
+  declare it.
+- **Where it goes.** A plan carries it as `plan.cache`. A session without a plan may carry
+  it as a top-level `cache` on its creating send only: any later send carrying `cache` is
+  refused naming `cache`, even with the same value, and so is a send carrying both a plan
+  and a top-level `cache`.
+- **Checks.** Before anything is accepted the runner checks the request's shape with the
+  contract crate (`cache::check_plan` for a plan, `cache::check_send` for a send) and
+  `hours.tz` against the IANA time zone database compiled into the module, the same on
+  every platform. Each refusal is `invalid_params` naming the contract's field, such as
+  `plan.cache.keep_warm` for `ttl: none` with a warming mode or `cache.hours.tz` for an
+  unknown zone. A refresh's `plan.cache` is checked the same way.
+- **Frozen per run.** The session keeps the latest accepted request; a refresh replaces
+  it at once, even while the rest of the plan waits for its policy's point. A run takes
+  the request in effect when it starts and keeps it to its end, so a refresh reaches the
+  next run to start, including one whose send was accepted before the refresh, and
+  never a run in progress.
+- **What the plugin reads.** Each model request's answer from the module lists the
+  request its run renders under, as `cache`, with `keep_warm` always stated (`off` when
+  the request left it out). A run with no request lists `{"keep_warm": "off"}`, the
+  contract's default: warming never becomes a cost nobody asked for, and the provider's
+  normal lifetime applies. A request to a provider the configuration doesn't list gets
+  `null`, and that provider's plugin keeps its own settings. The bridge plugin hands the
+  value to the auth plugin through the routing handle's synchronous `cache()`, which is
+  also `null` before the module has answered any request of the session since the server
+  started. The handle's `tool_wait()` answers `{since}`, the time the oldest plan tool
+  call of the session still running in the module was handed to it, or `null`.
+- **Reports.** The auth plugin reports through the handle's `report`:
+  `{kind: "cache_touch", at, ttl_ms, source}`, with the lifetime the provider applied in
+  milliseconds or `"implicit"` and `source` `response` or `warm`, and
+  `{kind: "cache_warm_stopped", at, reason}`. The bridge numbers them with the session's
+  other reports, and sends the newest touch it couldn't deliver again just before the
+  session's next report. The module keeps each session's newest touch, which sets its
+  cache expiry (`at + ttl_ms`; none for `implicit`), and its newest stop with the reason
+  as given. Both are kept in memory: after a module start the expiry is unknown until
+  the next touch. A `warm` touch moves only that clock: it is never a step, a notice or
+  spend, and never moves `last_prompt_tokens`. The runner doesn't yet put cache facts on
+  `step.finished.v1`, which it doesn't publish.
 
 ## Reads
 

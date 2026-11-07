@@ -1,0 +1,403 @@
+//! Session cache policy (llm-runner `cache_policy`, contract §9.3.5) on a host whose auth
+//! plugins write the provider request: OpenCode 2, through the routing accessor its plugin
+//! installs (`opencode2-plugin/thalamus/routing.ts`).
+//!
+//! The runner never caches or warms anything itself. It takes the caller's request, keeps
+//! it fixed for each run, hands it to the auth plugin, and keeps the clock the plugin's
+//! reports move:
+//!
+//! - **The request.** A plan carries it as `plan.cache`; a session without a plan may
+//!   carry a top-level `cache` on its creating send only. Both are checked before anything
+//!   is written ([`check_plan`], [`check_send`]): the contract's shape checks, then the
+//!   zone of `hours.tz` against the IANA database bundled into this build. The session
+//!   keeps the latest accepted request in its frozen members under [`FIELD`]: a refresh
+//!   replaces it at once, and a run takes the value in effect when it starts
+//!   (`RunRecord::cache`), so a refresh reaches the next run and never one in progress.
+//! - **The step answer.** Each model request's answer lists, as `cache`, the request its
+//!   run renders under, with `keep_warm` always stated ([`Runner::answer_cache`]). A run
+//!   that carries none answers `{"keep_warm": "off"}`, the contract's default, so
+//!   warming never becomes a cost nobody asked for, and the provider's normal lifetime
+//!   applies. The answer is `null`, meaning "use the plugin's own settings", only for a
+//!   request to a provider the configuration doesn't list. The plugin hands it to the auth
+//!   plugin through the routing handle's `cache()`.
+//! - **The reports.** The auth plugin reports through the handle's `report`:
+//!   `{kind: "cache_touch", at, ttl_ms, source}` when a provider answer (`response`) or a
+//!   keep-warm request (`warm`) touched the cache, with the lifetime the provider applied
+//!   in milliseconds or `"implicit"`; and `{kind: "cache_warm_stopped", at, reason}`.
+//!   The newest touch sets the session's expiry clock (`at + ttl_ms`), and the newest stop
+//!   is kept beside it ([`Facts`]). Both live in memory only: after a module start the
+//!   clock is unknown until the next touch. A warm touch moves only that clock. It is
+//!   never a step, a notice or usage, and never moves `last_prompt_tokens`, all of which
+//!   come from the requests the host stores.
+//! - **Declaring.** OpenCode 2 declares the group only while its configuration names at
+//!   least one provider whose auth plugin reads `cache()` (`opencode2.hosts.cache_policy`).
+//!   Without it, `plan.cache` and a top-level `cache` are refused by name, as before, and
+//!   every step answer's `cache` is `null`.
+use super::*;
+use cortexkit_role_llm_runner::cache::{self, Cache, ErrorBody};
+
+/// The send member and the frozen session member holding the latest accepted request.
+pub(crate) const FIELD: &str = "cache";
+
+/// The report kinds the auth plugin sends about the session's prompt cache.
+pub(crate) mod kinds {
+    pub const TOUCH: &str = "cache_touch";
+    pub const WARM_STOPPED: &str = "cache_warm_stopped";
+}
+
+/// The longest stop reason kept, in bytes. The contract names short reasons
+/// (`cost-cap`, `count-cap`, `outside-hours`, ...), and any reason is recorded as given,
+/// but a report can't make the module hold an arbitrarily long string: a longer one is
+/// cut.
+const MAX_REASON_BYTES: usize = 256;
+
+/// What the runner keeps in memory for cache policy: the providers whose auth plugin
+/// reads the request, and each session's newest cache facts.
+#[derive(Default)]
+pub(crate) struct State {
+    /// The providers OpenCode 2's configuration names (`hosts.cache_policy`). Any at all
+    /// declares the group for OpenCode 2 sessions.
+    providers: std::sync::RwLock<Vec<String>>,
+    sessions: Mutex<BTreeMap<String, Facts>>,
+}
+
+/// A session's cache facts as the auth plugin last reported them, since this module
+/// started.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Facts {
+    /// The newest touch, by its `at`.
+    pub touch: Option<Touch>,
+    /// The newest time warming stopped, by its `at`.
+    pub stopped: Option<Stop>,
+}
+
+impl Facts {
+    /// When the session's cache expires by the newest touch: `None` while that is unknown
+    /// (no touch since this module started) or the provider caches without a stated
+    /// lifetime.
+    // Only tests read the clock so far: its reader is llm-runner's step report
+    // (`StepFinished.cache`), and this runner doesn't publish step events yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn expires_at(&self) -> Option<u64> {
+        self.touch.as_ref().and_then(Touch::expires_at)
+    }
+}
+
+/// One cache touch the auth plugin reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Touch {
+    /// Epoch milliseconds: when the provider's answer arrived, or the warm was answered.
+    pub at: u64,
+    pub lifetime: Lifetime,
+    pub source: Source,
+}
+
+impl Touch {
+    pub(crate) fn expires_at(&self) -> Option<u64> {
+        match self.lifetime {
+            Lifetime::Ms(ms) => Some(self.at.saturating_add(ms)),
+            Lifetime::Implicit => None,
+        }
+    }
+}
+
+/// The lifetime a provider applied to a touch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lifetime {
+    Ms(u64),
+    /// The provider caches without a stated lifetime.
+    Implicit,
+}
+
+/// What touched the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// A real model request.
+    Response,
+    /// A keep-warm request.
+    Warm,
+}
+
+/// Warming stopped, as the auth plugin reported it, with its reason exactly as given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stop {
+    pub at: u64,
+    pub reason: String,
+}
+
+/// A request's refusal from the contract's checks, as the runner's refusal.
+fn refusal(body: ErrorBody) -> Refusal {
+    Refusal::new(&body.code, &body.message, Some(body.detail))
+}
+
+/// Refuses `hours.tz` when it names no zone in the IANA database bundled into this build,
+/// naming `field`. The contract leaves zone recognition to the runner; the bundled copy
+/// answers the same on every platform the module runs on.
+fn check_zone(cache: &Cache, field: &str) -> Result<(), Refusal> {
+    let Some(hours) = &cache.hours else {
+        return Ok(());
+    };
+    if jiff::tz::db().get(&hours.tz).is_err() {
+        return Err(Refusal::new(
+            errors::INVALID_PARAMS,
+            "hours.tz names no IANA time zone this runner knows",
+            Some(json!({ "field": field })),
+        ));
+    }
+    Ok(())
+}
+
+/// Decodes and checks a plan's `cache` before the plan is accepted, on a runner declaring
+/// the group: `Ok(None)` when the plan carries none.
+pub(crate) fn check_plan(plan: &Map<String, Value>) -> Result<Option<Cache>, Refusal> {
+    let cache = cache::check_plan(plan).map_err(refusal)?;
+    if let Some(cache) = &cache {
+        check_zone(cache, "plan.cache.hours.tz")?;
+    }
+    Ok(cache)
+}
+
+/// Decodes and checks a send's top-level `cache` before anything is written, on a runner
+/// declaring the group: `Ok(None)` when the send carries none. `creating` is whether the
+/// send creates the session. Only a planless session's creating send may carry it: a
+/// send beside a plan, and any later send, are refused naming `cache` even when the value
+/// is unchanged.
+pub(crate) fn check_send(
+    object: &Map<String, Value>,
+    creating: bool,
+) -> Result<Option<Cache>, Refusal> {
+    let Some(value) = object.get(FIELD) else {
+        return Ok(None);
+    };
+    if object.get("plan").is_some_and(|plan| !plan.is_null()) {
+        return Err(Refusal::new(
+            errors::INVALID_PARAMS,
+            "a send with a plan carries its cache policy as plan.cache",
+            Some(json!({ "field": FIELD })),
+        ));
+    }
+    if !creating {
+        return Err(Refusal::new(
+            errors::INVALID_PARAMS,
+            "cache is fixed by the session's creating send; later sends omit it",
+            Some(json!({ "field": FIELD })),
+        ));
+    }
+    let cache: Cache =
+        serde_json::from_value(value.clone()).map_err(|_| Refusal::invalid(FIELD))?;
+    cache::check_send(&cache).map_err(refusal)?;
+    check_zone(&cache, "cache.hours.tz")?;
+    Ok(Some(cache))
+}
+
+/// The latest accepted request kept in a session's frozen members, if any.
+pub(crate) fn of_frozen(frozen: &Map<String, Value>) -> Option<Cache> {
+    serde_json::from_value(frozen.get(FIELD)?.clone()).ok()
+}
+
+/// Makes `cache` the latest accepted request in a session's frozen members, or removes
+/// it: a plan without `cache` leaves the session on the runner's defaults.
+pub(crate) fn accept(frozen: &mut Map<String, Value>, cache: Option<&Cache>) {
+    match cache.and_then(|cache| serde_json::to_value(cache).ok()) {
+        Some(value) => {
+            frozen.insert(FIELD.to_owned(), value);
+        }
+        None => {
+            frozen.remove(FIELD);
+        }
+    }
+}
+
+/// A touch report's members, or `None` when one is missing or malformed: `at` a whole
+/// number of milliseconds, `ttl_ms` a number of milliseconds (a fraction is dropped) or
+/// `"implicit"`, and `source` `response` or `warm`.
+fn touch_of(report: &Value) -> Option<Touch> {
+    let at = report["at"].as_u64()?;
+    let lifetime = match &report["ttl_ms"] {
+        Value::String(text) if text == "implicit" => Lifetime::Implicit,
+        value => Lifetime::Ms(value.as_u64().or_else(|| {
+            value
+                .as_f64()
+                .filter(|ms| ms.is_finite() && *ms >= 0.0)
+                .map(|ms| ms as u64)
+        })?),
+    };
+    let source = match report["source"].as_str()? {
+        "response" => Source::Response,
+        "warm" => Source::Warm,
+        _ => return None,
+    };
+    Some(Touch {
+        at,
+        lifetime,
+        source,
+    })
+}
+
+/// A stop report's members, or `None` when one is missing or malformed. The reason is
+/// kept as given, cut to [`MAX_REASON_BYTES`].
+fn stop_of(report: &Value) -> Option<Stop> {
+    let at = report["at"].as_u64()?;
+    let reason = report["reason"].as_str()?;
+    let mut end = reason.len().min(MAX_REASON_BYTES);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(Stop {
+        at,
+        reason: reason[..end].to_owned(),
+    })
+}
+
+impl Runner {
+    /// Takes OpenCode 2's configured providers whose auth plugin reads the request.
+    pub(crate) fn declare_cache_policy(&self, providers: &[String]) {
+        *self
+            .cache
+            .providers
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = providers.to_vec();
+    }
+
+    /// Whether sessions on `harness` take a cache policy: OpenCode 2's, while its
+    /// configuration names a provider whose auth plugin reads it.
+    pub(crate) fn declares_cache_policy(&self, harness: &str) -> bool {
+        self.mode != crate::config::ModuleMode::PiHeads
+            && harness == crate::opencode2::HARNESS
+            && !self
+                .cache
+                .providers
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+    }
+
+    /// OpenCode 2's `role.describe`, with `cache_policy` among its capabilities while the
+    /// group is declared.
+    pub(crate) fn describe_cache_policy(&self, mut describe: Value) -> Value {
+        if self.declares_cache_policy(crate::opencode2::HARNESS) {
+            if let Some(capabilities) = describe["capabilities"].as_array_mut() {
+                capabilities.push(json!(cortexkit_role_llm_runner::capabilities::CACHE_POLICY));
+            }
+        }
+        describe
+    }
+
+    /// The request a model request of the session renders under: its active run's, fixed
+    /// when the run started. A request whose run the runner hasn't recorded yet (a turn
+    /// the person typed into the host) takes the session's latest accepted request, which
+    /// is what a run starting then would take.
+    pub(crate) fn request_cache(&self, session_ref: &str) -> Result<Option<Cache>, Error> {
+        let runs: Vec<RunRecord> = self.store.snapshot(session_ref, |tx| tx.live_runs())?;
+        if let Some(run) = runs.into_iter().rev().find(|run| run.state == "active") {
+            return Ok(run.cache);
+        }
+        Ok(self
+            .session(session_ref)
+            .map_err(|r| r.message)?
+            .and_then(|session| of_frozen(&session.frozen)))
+    }
+
+    /// Puts the request a model request to `provider` renders under in its answer, as
+    /// `cache`, with `keep_warm` stated even where the request left it out, since the
+    /// contract reads an omitted mode as `off`. A run without a request answers
+    /// `{"keep_warm": "off"}`. A provider the configuration doesn't list answers `null`:
+    /// its auth plugin doesn't read the request, and keeps its own settings.
+    pub(crate) fn answer_cache(
+        &self,
+        session_ref: &str,
+        provider: Option<&str>,
+        answer: &mut Value,
+    ) -> Result<(), Error> {
+        let listed = self.mode != crate::config::ModuleMode::PiHeads
+            && provider.is_some_and(|provider| {
+                self.cache
+                    .providers
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .any(|listed| listed == provider)
+            });
+        answer[FIELD] = if listed {
+            let mut cache = self.request_cache(session_ref)?.unwrap_or_default();
+            cache.keep_warm = Some(cache.keep_warm());
+            serde_json::to_value(cache)?
+        } else {
+            Value::Null
+        };
+        Ok(())
+    }
+
+    /// The session's cache facts since this module started, if the auth plugin reported
+    /// any.
+    // Only tests read them so far, as for [`Facts::expires_at`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn cache_facts(&self, session_ref: &str) -> Option<Facts> {
+        self.cache
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+            .cloned()
+    }
+
+    /// Takes a cache report from the session's auth plugin, and says whether it was one.
+    /// Any other report is left to the caller. A malformed one is dropped. Only the newest
+    /// touch and the newest stop are kept, so a touch the plugin's bridge sends again after
+    /// a newer one arrived changes nothing.
+    pub(crate) fn take_cache_report(&self, session_ref: &str, report: &Value) -> bool {
+        match report["kind"].as_str() {
+            Some(kinds::TOUCH) => {
+                let Some(touch) = touch_of(report) else {
+                    tracing::debug!(target: "runner", session = %session_ref,
+                        "a malformed cache_touch report was dropped");
+                    return true;
+                };
+                let mut sessions = self
+                    .cache
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let facts = sessions.entry(session_ref.to_owned()).or_default();
+                if facts
+                    .touch
+                    .as_ref()
+                    .is_none_or(|newest| newest.at <= touch.at)
+                {
+                    tracing::debug!(target: "runner", session = %session_ref, at = touch.at,
+                        expires_at = ?touch.expires_at(), source = ?touch.source,
+                        "the session's prompt cache was touched");
+                    facts.touch = Some(touch);
+                }
+                true
+            }
+            Some(kinds::WARM_STOPPED) => {
+                let Some(stop) = stop_of(report) else {
+                    tracing::debug!(target: "runner", session = %session_ref,
+                        "a malformed cache_warm_stopped report was dropped");
+                    return true;
+                };
+                let mut sessions = self
+                    .cache
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let facts = sessions.entry(session_ref.to_owned()).or_default();
+                if facts
+                    .stopped
+                    .as_ref()
+                    .is_none_or(|newest| newest.at <= stop.at)
+                {
+                    tracing::info!(target: "runner", session = %session_ref, at = stop.at,
+                        reason = %stop.reason, "the auth plugin stopped warming the session's prompt cache");
+                    facts.stopped = Some(stop);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

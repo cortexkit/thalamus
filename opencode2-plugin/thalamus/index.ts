@@ -25,7 +25,7 @@ import { rememberHostMedia } from "./host-media.ts";
 import { carriesRides, placePlanNotes, renderWithPlan, UNRECORDED_RENDER_EPOCH, withRides } from "./render.ts";
 import type { Message } from "./render.ts";
 import { restoreRow } from "./restore.ts";
-import { installRouting, rememberTurnNotes } from "./routing.ts";
+import { installRouting, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
 import { installVault } from "./vault.ts";
 import { load } from "./vendor/compaction-view/index.mjs";
 import type {
@@ -284,6 +284,9 @@ export function createThalamus({
         const call_key = context?.messageID && call_id ? `${context.messageID}/${call_id}` : undefined;
         const cancel = () => { void call("/oc2/tools/cancel", { session_id, call_id, call_key }).catch(onError); };
         context?.signal?.addEventListener?.("abort", cancel, { once: true });
+        // The auth plugins read the running call through the routing accessor's
+        // `tool_wait()`, to keep the session's cache warm while it waits.
+        const finished = toolCallStarted(session_id);
         try {
           // The reply limit is the one the call's own session's plan declares; the
           // registered definition stands in only for a session no request was seen of.
@@ -308,6 +311,7 @@ export function createThalamus({
           if (outcome?.outcome === "completed") return toolResult(outcome.result);
           throw failure(JSON.stringify(outcome ?? { outcome: "invalid_reply" }));
         } finally {
+          finished();
           context?.signal?.removeEventListener?.("abort", cancel);
         }
       },
@@ -456,6 +460,9 @@ export function createThalamus({
     // accessor's `turn_notes()` when it writes this request. The module has already taken
     // them out of the plan's rides, so none is appended to its tool result here.
     rememberTurnNotes(event.sessionID, surface.turn_notes);
+    // The cache policy the request's run renders under, which the auth plugin reads
+    // through the accessor's `cache()` when it writes this request.
+    rememberCache(event.sessionID, surface.cache);
     allowed.set(event.sessionID, new Map(surface.tools.map((tool) => [tool.name, tool])));
     const offered: SessionContext["tools"] = event.tools ?? {};
     const missing = surface.tools.filter((tool) => !offered[tool.name]);

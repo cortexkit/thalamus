@@ -13,6 +13,7 @@
 //! refused with the contract's own code, and a refusal writes nothing.
 mod attachments;
 mod billing;
+mod cache_policy;
 pub(crate) mod compaction;
 // Test-only crash points for the conformance kit; see the module's doc.
 mod admission;
@@ -1277,6 +1278,11 @@ pub(crate) struct RunRecord {
     /// fixed for the run: a send joining it may not name another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<thalamus_harness::ledger::RunModel>,
+    /// The session cache policy the run renders under ([`cache_policy`]): the session's
+    /// latest accepted request as the run starts, fixed then, so a refresh reaches the
+    /// next run and never this one. Absent when the run started without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<cortexkit_role_llm_runner::cache::Cache>,
 }
 impl RunRecord {
     fn terminal(&self) -> bool {
@@ -1339,6 +1345,9 @@ pub struct Runner {
     live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
     /// Each session's plan tool calls handed out since its newest stored reply.
     dispatched_calls: dispatched_calls::DispatchedCalls,
+    /// The providers whose auth plugin reads a session's cache policy, and each session's
+    /// cache clock as that plugin reported it ([`cache_policy`]).
+    cache: cache_policy::State,
     lifecycle: lifecycle::Lifecycle,
     late_landing_proofs: std::sync::atomic::AtomicU64,
     history_read_retries: std::sync::atomic::AtomicU64,
@@ -1606,6 +1615,7 @@ impl Runner {
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
             live_events: Mutex::new(BTreeMap::new()),
             dispatched_calls: Default::default(),
+            cache: Default::default(),
             lifecycle,
             late_landing_proofs: std::sync::atomic::AtomicU64::new(0),
             history_read_retries: std::sync::atomic::AtomicU64::new(0),
@@ -1988,7 +1998,7 @@ impl Runner {
                 }
                 // The module serving OpenCode 2 sessions describes what they get.
                 if self.hosts.contains_key(crate::opencode2::HARNESS) {
-                    return text(describe_opencode2());
+                    return text(self.describe_cache_policy(describe_opencode2()));
                 }
                 // Advertised limits must be enforced by every registered host.
                 let limits = self

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RoutingAccessor } from "../routing.ts";
-import { installRouting, MAX_DEADLINE_MS, rememberTurnNotes } from "../routing.ts";
+import { installRouting, MAX_DEADLINE_MS, rememberCache, rememberTurnNotes, toolCallStarted } from "../routing.ts";
 import type { ModuleCall } from "../wire.ts";
 import { fake } from "./fakes.ts";
 import type { Recorded } from "./fakes.ts";
@@ -89,4 +89,117 @@ test("turn-note reports go to the module like any other report", async () => {
     { session_id: "ses_reports", op: "report", sequence: 2,
       report: { kind: "turn_note_skipped", after_tool_use_id: "toolu_1", reason: "anchor_missing" } },
   ]);
+});
+
+test("cache() answers the policy the module listed for the session's newest request, as a fresh copy", () => {
+  installRouting(fake<ModuleCall>(async () => ({})));
+  const handle = handleFor("ses_cache");
+  assert.equal(handle.cache(), null, "no answer since this server started");
+  const policy = { ttl: "long", keep_warm: "hours", hours: { from: "22:00", to: "06:00", tz: "Europe/Istanbul" } };
+  rememberCache("ses_cache", policy);
+  const read = handle.cache()!;
+  assert.deepEqual(read, policy);
+  read.hours!.tz = "changed by a caller";
+  read.keep_warm = "always";
+  assert.deepEqual(handle.cache(), policy, "a caller's edit never reaches the next read");
+  assert.notEqual(handle.cache(), handle.cache());
+  assert.equal(handleFor("ses_other").cache(), null, "another session has none");
+  // Only the members listed are present: a reader checking members by key sees no others.
+  rememberCache("ses_cache", { keep_warm: "off" });
+  assert.deepEqual(Reflect.ownKeys(handle.cache()!), ["keep_warm"]);
+  // An accessor a later plugin instance installed reads the same policy.
+  installRouting(fake<ModuleCall>(async () => ({})));
+  assert.deepEqual(handleFor("ses_cache").cache(), { keep_warm: "off" });
+  // An answer listing none, or something unusable, clears it.
+  rememberCache("ses_cache", null);
+  assert.equal(handle.cache(), null);
+  rememberCache("ses_cache", { keep_warm: "off" });
+  rememberCache("ses_cache", "long");
+  assert.equal(handle.cache(), null);
+});
+
+test("tool_wait() names the start of the session's oldest running plan tool call, read afresh", () => {
+  installRouting(fake<ModuleCall>(async () => ({})));
+  const handle = handleFor("ses_wait");
+  assert.equal(handle.tool_wait(), null);
+  const first = toolCallStarted("ses_wait", 1_000);
+  const second = toolCallStarted("ses_wait", 2_000);
+  const elsewhere = toolCallStarted("ses_elsewhere", 500);
+  assert.deepEqual(handle.tool_wait(), { since: 1_000 });
+  const read = handle.tool_wait()!;
+  read.since = 0;
+  assert.deepEqual(handle.tool_wait(), { since: 1_000 }, "a caller's edit never reaches the next read");
+  first();
+  assert.deepEqual(handle.tool_wait(), { since: 2_000 });
+  first();
+  assert.deepEqual(handle.tool_wait(), { since: 2_000 }, "a call ends once");
+  second();
+  assert.equal(handle.tool_wait(), null);
+  assert.deepEqual(handleFor("ses_elsewhere").tool_wait(), { since: 500 });
+  elsewhere();
+  assert.equal(handleFor("ses_elsewhere").tool_wait(), null);
+  // A call with no session counts for none.
+  toolCallStarted(undefined)();
+});
+
+test("a cache touch the module didn't get goes again with the session's next report, unless a newer one replaced it", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  let failing = true;
+  installRouting(fake<ModuleCall>(async (_path: string, body: Record<string, unknown>) => {
+    bodies.push(body);
+    if (failing) throw new Error("module down");
+    return {};
+  }));
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const handle = handleFor("ses_touch");
+  const touch = (at: number, source = "response") => ({ kind: "cache_touch", at, ttl_ms: 3_600_000, source });
+  handle.report(touch(1_000));
+  await settle();
+  failing = false;
+  handle.report({ kind: "turn_notes_supported", model: "m", supported: true });
+  await settle();
+  assert.deepEqual(bodies.map(({ sequence, report }) => [sequence, report]), [
+    [1, touch(1_000)],
+    [2, touch(1_000)],
+    [3, { kind: "turn_notes_supported", model: "m", supported: true }],
+  ]);
+  // Delivered now: the next report goes alone.
+  bodies.length = 0;
+  handle.report({ kind: "cache_warm_stopped", at: 2_000, reason: "count-cap" });
+  await settle();
+  assert.deepEqual(bodies.map(({ sequence }) => sequence), [4]);
+  // A failed touch that a newer one replaced is never sent again: only the newest matters.
+  bodies.length = 0;
+  failing = true;
+  handle.report(touch(3_000));
+  await settle();
+  failing = false;
+  handle.report(touch(4_000, "warm"));
+  handle.report({ kind: "cache_warm_stopped", at: 5_000, reason: "cost-cap" });
+  await settle();
+  assert.deepEqual(bodies.map(({ report }) => report), [
+    touch(3_000),
+    touch(4_000, "warm"),
+    { kind: "cache_warm_stopped", at: 5_000, reason: "cost-cap" },
+  ]);
+  // The plugin may change the record it reported; what goes again is what it reported.
+  bodies.length = 0;
+  failing = true;
+  const changing = touch(6_000);
+  handle.report(changing);
+  await settle();
+  changing.at = 0;
+  failing = false;
+  handle.report({ kind: "turn_note_skipped", after_tool_use_id: "toolu_1", reason: "anchor_missing" });
+  await settle();
+  assert.deepEqual(bodies.map(({ report }) => (report as { at?: number }).at), [6_000, 6_000, undefined]);
+  // Another session's reports never carry this one's touch.
+  bodies.length = 0;
+  failing = true;
+  handle.report(touch(7_000));
+  await settle();
+  failing = false;
+  handleFor("ses_touch_other").report({ kind: "turn_notes_supported", model: "m", supported: false });
+  await settle();
+  assert.deepEqual(bodies.map(({ session_id }) => session_id), ["ses_touch", "ses_touch_other"]);
 });
