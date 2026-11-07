@@ -1114,15 +1114,30 @@ fn record_canonical(
             if let Some(live_id) = canonical_live_id(event) {
                 started["live_id"] = json!(live_id);
             }
-            // A reader acting on a user message's start reads its row by `mid`, with the
-            // sender of the send that stored it (runner contract `message_senders`). On Pi
-            // that sender is bound when the extension reports the delivery landed, which
-            // can come after Pi stored the message: hold the start until the runner has
-            // stored the message and knows its sender, or knows no send is waiting.
-            if matches!(role, Some("user" | "custom")) && !sender_settled(tx, mid)? {
-                recorded["held"] = json!({"event": started, "order": order});
+            // A reader acting on a message's start reads its row by `mid`.
+            // - A user or custom message's row carries the sender of the send that stored
+            //   it (runner contract `message_senders`). On Pi that sender is bound when the
+            //   extension reports the delivery landed, which can come after Pi stored the
+            //   message: hold the start until the runner has stored the message and knows
+            //   its sender, or knows no send is waiting.
+            // - Pi's extension reports any other message's start and finish (a reply, say)
+            //   before the batch that stores it, so that a run never ends ahead of its
+            //   reply. Sent at once, the finish would name no ordinal, and a reader reading
+            //   history from the message would find no row yet: hold both until the write
+            //   that stores the message.
+            let hold = if matches!(role, Some("user" | "custom")) {
+                (!sender_settled(tx, mid)?).then_some(false)
             } else {
-                control(tx, started);
+                (harness == "pi" && tx.message_assignment(mid)?.is_none()).then_some(true)
+            };
+            match hold {
+                Some(stored_only) => {
+                    recorded["held"] = json!({"event": started, "order": order});
+                    if stored_only {
+                        recorded["held"]["stored_only"] = json!(true);
+                    }
+                }
+                None => control(tx, started),
             }
             recorded["started"] = json!(true);
         }
@@ -1224,10 +1239,11 @@ fn sender_settled(tx: &mut store::Tx<'_>, mid: &str) -> rusqlite::Result<bool> {
         && (tx.message_send_facts(mid)?.sender.is_some() || !tx.delivery_awaiting_binding()?))
 }
 
-/// Send each held user-message start whose sender is now settled, with its finish if
-/// that arrived meanwhile. Runs after the runner stores entries and after a delivery is
-/// bound to its message. A start held while a handed delivery never lands stays held
-/// until that delivery settles.
+/// Send each held message start that may go out now, with its finish if that arrived
+/// meanwhile: a user message's once its sender is settled, any other message's once it
+/// is stored. Runs after the runner stores entries and after a delivery is bound to its
+/// message. A start held while a handed delivery never lands stays held until that
+/// delivery settles.
 pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bool> {
     let (_, mut state) = tx.transport()?;
     let held: Vec<String> = state["canonical_controls"]
@@ -1242,25 +1258,35 @@ pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bo
         .unwrap_or_default();
     let mut changed = false;
     for mid in held {
-        if !sender_settled(tx, &mid)? {
+        let ready = if state["canonical_controls"][&mid]["held"]["stored_only"] == true {
+            tx.message_assignment(&mid)?.is_some()
+        } else {
+            sender_settled(tx, &mid)?
+        };
+        if !ready {
             continue;
         }
-        let held = state["canonical_controls"][&mid]["held"].take();
-        let order = held["order"].as_u64().unwrap_or(0);
-        tx.event(json!({"event": held["event"], "_order": order}));
-        if let Some(finish) = held["finish_order"].as_u64() {
-            canonical_finished(tx, &mid, finish)?;
-        }
-        state["canonical_controls"][&mid]
-            .as_object_mut()
-            .expect("object")
-            .remove("held");
+        release_held(tx, &mut state, &mid)?;
         changed = true;
     }
     if changed {
         tx.put_transport(&state)?;
     }
     Ok(changed)
+}
+
+/// Send `mid`'s held start, and its finish if that arrived meanwhile, and forget it.
+fn release_held(tx: &mut store::Tx<'_>, state: &mut Value, mid: &str) -> rusqlite::Result<()> {
+    let held = state["canonical_controls"][mid]["held"].take();
+    let order = held["order"].as_u64().unwrap_or(0);
+    tx.event(json!({"event": held["event"], "_order": order}));
+    if let Some(finish) = held["finish_order"].as_u64() {
+        canonical_finished(tx, mid, finish)?;
+    }
+    if let Some(recorded) = state["canonical_controls"][mid].as_object_mut() {
+        recorded.remove("held");
+    }
+    Ok(())
 }
 
 /// A canonical `message_started`'s `live_id`, when it names a well-formed one.
@@ -1849,7 +1875,23 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
         }
     }
     // A run's end closes every canonical lifecycle it left open; the next run's frames
-    // start their own. A held user-message start stays until its sender settles.
+    // start their own. A Pi message held for its entry goes out first, ahead of the run's
+    // end, even if its entry never came (its finish then names no ordinal): a reply never
+    // ends after its run. A held user-message start stays until its sender settles.
+    let unstored: Vec<String> = state["canonical_controls"]
+        .as_object()
+        .map(|controls| {
+            controls
+                .iter()
+                .filter(|(_, recorded)| recorded["held"]["stored_only"] == true)
+                .map(|(mid, _)| mid.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    for mid in unstored {
+        release_held(tx, &mut state, &mid)?;
+        changed = true;
+    }
     if let Some(controls) = state
         .get_mut("canonical_controls")
         .and_then(Value::as_object_mut)
