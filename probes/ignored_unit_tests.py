@@ -111,6 +111,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_streams_live_after_a_template_send",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refuses_a_variant_its_model_cant_run",
+    # The same setup with the module's vault relay and a stand-in vault behind it: the
+    # head's stand-in auth plugin reads its share through the accessor the extension
+    # installs, gets the vault's receipt field for field and not_found outside its share.
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_relay",
     # THALAMUS_OPENCODE2_BIN (2.2.3) and python3 (loopback model): the module starts the
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.
@@ -180,6 +184,10 @@ LOCAL_HOST_BINARY = {
     # through to a ride while the model takes none, and once it does, a note is listed
     # with the same anchor and text on every later request of the session.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request",
+    # The same server started with the module's vault relay switched on and a stand-in vault
+    # behind it: a stand-in auth plugin reads its share through the accessor the bridge
+    # plugin installs, gets the vault's receipt field for field and not_found outside it.
+    "thalamus-harness-module vault_relay::real_tests::real_opencode2_auth_plugin_reads_its_share_through_the_vault_relay",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_marks_are_served_and_refused_before_any_write",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",
@@ -369,8 +377,26 @@ LOCAL_CAPACITY = {
     "thalamus-harness-module runner::store::unread_rows::tests::reclaims_a_million_unread_rows_in_short_batches",
 }
 
+# Ignored tests another test runs as a separate process: each does nothing unless the
+# variable its parent sets is present. They run whenever their parent runs, in CI too.
+MODULE_PROCESSES = {
+    # The module processes vault_relay::identity_tests start the way the daemon starts a
+    # module (its nonce pipe inherited, its SUBC_ variables set); each starts one host and
+    # reports what that host holds.
+    "thalamus-harness-module vault_relay::identity_tests::opencode2_module",
+    "thalamus-harness-module pi_hosted::tests::identity::pi_head_module",
+}
 
-REGISTERED = CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY
+# Run by hand against a running module, when its vault relay is first switched on: one read
+# through the relay with the live vault behind it. It prints ids and record versions only.
+LIVE_CANARIES = {
+    "thalamus-harness-module vault_relay::tests::relay::canary_reads_through_a_running_relay",
+}
+
+
+REGISTERED = (
+    CORPUS_REPLAYS | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES
+)
 
 # Test modules that compile only on Linux (`#![cfg(target_os = "linux")]`): they start and
 # stop real host processes, which the fleet's process rule allows only on the Linux build
@@ -383,7 +409,9 @@ LINUX_ONLY_MODULES = (
     "thalamus-harness-claude mcp::tests::live::",
     "thalamus-harness-codex host::tests::",
     "thalamus-harness-codex mcp::tests::live_tests::",
+    "thalamus-harness-module pi_hosted::tests::identity::",
     "thalamus-harness-module pi_hosted::tests::real::",
+    "thalamus-harness-module vault_relay::identity_tests::",
     "thalamus-harness-opencode host::tests::",
     "thalamus-harness-pi host::tests::",
 )

@@ -186,6 +186,61 @@ mod relay {
     }
 
     #[tokio::test]
+    async fn the_opencode2_servers_get_the_relay_only_when_the_configuration_turns_it_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let configured: BTreeMap<String, String> = [
+            ("CLAUSTRUM_SUBC_CONNECTION", "/vault/claustrum.json"),
+            ("OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR", "/state/antigravity"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+        let host = || {
+            crate::opencode2::Opencode2Host::new(
+                ledger.clone(),
+                crate::opencode2::Config {
+                    executable: "/opt/opencode".into(),
+                    plugin: "/opt/plugin".into(),
+                    providers: json!({}),
+                    hosts: crate::opencode2::Hosts {
+                        env: configured.clone(),
+                        ..Default::default()
+                    },
+                },
+                dir.path(),
+            )
+        };
+        let vault = || -> Arc<dyn Vault> { StandIn::new() };
+        // Off (no `vault_relay` section): no socket, and the configured settings.
+        let off = host();
+        assert!(open_for_hosts(dir.path(), vault, Some(&off)).unwrap().is_none());
+        assert!(!dir.path().join("vault-relay").exists(), "a socket was opened");
+        assert_eq!(off.host_env(), configured);
+        // On: the relay instead of the vault connection.
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"vault_relay": {"enabled": true}}"#,
+        )
+        .unwrap();
+        let on = host();
+        let relay = open_for_hosts(dir.path(), vault, Some(&on)).unwrap().unwrap();
+        let launch = relay.launch();
+        let expected: BTreeMap<String, String> = [
+            ("CORTEXKIT_VAULT_HOST", "thalamus"),
+            ("OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR", "/state/antigravity"),
+            (ADDRESS_ENV, launch.address.as_str()),
+            (TOKEN_ENV, launch.token.as_str()),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+        assert_eq!(on.host_env(), expected);
+        let mut client = Client::connect(&launch, "anthropic-auth").await;
+        assert!(client.call("credential.list_scoped", json!({})).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn the_relay_folder_and_socket_are_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -640,6 +695,53 @@ mod relay {
         assert_eq!(stale.line().await, None);
         let mut client = Client::connect(&new, "anthropic-auth").await;
         assert!(client.call("credential.list_scoped", json!({})).await.is_ok());
+    }
+
+    /// The canary for turning the relay on: one read through a running module's relay,
+    /// with the live vault behind it. Give it the relay's address and token
+    /// (`THALAMUS_VAULT_RELAY`, `THALAMUS_VAULT_RELAY_TOKEN`, as the OpenCode 2 server's
+    /// launch environment carries them) and, optionally, the plugin to read as
+    /// (`VAULT_RELAY_CANARY_PLUGIN`, `anthropic-auth` by default). It prints the share's
+    /// credential ids and one receipt's record version and account, never material.
+    #[tokio::test]
+    #[ignore = "reads the live vault through a running module's relay"]
+    async fn canary_reads_through_a_running_relay() {
+        let variable = |name: &str| {
+            std::env::var(name).unwrap_or_else(|_| panic!("set {name} to the running relay's"))
+        };
+        let launch = Launch {
+            address: variable(ADDRESS_ENV),
+            token: variable(TOKEN_ENV),
+        };
+        let plugin = std::env::var("VAULT_RELAY_CANARY_PLUGIN")
+            .unwrap_or_else(|_| "anthropic-auth".into());
+        let mut client = Client::connect(&launch, &plugin).await;
+        let listing = client
+            .call("credential.list_scoped", json!({}))
+            .await
+            .expect("the relay answered the listing");
+        let listed = cortexkit_claustrum_client::decode_list_scoped_reply(
+            serde_json::from_str(&listing).unwrap(),
+        )
+        .expect("the vault listed the share");
+        let ids: Vec<&str> = listed.credentials.iter().map(|row| row.id.as_str()).collect();
+        println!("{plugin}'s share: {ids:?}");
+        let first = *ids.first().expect("the share holds a credential");
+        let receipt = client
+            .call(
+                "credential.get_scoped",
+                json!({"credential_id": first, "min_ttl_ms": 300000}),
+            )
+            .await
+            .expect("the relay answered the read");
+        let served =
+            cortexkit_claustrum_client::decode_credential_reply(serde_json::from_str(&receipt).unwrap())
+                .ok()
+                .expect("the vault served the credential");
+        println!(
+            "{first}: record version {}, account {:?}",
+            served.record_version, served.account_id
+        );
     }
 
     #[tokio::test]

@@ -663,12 +663,11 @@ async fn run_inner(
             observe(events.clone());
             // The vault relay, when the configuration turns it on: the hosts' auth plugins
             // then reach the vault only through it. It lives until this start ends.
-            let vault_relay = crate::vault_relay::open_configured(&root, || {
-                Arc::new(crate::vault_relay::Live::new(connection_file_path.clone(), nonce.as_ref()))
-            })?;
-            if let (Some(relay), Some(host)) = (&vault_relay, &opencode2) {
-                host.set_vault_relay(relay.launch());
-            }
+            let vault_relay = crate::vault_relay::open_for_hosts(
+                &root,
+                || Arc::new(crate::vault_relay::Live::new(connection_file_path.clone(), nonce.as_ref())),
+                opencode2.as_deref(),
+            )?;
             (
                 Some(ledger),
                 Some(runner),

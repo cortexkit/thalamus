@@ -1221,3 +1221,44 @@ async fn real_hosted_pi_head_refuses_a_variant_its_model_cant_run() {
     assert_eq!(status["state"], "completed", "{status}");
     hosted.shutdown().await;
 }
+
+/// With the vault relay, a hosted head's auth plugin takes its client from the accessor
+/// the Thalamus extension installs: it lists and reads its share through the relay, gets
+/// the vault's receipt field for field, is refused a credential outside its share, and
+/// finds the hosted marker and no vault connection or relay variable in its environment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_relay() {
+    use crate::vault_relay::{real_tests, stand_in::StandIn};
+    let rig = rig().await;
+    // The stand-in anthropic-auth reads the vault through the accessor.
+    let package = rig.home.join("auth/node_modules/@cortexkit/pi-anthropic-auth");
+    std::fs::write(
+        package.join("index.js"),
+        [
+            r#"import { writeFileSync } from "node:fs";"#,
+            real_tests::PROBE,
+            r#"export default function anthropicAuthStandIn() {
+  void probeVault(`${process.env.HOSTED_TEST_PROBE}.vault`);
+}
+"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let vault = StandIn::new();
+    let relay = crate::vault_relay::Relay::start(&rig.data, vault.clone()).unwrap();
+    let mut settings = rig.settings(open_tests::host(&rig.f));
+    // The rig's settings name a vault connection (CLAUSTRUM_SUBC_CONNECTION); the relay
+    // replaces it.
+    settings.vault_relay = Some(relay.launch());
+    let hosted = start_with(settings);
+    until("the hosted head to attach", 60, &rig.stderr, || {
+        open_tests::attached(&rig.f, &rig.session)
+    })
+    .await;
+    let seen = real_tests::report(Path::new(&format!("{}.vault", rig.probe.display())), 60).await;
+    hosted.shutdown().await;
+    drop(relay);
+    real_tests::check(&seen, &vault);
+}

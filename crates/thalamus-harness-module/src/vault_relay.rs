@@ -37,6 +37,10 @@ pub mod server;
 pub mod share;
 pub mod vault;
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod identity_tests;
+#[cfg(test)]
+pub(crate) mod real_tests;
 #[cfg(test)]
 pub(crate) mod stand_in;
 #[cfg(test)]
@@ -129,6 +133,21 @@ pub fn host_environment(
         .collect();
     environment.extend(relay.environment());
     environment
+}
+
+/// Start the relay when the module configuration in `root` turns it on, answering from
+/// `vault`, and have the servers `opencode2` starts reach the vault through it. Off,
+/// nothing starts, the host keeps the configured vault settings, and `None` is answered.
+pub fn open_for_hosts(
+    root: &Path,
+    vault: impl FnOnce() -> Arc<dyn Vault>,
+    opencode2: Option<&crate::opencode2::Opencode2Host>,
+) -> Result<Option<Relay>, crate::Error> {
+    let relay = open_configured(root, vault)?;
+    if let (Some(relay), Some(host)) = (&relay, opencode2) {
+        host.set_vault_relay(relay.launch());
+    }
+    Ok(relay)
 }
 
 /// Start the relay when the module configuration in `root` turns it on, answering from

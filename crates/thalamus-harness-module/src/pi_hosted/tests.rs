@@ -571,6 +571,48 @@ fn a_head_launch_carries_the_vault_relay_instead_of_vault_settings() {
     assert_eq!(env["THALAMUS_VAULT_RELAY_TOKEN"], "relay-token");
 }
 
+/// The module process for `vault_relay::identity_tests::a_started_pi_head_holds_no_daemon_identity`:
+/// it starts a hosted head's Pi (a stand-in that runs on until its stdin ends) as the
+/// module does, with the vault relay, and reports what that Pi holds.
+#[cfg(target_os = "linux")]
+pub(crate) mod identity {
+    use super::*;
+    use crate::vault_relay::identity_tests as module;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "a module process that vault_relay's a_started_pi_head_holds_no_daemon_identity starts"]
+    async fn pi_head_module() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(report) = module::report_path() else {
+            return;
+        };
+        module::take_nonce();
+        let layout = Layout::new("demo");
+        let bin = layout.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("pi"), "#!/bin/sh\nexec /bin/cat > /dev/null\n").unwrap();
+        std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(layout.root.join("node")).unwrap();
+        let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
+        let extension = layout.data.join("pi-extension-012345678");
+        std::fs::create_dir_all(&extension).unwrap();
+        std::fs::write(extension.join("index.ts"), "export default () => {};\n").unwrap();
+        let relay = module::relay(&layout.data);
+        let mut settings = settings(&layout, &home, Some("012345678"));
+        settings.hosted.env = module::configured_env();
+        settings.vault_relay = Some(relay.launch());
+        let head = check(&layout.data, "demo", &layout.session_file).unwrap();
+        let launch = launch_for(&head, &settings, "the-launch-token").unwrap();
+        let (mut pi, stdio) = thalamus_harness_pi::host::start_head(launch).await.unwrap();
+        let pid = pi.record().process.pid;
+        module::settled(pid, "/bin/cat").await;
+        module::write_report(&report, module::describe(pid));
+        drop(stdio);
+        let _ = pi.shutdown().await;
+        drop(relay);
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod supervised {
     use super::*;

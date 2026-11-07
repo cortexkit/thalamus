@@ -1200,10 +1200,14 @@ fn prepare_spawn_mode(
         // Remove that identity so the private server has no daemon credentials.
         // Inherited OpenCode settings and provider keys must not affect this private server.
         // Replacing HOME/XDG keeps user plugins, configuration and sessions out of its state.
+        // A server whose plugins reach the vault through the module's vault relay (their
+        // variables carry its hosted marker) takes no vault connection from here either.
+        let relayed = config.env.contains_key("CORTEXKIT_VAULT_HOST");
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("OPENCODE_")
                 || key.to_string_lossy().starts_with("SUBC_")
                 || key.to_string_lossy().starts_with("THALAMUS_BRIDGE_")
+                || (relayed && key == "CLAUSTRUM_SUBC_CONNECTION")
                 || key == "THALAMUS_NATIVE_TOOLS"
                 || key == "THALAMUS_OPENCODE_VERSION"
                 || key == "OPENAI_API_KEY"
