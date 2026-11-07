@@ -89,6 +89,12 @@ thread_local! {
     }) };
 }
 
+/// The work counted since the last call, on this thread.
+#[cfg(test)]
+pub(crate) fn take_cut_cost() -> CutCost {
+    CUT_COST.replace(CutCost::default())
+}
+
 #[cfg(test)]
 fn count(read: usize, written: usize, statement: &rusqlite::Statement<'_>) {
     let steps = statement.get_status(rusqlite::StatementStatus::VmStep);

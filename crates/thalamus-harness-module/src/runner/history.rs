@@ -401,16 +401,12 @@ impl Runner {
             }
         }
         // Call keys, schema pins (the tool definition each call ran under) and output
-        // references, for OpenCode 1 and 2 rows.
-        if profile == crate::compaction::SERIALIZER_PROFILE
-            || profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE
-        {
+        // references, for OpenCode 2 rows.
+        if profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE {
             self.store.snapshot(reference, |tx| {
                 super::call_identity::display(tx, &entry.message, &mut row)?;
                 // An OpenCode 2 reply that names no reference shows its derived empty set.
-                let served = (profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE)
-                    .then_some(&entry.message);
-                super::output_refs::display(tx, &entry.mid, served, &mut row)
+                super::output_refs::display(tx, &entry.mid, Some(&entry.message), &mut row)
             })?;
         }
         // A Pi reply's calls: their keys, the tool definitions they ran under, and their

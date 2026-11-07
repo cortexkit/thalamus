@@ -150,11 +150,28 @@ impl StandInHost {
     }
     /// End the running turn with a finished assistant message saying `text`.
     pub fn answer(&self, session: &str, text: &str) {
+        self.reply(session, json!([{"type": "text", "text": text}]));
+    }
+    /// End the running turn with a finished assistant message that ran tool call `call`
+    /// (a `read` that completed), then said `text`.
+    pub fn answer_calling(&self, session: &str, text: &str, call: &str) {
+        self.reply(
+            session,
+            json!([
+                {"type": "tool", "id": call, "name": "read", "state": {"status": "completed",
+                    "input": {"filePath": "/x"}, "content": [{"type": "text", "text": "ok"}]}},
+                {"type": "text", "text": text}
+            ]),
+        );
+    }
+    /// End the running turn with a finished assistant message holding `content`.
+    fn reply(&self, session: &str, content: Value) {
         let n = self.tick();
         let mut sessions = self.sessions.lock().unwrap();
         let s = sessions.get_mut(session).unwrap();
         s.rows
-            .push(self.message(&format!("m{n:04}"), "assistant", text, n));
+            .push(json!({"id": format!("m{n:04}"), "type": "assistant",
+            "time": {"created": n, "completed": n}, "finish": "stop", "content": content}));
         s.busy = false;
         // The server takes the next parked prompt at once: it stores the prompt, which
         // lands its delivery, and starts that prompt's turn.
@@ -637,12 +654,18 @@ impl Fixture {
 
 /// The binding of prefrontal-core, the owner, on OpenCode 2 session `s1`.
 pub(crate) fn owner() -> Binding {
+    binding_as("prefrontal-core")
+}
+
+/// The binding of `module` on OpenCode 2 session `s1`, under the scope prefrontal-core
+/// owns.
+pub(crate) fn binding_as(module: &str) -> Binding {
     let principal = |module: &str| subc_protocol::Principal::Reserved {
         module_id: module.into(),
     };
     let mut binding = Binding {
         identity: BindIdentity::new(crate::opencode2::HARNESS, "s1"),
-        principal: Some(principal("prefrontal-core")),
+        principal: Some(principal(module)),
         stamp: Some(ScopeStamp::new(
             principal("prefrontal-core"),
             "agent-scope",

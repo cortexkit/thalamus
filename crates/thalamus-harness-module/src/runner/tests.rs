@@ -18,6 +18,10 @@ mod event_log;
 pub(crate) mod fakes;
 #[path = "fixtures/pi/contract_tests.rs"]
 mod pi_fixtures;
+#[path = "tests_plan_notes.rs"]
+mod plan_notes_tests;
+#[path = "tests_projections.rs"]
+mod projections;
 #[path = "tests_recovery.rs"]
 mod recovery;
 #[path = "tests_retention.rs"]
@@ -26,35 +30,15 @@ mod retention_tests;
 mod session_change;
 #[path = "tests_subscribe.rs"]
 mod subscribe;
+#[path = "tests_undo.rs"]
+mod undo;
 #[path = "tests_user_commands.rs"]
 mod user_commands;
+#[path = "tests_window_events.rs"]
+mod window_events;
 use super::*;
-use subc_protocol::scope::ScopeKind;
 
-fn principal(module: &str) -> Principal {
-    Principal::Reserved {
-        module_id: module.into(),
-    }
-}
-
-pub(super) fn binding_as(module: &str) -> Binding {
-    let mut binding = Binding {
-        identity: BindIdentity::new("opencode", "s1"),
-        principal: Some(principal(module)),
-        stamp: Some(ScopeStamp::new(
-            principal("prefrontal-core"),
-            "agent-scope",
-            1,
-            ScopeKind::Worker,
-        )),
-        role_versions: None,
-    };
-    binding.set_folder("/tmp/project");
-    binding
-}
-pub(super) fn owner() -> Binding {
-    binding_as("prefrontal-core")
-}
+pub(crate) use super::stand_in::{fixture, owner, Fixture};
 
 pub(crate) fn send(prompt: &str, send_id: &str) -> Value {
     json!({"prompt": prompt, "send_id": send_id, "model": {"provider": "anthropic", "model": "claude-opus-5"}})

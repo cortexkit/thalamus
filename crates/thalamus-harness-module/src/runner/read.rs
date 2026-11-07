@@ -261,9 +261,8 @@ fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
     }
 }
 
-/// Host creation time when present; otherwise the durable observation time.
 /// Refuse `media: "media_refs"` before any read work when the session's runner doesn't
-/// declare the `media_refs` group (Pi, Claude Code and the OpenCode 1 stand-in), as
+/// declare the `media_refs` group (Pi, Claude Code and the fallback list), as
 /// `invalid_params {field: "media"}`. Other modes are left to the read itself: a
 /// `blocks` read on a runner without `attachments` was served before this check existed,
 /// and this check doesn't change that.
@@ -276,6 +275,7 @@ pub(super) fn check_media_refs(media: Option<MediaMode>, declared: &[&str]) -> R
     }
 }
 
+/// Host creation time when present; otherwise the durable observation time.
 pub(super) fn written_at(time: &Value, observed_at: u64) -> u64 {
     time["created"].as_u64().unwrap_or(observed_at)
 }

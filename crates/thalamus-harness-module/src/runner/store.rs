@@ -114,6 +114,12 @@ thread_local! {
     };
 }
 
+/// For tests: the calling thread's body reads so far ([`HeldReads`]).
+#[cfg(test)]
+pub(crate) fn held_body_reads() -> HeldReads {
+    HELD_BODY_READS.with(std::cell::Cell::get)
+}
+
 /// For tests: marks the calling thread as holding a store connection until dropped, so
 /// [`held_body_reads`] can tell which body reads wait on the harness with one held.
 #[cfg(test)]
@@ -878,6 +884,10 @@ impl Store {
     #[cfg(test)]
     pub fn write_sites(&self) -> std::collections::BTreeMap<String, u64> {
         self.write_sites.lock().unwrap().clone()
+    }
+    #[cfg(test)]
+    pub fn write_transactions(&self) -> u64 {
+        self.write_transactions.load(Ordering::SeqCst)
     }
     /// Run `f` in one immediate transaction on `session_ref`'s records. The events it
     /// queues are appended before the commit.

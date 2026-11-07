@@ -246,3 +246,88 @@ async fn a_newest_reply_the_harness_changed_still_lets_its_run_end() {
         .unwrap();
     assert_eq!(status["state"], "interrupted", "{status}");
 }
+
+/// One operation through the runner's dispatch alone, without the fixture's own report.
+async fn dispatch(f: &Fixture, method: &str, params: Value) -> Value {
+    let body = json!({"method": method, "params": params}).to_string();
+    let reply = f
+        .runner
+        .dispatch(&owner(), body.as_bytes())
+        .await
+        .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+    serde_json::from_str(&reply).unwrap()
+}
+
+/// Host message bodies are read back from the harness with no store connection held. On
+/// OpenCode 2 each such read is an HTTP request to the one server every session shares: a
+/// read that held the store's single writer would hold up every other session's intake,
+/// sends and receipts until the server answered, and one that held a pooled read
+/// connection would take one of the few the whole module reads through. Here the body
+/// reads an observation pass, a model step and each kind of read make are counted by the
+/// store connection held while the harness answers: none waits with one held.
+#[tokio::test]
+async fn no_body_read_waits_on_the_harness_with_a_store_connection_held() {
+    let f = fixture();
+    let served = hosted(&f, 10).await;
+    let run_id = dispatch(&f, "send.status", json!({"send_id": "turn-9"})).await["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let measured = |reads: &mut Vec<(&'static str, store::HeldReads)>,
+                    what: &'static str,
+                    before: store::HeldReads| {
+        reads.push((what, store::held_body_reads() - before));
+    };
+    let mut reads = Vec::new();
+    let before = store::held_body_reads();
+    f.runner.observe(&key()).await;
+    measured(&mut reads, "observation pass", before);
+    let before = store::held_body_reads();
+    f.runner.land_request_rides(&key(), None).await.unwrap();
+    measured(&mut reads, "model step", before);
+    let before = store::held_body_reads();
+    let plain = dispatch(&f, "session.read", json!({"limit": 20})).await;
+    measured(&mut reads, "plain page of 20", before);
+    assert_eq!(plain["messages"].as_array().unwrap().len(), 20, "{plain}");
+    let before = store::held_body_reads();
+    let described = dispatch(
+        &f,
+        "session.read",
+        json!({"limit": 20, "media": "descriptors"}),
+    )
+    .await;
+    measured(&mut reads, "descriptors page of 20", before);
+    assert_eq!(
+        described["messages"].as_array().unwrap().len(),
+        20,
+        "{described}"
+    );
+    let before = store::held_body_reads();
+    dispatch(&f, "session.head", json!({})).await;
+    measured(&mut reads, "session.head", before);
+    let before = store::held_body_reads();
+    let status = dispatch(&f, "run.status", json!({"run_id": run_id})).await;
+    measured(&mut reads, "run.status of an ended run", before);
+    assert_eq!(status["state"], "completed", "{status}");
+    // A turn whose answer ends its run in the pass that takes the answer in.
+    let sent = f
+        .call(&owner(), "session.send", send("turn 10", "turn-10"))
+        .await
+        .unwrap();
+    store_newest(&f, &served);
+    answer(&f, "msg_reply_10", "answer 10");
+    store_newest(&f, &served);
+    let before = store::held_body_reads();
+    f.observe(&key()).await;
+    measured(&mut reads, "pass ending a run", before);
+    let status = dispatch(&f, "run.status", json!({"run_id": sent["run_id"]})).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    eprintln!("body reads waiting on the harness, by store connection held: {reads:?}");
+    for (what, counted) in &reads {
+        assert_eq!(
+            (counted.writer, counted.pool),
+            (0, 0),
+            "{what} read bodies from the harness with a store connection held: {counted:?}"
+        );
+    }
+}

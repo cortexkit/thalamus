@@ -303,3 +303,120 @@ pub(super) async fn ingest(runner: &Arc<Runner>, session: &SessionRecord, rows: 
         .await
         .unwrap();
 }
+
+/// One ingest's replies get their reference sets in one write transaction, however
+/// many replies it brings.
+#[tokio::test]
+async fn an_ingests_reference_sets_are_written_in_one_transaction() {
+    let (_f, runner, session) = opencode2_setup().await;
+    let replies: Vec<Value> = (0..3)
+        .map(|n| reply(&format!("msg_{n}"), 1500 + n, "See $$tc(7)."))
+        .collect();
+    store_replies(&runner, &session, &replies.iter().collect::<Vec<_>>());
+    let before = runner.store.write_transactions();
+    runner.record_opencode2_output_refs(&key(), &replies).await;
+    assert_eq!(runner.store.write_transactions() - before, 1);
+    for n in 0..3 {
+        assert_eq!(descriptors(&runner, &format!("msg_{n}")).len(), 1);
+    }
+    assert!(!owes(&runner));
+}
+
+/// The tables no reader needs: per-message facts an old compaction engine read, the
+/// model-view digests an earlier plugin compared at a host start, and output-reference
+/// sets, which now hold only sets that name something.
+const UNREAD: [&str; 3] = [
+    "harness_runner_entry_fact",
+    "harness_runner_model_digest",
+    "harness_runner_output_ref_set",
+];
+
+fn rows(f: &Fixture, table: &str) -> i64 {
+    f.store
+        .with_read(|c| c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)))
+        .unwrap()
+}
+
+/// The rows an earlier build left in the per-message tables nothing reads are deleted
+/// when the module starts.
+#[tokio::test]
+async fn a_start_deletes_the_rows_earlier_builds_left_in_tables_nothing_reads() {
+    let (f, runner, _session) = opencode2_setup().await;
+    f.store
+        .with_conn_fenced(|tx| {
+            tx.execute("INSERT INTO harness_runner_entry_fact(session_ref,lineage,ordinal,mid,parts,chars_through,facts) VALUES (?1,'lineage',0,'msg_old','[]',0,'{}')", [key()])?;
+            tx.execute(
+                "INSERT INTO harness_runner_model_digest VALUES (?1,'msg_old',?2)",
+                [key(), "a".repeat(64)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    runner.background_recovery().await;
+    assert_eq!(
+        (rows(&f, UNREAD[0]), rows(&f, UNREAD[1])),
+        (0, 0),
+        "a start left rows in {:?}",
+        &UNREAD[..2]
+    );
+}
+
+/// A reference read finds its record through the index on reference ids, never by
+/// scanning the session's sets, so its cost doesn't grow with them.
+#[tokio::test]
+async fn a_reference_is_found_through_its_index() {
+    let f = fixture();
+    let plan: Vec<String> = f
+        .store
+        .with_conn(|c| {
+            let mut query = c.prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                store::output_refs::RECORD_BY_REF
+            ))?;
+            let plan = query
+                .query_map(["session", "ref"], |row| row.get::<_, String>(3))?
+                .collect();
+            plan
+        })
+        .unwrap();
+    assert!(
+        plan.iter().any(|step| step.starts_with("SEARCH")
+            && step.ends_with("USING PRIMARY KEY (session_ref=? AND ref_id=?)")),
+        "{plan:?}"
+    );
+    assert!(!plan.iter().any(|step| step.contains("SCAN")), "{plan:?}");
+}
+
+/// A reference read returns the bytes asked for, cut where the snapshot ends.
+#[tokio::test]
+async fn a_reference_read_returns_its_range() {
+    use base64::Engine;
+    let (f, _) = setup().await;
+    let target =
+        wire::Target::text("0", b"0123456789".to_vec()).with_tool("call", "read", "provider");
+    let mut resolution = wire::Resolution::new();
+    resolution.reply("$$tc(1)", &BTreeMap::from([(1, target)]), &mut || {
+        "range-ref".into()
+    });
+    let descriptor =
+        wire::Descriptor::new("range-set", "range-mid", "rich-ui/1", &resolution.records);
+    f.runner
+        .store
+        .write(&key(), |tx| tx.put_output_ref_set(&descriptor, &resolution))
+        .unwrap();
+    for (offset, length, expected) in [(0, 10, "0123456789"), (3, 4, "3456"), (8, 100, "89")] {
+        let read = f
+            .runner
+            .output_refs(
+                &owner(),
+                "session.output_ref_read",
+                &json!({"ref_id": "range-ref", "offset": offset, "length": length}),
+            )
+            .unwrap();
+        assert_eq!(
+            read["data"],
+            base64::engine::general_purpose::STANDARD.encode(expected),
+            "{offset}+{length}: {read}"
+        );
+    }
+}

@@ -260,3 +260,142 @@ async fn a_notice_whose_transcript_read_fails_stays_owed_and_is_tried_again() {
     );
     assert!(!listed.stored().outbox.dirty);
 }
+
+/// A managed model step whose views don't change writes none: it records its request
+/// in the small progress row alone. A session's views can be megabytes, and a long
+/// session takes thousands of steps.
+#[tokio::test]
+async fn a_managed_step_that_changes_no_view_writes_only_its_request() {
+    let listed = Listed::new().await;
+    listed
+        .f
+        .store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE written(part TEXT NOT NULL);
+                 CREATE TRIGGER views_added AFTER INSERT ON runner_compaction_session
+                 BEGIN INSERT INTO written VALUES('views'); END;
+                 CREATE TRIGGER views_changed AFTER UPDATE ON runner_compaction_session
+                 BEGIN INSERT INTO written VALUES('views'); END;
+                 CREATE TRIGGER state_added AFTER INSERT ON runner_compaction_progress
+                 BEGIN INSERT INTO written VALUES('state'); END;
+                 CREATE TRIGGER state_changed AFTER UPDATE ON runner_compaction_progress
+                 BEGIN INSERT INTO written VALUES('state'); END;",
+            )
+        })
+        .unwrap();
+    let writes = || -> (u64, u64) {
+        listed
+            .f
+            .store
+            .with_conn(|conn| {
+                let counts = conn.query_row(
+                    "SELECT COUNT(*) FILTER (WHERE part='views'), \
+                     COUNT(*) FILTER (WHERE part='state') FROM written",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                conn.execute("DELETE FROM written", [])?;
+                Ok(counts)
+            })
+            .unwrap()
+    };
+    // The first step calls Setup.
+    assert!(listed.step(2_000_000).await.managed);
+    assert_eq!(listed.mc.calls_to("compaction.setup").len(), 1);
+    writes();
+    assert!(listed.step(2_001_000).await.managed);
+    assert_eq!(
+        writes(),
+        (0, 1),
+        "a step that changed no view wrote more than its request"
+    );
+    assert_eq!(listed.stored().requests.len(), 2);
+}
+
+/// A tool-result send as the runner stores it once delivered: it rode the tool part
+/// `call_key` in message `mid`.
+fn landed_send(send_id: &str, lineage: &str, mid: &str, call_key: &str, at: u64) -> Value {
+    json!({
+        "send_id": send_id, "lineage": lineage, "fields": {}, "delivery": "tool_result",
+        "ordered": {"modes": [], "sender": "magic-context", "dedupe_key": null,
+            "expires_at_ms": null, "landed_as": null,
+            "tool_result": {"mid": mid, "part": 0, "call_key": call_key,
+                "rendered": "note", "entry_mid": format!("entry_{send_id}"), "entry": "{}",
+                "at": at}},
+        "run_id": "run", "delivery_id": format!("delivery_{send_id}"), "state": "accepted",
+        "first": false, "accepted_at": at,
+    })
+}
+
+/// Mapping messages for compaction reads the tool-result sends that landed in those
+/// messages only: the session's other tool-result sends, in messages outside a window,
+/// are neither decoded nor listed.
+#[tokio::test]
+async fn mapping_messages_reads_only_the_tool_result_sends_that_landed_in_them() {
+    let f = fixture();
+    let mut params = send("hello there", "first");
+    params["plan"] = worker_plan();
+    f.call(&owner(), "session.send", params).await.unwrap();
+    f.host.answer(&f.host.only(), "general kenobi");
+    let key = owner().session_ref().unwrap();
+    f.observe(&key).await;
+    let session = f.runner.session(&key).unwrap().unwrap();
+    let sends = [
+        landed_send("old_1", &session.lineage, "before_window", "call_old_1", 10),
+        landed_send("old_2", &session.lineage, "before_window", "call_old_2", 20),
+        landed_send("mapped", &session.lineage, "in_window", "call_mapped", 30),
+    ];
+    f.runner
+        .store
+        .write(&key, |tx| {
+            for send in &sends {
+                tx.put_send(send["send_id"].as_str().unwrap(), send)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    crate::runner::store::records::take_cost();
+    let known = f
+        .runner
+        .compaction_known(&key, &session, &[json!({"id": "in_window"})])
+        .await
+        .unwrap();
+    let decoded = crate::runner::store::records::take_cost().decoded[0];
+    let calls: Vec<&String> = known.delivered.keys().collect();
+    assert_eq!(calls, ["call_mapped"]);
+    assert_eq!(known.delivered["call_mapped"].len(), 1);
+    assert_eq!(decoded, 1, "sends outside the mapped messages were decoded");
+}
+
+/// The lookup by the mapped messages searches the index of tool-result sends by the
+/// message each landed in, one probe per message, instead of reading every such send.
+#[tokio::test]
+async fn the_tool_result_send_lookup_searches_its_index_by_message() {
+    let f = fixture();
+    let plan: Vec<String> = f
+        .store
+        .with_read(|conn| {
+            let mut plan = conn.prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::runner::store::Tx::TOOL_RESULT_SENDS_ON
+            ))?;
+            let rows = plan.query_map(rusqlite::params!["s", r#"["m1","m2"]"#], |row| {
+                row.get::<_, String>(3)
+            })?;
+            rows.collect()
+        })
+        .unwrap();
+    assert!(
+        plan.iter().any(|step| step.starts_with(
+            "SEARCH harness_runner_send USING INDEX harness_runner_landing_mid (session_ref=? AND <expr>=?)"
+        )),
+        "{plan:#?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.starts_with("SCAN harness_runner_send")),
+        "{plan:#?}"
+    );
+}

@@ -552,8 +552,8 @@ pub(crate) fn groups_for(mode: crate::config::ModuleMode) -> &'static [&'static 
 }
 
 /// The capability groups a session on `harness` is checked against in `mode`: Pi's in
-/// the Pi heads module, OpenCode 2's for its sessions, and the full list otherwise (the
-/// OpenCode 1 stand-in the shared runner's tests drive).
+/// the Pi heads module, OpenCode 2's and Claude Code's for their sessions, and the
+/// fallback list, [`GROUPS`], for any other harness name.
 pub(crate) fn groups_for_harness(
     mode: crate::config::ModuleMode,
     harness: &str,

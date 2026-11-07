@@ -348,8 +348,7 @@ fn as_before_the_codec_read_tool_media(f: &Fixture, key: &str, mid: &str) {
 }
 
 /// The `uri` a descriptors read serves for the image block of the reply `mid`. The read
-/// starts at that reply: the session's entries before it were stored while it ran on
-/// OpenCode 1.
+/// starts at that reply, past the entries the session's admission stored.
 async fn served_uri(f: &Fixture, binding: &Binding, mid: &str) -> Value {
     let ordinal: u64 = f
         .store
