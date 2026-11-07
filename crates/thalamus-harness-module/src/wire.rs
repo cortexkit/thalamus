@@ -1236,6 +1236,20 @@ fn refusal_frame(request: &Frame, refusal: &crate::runner::Refusal) -> Result<Fr
 /// durable event after it, then the current display and live updates, as STREAM_DATA
 /// frames until the caller cancels or the connection closes. Sequence numbers belong
 /// to the subscription, so both lanes use the same counter.
+/// The frame that ends a subscription whose next page failed with `e`, and the reason the
+/// stream's close line names. A caller that may no longer read the session (a plan change
+/// dropped it) gets the refusal a new subscribe would get, not a retryable error: a retry
+/// would only be refused again. Any other failure is retryable.
+fn stream_end_frame(
+    frame: &Frame,
+    e: &crate::Error,
+) -> (&'static str, Result<Frame, Error>) {
+    match e.downcast_ref::<crate::runner::subscribe::ReadRevoked>() {
+        Some(revoked) => ("read revoked", refusal_frame(frame, &revoked.0)),
+        None => ("error", error(frame, "transient", &e.to_string())),
+    }
+}
+
 async fn subscribe_stream(
     runner: Arc<crate::runner::Runner>,
     binding: crate::runner::Binding,
@@ -1282,15 +1296,11 @@ async fn subscribe_stream(
         let events = match runner.next_events(&mut subscription).await {
             Ok(events) => events,
             Err(e) => {
-                log.reason = "error";
-                let _ = send(
-                    &egress,
-                    match error(&frame, "transient", &e.to_string()) {
-                        Ok(f) => f,
-                        Err(_) => return,
-                    },
-                )
-                .await;
+                let (reason, ended) = stream_end_frame(&frame, &e);
+                log.reason = reason;
+                if let Ok(ended) = ended {
+                    let _ = send(&egress, ended).await;
+                }
                 return;
             }
         };
@@ -1470,6 +1480,32 @@ mod runner_wire_tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&error.body).unwrap(),
             json!({"code":"invalid_params","message":refusal.message,"detail":{"field":"delivery"}})
+        );
+    }
+
+    /// A subscription ended because its caller may no longer read the session ends with
+    /// the refusal a new subscribe would get, so the caller doesn't retry; any other
+    /// failure ends it with a retryable error.
+    #[test]
+    fn a_revoked_subscription_ends_with_its_refusal_not_a_retryable_error() {
+        let request = Frame::build(FrameType::Request, flags(), 7, 1, 99, b"{}".to_vec()).unwrap();
+        let revoked: crate::Error = Box::new(crate::runner::subscribe::ReadRevoked(
+            crate::runner::Refusal::new("scope_owner_mismatch", "not a reader", None),
+        ));
+        let (reason, ended) = stream_end_frame(&request, &revoked);
+        let ended = ended.unwrap();
+        assert_eq!(reason, "read revoked");
+        assert_eq!(ended.header.ty, FrameType::Error);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ended.body).unwrap()["code"],
+            "scope_owner_mismatch"
+        );
+        let other: crate::Error = "the store went away".into();
+        let (reason, ended) = stream_end_frame(&request, &other);
+        assert_eq!(reason, "error");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ended.unwrap().body).unwrap()["code"],
+            "transient"
         );
     }
 

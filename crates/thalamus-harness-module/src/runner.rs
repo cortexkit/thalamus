@@ -56,7 +56,7 @@ pub use store::session_parts::Shared;
 #[cfg(test)]
 pub(crate) mod stand_in;
 mod structured;
-mod subscribe;
+pub(crate) mod subscribe;
 #[cfg(test)]
 pub(crate) mod test_providers;
 #[cfg(test)]
