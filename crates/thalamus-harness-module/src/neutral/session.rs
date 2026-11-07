@@ -348,6 +348,21 @@ impl Compaction {
         self.set_up.lock().expect("set-up set").remove(session_ref)
     }
 
+    /// Have the session's next step call Setup again, though the provider answered one.
+    /// A plan change that gave the session its provider can be put in effect only after
+    /// the step that first set the provider up (a host that confirms an install once it
+    /// has rendered the request). Until then the provider's own calls were refused, and a
+    /// refused provider suspends its work until a later Setup answers `ready` (W2.5).
+    pub async fn setup_again(&self, session_ref: &str) -> Result<(), String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        if !stored.setup.ready {
+            return Ok(());
+        }
+        stored.setup.ready = false;
+        self.save(session_ref, &mut stored)
+    }
+
     /// Call Setup now. `newest` is the session's newest entry, `None` for an empty
     /// transcript.
     pub async fn setup(

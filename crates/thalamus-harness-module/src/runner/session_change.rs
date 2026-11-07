@@ -860,7 +860,25 @@ impl Runner {
             }
         }
         self.commit_change(session_ref, session, &pending, pending.tools_changed)?;
+        self.set_up_added_provider(session_ref, &pending).await;
         Ok(true)
+    }
+
+    /// After a change that added a compaction item applied, its provider gets Setup again
+    /// at the session's next step ([`crate::neutral::session::Compaction::setup_again`]):
+    /// a step rendered while the install was offered may have set it up already, and its
+    /// calls before the change applied were refused.
+    async fn set_up_added_provider(&self, session_ref: &str, pending: &PendingPlan) {
+        if pending.compaction_added.is_none() {
+            return;
+        }
+        let Some(compaction) = self.compaction() else {
+            return;
+        };
+        if let Err(error) = compaction.sessions.setup_again(session_ref).await {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "the added compaction provider's next Setup could not be recorded");
+        }
     }
 
     /// Put `pending` in effect on `session`, whose host now runs it, and record it.
@@ -1104,6 +1122,7 @@ impl Runner {
             };
             self.commit_change(session_ref, session, &pending, false)
                 .map_err(|error| Refusal::transient(&error.to_string()))?;
+            self.set_up_added_provider(session_ref, &pending).await;
             return Ok(applied);
         }
         if pending.required {

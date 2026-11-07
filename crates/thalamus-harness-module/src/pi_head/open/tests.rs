@@ -3621,6 +3621,147 @@ async fn real_pi_head_pages_carry_a_steps_reasoning_estimate() {
     );
 }
 
+/// Real Pi, adopted under a plan without a compaction provider, gains one by
+/// `session.refresh` (compaction contract W2.5). Its runs so far asked the module once
+/// each and learned their later requests needn't ask. The provider may not call the
+/// runner while the change waits. The change applies at the next run's start, and that
+/// run's first request asks the module again: Setup goes to the provider for the history
+/// already there, and the request carries that history unreduced. A view the provider
+/// then hands over renders on the run after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_refresh_adds_a_compaction_provider() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let f = fixture();
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let mut pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let runner = f.endpoint.runner.clone();
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    core_turn(&runner, &core, &mut pi, "first", "FIRST_TURN").await;
+    core_turn(&runner, &core, &mut pi, "second", "SECOND_TURN").await;
+    assert!(
+        mc.calls_to("compaction.setup").is_empty() && mc.calls_to("compaction.notice").is_empty(),
+        "a session without a compaction provider called one: {:?}",
+        mc.calls.lock().unwrap()
+    );
+
+    let reply = call_as(
+        &runner,
+        &core,
+        "session.refresh",
+        json!({"plan": head_plan(true, false, false), "policy": "immediately", "generation": 1}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the added provider was refused: {refusal:?}"));
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    let mut provider = core.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    let entries = json!({"select": {"by": "after"}, "detail": "full"});
+    // The applied plan still names no provider.
+    let refused = call_as(&runner, &provider, "session.entries", entries.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "compaction_not_permitted", "{refused:?}");
+    assert_eq!(refused.detail, Some(json!({"reason": "no_compaction_item"})));
+
+    core_turn(&runner, &core, &mut pi, "third", "THIRD_TURN").await;
+    let baseline = call_as(&runner, &core, "session.baseline", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    let setups = mc.calls_to("compaction.setup");
+    assert_eq!(setups.len(), 1, "{:?}", mc.calls.lock().unwrap());
+    assert_eq!(setups[0]["params"]["preset"], "head", "{setups:?}");
+    assert!(
+        setups[0]["params"]["newest"].is_object(),
+        "Setup didn't name the history already there: {setups:?}"
+    );
+    let request_with = |marker: &str| -> String {
+        captures(port)
+            .iter()
+            .rfind(|request| request["body"]["messages"].to_string().contains(marker))
+            .unwrap_or_else(|| panic!("no request carried {marker}"))["body"]["messages"]
+            .to_string()
+    };
+    // With no view yet, the request carries the history from before the provider whole.
+    let third = request_with("THIRD_TURN");
+    for earlier in ["FIRST_TURN", "SECOND_TURN"] {
+        assert!(third.contains(earlier), "{earlier} is missing: {third}");
+    }
+
+    // The provider cuts the first turn and puts a summary at the start.
+    let page = call_as(&runner, &provider, "session.entries", entries)
+        .await
+        .unwrap_or_else(|refusal| panic!("session.entries refused: {refusal:?}"));
+    let listed = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"));
+    // Pi stores the session's system prompt as its first entry, with no parts, so the
+    // first turn's prompt and reply are entries 2 and 3.
+    let through = listed
+        .iter()
+        .find(|entry| entry["ordinal"] == 3)
+        .unwrap_or_else(|| panic!("no entry 3: {page}"))["mid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec!["SUMMARY_MARKER of the first turn.".into()],
+                    ),
+                },
+            ),
+            Edit::new(1, EditOp::Cut { through }),
+        ],
+    );
+    let accepted = call_as(
+        &runner,
+        &provider,
+        "session.apply_view",
+        json!({"view": view}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.apply_view refused: {refusal:?}"));
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+    core_turn(&runner, &core, &mut pi, "fourth", "FOURTH_TURN").await;
+    let fourth = request_with("FOURTH_TURN");
+    assert!(fourth.contains("SUMMARY_MARKER"), "{fourth}");
+    assert!(
+        !fourth.contains("FIRST_TURN"),
+        "the cut turn reached the model: {fourth}"
+    );
+    assert!(fourth.contains("SECOND_TURN"), "{fourth}");
+}
+
 /// Core sends `prompt` and the test waits for Pi to settle the turn it starts, with no
 /// extension error on the way.
 async fn core_turn(

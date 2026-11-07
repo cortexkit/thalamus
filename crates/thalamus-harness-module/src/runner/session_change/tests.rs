@@ -193,7 +193,53 @@ async fn any_other_change_to_the_compaction_item_is_refused_naming_the_item() {
     assert_eq!(reply["accepted_generation"], 1, "{reply}");
 }
 
-/// A host that can't render a view refuses an added item as admission refuses one.
+/// On a host that confirms an install only once it has rendered the run's first request
+/// (OpenCode 2's plugin), that request is offered the pending change and renders under
+/// it: the added provider gets Setup and manages the request. Once the change applies,
+/// the provider gets Setup again at the next step: its own calls were refused until then,
+/// and a refused provider waits for a later Setup.
+#[tokio::test]
+async fn a_request_offered_an_added_item_for_install_renders_under_it() {
+    let (f, mc) = compacting();
+    let reference = started(&f, worker_plan()).await;
+    // Accepted while the first turn runs, so it waits for a run boundary.
+    refresh(&f, compacted_plan(), 1).await.unwrap();
+    let at = f.clock.load(Ordering::SeqCst);
+    let step = |offered: Option<u64>| {
+        f.runner
+            .compaction_step_offered(&reference, "surface", Some(("system", "[]")), Some(at), offered)
+    };
+    // A request offered no change, or another generation, renders as the plan in effect
+    // does: without a provider.
+    assert!(step(None).await.unwrap().is_none());
+    assert!(step(Some(2)).await.unwrap().is_none());
+    assert!(mc.calls_to("compaction.setup").is_empty());
+    let offered = step(Some(1))
+        .await
+        .unwrap_or_else(|refusal| panic!("the offered step was refused: {refusal:?}"))
+        .expect("the request renders under the offered change");
+    assert!(offered.managed);
+    assert_eq!(mc.calls_to("compaction.setup").len(), 1);
+    // The host confirms the install it rendered.
+    f.runner
+        .confirm_surface(&reference, 1, true, "")
+        .await
+        .unwrap();
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert!(session.change.pending.is_none());
+    assert!(session.compaction.is_some());
+    step(None)
+        .await
+        .unwrap()
+        .expect("the session is compacted");
+    assert_eq!(
+        mc.calls_to("compaction.setup").len(),
+        2,
+        "the provider wasn't set up again once the change applied"
+    );
+}
+
+/// A host that renders no view refuses an added item as admission refuses one.
 #[tokio::test]
 async fn a_host_that_renders_no_compaction_refuses_an_added_item() {
     let f = fixture();

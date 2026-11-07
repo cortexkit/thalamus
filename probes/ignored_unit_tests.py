@@ -71,6 +71,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_deferred_plan_change_when_the_model_changes",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_renders_its_compaction_view_and_writes_a_marker",
+    # The same Pi: a head adopted without a compaction provider gains one by a plan
+    # change; the next run's first request asks the module again, Setup reaches the new
+    # provider for the history already there, and the provider's view renders after.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_refresh_adds_a_compaction_provider",
     # The same Pi: a step whose thinking is billed only inside its output tokens reads on
     # the provider's page with a reasoning estimate (the output less its counted reply),
     # and the page and every notice carrying token counts name the tokenizer that counted
@@ -140,6 +144,9 @@ LOCAL_HOST_BINARY = {
     # starts after the whole history and completes.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_adopt_answers_while_a_long_history_is_taken_in",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_plan_change_applies_at_the_next_run",
+    # A session started without a compaction provider gains one by a plan change: the
+    # next run sends Setup to it for the history already there, and its view renders after.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refresh_adds_a_compaction_provider",
     # The same server, with the stand-in also answering Anthropic Messages under Claude ids:
     # a plan change waiting as a note keeps each request's system text and tools byte for
     # byte, across runs and a module restart, until a flush applies it; on a provider route
