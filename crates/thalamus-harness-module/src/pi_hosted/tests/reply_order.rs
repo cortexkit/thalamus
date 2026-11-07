@@ -27,13 +27,13 @@ fn handed(entry: &Value) -> Message {
     }
 }
 
-/// The reply's `message_finished` goes out to readers as soon as it arrives, with the
-/// ordinal the runner has for the reply then: none, since the entry that stores it hasn't
-/// arrived. A reader acting on it in that gap, as one reading the reply's row by its id
-/// does, is refused `unknown_mid`; once the entry arrives the row reads, and no frame
-/// gives the reply's ordinal afterwards.
+/// The reply's `message_started` and `message_finished` wait for the entry that stores
+/// it: sent on arrival, the finish would name no ordinal, and a reader acting on it in
+/// that gap, as one reading the reply's row by its id does, would be refused
+/// `unknown_mid`. The write that stores the entry sends both, the finish with the reply's
+/// ordinal, and the reply's row reads from then on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reply_finished_before_its_entry_arrives_has_no_ordinal_and_no_row_yet() {
+async fn a_reply_finished_before_its_entry_arrives_goes_out_with_its_ordinal_once_stored() {
     let f = open_tests::fixture();
     let dir = tempfile::tempdir().unwrap();
     // The module's attach token, as the discovery file gives it to Pi's extension.
@@ -119,31 +119,39 @@ async fn a_reply_finished_before_its_entry_arrives_has_no_ordinal_and_no_row_yet
         )
         .await
         .unwrap();
-    let frames = runner.poll(&mut live).unwrap();
-    let finished = frames
-        .iter()
-        .find(|frame| {
-            frame["event"]["type"] == "message_finished" && frame["event"]["mid"] == "entry-reply"
-        })
-        .unwrap_or_else(|| panic!("the reply's finish didn't go out: {frames:?}"));
-    assert!(finished["ordinal"].is_null(), "{finished}");
-    let read = json!({"from_mid": "entry-reply", "limit": 1});
-    let refused = open_tests::call_as(&runner, &core, "session.history", read.clone())
-        .await
-        .expect_err("the reply's row read before its entry arrived");
-    assert_eq!(refused.code, "unknown_mid", "{refused:?}");
+    let early = runner.poll(&mut live).unwrap();
+    assert!(
+        early
+            .iter()
+            .all(|frame| frame["event"]["mid"] != "entry-reply"),
+        "the reply's lifecycle went out before its entry arrived: {early:?}"
+    );
 
     // ... and the entry that stores it after.
     runner.batch(&key, batch(&reply)).await.unwrap();
+    let frames = runner.poll(&mut live).unwrap();
+    let reply_frame = |kind: &str| {
+        frames
+            .iter()
+            .position(|frame| {
+                frame["event"]["type"] == kind && frame["event"]["mid"] == "entry-reply"
+            })
+            .unwrap_or_else(|| panic!("the reply's {kind} didn't go out: {frames:?}"))
+    };
+    let (started, finished) = (
+        reply_frame("message_started"),
+        reply_frame("message_finished"),
+    );
+    assert!(started < finished, "{frames:?}");
+    let ordinal = &frames[finished]["ordinal"];
+    assert!(
+        ordinal.is_u64(),
+        "the reply's finish named no ordinal: {frames:?}"
+    );
+    let read = json!({"from_mid": "entry-reply", "limit": 1});
     let page = open_tests::call_as(&runner, &core, "session.history", read)
         .await
         .unwrap_or_else(|refusal| panic!("the reply's row is unreadable: {refusal:?}"));
     assert_eq!(page["messages"][0]["mid"], "entry-reply", "{page}");
-    let later = runner.poll(&mut live).unwrap();
-    assert!(
-        later
-            .iter()
-            .all(|frame| frame["event"]["mid"] != "entry-reply" || frame["ordinal"].is_null()),
-        "a later frame gave the reply's ordinal: {later:?}"
-    );
+    assert_eq!(&page["messages"][0]["ordinal"], ordinal, "{page}");
 }
