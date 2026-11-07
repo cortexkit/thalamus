@@ -20,6 +20,28 @@ impl Runner {
         binding: &Binding,
         params: &Value,
     ) -> Result<Value, Refusal> {
+        let mut ended_run = None;
+        let answer = self.stop_everything(binding, params, &mut ended_run).await;
+        // One line for every request, refused ones included, as `run.cancel` logs: who
+        // asked, the run it ended, and what it was answered.
+        let session = binding.session_ref().unwrap_or_else(|_| "-".to_owned());
+        let outcome = match &answer {
+            Ok(reply) => reply.to_string(),
+            Err(refusal) => format!("refused {}", refusal.code),
+        };
+        tracing::info!(target: "runner", session = %session, caller = ?binding.attested(),
+            run_id = %ended_run.as_deref().unwrap_or("-"), outcome = %outcome,
+            "session.stop_all");
+        answer
+    }
+
+    /// [`Self::stop_all`]'s work. `ended_run` gets the run it ends, once that is known.
+    async fn stop_everything(
+        &self,
+        binding: &Binding,
+        params: &Value,
+        ended_run: &mut Option<String>,
+    ) -> Result<Value, Refusal> {
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_millis(contract::BUDGET_MS);
         // A session on a runner without the group (a Claude Code session in the same
@@ -65,6 +87,7 @@ impl Runner {
             Some(run) => (!run.terminal()).then(|| run.run_id.clone()),
             None => self.active_run_id(&session_ref),
         };
+        ended_run.clone_from(&ending);
         if let Some(run_id) = &ending {
             let params = json!({"run_id": run_id, "at": "now"});
             match self.self_ref.upgrade() {

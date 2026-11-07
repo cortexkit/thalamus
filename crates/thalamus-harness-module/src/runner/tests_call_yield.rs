@@ -396,6 +396,67 @@ async fn a_repeated_stop_all_answers_the_first_reply_without_stopping_anything_n
     assert_eq!(sample, published("repeated-id", &sample));
 }
 
+/// Every `session.stop_all` that reaches the op logs one line, target `runner`, naming
+/// the session, the caller's attested principal, the run it ended and its answer. A
+/// repeat answered from the first reply ends no run, and a refused request logs its
+/// refusal's code. (A caller the session's admission refuses never reaches the op.)
+#[tokio::test]
+async fn every_stop_all_logs_the_run_it_ended_and_the_answer() {
+    use crate::logging::tests::{fields, Lines};
+    let f = fixture();
+    let run_id = started(&f).await;
+    answering(&f);
+    let (lines, _guard) = Lines::of(&["session.stop_all"]);
+    let app = binding_as("app");
+    let request = json!({"request_id": "stop-log"});
+    let reply = f
+        .call(&app, "session.stop_all", request.clone())
+        .await
+        .unwrap();
+    let repeat = f.call(&app, "session.stop_all", request).await.unwrap();
+    let refusal = f
+        .call(&app, "session.stop_all", json!({"request_id": ""}))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::INVALID_PARAMS);
+    let session = owner().session_ref().unwrap();
+    let caller = format!("{:?}", app.attested());
+    let refused = format!("refused {}", refusal.code);
+    let logged = lines.taken();
+    assert_eq!(logged.len(), 3, "{logged:?}");
+    assert!(
+        logged.iter().all(|line| line.target == "runner"),
+        "{logged:?}"
+    );
+    assert_eq!(
+        logged[0].fields,
+        fields(&[
+            ("session", &session),
+            ("caller", &caller),
+            ("run_id", run_id.as_str().unwrap()),
+            ("outcome", &reply.to_string()),
+        ])
+    );
+    assert_eq!(
+        logged[1].fields,
+        fields(&[
+            ("session", &session),
+            ("caller", &caller),
+            ("run_id", "-"),
+            ("outcome", &repeat.to_string()),
+        ])
+    );
+    assert_eq!(
+        logged[2].fields,
+        fields(&[
+            ("session", &session),
+            ("caller", &caller),
+            ("run_id", "-"),
+            ("outcome", &refused),
+        ])
+    );
+}
+
 /// The store's total change count, read so that reading it changes nothing.
 fn writes(f: &Fixture) -> (u64, u64) {
     (
