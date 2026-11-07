@@ -546,3 +546,59 @@ fn reused_tool_ids_join_results_to_the_preceding_provider_message() {
         Some(1_767_225_604_000)
     );
 }
+
+/// Which answers hold a `tool_use` id, and how each stored result says its call ended:
+/// refused by its permission, an error, or a result; a call whose result the file
+/// doesn't hold has none.
+#[test]
+fn a_calls_holders_and_its_stored_result_are_read_from_the_file() {
+    let call = |id: &str| json!({"type":"tool_use","id":id,"name":"echo","input":{}});
+    let result = |id: &str, error: bool| json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"out","is_error":error}]});
+    let rows = [
+        json!({"type":"api-request","id":"r1"}),
+        json!({"type":"assistant","message":{"id":"msg_a","role":"assistant","model":"model","content":[
+            call("toolu_ok"), call("toolu_err"), call("toolu_denied"), call("toolu_open"), call("toolu_twice")]}}),
+        json!({"type":"user","message":result("toolu_ok", false),"permissionDecision":{"decision":"accept"}}),
+        json!({"type":"user","message":result("toolu_err", true)}),
+        json!({"type":"user","message":result("toolu_denied", true),"permissionDecision":{"decision":"deny"}}),
+        json!({"type":"api-request","id":"r2"}),
+        json!({"type":"assistant","message":{"id":"msg_b","role":"assistant","model":"model","content":[call("toolu_twice")]}}),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(
+        &dir,
+        &(rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"),
+    );
+    assert_eq!(journal.tool_use_holders("toolu_ok"), ["msg_a"]);
+    assert_eq!(journal.tool_use_holders("toolu_twice"), ["msg_a", "msg_b"]);
+    assert!(journal.tool_use_holders("toolu_none").is_empty());
+    for (mid, id, stored) in [
+        ("msg_a", "toolu_ok", Some(StoredResult::Succeeded)),
+        ("msg_a", "toolu_err", Some(StoredResult::Failed)),
+        ("msg_a", "toolu_denied", Some(StoredResult::NotExecuted)),
+        ("msg_a", "toolu_open", None),
+        ("msg_b", "toolu_ok", None),
+    ] {
+        assert_eq!(
+            journal.stored_result(mid, id).unwrap(),
+            stored,
+            "{mid}/{id}"
+        );
+    }
+    let asked = ["toolu_ok", "toolu_open", "toolu_denied"]
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    assert_eq!(
+        journal.results_among(&asked),
+        [
+            ("msg_a".to_owned(), "toolu_denied".to_owned()),
+            ("msg_a".to_owned(), "toolu_ok".to_owned())
+        ]
+    );
+}

@@ -23,7 +23,10 @@
 //! [`keepalive`](set_keepalive_for_test) while the call runs, under the progress token
 //! Claude Code puts on every call. A call the plan bounds is stopped at its bound, as the
 //! OpenCode 2 plugin and the Pi extension stop one; a call Claude Code cancels
-//! (`notifications/cancelled`, or the stream closed under it) is stopped in the lane.
+//! (`notifications/cancelled`) is stopped in the lane. A call runs apart from the stream
+//! that asked for it: a stream that closes under it (a dropped connection, or a process
+//! that exited and is started again with `--resume`) leaves it running, and a repeat of
+//! its key is answered from its record ([`PlanTools::key`]).
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -38,7 +41,7 @@ use std::time::Duration;
 mod lane;
 mod reply;
 
-pub use lane::ModuleLane;
+pub use lane::{CallKeys, ModuleLane, Unkeyed, AMBIGUOUS, NOT_FOUND, NO_LONGER_HELD};
 
 /// The one path the server answers on.
 pub const PATH: &str = "/mcp";
@@ -89,16 +92,37 @@ pub enum CallStep {
     Stop,
 }
 
+/// What the gate made of a call's `tool_use` id ([`PlanTools::key`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallKey {
+    /// The call's durable key, `<provider message id>/<tool_use id>`; `None` from tools
+    /// that know their calls by the model's call id alone.
+    pub key: Option<String>,
+    /// Whether the call already has a record: it is then answered from that, whatever the
+    /// plan offers now.
+    pub recorded: bool,
+}
+
 /// A session's plan tools, as the server serves them.
 #[async_trait::async_trait]
 pub trait PlanTools: Send + Sync {
     /// The session's tool definitions as its plan holds them (`name`, `description`,
     /// `input_schema`, and the `reply` bounds a tool declares).
     async fn list(&self) -> Result<Vec<Value>, &'static str>;
-    /// One step of the call `call` names (`call_id`, and for [`CallStep::Start`] `tool` and
-    /// `args`). Answers the call's settled reply, `{"result": <outcome>}`, or
-    /// `{"pending": true}` while it still runs (the server then asks again with
-    /// [`CallStep::Wait`]), or `{"accepted": false, "reason": ..}` when it was refused.
+    /// The key of the call the model names `tool_use`, or the text the call is refused
+    /// with, unrun. Asked before the plan is, so a call that already has a record is
+    /// answered from it even when its tool is gone.
+    async fn key(&self, _tool_use: &str) -> Result<CallKey, &'static str> {
+        Ok(CallKey {
+            key: None,
+            recorded: false,
+        })
+    }
+    /// One step of the call `call` names (`call_id`, the `call_key` [`Self::key`] gave,
+    /// and for [`CallStep::Start`] `tool` and `args`). Answers the call's settled reply,
+    /// `{"result": <outcome>}`, or `{"pending": true}` while it still runs (the server then
+    /// asks again with [`CallStep::Wait`]), or `{"accepted": false, "reason": ..}` when it
+    /// was refused.
     async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str>;
 }
 
@@ -120,6 +144,10 @@ pub fn config_for(url: &str, token: &str) -> Value {
 #[derive(Default)]
 pub struct Server {
     sessions: Mutex<Vec<Arc<Admitted>>>,
+    /// Admissions whose tokens are refused now but whose calls may still run: those of a
+    /// process that exited, or that a later admission of its session replaced. Their
+    /// calls are stopped when the session is released.
+    retired: Mutex<Vec<std::sync::Weak<Admitted>>>,
 }
 
 /// A session the server serves.
@@ -175,7 +203,8 @@ impl Server {
 
     /// Serve `session` (Claude Code's session id) its plan's `tools`, answering the token
     /// its `claude` process is to send ([`config_for`]). A session served before gets a
-    /// new token, and its old one is refused from now on.
+    /// new token, and its old one is refused from now on; the calls the old one started
+    /// run on.
     pub fn admit(&self, session: &str, tools: Arc<dyn PlanTools>) -> String {
         let token = secret();
         let admitted = Arc::new(Admitted {
@@ -195,28 +224,57 @@ impl Server {
             sessions.push(admitted);
             replaced
         };
-        for old in replaced {
-            old.stop_all();
-        }
+        self.retire(replaced);
         token
     }
 
-    /// Stop serving `session`: its token is refused from now on, and its running calls are
-    /// stopped, since no answer can reach a process that is gone.
+    /// Refuse `session`'s token from now on, as its process exited, leaving the calls it
+    /// started running: a process started again for the session (`--resume`) asks for
+    /// them again by their keys.
+    pub fn revoke(&self, session: &str) {
+        let revoked = self.take(session);
+        self.retire(revoked);
+    }
+
+    /// Stop serving `session`, which is no longer hosted: its token is refused from now
+    /// on, and every call its admissions started is stopped, since no answer can reach a
+    /// process that is gone.
     pub fn release(&self, session: &str) {
-        let released: Vec<_> = {
-            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-            let released = sessions
-                .iter()
-                .filter(|other| other.session == session)
-                .cloned()
-                .collect();
-            sessions.retain(|other| other.session != session);
-            released
-        };
+        let mut released = self.take(session);
+        {
+            let mut retired = self.retired.lock().unwrap_or_else(|p| p.into_inner());
+            retired.retain(|old| match old.upgrade() {
+                Some(old) if old.session == session => {
+                    released.push(old);
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            });
+        }
         for old in released {
             old.stop_all();
         }
+    }
+
+    /// Take `session`'s admissions out of those served.
+    fn take(&self, session: &str) -> Vec<Arc<Admitted>> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let taken = sessions
+            .iter()
+            .filter(|other| other.session == session)
+            .cloned()
+            .collect();
+        sessions.retain(|other| other.session != session);
+        taken
+    }
+
+    /// Keep `old` admissions reachable for [`Self::release`] while their calls run;
+    /// admissions whose calls all ended are forgotten here.
+    fn retire(&self, old: Vec<Arc<Admitted>>) {
+        let mut retired = self.retired.lock().unwrap_or_else(|p| p.into_inner());
+        retired.retain(|old| old.strong_count() > 0);
+        retired.extend(old.iter().map(Arc::downgrade));
     }
 
     /// The session `token` names, if the server serves one under it.
@@ -388,7 +446,7 @@ fn event(message: &Value) -> Bytes {
 
 /// How a running call's stream ends.
 enum End {
-    /// Claude Code cancelled the call, or closed its stream: nothing is sent.
+    /// Claude Code cancelled the call, or its session was released: nothing is sent.
     Stopped,
     /// The call's own bound passed: it is stopped, and Claude Code is told so.
     Bound,
@@ -498,30 +556,40 @@ impl Admitted {
         let Some(call_id) = meta[TOOL_USE_ID].as_str().filter(well_formed) else {
             return json_response(&rpc_result(&id, reply::refusal("unattributable_tool_call")));
         };
-        // No tool runs unless the session's plan names it, whatever asked for it; the plan's
-        // definition also says how long the call may run.
-        let tool = match self.tools.list().await {
-            Ok(tools) => tools.into_iter().find(|tool| tool["name"] == name),
+        // The call's key comes first: a call that already has a record is answered from
+        // it whatever the plan says now, and one whose key can't be told runs nowhere.
+        let keyed = match self.tools.key(call_id).await {
+            Ok(keyed) => keyed,
             Err(reason) => return json_response(&rpc_result(&id, reply::refusal(reason))),
         };
-        let Some(tool) = tool else {
-            return json_response(&rpc_result(&id, reply::refusal("tool_not_selected")));
+        // No new call runs unless the session's plan names its tool, whatever asked for
+        // it; the plan's definition also says how long the call may run.
+        let tool = match self.tools.list().await {
+            Ok(tools) => tools.into_iter().find(|tool| tool["name"] == name),
+            Err(_) if keyed.recorded => None,
+            Err(reason) => return json_response(&rpc_result(&id, reply::refusal(reason))),
+        };
+        let tool = match tool {
+            Some(tool) => tool,
+            // A recorded call of a tool the plan no longer offers is still answered from
+            // its record, within the bound of a tool that declares none.
+            None if keyed.recorded => json!({"name": name}),
+            None => return json_response(&rpc_result(&id, reply::refusal("tool_not_selected"))),
         };
         let bound = reply::bound(&tool, &args);
-        let call = json!({"call_id": call_id, "tool": name, "args": args});
+        let mut call = json!({"call_id": call_id, "tool": name, "args": args});
+        if let Some(key) = keyed.key {
+            call["call_key"] = json!(key);
+        }
         let key = id.to_string();
         let number = CALLS.fetch_add(1, Ordering::Relaxed);
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let earlier = self
-            .calls
+        // A request id used again names a new request; the call the earlier one started
+        // runs on to its end, and Claude Code's cancel for the id reaches the newer one.
+        self.calls
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(key.clone(), (number, stop));
-        // A request id is used once per connection; one used again names a new call, and
-        // the call it named before is no longer anyone's.
-        if let Some((_, earlier)) = earlier {
-            let _ = earlier.send(());
-        }
         let (frames, stream) = tokio::sync::mpsc::channel::<Bytes>(8);
         tokio::spawn(self.run(
             key, number, id, call, tool, bound, progress, frames, stopped,
@@ -549,7 +617,9 @@ impl Admitted {
         Box::pin(async move { tools.step(step, &call).await })
     }
 
-    /// Run one call to its end, writing its stream to `frames`.
+    /// Run one call to its end, writing its stream to `frames` while Claude Code reads
+    /// it. A stream that closes doesn't end the call: it runs on, its answer is recorded,
+    /// and a repeat of its key is answered that.
     #[allow(clippy::too_many_arguments)]
     async fn run(
         self: Arc<Self>,
@@ -575,7 +645,6 @@ impl Admitted {
             tokio::select! {
                 biased;
                 _ = &mut stopped => break End::Stopped,
-                _ = frames.closed() => break End::Stopped,
                 _ = tokio::time::sleep_until(deadline) => break End::Bound,
                 reply = &mut step => match reply {
                     Ok(reply) if reply["pending"] == true => step = self.step(CallStep::Wait, &call),
@@ -585,13 +654,13 @@ impl Admitted {
                 _ = ticks.tick() => {
                     // Claude Code counts a progress notification as the call being alive;
                     // without a progress token, a comment at least keeps the stream moving.
+                    // A stream that closed takes nothing more.
                     sent += 1;
                     let frame = match &progress {
                         Some(token) => event(&json!({"jsonrpc": "2.0", "method": "notifications/progress",
                             "params": {"progressToken": token, "progress": sent}})),
                         None => Bytes::from_static(b": running\n\n"),
                     };
-                    // A stream that closed shows on the loop's next turn.
                     let _ = frames.send(frame).await;
                 }
             }

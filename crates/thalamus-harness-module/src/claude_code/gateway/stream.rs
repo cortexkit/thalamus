@@ -91,6 +91,10 @@ enum Mode {
 /// Called once with the response's outcome when it ends, however it ends.
 pub(super) type Finish = Box<dyn FnOnce(ResponseOutcome) + Send + Sync>;
 
+/// Called with the response's provider message id and a `tool_use` block's id, for each
+/// tool call the response makes, before any byte of that call reaches Claude Code.
+pub(super) type Calls = Box<dyn Fn(&str, &str) + Send + Sync>;
+
 /// The response body Claude Code reads.
 pub(super) struct Tee<B> {
     inner: B,
@@ -99,6 +103,9 @@ pub(super) struct Tee<B> {
     outcome: ResponseOutcome,
     finish: Option<Finish>,
     ended: bool,
+    calls: Option<Calls>,
+    /// The provider message id from the stream's `message_start`.
+    message_id: Option<String>,
 }
 
 impl<B> Tee<B> {
@@ -131,6 +138,25 @@ impl<B> Tee<B> {
             },
             finish: Some(finish),
             ended: false,
+            calls: None,
+            message_id: None,
+        }
+    }
+
+    /// Tell `calls` of every tool call the response makes ([`Calls`]).
+    pub(super) fn with_calls(mut self, calls: Calls) -> Self {
+        self.calls = Some(calls);
+        self
+    }
+
+    /// Tell [`Calls`] of the tool call `block` of message `message` makes, if it is one.
+    fn call_seen(&self, message: Option<&str>, block: &Value) {
+        if block["type"] != "tool_use" {
+            return;
+        }
+        if let (Some(calls), Some(message), Some(id)) = (&self.calls, message, block["id"].as_str())
+        {
+            calls(message, id);
         }
     }
 
@@ -236,6 +262,10 @@ impl<B> Tee<B> {
                 if let Some(usage) = value.pointer("/message/usage") {
                     self.outcome.usage.update(usage);
                 }
+                self.message_id = value
+                    .pointer("/message/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 None
             }
             "message_delta" => {
@@ -252,6 +282,9 @@ impl<B> Tee<B> {
                 None
             }
             "content_block_start" => {
+                if let Some(block) = value.get("content_block") {
+                    self.call_seen(self.message_id.as_deref(), block);
+                }
                 let top = scan::object(data, &scan::root(data).ok()?).ok()?;
                 let block = scan::member(&top, "content_block")?;
                 let fields = scan::object(data, &block.value).ok()?;
@@ -276,6 +309,11 @@ impl<B> Tee<B> {
             .and_then(Value::as_str)
             .map(str::to_owned);
         self.outcome.complete = value.get("type").and_then(Value::as_str) == Some("message");
+        if let Some(blocks) = value.get("content").and_then(Value::as_array) {
+            for block in blocks {
+                self.call_seen(value.get("id").and_then(Value::as_str), block);
+            }
+        }
         let top = scan::object(body, &scan::root(body).ok()?).ok()?;
         let content = scan::member(&top, "content")?;
         let mut edits = Edits::default();
@@ -498,5 +536,59 @@ mod tests {
         assert_eq!(out, body);
         assert_eq!(outcome.status, 529);
         assert!(!outcome.complete);
+    }
+
+    /// Each tool call a response makes is told with the response's message id before any
+    /// byte of it goes on to Claude Code, streamed or whole, for every call, plan tool or
+    /// not.
+    #[tokio::test]
+    async fn each_tool_call_is_told_with_its_message_before_it_goes_on() {
+        let whole = r#"{"id":"msg_2","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_3","name":"echo","input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":3,"output_tokens":4}}"#;
+        for (body, kind, calls) in [
+            (
+                STREAM,
+                "text/event-stream",
+                vec![("msg_1", "toolu_1"), ("msg_1", "toolu_2")],
+            ),
+            (whole, "application/json", vec![("msg_2", "toolu_3")]),
+        ] {
+            let told = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let tell = told.clone();
+            let frames: Vec<Result<_, std::convert::Infallible>> = body
+                .as_bytes()
+                .chunks(16)
+                .map(|chunk| Ok(hyper::body::Frame::data(Bytes::copy_from_slice(chunk))))
+                .collect();
+            let mut tee = Tee::new(
+                http_body_util::StreamBody::new(futures_util::stream::iter(frames)),
+                200,
+                kind,
+                Arc::new(BTreeSet::from(["echo".to_owned()])),
+                Box::new(|_| {}),
+            )
+            .with_calls(Box::new(move |message, call| {
+                tell.lock()
+                    .unwrap()
+                    .push((message.to_owned(), call.to_owned()))
+            }));
+            let mut passed = String::new();
+            while let Some(frame) = tee.frame().await {
+                passed.push_str(std::str::from_utf8(&frame.unwrap().into_data().unwrap()).unwrap());
+                for (_, call) in &calls {
+                    if passed.contains(call) {
+                        assert!(
+                            told.lock().unwrap().iter().any(|(_, told)| told == call),
+                            "{call} went on before it was told"
+                        );
+                    }
+                }
+            }
+            let told: Vec<(String, String)> = told.lock().unwrap().clone();
+            let calls: Vec<(String, String)> = calls
+                .iter()
+                .map(|(message, call)| ((*message).to_owned(), (*call).to_owned()))
+                .collect();
+            assert_eq!(told, calls);
+        }
     }
 }

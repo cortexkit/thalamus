@@ -8,6 +8,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use std::time::Instant;
 
+mod keyed;
 mod real;
 
 /// Short enough that a test sees several progress notifications in well under a second.
@@ -72,6 +73,31 @@ impl PlanTools for Fake {
 fn echo_tool() -> Value {
     json!({"name": "echo", "module_id": "aft", "description": "Echo the given text back.",
         "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}})
+}
+
+/// Call keys as a test sets them: a `tool_use` id is keyed under the response `msg_test`
+/// unless the test gave it another key, or none; `stored` holds the keys whose results
+/// Claude Code stored.
+#[derive(Default)]
+pub(super) struct Keys {
+    pub(super) set: Mutex<HashMap<String, Result<String, Unkeyed>>>,
+    pub(super) stored: Mutex<std::collections::BTreeSet<String>>,
+}
+
+#[async_trait::async_trait]
+impl CallKeys for Keys {
+    async fn key(&self, tool_use: &str) -> Result<String, Unkeyed> {
+        self.set
+            .lock()
+            .unwrap()
+            .get(tool_use)
+            .cloned()
+            .unwrap_or_else(|| Ok(format!("msg_test/{tool_use}")))
+    }
+
+    async fn result_stored(&self, key: &str) -> Result<bool, ()> {
+        Ok(self.stored.lock().unwrap().contains(key))
+    }
 }
 
 fn completed(text: &str) -> Value {
@@ -605,10 +631,13 @@ async fn claude_codes_cancel_stops_the_call_in_the_lane() {
     );
 }
 
+/// A call runs apart from the stream that asked for it: a connection that drops under it
+/// (Claude Code's process gone, say) stops nothing, and the call is asked after until it
+/// settles, so its outcome is recorded for a repeat of its key to be answered.
 #[tokio::test]
-async fn a_stream_closed_under_a_call_stops_it() {
+async fn a_stream_closed_under_a_call_leaves_it_running() {
     let served = serve().await;
-    let fake = Fake::new(vec![echo_tool()], None, json!({}));
+    let fake = Fake::new(vec![echo_tool()], Some(6), completed("ran on"));
     let token = served.server.admit("s1", fake.clone());
     let (response, connection) = send(
         &served.listener.url,
@@ -627,6 +656,66 @@ async fn a_stream_closed_under_a_call_stops_it() {
     read_until(&mut body, |text| text.contains("notifications/progress")).await;
     connection.abort();
     drop(body);
+    // Started, then waited on until it settled, six steps later.
+    eventually("the call was waited on to its end", || {
+        fake.kinds().len() == 7
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        fake.kinds(),
+        [vec![CallStep::Start], vec![CallStep::Wait; 6]].concat(),
+        "the call was stopped, or asked after once it settled"
+    );
+}
+
+/// A process started again for a session (`--resume`) gets a new token, and the calls the
+/// one before started run on. Its exit refuses its token without stopping them either.
+/// Only the session's release, once it is no longer hosted, stops them.
+#[tokio::test]
+async fn a_session_admitted_again_leaves_its_running_calls_until_it_is_released() {
+    let served = serve().await;
+    let fake = Fake::new(vec![echo_tool()], None, json!({}));
+    let first = served.server.admit("s1", fake.clone());
+    let (response, _connection) = send(
+        &served.listener.url,
+        request(
+            Method::POST,
+            Some(&first),
+            &message(
+                "tools/call",
+                json!(4),
+                call_params("echo", Some("toolu_resumed"), Some(json!(1))),
+            ),
+        ),
+    )
+    .await;
+    let mut body = response.into_body();
+    read_until(&mut body, |text| text.contains("notifications/progress")).await;
+    served.server.revoke("s1");
+    let second = served.server.admit("s1", fake.clone());
+    for (token, refused) in [(&first, true), (&second, false)] {
+        let (status, _, _) = exchange(
+            &served.listener.url,
+            request(
+                Method::POST,
+                Some(token),
+                &message("ping", json!(1), json!({})),
+            ),
+        )
+        .await;
+        assert_eq!(status == StatusCode::FORBIDDEN, refused, "{status}");
+    }
+    // The first process's call still streams its progress.
+    let (text, ended) = read_until(&mut body, |text| {
+        text.matches("notifications/progress").count() >= 2
+    })
+    .await;
+    assert!(!ended, "{text}");
+    assert!(!fake.kinds().contains(&CallStep::Stop));
+    served.server.release("s1");
+    let (_, ended) = read_until(&mut body, |_| false).await;
+    assert!(ended);
     eventually("the call is stopped", || {
         fake.kinds().contains(&CallStep::Stop)
     })
@@ -836,6 +925,7 @@ pub(super) struct Hosted {
     pi: Arc<crate::pi_head::PiHeadHost>,
     pub(super) reference: String,
     pub(super) session: String,
+    ledger: crate::management::SharedLedger,
 }
 
 /// Hands out one plan to every head opened with it.
@@ -895,7 +985,7 @@ async fn hosted_with(session: &str, plan: Value) -> Hosted {
         .open_pi_head(&host, &Source(plan), &open_request(session))
         .await
         .unwrap();
-    let lane = ModuleLane::new(runner.clone(), ledger);
+    let lane = ModuleLane::new(runner.clone(), ledger.clone());
     Hosted {
         _dir: dir,
         runner,
@@ -905,6 +995,7 @@ async fn hosted_with(session: &str, plan: Value) -> Hosted {
         pi: host,
         reference,
         session: session.to_owned(),
+        ledger,
     }
 }
 
@@ -976,6 +1067,7 @@ async fn a_session_started_on_another_plan_runs_that_plans_tools() {
             &hosted.session,
             hosted.host.clone(),
             "plan-1",
+            Arc::new(Keys::default()),
         ),
     );
     call(first, "knowhow", 1).await;
@@ -991,9 +1083,13 @@ async fn a_session_started_on_another_plan_runs_that_plans_tools() {
         .unwrap();
     let second = served.server.admit(
         &hosted.session,
-        hosted
-            .lane
-            .session(&reference, &hosted.session, hosted.host.clone(), "plan-2"),
+        hosted.lane.session(
+            &reference,
+            &hosted.session,
+            hosted.host.clone(),
+            "plan-2",
+            Arc::new(Keys::default()),
+        ),
     );
     let ran = call(second, "bash", 2).await;
     assert_eq!(
@@ -1018,6 +1114,7 @@ async fn a_hosted_sessions_plan_tools_are_listed_and_run_in_the_modules_lane() {
             &hosted.session,
             hosted.host.clone(),
             "plan",
+            Arc::new(Keys::default()),
         ),
     );
     let url = &served.listener.url;

@@ -129,6 +129,50 @@ impl Runner {
         self.store.open_tool_calls()
     }
 
+    /// Session `session_ref`'s recorded calls still waiting for their outcomes.
+    pub(crate) fn open_tool_calls_of(
+        &self,
+        session_ref: &str,
+    ) -> Result<Vec<ToolCallRecord>, Error> {
+        Ok(self
+            .store
+            .open_tool_calls()?
+            .into_iter()
+            .filter(|(reference, _)| reference == session_ref)
+            .map(|(_, record)| record)
+            .collect())
+    }
+
+    /// Call `key`, sent by an earlier run of the module, may have run and can't be
+    /// stopped from here ([`store::Tx::tool_call_unknown`]).
+    pub(crate) fn tool_call_unknown(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.tool_call_unknown(key, incarnation, dispatches, crate::now().0)
+        })
+    }
+
+    /// The host's history now holds the results of session `session_ref`'s calls named
+    /// by `keys` ([`store::Tx::tombstone_tool_calls`]), for a host that keys its calls
+    /// itself and passes no model call ids.
+    pub(crate) fn tombstone_tool_calls(
+        &self,
+        session_ref: &str,
+        keys: &[String],
+    ) -> Result<(), Error> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.store.write(session_ref, |tx| {
+            tx.tombstone_tool_calls(keys, &[], crate::now().0)
+        })
+    }
+
     /// Whether the session `session_ref` runs on `host`. One module can host several
     /// harnesses over one store, and each host's plan tool calls are served by that host's
     /// own [`crate::head_tools::HeadTools`], which takes up again at start only its own
@@ -137,6 +181,11 @@ impl Runner {
     pub(crate) fn runs_on(&self, session_ref: &str, host: &Arc<dyn host::Host>) -> bool {
         matches!(self.session(session_ref), Ok(Some(record))
             if self.host_for(&record).is_ok_and(|own| std::ptr::addr_eq(Arc::as_ptr(own), Arc::as_ptr(host))))
+    }
+
+    /// The host registered for `harness`'s sessions, if one is.
+    pub(crate) fn host_of_harness(&self, harness: &str) -> Option<Arc<dyn host::Host>> {
+        self.hosts.get(harness).cloned()
     }
 
     /// Call `key` was handed back on the person's steer: record `outcome`, its interim
@@ -333,5 +382,52 @@ mod tests {
             })
             .unwrap();
         assert!(ledger.late_entries("aft", "m/open").unwrap().is_empty());
+    }
+
+    /// A call asked to stop where nothing can reach it (an earlier run of the module sent
+    /// it) is answered that it may have run, and the result that comes for it afterwards
+    /// is still recorded as its outcome: the stop never stopped it. Only the sending the
+    /// record names is set so or settled.
+    #[test]
+    fn a_call_set_unknown_still_takes_its_late_result() {
+        use store::tool_call_records::CallState;
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let store = store::Store::open(db).unwrap();
+        let state = |key: &str| {
+            store
+                .read("s", |tx| tx.tool_call_record(key))
+                .unwrap()
+                .map(|record| (record.state, record.outcome))
+        };
+        store
+            .write("s", |tx| {
+                assert!(tx.record_tool_call(&record("m/held", "held"), 1)?);
+                assert!(tx.tool_call_held("m/held", "run-1", 1, 2)?);
+                assert!(
+                    !tx.tool_call_unknown("m/held", "run-2", 1, 3)?,
+                    "another instance's sending"
+                );
+                assert!(tx.tool_call_unknown("m/held", "run-1", 1, 3)?);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(state("m/held"), Some((CallState::Unknown, None)));
+        let outcome = json!({"outcome": "completed", "result": "LATE"});
+        store
+            .write("s", |tx| {
+                assert!(
+                    !tx.settle_tool_call("m/held", "run-1", 2, &outcome, 4)?,
+                    "a sending the record doesn't name"
+                );
+                assert!(tx.settle_tool_call("m/held", "run-1", 1, &outcome, 4)?);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            state("m/held"),
+            Some((CallState::Done, Some(outcome))),
+            "the late result settled the call"
+        );
     }
 }

@@ -2121,3 +2121,145 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
     rig.catch_up().await;
     assert_eq!(everything_read(&rig, &runs).await, after);
 }
+
+/// Once the runner holds the message carrying a call's result, the call's record keeps
+/// only that it ran, when it ended as that stored result says. A record whose outcome
+/// differs from its stored result keeps its outcome: Claude Code stopped waiting for the
+/// call and stored an error, and the call then succeeded. So does a record of a call that
+/// may have run, whose late result may still come.
+#[tokio::test]
+async fn a_stored_result_tombstones_only_a_record_that_agrees_with_it() {
+    use store::tool_call_records::{CallState, ToolCallRecord};
+    let user = says("user", "deploy please");
+    let calls: Vec<Value> = ["toolu_agrees", "toolu_differs", "toolu_lost"]
+        .iter()
+        .map(|id| json!({"type":"tool_use","id":id,"name":"echo","input":{}}))
+        .collect();
+    let answer = json!({"role":"assistant","content":calls});
+    let result = json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"toolu_agrees","content":"done"},
+        {"type":"tool_result","tool_use_id":"toolu_differs","content":"stopped","is_error":true},
+        {"type":"tool_result","tool_use_id":"toolu_lost","content":"stopped","is_error":true}]});
+    let text = [
+        json!({"type":"user","message":user}).to_string(),
+        request("calls-1", None, 0, &[&user]),
+        facts_row("msg_calls", json!(calls), 1, "tool_use", 10, 2),
+        json!({"type":"user","timestamp":"2026-01-01T00:00:02.000Z","message":result}).to_string(),
+        request("calls-2", Some("calls-1"), 1, &[&answer, &result]),
+        {
+            let mut row: Value = serde_json::from_str(&facts_row(
+                "msg_calls_final",
+                json!([{"type":"text","text":"deployed"}]),
+                3,
+                "end_turn",
+                20,
+                4,
+            ))
+            .unwrap();
+            row["requestRef"] = json!("calls-2");
+            row.to_string()
+        },
+    ]
+    .join("\n")
+        + "\n";
+    let rig = Rig::new(&text).await;
+    own_fact_turn(&rig, &user);
+    let reference = rig.reference();
+    let succeeded = json!({"outcome": "completed", "result": "ok"});
+    for id in ["toolu_agrees", "toolu_differs", "toolu_lost"] {
+        let key = format!("msg_calls/{id}");
+        let record = ToolCallRecord {
+            call_key: key.clone(),
+            tool_call_id: id.into(),
+            incarnation: "earlier".into(),
+            provider: "aft".into(),
+            tool: "echo".into(),
+            schema_pin: "pin".into(),
+            args_digest: "digest".into(),
+            args: None,
+            execution_mode: None,
+            scope: "{}".into(),
+            deadline_at: 1,
+            state: CallState::Dispatched,
+            outcome: None,
+            provider_key: key.clone(),
+            dispatches: 1,
+            withdrawal: None,
+        };
+        assert!(rig.runner.record_tool_call(&reference, &record).unwrap());
+        if id == "toolu_lost" {
+            assert!(rig
+                .runner
+                .lose_tool_call(&reference, &key, "earlier", 1)
+                .unwrap());
+        } else {
+            assert!(rig
+                .runner
+                .settle_tool_call(&reference, &key, "earlier", 1, &succeeded)
+                .unwrap());
+        }
+    }
+    rig.catch_up().await;
+    let state = |id: &str| {
+        rig.runner
+            .tool_call_record(&reference, &format!("msg_calls/{id}"))
+            .unwrap()
+            .map(|record| (record.state, record.outcome))
+    };
+    assert_eq!(state("toolu_agrees"), Some((CallState::Tombstone, None)));
+    assert_eq!(
+        state("toolu_differs"),
+        Some((CallState::Done, Some(succeeded))),
+        "the call's own outcome is kept"
+    );
+    assert_eq!(state("toolu_lost"), Some((CallState::Unknown, None)));
+}
+
+/// A cancel of the session's run, or an interrupting send, reaches the session's open
+/// tool calls through its host, also when no turn runs (the module restarted since). A
+/// call an earlier run of the module sent, which nothing here can stop, is answered from
+/// then on that it may have run; it isn't claimed stopped.
+#[tokio::test]
+async fn an_interrupt_marks_an_earlier_runs_open_call_as_possibly_run() {
+    use store::tool_call_records::{CallState, ToolCallRecord};
+    let rig = Rig::new("").await;
+    rig.host.set_tools(crate::claude_code::host::Tools {
+        server: crate::claude_code::mcp::Server::new(),
+        url: "http://127.0.0.1:9".into(),
+        lane: crate::claude_code::mcp::ModuleLane::new(rig.runner.clone(), rig._f.ledger.clone()),
+    });
+    let reference = rig.reference();
+    let key = "msg_held/toolu_held";
+    let record = ToolCallRecord {
+        call_key: key.into(),
+        tool_call_id: "toolu_held".into(),
+        incarnation: "earlier".into(),
+        provider: "aft".into(),
+        tool: "echo".into(),
+        schema_pin: "pin".into(),
+        args_digest: "digest".into(),
+        args: None,
+        execution_mode: None,
+        scope: "{}".into(),
+        deadline_at: 1,
+        state: CallState::Dispatched,
+        outcome: None,
+        provider_key: key.into(),
+        dispatches: 1,
+        withdrawal: None,
+    };
+    assert!(rig.runner.record_tool_call(&reference, &record).unwrap());
+    assert!(rig
+        .runner
+        .tool_call_held(&reference, key, "earlier", 1)
+        .unwrap());
+    host::Host::interrupt(rig.host.as_ref(), &rig.key, &rig.handle)
+        .await
+        .unwrap();
+    let record = rig
+        .runner
+        .tool_call_record(&reference, key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.state, CallState::Unknown, "{record:?}");
+}

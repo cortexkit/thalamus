@@ -133,6 +133,17 @@ pub struct EntryRef {
     pub hash_mid: String,
 }
 
+/// How a call ended as the `tool_result` Claude Code stored for it tells: the rows of a
+/// run's call list that a stored result gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredResult {
+    /// The call's permission was refused, so its tool never ran.
+    NotExecuted,
+    /// The result is an error.
+    Failed,
+    Succeeded,
+}
+
 /// What Claude Code recorded about a model response beside the answer it wrote: the model
 /// that answered and the provider's `usage` object as it came (`input_tokens`,
 /// `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, ...).
@@ -843,6 +854,67 @@ impl Journal {
     /// The newest request's id.
     pub fn latest_request(&self) -> Option<&str> {
         self.requests.last().map(|request| request.id.as_str())
+    }
+
+    /// The provider message ids of the answers the file holds that carry a `tool_use`
+    /// block with id `tool_use`, in id order: more than one when two responses used the
+    /// same id.
+    pub fn tool_use_holders(&self, tool_use: &str) -> Vec<String> {
+        self.tool_messages
+            .get(tool_use)
+            .map(|mids| mids.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// How the file's `tool_result` for call `tool_use` of answer `mid` says the call
+    /// ended, or `None` while the file holds no result for it.
+    pub fn stored_result(
+        &self,
+        mid: &str,
+        tool_use: &str,
+    ) -> Result<Option<StoredResult>, JournalError> {
+        let Some(span) = self
+            .tool_result_rows
+            .get(&(mid.to_owned(), tool_use.to_owned()))
+        else {
+            return Ok(None);
+        };
+        let row = Self::read_line(&mut self.open()?, *span)?;
+        let Some(block) = as_blocks(&row["message"]["content"])
+            .into_iter()
+            .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == tool_use)
+        else {
+            return Err(JournalError::Changed(format!(
+                "the line at byte {} no longer holds the call's result",
+                span.offset
+            )));
+        };
+        // Claude Code marks the call's permission on the result's row; a decision other
+        // than `accept` means the tool never ran.
+        let refused = row
+            .get("permissionDecision")
+            .filter(|decision| !decision.is_null())
+            .is_some_and(|decision| decision["decision"] != "accept");
+        Ok(Some(if refused {
+            StoredResult::NotExecuted
+        } else if block["is_error"] == true {
+            StoredResult::Failed
+        } else {
+            StoredResult::Succeeded
+        }))
+    }
+
+    /// The calls whose results the file holds, as `(answer id, tool_use id)`, among the
+    /// `tool_use` ids `ids`.
+    pub fn results_among(&self, ids: &std::collections::BTreeSet<String>) -> Vec<(String, String)> {
+        let mut found: Vec<(String, String)> = self
+            .tool_result_rows
+            .keys()
+            .filter(|(_, id)| ids.contains(id))
+            .cloned()
+            .collect();
+        found.sort();
+        found
     }
 
     /// The session's entries: the newest request's messages, oldest first, and with
