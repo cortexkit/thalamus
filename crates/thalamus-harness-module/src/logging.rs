@@ -54,8 +54,10 @@ pub(crate) fn transition(component: &'static str, was_ready: bool, ready: bool) 
 /// to return (`elapsed_ms`), how much of that it waited for the module's answer to the
 /// request, any wait on the compaction provider included (`wait_ms`), how many messages
 /// the request carried (`entries`), the version of the view it rendered from
-/// (`view_version`, null without one), and whether it reused the previous request's
-/// rendering (`cached`). `session` is the host's own id for the session. A malformed
+/// (`view_version`, null without one), and whether it took the messages kept below a
+/// compaction marker from what it had already rebuilt for that marker, instead of asking
+/// the module for them (`cached`; always false for a request with no marker).
+/// `session` is the host's own id for the session. A malformed
 /// report is refused and logs nothing.
 pub(crate) fn step_render(session: &str, report: &serde_json::Value) -> Result<(), &'static str> {
     let count = |key: &str| report[key].as_u64().ok_or("invalid_request");
