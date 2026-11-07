@@ -216,8 +216,11 @@ export function createThalamus({
   // recorded here only once the registration carrying it was added and reloaded: one that
   // failed part way is still missing, and the next request registers it again.
   const registered = new Map<string, { value: string; tool: PlanTool }>();
-  // Per session, the plan tool names its newest surface offered.
-  const allowed = new Map<string, Set<string>>();
+  // Per session, the plan tools its newest model request offered, by name. A call runs
+  // the one executable registered under its tool's name, which carries the definition of
+  // whichever session registered that name last; the call's own session's definition is
+  // read from here instead, so another session's plan never changes how long it waits.
+  const allowed = new Map<string, Map<string, PlanTool>>();
   // The registration the server offers `registered` from.
   let registration: Registration | undefined;
   // Registrations to remove once a later one is in place: the one it replaces, and any
@@ -249,7 +252,10 @@ export function createThalamus({
         const cancel = () => { void call("/oc2/tools/cancel", { session_id, call_id, call_key }).catch(onError); };
         context?.signal?.addEventListener?.("abort", cancel, { once: true });
         try {
-          const until = Date.now() + deadline(tool, input);
+          // The reply limit is the one the call's own session's plan declares; the
+          // registered definition stands in only for a session no request was seen of.
+          const own = (session_id === undefined ? undefined : allowed.get(session_id)?.get(tool.name)) ?? tool;
+          const until = Date.now() + deadline(own, input);
           let reply = await call("/oc2/tools/execute",
             { session_id, call_id, call_key, tool: tool.name, args: input ?? {} }, TOOL_REQUEST_MS);
           // The call still runs in the module (a provider may hold it until a person
@@ -398,8 +404,7 @@ export function createThalamus({
     // accessor's `turn_notes()` when it writes this request. The module has already taken
     // them out of the plan's rides, so none is appended to its tool result here.
     rememberTurnNotes(event.sessionID, surface.turn_notes);
-    const names = new Set(surface.tools.map((tool) => tool.name));
-    allowed.set(event.sessionID, names);
+    allowed.set(event.sessionID, new Map(surface.tools.map((tool) => [tool.name, tool])));
     const offered: SessionContext["tools"] = event.tools ?? {};
     const missing = surface.tools.filter((tool) => !offered[tool.name]);
     if (missing.length) {

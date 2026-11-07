@@ -514,3 +514,40 @@ test("a tool call still running in the module is asked for again until it settle
   const cancel = endpoint.calls.find((c) => c.path === "/oc2/tools/cancel");
   assert.equal(cancel?.body.call_key, "msg_2/call_2");
 });
+
+test("a held call waits as long as its own session's plan allows, whichever session registered the tool last", async () => {
+  const ctx = context();
+  // Two sessions' plans offer `board` with different reply limits: an hour for the
+  // first, a second for the other.
+  const held = { ...plan, tools: [{ ...plan.tools[0]!, reply: { max_ms: 3_600_000 } }] };
+  const quick = { ...plan, tools: [{ ...plan.tools[0]!, reply: { max_ms: 1_000 } }] };
+  const surfaces: Record<string, unknown> = { ses_1: held, ses_2: quick };
+  // How long each tool request may wait, by session.
+  const waits: Record<string, number[]> = { ses_1: [], ses_2: [] };
+  const answered = new Set<string>();
+  const call = fake<ModuleCall>(async (path: string, body: Record<string, unknown>, ms?: number) => {
+    const session = body.session_id as string;
+    if (path === "/oc2/surface") return surfaces[session];
+    if (path === "/oc2/tools/execute") return { pending: true };
+    if (path === "/oc2/tools/wait") {
+      waits[session]!.push(ms!);
+      if (answered.has(session)) return { result: { outcome: "completed", result: "done" } };
+      answered.add(session);
+      return { pending: true };
+    }
+    return {};
+  });
+  const thalamus = createThalamus({ call });
+  await thalamus.prompt(ctx, delivered("ses_1"));
+  await thalamus.context(ctx, request({ sessionID: "ses_1", tools: { board: {} } }));
+  // The other session's prompt registers its own definition of `board` over the first's.
+  await thalamus.prompt(ctx, delivered("ses_2"));
+  await thalamus.context(ctx, request({ sessionID: "ses_2", tools: { board: {} } }));
+  const board = ctx.registered.get("board")!;
+  await board.execute({}, { sessionID: "ses_1", id: "call_1", messageID: "msg_1" });
+  await board.execute({}, { sessionID: "ses_2", id: "call_1", messageID: "msg_2" });
+  // The held call asks with the full tool request wait, its hour being far off; the
+  // quick one with what is left of its second and the reply margin.
+  assert.deepEqual(waits.ses_1, [120_000, 120_000]);
+  assert.ok(waits.ses_2!.length === 2 && waits.ses_2!.every((ms) => ms <= 31_000), JSON.stringify(waits.ses_2));
+});
