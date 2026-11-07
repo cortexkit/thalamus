@@ -78,6 +78,8 @@ mod tests_claude_code;
 #[cfg(test)]
 mod tests_claude_code_real;
 #[cfg(test)]
+mod tests_dispatch_size;
+#[cfg(test)]
 mod tests_fill_reading;
 #[cfg(test)]
 mod tests_message_marks;
@@ -1982,6 +1984,13 @@ impl Runner {
             let reference = binding.session_ref()?;
             self.awaken(&reference).await?;
         }
+        // The future of a request is as large as the largest operation it can await, and
+        // every caller holding one carries that size. A send, a host start and a stop-all
+        // need far more state than the other operations (a send's is about 25 KB, several
+        // times the rest), so they run boxed, at the cost of one allocation each. Unboxed,
+        // they sized every request's future; a debug build sets stack aside for that
+        // future at each place a caller awaits one, and a long real Pi test overflowed its
+        // thread's 2 MiB stack.
         let answered = match method {
             ops::ROLE_DESCRIBE => {
                 // A Pi head's caller is told what Pi heads get, whatever other harness this
@@ -2020,7 +2029,7 @@ impl Runner {
             ops::SESSION_USER_COMMAND_STATUS => {
                 text(self.user_command_status(binding, &params, deadline).await?)
             }
-            ops::SESSION_SEND => text(self.send(binding, params).await?),
+            ops::SESSION_SEND => text(Box::pin(self.send(binding, params)).await?),
             ops::SESSION_UPLOAD_BEGIN
             | ops::SESSION_UPLOAD_APPEND
             | ops::SESSION_UPLOAD_STATUS
@@ -2044,7 +2053,7 @@ impl Runner {
             ops::SESSION_HEAD => text(self.head(binding, &params).await?),
             ops::SESSION_READ => self.read(binding, &params).await,
             ops::SESSION_HISTORY => self.history(binding, &params).await,
-            HOST_START_EXTENSION => text(self.host_start(binding, &params).await?),
+            HOST_START_EXTENSION => text(Box::pin(self.host_start(binding, &params)).await?),
             ops::SESSION_REFRESH => text(
                 self.refresh(binding, &params)
                     .await
@@ -2073,7 +2082,7 @@ impl Runner {
             ops::SESSION_REFRESH_POLICY => text(self.refresh_policy(binding, &params).await?),
             ops::SESSION_FLUSH_PREFIX => text(self.flush_prefix(binding, &params).await?),
             export::SESSION_EXPORT => text(self.export(binding, &params).await?),
-            ops::SESSION_STOP_ALL => text(self.stop_all(binding, &params).await?),
+            ops::SESSION_STOP_ALL => text(Box::pin(self.stop_all(binding, &params)).await?),
             // Subscriptions stream; the wire serves them through `subscribe`.
             ops::SESSION_SUBSCRIBE => Err(Refusal::invalid("method")),
             _ => Err(Refusal::invalid("method")),
