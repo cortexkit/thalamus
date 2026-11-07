@@ -426,8 +426,9 @@ pub(crate) trait CallLog: Send + Sync {
     fn withdrawal(&self, answer: &Value);
 }
 
-/// How long a provider has to answer a `tool.withdraw`, and how many times one that a
-/// route refused for a passing reason is sent.
+/// How long a provider has to answer a `tool.withdraw`, and how many times one is sent
+/// when the route refuses it with an error the contract says may clear by itself
+/// (`errors::is_transient`).
 const WITHDRAW_BUDGET: Duration = Duration::from_secs(10);
 const WITHDRAW_ATTEMPTS: u32 = 3;
 
