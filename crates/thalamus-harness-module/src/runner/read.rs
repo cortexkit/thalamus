@@ -372,7 +372,7 @@ pub(crate) fn opencode2_error(error: &Value) -> Value {
 /// runner contract names one, the provider code callers branch on, with OpenCode's own
 /// type kept as the finer diagnostic; any other host error keeps class `provider` and
 /// its name as the code.
-pub(super) fn host_error(error: &Value) -> RunError {
+pub(crate) fn host_error(error: &Value) -> RunError {
     let name = error["name"].as_str().unwrap_or("error");
     let message = error["data"]["message"].as_str().unwrap_or(name).to_owned();
     let Some((class, code)) = opencode2_error_kind(name) else {

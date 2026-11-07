@@ -43,6 +43,23 @@ pub(super) fn stale(error: &crate::Error) -> bool {
     error.downcast_ref::<Stale>().is_some()
 }
 
+/// For tests: per session, how many times the runner released the session's lock to
+/// wait on work outside it ([`Runner::session_io`] and its variants).
+#[cfg(test)]
+static IO_WAITS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// How many times the runner released `reference`'s lock to wait on outside work.
+#[cfg(test)]
+pub(super) fn io_waits(reference: &str) -> u64 {
+    IO_WAITS
+        .lock()
+        .unwrap()
+        .get(reference)
+        .copied()
+        .unwrap_or(0)
+}
+
 impl Runner {
     fn io_version(&self, reference: &str) -> Result<Version, crate::Error> {
         let (session, transport, entries, _) = self.store.snapshot(reference, |tx| {
@@ -114,6 +131,14 @@ impl Runner {
             "session I/O must start from a guarded snapshot"
         );
         let before = self.io_version(reference)?;
+        #[cfg(test)]
+        {
+            *IO_WAITS
+                .lock()
+                .unwrap()
+                .entry(reference.to_owned())
+                .or_default() += 1;
+        }
         drop(guard.take());
         let value = work.await;
         *guard = Some(self.lock(reference).await);

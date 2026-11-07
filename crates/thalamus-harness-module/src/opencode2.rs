@@ -268,6 +268,26 @@ pub struct Opencode2Host {
     inputs: Mutex<BTreeMap<(String, String), Vec<String>>>,
     /// The runner, for the files a delivery's send attached.
     runner: OnceLock<std::sync::Weak<crate::runner::Runner>>,
+    /// Per session, the turns OpenCode failed itself, oldest first. OpenCode records such
+    /// a failure (a plugin refused the turn's model request, say) only on the `idle` row
+    /// that ends the turn, which the runner never stores, so the host reports it as how
+    /// the run's turn ended ([`Host::turn_ending`]). Kept by the driver from the rows its
+    /// passes read ([`driver::turn_ends`]); memory only, the newest few per session.
+    failed_turns: Mutex<HashMap<String, Vec<FailedTurn>>>,
+}
+
+/// The most failed turns [`Opencode2Host::failed_turns`] keeps per session. Only the turn
+/// of a run still active is ever asked about, which is one of the newest.
+const FAILED_TURNS_KEPT: usize = 8;
+
+/// A turn OpenCode failed itself ([`Opencode2Host::failed_turns`]).
+struct FailedTurn {
+    /// The ids that may name the turn as the runner reads a run's newest prompt: the row
+    /// that opened the turn, and the model or folder switch rows written during it, which
+    /// the runner stores in the user role.
+    prompts: Vec<String>,
+    /// The error on the failed `idle` row, as OpenCode wrote it (`{type, message}`).
+    error: Value,
 }
 
 /// A session head's `input` facts for a model taking the input kinds `input`, or unknown
@@ -559,6 +579,7 @@ impl Opencode2Host {
             limits: Mutex::new(BTreeMap::new()),
             inputs: Mutex::new(BTreeMap::new()),
             runner: OnceLock::new(),
+            failed_turns: Mutex::new(HashMap::new()),
         }
     }
 
@@ -832,8 +853,34 @@ impl Opencode2Host {
             transcripts.take(native);
             transcripts.reading.remove(native);
         }
+        self.failed_turns.lock().unwrap().remove(native);
         if let Some(driver) = self.driver.get().and_then(std::sync::Weak::upgrade) {
             driver.forget(native);
+        }
+    }
+
+    /// Whether the host keeps a failed turn of `native` ([`Self::failed_turns`]).
+    pub(crate) fn keeps_failed_turns(&self, native: &str) -> bool {
+        self.failed_turns.lock().unwrap().contains_key(native)
+    }
+
+    /// Take how turns of `native` ended, as a driver pass read them: for each turn, the
+    /// ids that may name it ([`FailedTurn::prompts`]) and, when its last word is a failed
+    /// `idle` row, that row's error. A failed turn is kept in place of what was kept for
+    /// any of its ids; a turn that ended otherwise, or went on after a failure, drops it.
+    pub(crate) fn turns_ended(&self, native: &str, ends: Vec<(Vec<String>, Option<Value>)>) {
+        let mut kept = self.failed_turns.lock().unwrap();
+        let mut turns = kept.remove(native).unwrap_or_default();
+        for (prompts, failed) in ends {
+            turns.retain(|turn| !turn.prompts.iter().any(|id| prompts.contains(id)));
+            if let Some(error) = failed {
+                turns.push(FailedTurn { prompts, error });
+            }
+        }
+        let over = turns.len().saturating_sub(FAILED_TURNS_KEPT);
+        turns.drain(..over);
+        if !turns.is_empty() {
+            kept.insert(native.to_owned(), turns);
         }
     }
 
@@ -1260,6 +1307,53 @@ impl Host for Opencode2Host {
             }
             .to_owned(),
         ))
+    }
+
+    /// OpenCode 2's stored messages tell how a turn ended, except for a turn OpenCode
+    /// failed itself: that error is only on the `idle` row ending the turn, which the
+    /// runner never stores ([`Self::failed_turns`]).
+    fn reports_turn_endings(&self) -> bool {
+        true
+    }
+
+    /// A run whose newest prompt opened a turn OpenCode failed itself ended with that
+    /// turn's error, as OpenCode 2 errors read everywhere ([`crate::runner::read::host_error`]).
+    /// Answered from what the driver's passes kept, without asking the server, so the
+    /// runner asks it under the session's lock. `None` for every other turn: its stored
+    /// messages tell how it ended.
+    fn turn_endings_local(&self) -> bool {
+        true
+    }
+
+    fn local_turn_ending(
+        &self,
+        key: &str,
+        session: &SessionId,
+        _deliveries: &[DeliveryId],
+        latest_user: Option<&str>,
+    ) -> Option<crate::runner::host::TurnEnding> {
+        self.session(key).filter(|attached| attached == session)?;
+        let latest_user = latest_user?;
+        let kept = self.failed_turns.lock().unwrap();
+        let turn = kept
+            .get(&session.0)?
+            .iter()
+            .rev()
+            .find(|turn| turn.prompts.iter().any(|id| id == latest_user))?;
+        Some(crate::runner::host::TurnEnding::Failed(Box::new(
+            crate::runner::read::host_error(&crate::runner::read::opencode2_error(&turn.error)),
+        )))
+    }
+
+    /// The same answer as [`Host::local_turn_ending`], for a caller that asks this way.
+    async fn turn_ending(
+        &self,
+        key: &str,
+        session: &SessionId,
+        deliveries: &[DeliveryId],
+        latest_user: Option<&str>,
+    ) -> Option<crate::runner::host::TurnEnding> {
+        self.local_turn_ending(key, session, deliveries, latest_user)
     }
 
     /// OpenCode 2 parks a handed prompt in the session's inbox, under the message id the
@@ -1955,6 +2049,101 @@ mod tests {
         let transcripts = host.transcripts.lock().await;
         assert!(transcripts.held.is_empty(), "{:?}", transcripts.held.keys());
         assert_eq!(transcripts.heap, 0);
+    }
+
+    /// A run whose newest prompt opened a turn OpenCode failed itself ends with that
+    /// turn's error, read as OpenCode 2 errors are; a turn the driver later reads going on
+    /// (or ending otherwise) is no longer reported, and nor is any other session's.
+    #[tokio::test]
+    async fn a_failed_turn_is_reported_for_the_run_whose_newest_prompt_opened_it() {
+        use crate::runner::host::TurnEnding;
+        let root = crate::tests::scratch::scratch("opencode2-failed-turns");
+        let (_store, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = Opencode2Host::new(
+            ledger,
+            Config {
+                executable: root.join("opencode"),
+                plugin: root.join("plugin"),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            &root,
+        );
+        host.attached.lock().unwrap().insert(
+            "key".into(),
+            Attached {
+                session: SessionId("ses_a".into()),
+                reference: "ref-a".into(),
+                directory: root.to_string_lossy().into_owned(),
+            },
+        );
+        let session = SessionId("ses_a".into());
+        // The answer comes from memory, so the runner asks it under the session's lock.
+        assert!(Host::turn_endings_local(&host));
+        let ending = |latest: &'static str| {
+            let host = &host;
+            let session = session.clone();
+            async move { Host::local_turn_ending(host, "key", &session, &[], Some(latest)) }
+        };
+        let error = json!({"type": "unknown", "message": "Cannot send this request"});
+        host.turns_ended(
+            "ses_a",
+            vec![
+                (vec!["msg_switch".into(), "msg_prompt".into()], Some(error)),
+                (vec!["msg_next".into()], None),
+            ],
+        );
+        let Some(TurnEnding::Failed(failed)) = ending("msg_prompt").await else {
+            panic!("the failed turn was not reported");
+        };
+        assert_eq!(failed.message, "Cannot send this request");
+        assert_eq!(failed.class, "permanent");
+        assert_eq!(failed.provider_code, "unknown");
+        // The runner may read a switch written during the turn as its newest prompt.
+        assert!(ending("msg_switch").await.is_some());
+        // Asked the other way, the host answers the same.
+        assert!(
+            Host::turn_ending(&host, "key", &session, &[], Some("msg_prompt"))
+                .await
+                .is_some()
+        );
+        assert_eq!(ending("msg_next").await, None);
+        assert_eq!(
+            Host::turn_ending(
+                &host,
+                "key",
+                &SessionId("ses_b".into()),
+                &[],
+                Some("msg_prompt")
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            Host::turn_ending(&host, "key", &session, &[], None).await,
+            None
+        );
+        // A later pass reads the turn going on: it is no failure any more.
+        host.turns_ended("ses_a", vec![(vec!["msg_prompt".into()], None)]);
+        assert_eq!(ending("msg_prompt").await, None);
+        assert!(!host.keeps_failed_turns("ses_a"));
+        // Only the newest few are kept.
+        let error = json!({"type": "unknown", "message": "failed"});
+        host.turns_ended(
+            "ses_a",
+            (0..FAILED_TURNS_KEPT + 2)
+                .map(|n| (vec![format!("msg_{n}")], Some(error.clone())))
+                .collect(),
+        );
+        assert_eq!(
+            host.failed_turns.lock().unwrap()["ses_a"].len(),
+            FAILED_TURNS_KEPT
+        );
+        assert_eq!(ending("msg_0").await, None);
+        assert!(ending("msg_9").await.is_some());
+        // A session the host forgets leaves nothing kept.
+        host.forget("ses_a").await;
+        assert!(!host.keeps_failed_turns("ses_a"));
     }
 
     /// A window of a coding session as OpenCode 2.2.3 stores it, about `bytes` of JSON:

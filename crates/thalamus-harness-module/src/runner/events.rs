@@ -2162,12 +2162,14 @@ impl Runner {
         // messages don't say how a step ended but which reports each turn's end itself
         // (`Host::turn_ending`). Asked with every delivery the run's sends handed over:
         // the send that started it and its steers, read from their records, since a send
-        // once delivered is no longer among the live ones. Asking waits on the host
-        // without the session's lock, while this pass already holds the events it is
-        // about to write, so the wait checks everything another pass could have written
-        // meanwhile (`session_io`, not the host-only check): another pass may have
-        // recorded the same delivery and started the same run, and this pass's copy must
-        // then be discarded, never written a second time.
+        // once delivered is no longer among the live ones. A host that answers from memory
+        // (`Host::turn_endings_local`) is asked here, under the session's lock, and nothing
+        // can change meanwhile. Any other host is waited on without the session's lock,
+        // while this pass already holds the events it is about to write, so the wait
+        // checks everything another pass could have written meanwhile (`session_io`, not
+        // the host-only check): another pass may have recorded the same delivery and
+        // started the same run, and this pass's copy must then be discarded, never
+        // written a second time.
         let mut host_endings = BTreeMap::new();
         // The host is looked up only when a run is active, as before this question was
         // asked, so a pass with no active run never needs the session's host.
@@ -2190,17 +2192,23 @@ impl Runner {
                     deliveries.push(DeliveryId(send.delivery_id));
                 }
             }
-            if deliveries.is_empty() {
+            let latest_user = latest_users.get(&run.run_id).map(String::as_str);
+            // A run a person started on a head has no send and so no delivery; a host that
+            // tells a turn's end by the run's newest prompt is still asked about it.
+            if deliveries.is_empty() && latest_user.is_none() {
                 continue;
             }
-            let ending = self
-                .session_io(
+            let asked = self.host_for(&session)?.clone();
+            let ending = if asked.turn_endings_local() {
+                asked.local_turn_ending(&session.key, &host.id, &deliveries, latest_user)
+            } else {
+                self.session_io(
                     session_ref,
                     guard,
-                    self.host_for(&session)?
-                        .turn_ending(&session.key, &host.id, &deliveries),
+                    asked.turn_ending(&session.key, &host.id, &deliveries, latest_user),
                 )
-                .await?;
+                .await?
+            };
             if let Some(ending) = ending {
                 host_endings.insert(run.run_id.clone(), ending);
             }
@@ -2274,7 +2282,13 @@ impl Runner {
                         Some(found) if state == host::HostState::Idle || later_started => {
                             Some(found)
                         }
-                        None if later_started && !unreadable => {
+                        // A later run's start says only that this run's turn is over, not
+                        // how it ended: a turn the host reports it failed ends with its
+                        // error below, not `interrupted` as if the host had gone away.
+                        None if later_started
+                            && !unreadable
+                            && !host_endings.contains_key(&run.run_id) =>
+                        {
                             Some(("interrupted".to_owned(), None))
                         }
                         // The run's last allowed step asked for no tool call, but OpenCode
@@ -2304,9 +2318,15 @@ impl Runner {
                                     .map(|(_, error)| super::read::host_error(error)),
                             ))
                         }
-                        // The shim refused the model step and the host went idle without
-                        // an answer: the run ends with the refusal, by code.
-                        None if state == host::HostState::Idle
+                        // The shim refused the model step and the host went idle, or
+                        // reported that the turn failed, without an answer: the run ends
+                        // with the refusal, by code, rather than with the host's report of
+                        // the failure the refusal caused.
+                        None if (state == host::HostState::Idle
+                            || matches!(
+                                host_endings.get(&run.run_id),
+                                Some(host::TurnEnding::Failed(_))
+                            ))
                             && refusal_error
                                 .as_ref()
                                 .is_some_and(|(run_id, _)| *run_id == run.run_id) =>
@@ -2317,7 +2337,9 @@ impl Runner {
                                 refusal_error.as_ref().map(|(_, error)| error.clone()),
                             ))
                         }
-                        // The host reported how the run's turn ended.
+                        // The host reported how the run's turn ended: that wins over a
+                        // later run's start (above) and the idle backstop (below), which
+                        // only infer that the turn is over.
                         None if host_endings.contains_key(&run.run_id) => {
                             Some(match &host_endings[&run.run_id] {
                                 host::TurnEnding::Completed => ("completed".to_owned(), None),

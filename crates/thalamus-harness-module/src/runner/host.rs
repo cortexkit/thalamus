@@ -151,21 +151,44 @@ pub trait Host: Send + Sync {
     }
     /// Whether this host reports how each turn ended ([`Host::turn_ending`]). Only such a
     /// host is asked: asking means waiting on the host in the middle of an observation
-    /// pass, without the session's lock, so a host whose stored messages tell a run's
-    /// end is never asked at all.
+    /// pass, without the session's lock, so a host whose stored messages always tell a
+    /// run's end is never asked at all.
     fn reports_turn_endings(&self) -> bool {
         false
     }
-    /// How the host's turn ended for a run whose deliveries are `deliveries`, for a host
-    /// whose stored messages don't say how a step ended (an `anthropic-messages` body
-    /// carries no finish reason) but which reports the end of each turn itself. `None`
-    /// while one of them is still waiting or running, and from a host whose messages
-    /// tell the run's end.
+    /// How the host's turn ended for a run whose deliveries are `deliveries` and whose
+    /// newest prompt the runner holds is `latest_user`, for a host whose stored messages
+    /// don't say how a step ended (an `anthropic-messages` body carries no finish reason)
+    /// or don't hold the turn's error (OpenCode 2 records a turn it failed itself only on
+    /// an `idle` row the runner never stores), but which reports the end of each turn
+    /// itself. `None` while one of them is still waiting or running, and from a host whose
+    /// messages tell the run's end.
     async fn turn_ending(
         &self,
         _key: &str,
         _session: &SessionId,
         _deliveries: &[DeliveryId],
+        _latest_user: Option<&str>,
+    ) -> Option<TurnEnding> {
+        None
+    }
+    /// Whether this host answers how a turn ended from what it keeps in memory, with no
+    /// I/O ([`Host::local_turn_ending`]). The runner then asks it while holding the
+    /// session's lock, with no wait on the host and nothing to check again afterwards. A
+    /// host whose answer needs I/O is asked through [`Host::turn_ending`] with the lock
+    /// released, which costs a lock round trip and a recheck of the session per run on
+    /// every observation pass.
+    fn turn_endings_local(&self) -> bool {
+        false
+    }
+    /// [`Host::turn_ending`]'s answer, from a host whose [`Host::turn_endings_local`] is
+    /// true. It must not block: the session's lock is held while it runs.
+    fn local_turn_ending(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _deliveries: &[DeliveryId],
+        _latest_user: Option<&str>,
     ) -> Option<TurnEnding> {
         None
     }

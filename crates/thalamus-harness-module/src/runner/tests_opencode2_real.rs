@@ -4835,6 +4835,229 @@ async fn real_opencode2_refused_step_ends_its_run_without_a_model_call() {
     rig.running.shutdown().await;
 }
 
+/// A turn OpenCode 2 fails itself after a model step: a plugin refuses the turn's second
+/// model request, as the Anthropic auth plugin refuses a history it can't send, so
+/// OpenCode writes no reply for that step and records the error only on the session's
+/// failed `idle` row. A send queued behind the turn waits in the session's inbox, and
+/// OpenCode starts it at once, so the host is already busy again when the runner looks.
+/// The failed run still ends `error` with OpenCode's message within seconds, not
+/// `interrupted` as if its host had exited, nor at the idle backstop minutes later; the
+/// queued run then completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_turn_opencode_failed_ends_its_run_with_the_error() {
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let hosts = crate::opencode::Hosts {
+        plugins: vec![repo.join("tests/fixtures/trailing-history-opencode2")],
+        ..Default::default()
+    };
+    let rig = Rig::start_hosting("real-opencode2-failed-turn", None, hosts).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_failedturn00001");
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN then REFUSE_AFTER_TOOL.", "send_id": "failing",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    let failing = started["run_id"].clone();
+    assert!(!failing.is_null(), "{started}");
+    // The model's one step asked for `bash`, and the call is held in the tool provider.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // The next send is queued behind the running turn.
+    let queued = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "The question after the failure.", "send_id": "next"}),
+        )
+        .await;
+    assert!(queued.get("code").is_none(), "{queued}");
+    let released = std::time::Instant::now();
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &failing, 120).await;
+    let ended_after = released.elapsed();
+    let native = native_of(&rig, &binding);
+    let rows = server_api(
+        &rig,
+        "GET",
+        &format!("/api/session/{native}/message?limit=50&order=asc"),
+        None,
+    );
+    let kinds: Vec<Value> = rows["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            json!({"id": row["id"], "type": row["type"], "created": row["time"]["created"],
+                "completed": row["time"]["completed"], "finish": row["finish"],
+                "outcome": row["outcome"], "error": row["error"]})
+        })
+        .collect();
+    eprintln!("failed turn: run {status}\nserver rows: {kinds:#?}");
+    // OpenCode recorded the failure on a failed `idle` row and wrote no reply carrying it.
+    let failed_idle = kinds
+        .iter()
+        .find(|row| row["type"] == "idle" && row["outcome"] == "failed")
+        .unwrap_or_else(|| panic!("OpenCode wrote no failed idle row: {kinds:#?}"));
+    assert!(
+        !kinds
+            .iter()
+            .any(|row| row["type"] == "assistant" && !row["error"].is_null()),
+        "a reply carries the error, so the run's own rows tell its end: {kinds:#?}"
+    );
+    assert_eq!(status["state"], "error", "{status}");
+    assert!(
+        status["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("the history ends on an assistant turn")),
+        "{status}"
+    );
+    assert_eq!(
+        status["error"]["message"], failed_idle["error"]["message"],
+        "{status}"
+    );
+    assert!(
+        ended_after < std::time::Duration::from_secs(30),
+        "the failed run took {ended_after:?} to end"
+    );
+    // The queued send's run started right behind the failure, and completes.
+    let next = loop {
+        let status = rig
+            .call(&binding, "send.status", json!({"send_id": "next"}))
+            .await;
+        if !status["run_id"].is_null() {
+            break status["run_id"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline + std::time::Duration::from_secs(60),
+            "the queued send's run never started: {status}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    let status = settle(&rig.runner, &binding, &next, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    rig.running.shutdown().await;
+}
+
+/// The same failure in a turn a person started on a head, by a prompt typed in an attached
+/// terminal: the run the head gives that turn has no send behind it, and it still ends
+/// `error` with OpenCode's message within seconds, not at the idle backstop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_persons_turn_opencode_failed_ends_its_run_with_the_error() {
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let hosts = crate::opencode::Hosts {
+        plugins: vec![repo.join("tests/fixtures/trailing-history-opencode2")],
+        ..Default::default()
+    };
+    let rig = Rig::start_hosting("real-opencode2-failed-person-turn", None, hosts).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    // Started as a head, which keeps the session id its owner chose, so OpenCode's API
+    // finds it under that id: only a head's rows can start a person's run.
+    let id = "ses_failed_person_turn";
+    let binding = rig.binding(id);
+    let head_plan = plan(&["aft", "prefrontal-core"]);
+    let started = rig
+        .call(
+            &binding,
+            "harness.host_start",
+            json!({"send_id": "start", "plan": head_plan, "model": model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    rig.call(
+        &binding,
+        "session.adopt",
+        json!({"send_id": "adopt", "plan": head_plan}),
+    )
+    .await;
+    // As a terminal does: the person's prompt goes in through OpenCode's own route.
+    let posted = std::time::Instant::now();
+    server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{id}/prompt"),
+        Some(&json!({"id": crate::opencode2::message_id(),
+            "text": "TOOL_TURN then REFUSE_AFTER_TOOL, typed by the person.",
+            "delivery": "queue"})),
+    );
+    let deadline = posted + std::time::Duration::from_secs(60);
+    let head = loop {
+        let head = rig.call(&binding, "session.head", json!({})).await;
+        let state = &head["last_run_state"]["state"];
+        if state.is_string() && state != "active" && state != "pending" {
+            break head;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the person's run never ended: {head}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let ended_after = posted.elapsed();
+    eprintln!(
+        "failed person turn: {} / {} after {ended_after:?}",
+        head["last_run_state"], head["last_run_error"]
+    );
+    assert_eq!(head["last_run_state"]["state"], "error", "{head}");
+    assert_eq!(head["last_run_error"]["class"], "permanent", "{head}");
+    // The head names only the error's class; the run carries OpenCode's message.
+    let status = rig
+        .call(
+            &binding,
+            "run.status",
+            json!({"run_id": head["last_run_state"]["run_id"]}),
+        )
+        .await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert!(
+        status["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("the history ends on an assistant turn")),
+        "{status}"
+    );
+    // The tool call ran before the refused step: the turn failed after a model step.
+    assert!(
+        rig.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(module, body)| module == "aft" && body["name"] == "bash"),
+        "the person's turn never called its tool"
+    );
+    assert!(
+        ended_after < std::time::Duration::from_secs(30),
+        "the failed run took {ended_after:?} to end"
+    );
+    rig.running.shutdown().await;
+}
+
 /// The test process's CPU time, in microseconds: the module's work, since OpenCode and
 /// the stand-in model run in their own processes.
 fn process_cpu_us() -> u64 {
