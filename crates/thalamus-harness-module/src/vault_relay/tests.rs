@@ -57,7 +57,7 @@ fn with_the_relay_hosts_get_it_instead_of_any_vault_connection_setting() {
         address: "/data/vault-relay/relay.sock".into(),
         token: "this-start".into(),
     };
-    let environment = host_environment(&configured, Some(&relay));
+    let environment = host_environment(&configured, Some(&HostVault::Relay(relay.clone())));
     let expected: BTreeMap<String, String> = [
         ("CORTEXKIT_VAULT_HOST", "thalamus"),
         ("OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR", "/state/antigravity"),
@@ -70,6 +70,18 @@ fn with_the_relay_hosts_get_it_instead_of_any_vault_connection_setting() {
     .collect();
     assert_eq!(environment, expected);
     assert!(!format!("{relay:?}").contains("this-start"));
+    // Switched on but not started: the marker alone, and neither a vault connection nor a
+    // relay address or token, even one the configuration names.
+    let environment = host_environment(&configured, Some(&HostVault::Unavailable));
+    let expected: BTreeMap<String, String> = [
+        ("CORTEXKIT_VAULT_HOST", "thalamus"),
+        ("OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR", "/state/antigravity"),
+        ("OPENCODE_CLAUSTRUM_AUTH_STATE_DIR", "/state/claustrum-auth"),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    .collect();
+    assert_eq!(environment, expected);
 }
 
 #[cfg(unix)]
@@ -247,7 +259,9 @@ mod relay {
         let on = host();
         let relay = open_for_hosts(dir.path(), vault, Some(&on))
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .relay
+            .expect("the relay started");
         let launch = relay.launch();
         let expected: BTreeMap<String, String> = [
             ("CORTEXKIT_VAULT_HOST", "thalamus"),
@@ -264,6 +278,70 @@ mod relay {
             .call("credential.list_scoped", json!({}))
             .await
             .is_ok());
+    }
+
+    /// A relay that can't start, switched on, leaves the module's start going: the cause
+    /// is logged, and the server's plugins get the hosted marker with no relay and no
+    /// vault connection, so each refuses vault reads instead of using its own enrollment.
+    #[tokio::test]
+    async fn a_relay_that_cant_start_leaves_the_module_serving_with_the_marker_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let configured: BTreeMap<String, String> = [
+            ("CLAUSTRUM_SUBC_CONNECTION", "/vault/claustrum.json"),
+            ("OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR", "/state/antigravity"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+        let host = crate::opencode2::Opencode2Host::new(
+            ledger,
+            crate::opencode2::Config {
+                executable: "/opt/opencode".into(),
+                plugin: "/opt/plugin".into(),
+                providers: json!({}),
+                hosts: crate::opencode2::Hosts {
+                    env: configured,
+                    ..Default::default()
+                },
+            },
+            dir.path(),
+        );
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"vault_relay": {"enabled": true}}"#,
+        )
+        .unwrap();
+        // A file where the relay's folder goes: the socket can't be made.
+        std::fs::write(dir.path().join("vault-relay"), "").unwrap();
+        let (lines, _guard) = crate::logging::tests::Lines::of(&[
+            "the vault relay is switched on but did not start; the hosts' auth plugins get no vault until a module start opens it",
+        ]);
+        let vault = || -> Arc<dyn Vault> { StandIn::new() };
+        let opened = open_for_hosts(dir.path(), vault, Some(&host))
+            .expect("the module's start goes on")
+            .expect("the configuration turns the relay on");
+        assert!(opened.relay.is_none());
+        assert_eq!(opened.hosts, HostVault::Unavailable);
+        let logged = lines.taken();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0].target, "vault_relay");
+        let cause = &logged[0].fields["error"];
+        assert!(
+            cause.contains(&format!(
+                "{} isn't a folder",
+                dir.path().join("vault-relay").display()
+            )),
+            "{cause}"
+        );
+        let expected: BTreeMap<String, String> = [
+            ("CORTEXKIT_VAULT_HOST", "thalamus"),
+            ("OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR", "/state/antigravity"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+        assert_eq!(host.host_env(), expected);
     }
 
     #[tokio::test]
@@ -691,7 +769,7 @@ mod relay {
     }
 
     #[tokio::test]
-    async fn usage_reads_and_notices_keep_only_the_plugins_accounts() {
+    async fn usage_reads_keep_the_plugins_entries_and_every_provider_level_one() {
         let dir = tempfile::tempdir().unwrap();
         let (relay, vault) = start(dir.path());
         let usage: Value = serde_json::from_str(USAGE).unwrap();
@@ -701,10 +779,17 @@ mod relay {
                 .unwrap()
                 .clone()
         };
+        // The provider-level entry names no account or credential: every plugin gets it.
+        let provider_level = usage["result"][4].clone();
+        assert!(provider_level.get("account").is_none());
         let mut anthropic = Client::connect(&relay.launch(), "anthropic-auth").await;
         let reply = anthropic.call("usage.get", json!({})).await.unwrap();
-        // By account id, never by email.
-        assert_eq!(entries(&reply), [usage["result"][0].clone()]);
+        // By account id, never by email: the entry carrying its account's email under
+        // another account isn't its.
+        assert_eq!(
+            entries(&reply),
+            [usage["result"][0].clone(), provider_level.clone()]
+        );
         assert_eq!(
             serde_json::from_str::<Value>(&reply).unwrap()["completeProviders"],
             usage["completeProviders"]
@@ -713,47 +798,213 @@ mod relay {
         // By credential id.
         assert_eq!(
             entries(&openai.call("usage.get", json!({})).await.unwrap()),
-            [usage["result"][1].clone()]
+            [usage["result"][1].clone(), provider_level.clone()]
         );
         let mut claustrum = Client::connect(&relay.launch(), "claustrum-auth").await;
-        assert!(entries(&claustrum.call("usage.get", json!({})).await.unwrap()).is_empty());
+        assert_eq!(
+            entries(&claustrum.call("usage.get", json!({})).await.unwrap()),
+            [provider_level]
+        );
         assert_eq!(vault.sent(Service::Insula, "usage.get").len(), 3);
+    }
 
-        // One insula watch for both; a notice goes only to the plugin whose account it
-        // names, and one naming none goes to both.
+    /// common-auth's `ChangeNoticeReader` (common-auth src/claustrum/watch.ts), which
+    /// decides whether a plugin must re-read usage: a notice follows the last one when its
+    /// kind is `changed`, its `seq` is one past the last and its `epoch` is the last one's.
+    #[derive(Default)]
+    struct NoticeReader {
+        epoch: Option<String>,
+        seq: u64,
+    }
+
+    impl NoticeReader {
+        fn continuous(&mut self, notice: &Value) -> bool {
+            let seq = notice["seq"].as_u64().unwrap();
+            let epoch = notice["epoch"].as_str().unwrap().to_owned();
+            let continuous = notice["kind"] == "changed"
+                && seq == self.seq + 1
+                && self.epoch.as_ref().is_none_or(|last| *last == epoch);
+            self.epoch = Some(epoch);
+            self.seq = seq;
+            continuous
+        }
+    }
+
+    /// The next usage notice `client` gets on watch `id`.
+    async fn usage_notice(client: &mut Client, id: u64) -> Value {
+        let line = client.event().await;
+        assert_eq!(line["id"], id, "{line}");
+        line["notice"].clone()
+    }
+
+    /// `upstream` as the relay forwards it as the plugin's notice number `seq`: every
+    /// field as insula sent it but the number, and without its provider and account when
+    /// `stripped`.
+    fn renumbered(upstream: &str, seq: u64, stripped: bool) -> Value {
+        let mut notice: Value = serde_json::from_str(upstream).unwrap();
+        notice["seq"] = json!(seq);
+        if stripped {
+            let fields = notice.as_object_mut().unwrap();
+            fields.remove("provider");
+            fields.remove("account");
+        }
+        notice
+    }
+
+    fn usage_notice_for(account: Option<&str>, epoch: &str, seq: u64) -> String {
+        let mut notice = json!({"epoch": epoch, "kind": "changed", "seq": seq});
+        if let Some(account) = account {
+            notice["provider"] = json!("claude");
+            notice["account"] = json!(account);
+        }
+        notice.to_string()
+    }
+
+    const ANTHROPIC_ACCOUNT: &str = "00000000-0000-4000-8000-000000000000";
+    const CLAUSTRUM_ACCOUNT: &str = "11111111-1111-4111-8111-111111111111";
+    const NOBODYS_ACCOUNT: &str = "99999999-9999-4999-8999-999999999999";
+
+    #[tokio::test]
+    async fn each_plugin_numbers_its_usage_notices_without_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, vault) = start(dir.path());
+        let mut anthropic = Client::connect(&relay.launch(), "anthropic-auth").await;
+        let mut claustrum = Client::connect(&relay.launch(), "claustrum-auth").await;
         let first = anthropic.watch("usage.watch").await;
-        let second = openai.watch("usage.watch").await;
+        let second = claustrum.watch("usage.watch").await;
         eventually("both watch", || {
             relay.shared().watching(Service::Insula) == 2
         })
         .await;
+        // One insula watch for both.
         assert_eq!(vault.open_watches(Service::Insula), 1);
         assert_eq!(
             vault.sent(Service::Insula, "usage.watch"),
             [json!({"method": "usage.watch"})]
         );
-        let opening = r#"{"epoch":"e1","kind":"changed","seq":1}"#;
-        let others = r#"{"account":"99999999-9999-4999-8999-999999999999","epoch":"e1","kind":"changed","provider":"claude","seq":2}"#;
-        let mine = r#"{"account":"00000000-0000-4000-8000-000000000000","epoch":"e1","kind":"changed","provider":"claude","seq":3}"#;
-        for notice in [opening, others, mine] {
+        // Notices about each plugin's accounts and nobody's, interleaved, and one about a
+        // provider with no account, which both get.
+        let provider_level = r#"{"epoch":"e1","kind":"changed","provider":"gemini","seq":7}"#;
+        let upstream = [
+            usage_notice_for(None, "e1", 1),
+            usage_notice_for(Some(ANTHROPIC_ACCOUNT), "e1", 2),
+            usage_notice_for(Some(CLAUSTRUM_ACCOUNT), "e1", 3),
+            usage_notice_for(Some(NOBODYS_ACCOUNT), "e1", 4),
+            usage_notice_for(Some(ANTHROPIC_ACCOUNT), "e1", 5),
+            usage_notice_for(Some(CLAUSTRUM_ACCOUNT), "e1", 6),
+            provider_level.to_owned(),
+            usage_notice_for(Some(ANTHROPIC_ACCOUNT), "e1", 8),
+        ];
+        for notice in &upstream {
             vault.notify(Service::Insula, notice);
         }
-        assert_eq!(
-            anthropic.line().await.unwrap(),
-            format!(r#"{{"id":{first},"notice":{opening}}}"#)
-        );
-        assert_eq!(
-            anthropic.line().await.unwrap(),
-            format!(r#"{{"id":{first},"notice":{mine}}}"#)
-        );
-        assert_eq!(
-            openai.line().await.unwrap(),
-            format!(r#"{{"id":{second},"notice":{opening}}}"#)
-        );
+        for (client, id, theirs) in [
+            (&mut anthropic, first, &[0, 1, 4, 6, 7][..]),
+            (&mut claustrum, second, &[0, 2, 5, 6][..]),
+        ] {
+            let mut reader = NoticeReader::default();
+            for (number, index) in theirs.iter().enumerate() {
+                let notice = usage_notice(client, id).await;
+                assert_eq!(
+                    notice,
+                    renumbered(&upstream[*index], number as u64 + 1, false)
+                );
+                // Every notice follows the last one, so nothing makes the plugin
+                // re-read; its first names no provider, so it reads usage once.
+                assert!(reader.continuous(&notice), "{notice}");
+                if number == 0 {
+                    assert!(notice.get("provider").is_none(), "{notice}");
+                }
+            }
+        }
         vault.end_watches(Service::Insula, End::Refused("usage_watch_limit".into()));
         assert_eq!(
-            openai.event().await,
+            claustrum.event().await,
             json!({"id": second, "end": {"kind": "refused", "code": "usage_watch_limit"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_notices_lost_before_the_relay_leave_a_gap_for_every_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, vault) = start(dir.path());
+        let mut anthropic = Client::connect(&relay.launch(), "anthropic-auth").await;
+        let mut claustrum = Client::connect(&relay.launch(), "claustrum-auth").await;
+        // A listing for the relay to place notices by.
+        anthropic.call("usage.get", json!({})).await.unwrap();
+        let first = anthropic.watch("usage.watch").await;
+        eventually("it watches", || vault.open_watches(Service::Insula) == 1).await;
+        let opening = usage_notice_for(None, "e1", 1);
+        let anthropics = usage_notice_for(Some(ANTHROPIC_ACCOUNT), "e1", 2);
+        vault.notify(Service::Insula, &opening);
+        vault.notify(Service::Insula, &anthropics);
+        assert_eq!(
+            usage_notice(&mut anthropic, first).await,
+            renumbered(&opening, 1, false)
+        );
+        assert_eq!(
+            usage_notice(&mut anthropic, first).await,
+            renumbered(&anthropics, 2, false)
+        );
+        // A plugin that starts watching now gets the newest notice as its first, naming
+        // nothing, so it reads usage.
+        let second = claustrum.watch("usage.watch").await;
+        assert_eq!(
+            usage_notice(&mut claustrum, second).await,
+            renumbered(&anthropics, 1, true)
+        );
+        let mut readers = [NoticeReader::default(), NoticeReader::default()];
+        readers[0].seq = 2;
+        readers[0].epoch = Some("e1".into());
+        readers[1].seq = 1;
+        readers[1].epoch = Some("e1".into());
+        // insula's sequence skips 3: both plugins see a gap, the one the notice isn't about
+        // without its account.
+        let claustrums = usage_notice_for(Some(CLAUSTRUM_ACCOUNT), "e1", 4);
+        vault.notify(Service::Insula, &claustrums);
+        let notice = usage_notice(&mut anthropic, first).await;
+        assert_eq!(notice, renumbered(&claustrums, 4, true));
+        assert!(!readers[0].continuous(&notice));
+        let notice = usage_notice(&mut claustrum, second).await;
+        assert_eq!(notice, renumbered(&claustrums, 3, false));
+        assert!(!readers[1].continuous(&notice));
+        // Then on without gaps.
+        let next = usage_notice_for(Some(ANTHROPIC_ACCOUNT), "e1", 5);
+        vault.notify(Service::Insula, &next);
+        let notice = usage_notice(&mut anthropic, first).await;
+        assert_eq!(notice, renumbered(&next, 5, false));
+        assert!(readers[0].continuous(&notice));
+        // A new epoch (insula restarted) is a gap for both.
+        let restarted = usage_notice_for(Some(ANTHROPIC_ACCOUNT), "e2", 1);
+        vault.notify(Service::Insula, &restarted);
+        let notice = usage_notice(&mut anthropic, first).await;
+        assert_eq!(notice, renumbered(&restarted, 7, false));
+        assert!(!readers[0].continuous(&notice));
+        let notice = usage_notice(&mut claustrum, second).await;
+        assert_eq!(notice, renumbered(&restarted, 5, true));
+        assert!(!readers[1].continuous(&notice));
+    }
+
+    #[tokio::test]
+    async fn a_usage_notice_the_relay_cant_place_is_a_gap_without_its_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, vault) = start(dir.path());
+        let mut anthropic = Client::connect(&relay.launch(), "anthropic-auth").await;
+        let first = anthropic.watch("usage.watch").await;
+        eventually("it watches", || vault.open_watches(Service::Insula) == 1).await;
+        // No listing was read, and none can be now.
+        vault.set_unreachable(true);
+        let opening = usage_notice_for(None, "e1", 1);
+        let unplaced = usage_notice_for(Some(ANTHROPIC_ACCOUNT), "e1", 2);
+        vault.notify(Service::Insula, &opening);
+        vault.notify(Service::Insula, &unplaced);
+        assert_eq!(
+            usage_notice(&mut anthropic, first).await,
+            renumbered(&opening, 1, false)
+        );
+        assert_eq!(
+            usage_notice(&mut anthropic, first).await,
+            renumbered(&unplaced, 3, true)
         );
     }
 

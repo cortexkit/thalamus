@@ -67,8 +67,9 @@ pub(crate) const NOTICES: [&str; 2] = [
 
 /// An insula `usage.get` reply in the shape common-auth reads (`result` holds the
 /// entries): one entry per share by account or credential, one naming nobody's account,
-/// and one naming an account only by email, which never counts.
-pub(crate) const USAGE: &str = r#"{"completeProviders":["claude","codex"],"result":[{"account":"00000000-0000-4000-8000-000000000000","fetchedAt":"2026-11-07T10:00:00Z","provider":"claude","usage":{"primary":{"usedPercent":41}}},{"credentialRef":"chatgpt:openai","fetchedAt":"2026-11-07T10:00:00Z","provider":"codex","usage":{"primary":{"usedPercent":12}}},{"account":"99999999-9999-4999-8999-999999999999","fetchedAt":"2026-11-07T10:00:00Z","provider":"claude","usage":{"primary":{"usedPercent":90}}},{"email":"consumer@example.invalid","fetchedAt":"2026-11-07T10:00:00Z","provider":"claude","usage":{"primary":{"usedPercent":77}}}]}"#;
+/// one naming nobody's account with the email of anthropic-auth's account (an email never
+/// counts), and a provider-level error entry, which names no account or credential.
+pub(crate) const USAGE: &str = r#"{"completeProviders":["claude","codex"],"result":[{"account":"00000000-0000-4000-8000-000000000000","fetchedAt":"2026-11-07T10:00:00Z","provider":"claude","usage":{"primary":{"usedPercent":41}}},{"credentialRef":"chatgpt:openai","fetchedAt":"2026-11-07T10:00:00Z","provider":"codex","usage":{"primary":{"usedPercent":12}}},{"account":"99999999-9999-4999-8999-999999999999","fetchedAt":"2026-11-07T10:00:00Z","provider":"claude","usage":{"primary":{"usedPercent":90}}},{"account":"88888888-8888-4888-8888-888888888888","email":"consumer@example.invalid","fetchedAt":"2026-11-07T10:00:00Z","provider":"claude","usage":{"primary":{"usedPercent":77}}},{"errorClass":"upstream_failed","fetchedAt":"2026-11-07T10:00:00Z","provider":"gemini"}]}"#;
 
 enum Pushed {
     Notice(Vec<u8>),

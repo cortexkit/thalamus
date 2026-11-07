@@ -21,7 +21,8 @@
 //!   the plugin's share), or `{"id", "error": {"code"}}` when there was none: the vault
 //!   answered on its error lane with that code, or couldn't be reached (`unavailable`).
 //! - `{"id", "op": "auth.watch_scoped" | "usage.watch"}` starts the plugin's watch:
-//!   `{"id", "notice"}` per notice, as the service sent it, then `{"id", "end"}` naming
+//!   `{"id", "notice"}` per notice, as the service sent it (insula's numbered for the
+//!   plugin, [`UsageNumbering`]), then `{"id", "end"}` naming
 //!   how the shared watch ended ([`super::fanout::Ending`]). `{"id", "stop": true}` stops
 //!   it.
 //!
@@ -452,8 +453,8 @@ pub(crate) fn share_of_listing(body: &[u8], plugin: Plugin) -> Option<Vec<u8>> {
     serde_json::to_vec(&reply).ok()
 }
 
-/// insula's usage read, keeping each entry whose account (vault account id) or
-/// `credentialRef` (vault credential id) is in the plugin's share. Never by email.
+/// insula's usage read, keeping each entry the plugin may see ([`UsageNames::shared_with`]).
+/// Never by email.
 async fn usage(shared: &Arc<Shared>, plugin: Option<Plugin>) -> Answer {
     let Some(plugin) = plugin else {
         return Answer::Error("not_found".into());
@@ -481,35 +482,61 @@ async fn usage(shared: &Arc<Shared>, plugin: Option<Plugin>) -> Answer {
     }
 }
 
-/// `body` (a `usage.get` reply, `{"result": [entries], ...}`) with only the entries
-/// naming a credential in `ids` or an account in `accounts`, or `None` when it lists no
-/// entries.
+/// What an insula usage entry or watch notice names: a vault account id (`account`) and a
+/// vault credential id (`credentialRef`). Both the usage read and the watch decide by
+/// these alone, never by email.
+#[derive(Deserialize, Default)]
+pub(crate) struct UsageNames {
+    #[serde(default)]
+    account: Option<serde_json::Value>,
+    #[serde(default, rename = "credentialRef")]
+    credential: Option<serde_json::Value>,
+}
+
+impl UsageNames {
+    pub(crate) fn of(body: &str) -> Option<Self> {
+        serde_json::from_str(body).ok()
+    }
+
+    /// Whether it names an account or a credential at all. A field that is absent or
+    /// null names nothing; any other value names something, which only a matching
+    /// string can put in a share.
+    fn names_any(&self) -> bool {
+        let named = |value: &Option<serde_json::Value>| {
+            value.as_ref().is_some_and(|value| !value.is_null())
+        };
+        named(&self.account) || named(&self.credential)
+    }
+
+    /// Whether a plugin whose share holds the credentials `ids` and the accounts
+    /// `accounts` sees it. One that names neither an account nor a credential carries no
+    /// credential, such as insula's provider-level error entries, and every plugin sees
+    /// it.
+    pub(crate) fn shared_with(&self, ids: &HashSet<String>, accounts: &HashSet<String>) -> bool {
+        let named = |value: &Option<serde_json::Value>, set: &HashSet<String>| {
+            value
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| set.contains(name.trim()))
+        };
+        !self.names_any() || named(&self.account, accounts) || named(&self.credential, ids)
+    }
+}
+
+/// `body` (a `usage.get` reply, `{"result": [entries], ...}`) with only the entries the
+/// share of `ids` and `accounts` sees ([`UsageNames::shared_with`]), or `None` when it
+/// lists no entries.
 pub(crate) fn share_of_usage(
     body: &[u8],
     ids: &HashSet<String>,
     accounts: &HashSet<String>,
 ) -> Option<Vec<u8>> {
-    #[derive(Deserialize)]
-    struct Names {
-        #[serde(default)]
-        account: Option<serde_json::Value>,
-        #[serde(default, rename = "credentialRef")]
-        credential: Option<serde_json::Value>,
-    }
     let mut reply: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(body).ok()?;
     let entries: Vec<Box<RawValue>> = serde_json::from_str(reply.get("result")?.get()).ok()?;
     let kept: Vec<Box<RawValue>> = entries
         .into_iter()
         .filter(|entry| {
-            serde_json::from_str::<Names>(entry.get()).is_ok_and(|names| {
-                let named = |value: &Option<serde_json::Value>, set: &HashSet<String>| {
-                    value
-                        .as_ref()
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|name| set.contains(name.trim()))
-                };
-                named(&names.account, accounts) || named(&names.credential, ids)
-            })
+            UsageNames::of(entry.get()).is_some_and(|names| names.shared_with(ids, accounts))
         })
         .collect();
     reply.insert(
@@ -519,18 +546,89 @@ pub(crate) fn share_of_usage(
     serde_json::to_vec(&reply).ok()
 }
 
-/// Whether an insula notice may go to `plugin`: one naming no account (the first notice
-/// of a watch names none), or one naming an account in its share by the kept listing.
-fn usage_notice_for(shared: &Shared, plugin: Plugin, body: &[u8]) -> bool {
-    let account = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|notice| notice["account"].as_str().map(str::to_owned));
-    let Some(account) = account else {
-        return true;
-    };
-    shared
-        .cached()
-        .is_some_and(|listing| listing.share(plugin).1.contains(account.trim()))
+/// One plugin's own numbering of insula's usage notices.
+///
+/// common-auth reads a watch's notices as one sequence: the first is `seq` 1 and names no
+/// provider (it always re-reads `usage.get`), and each later one must be the next number
+/// in the same `epoch`, or it re-reads everything (common-auth `ChangeNoticeReader`).
+/// Because a plugin sees only the notices about its own share, the relay numbers the
+/// notices it forwards to each plugin itself, so a notice left out for another plugin
+/// leaves no gap. A gap is left only when notices were lost before the relay saw them:
+/// insula's own sequence skipped a number, changed epoch, or sent a notice the relay
+/// can't read, or the relay couldn't tell whose a notice is. Then the next notice every
+/// plugin gets skips one number, so each re-reads; one about another plugin's share is
+/// sent without its provider and account. A watch the relay itself lost ends as
+/// `transport_lost` instead.
+#[derive(Default)]
+pub(crate) struct UsageNumbering {
+    /// The number the plugin's next notice gets.
+    next: u64,
+    /// insula's epoch and sequence number of the last notice seen.
+    upstream: Option<(String, u64)>,
+    /// Notices may have been lost since the last one forwarded.
+    broken: bool,
+}
+
+/// Whether a notice is about the plugin's share: `None` when the relay can't tell.
+pub(crate) type Mine = Option<bool>;
+
+impl UsageNumbering {
+    /// The notice to forward for insula's notice `body`, which `mine` says is or isn't
+    /// about the plugin's share, or `None` to forward nothing.
+    pub(crate) fn pass(&mut self, body: &[u8], mine: Mine) -> Option<String> {
+        let Some(mut fields) = serde_json::from_slice::<BTreeMap<String, Box<RawValue>>>(body)
+            .ok()
+            .filter(|fields| {
+                matches!(
+                    fields.get("seq").map(|seq| seq.get().parse::<u64>()),
+                    Some(Ok(_))
+                )
+            })
+        else {
+            // Unreadable, so anything may have been lost.
+            self.broken = true;
+            return None;
+        };
+        let seq: u64 = fields["seq"].get().parse().unwrap_or_default();
+        let epoch = fields
+            .get("epoch")
+            .map(|epoch| epoch.get().to_owned())
+            .unwrap_or_default();
+        let first = self.upstream.is_none();
+        let follows = self
+            .upstream
+            .as_ref()
+            .is_none_or(|(last_epoch, last)| *last_epoch == epoch && seq == last + 1);
+        self.upstream = Some((epoch, seq));
+        if !follows || mine.is_none() {
+            self.broken = true;
+        }
+        let strip = |fields: &mut BTreeMap<String, Box<RawValue>>| {
+            for name in ["provider", "account", "credentialRef"] {
+                fields.remove(name);
+            }
+        };
+        if first {
+            // A plugin's first notice names nothing, as insula's first does, so the
+            // plugin reads `usage.get` whatever the notice was about.
+            strip(&mut fields);
+            self.next = 1;
+            self.broken = false;
+        } else if self.broken {
+            // Skip one number: the plugin re-reads everything.
+            if mine != Some(true) {
+                strip(&mut fields);
+            }
+            self.next += 1;
+            self.broken = false;
+        } else if mine != Some(true) {
+            return None;
+        }
+        let number = serde_json::value::to_raw_value(&self.next).ok()?;
+        fields.insert("seq".into(), number);
+        self.next += 1;
+        serde_json::to_string(&fields).ok()
+    }
 }
 
 fn ending_line(id: u64, ending: &Ending) -> String {
@@ -553,6 +651,22 @@ fn ending_line(id: u64, ending: &Ending) -> String {
     serde_json::json!({"id": id, "end": end}).to_string()
 }
 
+/// Whether insula's notice `body` is about `plugin`'s share ([`UsageNames::shared_with`]),
+/// by a listing fresh enough to decide shares, or the last one kept when no fresh one can
+/// be read; `None` when there is none, or the notice can't be read.
+async fn usage_notice_mine(shared: &Arc<Shared>, plugin: Plugin, body: &[u8]) -> Mine {
+    let names = UsageNames::of(std::str::from_utf8(body).ok()?)?;
+    if !names.names_any() {
+        return Some(true);
+    }
+    let listing = match shared.current_listing().await {
+        Ok(listing) => listing,
+        Err(_) => shared.cached()?,
+    };
+    let (ids, accounts) = listing.share(plugin);
+    Some(names.shared_with(&ids, &accounts))
+}
+
 /// Forward one plugin's watch to its connection until the watch ends.
 async fn forward(
     shared: Arc<Shared>,
@@ -562,21 +676,25 @@ async fn forward(
     mut subscription: Subscription,
     out: mpsc::Sender<String>,
 ) {
+    let mut numbering = UsageNumbering::default();
     loop {
         let event = subscription.events.recv().await;
-        let line = match event {
-            Some(Event::Notice(body)) => {
-                if service == Service::Insula && !usage_notice_for(&shared, plugin, &body) {
-                    continue;
-                }
-                match std::str::from_utf8(&body)
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<&RawValue>(text).ok())
-                {
-                    Some(raw) => format!(r#"{{"id":{id},"notice":{}}}"#, raw.get()),
+        let notice = match event {
+            Some(Event::Notice(body)) if service == Service::Insula => {
+                let mine = usage_notice_mine(&shared, plugin, &body).await;
+                match numbering.pass(&body, mine) {
+                    Some(notice) => notice,
                     None => continue,
                 }
             }
+            // The vault's notices go to every plugin as the vault sent them.
+            Some(Event::Notice(body)) => match std::str::from_utf8(&body)
+                .ok()
+                .and_then(|text| serde_json::from_str::<&RawValue>(text).ok())
+            {
+                Some(raw) => raw.get().to_owned(),
+                None => continue,
+            },
             Some(Event::End(ending)) => {
                 let _ = out.send(ending_line(id, &ending)).await;
                 return;
@@ -587,7 +705,11 @@ async fn forward(
                 return;
             }
         };
-        if out.send(line).await.is_err() {
+        if out
+            .send(format!(r#"{{"id":{id},"notice":{notice}}}"#))
+            .await
+            .is_err()
+        {
             return;
         }
     }
@@ -846,6 +968,11 @@ impl Shared {
 #[cfg(unix)]
 fn bind(data: &Path) -> std::io::Result<(tokio::net::UnixListener, std::path::PathBuf)> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    // Each failure names what it was doing and where, for the log line that reports it.
+    let at = |doing: &str, path: &Path| {
+        let what = format!("{doing} {}", path.display());
+        move |error: std::io::Error| std::io::Error::new(error.kind(), format!("{what}: {error}"))
+    };
     let folder = data.join("vault-relay");
     match std::fs::symlink_metadata(&folder) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -856,19 +983,24 @@ fn bind(data: &Path) -> std::io::Result<(tokio::net::UnixListener, std::path::Pa
             )))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::DirBuilder::new().mode(0o700).create(&folder)?;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&folder)
+                .map_err(at("creating", &folder))?;
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(at("reading", &folder)(error)),
     }
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
+        .map_err(at("making owner-only", &folder))?;
     let socket = folder.join("relay.sock");
     match std::fs::remove_file(&socket) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        Err(error) => return Err(at("removing", &socket)(error)),
     }
-    let listener = tokio::net::UnixListener::bind(&socket)?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let listener = tokio::net::UnixListener::bind(&socket).map_err(at("binding", &socket))?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .map_err(at("making owner-only", &socket))?;
     Ok((listener, socket))
 }
 

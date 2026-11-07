@@ -5,7 +5,7 @@
 //! A plugin stopping its own watch never ends anyone else's.
 //!
 //! A plugin that starts watching while the watch is open gets the newest notice at once,
-//! as the vault sent it, so it reads the state it can't have seen. When the watch ends,
+//! as the service sent it, so it reads the state it can't have seen. When the watch ends,
 //! every plugin watching hears how ([`Ending`]); a watch lost after it was accepted is
 //! `transport_lost` to all of them, and each opens its own again, which opens a new one.
 

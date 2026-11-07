@@ -26,7 +26,8 @@
 //! ([`crate::config::VaultRelayConfig`]). Off, nothing here runs and hosts get the vault
 //! settings the configuration names, as before. On, hosts get the relay's address, its
 //! token and the hosted marker instead of any vault connection setting
-//! ([`host_environment`]).
+//! ([`host_environment`]). A relay switched on that can't start leaves the module
+//! serving, and hosts get the hosted marker alone ([`HostVault::Unavailable`]).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -95,26 +96,47 @@ impl std::fmt::Debug for Launch {
 }
 
 impl Launch {
-    /// The variables a host launch sets for the relay: its address, its token and the
-    /// hosted marker.
-    pub fn environment(&self) -> [(String, String); 3] {
+    /// The variables a host launch sets for the relay: its address and its token.
+    fn environment(&self) -> [(String, String); 2] {
         [
             (ADDRESS_ENV.to_owned(), self.address.clone()),
             (TOKEN_ENV.to_owned(), self.token.clone()),
-            (HOSTED_MARKER.0.to_owned(), HOSTED_MARKER.1.to_owned()),
         ]
     }
 }
 
+/// What a host launch carries about the vault while the relay is switched on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostVault {
+    /// The relay of this module start, and the hosted marker.
+    Relay(Launch),
+    /// The relay is switched on but didn't start: the hosted marker alone. Every auth
+    /// plugin that reads the vault through the relay then finds no accessor and refuses
+    /// ("vault unavailable"), visibly, and never falls back to a vault connection or
+    /// enrollment of its own.
+    Unavailable,
+}
+
+impl HostVault {
+    fn environment(&self) -> Vec<(String, String)> {
+        let mut environment = vec![(HOSTED_MARKER.0.to_owned(), HOSTED_MARKER.1.to_owned())];
+        if let Self::Relay(launch) = self {
+            environment.extend(launch.environment());
+        }
+        environment
+    }
+}
+
 /// The variables a host launch gives its plugins, from the ones the configuration names.
-/// Without a relay they are the configured ones, unchanged. With one, every vault
-/// connection setting is dropped ([`is_vault_connection`]) and the relay's address,
-/// token and hosted marker are set, replacing any configured value of the same name.
+/// Without the relay switched on they are the configured ones, unchanged. With it, every
+/// vault connection setting is dropped ([`is_vault_connection`]) and the hosted marker is
+/// set, with the relay's address and token when it runs ([`HostVault`]), replacing any
+/// configured value of the same name.
 pub fn host_environment(
     configured: &BTreeMap<String, String>,
-    relay: Option<&Launch>,
+    vault: Option<&HostVault>,
 ) -> BTreeMap<String, String> {
-    let Some(relay) = relay else {
+    let Some(vault) = vault else {
         return configured.clone();
     };
     let dropped: Vec<&str> = configured
@@ -128,40 +150,67 @@ pub fn host_environment(
     }
     let mut environment: BTreeMap<String, String> = configured
         .iter()
-        .filter(|(name, _)| !is_vault_connection(name))
+        .filter(|(name, _)| {
+            !is_vault_connection(name) && *name != ADDRESS_ENV && *name != TOKEN_ENV
+        })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    environment.extend(relay.environment());
+    environment.extend(vault.environment());
     environment
 }
 
+/// The relay as a module start opened it, while the configuration switches it on.
+pub struct Opened {
+    /// The running relay; `None` when it didn't start.
+    pub relay: Option<Relay>,
+    /// What the hosts' launches carry.
+    pub hosts: HostVault,
+}
+
 /// Start the relay when the module configuration in `root` turns it on, answering from
-/// `vault`, and have the servers `opencode2` starts reach the vault through it. Off,
-/// nothing starts, the host keeps the configured vault settings, and `None` is answered.
+/// `vault`, and have the servers `opencode2` starts carry it. Off, nothing starts, the
+/// host keeps the configured vault settings, and `None` is answered.
 pub fn open_for_hosts(
     root: &Path,
     vault: impl FnOnce() -> Arc<dyn Vault>,
     opencode2: Option<&crate::opencode2::Opencode2Host>,
-) -> Result<Option<Relay>, crate::Error> {
-    let relay = open_configured(root, vault)?;
-    if let (Some(relay), Some(host)) = (&relay, opencode2) {
-        host.set_vault_relay(relay.launch());
+) -> Result<Option<Opened>, crate::Error> {
+    let opened = open_configured(root, vault)?;
+    if let (Some(opened), Some(host)) = (&opened, opencode2) {
+        host.set_vault_relay(opened.hosts.clone());
     }
-    Ok(relay)
+    Ok(opened)
 }
 
 /// Start the relay when the module configuration in `root` turns it on, answering from
-/// `vault`. Off, nothing starts and `None` is answered.
+/// `vault`. Off, nothing starts and `None` is answered. A configuration that can't be read
+/// stops the start, as the other sections of the file do. A relay that can't start
+/// doesn't: the module goes on serving every host's sessions, the cause is logged, and the
+/// hosts get the hosted marker without a relay ([`HostVault::Unavailable`]).
 pub fn open_configured(
     root: &Path,
     vault: impl FnOnce() -> Arc<dyn Vault>,
-) -> Result<Option<Relay>, crate::Error> {
+) -> Result<Option<Opened>, crate::Error> {
     let config = crate::config::VaultRelayConfig::read(root)?;
     if !config.enabled {
         return Ok(None);
     }
-    let relay = Relay::start(root, vault())?;
-    tracing::info!(target: "vault_relay", address = %relay.launch().address,
-        "the vault relay is serving the hosts' auth plugins");
-    Ok(Some(relay))
+    match Relay::start(root, vault()) {
+        Ok(relay) => {
+            tracing::info!(target: "vault_relay", address = %relay.launch().address,
+                "the vault relay is serving the hosts' auth plugins");
+            Ok(Some(Opened {
+                hosts: HostVault::Relay(relay.launch()),
+                relay: Some(relay),
+            }))
+        }
+        Err(error) => {
+            tracing::error!(target: "vault_relay", %error,
+                "the vault relay is switched on but did not start; the hosts' auth plugins get no vault until a module start opens it");
+            Ok(Some(Opened {
+                relay: None,
+                hosts: HostVault::Unavailable,
+            }))
+        }
+    }
 }

@@ -547,10 +547,12 @@ fn a_head_launch_carries_the_vault_relay_instead_of_vault_settings() {
         ),
         ("PI_OFFLINE".to_owned(), "1".to_owned()),
     ]);
-    settings.vault_relay = Some(crate::vault_relay::Launch {
-        address: "/data/vault-relay/relay.sock".into(),
-        token: "relay-token".into(),
-    });
+    settings.vault_relay = Some(crate::vault_relay::HostVault::Relay(
+        crate::vault_relay::Launch {
+            address: "/data/vault-relay/relay.sock".into(),
+            token: "relay-token".into(),
+        },
+    ));
     let launch = launch_for(&head, &settings, "the-launch-token").unwrap();
     let env: std::collections::BTreeMap<String, OsString> = launch.env.into_iter().collect();
     let names: Vec<&str> = env.keys().map(String::as_str).collect();
@@ -600,7 +602,7 @@ pub(crate) mod identity {
         let relay = module::relay(&layout.data);
         let mut settings = settings(&layout, &home, Some("012345678"));
         settings.hosted.env = module::configured_env();
-        settings.vault_relay = Some(relay.launch());
+        settings.vault_relay = Some(crate::vault_relay::HostVault::Relay(relay.launch()));
         let head = check(&layout.data, "demo", &layout.session_file).unwrap();
         let launch = launch_for(&head, &settings, "the-launch-token").unwrap();
         let (mut pi, stdio) = thalamus_harness_pi::host::start_head(launch).await.unwrap();

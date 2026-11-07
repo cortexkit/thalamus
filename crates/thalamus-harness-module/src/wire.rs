@@ -663,7 +663,9 @@ async fn run_inner(
             )?;
             observe(events.clone());
             // The vault relay, when the configuration turns it on: the hosts' auth plugins
-            // then reach the vault only through it. It lives until this start ends.
+            // then reach the vault only through it. It lives until this start ends. One
+            // that can't start is logged and leaves the hosts the hosted marker alone, so
+            // their auth plugins refuse vault reads while every session is still served.
             let vault_relay = crate::vault_relay::open_for_hosts(
                 &root,
                 || {

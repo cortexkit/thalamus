@@ -1253,7 +1253,7 @@ async fn real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_rela
     let mut settings = rig.settings(open_tests::host(&rig.f));
     // The rig's settings name a vault connection (CLAUSTRUM_SUBC_CONNECTION); the relay
     // replaces it.
-    settings.vault_relay = Some(relay.launch());
+    settings.vault_relay = Some(crate::vault_relay::HostVault::Relay(relay.launch()));
     let hosted = start_with(settings);
     until("the hosted head to attach", 60, &rig.stderr, || {
         open_tests::attached(&rig.f, &rig.session)

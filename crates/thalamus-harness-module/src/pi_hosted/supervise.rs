@@ -51,9 +51,9 @@ pub(crate) struct Settings {
     pub host: Arc<PiHeadHost>,
     /// [`ATTACH_WITHIN`], shorter in tests.
     pub attach_within: Duration,
-    /// Where each head's auth plugins reach the vault relay, when the module runs one:
-    /// the head's launch then carries the relay instead of any vault connection setting.
-    pub vault_relay: Option<crate::vault_relay::Launch>,
+    /// What each head's auth plugins get instead of a vault connection, while the vault
+    /// relay is switched on: the relay, or the hosted marker alone when it didn't start.
+    pub vault_relay: Option<crate::vault_relay::HostVault>,
 }
 
 /// The running supervisor; [`Hosted::shutdown`] stops every head it started.
@@ -112,7 +112,7 @@ pub fn start(
     discovery: PathBuf,
     config: Option<HostedHeadsConfig>,
     host: Arc<PiHeadHost>,
-    vault_relay: Option<crate::vault_relay::Launch>,
+    vault_relay: Option<crate::vault_relay::HostVault>,
 ) -> Hosted {
     if crate::config::ModuleMode::running() != crate::config::ModuleMode::PiHeads {
         tracing::warn!(target: "pi_hosted", "hosted Pi heads run only in the thalamus-pi module; none is started");

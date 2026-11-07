@@ -524,8 +524,9 @@ pub struct Opencode2Host {
     /// person can attach a terminal to a session on it (`opencode --server`).
     attach_file: PathBuf,
     link: OnceLock<PluginLink>,
-    /// Where the server's auth plugins reach the vault relay, when the module runs one.
-    vault_relay: OnceLock<crate::vault_relay::Launch>,
+    /// What the server's auth plugins get instead of a vault connection, while the
+    /// vault relay is switched on.
+    vault_relay: OnceLock<crate::vault_relay::HostVault>,
     /// The driver that brings each session's finished messages into the runner.
     driver: OnceLock<std::sync::Weak<driver::Driver>>,
     server: tokio::sync::Mutex<Option<Server>>,
@@ -1250,9 +1251,10 @@ impl Opencode2Host {
         let _ = self.link.set(link);
     }
 
-    /// Have every server this host starts reach the vault through `relay`.
-    pub fn set_vault_relay(&self, relay: crate::vault_relay::Launch) {
-        let _ = self.vault_relay.set(relay);
+    /// Have every server this host starts reach the vault as `vault` says: through the
+    /// relay, or with the hosted marker alone when the relay didn't start.
+    pub fn set_vault_relay(&self, vault: crate::vault_relay::HostVault) {
+        let _ = self.vault_relay.set(vault);
     }
 
     /// The variables the server's plugins get ([`crate::vault_relay::host_environment`]).
