@@ -9,12 +9,13 @@ use thalamus_harness::session_events::{SessionRef, TurnToken};
 /// order), and `hints`, its step hints.
 ///
 /// The bus publishes in queue order, and a listener that follows one busy flag takes the
-/// last turn notice it saw as the head's state. One write can end a run and start the
-/// next, when a send waiting behind a turn starts as that turn ends; the log has the
-/// first run's end ahead of the next run's start, and so must the queue, or the listener
-/// shows the head idle while the next run works. A step hint belongs to a run that has
-/// started and not yet ended: it goes just before its run's end when this write logged
-/// that end, and after every turn notice otherwise.
+/// last turn notice it saw as the session's state: busy after a start, idle after an
+/// end. One write can end a run and start the next, when a send waiting behind a turn
+/// starts as that turn ends; the log has the first run's end ahead of the next run's
+/// start, and so must the queue, or the listener shows the session idle while the next
+/// run works. A step hint belongs to a run that has started and not yet ended: it goes
+/// just before its run's end when this write logged that end, and after every turn
+/// notice otherwise.
 pub(super) fn queue(publisher: &Publisher, turns: Vec<Notice>, mut hints: Vec<Notice>) {
     hints.sort_by_key(Notice::step_position);
     for turn in turns {
