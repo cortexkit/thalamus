@@ -3226,17 +3226,31 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
     // A newer view cuts past Pi's compaction marker, as a moved-in head's first view cuts
     // past the compactions its history already holds: the marker's entry stays out of
     // what's rendered, nothing below it is needed, and the turn renders from the newer
-    // view.
+    // view. The cut stops just before the sixth turn: a view may never cut the newest
+    // entry, the turn a request would end on (compaction rule PR6), so the sixth turn
+    // stays whole.
     let page = call(
         provider.clone(),
         "session.entries",
         json!({"select": {"by": "after"}, "detail": "full"}),
     )
     .await;
-    let newest = page["entries"]
+    let entries = page["entries"]
         .as_array()
-        .unwrap_or_else(|| panic!("{page}"))
+        .unwrap_or_else(|| panic!("{page}"));
+    let sixth = entries
         .iter()
+        .filter(|entry| entry.to_string().contains("SIXTH_TURN"))
+        .filter_map(|entry| entry["ordinal"].as_u64())
+        .min()
+        .unwrap_or_else(|| panic!("no entry holds the sixth turn: {page}"));
+    let through = entries
+        .iter()
+        .filter(|entry| {
+            entry["ordinal"]
+                .as_u64()
+                .is_some_and(|ordinal| ordinal < sixth)
+        })
         .max_by_key(|entry| entry["ordinal"].as_u64())
         .and_then(|entry| entry["mid"].as_str())
         .unwrap()
@@ -3255,7 +3269,7 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
                     ),
                 },
             ),
-            Edit::new(2, EditOp::Cut { through: newest }),
+            Edit::new(2, EditOp::Cut { through }),
         ],
     );
     let accepted = call(
@@ -3269,7 +3283,11 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
     let seventh = request_with("SEVENTH_TURN");
     let seventh = Value::Array(seventh).to_string();
     assert!(seventh.contains("SECOND_SUMMARY"), "{seventh}");
-    for cut in ["FOURTH_TURN", "SIXTH_TURN"] {
+    assert!(
+        seventh.contains("SIXTH_TURN"),
+        "the kept sixth turn is missing: {seventh}"
+    );
+    for cut in ["FOURTH_TURN", "FIFTH_TURN"] {
         assert!(
             !seventh.contains(cut),
             "{cut} reached the model past the cut: {seventh}"
