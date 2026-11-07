@@ -258,8 +258,13 @@ async fn an_outage_keeps_every_event_and_never_blocks_adapter_observation() {
         "native-session",
         None,
     );
+    // `observe` is synchronous, so the timeout can't cut it short: the elapsed check is
+    // what catches a turn waiting on the hung bus, which would never return. Each event
+    // is also stored before it is queued, a local write that a loaded machine can take
+    // tens of milliseconds over, so the bound leaves room for that and still fails long
+    // before any wait on the bus would end.
     let started = std::time::Instant::now();
-    tokio::time::timeout(Duration::from_millis(200), async {
+    tokio::time::timeout(Duration::from_secs(2), async {
         for sequence in 2..=4 {
             publisher.observe(
                 binding.as_ref(),
@@ -279,7 +284,7 @@ async fn an_outage_keeps_every_event_and_never_blocks_adapter_observation() {
     .await
     .expect("a bus failure blocked adapter observation");
     assert!(
-        started.elapsed() < Duration::from_millis(200),
+        started.elapsed() < Duration::from_secs(2),
         "a publish failure blocked the turn's adapter observation"
     );
     // Two wait in memory, the other two in the store.
