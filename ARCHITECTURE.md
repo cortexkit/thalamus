@@ -181,7 +181,10 @@ each such session the runner:
   a deadline for it;
 - checks each **view** the provider hands over (`session.apply_view`) with the same view
   library the provider uses (`cortexkit-compaction-view`), and applies it at the next
-  step boundary. A view that no longer fits is dropped and the previous one is kept;
+  step boundary. A new view that no longer fits by then is dropped, and the applied one
+  is kept. An applied view that stops fitting (a revert removed what it names) is
+  dropped too, and the step renders without it. Either way the provider is told
+  (`view_refused`);
 - renders every model request from the applied view;
 - has the host write its own compaction **marker** where an applied view cuts history:
   OpenCode 2 through its compact operation, with the plugin's `compaction` hook taking
