@@ -345,9 +345,8 @@ impl Runner {
         answer: &mut Value,
     ) -> Result<(), Error> {
         // Only OpenCode 2's endpoint asks.
-        let listed = provider.is_some_and(|provider| {
-            self.lists_cache_provider(crate::opencode2::HARNESS, provider)
-        });
+        let listed = provider
+            .is_some_and(|provider| self.lists_cache_provider(crate::opencode2::HARNESS, provider));
         answer[FIELD] = if listed {
             let mut cache = self.request_cache(session_ref)?.unwrap_or_default();
             cache.keep_warm = Some(cache.keep_warm());

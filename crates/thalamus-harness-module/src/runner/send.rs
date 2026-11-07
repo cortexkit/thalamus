@@ -575,8 +575,8 @@ impl Runner {
         let mut _guard = Some(self.lock(&session_ref).await);
         let object = params.as_object().cloned().unwrap_or_default();
         super::attachments::upload_ids(&object)?;
-        let media_only_send = super::groups_for_harness(binding.harness())
-            .contains(&groups::MEDIA_ONLY_SEND);
+        let media_only_send =
+            super::groups_for_harness(binding.harness()).contains(&groups::MEDIA_ONLY_SEND);
         // A top-level `cache` is checked on its own below, naming its own field
         // (`cache_policy`): decoded with the rest of the send, a malformed one would refuse
         // the whole send under another name.
