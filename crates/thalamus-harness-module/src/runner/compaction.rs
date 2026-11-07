@@ -90,10 +90,11 @@ impl Runner {
     ///
     /// The model is the one the session's run runs on: a send may name its run's model,
     /// and the host switches to it for that run, so the model the host reported at launch
-    /// would size the run's steps by another model's window, and its ride would miss the
-    /// model change. The run stepping is the oldest one not yet ended: the active run, else
-    /// the one whose prompt is going out. With no such run, or one that recorded no model,
-    /// the host's model.
+    /// would size the run's steps by another model's window, and the step after a switch
+    /// would not ask the provider for a fresh view as a model change needs (the
+    /// `model_change` ride compares this model with the previous request's). The run
+    /// stepping is the oldest one not yet ended: the active run, else the one whose prompt
+    /// is going out. With no such run, or one that recorded no model, the host's model.
     pub(super) async fn compaction_facts(
         &self,
         session: &SessionRecord,

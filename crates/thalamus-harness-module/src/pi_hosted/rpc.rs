@@ -293,11 +293,12 @@ impl PiRpc {
 
     /// Have Pi run `provider`/`id` at the level a fresh session would start it at: the
     /// level Pi's settings give the model, else Pi's own default, clamped to what the
-    /// model supports. Pi has no command for it, but `set_model` applies the settings'
-    /// level and otherwise keeps the current one (Pi 1.5.0
-    /// `AgentSession._getThinkingLevelForModelSwitch`), so the level is first set to Pi's
-    /// default, with the model already switched to when `switch`, so that level is
-    /// clamped to it, and `set_model` then applies the settings' level over it.
+    /// model supports. Pi has no command for that. `set_model` applies the settings'
+    /// level but keeps the current one when they name none (Pi 1.5.0
+    /// `AgentSession._getThinkingLevelForModelSwitch`), so the current level is first set
+    /// to Pi's default and `set_model` then puts the settings' level over it. When
+    /// `switch`, Pi first switches to the model, so the default is clamped to that model
+    /// rather than to the one Pi ran before.
     pub async fn reset_level(
         &self,
         provider: &str,
