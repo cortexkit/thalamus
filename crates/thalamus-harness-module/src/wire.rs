@@ -1240,10 +1240,7 @@ fn refusal_frame(request: &Frame, refusal: &crate::runner::Refusal) -> Result<Fr
 /// stream's close line names. A caller that may no longer read the session (a plan change
 /// dropped it) gets the refusal a new subscribe would get, not a retryable error: a retry
 /// would only be refused again. Any other failure is retryable.
-fn stream_end_frame(
-    frame: &Frame,
-    e: &crate::Error,
-) -> (&'static str, Result<Frame, Error>) {
+fn stream_end_frame(frame: &Frame, e: &crate::Error) -> (&'static str, Result<Frame, Error>) {
     match e.downcast_ref::<crate::runner::subscribe::ReadRevoked>() {
         Some(revoked) => ("read revoked", refusal_frame(frame, &revoked.0)),
         None => ("error", error(frame, "transient", &e.to_string())),
