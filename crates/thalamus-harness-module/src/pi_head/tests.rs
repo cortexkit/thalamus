@@ -356,6 +356,76 @@ async fn a_claim_reports_who_won_and_a_landing_binds_the_pi_entry() {
         .is_err());
 }
 
+/// Two offers of one delivery, a send's own and the runner's once Pi is idle, can both
+/// read its receipt as accepted and decide to push it. When the extension claims the
+/// first offer's push before the second offer writes, that write must not put the
+/// claimed delivery back in the row: an extension starting again (after a restart or a
+/// move) would hand Pi the message a second time. The second write is the push
+/// `deliver` makes after it read the receipt, here made after the claim committed.
+#[tokio::test]
+async fn a_push_decided_before_its_claim_never_returns_to_the_row() {
+    let f = fixture().await;
+    let raced = request(&f.session, "raced");
+    let push = || Push::Deliver {
+        id: raced.delivery_id.clone(),
+        request: Box::new(raced.clone()),
+    };
+    f.host.deliver(KEY, raced.clone()).await.unwrap();
+    // The second offer reads the receipt now, as accepted.
+    assert_eq!(receipt(&f, "raced").state, ReceiptState::Accepted);
+    assert_eq!(
+        f.host.confirm_push(KEY, &f.session, "raced").unwrap(),
+        Claim::Handed
+    );
+    f.host.enqueue(REFERENCE, push()).unwrap();
+    assert!(
+        pushes(&f.host, &f.session).is_empty(),
+        "a claimed delivery went back in the row"
+    );
+    // Nor once Pi stored it.
+    f.host
+        .land_push(KEY, &f.session, "raced", "entry-1")
+        .unwrap();
+    f.host.enqueue(REFERENCE, push()).unwrap();
+    assert!(pushes(&f.host, &f.session).is_empty());
+}
+
+/// A push still in the row for a delivery that already landed, as an older build could
+/// leave one, is withdrawn when the extension claims it: Pi stored the message already
+/// and must not get it again. The push leaves the row and the receipt stays landed.
+#[tokio::test]
+async fn a_claim_of_a_landed_delivery_is_withdrawn_and_leaves_the_row() {
+    let f = fixture().await;
+    let stale = request(&f.session, "stale");
+    f.host.deliver(KEY, stale.clone()).await.unwrap();
+    let row = f.host.watch_snapshot(KEY, &f.session).unwrap().fields;
+    assert_eq!(
+        f.host.confirm_push(KEY, &f.session, "stale").unwrap(),
+        Claim::Handed
+    );
+    f.host
+        .land_push(KEY, &f.session, "stale", "entry-1")
+        .unwrap();
+    // The row as it was before the claim, push and all.
+    f.host
+        .store
+        .write(REFERENCE, |tx| {
+            tx.put_transport(&Value::Object(row))?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(pushes(&f.host, &f.session).len(), 1);
+    assert_eq!(
+        f.host.confirm_push(KEY, &f.session, "stale").unwrap(),
+        Claim::Withdrawn
+    );
+    assert!(pushes(&f.host, &f.session).is_empty());
+    assert!(matches!(
+        receipt(&f, "stale").state,
+        ReceiptState::Landed { .. }
+    ));
+}
+
 #[tokio::test]
 async fn rolled_back_confirmation_changes_neither_receipt_nor_push() {
     let f = fixture().await;
