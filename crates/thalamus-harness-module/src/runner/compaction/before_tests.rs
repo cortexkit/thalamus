@@ -723,6 +723,141 @@ async fn pi_a_moved_sessions_cut_message_costs_one_message_read() {
     a_moved_sessions_cut_message_costs_one_message_read(Shape::Pi).await;
 }
 
+/// A session moved here from another host whose first step here rendered from its moved
+/// view. No request ever showed, or recorded, the positional numbers of the move's cut
+/// message, which the window's cut names. Its provider numbered the moved history up to
+/// a checkpoint `offset` from the cut's highest positional number: above it, as usual,
+/// or just below it, so that the window's first number is that positional number too.
+/// Answers the rig, the cut's row and that highest positional number.
+async fn moved_unrecorded(shape: Shape, offset: i64) -> (Rig, usize, u64) {
+    let (system, tools) = surface();
+    let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
+    rig.index();
+    let rows = rig.host.rows.lock().unwrap().clone();
+    let cut = step_row(&rows, rows.len());
+    let positional = entries(&rig)
+        .await
+        .iter()
+        .find(|entry| entry.mid == mid(cut))
+        .and_then(super::tagged)
+        .map(|(_, high)| high)
+        .unwrap();
+    rig.move_in(cut, positional.checked_add_signed(offset).unwrap());
+    rig.prompt();
+    rig.step(&system, &tools).await;
+    for _ in 0..3 {
+        rig.prompt();
+        for _ in 0..3 {
+            rig.step(&system, &tools).await;
+            rig.reply();
+        }
+    }
+    rig.index();
+    (rig, cut, positional)
+}
+
+/// A provider setting up a moved session whose cut message's numbers no request
+/// recorded reads that message, then pages from it on, again and again: on production,
+/// four reads at a time, each of which read the whole transcript. Now the first read
+/// reads the whole transcript once, the only read that numbers a moved history, and
+/// records the numbers it gave the cut message, and only that message. The next three
+/// reads, of it and after it, read none of the whole transcript. Every answer is the
+/// whole transcript's, byte for byte. A number the cut message shares with a part after
+/// the move's cut still names that later part, as the request that showed it recorded.
+async fn a_moved_sessions_unrecorded_cut_is_read_whole_once(shape: Shape) {
+    for offset in [3, 10_000, -1] {
+        let (rig, moved, positional) = moved_unrecorded(shape, offset).await;
+        let base = window_of(&rig, moved);
+        assert_eq!(
+            base.checkpoint,
+            positional.checked_add_signed(offset).unwrap(),
+            "{base:?}"
+        );
+        let of_cut = |numbers: Vec<(i64, i64, String, String)>| {
+            numbers
+                .into_iter()
+                .filter(|(_, _, recorded, _)| *recorded == mid(moved))
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            of_cut(rig.numbers()).is_empty(),
+            "a request recorded the cut"
+        );
+        let cut = params(mids(&[&mid(moved)]), true, None);
+        let page = params(after(Some(base.ordinal - 1), None), true, Some(512 << 10));
+        assert_eq!(
+            why_whole(&rig, &cut).await,
+            Some("no request recorded the numbers of a moved history's message before the window")
+        );
+
+        let (whole_before, _, _) = rig.host.reads();
+        let answer = rig
+            .runner
+            .compaction_serve(&rig.provider, "session.entries", cut.clone())
+            .await
+            .unwrap();
+        let whole_reads = rig.host.reads().0 - whole_before;
+        assert_eq!(whole_reads, 1, "the first read of the move's cut");
+        assert_eq!(highest_number(&answer, &mid(moved)), positional, "{answer}");
+        same_bytes(
+            "the first read of the move's cut",
+            &answer,
+            &whole(&rig, &cut).await,
+        );
+
+        for (label, read) in [
+            ("a page from the move's cut on", &page),
+            ("the move's cut again", &cut),
+            ("a page from the move's cut on again", &page),
+        ] {
+            let (answer, messages) = served_beside_the_window(&rig, moved, read).await;
+            assert_eq!(messages, 1, "{label} took {messages} message reads");
+            assert_eq!(highest_number(&answer, &mid(moved)), positional, "{answer}");
+            same_bytes(label, &answer, &whole(&rig, read).await);
+        }
+
+        // What the whole transcript numbered the cut message's parts, recorded from before
+        // any request; nothing else is recorded from then.
+        let whole_cut = entries(&rig)
+            .await
+            .into_iter()
+            .find(|entry| entry.mid == mid(moved))
+            .unwrap();
+        let numbered: Vec<(i64, i64, String, String)> = whole_cut
+            .parts
+            .iter()
+            .filter_map(|part| Some((part.tag? as i64, 0, mid(moved), part.id.clone())))
+            .collect();
+        assert!(!numbered.is_empty());
+        let from_the_start: Vec<_> = rig
+            .numbers()
+            .into_iter()
+            .filter(|(_, since_ms, _, _)| *since_ms == 0)
+            .collect();
+        assert_eq!(from_the_start, numbered);
+        assert_eq!(of_cut(rig.numbers()), numbered);
+        if offset < 0 {
+            let (named, _) = rig
+                .compaction()
+                .sessions
+                .numbered(&rig.key, positional, u64::MAX)
+                .unwrap()
+                .expect("a request recorded the window's first number");
+            assert_ne!(named, mid(moved), "the moved number shadows the window's");
+        }
+    }
+}
+
+#[tokio::test]
+async fn opencode2_a_moved_sessions_unrecorded_cut_is_read_whole_once() {
+    a_moved_sessions_unrecorded_cut_is_read_whole_once(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_a_moved_sessions_unrecorded_cut_is_read_whole_once() {
+    a_moved_sessions_unrecorded_cut_is_read_whole_once(Shape::Pi).await;
+}
+
 /// The session behind [`one_message_before_the_window_reads_a_few_messages`]: `rows`
 /// rows, under a view whose window keeps the newest `kept`.
 async fn long_session(shape: Shape, rows: usize, kept: usize) -> Rig {

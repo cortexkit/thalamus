@@ -1495,12 +1495,15 @@ impl Runner {
             base_checkpoint = window.as_ref().map(|base| base.checkpoint), reason, window_ms,
             whole_ms = crate::logging::elapsed_ms(whole_started), rows = rows.len(),
             "a compaction call read the whole transcript: the window couldn't answer it");
-        compaction
+        let answer = compaction
             .sessions
             .serve(&session_ref, &facts, method, params, &entries, None)
             .await
             .map_err(wire)?
-            .ok_or_else(|| unavailable("the whole transcript didn't answer the call"))
+            .ok_or_else(|| unavailable("the whole transcript didn't answer the call"))?;
+        // Only this read numbers a moved history: keep what it gave the move's cut.
+        self.record_moved_cut(&session_ref, &entries, &answer);
+        Ok(answer)
     }
 }
 
