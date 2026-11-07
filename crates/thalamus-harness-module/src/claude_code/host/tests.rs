@@ -13,10 +13,8 @@ fn a_delivery_has_one_uuid_whoever_derives_it() {
 
 fn prompt(progress: Progress) -> Prompt {
     Prompt {
-        text: "hi".into(),
         progress,
-        generation: 1,
-        ending: None,
+        ..Prompt::queued(1)
     }
 }
 
@@ -112,8 +110,10 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
             generation: 1,
             ..State::default()
         }),
-        process: tokio::sync::Mutex::new(None),
+        process: Mutex::new(None),
+        starting: tokio::sync::Mutex::new(()),
         journal: tokio::sync::Mutex::new(Journal::new(dir.join("s.jsonl"))),
+        handed: Mutex::new(None),
         syncing: tokio::sync::Mutex::new(()),
         wake: tokio::sync::Notify::new(),
         closed: AtomicBool::new(false),
@@ -252,4 +252,240 @@ async fn the_gateway_knows_a_session_by_its_running_launch() {
             .await,
         Value::Null
     );
+}
+
+fn repo_plugin() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../claude-code-plugin/thalamus")
+}
+
+fn host_with(dir: &std::path::Path, plugin: Option<std::path::PathBuf>) -> Arc<ClaudeCodeHost> {
+    let (_store, ledger) = crate::tests::open(&dir.join("store.db"));
+    ClaudeCodeHost::new(
+        ledger,
+        crate::claude_code::Config {
+            executable: "/nonexistent/claude".into(),
+            version: process::PINNED_VERSION.into(),
+            plugin,
+        },
+        dir,
+    )
+}
+
+/// A launch of a session in `dir`'s project folder, naming `native` as its id when given.
+fn launch(dir: &std::path::Path, native: Option<&str>) -> Launch {
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    Launch {
+        session_ref: "ref".into(),
+        project_root: project.to_string_lossy().into_owned(),
+        model: Some(crate::management::OpenModel {
+            id: "claude-haiku-5-5".into(),
+            provider: "anthropic".into(),
+        }),
+        variant: None,
+        bootstrap: Default::default(),
+        selections: Default::default(),
+        scope: None,
+        native_id: native.map(|native| NativeSessionId(native.into())),
+        open_id: uuid::Uuid::new_v4(),
+        no_tools: false,
+        submit: None,
+        agent: None,
+    }
+}
+
+/// Without the module's mod, Claude Code's own context would reach the model: while no
+/// plugin is set, or the one set holds no `hooks/hooks.json`, every session is refused,
+/// naming the problem. The plugin staged with this repository is taken.
+#[tokio::test]
+async fn without_a_plugin_claude_code_can_load_no_session_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    // A session the host ran before: launching it asks nothing of the executable.
+    std::fs::create_dir_all(dir.path().join("claude-code/sessions").join(&id)).unwrap();
+    let unset = host_with(dir.path(), None)
+        .launch("key", &launch(dir.path(), Some(&id)), None)
+        .await
+        .expect_err("no plugin is set");
+    assert_eq!(unset["error"], "host_configuration_invalid", "{unset}");
+    assert!(
+        unset["message"]
+            .as_str()
+            .unwrap()
+            .contains("claude_code.plugin isn't set"),
+        "{unset}"
+    );
+    let empty = dir.path().join("empty-plugin");
+    std::fs::create_dir_all(&empty).unwrap();
+    let hookless = host_with(dir.path(), Some(empty))
+        .launch("key", &launch(dir.path(), Some(&id)), None)
+        .await
+        .expect_err("the plugin holds no hooks");
+    assert_eq!(
+        hookless["error"], "host_configuration_invalid",
+        "{hookless}"
+    );
+    assert!(
+        hookless["message"]
+            .as_str()
+            .unwrap()
+            .contains("hooks/hooks.json"),
+        "{hookless}"
+    );
+    host_with(dir.path(), Some(repo_plugin()))
+        .launch("key", &launch(dir.path(), Some(&id)), None)
+        .await
+        .expect("the staged plugin loads");
+}
+
+/// A head started with `harness.host_start` names its own session id. Claude Code names
+/// sessions by UUID: one that is a UUID is kept, any other names the UUID derived from
+/// it, the same on every start. Registering the session starts no process, so the head
+/// is idle until its first send.
+#[tokio::test]
+async fn a_started_head_keeps_its_id_and_starts_no_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_with(dir.path(), Some(repo_plugin()));
+    let derived = session_uuid("cctest-head-1");
+    assert_eq!(derived, session_uuid("cctest-head-1"));
+    assert_ne!(derived, session_uuid("cctest-head-2"));
+    let chosen = uuid::Uuid::new_v4();
+    assert_eq!(session_uuid(&chosen.to_string()), chosen);
+    for id in [derived, chosen] {
+        std::fs::create_dir_all(dir.path().join("claude-code/sessions").join(id.to_string()))
+            .unwrap();
+    }
+    let launched = host
+        .launch("key", &launch(dir.path(), Some("cctest-head-1")), None)
+        .await
+        .unwrap();
+    assert_eq!(launched.session.native_id.0, derived.to_string());
+    let session = host.session("key").unwrap();
+    assert!(session.running().is_none(), "no process runs");
+    assert_eq!(
+        host.state("key", &launched.session.id).await.unwrap().0,
+        HostState::Idle
+    );
+    // A relaunch names the id the first launch answered.
+    let relaunched = host
+        .launch("key", &launch(dir.path(), Some(&derived.to_string())), None)
+        .await
+        .unwrap();
+    assert_eq!(relaunched.session.id, launched.session.id);
+    let other = host
+        .launch(
+            "other",
+            &launch(dir.path(), Some(&chosen.to_string())),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(other.session.native_id.0, chosen.to_string());
+}
+
+/// A write blocked on a process that stopped reading its input never holds up the stop
+/// of that process: the stop signals it at once, and the write then fails.
+#[tokio::test]
+async fn a_write_blocked_on_a_process_that_stopped_reading_never_holds_up_its_stop() {
+    use crate::claude_code::process::tests::{script, script_spec, start_script};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let executable = script(dir.path(), "claude", "exec sleep 600");
+    let started = start_script(&script_spec(dir.path(), executable)).await;
+    install(&session, started, crate::claude_code::mcp::Server::new());
+    // More than a pipe holds: the write waits for a reader that never comes.
+    let line = "x".repeat(4 << 20);
+    let writer = {
+        let host = host.clone();
+        let session = session.clone();
+        tokio::spawn(async move { host.write(&session, &line).await })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!writer.is_finished(), "the write is blocked");
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(10),
+        ClaudeCodeHost::stop_process(&session),
+    )
+    .await;
+    assert!(stopped.is_ok(), "the stop waited behind the blocked write");
+    let written = tokio::time::timeout(Duration::from_secs(10), writer)
+        .await
+        .expect("the write ends with the process")
+        .unwrap();
+    assert!(written.is_err(), "{written:?}");
+}
+
+/// A prompt the process never took (one queued behind the running turn, or one written
+/// as it exited) ends when the process exits, as the turn it ran does: its run ends then,
+/// not at the runner's idle backstop minutes later.
+#[tokio::test]
+async fn a_prompt_the_process_never_took_ends_when_it_exits() {
+    use crate::claude_code::process::tests::{script, script_spec, start_script};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let handle = session.handle();
+    let executable = script(dir.path(), "claude", "read line\nexit 1");
+    let started = start_script(&script_spec(dir.path(), executable)).await;
+    let generation = install(&session, started, crate::claude_code::mcp::Server::new());
+    let running = DeliveryId("llmr:running".into());
+    let waiting = DeliveryId("llmr:waiting".into());
+    session.mark(|state| {
+        state.register(delivery_uuid(&running), generation);
+        state.register(delivery_uuid(&waiting), generation);
+        apply(
+            state,
+            generation,
+            Event::Prompt {
+                uuid: delivery_uuid(&running),
+                progress: Progress::Started,
+            },
+        );
+    });
+    // The process reads one line, then exits.
+    host.write(&session, "{}").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while session.state.lock().unwrap().alive {
+        assert!(Instant::now() < deadline, "the process never exited");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ending = |ids: Vec<DeliveryId>| {
+        let host = host.clone();
+        let handle = handle.clone();
+        async move { host.turn_ending("key", &handle, &ids, None).await }
+    };
+    assert_eq!(
+        ending(vec![running.clone(), waiting.clone()]).await,
+        Some(TurnEnding::Interrupted)
+    );
+    assert_eq!(ending(vec![waiting]).await, Some(TurnEnding::Interrupted));
+    // A prompt handed to the process after it exited ends at once.
+    let late = DeliveryId("llmr:late".into());
+    session.mark(|state| state.register(delivery_uuid(&late), generation));
+    assert_eq!(ending(vec![late]).await, Some(TurnEnding::Interrupted));
+}
+
+/// A prompt is remembered while the runner may still ask how it ended, and forgotten
+/// once it ended longer ago than that; one still running is kept however old.
+#[test]
+fn prompts_that_ended_long_ago_are_forgotten() {
+    let mut state = State {
+        generation: 1,
+        alive: true,
+        ..State::default()
+    };
+    for uuid in ["ended", "running"] {
+        state.register(uuid.into(), 1);
+    }
+    state
+        .prompts
+        .get_mut("ended")
+        .unwrap()
+        .end(1, TurnEnding::Completed);
+    let soon = Instant::now() + ENDED_PROMPT_KEPT / 2;
+    state.forget_ended(soon);
+    assert_eq!(state.prompts.len(), 2);
+    let later = Instant::now() + ENDED_PROMPT_KEPT + Duration::from_secs(1);
+    state.forget_ended(later);
+    let kept: Vec<&String> = state.prompts.keys().collect();
+    assert_eq!(kept, ["running"]);
 }

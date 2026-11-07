@@ -643,27 +643,50 @@ impl Drop for Listener {
 
 /// Serve `server` on a loopback port of the system's choosing.
 pub async fn listen(server: Arc<Server>) -> Result<Listener, crate::Error> {
-    let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let socket = Arc::new(tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?);
     let url = format!("http://{}", socket.local_addr()?);
-    let task = tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                accepted = socket.accept() => {
-                    let Ok((stream, _)) = accepted else { break };
-                    let server = server.clone();
-                    connections.spawn(async move {
-                        let service = hyper::service::service_fn(move |request| server.clone().http(request));
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                            .await;
-                    });
-                }
-                _ = connections.join_next(), if !connections.is_empty() => {}
-            }
-        }
-    });
+    let task = tokio::spawn(serve(
+        move || {
+            let socket = socket.clone();
+            async move { socket.accept().await.map(|(stream, _)| stream) }
+        },
+        server,
+    ));
     Ok(Listener { task, url })
+}
+
+/// Serve each connection `accept` yields. A connection that can't be accepted (the
+/// module ran short of file descriptors, or a client reset before the accept) is logged
+/// and the loop goes on after a short pause, as the gateway's does: ending it would
+/// leave every Claude Code session without its plan tools until the module restarts.
+async fn serve<A, F>(mut accept: A, server: Arc<Server>)
+where
+    A: FnMut() -> F,
+    F: std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
+{
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = accept() => {
+                let stream = match accepted {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        tracing::warn!(target: "claude_code", %error, "the MCP server could not accept a connection");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let server = server.clone();
+                connections.spawn(async move {
+                    let service = hyper::service::service_fn(move |request| server.clone().http(request));
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+            _ = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
 }
 
 #[cfg(test)]

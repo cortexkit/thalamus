@@ -30,14 +30,18 @@ pub struct Config {
     /// executable itself is asked again before a session's process starts.
     pub version: String,
     /// The mod Claude Code loads (`claude-code-plugin/thalamus`, staged with the module).
-    /// Without one, Claude Code's own injections stay in its requests.
+    /// Without it, Claude Code's own injections (the project's instruction files, the
+    /// environment and git block, the date) would reach the model, so no session runs
+    /// until it is set ([`Config::plugin_problem`]).
     #[serde(default)]
     pub plugin: Option<PathBuf>,
 }
 
 impl Config {
-    /// Refuse a configuration naming a version other than the pinned one, or relative
-    /// paths, each by name.
+    /// Refuse a configuration naming a version other than the pinned one, or a relative
+    /// executable path, each by name. A problem with the plugin isn't refused here: it
+    /// costs Claude Code sessions only, never the module's other hosts
+    /// ([`Config::plugin_problem`]).
     pub fn check(&self) -> Result<(), String> {
         if self.version != process::PINNED_VERSION {
             return Err(format!(
@@ -49,20 +53,36 @@ impl Config {
         if !self.executable.is_absolute() {
             return Err("claude_code.executable must be an absolute path".into());
         }
-        if self
-            .plugin
-            .as_ref()
-            .is_some_and(|plugin| !plugin.is_absolute())
-        {
-            return Err("claude_code.plugin must be an absolute path".into());
-        }
         Ok(())
+    }
+
+    /// Why Claude Code can't load the module's mod, if it can't: no `plugin` is set, it
+    /// isn't an absolute path, or the folder it names holds no `hooks/hooks.json`. Every
+    /// Claude Code session is refused while there is one.
+    pub fn plugin_problem(&self) -> Option<String> {
+        let Some(plugin) = &self.plugin else {
+            return Some(
+                "claude_code.plugin isn't set: Claude Code runs only with the module's mod".into(),
+            );
+        };
+        if !plugin.is_absolute() {
+            return Some("claude_code.plugin must be an absolute path".into());
+        }
+        let hooks = plugin.join("hooks").join("hooks.json");
+        if !hooks.is_file() {
+            return Some(format!(
+                "claude_code.plugin {} holds no hooks/hooks.json",
+                plugin.display()
+            ));
+        }
+        None
     }
 }
 
 /// The `claude_code` section of the module's configuration file, when there is one: the
 /// file `THALAMUS_HARNESS_CONFIG` names, or `config.json` in the module's data folder.
-/// Other sections are not read here.
+/// Other sections are not read here. A plugin Claude Code can't load is logged, and
+/// leaves the section in place: its sessions are refused, naming the problem.
 pub fn configured(root: &std::path::Path) -> Result<Option<Config>, crate::Error> {
     let path = std::env::var_os("THALAMUS_HARNESS_CONFIG")
         .map(PathBuf::from)
@@ -76,6 +96,10 @@ pub fn configured(root: &std::path::Path) -> Result<Option<Config>, crate::Error
         Some(section) => {
             let config: Config = serde_json::from_value(section.clone())?;
             config.check()?;
+            if let Some(problem) = config.plugin_problem() {
+                tracing::error!(target: "lifecycle", %problem,
+                    "Claude Code's mod can't be loaded; its sessions are refused");
+            }
             Ok(Some(config))
         }
     }
@@ -99,5 +123,44 @@ mod tests {
             ..config("2.1.318")
         };
         assert!(relative.check().unwrap_err().contains("executable"));
+    }
+
+    /// A plugin Claude Code can't load (none set, a relative path, or a folder without
+    /// `hooks/hooks.json`) never stops the module: the configuration still loads, and
+    /// the problem is named for the host to refuse its sessions with.
+    #[test]
+    fn a_plugin_claude_code_cannot_load_is_named_and_never_refuses_the_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join("staged");
+        std::fs::create_dir_all(staged.join("hooks")).unwrap();
+        let empty = root.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let load = |plugin: Option<&str>| {
+            let mut section =
+                serde_json::json!({"executable": "/opt/claude", "version": "2.1.318"});
+            if let Some(plugin) = plugin {
+                section["plugin"] = plugin.into();
+            }
+            std::fs::write(
+                root.path().join("config.json"),
+                serde_json::json!({"claude_code": section}).to_string(),
+            )
+            .unwrap();
+            configured(root.path())
+                .expect("a plugin problem leaves the configuration loadable")
+                .expect("the section is read")
+        };
+        let problem = |plugin: Option<&str>| load(plugin).plugin_problem();
+        assert!(problem(None)
+            .unwrap()
+            .contains("claude_code.plugin isn't set"));
+        assert!(problem(Some("claude-code-plugin"))
+            .unwrap()
+            .contains("absolute"));
+        let missing = problem(Some(empty.to_str().unwrap())).unwrap();
+        assert!(missing.contains("hooks/hooks.json"), "{missing}");
+        assert!(missing.contains(empty.to_str().unwrap()), "{missing}");
+        std::fs::write(staged.join("hooks/hooks.json"), "{}").unwrap();
+        assert_eq!(problem(Some(staged.to_str().unwrap())), None);
     }
 }

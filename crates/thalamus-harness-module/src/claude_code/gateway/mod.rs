@@ -131,6 +131,13 @@ pub trait GatewaySessions: Send + Sync {
     /// module hosts no such session (its requests are then refused).
     fn session(&self, claude_session_id: &str) -> Option<HostedSession>;
 
+    /// Whether the module still hosts the session it names `session_ref`. What the
+    /// gateway keeps for a session that is no longer hosted is dropped. Without an
+    /// answer, a session counts as hosted.
+    fn hosts(&self, _session_ref: &str) -> bool {
+        true
+    }
+
     /// Routing's answer for one model request of the session on `provider` and `model`,
     /// for the session's active run: the account routing chose, a hold to wait out before
     /// asking again, a refusal, or why routing couldn't answer. Only `Admission::NoRouter`
