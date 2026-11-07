@@ -898,8 +898,9 @@ impl Runner {
         let new = session.lineage.clone();
         self.store.write(session_ref, |tx| {
             tx.copy_lineage(&old, &new)?;
-            // Every send, landing intent and run of the old line moves with it, in SQL:
-            // no record is decoded, however many the session gathered over its life.
+            // Every send and run of the old line, and every tool-result landing still
+            // waiting on it, moves with it in SQL: no record is decoded, however many the
+            // session gathered over its life.
             tx.retarget_lineage(&old, &new)?;
             tx.put_session(&*session, now)?;
             Ok(())
@@ -938,8 +939,8 @@ mod cursor_tests {
     use super::*;
     use crate::runner::tests::{fixture, owner};
 
-    /// The host's answers to an undo's checks: it lists `0`, oldest first, the survivor
-    /// last, and holds nothing else.
+    /// The host's answers to an undo's checks: it lists the message ids it holds, oldest
+    /// first with the survivor last, and holds nothing else.
     struct Listed(Vec<String>);
 
     #[async_trait::async_trait]

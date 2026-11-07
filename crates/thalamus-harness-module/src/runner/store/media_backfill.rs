@@ -478,9 +478,9 @@ impl Tx<'_> {
             let lineage = self
                 .session::<Value>()?
                 .and_then(|record| record["lineage"].as_str().map(str::to_owned));
-            // A descriptors read serves the changed records' entries differently from
-            // here on: a history cursor anchored before the first of them on the
-            // session's line still holds, as does every cursor when none is on it.
+            // A read with `media: "descriptors"` serves the entries whose records changed
+            // differently from here on: a history cursor anchored before the first of them
+            // on the session's line still holds, as does every cursor when none is on it.
             self.note_history_rewrite(
                 lineage
                     .as_ref()

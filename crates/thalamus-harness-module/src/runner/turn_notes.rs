@@ -210,11 +210,12 @@ impl Runner {
     /// The live notes a model request lists, in landing order, given the items of the
     /// plan it renders from (its compaction plan, or the rides-only plan of a session
     /// without one). The notes' own rides are taken out of those items: the auth plugin
-    /// places a note, never the plugin's ride appending. A note is listed only while the
-    /// plan renders it as a ride on its call's result, so only the sends the plan's rides
-    /// name are read: what a request reads follows its plan, never the notes and
-    /// tool-result sends the session gathered over its life. A request with no plan, or a
-    /// plan with no rides, reads nothing.
+    /// places a note itself, and the host plugin must not also append it to the tool
+    /// result as it appends a ride's text. A note is listed only while the plan renders
+    /// it as a ride on its call's result, so only the sends the plan's rides name are
+    /// read: what a request reads follows its plan, never the notes and tool-result sends
+    /// the session gathered over its life. A request with no plan, or a plan with no
+    /// rides, reads nothing.
     pub(crate) fn request_turn_notes(
         &self,
         session_ref: &str,
