@@ -329,6 +329,14 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
             "harness_shim_cursor",
             Refused("an older build's message journal, which only OpenCode 1 sessions have"),
         ),
+        (
+            "harness_runner_fork",
+            Refused("a fork of the session, which only OpenCode 2 sessions serve"),
+        ),
+        (
+            "harness_runner_fork_callers",
+            Refused("a fork of the session, which only OpenCode 2 sessions serve"),
+        ),
     ]
 };
 
