@@ -42,11 +42,13 @@ fn pi_describe_lists_exactly_the_head_groups() {
     expected.sort();
     assert_eq!(capabilities, expected);
     // Every op a declared group requires is served, and nothing else beyond the
-    // contract's required ops.
+    // contract's required ops and the one Thalamus extension a head serves for its move
+    // to Broca (`session.export`).
     let mut required: Vec<&str> = cortexkit_role_llm_runner::REQUIRED_OPS.to_vec();
     for group in declared {
         required.extend(cortexkit_role_llm_runner::capabilities::group_ops(group).unwrap());
     }
+    required.push(export::SESSION_EXPORT);
     required.sort();
     required.dedup();
     let mut served: Vec<&str> = OPS_PI.to_vec();

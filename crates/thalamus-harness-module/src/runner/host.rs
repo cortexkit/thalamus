@@ -108,6 +108,39 @@ pub enum TurnEnding {
     Failed(Box<cortexkit_role_llm_runner::run::RunError>),
 }
 
+/// What a host wrote for [`Host::export`]: its file's extension, and the count its
+/// export reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostExport {
+    /// The export file's extension, without its dot: `json` for OpenCode 2's own export of
+    /// a session, `jsonl` for a copy of a Pi journal.
+    pub extension: &'static str,
+    pub count: ExportCount,
+}
+
+/// What an export's reply counts, as the importer checks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportCount {
+    /// The rows of the export's own message list (OpenCode 2's `messages`).
+    Messages(u64),
+    /// The file's bytes: a journal copy has no message list of its own to count.
+    Bytes,
+}
+
+/// Why a host made no export of a session.
+#[derive(Debug)]
+pub enum ExportError {
+    /// This host can't export its sessions.
+    Unsupported,
+    /// The host no longer holds the session's history.
+    Gone,
+    /// The export doesn't hold the newest message the runner stored for the session: the
+    /// host's history changed after the runner looked.
+    Changed,
+    /// The host couldn't be read, or the file couldn't be written; asking again may work.
+    Unavailable(String),
+}
+
 /// A host can't say yet whether it can select a model in a folder: it learns which
 /// models it may select from something that isn't up at the moment, such as a Pi that
 /// hasn't attached since the module started. A model check then gets a retryable
@@ -387,6 +420,22 @@ pub trait Host: Send + Sync {
         _messages: &[Value],
     ) -> Result<(), crate::Error> {
         Err("native marker unsupported".into())
+    }
+    /// Write the session's history, as the host itself keeps or exports it, into `file`, a
+    /// staged owner-only file in the import folder (`session.export`). `content` is where
+    /// the runner recorded the session's messages live, and `newest` the newest message
+    /// the runner holds: an export that doesn't hold it is [`ExportError::Changed`]. The
+    /// file comes back for the runner to finish; dropped, it is removed. A host that
+    /// can't export refuses, so a host that never needs to (Claude Code) changes nothing.
+    async fn export(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+        _newest: Option<&str>,
+        _file: crate::runner::export::ExportFile,
+    ) -> Result<(crate::runner::export::ExportFile, HostExport), ExportError> {
+        Err(ExportError::Unsupported)
     }
     /// The context window and output limit the host resolved for `model`. `None` when
     /// the host knows no window for it.

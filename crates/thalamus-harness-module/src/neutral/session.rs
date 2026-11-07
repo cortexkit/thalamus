@@ -1078,6 +1078,14 @@ impl Compaction {
             .map_err(|error| error.to_string())
     }
 
+    /// The highest part number any request of the session recorded showing, including on
+    /// messages an undo has since removed; `None` before the first numbered request.
+    pub fn highest_shown_number(&self, session_ref: &str) -> Result<Option<u64>, String> {
+        self.store
+            .highest_number(session_ref)
+            .map_err(|error| error.to_string())
+    }
+
     /// Whether the session's applied or pending view names a message before the window
     /// `entries` were read as, so the step reads the whole transcript instead.
     pub fn reaches_outside(

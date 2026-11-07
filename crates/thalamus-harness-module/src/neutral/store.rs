@@ -490,6 +490,20 @@ impl CompactionStore {
         })
     }
 
+    /// The highest number recorded for any part of the session, on any request, including
+    /// numbers recorded for messages an undo has since removed. One lookup at the end of
+    /// the session's primary-key range, never a scan of other sessions' numbers.
+    pub fn highest_number(&self, session_ref: &str) -> Result<Option<u64>, crate::Error> {
+        let highest: Option<i64> = self.0.with_read(|conn| {
+            conn.query_row(
+                "SELECT max(number) FROM runner_part_number WHERE session_ref=?1",
+                params![session_ref],
+                |row| row.get(0),
+            )
+        })?;
+        Ok(highest.map(|number| u64::try_from(number).unwrap_or(0)))
+    }
+
     /// How many of `mids`, taken in order, have no part number recorded, up to the first
     /// that has: one read transaction for the whole walk, however long it is.
     pub fn unrecorded_run(&self, session_ref: &str, mids: &[&str]) -> Result<usize, crate::Error> {

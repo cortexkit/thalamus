@@ -8,8 +8,12 @@ use crate::{
     management::{OpenModel, SharedLedger},
     pi_hosted::rpc::{Level, PiRpc, RpcError, THINKING_LEVELS},
     runner::{
-        host::{Host, HostState, Launch, Launched, ModelsUnknown},
-        store::{Store, Tx},
+        export::ExportFile,
+        host::{
+            ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched,
+            ModelsUnknown,
+        },
+        store::{harness_content::ContentLocator, Store, Tx},
     },
 };
 use async_trait::async_trait;
@@ -99,6 +103,7 @@ impl OpenRequest {
 }
 
 pub mod core_plan;
+mod export;
 pub mod open;
 
 /// Pending deliveries in the flat watch reply's `pushes` array. Delivery ids are the
@@ -1516,6 +1521,36 @@ impl Host for PiHeadHost {
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
         self.detach(key, session);
         true
+    }
+
+    /// A copy of the session's journal, up to its last complete line
+    /// ([`export::copy_journal`]). The runner recorded where the journal is when Pi
+    /// attached; Pi itself isn't asked, so the live file is only read.
+    async fn export(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        content: Option<&ContentLocator>,
+        newest: Option<&str>,
+        mut file: ExportFile,
+    ) -> Result<(ExportFile, HostExport), ExportError> {
+        let Some(ContentLocator::Pi { file: journal, session }) = content else {
+            return Err(ExportError::Gone);
+        };
+        let (journal, session) = (journal.clone(), session.clone());
+        let newest = newest.map(str::to_owned);
+        let file = tokio::task::spawn_blocking(move || {
+            export::copy_journal(&journal, &session, newest.as_deref(), &mut file).map(|()| file)
+        })
+        .await
+        .map_err(|error| ExportError::Unavailable(error.to_string()))??;
+        Ok((
+            file,
+            HostExport {
+                extension: "jsonl",
+                count: ExportCount::Bytes,
+            },
+        ))
     }
 }
 

@@ -13,7 +13,11 @@ use crate::runner::store::harness_content::{kept_row_heap, Row, KEPT_WINDOWS_HEA
 use crate::{
     management::{OpenModel, SharedLedger},
     runner::{
-        host::{Host, HostState, Launch, Launched, SteerHandoff},
+        host::{
+            ExportCount, ExportError, Host, HostExport, HostState, Launch, Launched,
+            SteerHandoff,
+        },
+        export::ExportFile,
         store::harness_content::ContentLocator,
     },
 };
@@ -2203,6 +2207,64 @@ impl Host for Opencode2Host {
             Ok(client) => client.remove(&session.0).await.is_ok(),
             Err(_) => false,
         }
+    }
+
+    /// The server's own export of the session (`/api/experimental/session/:id/export`),
+    /// written byte for byte as the server sent it, so the importer reads exactly what
+    /// OpenCode 2 projects. Its `messages` list is what the answer counts. An export that
+    /// doesn't list `newest` was taken after the history changed under the runner.
+    async fn export(
+        &self,
+        _key: &str,
+        session: &SessionId,
+        _content: Option<&ContentLocator>,
+        newest: Option<&str>,
+        mut file: ExportFile,
+    ) -> Result<(ExportFile, HostExport), ExportError> {
+        #[derive(Deserialize)]
+        struct Export<'a> {
+            #[serde(borrow)]
+            messages: Vec<Listed<'a>>,
+        }
+        #[derive(Deserialize)]
+        struct Listed<'a> {
+            #[serde(borrow, default)]
+            id: Option<std::borrow::Cow<'a, str>>,
+        }
+        let client = self
+            .client()
+            .await
+            .map_err(|error| ExportError::Unavailable(error.to_string()))?;
+        let export = client
+            .session_export(&session.0)
+            .await
+            .map_err(|error| ExportError::Unavailable(error.to_string()))?
+            .ok_or(ExportError::Gone)?;
+        let listed: Export<'_> = serde_json::from_slice(&export).map_err(|error| {
+            ExportError::Unavailable(format!("the server's export is unreadable: {error}"))
+        })?;
+        if let Some(newest) = newest {
+            if !listed
+                .messages
+                .iter()
+                .any(|row| row.id.as_deref() == Some(newest))
+            {
+                return Err(ExportError::Changed);
+            }
+        }
+        let messages = listed.messages.len() as u64;
+        drop(listed);
+        let file = tokio::task::spawn_blocking(move || file.write_all(&export).map(|()| file))
+            .await
+            .map_err(|error| ExportError::Unavailable(error.to_string()))?
+            .map_err(|error| ExportError::Unavailable(error.to_string()))?;
+        Ok((
+            file,
+            HostExport {
+                extension: "json",
+                count: ExportCount::Messages(messages),
+            },
+        ))
     }
 }
 
