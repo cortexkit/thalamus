@@ -1286,6 +1286,23 @@ impl Runner {
             step_items,
         };
         if head.is_some() {
+            // A host that declares its sessions elsewhere does so before the record lands,
+            // so a failed declaration leaves nothing recorded and a retried start redoes it.
+            if let Some(handle) = &session.host {
+                selected_host
+                    .session_recorded(
+                        &session.key,
+                        session_ref,
+                        &handle.id,
+                        &session.owner.principal,
+                        true,
+                    )
+                    .map_err(|error| {
+                        Refusal::transient(&format!(
+                            "the host couldn't declare the session: {error}"
+                        ))
+                    })?;
+            }
             // Host start applies the plan and starts the host; it writes no message and
             // starts no run.
             let now = self.now();

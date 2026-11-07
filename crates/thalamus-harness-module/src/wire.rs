@@ -421,6 +421,7 @@ pub(crate) fn open_runner(
         .map(|config| crate::claude_code::host::ClaudeCodeHost::new(ledger.clone(), config, root));
     if let Some(host) = &claude_code {
         hosts.insert(crate::claude_code::HARNESS.into(), host.clone());
+        host.set_health(health.clone());
     }
     let runner = crate::runner::Runner::with_hosts(
         store.clone(),

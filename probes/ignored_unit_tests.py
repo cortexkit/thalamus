@@ -278,6 +278,9 @@ LOCAL_HOST_BINARY = {
     # The first rig: each of a turn's steps reports its model and usage, from the response
     # Claude Code recorded with the step's answer, in session usage and the run's usage.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_reports_each_steps_model_and_usage",
+    # The first rig: a session's roots.json entry for Astrocyte (active, its exact config
+    # folder, its owner) was written before the stand-in model received any request.
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_declares_its_session_to_astrocyte_before_its_first_request",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",

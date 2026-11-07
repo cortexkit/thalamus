@@ -407,6 +407,20 @@ pub trait Host: Send + Sync {
         key: &str,
         session: &SessionId,
     ) -> Result<(HostState, Option<Usage>), ReadError>;
+    /// The runner is about to record the session it launched as `key`, owned by `owner`
+    /// (a head when `head`). A host that declares its sessions to another module (Claude
+    /// Code's billing roots) does so here; an error refuses the start. Other hosts keep
+    /// nothing.
+    fn session_recorded(
+        &self,
+        _key: &str,
+        _session_ref: &str,
+        _session: &SessionId,
+        _owner: &subc_protocol::Principal,
+        _head: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     /// Erase the session's private host history. True when it is gone.
     async fn delete(&self, key: &str, session: &SessionId) -> bool;
     /// Stop the private process and remove its inventory, retaining native history.
