@@ -452,6 +452,8 @@ impl Endpoint {
                 &digest,
                 Some((&system, &tools)),
                 value["at_ms"].as_u64(),
+                // The extension confirms an install at the run's start, before any request.
+                None,
             )
             .await
         {

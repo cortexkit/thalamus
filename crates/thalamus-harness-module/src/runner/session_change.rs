@@ -160,9 +160,10 @@ pub(crate) struct PendingPlan {
     /// The compaction item the change adds to a session that has none. It takes effect
     /// with the rest of the change, and the session's next model step calls Setup to
     /// that provider for the history it already has (compaction contract S1). Absent
-    /// when the session keeps the item it has, or has none and gains none.
+    /// when the session keeps the item it has, or has none and gains none. Boxed, as the
+    /// session's record holds a pending change inline and is held in many deep futures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compaction_added: Option<crate::neutral::session::Item>,
+    pub compaction_added: Option<Box<crate::neutral::session::Item>>,
     /// The new plan's tool definitions, kept only for a host that installs them itself
     /// (`Host::reinstalls_in_place`): it is handed them at its next run's start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -560,7 +561,8 @@ impl Runner {
             compaction_added: spec
                 .compaction
                 .clone()
-                .filter(|_| compaction == CompactionChange::Added),
+                .filter(|_| compaction == CompactionChange::Added)
+                .map(Box::new),
             tool_definitions: self
                 .host_for(&session)
                 .is_ok_and(|host| host.reinstalls_in_place())
@@ -921,7 +923,7 @@ impl Runner {
         // by that provider, which first gets Setup for the history already there.
         let cleaned_before = session.cleans_replies();
         if session.compaction.is_none() {
-            session.compaction = pending.compaction_added.clone();
+            session.compaction = pending.compaction_added.as_deref().cloned();
         }
         // Requests now render tag numbers, so replies are served cleaned of the tags the
         // model echoes. Replies stored before were sealed over their uncleaned form: the

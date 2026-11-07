@@ -224,7 +224,7 @@ impl Endpoint {
             .filter(|_| surface["install"] == true);
         match self
             .runner
-            .compaction_step_offered(
+            .compaction_step(
                 reference,
                 &digest,
                 Some((&system, &tools)),

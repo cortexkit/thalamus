@@ -1057,24 +1057,13 @@ impl Runner {
     ///
     /// `rendered_at_ms` is when the host renders the request, by the host's own clock:
     /// its reply is stamped later, so the reply is attributed to this request's view.
+    ///
+    /// `offered` names the pending plan change a run's first request is offered for
+    /// install, on a host that confirms the install only after it has rendered that
+    /// request (OpenCode 2's plugin). The change is in effect for the whole run, so a
+    /// compaction item it adds already manages this request, and Setup goes to that
+    /// provider now rather than one request into the run. `None` everywhere else.
     pub(crate) async fn compaction_step(
-        &self,
-        session_ref: &str,
-        surface: &str,
-        surface_text: Option<(&str, &str)>,
-        rendered_at_ms: Option<u64>,
-    ) -> Result<Option<StepPlan>, Refusal> {
-        self.compaction_step_offered(session_ref, surface, surface_text, rendered_at_ms, None)
-            .await
-    }
-
-    /// [`Self::compaction_step`] for a run's first model request when it is offered the
-    /// pending plan change of generation `offered` for install, on a host that confirms
-    /// the install only after it has rendered that request (OpenCode 2's plugin): the
-    /// change is in effect for the whole run, so a compaction item it adds already
-    /// manages this request, and Setup goes to that provider now rather than one request
-    /// into the run.
-    pub(crate) async fn compaction_step_offered(
         &self,
         session_ref: &str,
         surface: &str,
@@ -1094,7 +1083,7 @@ impl Runner {
                 .pending
                 .as_ref()
                 .filter(|pending| Some(pending.generation) == offered)
-                .and_then(|pending| pending.compaction_added.clone());
+                .and_then(|pending| pending.compaction_added.as_deref().cloned());
         }
         let facts = {
             let _span = span("facts");
@@ -1838,7 +1827,7 @@ mod setup_notice_tests {
             let (runner, key) = (runner.clone(), key.clone());
             async move {
                 runner
-                    .compaction_step(&key, "surface", Some(("system", "[]")), Some(10_000))
+                    .compaction_step(&key, "surface", Some(("system", "[]")), Some(10_000), None)
                     .await
                     .map(|plan| plan.is_some())
             }

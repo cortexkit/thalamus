@@ -196,7 +196,7 @@ impl Listed {
     /// One model step, rendered at `at_ms`, with the same system text and tools each time.
     async fn step(&self, at_ms: u64) -> crate::neutral::session::StepPlan {
         self.runner
-            .compaction_step(&self.key, "surface", Some(("system", "[]")), Some(at_ms))
+            .compaction_step(&self.key, "surface", Some(("system", "[]")), Some(at_ms), None)
             .await
             .unwrap()
             .expect("the session's plan names a compaction provider")

@@ -143,6 +143,7 @@ async fn an_added_compaction_item_is_accepted_and_applies_at_the_next_run_bounda
             "surface",
             Some(("system", "[]")),
             Some(f.clock.load(Ordering::SeqCst)),
+            None,
         )
         .await
         .unwrap_or_else(|refusal| panic!("the step was refused: {refusal:?}"))
@@ -207,7 +208,7 @@ async fn a_request_offered_an_added_item_for_install_renders_under_it() {
     let at = f.clock.load(Ordering::SeqCst);
     let step = |offered: Option<u64>| {
         f.runner
-            .compaction_step_offered(&reference, "surface", Some(("system", "[]")), Some(at), offered)
+            .compaction_step(&reference, "surface", Some(("system", "[]")), Some(at), offered)
     };
     // A request offered no change, or another generation, renders as the plan in effect
     // does: without a provider.

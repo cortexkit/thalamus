@@ -303,7 +303,7 @@ impl Rig {
             crate::runner::store::transcript::digest(&json!({"system": system, "tools": tools}));
         let rendered_at = self.records.then_some(self.at_ms);
         self.runner
-            .compaction_step(&self.key, &surface, Some((system, tools)), rendered_at)
+            .compaction_step(&self.key, &surface, Some((system, tools)), rendered_at, None)
             .await
             .unwrap()
             .expect("the session's plan names a compaction provider")
