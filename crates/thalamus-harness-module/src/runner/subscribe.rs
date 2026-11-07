@@ -2063,6 +2063,126 @@ mod display_state_tests {
             "properties":{"part":{"messageID":"m","id":"p","type":"text","text":text}}})
     }
 
+    /// OpenCode 2 stores a reply only once its calls return, so its driver sends a call's
+    /// start while the call runs. That start carries the call's name, arguments, key and
+    /// run time, and the call starts and finishes once however its reply's storing and its
+    /// run's end fall: storing the reply doesn't start it again, and a run that ended
+    /// first (stopped, or cut off by a restart) already finished it.
+    #[tokio::test]
+    async fn an_opencode2_call_started_while_it_ran_starts_and_finishes_once() {
+        for run_ends_first in [false, true] {
+            let f = super::super::stand_in::fixture();
+            let owner = super::super::stand_in::owner();
+            f.call(
+                &owner,
+                "session.send",
+                json!({"prompt":"hello","send_id":"live",
+                "model":{"provider":"anthropic","model":"claude-opus-5"}}),
+            )
+            .await
+            .unwrap();
+            let reference = owner.session_ref().unwrap();
+            // The prompt lands and its run starts.
+            f.observe(&reference).await;
+            let mut follow = f
+                .runner
+                .subscribe(&owner, &json!({"from": "live"}))
+                .await
+                .unwrap();
+            let control = |event: Value| json!({"kind":"control","role":"assistant","event":event});
+            // What the driver sends as the reply starts and as OpenCode runs its call.
+            let batch = vec![
+                control(json!({"type":"message_started","mid":"m_reply","unless_stored":true})),
+                control(
+                    json!({"type":"tool_started","mid":"m_reply","tool_call_id":"call_1",
+                    "name":"read","arguments":{"filePath":"/x"},"started_at":1234,
+                    "unless_stored":true}),
+                ),
+            ];
+            f.runner
+                .events(
+                    &reference,
+                    crate::bridge::shim_v4::EventBatch { batch, gap: false },
+                )
+                .await
+                .unwrap();
+            let mut events: Vec<Value> = f
+                .runner
+                .poll(&mut follow)
+                .unwrap()
+                .into_iter()
+                .map(|frame| frame["event"].clone())
+                .collect();
+            let started = events
+                .iter()
+                .find(|event| event["type"] == "tool_started")
+                .unwrap_or_else(|| panic!("the call didn't start while it ran: {events:?}"));
+            assert_eq!(started["name"], "read", "{started}");
+            assert_eq!(started["arguments"], r#"{"filePath":"/x"}"#, "{started}");
+            assert_eq!(started["call_key"], "m_reply/call_1", "{started}");
+            assert_eq!(started["started_at"], 1234, "{started}");
+            if run_ends_first {
+                let run = f
+                    .runner
+                    .store
+                    .snapshot(&reference, |tx| tx.live_runs::<RunRecord>())
+                    .unwrap()
+                    .into_iter()
+                    .rev()
+                    .find(|run| run.state == "active")
+                    .expect("the send's run is active")
+                    .run_id;
+                f.runner
+                    .store
+                    .write(&reference, |tx| {
+                        record_run_end(tx, &[json!({"run_id": run, "state": "cancelled"})])
+                    })
+                    .unwrap();
+            }
+            f.host.push(json!({"id":"m_reply","type":"assistant",
+                "time":{"created":1230,"completed":1240},"finish":"stop","content":[
+                    {"type":"tool","id":"call_1","name":"read",
+                        "time":{"created":1231,"ran":1234,"completed":1239},
+                        "state":{"status":"completed","input":{"filePath":"/x"},
+                            "content":[{"type":"text","text":"ok"}]}},
+                    {"type":"text","text":"done"}]}));
+            f.observe(&reference).await;
+            events.extend(
+                f.runner
+                    .poll(&mut follow)
+                    .unwrap()
+                    .into_iter()
+                    .map(|frame| frame["event"].clone()),
+            );
+            let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+            let count = |kind: &str| {
+                events
+                    .iter()
+                    .filter(|e| {
+                        e["type"] == kind
+                            && e["mid"] == "m_reply"
+                            && (e["tool_call_id"] == "call_1" || kind.starts_with("message"))
+                    })
+                    .count()
+            };
+            assert_eq!(count("message_finished"), 1, "not stored: {kinds:?}");
+            assert_eq!(count("message_started"), 1, "{kinds:?}");
+            assert_eq!(count("tool_started"), 1, "{kinds:?}");
+            assert_eq!(count("tool_finished"), 1, "{kinds:?}");
+            let finished = events
+                .iter()
+                .find(|event| event["type"] == "tool_finished")
+                .unwrap();
+            if run_ends_first {
+                assert_eq!(finished["outcome"], "cancelled", "{finished}");
+            } else {
+                assert_eq!(finished["outcome"], "ok", "{finished}");
+                assert_eq!(finished["finished_at"], 1239, "{finished}");
+            }
+            assert_eq!(finished["call_key"], "m_reply/call_1", "{finished}");
+        }
+    }
+
     /// A source change resets the live display only when the old source left something
     /// live: with nothing live, there is nothing for a reader to drop.
     #[test]
