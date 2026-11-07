@@ -17,6 +17,7 @@ use cortexkit_role_compaction::setup::ModelRef;
 
 use super::*;
 
+use crate::neutral::session::fill::StepFills;
 use crate::neutral::session::mapped::PartSizes;
 use crate::neutral::session::timing::span;
 use crate::neutral::session::{Facts, StepPlan, SurfaceCounts};
@@ -148,6 +149,7 @@ impl Runner {
             context_window,
             output_reserve,
             surface: None,
+            fills: Default::default(),
         }))
     }
 
@@ -178,14 +180,16 @@ impl Runner {
     }
 
     /// [`Self::compaction_entries`], with the size of each entry's parts when the
-    /// entries come from the session's kept window ([`mapped::PartSizes`]).
+    /// entries come from the session's kept window ([`mapped::PartSizes`]), and the fill
+    /// of the steps among them whose usage isn't how full the window was ([`step_fills`]).
     async fn compaction_entries_sized(
         &self,
         session_ref: &str,
         session: &SessionRecord,
-    ) -> Result<(Vec<Entry>, Option<WindowBase>, Option<PartSizes>), Refusal> {
+    ) -> Result<(Vec<Entry>, Option<WindowBase>, Option<PartSizes>, StepFills), Refusal> {
         let read = Box::pin(self.compaction_read(session_ref, session, Read::Window(None))).await?;
-        Ok((read.entries, read.window, read.sizes))
+        let fills = step_fills(&session.harness, &read.rows);
+        Ok((read.entries, read.window, read.sizes, fills))
     }
 
     /// The host's stored messages of the session, oldest first, its numbered entries,
@@ -822,6 +826,7 @@ impl Runner {
         };
         let route = self.compaction_route(&session, &facts)?;
         let (rows, entries, window) = self.compaction_transcript(session_ref, &session).await?;
+        facts.fills = step_fills(&session.harness, &rows);
         // The notice reports what the session's newest request was handed besides its
         // messages.
         facts.surface = self.compaction().and_then(|compaction| {
@@ -1065,7 +1070,7 @@ impl Runner {
             let _span = span("facts");
             self.compaction_facts(&session).await?
         };
-        let Some(facts) = facts else {
+        let Some(mut facts) = facts else {
             return Ok(None);
         };
         let refuse = |runner: &Runner, refusal: Refusal| {
@@ -1091,11 +1096,12 @@ impl Runner {
         compaction.sessions.step_begins(session_ref);
         // The entries' part sizes, kept with them, let the estimate count only the parts of
         // messages mapped since the last request.
-        let (mut entries, window, sizes) =
+        let (mut entries, window, sizes, fills) =
             match self.compaction_entries_sized(session_ref, &session).await {
                 Ok(read) => read,
                 Err(refusal) => return Err(refuse(self, refusal)),
             };
+        facts.fills = fills;
         let now = self.now();
         let last = compaction
             .last_requests
@@ -1136,12 +1142,17 @@ impl Runner {
         if window.is_some()
             && matches!(&step, Err(error) if error == crate::neutral::session::STALE_WINDOW)
         {
-            (entries, _) = match self
-                .compaction_entries_as(session_ref, &session, Read::Whole)
+            let (rows, whole, _) = match self
+                .compaction_transcript_as(session_ref, &session, Read::Whole)
                 .await
             {
                 Ok(read) => read,
                 Err(refusal) => return Err(refuse(self, refusal)),
+            };
+            entries = whole;
+            let facts = Facts {
+                fills: step_fills(&session.harness, &rows),
+                ..facts.clone()
             };
             step = compaction
                 .sessions
@@ -1531,6 +1542,17 @@ fn transcript_unreadable(unreadable: crate::neutral::Unreadable) -> Refusal {
     )
 }
 
+/// The fill of each step among `rows`, a session's host rows on `harness`, whose usage
+/// isn't how full the window was ([`crate::neutral::session::fill`]): read by that
+/// host's mapping. Pi keeps no step whose usage sums more than one run, so each of its
+/// steps reads its usage.
+fn step_fills(harness: &str, rows: &[Row]) -> StepFills {
+    match harness {
+        crate::opencode2::HARNESS => crate::neutral::opencode2::fills(rows),
+        _ => StepFills::default(),
+    }
+}
+
 /// The notice origin of each delivered message, from `(message id, sender, template)`
 /// of the sends that delivered them: every send but the session owner's own plain
 /// prompts, which are the session's turns.
@@ -1613,7 +1635,7 @@ mod cost_tests;
 #[cfg(test)]
 mod reuse_tests;
 #[cfg(test)]
-mod rig;
+pub(super) mod rig;
 #[cfg(test)]
 mod undo_tests;
 

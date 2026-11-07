@@ -19,7 +19,7 @@ const LIMITS: (u64, u64) = (1_000_000, 32_000);
 
 /// The harness whose rows a [`Rig`]'s host lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Shape {
+pub(in crate::runner) enum Shape {
     Opencode2,
     Pi,
 }
@@ -109,13 +109,13 @@ impl Shape {
 }
 
 /// Row `n`'s message id.
-pub(super) fn mid(n: usize) -> String {
+pub(in crate::runner) fn mid(n: usize) -> String {
     format!("msg_{n:08}")
 }
 
 /// A Pi journal row: row `n`, following row `n - 1`, written at `at` milliseconds past
 /// the journal's first second.
-fn pi_row(n: usize, at: u64, message: Value) -> Value {
+pub(in crate::runner) fn pi_row(n: usize, at: u64, message: Value) -> Value {
     let (seconds, millis) = (at / 1_000, at % 1_000);
     let (hours, minutes, seconds) = (seconds / 3_600 % 24, seconds / 60 % 60, seconds % 60);
     json!({"type": "message", "id": mid(n),
@@ -143,7 +143,7 @@ pub(super) fn prose(seed: usize, bytes: usize) -> String {
 
 /// System text and tool definitions, at sizes like those a production session's
 /// requests carry.
-pub(super) fn surface() -> (String, String) {
+pub(in crate::runner) fn surface() -> (String, String) {
     let system = prose(7, 24_000);
     let tools: Vec<Value> = (0..40)
         .map(|n| {
@@ -157,7 +157,7 @@ pub(super) fn surface() -> (String, String) {
 }
 
 /// A session under the scripted compaction provider, on a [`WindowHost`].
-pub(super) struct Rig {
+pub(in crate::runner) struct Rig {
     pub shape: Shape,
     pub runner: Arc<Runner>,
     pub host: Arc<WindowHost>,
@@ -172,6 +172,8 @@ pub(super) struct Rig {
     /// its host says when the request was rendered. Off, a step renders as a build that
     /// recorded no numbers did.
     pub records: bool,
+    /// The scripted provider. It keeps no calls until a test turns `unrecorded` off.
+    pub mc: Arc<Mc>,
     /// Keeps the store's folder for the rig's life.
     _fixture: Fixture,
 }
@@ -246,6 +248,7 @@ impl Rig {
             version: 0,
             at_ms: 10_000_000,
             records: true,
+            mc,
             _fixture: f,
         }
     }
@@ -348,6 +351,7 @@ impl Rig {
             &mc,
             Some(folder),
         );
+        self.mc = mc;
     }
 
     /// Add a prompt to the host's transcript, written after the latest request.
@@ -363,6 +367,11 @@ impl Rig {
         let n = self.next();
         let rows = self.shape.step(n, self.at_ms + 1);
         self.host.rows.lock().unwrap().extend(rows);
+    }
+
+    /// Add `row` to the host's transcript.
+    pub fn push(&self, row: Value) {
+        self.host.rows.lock().unwrap().push(row);
     }
 
     /// The number the next row gets.
@@ -542,7 +551,7 @@ impl Rig {
 /// A host that renders compaction and lists the session's rows, oldest first, counting
 /// what each read takes from it.
 #[derive(Default)]
-pub(super) struct WindowHost {
+pub(in crate::runner) struct WindowHost {
     pub rows: Mutex<Vec<Value>>,
     /// The rows the last read handed out. A row unchanged since is handed out again as
     /// the same shared row, as a host that keeps its rows does (the OpenCode 2 host's

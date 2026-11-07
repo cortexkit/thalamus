@@ -35,11 +35,25 @@ use cortexkit_role_compaction::part::{
 use cortexkit_role_compaction::read::{Entry, Role, StepUsage};
 use serde_json::Value;
 
+use super::session::fill::{answering_prompt, Fill, StepFills};
 use super::session::mapped::{tool_parts, InputsRef};
 use super::{Known, Unreadable};
 
 /// The text OpenCode sends for a `location-switched` row, after the new directory.
 const LOCATION_PREFIX: &str = "The working directory has been changed to ";
+
+/// How a reasoning item's `native.signature` starts on a step whose usage sums more than
+/// one run of its request (a server-side fallback reran it on another model): the item is
+/// one the provider's plugin adds, hidden from the model, and after this prefix the
+/// signature holds those runs' own counts as JSON, `{"iterations": [...]}`
+/// ([`answering_prompt`]). Every step answered from such a rerun carries one, the first
+/// and every later one still sent to the fallback model.
+const SUMMED_USAGE_SIGNATURE: &str = "cortexkit-server-fallback-usage-v1:";
+
+/// How the signature starts on the hidden reasoning item that marks the step where a
+/// request was first rerun on another model. Its usage is summed too, but this item
+/// carries no counts, and later steps still sent to that model carry no such item.
+const FALLBACK_STARTED_SIGNATURE: &str = "cortexkit-server-fallback-v1:";
 
 /// Map `rows`, a session's rows in `seq` order, to entries. The first entry takes ordinal
 /// `first_ordinal`. Parts carry no numbers yet: numbering needs the latest marker's cut
@@ -369,7 +383,9 @@ fn attachments(content: &[Value]) -> Vec<Attachment> {
 }
 
 /// The counts OpenCode stored for an assistant step. It stores 0 for a count the provider
-/// didn't report, so a 0 is left out as unknown (contract W3.7).
+/// didn't report, so a 0 is left out as unknown (contract W3.7). These are the billed
+/// counts: a step answered from a rerun on another model reports both runs summed
+/// ([`fill`] says how full the window was).
 fn usage(tokens: &Value) -> Option<StepUsage> {
     let read = |value: &Value| value.as_u64().unwrap_or(0);
     let known = |n: u64| Some(n).filter(|&n| n > 0);
@@ -390,6 +406,50 @@ fn usage(tokens: &Value) -> Option<StepUsage> {
 
 fn array(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// How full the window was at assistant row `row`'s step, where its usage doesn't say
+/// ([`Fill`]). A step with a summed-usage item ([`SUMMED_USAGE_SIGNATURE`]) is the
+/// answering run's prompt size, or unmeasured when that item's counts don't parse or
+/// name no answering run; one with only the item marking the rerun's start
+/// ([`FALLBACK_STARTED_SIGNATURE`]) is unmeasured; any other reads its usage. OpenCode
+/// keeps a reasoning item's provider data, the signature among it, in `native`.
+pub fn fill(row: &Value) -> Fill {
+    let mut fill = Fill::Usage;
+    for item in array(&row["content"]) {
+        if item["type"] != "reasoning" {
+            continue;
+        }
+        let Some(signature) = item["native"]["signature"].as_str() else {
+            continue;
+        };
+        if let Some(counts) = signature.strip_prefix(SUMMED_USAGE_SIGNATURE) {
+            return serde_json::from_str::<Value>(counts)
+                .ok()
+                .and_then(|counts| answering_prompt(&counts["iterations"]))
+                .map_or(Fill::Unmeasured, Fill::Answered);
+        }
+        if signature.starts_with(FALLBACK_STARTED_SIGNATURE) {
+            fill = Fill::Unmeasured;
+        }
+    }
+    fill
+}
+
+/// The fill of each assistant step among `rows` whose usage isn't how full the window was
+/// ([`fill`]).
+pub fn fills<R: std::borrow::Borrow<Value>>(rows: &[R]) -> StepFills {
+    let mut fills = StepFills::default();
+    for row in rows {
+        let row = row.borrow();
+        if row["type"] != "assistant" {
+            continue;
+        }
+        if let Some(mid) = row["id"].as_str() {
+            fills.insert(mid, fill(row));
+        }
+    }
+    fills
 }
 
 #[cfg(test)]

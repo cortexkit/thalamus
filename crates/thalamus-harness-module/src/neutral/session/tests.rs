@@ -81,6 +81,7 @@ fn facts() -> Facts {
         context_window: 200_000,
         output_reserve: 32_000,
         surface: None,
+        fills: Default::default(),
     }
 }
 
@@ -937,24 +938,25 @@ fn a_request_is_sized_from_the_providers_measure_plus_the_change_since() {
         request(40, Some(2_200)),
         request(60, Some(1)),
     ];
+    let fills = super::StepFills::default();
     assert_eq!(
-        super::measured_estimate(&entries, &kept, 2_500),
+        super::measured_estimate(&entries, &fills, &kept, 2_500),
         1_300,
         "it grew by 300"
     );
     assert_eq!(
-        super::measured_estimate(&entries, &kept, 2_000),
+        super::measured_estimate(&entries, &fills, &kept, 2_000),
         800,
         "a view dropped 200"
     );
     assert_eq!(
-        super::measured_estimate(&entries, &[request(40, None)], 2_500),
+        super::measured_estimate(&entries, &fills, &[request(40, None)], 2_500),
         2_500,
         "no estimate was kept for the request that wrote the reply"
     );
     entries[reply].usage = None;
     assert_eq!(
-        super::measured_estimate(&entries, &kept, 2_500),
+        super::measured_estimate(&entries, &fills, &kept, 2_500),
         2_500,
         "nothing measured"
     );

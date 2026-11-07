@@ -44,8 +44,10 @@ const MARKER_RETRY_MS: u64 = 10 * 60_000;
 
 use super::views::{checkpoint_through, cut_through, Fit, InstallRefusal, Moved, WindowBase};
 
+pub mod fill;
 pub mod mapped;
 pub mod timing;
+use fill::StepFills;
 use timing::span;
 
 /// The plan's compaction item, frozen with the session: the provider module, the
@@ -87,6 +89,10 @@ pub struct Facts {
     /// host for the session's newest request, sent on notices only. The host renders
     /// them into the provider's request, so they are estimates.
     pub surface: Option<SurfaceCounts>,
+    /// The fill of each step whose usage isn't how full the window was, read from the
+    /// host rows the session's entries were mapped from ([`fill`]). Empty, every step's
+    /// usage is its fill reading.
+    pub fills: StepFills,
 }
 
 /// The token counts of a request's system text and tool definitions.
@@ -116,9 +122,10 @@ impl Facts {
     }
 
     /// The session's conditions for a notice or ride over `entries`, its numbered
-    /// entries. `last_prompt_tokens` is the prompt size of the newest request whose
-    /// provider reported one: the reported prompt of the newest assistant entry that
-    /// carries it. It is how the provider measures how full the window is.
+    /// entries. `last_prompt_tokens` is the prompt size of the newest request with a
+    /// measured one: the fill reading of the newest assistant entry that has one
+    /// ([`StepFills::reading`]), not its billed usage, which can sum more than one run of
+    /// its request. It is how the provider measures how full the window is.
     ///
     /// A session moved here (`moved`) counts only replies after its move: a reply from
     /// before it measured a request another host sent, over history the provider's
@@ -133,11 +140,7 @@ impl Facts {
         let own = moved
             .and_then(|moved| entries.iter().position(|entry| entry.mid == moved.through))
             .map_or(entries, |at| &entries[at + 1..]);
-        match own
-            .iter()
-            .rev()
-            .find_map(|entry| entry.usage.as_ref()?.prompt_tokens)
-        {
+        match own.iter().rev().find_map(|entry| self.fills.reading(entry)) {
             Some(tokens) => conditions.with_last_prompt_tokens(tokens),
             None => conditions,
         }
@@ -859,7 +862,7 @@ impl Compaction {
             Err(_) => super::plan::rendered_tokens_sized(entries, None, window, sizes),
         });
         let mut before = before.clone();
-        before.request_tokens = measured_estimate(entries, &requests, estimate);
+        before.request_tokens = measured_estimate(entries, &facts.fills, &requests, estimate);
         drop(estimating);
         let ride = super::rides::ride(&before);
         let ridden = match &ride {
@@ -1217,14 +1220,19 @@ pub const STALE_WINDOW: &str = "the window no longer starts at the applied view'
 /// The size of the request a step is about to send, in tokens, anchored on what the
 /// provider measured. `estimate` is the runner's own estimate of it (bytes over four,
 /// which can be far off for a given model's tokenizer and for what its host leaves out
-/// of a request). When the newest reply in `entries` reports its request's prompt size
-/// and that request's own estimate is kept in `requests`, the answer is that measured
-/// size plus how much the runner's estimate grew since: the error common to both
-/// estimates cancels, and parts a view dropped since count as shrinking. Otherwise the
-/// estimate itself.
-fn measured_estimate(entries: &[Entry], requests: &[Rendered], estimate: u64) -> u64 {
+/// of a request). When the newest reply in `entries` with a fill reading in `fills` (its
+/// request's measured prompt size, [`StepFills::reading`]) has that request's own
+/// estimate kept in `requests`, the answer is that measured size plus how much the
+/// runner's estimate grew since: the error common to both estimates cancels, and parts a
+/// view dropped since count as shrinking. Otherwise the estimate itself.
+fn measured_estimate(
+    entries: &[Entry],
+    fills: &StepFills,
+    requests: &[Rendered],
+    estimate: u64,
+) -> u64 {
     let measured = entries.iter().rev().find_map(|entry| {
-        let prompt = entry.usage.as_ref()?.prompt_tokens?;
+        let prompt = fills.reading(entry)?;
         let then = requests
             .iter()
             .rev()
