@@ -1136,7 +1136,23 @@ async fn read_as_the_whole_transcript(
 ) -> Value {
     use std::sync::atomic::Ordering;
     let reference = provider.session_ref().unwrap();
-    let reads = rig.runner.transcript_reads.load(Ordering::Relaxed);
+    // The counter is the runner's, not this call's: a turn that just ended still sends
+    // its compaction notice in the background, and that notice reads the transcript too.
+    // Wait until no read has started for a second, so the count below is this call's.
+    let mut reads = rig.runner.transcript_reads.load(Ordering::Relaxed);
+    let settled_by = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let now = rig.runner.transcript_reads.load(Ordering::Relaxed);
+        if now == reads {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < settled_by,
+            "{label}: the session's background transcript reads never stopped"
+        );
+        reads = now;
+    }
     let answer = rig.call(provider, "session.entries", params.clone()).await;
     assert_eq!(
         rig.runner.transcript_reads.load(Ordering::Relaxed) - reads,
