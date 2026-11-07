@@ -223,8 +223,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_image_stored_without_a_media_record_gets_one",
     # The same server: a fork's request in an empty child session of a head is the head's
     # last request byte for byte with the fork's messages after it (on the Anthropic route
-    # one prompt-cache breakpoint moves to the fork's newest message), with the head's
-    # affinity headers; the head never sees it, and an undo makes its base unavailable. A
+    # one prompt-cache breakpoint moves to the fork's newest message), sent with the
+    # head's prompt-cache identity headers (x-session-affinity and the session-id headers
+    # OpenCode derives from the parent session), so it reaches the head's cache; the head
+    # never sees it, and an undo makes its base unavailable. A
     # fork's tool call is refused and ends it, and a model failure answers model_error.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_openai_route",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_anthropic_route",

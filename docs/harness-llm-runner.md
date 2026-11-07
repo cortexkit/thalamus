@@ -218,9 +218,9 @@ part of it costs only a cache read.
   id>` form, that may prepare forks on the session; the owner is admitted only when
   listed, and an absent or empty list admits nobody. Its shape is checked at admission
   and refresh (`invalid_params {field: "plan.fork_callers"}`). A refresh that drops a
-  principal revokes every fork it prepared, permanently; Pi and every other runner keep
-  the member as it is. A fork is bound to its principal: anyone else's ask or end is
-  `unknown_fork`.
+  principal revokes every fork it prepared, permanently. Pi, which serves no forks,
+  keeps `fork_callers` in the frozen plan verbatim and never interprets it. A fork is
+  bound to its principal: anyone else's ask or end is `unknown_fork`.
 - **The base.** The plugin records a SHA-256 over every head request it hands OpenCode
   (its system text, messages, tools, model and options, each object's keys in their own
   order) and reports it after the request goes out; the module keeps the newest per head,
