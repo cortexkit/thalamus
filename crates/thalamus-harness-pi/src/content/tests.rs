@@ -416,7 +416,9 @@ fn a_window_read_costs_its_window_however_far_back_point_reads_walked() {
 /// with the window a model request reads starting 700 entries before the leaf: each
 /// read's time and the bytes it read from the file. The journal also holds one abandoned
 /// branch entry inside the window, as a person's `/tree` leaves behind. Prints a table and
-/// asserts only what each read answers. Run in release mode with `--nocapture`;
+/// asserts only what each read answers. Each file is read through once before it is
+/// measured, as Pi's own journal is in the page cache, so the times are the reader's
+/// work rather than the disk's. Run in release mode with `--nocapture`;
 /// `THALAMUS_COST_SIZES` (comma-separated) measures only those sizes.
 #[test]
 #[ignore = "a measurement: run in release mode with --nocapture"]
@@ -448,12 +450,14 @@ fn journal_read_cost_at_1k_and_150k_entries() {
             lines.push(message(&id(n), parent.as_deref(), &body));
         }
         write(&base, &lines);
+        drop(std::fs::read(&base).unwrap());
         drop(lines);
         let file_bytes = std::fs::metadata(&base).unwrap().len();
         let after = id(size - WINDOW - 1);
         let copy = |name: &str| {
             let path = dir.path().join(name);
             std::fs::copy(&base, &path).unwrap();
+            drop(std::fs::read(&path).unwrap());
             path
         };
         let mut rows: Vec<(&str, Duration, u64, String)> = Vec::new();
