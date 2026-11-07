@@ -69,8 +69,8 @@ fn each_kind_renders_exactly_what_afts_plugin_showed() {
 }
 
 /// One batch makes one notice per kind, in AFT's order, each listing its kind's pushes
-/// in the order they came under a key built from their sorted identities. A finished
-/// command and a watched line may start a run; a command still running may not.
+/// in the order they came under a key built from their sorted identities. Only a finished
+/// command may start a run; a command still running and a watched line may not.
 #[test]
 fn a_batch_makes_one_notice_per_kind() {
     let samples: Value = serde_json::from_str(SAMPLES).unwrap();
@@ -101,7 +101,7 @@ fn a_batch_makes_one_notice_per_kind() {
             ProviderNotice {
                 send_id: "bash_pattern_match:bgb-12/w2@7".into(),
                 text: Kind::PatternMatch.render(&[&samples["pattern_match"][1]]),
-                wakes: true,
+                wakes: false,
                 keys: vec!["bash_pattern_match:bgb-12/w2@7".into()],
             },
         ]

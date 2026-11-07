@@ -78,10 +78,10 @@ fn rows(f: &Fixture) -> Vec<String> {
         .session(|s| s.rows.iter().map(Value::to_string).collect())
 }
 
-/// A finished command or a watched line wakes an idle session: its notice starts a run
-/// with the notice's text, word for word, as its user message, and is kept as `aft`'s
-/// send with the `notice` mark, served beside the message. The same notice sent again is
-/// the same send.
+/// A waking notice (a finished command) wakes an idle session: it starts a run with the
+/// notice's text, word for word, as its user message, and is kept as `aft`'s send with
+/// the `notice` mark, served beside the message. The same notice sent again is the same
+/// send. The runner wakes for any notice marked waking, whatever its kind.
 #[tokio::test]
 async fn a_waking_notice_starts_a_run_on_an_idle_session_as_the_providers_notice() {
     for (send_id, text) in [

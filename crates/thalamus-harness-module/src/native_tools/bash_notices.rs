@@ -20,9 +20,11 @@ pub struct ProviderNotice {
     /// again name the same send and the runner keeps one.
     pub send_id: String,
     pub text: String,
-    /// Whether the notice may start a run on an idle session. A finished command or a
-    /// watched line does; a command still running is only status, which waits for the
-    /// session's next run, as AFT's plugin never woke a session for it.
+    /// Whether the notice may start a run on an idle session. Only a finished command
+    /// does: AFT's `session-notices/v1` promises that only completions start a run. A
+    /// command still running and a watched line are information, which rides the next
+    /// tool result or steers into a running turn, and otherwise waits for the session's
+    /// next run.
     pub wakes: bool,
     /// What the notice reports, one key per push, which the lane remembers once the
     /// notice was sent so a push sent again later reports nothing twice.
@@ -136,7 +138,7 @@ pub(crate) fn notices(
         notices.push(ProviderNotice {
             send_id: format!("{}:{}", kind.name(), sorted.join(",")),
             text: kind.render(&reported),
-            wakes: kind != Kind::LongRunning,
+            wakes: kind == Kind::Completed,
             keys,
         });
     }
