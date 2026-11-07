@@ -124,12 +124,12 @@ fn unwritten_history(
     (version, incarnation): (u64, String),
 ) -> Result<String, Refusal> {
     match mode {
-        HistoryMode::Newest => Ok(serde_json::to_string(&HistoryPage::new(
-            version,
-            incarnation,
-            Vec::new(),
-        ))
-        .expect("page is JSON")),
+        HistoryMode::Newest => {
+            Ok(
+                serde_json::to_string(&HistoryPage::new(version, incarnation, Vec::new()))
+                    .expect("page is JSON"),
+            )
+        }
         HistoryMode::Cursor(text) => {
             HistoryCursor::decode(text)?;
             Err(expired_cursor())
@@ -190,7 +190,7 @@ impl Runner {
         Err(history_changing())
     }
 
-        async fn history_attempt(
+    async fn history_attempt(
         &self,
         reference: &str,
         request: &HistoryRequest,
@@ -346,13 +346,8 @@ impl Runner {
             serde_json::to_string(&display)
                 .map_err(|_| Refusal::transient("display page unavailable"))
         };
-        let new_page = || {
-            HistoryPage::new(
-                session.history_version,
-                session.incarnation(),
-                Vec::new(),
-            )
-        };
+        let new_page =
+            || HistoryPage::new(session.history_version, session.incarnation(), Vec::new());
         let no_rows = std::collections::HashMap::new();
         // A page's bytes are its envelope's (the page with no entries, `[]` included),
         // each entry's own, and a comma between each two: serde writes an entry in a list
@@ -561,7 +556,7 @@ impl Runner {
             }))
     }
 
-        /// The entries of `bounds` a page can hold, oldest first, each read, projected and
+    /// The entries of `bounds` a page can hold, oldest first, each read, projected and
     /// measured once. They are read from the page's bound outwards a run at a time, until
     /// what was read fills `bounds.budget`: the entries past that can't share the page.
     /// A run takes the entries whose stored sizes fit what is left of the budget, at
@@ -1034,7 +1029,11 @@ mod tests {
         assert_eq!(ordinals(&page), [5]);
         assert!(probe().entries <= 2);
         // A cap that holds a few entries reads about that many, not the limit's fifty.
-        let one = history(&f, json!({"limit": 1})).await.unwrap().to_string().len() as u64;
+        let one = history(&f, json!({"limit": 1}))
+            .await
+            .unwrap()
+            .to_string()
+            .len() as u64;
         probe();
         let page = history(&f, json!({"limit": 50, "max_bytes": one * 3}))
             .await

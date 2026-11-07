@@ -329,10 +329,7 @@ impl Compaction {
     /// went nowhere, since this was last asked. The notice that write left owed is then
     /// the caller's to send: no other write may come to send it.
     pub fn take_set_up(&self, session_ref: &str) -> bool {
-        self.set_up
-            .lock()
-            .expect("set-up set")
-            .remove(session_ref)
+        self.set_up.lock().expect("set-up set").remove(session_ref)
     }
 
     /// Call Setup now. `newest` is the session's newest entry, `None` for an empty

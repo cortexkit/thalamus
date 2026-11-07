@@ -520,8 +520,9 @@ mod tests {
             "{plan:#?}"
         );
         assert!(
-            !plan.iter().any(|step| step.starts_with("SCAN s")
-                || step.contains("harness_runner_send_order")),
+            !plan.iter().any(
+                |step| step.starts_with("SCAN s") || step.contains("harness_runner_send_order")
+            ),
             "{plan:#?}"
         );
     }

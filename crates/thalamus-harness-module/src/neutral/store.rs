@@ -384,7 +384,6 @@ impl CompactionStore {
             committing.set(Some(span("store/commit")));
             Ok(())
         })?;
-        drop(committing);
         Ok(())
     }
 
@@ -631,7 +630,10 @@ mod superseded_writer {
             let found = query
                 .query_map([], |row| {
                     (0..width)
-                        .map(|at| row.get::<_, rusqlite::types::Value>(at).map(|v| format!("{v:?}")))
+                        .map(|at| {
+                            row.get::<_, rusqlite::types::Value>(at)
+                                .map(|v| format!("{v:?}"))
+                        })
                         .collect::<rusqlite::Result<Vec<_>>>()
                         .map(|values| format!("{table}: {}", values.join(" | ")))
                 })

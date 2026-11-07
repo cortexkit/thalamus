@@ -1048,7 +1048,11 @@ mod move_tests {
             .move_lineage(&key, &mut session, line.clone())
             .unwrap();
         let cost = crate::runner::store::records::take_cost();
-        assert_eq!(cost.decoded, [0, 0, 0], "send, run and call records decoded");
+        assert_eq!(
+            cost.decoded,
+            [0, 0, 0],
+            "send, run and call records decoded"
+        );
         let (sends, runs): (Vec<SendRecord>, Vec<RunRecord>) = f
             .runner
             .store

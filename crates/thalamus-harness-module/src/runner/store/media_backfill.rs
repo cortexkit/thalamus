@@ -523,10 +523,9 @@ mod plans {
                 let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
                 let count = statement.parameter_count();
                 let values = vec!["s"; count];
-                let rows =
-                    statement.query_map(rusqlite::params_from_iter(&values), |row| {
-                        row.get::<_, String>(3)
-                    })?;
+                let rows = statement.query_map(rusqlite::params_from_iter(&values), |row| {
+                    row.get::<_, String>(3)
+                })?;
                 rows.collect()
             })
             .unwrap()
