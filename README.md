@@ -39,12 +39,12 @@ THALAMUS_SUBCONSCIOUS_ROOT=<subconscious checkout> \
 ```
 
 The full gate, `scripts/gate.sh`, and every check CI runs are listed in
-[docs/structure.md](docs/structure.md#gates).
+[STRUCTURE.md](STRUCTURE.md#gates).
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md): the modules, one turn's flow, compaction, storage and lifecycle.
-- [docs/structure.md](docs/structure.md): where things are, where new code goes, and the gates.
+- [ARCHITECTURE.md](ARCHITECTURE.md): the modules, one turn's flow, compaction, storage and lifecycle.
+- [STRUCTURE.md](STRUCTURE.md): where things are, where new code goes, and the gates.
 - [docs/module-surface.md](docs/module-surface.md): command line, configuration, management operations and health.
 - [docs/harness-llm-runner.md](docs/harness-llm-runner.md): the `llm-runner/v1` surface each module serves.
 - [docs/harness-session-events.md](docs/harness-session-events.md): the session events the modules publish.

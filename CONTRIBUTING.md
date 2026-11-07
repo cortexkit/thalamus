@@ -23,7 +23,7 @@ whole conversation.
 
 ## The gate
 
-Run the checks in [docs/structure.md](docs/structure.md#gates) before asking for review.
+Run the checks in [STRUCTURE.md](STRUCTURE.md#gates) before asking for review.
 `scripts/gate.sh <full sha> <subconscious checkout>` runs all of them at one commit and
 ends with `LINUX_GATE_OK <sha>` only when every step passed. CI runs
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml), where each check from the lint
@@ -66,7 +66,7 @@ transcripts, `target/`, `.cortexkit/` internal files or anything holding credent
 
 ## Where code goes
 
-[docs/structure.md](docs/structure.md#where-to-add-code) maps the folders and says where new
+[STRUCTURE.md](STRUCTURE.md#where-to-add-code) maps the folders and says where new
 code belongs. A wire contract change updates its document and its pinned test
 together, for example [`docs/harness-llm-runner.md`](docs/harness-llm-runner.md) and
 `crates/thalamus-harness-module/tests/llm_runner_vectors.rs`.

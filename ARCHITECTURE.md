@@ -1,0 +1,240 @@
+# Architecture
+
+## What Thalamus is
+
+Thalamus runs agent sessions inside coding harnesses that CortexKit does not own
+(OpenCode 2, Pi and Claude Code), and serves them to the rest of CortexKit as an
+llm-runner: the `llm-runner/v1` role defined by `cortexkit-role-llm-runner`. Core sends
+a session its plan (system text, tools, model, compaction provider) and its turns; the
+harness runs the model loop; Thalamus makes every model request follow the plan, runs
+the plan's tools, and serves the session's history back. It applies Magic Context to
+those sessions through the compaction contract defined by `cortexkit-role-compaction`.
+
+Thalamus never stores what the harness already stores. Message bodies stay in the
+harness's own store (OpenCode 2's database, Pi's journal, Claude Code's session file);
+Thalamus keeps only what the harness lacks: ids, numbering, digests, sends, runs, tool
+calls and compaction state.
+
+`STRUCTURE.md` maps the folders and says where new code goes.
+
+One binary, `ck-thalamus-harness` (crate `thalamus-harness-module`), runs as two
+modules under the subconscious daemon (`ck-subc`). The command line chooses the
+module, never the environment:
+
+| Module | Started as | Hosts |
+|---|---|---|
+| `thalamus-harness` | `ck-thalamus-harness --subc <connection file>` | OpenCode 2 sessions, all on one shared OpenCode 2 server that the module starts, and Claude Code sessions when its configuration has a `claude_code` section. |
+| `thalamus-pi` | `ck-thalamus-harness --pi-heads --subc <connection file>` | Pi heads: Pi sessions that `thalamus-pi` runs headless, each listed with `ck-thalamus-harness pi-head add`. |
+
+Each module has its own daemon identity, data folder
+(`<data home>/cortexkit/<module id>/`), store and logs. They share code, not
+processes or stores.
+
+## Parts
+
+Paths are under `crates/thalamus-harness-module/` unless they name another folder.
+
+- **Wire** (`src/wire.rs`): the daemon handshake and manifest, the frame loop,
+  `health.check`, `events_get` and the runner's routes.
+- **Runner** (`src/runner/`): the llm-runner role, shared by every host. It admits
+  plans, records sessions, sends and runs, hands prompts to the host, indexes and reads
+  history, serves subscriptions and expires sessions.
+- **Hosts**, each behind the `runner::host::Host` trait. OpenCode 2 is `src/opencode2.rs`
+  and `src/opencode2/`, over the `v2` client in `thalamus-harness-opencode`. Pi heads
+  are `src/pi_head.rs`, `src/pi_head/` and `src/pi_hosted.rs`, over
+  `thalamus-harness-pi`. Claude Code is `src/claude_code/`, over
+  `thalamus-harness-claude`.
+- **Plugin and extension**: code that runs inside the host process and asks the module
+  for every model request's plan: `opencode2-plugin/thalamus/` and
+  `pi-extension/thalamus/`. Claude Code has no such hook, so its requests go through a
+  gateway in the module instead, and `claude-code-plugin/thalamus/` only strips the text
+  Claude Code adds to each request.
+- **Vault relay** (`src/vault_relay.rs`, `src/vault_relay/`): gives the auth plugins
+  inside a host the vault accounts they may use, through the module's own vault grant,
+  over a socket only this user can open. Off unless the configuration's `vault_relay`
+  section switches it on.
+- **Compaction** (`src/neutral/`, `src/runner/compaction.rs`): the runner's side of the
+  compaction contract.
+- **Tool lane** (`src/head_tools.rs`, `src/native_tools.rs`): runs plan tool calls
+  through the tool providers that serve them.
+- **Delivery ledger** (`thalamus-harness::ledger`): a receipt for every message handed
+  to a host. See the [delivery receipt contract](docs/delivery-receipt-contract.md).
+- **Store**: one SQLite file per module. See the [data model](docs/data-model.md).
+
+## What a module offers and uses
+
+Both modules:
+
+- serve the `llm-runner/v1` ops on session-bound management routes. The ops and
+  capability groups differ by host; see [the llm-runner surface](docs/harness-llm-runner.md);
+- declare `compaction-runner/v1` and serve their sessions' compaction provider
+  `session.entries`, `session.apply_view` and `session.applied_view`;
+- publish session events and serve `events_get`; see
+  [session events](docs/harness-session-events.md);
+- declare a `routing/v1` runner entry and relay each account choice to routing
+  (`route.account_for`);
+- call tool providers (`tool-provider/v1`) for the plan's catalogs and tool calls, and
+  step-transform providers for `pre_user` hooks.
+
+`thalamus-pi` also asks Prefrontal core for a head's plan when the head attaches
+(`runner_head.attach`). Flags, configuration and health are in the
+[module surface](docs/module-surface.md).
+
+## One turn on OpenCode 2
+
+1. **Send.** The session's owner calls `session.send` on a route bound to the session.
+   The session is named by its `session_ref`, derived from the module id, the harness
+   and the native session id. The first send admits it: the runner checks the plan,
+   fetches each tool item's catalog (`tool.catalog`) and the system text from the
+   providers the plan names, under the route's scope, checks the step-transform
+   declarations, and freezes the result in the session record. A later send carries
+   the same plan or none; a plan change goes through `session.refresh`.
+2. **Handoff.** The runner runs the plan's `pre_user` hooks, records the send, its run
+   and a ledger delivery, and the host posts the prompt to the shared server
+   (`POST /api/session/{id}/prompt`) under a message id the module chose and recorded
+   first. The server starts the first time a session needs it. OpenCode runs the model
+   loop.
+3. **Model request.** Before each model request, the plugin's `context` hook asks the
+   module for that request's plan: `POST /oc2/surface` on the module's loopback
+   endpoint, with a token the module passed on an inherited pipe. The module answers
+   from its in-memory copy of the session's window, which the driver keeps current from
+   OpenCode's event stream, so a step makes no request to the server. It answers the
+   session's system text and tools from the frozen plan and, when the plan names a
+   compaction provider, the render plan from the applied view. The plugin replaces the request's
+   system text and tools, renders its messages from the render plan, and lets OpenCode
+   send it. When the module can't answer, the request is refused.
+4. **Tools.** The server's built-in tools are removed, so a session sees only its
+   plan's tools. A call goes to the module (`/oc2/tools/execute`, then
+   `/oc2/tools/wait` while it is pending), which runs it through the provider that
+   serves the tool, under the session's scope.
+5. **Stored messages.** OpenCode stores every message in its own database. The module's
+   driver follows the server's event stream and records each finished message's id,
+   number and digests, not its body. A delivery's receipt lands when its message
+   appears.
+6. **Reads.** `session.read`, `session.history` and `session.head` page through the
+   runner's index and read each body back from the server
+   (`GET /api/session/{id}/message/{mid}`), checking it against the digest taken when
+   the message arrived. A body that no longer matches is refused, never served in its
+   place.
+
+A **fork** answers a side question against a head's last served request, in an empty
+child session of the head that shares its prompt cache. The plugin rebuilds the head's
+request, checks it against the digest recorded when it was served, and appends the
+question. Tools are refused, and nothing is written to the head.
+
+## A Pi head
+
+A Pi head runs the same runner with a different host:
+
+- **Start.** `ck-thalamus-harness pi-head add` lists a head. `thalamus-pi` starts each
+  listed head headless, as `pi --mode rpc` on its session file with the Thalamus
+  extension loaded, and starts it again when it exits.
+- **Attach.** The extension reads the discovery file `thalamus-pi` publishes (its
+  loopback address and a token) and opens the session (`POST /pi/open`) with Pi's
+  session file, folder, version and model. The module asks core for the head's plan,
+  admits and freezes it, and answers a session-scoped token.
+- **Sends.** The owner sends turns with `session.send`. The extension watches the
+  module for deliveries, claims each one and gives it to Pi.
+- **Model request.** The extension's `context` hook sends Pi's new session entries,
+  then asks for the request's plan (`POST /pi/step`), renders the messages from Pi's
+  own journal with it, and returns them to Pi.
+- **Tools and storage.** Plan tools run in the module (`/pi/tools/execute`). Pi is the
+  only writer of its session journal; the module indexes its entries and reads bodies
+  back from the file, read-only. When Pi reports a message before its journal holds it,
+  the module keeps that body only until Pi has written the same message.
+
+## A Claude Code session
+
+- **Process.** Each session runs as its own headless `claude -p`, with a private config
+  folder and none of the machine's settings (`--setting-sources ""`). It starts when a
+  turn needs it: the first time with `--session-id`, later with `--resume`.
+- **Model requests.** Claude Code sends every request to a loopback gateway in the
+  module (`ANTHROPIC_BASE_URL`). The gateway renames the plan's tools to their plain
+  names, takes the account routing chose for the run from the vault, and forwards the
+  request to Anthropic.
+- **Tools.** The plan's tools are served by an MCP (Model Context Protocol) server in the
+  module, through the same tool lane as the other hosts. Claude Code's built-in tools
+  are off (`--tools ""`), and a call the plan doesn't allow is refused, never asked
+  about.
+- **History.** Claude Code's session file, including its request journal, is the
+  history the runner reads; the module keeps no copy of it.
+- **Billing.** Each session's folder is listed for Astrocyte in `claude-code/roots.json`
+  before Claude Code first starts, and a finished session's folder is deleted only after
+  Astrocyte has read it.
+- **Not yet.** Compaction, live text streaming and the other capabilities OpenCode 2
+  declares are being built.
+
+## Compaction
+
+Magic Context is the compaction provider a plan names in its `compaction_item`. For
+each such session the runner:
+
+- sends **Setup** when it starts serving the session: the model and its limits, the
+  route's rules, the newest entry and the applied view, with no content;
+- sends a **notice** after each durable change to the transcript, one at a time;
+- asks the provider for a new view before a model request that would rewrite the
+  prompt cache anyway or would not fit the model's window (a **ride**), and waits up to
+  a deadline for it;
+- checks each **view** the provider hands over (`session.apply_view`) with the same view
+  library the provider uses (`cortexkit-compaction-view`), and applies it at the next
+  step boundary. A view that no longer fits is dropped and the previous one is kept;
+- renders every model request from the applied view;
+- has the host write its own compaction **marker** where an applied view cuts history:
+  OpenCode 2 through its compact operation, with the plugin's `compaction` hook taking
+  the summary from the module, and Pi through a `compaction` entry the extension
+  appends. The hosts' own compaction is switched off.
+
+Contract entries are mapped from the host's messages whenever they are needed, never
+stored. A turn whose plan names a compaction provider that manages no view of the
+session ends `compaction_unavailable` before any model call: the host's whole history is
+never sent unmanaged.
+
+## Storage and rollback
+
+Each module keeps its state in one SQLite store whose path the daemon gives in its
+`HELLO_ACK`, opened through `cortexkit-store` under the daemon's single-writer lease.
+The store holds many independent migration chains; `--migration-chains` prints them,
+and a test requires a fresh start to record exactly those. Migrations only go forward,
+and a migration that has shipped is never edited: a test starts a store from a
+committed schema baseline and requires the same schema a fresh store gets.
+
+Before a build is placed, `probes/rollback_floor_check.py` compares the chains it
+reports with the live store and refuses a build that the rollback build could not
+follow. Deletions that must outlive a restore go through a removals journal beside the
+store, and `store.high-water` detects an older copy put back in place. Details are in
+the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-rollback.md).
+
+## Lifecycle
+
+- **Start.** Handshake with the daemon; open the store (replaying the removals journal,
+  checking high-water, then opening the ledger, whose restart sweep marks every
+  in-flight delivery `outcome_unknown`); pin the executable for host launches; write
+  the backup catalog; open the runner, session events, routing and compaction (sessions
+  a restore affected start a new history line, so no cursor or number handed out before
+  the restore is used again); start the host; serve.
+- **Hosts.** The OpenCode 2 server starts when a session needs it, or at start when
+  live sessions are recorded, and is replaced only after its process exits. Hosted Pi
+  heads are restarted after a delay of one second, doubling to at most a minute.
+- **Retention.** An idle session expires at its last activity plus its retention. The
+  removal is journaled before its rows are erased. The harness's own copy of a finished
+  session (its rows on the OpenCode 2 server, or its Claude Code folder) is erased only
+  once Astrocyte, which reads it for billing, reports that it has read past the
+  session's end. Heads are never erased.
+- **Stop.** When the daemon closes the control connection, the module stops the runner
+  and its hosts, sweeps the ledger again and closes high-water.
+- **Health.** `health.check` answers `Ok` or `Degraded`, never `Failing`, while the
+  process can answer.
+
+## Refusals
+
+- **Never substituted.** When the module cannot plan a model request, the request is
+  refused; the host's own system text, tools or history are never sent in its place.
+- **Named and side-effect free.** A role refusal carries a code and the field or
+  subject it concerns, and records nothing of the refused request.
+- **Uncertainty is never resent.** A delivery whose landing can't be established is
+  `outcome_unknown`; only the host's history can settle it, and receipts only move
+  forward.
+- **A newer store is refused.** A chain recorded above the binary's version stops the
+  store from opening.
+- **Only the plan's tools.** Host built-ins are removed or denied; the model is offered
+  exactly the tools the plan names.

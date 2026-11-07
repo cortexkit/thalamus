@@ -58,7 +58,7 @@ it end to end; anything else is refused when a send or plan asks for it.
   `session.adopt` then confirms the same plan. An exact repeat replays the first reply.
 - **Pi heads.** `thalamus-pi` runs each listed head's Pi headless, and the Thalamus
   extension in it opens the session (see the
-  [architecture](architecture.md#a-pi-head)); the module asks core for its plan then.
+  [architecture](../ARCHITECTURE.md#a-pi-head)); the module asks core for its plan then.
   Core adopts it with `session.adopt` and the plan it answered.
 - **Callers.** Session ops are the owner's, except where a frozen plan grants more: the
   plan's named senders may send and read send status, its named readers may read, and
@@ -223,7 +223,7 @@ view, and serves it, on the route it opens with `role_versions` naming
 `session.applied_view`, admitting only the provider the session's plan froze. Every
 model request is rendered from the applied view. A turn whose plan names a provider
 that manages no view of the session ends `error` with `compaction_unavailable` before
-any model call. The flow is described in the [architecture](architecture.md#compaction).
+any model call. The flow is described in the [architecture](../ARCHITECTURE.md#compaction).
 
 ## Retention
 
