@@ -2214,3 +2214,52 @@ async fn a_stored_result_tombstones_only_a_record_that_agrees_with_it() {
     );
     assert_eq!(state("toolu_lost"), Some((CallState::Unknown, None)));
 }
+
+/// A cancel of the session's run, or an interrupting send, reaches the session's open
+/// tool calls through its host, also when no turn runs (the module restarted since). A
+/// call an earlier run of the module sent, which nothing here can stop, is answered from
+/// then on that it may have run; it isn't claimed stopped.
+#[tokio::test]
+async fn an_interrupt_marks_an_earlier_runs_open_call_as_possibly_run() {
+    use store::tool_call_records::{CallState, ToolCallRecord};
+    let rig = Rig::new("").await;
+    rig.host.set_tools(crate::claude_code::host::Tools {
+        server: crate::claude_code::mcp::Server::new(),
+        url: "http://127.0.0.1:9".into(),
+        lane: crate::claude_code::mcp::ModuleLane::new(rig.runner.clone(), rig._f.ledger.clone()),
+    });
+    let reference = rig.reference();
+    let key = "msg_held/toolu_held";
+    let record = ToolCallRecord {
+        call_key: key.into(),
+        tool_call_id: "toolu_held".into(),
+        incarnation: "earlier".into(),
+        provider: "aft".into(),
+        tool: "echo".into(),
+        schema_pin: "pin".into(),
+        args_digest: "digest".into(),
+        args: None,
+        execution_mode: None,
+        scope: "{}".into(),
+        deadline_at: 1,
+        state: CallState::Dispatched,
+        outcome: None,
+        provider_key: key.into(),
+        dispatches: 1,
+        withdrawal: None,
+    };
+    assert!(rig.runner.record_tool_call(&reference, &record).unwrap());
+    assert!(rig
+        .runner
+        .tool_call_held(&reference, key, "earlier", 1)
+        .unwrap());
+    host::Host::interrupt(rig.host.as_ref(), &rig.key, &rig.handle)
+        .await
+        .unwrap();
+    let record = rig
+        .runner
+        .tool_call_record(&reference, key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.state, CallState::Unknown, "{record:?}");
+}

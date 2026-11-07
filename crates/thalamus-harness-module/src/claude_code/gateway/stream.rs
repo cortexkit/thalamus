@@ -573,9 +573,7 @@ mod tests {
             }));
             let mut passed = String::new();
             while let Some(frame) = tee.frame().await {
-                passed.push_str(
-                    &String::from_utf8(frame.unwrap().into_data().unwrap().to_vec()).unwrap(),
-                );
+                passed.push_str(std::str::from_utf8(&frame.unwrap().into_data().unwrap()).unwrap());
                 for (_, call) in &calls {
                     if passed.contains(call) {
                         assert!(
