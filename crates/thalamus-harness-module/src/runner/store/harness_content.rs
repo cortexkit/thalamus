@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "harness", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContentLocator {
-    /// An OpenCode 1 database file and the native session id inside it.
+    /// An OpenCode 1 database file and the native session id inside it. No host writes
+    /// it any more; it stays so a session record an older build stored still decodes.
     Opencode { database: PathBuf, session: String },
     /// A Pi session's JSONL journal and the session id its header names.
     Pi { file: PathBuf, session: String },
@@ -282,8 +283,10 @@ impl ContentSources {
             return Ok(reader.clone());
         }
         let reader: Arc<dyn HarnessContent> = match locator {
-            ContentLocator::Opencode { database, session } => {
-                Arc::new(OpenCode::new(database.clone(), session.clone()))
+            // OpenCode 1's database: no host writes this locator any more, and a record
+            // that still names one has no harness left to read it from.
+            ContentLocator::Opencode { .. } => {
+                return Err("harness store unreadable: OpenCode 1 is no longer served".into())
             }
             ContentLocator::Pi { file, session } => pi_journal(file, session),
             ContentLocator::Opencode2 { session, server } => Arc::new(Opencode2 {
@@ -381,100 +384,6 @@ impl BodyCache {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|(cached, _)| cached.session_ref != session_ref);
-    }
-}
-
-/// OpenCode 1: messages and parts in its SQLite database, read the way OpenCode's own
-/// reader builds them (`message-v2.ts`): `info` is the message row's data with `id` and
-/// `sessionID`, and each part's data gains `id`, `sessionID` and `messageID`, parts in
-/// id order.
-struct OpenCode {
-    database: PathBuf,
-    session: String,
-    reader: Mutex<Option<crate::host_db::Reader>>,
-}
-
-impl OpenCode {
-    fn new(database: PathBuf, session: String) -> Self {
-        Self {
-            database,
-            session,
-            reader: Mutex::new(None),
-        }
-    }
-}
-
-/// How many message ids one query names; well under SQLite's variable limit.
-const IDS_PER_QUERY: usize = 256;
-
-impl HarnessContent for OpenCode {
-    fn profile(&self) -> &'static str {
-        crate::compaction::SERIALIZER_PROFILE
-    }
-
-    fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
-        let mut out = HashMap::new();
-        if mids.is_empty() {
-            return Ok(out);
-        }
-        let mut slot = self.reader.lock().unwrap_or_else(|p| p.into_inner());
-        if slot.is_none() {
-            *slot = Some(
-                crate::host_db::open_readonly(&self.database)
-                    .map_err(|e| format!("harness store unreadable: {e}"))?,
-            );
-        }
-        let reader = slot.as_ref().expect("opened above");
-        let read = reader.read(|conn| {
-            for chunk in mids.chunks(IDS_PER_QUERY) {
-                let marks = vec!["?"; chunk.len()].join(",");
-                let mut infos: HashMap<String, Map<String, Value>> = HashMap::new();
-                let mut statement = conn.prepare(&format!(
-                    "SELECT id, data FROM message WHERE session_id=? AND id IN ({marks})"
-                ))?;
-                let params = std::iter::once(&self.session as &dyn rusqlite::ToSql)
-                    .chain(chunk.iter().map(|m| m as &dyn rusqlite::ToSql));
-                let mut rows = statement.query(rusqlite::params_from_iter(params))?;
-                while let Some(row) = rows.next()? {
-                    let id: String = row.get(0)?;
-                    let data: String = row.get(1)?;
-                    let mut info: Map<String, Value> = serde_json::from_str(&data)
-                        .map_err(|_| format!("message {id} is not JSON"))?;
-                    info.insert("id".into(), json!(id));
-                    info.insert("sessionID".into(), json!(self.session));
-                    infos.insert(id, info);
-                }
-                let mut parts: HashMap<String, Vec<Value>> = HashMap::new();
-                let mut statement = conn.prepare(&format!(
-                    "SELECT message_id, id, data FROM part WHERE session_id=? AND message_id IN ({marks}) ORDER BY message_id, id"
-                ))?;
-                let params = std::iter::once(&self.session as &dyn rusqlite::ToSql)
-                    .chain(chunk.iter().map(|m| m as &dyn rusqlite::ToSql));
-                let mut rows = statement.query(rusqlite::params_from_iter(params))?;
-                while let Some(row) = rows.next()? {
-                    let message: String = row.get(0)?;
-                    let id: String = row.get(1)?;
-                    let data: String = row.get(2)?;
-                    let mut part: Map<String, Value> = serde_json::from_str(&data)
-                        .map_err(|_| format!("part {id} is not JSON"))?;
-                    part.insert("id".into(), json!(id));
-                    part.insert("sessionID".into(), json!(self.session));
-                    part.insert("messageID".into(), json!(message));
-                    parts.entry(message).or_default().push(Value::Object(part));
-                }
-                for (id, info) in infos {
-                    let parts = parts.remove(&id).unwrap_or_default();
-                    out.insert(id, json!({"info": info, "parts": parts}));
-                }
-            }
-            Ok(())
-        });
-        if let Err(error) = read {
-            // A reader that failed may hold a stale file view; reopen on the next read.
-            *slot = None;
-            return Err(format!("harness store unreadable: {error}"));
-        }
-        Ok(out)
     }
 }
 
@@ -861,59 +770,6 @@ impl PiJournal {
                 .forget_served();
         }
         Ok(rows)
-    }
-}
-
-#[cfg(test)]
-/// A stand-in OpenCode 1 database holding `messages` for native session `session`,
-/// in OpenCode's layout: a message row's data without `id` and `sessionID`, a part
-/// row's data without `id`, `sessionID` and `messageID`. The connection stays open
-/// (and the database in WAL mode) so a test can change rows the way the host does.
-pub(crate) fn test_database(
-    dir: &std::path::Path,
-    session: &str,
-    messages: &[Value],
-) -> (std::path::PathBuf, rusqlite::Connection) {
-    let path = dir.join("opencode.db");
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
-         CREATE TABLE session(id TEXT PRIMARY KEY);
-         CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
-         CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, data TEXT NOT NULL);",
-    )
-    .unwrap();
-    conn.execute("INSERT INTO session VALUES (?1)", [session])
-        .unwrap();
-    for message in messages {
-        put_test_message(&conn, session, message);
-    }
-    (path, conn)
-}
-
-#[cfg(test)]
-/// Store `message` of native session `session` in a [`test_database`], as the host does.
-pub(crate) fn put_test_message(conn: &rusqlite::Connection, session: &str, message: &Value) {
-    let mut info = message["info"].clone();
-    let id = info["id"].as_str().unwrap().to_owned();
-    info.as_object_mut().unwrap().remove("id");
-    info.as_object_mut().unwrap().remove("sessionID");
-    conn.execute(
-        "INSERT INTO message VALUES (?1,?2,1,?3)",
-        rusqlite::params![id, session, info.to_string()],
-    )
-    .unwrap();
-    for part in message["parts"].as_array().unwrap() {
-        let mut data = part.clone();
-        let part_id = data["id"].as_str().unwrap().to_owned();
-        for key in ["id", "sessionID", "messageID"] {
-            data.as_object_mut().unwrap().remove(key);
-        }
-        conn.execute(
-            "INSERT INTO part VALUES (?1,?2,?3,?4)",
-            rusqlite::params![part_id, id, session, data.to_string()],
-        )
-        .unwrap();
     }
 }
 

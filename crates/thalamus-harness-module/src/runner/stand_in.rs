@@ -38,6 +38,10 @@ pub(crate) struct StandInSession {
     pub deleted: bool,
     pub interrupts: u32,
     pub model: Option<OpenModel>,
+    /// Prompts handed over while a turn ran, oldest first, as OpenCode 2 parks them in
+    /// the session's inbox: the delivery, its message id and its text. The next one
+    /// starts its turn as soon as the running turn ends.
+    pub inbox: std::collections::VecDeque<(DeliveryId, String, String)>,
 }
 
 pub(crate) struct StandInHost {
@@ -56,8 +60,8 @@ pub(crate) struct StandInHost {
     pub fail_withdraw: Mutex<bool>,
     /// Leave the next delivery handed to the host without landing it.
     pub hold_next_handoff: Mutex<bool>,
-    /// Take the next delivery without storing its message, as a host that parks a prompt
-    /// until it runs it does.
+    /// Take the next delivery without storing its message or confirming it landed, as a
+    /// host that parks a prompt until it runs it does.
     pub park_next_delivery: Mutex<bool>,
     /// Pause one point read so a test can act while the runner waits on the host.
     pub pause_next_message: Mutex<
@@ -67,6 +71,9 @@ pub(crate) struct StandInHost {
         )>,
     >,
     pub point_reads: std::sync::atomic::AtomicUsize,
+    /// How many times the runner asked this host what it holds: a report of its changes
+    /// (`catch_up`) or its state.
+    pub observations: std::sync::atomic::AtomicUsize,
     pub limits: Mutex<Option<(u64, Option<u64>)>>,
     pub next: Mutex<u64>,
     /// The runner session each runner key serves.
@@ -89,6 +96,7 @@ impl StandInHost {
             park_next_delivery: Mutex::new(false),
             pause_next_message: Mutex::new(None),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
+            observations: std::sync::atomic::AtomicUsize::new(0),
             limits: Mutex::new(Some((200_000, Some(32_000)))),
             next: Mutex::new(0),
             references: Mutex::default(),
@@ -136,6 +144,11 @@ impl StandInHost {
             .rows
             .push(row);
     }
+    /// Forget every live host session, as a module restart does: the next operation
+    /// finds no host for its key and relaunches the same native session.
+    pub fn forget(&self) {
+        self.keys.lock().unwrap().clear();
+    }
     /// End the running turn with a finished assistant message saying `text`.
     pub fn answer(&self, session: &str, text: &str) {
         let n = self.tick();
@@ -143,6 +156,27 @@ impl StandInHost {
         let s = sessions.get_mut(session).unwrap();
         s.rows.push(self.message(&format!("m{n:04}"), "assistant", text, n));
         s.busy = false;
+        // The server takes the next parked prompt at once: it stores the prompt, which
+        // lands its delivery, and starts that prompt's turn.
+        if let Some((delivery, message, text)) = s.inbox.pop_front() {
+            let n = self.tick();
+            s.rows.push(self.message(&message, "user", &text, n));
+            s.busy = true;
+            self.ledger
+                .lock()
+                .unwrap()
+                .transition(
+                    &delivery,
+                    ReceiptState::Landed {
+                        via: LandedVia::Native,
+                        evidence: LandedEvidence::HostHistory {
+                            message_id: MessageId(message),
+                        },
+                    },
+                    Timestamp(n),
+                )
+                .unwrap();
+        }
     }
     /// The turn stops without an answer, as when the host's model call fails before
     /// anything is stored.
@@ -175,6 +209,7 @@ impl host::Host for StandInHost {
     /// Hand the runner every finished message it doesn't hold, oldest first, up to the
     /// first unfinished one.
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
+        self.observations.fetch_add(1, Ordering::SeqCst);
         let Some(runner) = self
             .runner
             .lock()
@@ -201,8 +236,8 @@ impl host::Host for StandInHost {
         for row in rows.into_iter().take_while(finished) {
             let mid = row["id"].as_str().unwrap_or_default().to_owned();
             if !runner.message_stored(&reference, &mid)? {
-                fresh.push(json!({"mid": mid, "message": row, "digest": "0".repeat(64),
-                    "tags": []}));
+                fresh.push(json!({"mid": mid, "digest": super::store::transcript::digest(&row),
+                    "message": row, "tags": []}));
             }
         }
         if fresh.is_empty() {
@@ -218,6 +253,21 @@ impl host::Host for StandInHost {
         )?;
         crate::bridge::shim_v4::WindowIngest::batch(runner.as_ref(), &reference, batch).await?;
         Ok(())
+    }
+    /// Every model is selectable here, routed as OpenCode 2 routes its provider.
+    async fn model_route(
+        &self,
+        model: &OpenModel,
+        _directory: &str,
+    ) -> Result<Option<String>, host::ModelsUnknown> {
+        Ok(Some(
+            match model.provider.as_str() {
+                "anthropic" => "anthropic.messages",
+                "openai" => "openai.chatgpt_responses",
+                _ => "openai.chat_completions",
+            }
+            .to_owned(),
+        ))
     }
     fn run_limit_support(&self) -> RunLimitSupport {
         RunLimitSupport {
@@ -324,14 +374,12 @@ impl host::Host for StandInHost {
         if s.ended {
             return Err(DeliverError::SessionGone);
         }
-        if request.class == DeliveryClass::Queue && s.busy {
-            return Ok(receipt);
-        }
+        let queued = request.class == DeliveryClass::Queue && s.busy;
         let metadata = receipt
             .host_metadata
             .clone()
             .unwrap_or_else(|| HostDeliveryMetadata {
-                encoding: "journal".into(),
+                encoding: "stand-in".into(),
                 message_id: MessageId(format!("m{n:04}")),
                 part_id: format!("p{n}"),
             });
@@ -341,9 +389,16 @@ impl host::Host for StandInHost {
         let handed = ledger
             .transition(&id, ReceiptState::HandedToHost, now)
             .unwrap();
+        if queued {
+            s.inbox
+                .push_back((id.clone(), message.0.clone(), request.text.clone()));
+            return Ok(handed);
+        }
         if std::mem::take(&mut *self.park_next_delivery.lock().unwrap()) {
             self.parked.lock().unwrap().insert(message.0);
-            return Ok(handed);
+            return Ok(ledger
+                .transition(&id, ReceiptState::OutcomeUnknown, now)
+                .unwrap());
         }
         let landed = if std::mem::take(&mut *self.hold_next_handoff.lock().unwrap()) {
             handed
@@ -386,7 +441,7 @@ impl host::Host for StandInHost {
             .bind_host_metadata(
                 &receipt.request.delivery_id,
                 HostDeliveryMetadata {
-                    encoding: "journal".into(),
+                    encoding: "stand-in".into(),
                     message_id: MessageId(format!("m{n:04}")),
                     part_id: format!("p{n}"),
                 },
@@ -457,6 +512,7 @@ impl host::Host for StandInHost {
         key: &str,
         session: &SessionId,
     ) -> Result<(HostState, Option<Usage>), ReadError> {
+        self.observations.fetch_add(1, Ordering::SeqCst);
         if self.keys.lock().unwrap().get(key) != Some(&session.0) {
             return Err(ReadError::NotAdmitted);
         }
@@ -608,4 +664,3 @@ pub(crate) fn owner() -> Binding {
     binding
 }
 
-pub(crate) use super::tests::send;

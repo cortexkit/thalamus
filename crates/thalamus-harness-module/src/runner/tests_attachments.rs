@@ -1,9 +1,79 @@
 //! Upload admission and history authorization use the real store and runner route.
 use super::*;
+use crate::runner::stand_in::{fixture, owner, Fixture};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use cortexkit_role_llm_runner::{
-    attachments::CHUNK_MAX, content_digest::sha256_hex, read::HeadInput,
-};
+use cortexkit_role_llm_runner::content_digest::sha256_hex;
+
+async fn admit(f: &Fixture, binding: &Binding) {
+    f.call(binding, "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+}
+async fn begin(f: &Fixture, binding: &Binding, bytes: &[u8], hash: &str) -> String {
+    f.call(
+        binding,
+        "session.upload_begin",
+        json!({"mime":"image/png","bytes":bytes.len(),"sha256":hash}),
+    )
+    .await
+    .unwrap()["upload_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+async fn append(
+    f: &Fixture,
+    binding: &Binding,
+    id: &str,
+    offset: u64,
+    bytes: &[u8],
+) -> Result<Value, Refusal> {
+    f.call(
+        binding,
+        "session.upload_append",
+        json!({"upload_id":id,"offset":offset,"data":STANDARD.encode(bytes)}),
+    )
+    .await
+}
+async fn commit(f: &Fixture, binding: &Binding, id: &str) -> Result<Value, Refusal> {
+    f.call(binding, "session.upload_commit", json!({"upload_id":id}))
+        .await
+}
+async fn upload(f: &Fixture, bytes: &[u8]) -> String {
+    let id = begin(f, &owner(), bytes, &sha256_hex(bytes)).await;
+    append(f, &owner(), &id, 0, bytes).await.unwrap();
+    commit(f, &owner(), &id).await.unwrap();
+    id
+}
+/// A send whose delivery list (`delivery: ["steer", ...]`) puts `steer` first, sent
+/// while a run is going, joins that run under a new delivery id. The host reads the send's files by that delivery, so its
+/// uploads must be found under it, or a photo sent mid-turn is posted as an empty message.
+#[tokio::test]
+async fn an_ordered_send_that_joins_the_running_run_keeps_its_uploads() {
+    let f = fixture();
+    admit(&f, &owner()).await;
+    let bytes = b"photo bytes";
+    let id = upload(&f, bytes).await;
+    let params = json!({"send_id":"photo", "prompt":"look at this", "delivery":["steer", "idle_start"],
+        "content":[{"type":"upload","upload_id":id}]});
+    f.call(&owner(), "session.send", params).await.unwrap();
+    f.runner.observe(&owner().session_ref().unwrap()).await;
+    let delivery: String = f
+        .store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT json_extract(record,'$.delivery_id') FROM harness_runner_send WHERE send_id LIKE '%\"photo\"%'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert!(delivery.ends_with(":join"), "{delivery}");
+    assert_eq!(
+        f.runner.delivery_uploads(&delivery).unwrap(),
+        vec![("image/png".to_owned(), bytes.to_vec())]
+    );
+}
 
 #[test]
 fn uploads_interleaved_tool_media_renders_in_stored_order() {

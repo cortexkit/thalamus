@@ -1,11 +1,19 @@
 //! Per-op tests of the `llm-runner/v1` surface, and the bindings and plans the runner's
-//! other test files share. Tests that run sessions drive them on the journal host in
-//! `journal_rig`, or on a host the test builds for what it checks.
+//! other test files share. Tests that run sessions drive them on the OpenCode 2 stand-in
+//! host in `stand_in`, or on a host the test builds for what it checks.
 use crate as hm;
+#[path = "tests_admission.rs"]
+mod admission;
 #[path = "tests_attachments.rs"]
 mod attachments;
+#[path = "tests_body_reads.rs"]
+mod body_reads;
+#[path = "tests_compaction.rs"]
+mod compaction_notices;
 #[path = "tests_036.rs"]
 mod contract_036;
+#[path = "tests_event_log.rs"]
+mod event_log;
 #[path = "../../tests/support/runner_fakes.rs"]
 pub(crate) mod fakes;
 #[path = "fixtures/pi/contract_tests.rs"]
@@ -14,8 +22,12 @@ mod pi_fixtures;
 mod recovery;
 #[path = "tests_retention.rs"]
 mod retention_tests;
+#[path = "tests_session_change.rs"]
+mod session_change;
 #[path = "tests_subscribe.rs"]
 mod subscribe;
+#[path = "tests_user_commands.rs"]
+mod user_commands;
 use super::*;
 use subc_protocol::scope::ScopeKind;
 

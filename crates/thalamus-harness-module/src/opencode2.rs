@@ -240,7 +240,7 @@ fn write_attach(path: &std::path::Path, endpoint: &ServerEndpoint, executable: &
     }
 }
 
-fn publish_endpoint(server: &str, endpoint: Option<ServerEndpoint>) {
+pub(crate) fn publish_endpoint(server: &str, endpoint: Option<ServerEndpoint>) {
     let mut endpoints = ENDPOINTS
         .get_or_init(|| RwLock::new(HashMap::new()))
         .write()
