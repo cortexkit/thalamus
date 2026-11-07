@@ -7,7 +7,7 @@
 //! (`packages/opencode-plugin/src/bg-notifications.ts`: `formatSystemReminder`,
 //! `formatLongRunningReminder`, `formatPatternMatchReminder`, and `formatWatchLineBatch`
 //! from `@cortexkit/aft-bridge`), so a model reads the same words whichever host runs it.
-//! AFT asked for that text, so the port follows that code's JavaScript rules exactly:
+//! To produce the same text as that code, the port follows its JavaScript rules exactly:
 //! lengths count UTF-16 units, `trim` strips JavaScript's whitespace, numbers print as
 //! JavaScript prints them, a missing member reads `undefined`, and quoting is
 //! `JSON.stringify`'s.
