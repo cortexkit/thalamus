@@ -3576,6 +3576,102 @@ async fn real_opencode2_reads_on_an_idle_session_cost_a_few_messages() {
     rig.running.shutdown().await;
 }
 
+/// A model request whose newest message the runner already stores asks the server
+/// nothing before its step is answered: neither the step's own pass nor its run limits'
+/// second one runs, though the run has a step limit. A request whose newest message the
+/// runner doesn't store yet brings the session's messages in first, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_step_with_nothing_new_asks_the_server_nothing() {
+    use crate::opencode2::endpoint::{Endpoint, STEP_PASSES, SURFACE};
+    let rig = Rig::start("real-opencode2-step-reads").await;
+    let binding = rig.binding("ses_stepreads000001");
+    // A run with a step limit whose first step stays in flight: the stand-in model holds
+    // its answer for half a minute.
+    let send = json!({"prompt": "STALL_TURN with a step limit.", "send_id": "step-reads-1",
+        "model": model(), "plan": plan(&["prefrontal-core"]), "stop_when": {"max_steps": 3}});
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let run_id = loop {
+        let reply = rig.call(&binding, "session.send", send.clone()).await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no run started: {reply}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    while !rig
+        .captures()
+        .iter()
+        .any(|request| request["body"].to_string().contains("STALL_TURN"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the step never reached the model"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    // The driver's own passes settle.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let reference = binding.session_ref().unwrap();
+    let native = native_of(&rig, &binding);
+    assert!(
+        rig.runner.step_limits(&reference).unwrap()["max_steps"].is_u64(),
+        "the run has no step limit"
+    );
+    let newest = rig
+        .runner
+        .newest_stored_mid(&reference)
+        .unwrap()
+        .expect("the turn's prompt is stored");
+    // What the session's steps asked the server: the passes they started, the messages
+    // passes read and the requests reads of its window made.
+    let asked = || {
+        let passes = STEP_PASSES.lock().unwrap().get(&native).copied();
+        let read = crate::opencode2::driver::PASS_COUNTS
+            .lock()
+            .unwrap()
+            .get(&native)
+            .map(|counts| counts.1);
+        (
+            passes.unwrap_or(0),
+            read.unwrap_or(0),
+            window_requests(&native),
+        )
+    };
+    // The step answer for one model request, as the plugin asks for it.
+    let endpoint = Endpoint::new(rig.runner.clone(), rig.running.host().clone());
+    let step = |newest: String| {
+        let endpoint = endpoint.clone();
+        let body = json!({"session_id": native, "step": true, "newest": newest,
+            "provider": "probe", "model": "probe"});
+        async move { endpoint.exchange(endpoint.token(), SURFACE, body).await }
+    };
+    let before = asked();
+    let (status, answer) = step(newest).await;
+    assert_eq!(status, hyper::StatusCode::OK, "{answer}");
+    assert_eq!(answer["managed"], true, "{answer}");
+    assert!(answer.get("refused").is_none(), "{answer}");
+    assert_eq!(
+        asked(),
+        before,
+        "a step whose newest message is stored asked the server (passes, messages read, window requests)"
+    );
+    // A newest message the runner doesn't store: the step brings the session in first.
+    let (_, answer) = step("msg_notstoredyet00000000000".into()).await;
+    assert_eq!(answer["managed"], true, "{answer}");
+    let after = asked();
+    assert!(
+        after.0 > before.0 && after.1 > before.1,
+        "a step whose newest message isn't stored didn't bring the session in: {before:?} -> {after:?}"
+    );
+    rig.call(&binding, "run.cancel", json!({"run_id": run_id}))
+        .await;
+    rig.running.shutdown().await;
+}
+
 /// A subscriber that follows a session from the start replays every tool call the
 /// session made. Its pages read the calls' messages from OpenCode in one call per page
 /// and never decode the whole session record, which holds the session's whole plan (its

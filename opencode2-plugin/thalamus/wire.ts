@@ -9,8 +9,10 @@
 import type { StoredRow } from "./host.ts";
 
 // A session the module doesn't host gets `{managed: false}` from every route
-// (`Endpoint::exchange`), and a route the module refuses answers `{accepted: false,
-// reason}`.
+// (`Endpoint::exchange`). A route the module failed to answer for a session it hosts
+// answers `{accepted: false, reason}` instead, with the module's failure code, which a
+// plugin never reads as "not hosted". `session_busy` and `store_busy` mean other work
+// held the session or the store longer than the module waits; asking again may succeed.
 export type NotHosted = { managed: false };
 export type Refused = { accepted: false; reason: string };
 
@@ -84,8 +86,10 @@ export type PlanNote = { after: string; texts: string[] };
 // POST /oc2/surface. A plain call answers the session's surface (`session_change::surface`
 // with `managed: true`); a model request's (`step: true`) adds its render plan, limits
 // and turn notes, or refuses the request. `provider` and `model` name where the request
-// goes, which decides the plan-note form the module chooses.
-export type SurfaceBody = { session_id: string; step?: true; at_ms?: number; model?: string; provider?: string };
+// goes, which decides the plan-note form the module chooses. `newest` is the id of the
+// newest stored message the request carries; the module brings the session's new
+// messages in from OpenCode first only when it doesn't store that one yet.
+export type SurfaceBody = { session_id: string; step?: true; at_ms?: number; model?: string; provider?: string; newest?: string };
 export type Surface = {
   managed: true;
   // The step's refusal code, such as `compaction_unavailable` or `tool_result_unrecorded`.
@@ -126,9 +130,10 @@ export type ToolOutcome =
 export type ToolReply = { pending?: boolean; accepted?: boolean; reason?: string; result?: ToolOutcome };
 
 // POST /oc2/pre_user (bridge::shim_v4, the pre-user route): the person's text through
-// the session's pre-user hooks.
+// the session's pre-user hooks. `blocks` is null when the module's deadline passed before
+// the hooks answered, and `refused` names why a hook refused the text.
 export type PreUserBody = { session_id: string; blocks: string[]; deadline_ms: number };
-export type PreUserAnswer = { managed?: boolean; blocks?: string[]; refused?: string };
+export type PreUserAnswer = { managed?: boolean; blocks?: string[] | null; refused?: string };
 
 // POST /oc2/marker (`Runner::compaction_marker`): the marker the module asked OpenCode to
 // write, or `{}` when it asked for none.
@@ -170,12 +175,12 @@ export type RoutingAnswer = { choice?: RoutingChoice | null };
 
 // Each route's body and answer, so `ModuleCall` types both from the path.
 export type Routes = {
-  "/oc2/surface": { body: SurfaceBody; answer: Surface | NotHosted };
-  "/oc2/surface/confirm": { body: ConfirmBody; answer: ConfirmAnswer };
+  "/oc2/surface": { body: SurfaceBody; answer: Surface | NotHosted | Refused };
+  "/oc2/surface/confirm": { body: ConfirmBody; answer: ConfirmAnswer | Refused };
   "/oc2/tools/execute": { body: ToolExecuteBody; answer: ToolReply };
   "/oc2/tools/wait": { body: ToolCallKey; answer: ToolReply };
   "/oc2/tools/cancel": { body: ToolCallKey; answer: ToolReply };
-  "/oc2/pre_user": { body: PreUserBody; answer: PreUserAnswer };
+  "/oc2/pre_user": { body: PreUserBody; answer: PreUserAnswer | Refused };
   "/oc2/marker": { body: { session_id: string }; answer: MarkerAnswer };
   "/oc2/rows": { body: RowsBody; answer: { rows?: StoredRow[] } };
   "/oc2/step/refused": { body: StepRefusedBody; answer: unknown };
