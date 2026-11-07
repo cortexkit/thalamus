@@ -25,7 +25,7 @@ tests pin them.
 | Member | `thalamus-harness` (OpenCode 2) | `thalamus-pi` (Pi heads) |
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
-| ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix` |
+| ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.export` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.export` |
 | capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `call_identity`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `history_intake` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `finish_reason`, `live_events`, `live_ids`, `message_senders`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `notices`, `message_marks`, `head_selection` |
 | `delivery_order_modes` | `tool_result`, `turn_system`, `steer`, `idle_start` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
@@ -38,6 +38,8 @@ Both modules also serve the `compaction-runner/v1` ops (`session.entries`,
 `session.apply_view`, `session.applied_view`) to a session's own compaction provider
 (see [Compaction](#compaction)). A group joins a host's list only once that host serves
 it end to end; anything else is refused when a send or plan asks for it.
+`session.export` is a Thalamus extension, not an llm-runner op (see
+[Moving a head to Broca](#moving-a-head-to-broca-sessionexport)).
 
 ## Sessions
 
@@ -205,6 +207,51 @@ expires at its last activity plus its retention; the removal is journaled outsid
 store and the session's records are erased within five minutes. Reads of an expired
 session are refused `expired`.
 
+## Moving a head to Broca (`session.export`)
+
+Core moves a head from this runner to Broca, CortexKit's own model runner: it holds the
+head (sends it nothing more), calls `session.export {session_ref}` on the session's
+route, and hands the file it names to Broca's `session.import`. Only the session's owner
+may call it, and `session_ref` must be the route's own session.
+
+- **Files.** Both are written owner-only under a temporary name and renamed into place,
+  in Broca's import folder, `<data home>/cortexkit/broca/import-sources/` (the data home
+  as every CortexKit store resolves it: `XDG_DATA_HOME`, else the platform's data folder),
+  created owner-only when missing.
+  - The export: on OpenCode 2, the server's own export of the session
+    (`GET /api/experimental/session/{id}/export`, its `data` member byte for byte), as
+    `<name>.json`; on Pi, a copy of the session's journal up to its last complete line,
+    as `<name>.jsonl`. The live journal is only read.
+  - The side file, `<name>.sends.json`: a JSON array, one row per send, oldest first.
+    A send that wrote a message is `{mid, send_id, client_message_id?, sender, marks?,
+    delivered_as, template?}`; a send that rode a tool result is listed by the carrying
+    call's `call_key` instead of `mid`, with the `text` it carried. `sender` is the
+    sending module's id; `marks` holds only `speaks_for {agent_id}` and `notice`;
+    `delivered_as` is `queue` (a plain or interrupting send), `steer`, `idle_start` or
+    `tool_result`; `template` names the plan template a send was rendered from. Only
+    messages and calls the history still holds are listed. A turn note (`turn_system`)
+    has no row: it is shown only until the next user message, and the first request
+    after the move starts with one.
+- **Answer.** `{path, sha256, messages, newest_mid, tag_floor}` on OpenCode 2, where
+  `messages` counts the export's `messages` list, and `{path, sha256, bytes, newest_mid,
+  tag_floor}` on Pi. `sha256` is the export file's digest, `newest_mid` the newest
+  message the runner stored (an OpenCode 2 message id or a Pi entry id), and `tag_floor`
+  the highest part number any of the session's model requests showed, messages since
+  undone included, and at least a moved head's numbering checkpoint; `null` when the
+  session's requests show no numbers.
+- **Refusals.** Nothing is written when it is refused. `session_not_held` while
+  anything is still on its way to the session: a run whose prompt hasn't reached the
+  host, an ordered send still waiting for the point it may go out at (such as the next
+  tool result), a delivery not yet bound to the message it wrote, a pending plan change,
+  a started head not yet taken over with `session.adopt`, a moved head's first history
+  intake still running, or a session the runner doesn't hold. `session_busy` while a run is active or
+  the host can't say the session is idle. Both are worth asking again, and
+  `detail.condition` names what failed. What the runner holds is checked under the
+  session's lock, and checked again after the host has written the export: a send or
+  message that arrived meanwhile refuses it as `session_not_held`
+  (`changed_during_export`). A host that can't export (Claude Code) refuses
+  `unsupported`.
+
 ## Refusals
 
 The codes are the contract's. The ones this runner gives most often:
@@ -221,5 +268,6 @@ The codes are the contract's. The ones this runner gives most often:
 | `unknown_mid`, `unknown_run`, `cursor_expired` | A read names a message, run or cursor the session does not hold. |
 | `reply_too_large` | One message does not fit a 4 MiB frame. |
 | `expired` | The session is past its retention. |
+| `session_busy`, `session_not_held` | `session.export` while a run is active, or while something is still on its way to the session. |
 | `context_ceiling` | The session's last model step was refused at the context ceiling and no newer view has arrived. |
 | `transient` | The host is unavailable or its transport failed; retrying may succeed. |

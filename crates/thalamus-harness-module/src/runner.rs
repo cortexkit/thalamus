@@ -26,6 +26,7 @@ mod directives;
 mod dispatched_calls;
 mod event_publish;
 mod events;
+pub mod export;
 mod head_selection;
 mod history;
 pub mod host;
@@ -361,6 +362,8 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_REFRESH,
     ops::SESSION_REFRESH_POLICY,
     ops::SESSION_FLUSH_PREFIX,
+    // A Thalamus extension, not an llm-runner op: core moves a held head to Broca with it.
+    export::SESSION_EXPORT,
 ];
 
 /// OpenCode 2's groups: what its host, its plugin and the shared runner serve end to end
@@ -497,6 +500,8 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_MEDIA_READ,
     ops::SESSION_OUTPUT_REFS,
     ops::SESSION_OUTPUT_REF_READ,
+    // A Thalamus extension, not an llm-runner op: core moves a held head to Broca with it.
+    export::SESSION_EXPORT,
 ];
 /// The delivery list modes OpenCode 2 sessions take. Its plugin appends a `tool_result`
 /// send to the tool result it rode, and hands a `turn_system` send to the session's
@@ -705,6 +710,7 @@ pub fn serves(method: &str, _params: Option<&Value>) -> bool {
     OPS.contains(&method)
         || UNSERVED_OPS.contains(&method)
         || method == HOST_START_EXTENSION
+        || method == export::SESSION_EXPORT
         || compaction::COMPACTION_RUNNER_OPS.contains(&method)
 }
 
@@ -2031,6 +2037,7 @@ impl Runner {
             ),
             ops::SESSION_REFRESH_POLICY => text(self.refresh_policy(binding, &params).await?),
             ops::SESSION_FLUSH_PREFIX => text(self.flush_prefix(binding, &params).await?),
+            export::SESSION_EXPORT => text(self.export(binding, &params).await?),
             // Subscriptions stream; the wire serves them through `subscribe`.
             ops::SESSION_SUBSCRIBE => Err(Refusal::invalid("method")),
             _ => Err(Refusal::invalid("method")),

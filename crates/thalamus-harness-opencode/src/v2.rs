@@ -311,6 +311,35 @@ pub struct SessionLog {
 }
 
 impl Client {
+    /// The session's complete export, `GET /api/experimental/session/:id/export`, as
+    /// OpenCode 2.2.3 serves it: `{data: {info, messages}}`, the session's own record and
+    /// every message it projects, oldest first. The answer is the `data` member's bytes
+    /// exactly as the server wrote them, so a reader that checks a digest of the file it
+    /// is given checks OpenCode's own text; decoding into a `Value` would sort every
+    /// object's keys. `None` when the server holds no such session. The whole history
+    /// comes in one reply, so this reads longer and larger replies than any other route.
+    pub async fn session_export(&self, session: &str) -> Result<Option<bytes::Bytes>, ClientError> {
+        /// A head holding months of messages and their photos exports in one reply.
+        const EXPORT_BUDGET: Duration = Duration::from_secs(300);
+        const EXPORT_BYTES: usize = 2 * 1024 * 1024 * 1024;
+        #[derive(serde::Deserialize)]
+        struct Reply<'a> {
+            #[serde(borrow)]
+            data: &'a serde_json::value::RawValue,
+        }
+        let path = format!("/api/experimental/session/{}/export", segment(session));
+        let Some(body) = self
+            .http
+            .raw_json(&path, EXPORT_BUDGET, EXPORT_BYTES)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let reply: Reply<'_> =
+            serde_json::from_slice(&body).map_err(|_| ClientError::InvalidResponse)?;
+        Ok(Some(body.slice_ref(reply.data.get().as_bytes())))
+    }
+
     /// The durable events of `session` after its sequence `after`, read from the server's
     /// session log, `GET /api/experimental/session/:id/log?after=<seq>&follow=false`.
     /// OpenCode marks the route experimental; this reads it as OpenCode 2.2.3 (the version
