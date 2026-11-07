@@ -36,10 +36,17 @@
 //   (`$.session.compact`), to see whether a plugin can start a compaction;
 // * records what Claude Code injects on its own (system prompt sections,
 //   first-message context blocks, per-request attachments such as the
-//   environment block) and, when CCSPIKE_SURFACE is "strip", removes them.
+//   environment block) and, when CCSPIKE_SURFACE is "strip", removes them;
+// * when CCSPIKE_STEP_RULES holds a JSON list of rules
+//   `{ turn, index, model?, effort? }`, sends the main loop's step `index`
+//   (from 0) of its `turn`-th turn (from 1) with that model and effort
+//   (`next({ ...e, model, effort })`); every other step goes as the engine
+//   resolved it. The turn.step file records both what the hook received and
+//   what it sent.
 
 let seq = 0;
 let outDir;
+let mainTurns = 0;
 
 function clip(value, n) {
   const s = typeof value === "string" ? value : JSON.stringify(value);
@@ -86,6 +93,7 @@ export function register(on) {
 
   on("turn.start", async ($, e, next) => {
     if (outDir === undefined) outDir = await $.env.get("CCSPIKE_OUT");
+    if (e.agentId === undefined) mainTurns += 1;
     const r = await next(e);
     if (outDir) await $.fs.write(`${outDir}/${fileName("turn.start")}`, JSON.stringify({ e, r }, null, 1));
     return r;
@@ -96,11 +104,29 @@ export function register(on) {
     const api = await $.session.messages({ as: "api" });
     const rows = await $.session.messages();
     const usage = await $.session.usage();
+    const rulesText = await $.env.get("CCSPIKE_STEP_RULES");
+    let sent = e;
+    if (rulesText && e.agentId === undefined) {
+      const rule = JSON.parse(rulesText).find((r) => r.turn === mainTurns && r.index === e.index);
+      if (rule) {
+        sent = { ...e };
+        if (rule.model !== undefined) sent.model = rule.model;
+        if (rule.effort !== undefined) sent.effort = rule.effort;
+      }
+    }
     const name = fileName("turn.step");
-    if (outDir) await $.fs.write(`${outDir}/${name}`, JSON.stringify({ e, api, rows, usage }, null, 1));
-    $.ui.log(`CCSPIKE turn.step index=${e.index} messageCount=${e.messageCount} api=${api.length}`, { to: "debug" });
-    const result = yield* next(e);
-    if (outDir) await $.fs.write(`${outDir}/${fileName("turn.step-result")}`, JSON.stringify({ e, result }, null, 1));
+    if (outDir) {
+      await $.fs.write(`${outDir}/${name}`,
+        JSON.stringify({ e, sent, turn: mainTurns, api, rows, usage }, null, 1));
+    }
+    $.ui.log(`CCSPIKE turn.step turn=${mainTurns} index=${e.index} model=${e.model} effort=${e.effort} ` +
+      `sent.model=${sent.model} sent.effort=${sent.effort} messageCount=${e.messageCount} api=${api.length}`,
+      { to: "debug" });
+    const result = yield* next(sent);
+    if (outDir) {
+      await $.fs.write(`${outDir}/${fileName("turn.step-result")}`,
+        JSON.stringify({ e, sent, turn: mainTurns, result }, null, 1));
+    }
     return result;
   });
 

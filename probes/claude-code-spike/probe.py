@@ -24,6 +24,7 @@ Each scenario folder ends up with:
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import fcntl
 import json
@@ -38,6 +39,7 @@ import termios
 import threading
 import time
 import traceback
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -71,6 +73,7 @@ class Run:
         self.seed_config()
         self.server, self.port = standin.start(self.out, self.cfg, self.cwd)
         self.notes: list[dict] = []
+        self.children: list[subprocess.Popen] = []  # helper servers to stop at the end
         self.count = 0
         self._watching = True
         threading.Thread(target=self._watch_sessions, daemon=True).start()
@@ -200,6 +203,12 @@ class Run:
                     t.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(p, t)
         self._watching = False
+        for child in self.children:
+            child.terminate()
+            try:
+                child.wait(5)
+            except subprocess.TimeoutExpired:
+                child.kill()
         time.sleep(0.1)
         (self.out / "notes.json").write_text(json.dumps(self.notes, indent=1))
         (self.out / "paths.json").write_text(json.dumps({"run": str(self.dir), "cwd": str(self.cwd),
@@ -628,6 +637,349 @@ def sc_surface_strip(run: Run):
                   env={"CCSPIKE_SURFACE": "strip"})
 
 
+# ---------------------------------------------------------------------------
+# Parity spikes: MCP tools/list_changed, a model switch from turn.step, and
+# image and document blocks on stdin
+# ---------------------------------------------------------------------------
+
+PLAN_SYSTEM = "You are the plan runner. Use only the plan's tools."
+ALLOW_ALL = "mcp__plan__echo,mcp__plan__retired,mcp__plan__fresh"
+
+
+def plan_flags(mcp: dict, allowed: str) -> list[str]:
+    """The flags the module's Claude Code host launches with (process.rs):
+    MCP tools only, no settings files, refusals instead of questions."""
+    return ["--tools", "", "--strict-mcp-config", "--mcp-config", json.dumps(mcp),
+            "--setting-sources", "", "--permission-mode", "dontAsk", "--allowedTools", allowed,
+            "--system-prompt", PLAN_SYSTEM]
+
+
+def dynamic_mcp(run: Run, transport: str) -> tuple[dict, Path]:
+    """Start mcp_dynamic.py for `transport` (stdio, http-get, http-noget or
+    http-modern) and return the --mcp-config value and its control folder."""
+    ctl = run.out / "mcp"
+    ctl.mkdir(parents=True, exist_ok=True)
+    script = str(HERE / "mcp_dynamic.py")
+    if transport == "stdio":
+        return {"mcpServers": {"plan": {"type": "stdio", "command": "python3",
+                                       "args": [script, "--ctl", str(ctl)]}}}, ctl
+    args = [sys.executable, script, "--ctl", str(ctl), "--http"]
+    if transport in ("http-get", "http-modern"):
+        args.append("--get")
+    if transport == "http-modern":
+        args += ["--protocol", "2026-07-28"]
+    run.children.append(subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=open(ctl / "stderr.txt", "w")))
+    port_file = ctl / "port"
+    deadline = time.time() + 10
+    while not port_file.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    port = port_file.read_text().strip()
+    return {"mcpServers": {"plan": {"type": "http", "url": f"http://127.0.0.1:{port}/mcp"}}}, ctl
+
+
+def mcp_log(ctl: Path) -> list[dict]:
+    try:
+        return [json.loads(x) for x in (ctl / "mcp.log").read_text().splitlines() if x.strip()]
+    except OSError:
+        return []
+
+
+def wait_listed(ctl: Path, state: int, timeout: float) -> dict | None:
+    """Wait until the server has answered a tools/list in `state`."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for e in mcp_log(ctl):
+            if e.get("kind") == "listed" and e.get("state") == state:
+                return e
+        time.sleep(0.1)
+    return None
+
+
+def change_list(run: Run, ctl: Path, state: int, wait: float = 15.0):
+    """Change the server's list by its state file, then wait for a re-list."""
+    t0 = time.time()
+    (ctl / "state").write_text(str(state))
+    got = wait_listed(ctl, state, wait)
+    run.note("list changed by the state file", state=state, relisted=got is not None,
+             relisted_after_s=got and round(got["t"] - t0, 3))
+
+
+def note_turn(run: Run, label: str, r: dict | None):
+    run.note("turn-result", label=label, subtype=r and r.get("subtype"), is_error=r and r.get("is_error"),
+             result=r and str(r.get("result"))[:300], denials=r and r.get("permission_denials"))
+
+
+def sc_mcp_between(run: Run, transport: str, allowed: str = ALLOW_ALL):
+    """Spike 1: the tool list changes between two turns.
+
+    Turn 1 calls `retired` (listed at start). Then the server switches to
+    (echo, fresh) and notifies. Turn 2 calls `fresh`, turn 3 `retired` again."""
+    mcp, ctl = dynamic_mcp(run, transport)
+    s = run.stream("stream", plan_flags(mcp, allowed))
+    note_turn(run, "retired before the change", s.turn("[[script:mcp-retired]] call the retired tool"))
+    time.sleep(1.0)
+    change_list(run, ctl, 1)
+    time.sleep(1.0)
+    note_turn(run, "fresh after the change", s.turn("[[script:mcp-fresh]] call the fresh tool"))
+    note_turn(run, "retired after the change", s.turn("[[script:mcp-retired]] call the retired tool again"))
+    s.close()
+
+
+def sc_mcp_midturn(run: Run, transport: str):
+    """Spike 1, mid-turn: the server changes its list inside a tool call (it
+    notifies before that call's result), and the turn's next model request
+    calls `fresh`. Turn 1 adds `fresh`; turn 2 runs the same plan, whose call
+    switches the list back, so its call of `fresh` is to a removed tool."""
+    mcp, ctl = dynamic_mcp(run, transport)
+    s = run.stream("stream", plan_flags(mcp, ALLOW_ALL))
+    note_turn(run, "switch in a call, then fresh (added)",
+              s.turn("[[script:mcp-switch]] switch inside a call, then call fresh"))
+    note_turn(run, "switch in a call, then fresh (removed)",
+              s.turn("[[script:mcp-switch]] switch back inside a call, then call fresh"))
+    s.close()
+
+
+def sc_mcp_inflight(run: Run, transport: str):
+    """Spike 1, mid-turn: the list changes while a model request is in
+    flight (the stand-in holds it), and the held reply calls `fresh`. Turn 1
+    adds `fresh` while held; turn 2 removes it while held."""
+    mcp, ctl = dynamic_mcp(run, transport)
+    s = run.stream("stream", plan_flags(mcp, ALLOW_ALL))
+    for state, label in ((1, "fresh added while the request was held"),
+                         (2, "fresh removed while the request was held")):
+        (run.out / "release-held").unlink(missing_ok=True)
+        before = run.request_count()
+        n = s.results()
+        s.user(f"[[script:mcp-held-fresh]] {label}")
+        held = run.wait_request(lambda e: e["seq"] > before and e.get("kind") == "main", 30)
+        run.note("request held", seq=held and held["seq"])
+        change_list(run, ctl, state, wait=10)
+        time.sleep(0.5)
+        run.release("release-held")
+        note_turn(run, label, s.wait_nth_result(n + 1, 60))
+    s.close()
+
+
+def sc_mcp_burst(run: Run, transport: str = "stdio"):
+    """Spike 1: pairs of list changes in quick succession between turns
+    (0.3 s, 0.6 s and 1.5 s apart), to time Claude Code's re-lists; then a
+    turn calls `retired`, listed in the final state, to see whether the
+    last change was taken."""
+    mcp, ctl = dynamic_mcp(run, transport)
+    s = run.stream("stream", plan_flags(mcp, ALLOW_ALL))
+    note_turn(run, "first turn", s.turn("[[script:plain]] a first turn"))
+    state = 0
+    for gap in (0.3, 0.6, 1.5):
+        t0 = time.time()
+        state += 1
+        (ctl / "state").write_text(str(state))
+        time.sleep(gap)
+        state += 1
+        (ctl / "state").write_text(str(state))
+        time.sleep(3.0)
+        lists = [round(e["t"] - t0, 3) for e in mcp_log(ctl) if e.get("kind") == "listed" and e["t"] >= t0]
+        run.note("burst", gap_s=gap, states=[state - 1, state], relisted_at_s=lists,
+                 last_list_state=[e for e in mcp_log(ctl) if e.get("kind") == "listed"][-1].get("state"))
+    note_turn(run, "retired after the bursts", s.turn("[[script:mcp-retired]] call the retired tool"))
+    s.close()
+
+
+# The model and effort the mod's turn.step hook sends, by turn (from 1) and
+# step index (from 0). claude-opus-4-5 takes effort; claude-haiku-4-5 has a
+# smaller window than the session's claude-haiku-5-5 (1,000,000).
+STEP_RULES = [
+    {"turn": 2, "index": 0, "model": "claude-opus-4-5", "effort": "high"},
+    {"turn": 3, "index": 1, "model": "claude-opus-4-5", "effort": "low"},
+    {"turn": 4, "index": 0, "model": "sonnet"},
+    {"turn": 5, "index": 0, "model": "claude-haiku-4-5"},
+    {"turn": 7, "index": 0, "model": "claude-haiku-4-5"},
+    # Effort alone, on the session's model: on a step whose new input is tool
+    # results, on a step with a prompt (step 1 then left alone), and a number.
+    {"turn": 9, "index": 1, "effort": "high"},
+    {"turn": 10, "index": 0, "effort": "low"},
+    {"turn": 11, "index": 0, "effort": 4000},
+]
+STEP_PROMPTS = [
+    "[[script:one-tool]] turn 1: no switch",
+    "[[script:one-tool]] turn 2: step 0 on claude-opus-4-5 with effort high, step 1 left alone",
+    "[[script:one-tool]] turn 3: step 0 left alone, step 1 on claude-opus-4-5 with effort low",
+    "[[script:plain]] turn 4: the alias sonnet",
+    "[[script:usage-170000]] turn 5: claude-haiku-4-5 reports 170000 input tokens",
+    "[[script:plain]] turn 6: next turn, no switch",
+    "[[script:usage-190000]] turn 7: claude-haiku-4-5 reports 190000 input tokens",
+    "[[script:plain]] turn 8: next turn, no switch",
+    "[[script:one-tool]] turn 9: step 1 (tool results) with effort high, model left alone",
+    "[[script:one-tool]] turn 10: step 0 with effort low, step 1 left alone",
+    "[[script:one-tool]] turn 11: step 0 with effort 4000, step 1 left alone",
+]
+
+
+def sc_step_model(run: Run):
+    """Spike 2: the mod's turn.step hook sends some steps with another model
+    and effort (STEP_RULES). After every turn the driver asks for the context
+    usage Claude Code computes (get_context_usage) and keeps the answer."""
+    env = {"CCSPIKE_STEP_RULES": json.dumps(STEP_RULES)}
+    s = run.stream("stream", ["--permission-mode", "bypassPermissions"], env)
+    for i, prompt in enumerate(STEP_PROMPTS, 1):
+        before = run.request_count()
+        r = s.turn(prompt)
+        reqs = run.server.state.recorder.entries[before:]  # type: ignore[attr-defined]
+        run.note("turn-result", turn=i, subtype=r and r.get("subtype"), kinds=[e.get("kind") for e in reqs],
+                 model_usage=r and {k: {"contextWindow": v.get("contextWindow"), "inputTokens": v.get("inputTokens")}
+                                    for k, v in (r.get("modelUsage") or {}).items()})
+        rid = f"ctx-{i}"
+        start = len(s.events)
+        s.send({"type": "control_request", "request_id": rid, "request": {"subtype": "get_context_usage"}})
+        ev = s.wait(lambda e: e.get("type") == "control_response"
+                    and (e.get("response") or {}).get("request_id") == rid, timeout=15, start=start)
+        (run.out / f"context-usage-{i}.json").write_text(json.dumps(ev, indent=1))
+        resp = ((ev or {}).get("response") or {}).get("response") or {}
+        run.note("context-usage", turn=i, **{k: resp.get(k) for k in (
+            "model", "maxTokens", "rawMaxTokens", "totalTokens", "percentage", "autocompactSource",
+            "isAutoCompactEnabled", "autoCompactThreshold")})
+    s.close()
+
+
+def png_bytes(width: int, height: int, rgb=(200, 30, 30)) -> bytes:
+    """A valid PNG of one colour."""
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+    raw = (b"\x00" + bytes(rgb) * width) * height
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def bmp_bytes(width: int = 2, height: int = 2) -> bytes:
+    """A valid 24-bit BMP of one colour, a format the Messages API does not take."""
+    row = b"\x10\x20\xc0" * width
+    row += b"\x00" * ((4 - len(row) % 4) % 4)
+    pixels = row * height
+    header = struct.pack("<2sIHHI", b"BM", 54 + len(pixels), 0, 0, 54)
+    dib = struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0, len(pixels), 2835, 2835, 0, 0)
+    return header + dib + pixels
+
+
+def pdf_bytes(text: str) -> bytes:
+    """A valid one-page PDF showing `text`."""
+    stream = f"BT /F1 18 Tf 20 70 Td ({text}) Tj ET".encode()
+    objects = [
+        b"<</Type/Catalog/Pages 2 0 R>>",
+        b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 144]/Contents 4 0 R"
+        b"/Resources<</Font<</F1 5 0 R>>>>>>",
+        b"<</Length %d>>\nstream\n" % len(stream) + stream + b"\nendstream",
+        b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    for off in offsets:
+        out += b"%010d 00000 n \n" % off
+    out += b"trailer\n<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    return bytes(out)
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+def image_block(data: bytes, media_type: str = "image/png") -> dict:
+    return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64(data)}}
+
+
+def document_block(data: bytes, media_type: str = "application/pdf") -> dict:
+    return {"type": "document", "source": {"type": "base64", "media_type": media_type, "data": b64(data)}}
+
+
+def text_block(text: str) -> dict:
+    return {"type": "text", "text": text}
+
+
+def media_flags(run: Run) -> list[str]:
+    mcp = {"mcpServers": {"plan": {"type": "stdio", "command": "python3",
+                                   "args": [str(HERE / "mcp_stub.py"), str(run.out / "mcp.log")]}}}
+    return plan_flags(mcp, "mcp__plan__echo") + ["--replay-user-messages"]
+
+
+def send_content(s: Stream, content) -> None:
+    s.send({"type": "user", "message": {"role": "user", "content": content},
+            "parent_tool_use_id": None, "session_id": ""})
+
+
+def media_turn(run: Run, s: Stream, label: str, content, timeout: float = 60.0) -> dict | None:
+    before = run.request_count()
+    n = s.results()
+    send_content(s, content)
+    r = s.wait_nth_result(n + 1, timeout)
+    run.note("media-turn", label=label, subtype=r and r.get("subtype"), is_error=r and r.get("is_error"),
+             result=r and str(r.get("result"))[:400], requests=run.request_count() - before,
+             alive=s.p.poll() is None)
+    return r
+
+
+def config_files(run: Run):
+    """Note every file Claude Code left in its config folder, with sizes, to
+    see whether media went anywhere but the session file."""
+    run.note("config files", files=sorted(f"{p.relative_to(run.cfg)} ({p.stat().st_size} bytes)"
+                                          for p in run.cfg.rglob("*") if p.is_file()))
+
+
+def sc_media(run: Run):
+    """Spike 3: stdin user lines whose content carries image and document
+    blocks, in one session. What was sent is kept in out/media-sent.json."""
+    cases = [
+        ("image", [text_block("[[script:plain]] media: text and a PNG"), image_block(png_bytes(8, 8))]),
+        ("document", [text_block("[[script:plain]] media: text and a PDF"),
+                      document_block(pdf_bytes("ccspike pdf"))]),
+        ("image-only", [image_block(png_bytes(8, 8, (30, 200, 30)))]),
+        ("image-large", [text_block("[[script:plain]] media: a 2400x1800 PNG"),
+                         image_block(png_bytes(2400, 1800, (30, 30, 200)))]),
+        ("image-and-document", [text_block("[[script:plain]] media: both"),
+                                image_block(png_bytes(8, 8, (200, 200, 30))),
+                                document_block(pdf_bytes("second pdf"))]),
+    ]
+    s = run.stream("stream", media_flags(run))
+    for label, content in cases:
+        media_turn(run, s, label, content)
+    note_turn(run, "plain after the media", s.turn("[[script:plain]] media: a plain turn after them"))
+    (run.out / "media-sent.json").write_text(json.dumps(dict(cases)))
+    s.close()
+    config_files(run)
+
+
+def sc_media_unsupported(run: Run):
+    """Spike 3: blocks the Messages API does not take (or that are malformed),
+    each in a process of its own, followed by a plain turn to see whether the
+    process is still usable."""
+    say = text_block("[[script:plain]] media: an unusual block")
+    cases = [
+        ("audio-block", [say, {"type": "audio", "source": {"type": "base64", "media_type": "audio/wav",
+                                                            "data": b64(b"RIFF\x24\x00\x00\x00WAVE")}}]),
+        ("image-bmp", [say, image_block(bmp_bytes(), "image/bmp")]),
+        ("image-png-labelled-jpeg", [say, image_block(png_bytes(8, 8, (90, 90, 90)), "image/jpeg")]),
+        ("image-bad-base64", [say, {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                                 "data": "this is not base64!!"}}]),
+        ("document-zip", [say, document_block(b"PK\x05\x06" + b"\x00" * 18, "application/zip")]),
+        ("document-text-source", [say, {"type": "document", "source": {"type": "text", "media_type": "text/plain",
+                                                                        "data": "a plain text document"}}]),
+        ("image-url-source", [say, {"type": "image", "source": {"type": "url",
+                                                                 "url": "https://example.invalid/ccspike.png"}}]),
+    ]
+    for label, content in cases:
+        s = run.stream(label, media_flags(run))
+        media_turn(run, s, label, content, timeout=40)
+        if s.p.poll() is None:
+            note_turn(run, f"plain after {label}", s.turn("[[script:plain]] media: a plain turn after it", 40))
+        s.close()
+    (run.out / "media-sent.json").write_text(json.dumps(dict(cases)))
+    config_files(run)
+
+
 def scenarios() -> dict:
     sc: dict = {
         "types": sc_types,
@@ -644,6 +996,20 @@ def scenarios() -> dict:
     sc["compactkeep0-own"] = lambda run: sc_compact(run, "own", keep="0", resume=True)
     sc["compactplugin"] = sc_compact_plugin
     sc["surfacestrip"] = sc_surface_strip
+    for transport in ("stdio", "http-get", "http-noget"):
+        sc[f"mcp-between-{transport}"] = (lambda t: lambda run: sc_mcp_between(run, t))(transport)
+        sc[f"mcp-midturn-{transport}"] = (lambda t: lambda run: sc_mcp_midturn(run, t))(transport)
+        sc[f"mcp-inflight-{transport}"] = (lambda t: lambda run: sc_mcp_inflight(run, t))(transport)
+    sc["mcp-between-http-modern"] = lambda run: sc_mcp_between(run, "http-modern")
+    # Permissions for a tool that arrives later: --allowedTools naming only the
+    # tools listed at launch, or the whole server.
+    sc["mcp-between-stdio-allow-launch"] = lambda run: sc_mcp_between(run, "stdio",
+                                                                      "mcp__plan__echo,mcp__plan__retired")
+    sc["mcp-between-stdio-allow-server"] = lambda run: sc_mcp_between(run, "stdio", "mcp__plan")
+    sc["mcp-burst-stdio"] = sc_mcp_burst
+    sc["stepmodel"] = sc_step_model
+    sc["media"] = sc_media
+    sc["media-unsupported"] = sc_media_unsupported
     # Auto-compaction points. Each run reports one context size, then sends
     # another prompt and records whether a compaction ran before it.
     auto = []

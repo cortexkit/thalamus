@@ -94,6 +94,31 @@ PLANS: dict[str, list[dict]] = {
         {"tools": [{"name": "mcp__plan__echo", "input": {"text": "hello over mcp"}}]},
         {"text": "MCP tool answered."},
     ],
+    # For mcp_dynamic.py, whose list is (echo, retired) and, after a change,
+    # (echo, fresh). Each calls one tool, then answers.
+    "mcp-retired": [
+        {"tools": [{"name": "mcp__plan__retired", "input": {}}]},
+        {"text": "The retired tool answered."},
+    ],
+    "mcp-fresh": [
+        {"tools": [{"name": "mcp__plan__fresh", "input": {}}]},
+        {"text": "The fresh tool answered."},
+    ],
+    # The list changes inside the first call (the server notifies before that
+    # call's result); the second model request of the same turn calls `fresh`.
+    "mcp-switch": [
+        {"tools": [{"name": "mcp__plan__echo", "input": {"text": "switch-now"}}]},
+        {"tools": [{"name": "mcp__plan__fresh", "input": {}}]},
+        {"text": "Switched inside the turn."},
+    ],
+    # The first request is held until {out}/release-held exists, so the driver
+    # can change the list while that request is in flight; its reply calls
+    # `fresh`.
+    "mcp-held-fresh": [
+        {"hold": 30, "hold_file": "{out}/release-held",
+         "tools": [{"name": "mcp__plan__fresh", "input": {}}]},
+        {"text": "Held, then called fresh."},
+    ],
 }
 
 
