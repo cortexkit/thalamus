@@ -1119,16 +1119,9 @@ impl Store {
                 Ok((value, appended || lifetime, finished, hints, turns))
             })
             .map_err(|error| typed_store_error(changed.into_inner(), error))?;
-        // The transaction has committed. Queueing a notice performs no store or bus I/O.
-        // A turn's start goes ahead of its steps, and its end after them.
-        if let (Some(publisher), Some(mut hints)) = (publisher, hints) {
-            hints.sort_by_key(crate::session_events::Notice::step_position);
-            let (ended, started): (Vec<_>, Vec<_>) = turns
-                .into_iter()
-                .partition(|turn| turn.event_name == "turn_ended");
-            for notice in started.into_iter().chain(hints).chain(ended) {
-                publisher.enqueue(notice);
-            }
+        // The transaction has committed. Queueing never waits on the bus.
+        if let (Some(publisher), Some(hints)) = (publisher, hints) {
+            super::event_publish::queue(&publisher, turns, hints);
         }
         self.finish_routing(session_ref, finished);
         // `with_conn_fenced` has committed by the time it returns, so a woken subscriber
