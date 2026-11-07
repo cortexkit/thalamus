@@ -13,7 +13,8 @@
 //! - [`share`] says which listed rows each plugin sees, by fields of the vault's own rows.
 //! - [`server`] answers the plugins over a Unix domain socket (a named pipe on Windows)
 //!   that only this user can open, and only with the token this start made. It passes
-//!   the vault's replies through untouched and never builds a receipt.
+//!   the vault's replies through untouched, so every credential id, account id, record
+//!   version and expiry a plugin reads is the vault's own.
 //! - [`fanout`] holds one vault watch and one insula watch and hands their notices to
 //!   every plugin that watches.
 //!

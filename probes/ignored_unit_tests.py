@@ -70,8 +70,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_renders_its_compaction_view_and_writes_a_marker",
     # The same Pi: a step whose thinking is billed only inside its output tokens reads on
-    # the provider's page with a reasoning estimate, the output less its counted reply,
-    # under the token family the page and every counted notice name.
+    # the provider's page with a reasoning estimate (the output less its counted reply),
+    # and the page and every notice carrying token counts name the tokenizer that counted
+    # them (`token_family`).
     "thalamus-harness-module pi_head::open::tests::real_pi_head_pages_carry_a_steps_reasoning_estimate",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_sends_a_reminder_with_the_next_tool_result",
     # The same Pi: a head held and idle is exported for its move to Broca, as a copy of
@@ -127,7 +128,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
     # A step whose thinking is billed only inside its output tokens (OpenCode 2 stores
     # `reasoning: 0`) reads on the provider's page with a reasoning estimate, the output
-    # less its counted reply, under the token family the page and every counted notice name.
+    # less its counted reply, and the page and every notice carrying token counts name the
+    # tokenizer that counted them (`token_family`).
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_pages_carry_a_steps_reasoning_estimate",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_starts_without_a_turn_and_takes_its_first_send",
     # A head moved in with a long history is adopted within a few seconds while its
@@ -282,8 +284,9 @@ LOCAL_HOST_BINARY = {
     # The same rig with the module's gateway between Claude Code and an in-process stand-in
     # model, a stand-in vault and a stand-in router, as a module start wires them: a run's
     # first model request goes out on the account routing chose for that run, and a turn
-    # ending on the provider's refusal carries the runner contract's class for it, a rate
-    # limit reaching routing for the account it chose.
+    # ending on the provider's refusal ends with the error class the llm-runner contract
+    # gives it (a 429 is `transient`, with its wait), and the rate limit is reported to
+    # routing for the account it chose.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_first_request_goes_out_on_the_account_routing_chose",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class",
     # The same gateway rig: after a turn that ended on the provider's 429, which Claude Code
@@ -426,7 +429,8 @@ LOCAL_CAPACITY = {
 # variable its parent sets is present. They run whenever their parent runs, in CI too.
 MODULE_PROCESSES = {
     # The module processes vault_relay::identity_tests start the way the daemon starts a
-    # module (its nonce pipe inherited, its SUBC_ variables set); each starts one host and
+    # module (inheriting the launch-nonce pipe that proves its identity to the daemon, with
+    # the daemon's `SUBC_*` environment variables set); each starts one host and
     # reports what that host holds.
     "thalamus-harness-module vault_relay::identity_tests::opencode2_module",
     "thalamus-harness-module pi_hosted::tests::identity::pi_head_module",

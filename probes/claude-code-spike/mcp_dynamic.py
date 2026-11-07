@@ -25,8 +25,7 @@ Transports:
                                             port written to <ctl>/port; with
                                             --get it serves a GET event stream
                                             for server messages, without it a
-                                            GET is refused with 405, as the
-                                            module's own MCP server does
+                                            GET is refused with 405
 
 Every message in and out, every HTTP request line and every state change is
 appended to `<ctl>/mcp.log` with a timestamp. A tool not in the current list
