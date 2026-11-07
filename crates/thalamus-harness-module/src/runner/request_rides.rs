@@ -339,7 +339,7 @@ impl Runner {
         };
         // The key, and the carrier when another runner minted it, that the carrying call is
         // served under: the receipt and the notice name the call by it.
-        let keys = super::call_identity::CallKeys::of(&session);
+        let keys = super::call_identity::CallKeys::of(session);
         let served = self.store.snapshot(session_ref, |tx| {
             super::notices::served_named(
                 &keys,

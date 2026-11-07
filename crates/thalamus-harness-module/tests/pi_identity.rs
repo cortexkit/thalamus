@@ -31,7 +31,10 @@ fn the_manifest_is_the_union_of_every_hosted_harness() {
         declarations["routing/v1"]["runner"]["default_harness"],
         "opencode2"
     );
-    assert_eq!(manifest["flow_operations"], serde_json::json!(["events_get"]));
+    assert_eq!(
+        manifest["flow_operations"],
+        serde_json::json!(["events_get"])
+    );
 }
 
 /// A storage descriptor for another module is refused before anything is opened, so a

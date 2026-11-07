@@ -446,8 +446,8 @@ fn imported_through(rig: &Rig, through: &str) {
     rig.runner
         .store
         .write(&reference, |tx| {
-            let (ordinal, written_at) = super::call_identity::index_of(tx)(through)?
-                .expect("the entry is indexed");
+            let (ordinal, written_at) =
+                super::call_identity::index_of(tx)(through)?.expect("the entry is indexed");
             let mut session = tx
                 .session::<SessionRecord>()?
                 .expect("the session is recorded");

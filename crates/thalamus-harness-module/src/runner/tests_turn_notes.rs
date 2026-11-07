@@ -447,14 +447,8 @@ fn the_boundary_choice_takes_turn_system_only_where_a_note_is_possible() {
         "no tool result is due"
     );
     let only = ordered(json!(["turn_system"]));
-    assert_eq!(
-        delivery::choose(&only, false, false, true, harness),
-        None
-    );
-    assert_eq!(
-        delivery::choose(&only, true, true, false, harness),
-        None
-    );
+    assert_eq!(delivery::choose(&only, false, false, true, harness), None);
+    assert_eq!(delivery::choose(&only, true, true, false, harness), None);
     // A runner that doesn't declare `turn_system` (the OpenCode 1 runner) never chooses it.
     assert_eq!(
         delivery::choose(&list, true, true, true, "opencode"),

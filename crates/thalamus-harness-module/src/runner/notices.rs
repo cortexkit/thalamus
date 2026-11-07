@@ -280,7 +280,10 @@ mod tests {
         };
         let pi = served("pi", &landing("e1", 2, "toolu_2", "reminder"));
         assert_eq!((pi.key.as_str(), pi.carrier), ("ses/e1/toolu_2", None));
-        let opencode2 = served("opencode2", &landing("msg_a", 1, "msg_a/call_2", "reminder"));
+        let opencode2 = served(
+            "opencode2",
+            &landing("msg_a", 1, "msg_a/call_2", "reminder"),
+        );
         assert_eq!(
             (opencode2.key.as_str(), opencode2.carrier),
             ("msg_a/call_2", None)

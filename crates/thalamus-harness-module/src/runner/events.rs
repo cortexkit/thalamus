@@ -1330,13 +1330,9 @@ impl Runner {
                         .prompt
                         .as_deref()
                         .is_some_and(|text| super::turn_notes::eligible(ordered, text));
-                let Some(mode) = super::delivery::choose(
-                    ordered,
-                    busy,
-                    tool_due,
-                    turn_system,
-                    &session.harness,
-                ) else {
+                let Some(mode) =
+                    super::delivery::choose(ordered, busy, tool_due, turn_system, &session.harness)
+                else {
                     continue;
                 };
                 if matches!(

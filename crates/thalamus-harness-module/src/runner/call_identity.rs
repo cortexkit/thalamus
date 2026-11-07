@@ -174,14 +174,24 @@ impl CallKeys {
 
     /// [`Self::pi`], for a call named by the reply's entry id `mid` and its call id, as
     /// live events and ride records name it.
-    pub(crate) fn pi_named(&self, index: Index<'_>, mid: &str, call: &str) -> rusqlite::Result<Keyed> {
+    pub(crate) fn pi_named(
+        &self,
+        index: Index<'_>,
+        mid: &str,
+        call: &str,
+    ) -> rusqlite::Result<Keyed> {
         let own = format!("{}/{mid}/{call}", self.session);
         self.served(index, mid, own, || pi_imported_key(mid, call))
     }
 
     /// The served key of a call this module keys `own` in message `mid` on a harness whose
     /// keys don't name the session (OpenCode 2).
-    pub(crate) fn derived(&self, index: Index<'_>, mid: &str, own: String) -> rusqlite::Result<Keyed> {
+    pub(crate) fn derived(
+        &self,
+        index: Index<'_>,
+        mid: &str,
+        own: String,
+    ) -> rusqlite::Result<Keyed> {
         let imported = own.clone();
         self.served(index, mid, own, || imported)
     }

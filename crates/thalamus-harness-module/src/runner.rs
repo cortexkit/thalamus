@@ -690,7 +690,9 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
 
 /// The description send admission checks a delivery list against for a session on
 /// `harness`: which delivery modes the runner takes.
-pub(crate) fn delivery_describe(harness: &str) -> cortexkit_role_llm_runner::describe::RoleDescribe {
+pub(crate) fn delivery_describe(
+    harness: &str,
+) -> cortexkit_role_llm_runner::describe::RoleDescribe {
     if harness == crate::pi_head::HARNESS {
         describe_pi_contract()
     } else if harness == crate::opencode2::HARNESS {
@@ -1506,10 +1508,7 @@ impl Runner {
             store,
             high_water,
             ledger,
-            BTreeMap::from([(
-                crate::pi_head::HARNESS.into(),
-                host as Arc<dyn host::Host>,
-            )]),
+            BTreeMap::from([(crate::pi_head::HARNESS.into(), host as Arc<dyn host::Host>)]),
             plans,
         )
     }
@@ -1915,11 +1914,7 @@ impl Runner {
         // parked session below included.
         if method == ops::SESSION_SEND {
             if let Some(object) = params.as_object() {
-                send::message_marks(
-                    binding,
-                    groups_for_harness(binding.harness()),
-                    object,
-                )?;
+                send::message_marks(binding, groups_for_harness(binding.harness()), object)?;
             }
         }
         if method != ops::ROLE_DESCRIBE && !self.reads_as_provider(binding, method) {

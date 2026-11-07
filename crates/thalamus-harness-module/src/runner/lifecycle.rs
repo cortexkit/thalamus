@@ -125,10 +125,7 @@ impl Runner {
                 let key = format!("runner:{reference}:{lineage_no}");
                 // Core's plan names the modules that may send to and read this head, as it
                 // does for a session a send creates.
-                let senders = super::delivery::validate_senders(
-                    &selected.plan,
-                    super::GROUPS_PI,
-                )?;
+                let senders = super::delivery::validate_senders(&selected.plan, super::GROUPS_PI)?;
                 let mut frozen = Map::new();
                 frozen.insert("plan".into(), Value::Object(selected.plan));
                 frozen.insert(

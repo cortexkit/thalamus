@@ -373,7 +373,10 @@ impl Runner {
                     }
                 }
                 let pi = harness == crate::pi_head::HARNESS;
-                let mid = event["event"]["mid"].as_str().unwrap_or_default().to_owned();
+                let mid = event["event"]["mid"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
                 let call = event["event"]["tool_call_id"]
                     .as_str()
                     .unwrap_or_default()

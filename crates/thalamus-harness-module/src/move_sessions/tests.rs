@@ -87,11 +87,8 @@ fn stores(owner: &str) -> Stores {
         params![digest, json],
     )
     .unwrap();
-    conn.execute(
-        "INSERT INTO runner_retention VALUES (?1,0,0)",
-        [&from_ref],
-    )
-    .unwrap();
+    conn.execute("INSERT INTO runner_retention VALUES (?1,0,0)", [&from_ref])
+        .unwrap();
     for (mid, ordinal, at) in [("e1", 1, 100), ("e2", 2, 200)] {
         conn.execute(
             "INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4)",
@@ -101,7 +98,10 @@ fn stores(owner: &str) -> Stores {
     }
     conn.execute(
         "INSERT INTO harness_runner_send(session_ref,send_id,seq,record) VALUES (?1,'send-1',1,?2)",
-        params![from_ref, json!({"delivery_id": format!("{from_ref}:d1")}).to_string()],
+        params![
+            from_ref,
+            json!({"delivery_id": format!("{from_ref}:d1")}).to_string()
+        ],
     )
     .unwrap();
     for wal in [1, 2] {
@@ -205,7 +205,10 @@ async fn a_moved_session_keeps_its_rows_under_its_new_reference() {
     .collect();
     let report = move_sessions(&args(&stores, false)).unwrap();
     let moved = &report.sessions[0];
-    assert_eq!((moved.from_ref.as_str(), moved.to_ref.as_str()), (stores.from_ref.as_str(), stores.to_ref.as_str()));
+    assert_eq!(
+        (moved.from_ref.as_str(), moved.to_ref.as_str()),
+        (stores.from_ref.as_str(), stores.to_ref.as_str())
+    );
     assert_eq!(
         moved.through,
         Some(Through {
@@ -219,7 +222,11 @@ async fn a_moved_session_keeps_its_rows_under_its_new_reference() {
     expected.remove("harness_delivery");
     assert_eq!(held(&stores.to, &stores.to_ref), expected);
     assert!(held(&stores.to, &stores.from_ref).is_empty());
-    assert_eq!(std::fs::read(&stores.from).unwrap(), source_bytes, "the source is only read");
+    assert_eq!(
+        std::fs::read(&stores.from).unwrap(),
+        source_bytes,
+        "the source is only read"
+    );
 
     let target = read(&stores.to);
     let record: Value = serde_json::from_str(
@@ -285,7 +292,10 @@ async fn a_moved_session_keeps_its_rows_under_its_new_reference() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(send, json!({"delivery_id": format!("{}:d1", stores.from_ref)}).to_string());
+    assert_eq!(
+        send,
+        json!({"delivery_id": format!("{}:d1", stores.from_ref)}).to_string()
+    );
     let delivery: String = target
         .query_row(
             "SELECT id FROM harness_delivery WHERE session=?1",
@@ -305,7 +315,11 @@ async fn a_moved_session_keeps_its_rows_under_its_new_reference() {
     // And the target opens again cleanly, as the module's next start opens it.
     let (store, ledger) = crate::tests::open(&stores.to);
     let high_water = ledger.lock().unwrap().high_water().unwrap();
-    assert!(!high_water.report().is_warning(), "{:?}", high_water.report());
+    assert!(
+        !high_water.report().is_warning(),
+        "{:?}",
+        high_water.report()
+    );
     high_water.close().unwrap();
     drop((store, ledger, high_water));
 }
@@ -339,7 +353,9 @@ async fn a_refused_move_changes_nothing() {
         prepare(&stores);
         let before = held(&stores.to, &stores.to_ref);
         let lineage = clock(&stores.to, "runner_lineage");
-        let error = move_sessions(&args(&stores, false)).unwrap_err().to_string();
+        let error = move_sessions(&args(&stores, false))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains(expected), "{error}");
         assert_eq!(held(&stores.to, &stores.to_ref), before, "{expected}");
         assert_eq!(clock(&stores.to, "runner_lineage"), lineage, "{expected}");
@@ -360,7 +376,14 @@ async fn a_refused_move_changes_nothing() {
     // A call still out: its late result would go to the old runner.
     for state in ["dispatched", "held"] {
         refused(
-            &|stores| insert_call(&Connection::open(&stores.from).unwrap(), &stores.from_ref, "e2/toolu_9", state),
+            &|stores| {
+                insert_call(
+                    &Connection::open(&stores.from).unwrap(),
+                    &stores.from_ref,
+                    "e2/toolu_9",
+                    state,
+                )
+            },
             "still dispatched or held: e2/toolu_9",
         );
     }
@@ -368,8 +391,11 @@ async fn a_refused_move_changes_nothing() {
     refused(
         &|stores| {
             let conn = Connection::open(&stores.from).unwrap();
-            conn.execute("CREATE TABLE runner_unknown (session_ref TEXT NOT NULL)", [])
-                .unwrap();
+            conn.execute(
+                "CREATE TABLE runner_unknown (session_ref TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
             conn.execute("INSERT INTO runner_unknown VALUES (?1)", [&stores.from_ref])
                 .unwrap();
         },
@@ -400,15 +426,22 @@ fn only_the_named_members_are_rewritten() {
         format!(r#"{{"session_ref":"{to}","turn":"{from}","seq":1}}"#)
     );
     // A step hint names no session.
-    assert_eq!(moved_event_body(r#"{"run_id":"r"}"#, &from, &to).unwrap(), r#"{"run_id":"r"}"#);
+    assert_eq!(
+        moved_event_body(r#"{"run_id":"r"}"#, &from, &to).unwrap(),
+        r#"{"run_id":"r"}"#
+    );
     assert!(moved_event_body(&format!(r#"{{"session_ref":"{to}"}}"#), &from, &to).is_err());
     let record = json!({"launch": {"session_ref": from, "model": from},
         "owner": {"principal": {"kind": "reserved", "module_id": "thalamus-pi"}}});
-    let moved: Value =
-        serde_json::from_str(&moved_record(&record.to_string(), &from, &to, "thalamus-pi", None).unwrap())
-            .unwrap();
+    let moved: Value = serde_json::from_str(
+        &moved_record(&record.to_string(), &from, &to, "thalamus-pi", None).unwrap(),
+    )
+    .unwrap();
     assert_eq!(moved["launch"], json!({"session_ref": to, "model": from}));
-    assert!(moved.get("imported_calls").is_none(), "a session with no entries imports no calls");
+    assert!(
+        moved.get("imported_calls").is_none(),
+        "a session with no entries imports no calls"
+    );
     assert!(moved_record(&record.to_string(), &to, &from, "thalamus-pi", None).is_err());
 }
 
@@ -416,8 +449,17 @@ fn only_the_named_members_are_rewritten() {
 fn the_command_line_is_closed() {
     let parsed = |words: &[&str]| parse(words.iter().map(OsString::from).collect());
     let full = [
-        "--from", "/a/store.db", "--to", "/b/store.db", "--runner-from", "thalamus-pi",
-        "--session", "s1", "--session", "s2", "--dry-run",
+        "--from",
+        "/a/store.db",
+        "--to",
+        "/b/store.db",
+        "--runner-from",
+        "thalamus-pi",
+        "--session",
+        "s1",
+        "--session",
+        "s2",
+        "--dry-run",
     ];
     assert_eq!(
         parsed(&full).unwrap(),
@@ -431,14 +473,40 @@ fn the_command_line_is_closed() {
         }
     );
     for (words, named) in [
-        (&["--from", "/a", "--to", "/b", "--session", "s"][..], "--runner-from"),
-        (&["--from", "/a", "--to", "/b", "--runner-from", "thalamus-pi"][..], "--session"),
         (
-            &["--from", "/a", "--to", "/b", "--runner-from", "thalamus-harness", "--session", "s"][..],
+            &["--from", "/a", "--to", "/b", "--session", "s"][..],
+            "--runner-from",
+        ),
+        (
+            &["--from", "/a", "--to", "/b", "--runner-from", "thalamus-pi"][..],
+            "--session",
+        ),
+        (
+            &[
+                "--from",
+                "/a",
+                "--to",
+                "/b",
+                "--runner-from",
+                "thalamus-harness",
+                "--session",
+                "s",
+            ][..],
             "this module",
         ),
         (
-            &["--from", "/a", "--to", "/b", "--runner-from", "x", "--session", "s", "--session", "s"][..],
+            &[
+                "--from",
+                "/a",
+                "--to",
+                "/b",
+                "--runner-from",
+                "x",
+                "--session",
+                "s",
+                "--session",
+                "s",
+            ][..],
             "twice",
         ),
         (&["--from", "/a", "--bad"][..], "--bad"),
@@ -502,7 +570,10 @@ async fn every_session_keyed_table_is_classified() {
         .map(|(name, _)| *name)
         .filter(|name| !tables.contains_key(*name))
         .collect();
-    assert!(unknown.is_empty(), "classified tables no store has: {unknown:?}");
+    assert!(
+        unknown.is_empty(),
+        "classified tables no store has: {unknown:?}"
+    );
     // A table keyed by `session_ref` holds only sessions' rows: they are moved, or the
     // command refuses a session that has any. None is left behind unread.
     for (table, columns) in &tables {

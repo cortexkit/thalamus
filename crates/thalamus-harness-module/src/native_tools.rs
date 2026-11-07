@@ -1157,15 +1157,7 @@ impl Lane {
     ) -> Result<Arc<Self>, OpenSessionError> {
         // The module this process runs as is the one its routes attest, so providers name
         // it as the custodian of the late results of the calls it sends.
-        Self::freeze_carried_by(
-            crate::MODULE_ID,
-            provider,
-            ledger,
-            scope,
-            selections,
-            bind,
-        )
-        .await
+        Self::freeze_carried_by(crate::MODULE_ID, provider, ledger, scope, selections, bind).await
     }
     /// [`Lane::freeze`], for calls `carrier` sends.
     pub(crate) async fn freeze_carried_by(

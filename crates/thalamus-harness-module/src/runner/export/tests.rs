@@ -206,7 +206,10 @@ fn a_ride_is_listed_by_its_call_with_the_text_it_carried() {
         .unwrap()
         .call_key = "call-1".into();
     // A Pi ride names the call by the key this module gives it, which names the session.
-    assert_eq!(rows("pi", &[pi], "")[0]["call_key"], "ses/m-assistant/call-1");
+    assert_eq!(
+        rows("pi", &[pi], "")[0]["call_key"],
+        "ses/m-assistant/call-1"
+    );
 }
 
 /// A turn note shows only until the next user message, and an export is taken while the

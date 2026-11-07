@@ -481,6 +481,9 @@ pub(super) fn pi_entry_time(entry: &Value) -> Option<u64> {
         .and_then(|stamp| u64::try_from(stamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok())
 }
 
+/// Finds the schema pin a call ran under, by its served key and its call id.
+type PinOf<'a> = &'a dyn Fn(&super::call_identity::Keyed, &str) -> Result<Option<String>, Refusal>;
+
 /// Each tool call's times in `message`, with its key, carrier and schema pin. `served` is
 /// each call's served key, in the order the message holds its calls
 /// (`call_identity::CallKeys::of_message`); `pin` finds the schema pin a keyed call ran
@@ -489,7 +492,7 @@ fn tool_times(
     harness: &str,
     message: &Value,
     served: &[(String, Option<super::call_identity::Keyed>)],
-    pin: &dyn Fn(&super::call_identity::Keyed, &str) -> Result<Option<String>, Refusal>,
+    pin: PinOf<'_>,
     answers: &BTreeMap<String, u64>,
 ) -> Result<Vec<cortexkit_role_llm_runner::read::ToolTime>, Refusal> {
     use cortexkit_role_llm_runner::read::ToolTime;
@@ -2309,9 +2312,8 @@ mod loop_tests {
                 "state":{"status":"completed","input":{},"content":[]}},
             {"type":"tool","id":"call_2","name":"bash","time":{"created":11},
                 "state":{"status":"running","input":{}}}]});
-        let pin = |_: &super::super::call_identity::Keyed, _: &str| {
-            Ok(Some("tp1:read:abc:1".to_owned()))
-        };
+        let pin =
+            |_: &super::super::call_identity::Keyed, _: &str| Ok(Some("tp1:read:abc:1".to_owned()));
         let times = tool_times(
             crate::opencode2::HARNESS,
             &message,

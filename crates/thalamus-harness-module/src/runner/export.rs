@@ -352,10 +352,7 @@ fn side_rows(
                 continue;
             }
             let mut row = Map::new();
-            row.insert(
-                "call_key".into(),
-                json!(call_key(landing)),
-            );
+            row.insert("call_key".into(), json!(call_key(landing)));
             row.extend(row_facts(send, sender));
             row.insert("delivered_as".into(), json!(Mode::ToolResult.as_str()));
             row.insert(

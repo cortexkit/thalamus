@@ -163,10 +163,7 @@ impl Runner {
             ],
         )?;
         request.mode().map_err(Refusal::invalid)?;
-        super::read::check_media_refs(
-            request.media,
-            super::groups_for_harness(binding.harness()),
-        )?;
+        super::read::check_media_refs(request.media, super::groups_for_harness(binding.harness()))?;
         let reference = binding.session_ref()?;
         for attempt in 0..=HISTORY_RETRIES {
             // The lock is held while the session is woken and the page's bounds are read;

@@ -222,13 +222,15 @@ mod tests {
             "/run/claustrum.json"
         );
         // `env` may be left out.
-        assert!(read(r#"{"pi": {"hosted_heads": {"pi": "/p", "node": "/n"}}}"#)
-            .unwrap()
-            .unwrap()
-            .hosted_heads
-            .unwrap()
-            .env
-            .is_empty());
+        assert!(
+            read(r#"{"pi": {"hosted_heads": {"pi": "/p", "node": "/n"}}}"#)
+                .unwrap()
+                .unwrap()
+                .hosted_heads
+                .unwrap()
+                .env
+                .is_empty()
+        );
     }
 
     #[test]

@@ -29,8 +29,10 @@ pub trait Liveness: Send + Sync {
 pub struct HealthLiveness(pub Arc<crate::health::Health>);
 impl Liveness for HealthLiveness {
     fn attached(&self, session: &str) {
-        self.0
-            .session_for(session, json!({"runner": crate::MODULE_ID, "session":session}));
+        self.0.session_for(
+            session,
+            json!({"runner": crate::MODULE_ID, "session":session}),
+        );
     }
     fn detached(&self, session: &str) {
         self.0.session_closed(session);

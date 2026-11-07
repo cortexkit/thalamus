@@ -84,7 +84,12 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Args, String> {
             }
             Some("--session") => sessions.push(text(value("--session")?, "--session")?),
             Some("--dry-run") if !dry_run => dry_run = true,
-            _ => return Err(format!("unknown argument: {}: {USAGE}", arg.to_string_lossy())),
+            _ => {
+                return Err(format!(
+                    "unknown argument: {}: {USAGE}",
+                    arg.to_string_lossy()
+                ))
+            }
         }
     }
     let runner_from = runner_from.ok_or("--runner-from <module> is required")?;
@@ -115,7 +120,10 @@ pub fn run(args: Vec<OsString>) -> i32 {
     let result = parse(args).and_then(|args| move_sessions(&args).map_err(|e| e.to_string()));
     match result {
         Ok(report) => {
-            println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
             0
         }
         Err(error) => {
@@ -216,10 +224,7 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("harness_runner_output_ref_content", SessionRef),
         ("harness_runner_output_ref_request", SessionRef),
         ("harness_runner_output_ref_catalog", SessionRef),
-        (
-            "harness_runner_output_ref_id",
-            ByTrigger,
-        ),
+        ("harness_runner_output_ref_id", ByTrigger),
         ("harness_runner_resealed_replies", SessionRef),
         ("runner_compaction_session", SessionRef),
         ("runner_compaction_progress", SessionRef),
@@ -236,11 +241,26 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
             },
         ),
         ("harness_adapter_checkpoint", HostSession { sequence: None }),
-        ("cortexkit_schema_version", NotMoved("the store's own migration record")),
-        ("high_water_clock", NotMoved("the store's restore-check clocks, raised by the copy")),
-        ("high_water_marker", NotMoved("the store's own restore-check identity")),
-        ("high_water_floor", NotMoved("the store's own restore-check floors")),
-        ("high_water_scrub", NotMoved("the store's own restore history")),
+        (
+            "cortexkit_schema_version",
+            NotMoved("the store's own migration record"),
+        ),
+        (
+            "high_water_clock",
+            NotMoved("the store's restore-check clocks, raised by the copy"),
+        ),
+        (
+            "high_water_marker",
+            NotMoved("the store's own restore-check identity"),
+        ),
+        (
+            "high_water_floor",
+            NotMoved("the store's own restore-check floors"),
+        ),
+        (
+            "high_water_scrub",
+            NotMoved("the store's own restore history"),
+        ),
         (
             "harness_runner_display_rules",
             NotMoved("the display rules the store's pages were served under"),
@@ -268,7 +288,10 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("harness_agent_swap", NotMoved("the agent-data move switch")),
         ("harness_agent_move", NotMoved("agent-data moves, by cut")),
         ("harness_agent_reply", NotMoved("agent-data moves, by cut")),
-        ("harness_agent_payload", NotMoved("agent-data moves, by cut")),
+        (
+            "harness_agent_payload",
+            NotMoved("agent-data moves, by cut"),
+        ),
         ("harness_agent_probe", NotMoved("agent-data moves, by cut")),
         (
             "harness_runner_media_backfill",
@@ -515,9 +538,8 @@ pub(crate) fn moved_event_body(body: &str, from: &str, to: &str) -> Result<Strin
     match parsed.get("session_ref") {
         None => Ok(body.to_owned()),
         Some(named) if named == from => {
-            let member = |reference: &str| {
-                format!("\"session_ref\":{}", Value::String(reference.into()))
-            };
+            let member =
+                |reference: &str| format!("\"session_ref\":{}", Value::String(reference.into()));
             if body.matches(&member(from)).count() != 1 {
                 return Err("an event body doesn't name its session exactly once".into());
             }
@@ -582,7 +604,9 @@ fn plan(src: &Connection, args: &Args) -> Result<Vec<Plan>, String> {
             .unwrap_or(None)
             .unwrap_or(false);
         if !record["expired_at"].is_null() || retired {
-            return Err(refuse("the session's lifetime ended on the old runner".into()));
+            return Err(refuse(
+                "the session's lifetime ended on the old runner".into(),
+            ));
         }
         let has = |table: &str| tables.iter().any(|name| name == table);
         // A call still out has its late result delivered to the runner that sent it,
@@ -698,7 +722,10 @@ fn plan(src: &Connection, args: &Args) -> Result<Vec<Plan>, String> {
             ),
             (crate::high_water::RENDERS.name, number("render_seq")),
             (crate::high_water::EVENT_LOG.name, event_batches),
-            (thalamus_harness::high_water::SESSION_EVENT.name, adapter_sequence),
+            (
+                thalamus_harness::high_water::SESSION_EVENT.name,
+                adapter_sequence,
+            ),
         ]);
         plans.push(Plan {
             session: session.clone(),
@@ -762,7 +789,11 @@ fn read_rows(
     value: &str,
 ) -> rusqlite::Result<(Vec<String>, Vec<Vec<Sql>>)> {
     let columns = columns_of(src, table)?;
-    let list = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(",");
+    let list = columns
+        .iter()
+        .map(|c| quote(c))
+        .collect::<Vec<_>>()
+        .join(",");
     let mut statement = src.prepare(&format!(
         "SELECT {list} FROM {} WHERE {} = ?1",
         quote(table),
@@ -783,7 +814,11 @@ fn insert(
     rows: &[Vec<Sql>],
     or_ignore: bool,
 ) -> rusqlite::Result<usize> {
-    let list = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(",");
+    let list = columns
+        .iter()
+        .map(|c| quote(c))
+        .collect::<Vec<_>>()
+        .join(",");
     let marks = (1..=columns.len())
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
@@ -962,7 +997,9 @@ fn copy_parts(
             .ok_or(rusqlite::Error::InvalidQuery)?
             .to_owned();
         if sha256(json.as_bytes()) != digest {
-            return Err(refusal(format!("record part {digest} doesn't match its digest")));
+            return Err(refusal(format!(
+                "record part {digest} doesn't match its digest"
+            )));
         }
         let mut nested = BTreeSet::new();
         part_digests(
