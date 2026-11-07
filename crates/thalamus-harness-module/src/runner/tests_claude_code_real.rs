@@ -1595,3 +1595,357 @@ async fn real_claude_code_retry_usage_is_counted_once_and_survives_restart() {
         session_usage
     );
 }
+
+/// Everything a reader of the session `binding` names sees: its history in every form,
+/// display facts included, its history version and spend, each of `runs`' spend, and the
+/// ids the runner holds.
+async fn everything_read(rig: &Rig, binding: &super::Binding, runs: &[Value]) -> Value {
+    let reference = binding.session_ref().unwrap();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let facts = rig
+        .runner
+        .page(
+            &reference,
+            &session,
+            cortexkit_role_llm_runner::read::ReadMode::Range { from_ordinal: 1 },
+            100,
+            1_000_000,
+            cortexkit_role_llm_runner::read::MediaMode::Inline,
+            super::read::ReadOptions {
+                display_facts: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut spent = Vec::new();
+    for run in runs {
+        spent.push(
+            rig.call(binding, "run.status", json!({"run_id": run}))
+                .await["usage"]
+                .clone(),
+        );
+    }
+    let head = rig.call(binding, "session.head", json!({})).await;
+    // A page names the runner instance that served it and the newest event of the
+    // session's log, which a restart's own records (its `resume` event) move on.
+    let page = |mut page: Value| {
+        if let Some(members) = page.as_object_mut() {
+            members.remove("incarnation");
+            members.remove("head");
+        }
+        page
+    };
+    json!({
+        "read": page(rig.call(binding, "session.read", json!({"from_ordinal": 1, "limit": 100})).await),
+        "history": page(rig.call(binding, "session.history", json!({"limit": 100})).await),
+        "display": page(rig
+            .call(binding, "session.history", json!({"form": "display", "limit": 100}))
+            .await),
+        "facts": page(serde_json::from_str::<Value>(&facts).unwrap()),
+        "version": head["history_version"],
+        "usage": head["usage"],
+        "runs": spent,
+        "stored": rig.runner.stored_mids(&reference).unwrap(),
+    })
+}
+
+/// `entry` without what a call's result row says beside the call (its finish time and
+/// permission refusal), on each call of a page's tool times or a display row's parts.
+fn without_result_facts(mut entry: Value) -> Value {
+    let strip = |calls: Option<&mut Vec<Value>>| {
+        for call in calls.into_iter().flatten().filter_map(Value::as_object_mut) {
+            call.remove("finished_at");
+            call.remove("unanswered");
+        }
+    };
+    strip(entry.get_mut("tool_times").and_then(Value::as_array_mut));
+    strip(
+        entry
+            .get_mut("row")
+            .and_then(|row| row.get_mut("parts"))
+            .and_then(Value::as_array_mut),
+    );
+    entry
+}
+
+/// `now` reads as `was` did: each read alike, each page's entries one by one.
+fn assert_reads_alike(now: &Value, was: &Value, when: &str) {
+    for (key, was) in was.as_object().unwrap() {
+        let now = &now[key];
+        match (now["messages"].as_array(), was["messages"].as_array()) {
+            (Some(now_entries), Some(was_entries)) => {
+                assert_eq!(now_entries.len(), was_entries.len(), "{when}: {key}");
+                for (now, was) in now_entries.iter().zip(was_entries) {
+                    assert_eq!(now, was, "{when}: {key}");
+                }
+                let mut now = now.clone();
+                now["messages"] = Value::Null;
+                let mut was = was.clone();
+                was["messages"] = Value::Null;
+                assert_eq!(now, was, "{when}: {key}");
+            }
+            _ => assert_eq!(now, was, "{when}: {key}"),
+        }
+    }
+}
+
+/// The module after a restart takes the session `reference` up again as a send to it
+/// would: the session leaves the park its quiet restart put it in, and the host
+/// resumes following its file.
+async fn follow_again(rig: &Rig, reference: &str) {
+    let mut session = rig.runner.session(reference).unwrap().unwrap();
+    if session.parked {
+        session.parked = false;
+        rig.runner
+            .store
+            .write(reference, |tx| tx.put_session(&session, rig.runner.now()))
+            .unwrap();
+    }
+    if let Err(failure) = rig.runner.relaunch(reference, &mut session).await {
+        panic!("the session's host didn't come back: {failure}");
+    }
+}
+
+/// CCTEST's upgrade on real Claude Code 2.1.318. Three turns are stored as the build
+/// before provider message ids stored them, each answer under its content hash: one
+/// whose plan tool answers, one calling a tool the plan doesn't offer, and one Claude
+/// Code interrupts on `run.cancel`. Then the module is deployed (restarted) with the
+/// upgrade's one write interrupted after each of its steps in turn: every read stays as
+/// it was, history version and spend included. The next start raises the history version
+/// once and serves every message as before under its `msg_…` id, with its run, its
+/// stored time and each call's facts as its stored result gives, no entry twice and no
+/// spend counted again; a further restart changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write() {
+    use super::lineage::{RewriteStep, INTERRUPT_REWRITE, REWRITE_STEPS};
+    let mut rig = Rig::start("real-claude-code-pre-deploy").await;
+    let binding = rig.binding("cc-pre-deploy");
+    let reference = binding.session_ref().unwrap();
+    crate::claude_code::host::HASH_IDS
+        .lock()
+        .unwrap()
+        .insert(reference.clone());
+    let answered = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] call echo", "send_id": "pre-1",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &answered, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // Claude Code runs with `--tools ""`: its own Bash isn't offered.
+    let not_offered = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:one-tool]] call a tool not offered", "send_id": "pre-2",
+                "model": model()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &not_offered, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let interrupted = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:cc-hold]] start long", "send_id": "pre-3",
+                "model": model()}),
+        )
+        .await;
+    rig.wait_for_request("start long").await;
+    rig.wait_started(&binding, "pre-3").await;
+    let cancelled = rig
+        .call(&binding, "run.cancel", json!({"run_id": interrupted}))
+        .await;
+    assert_eq!(cancelled, "ack");
+    let status = settle(&rig.runner, &binding, &interrupted, 120).await;
+    rig.release("release-hold");
+    assert_eq!(status["state"], "cancelled", "{status}");
+    let runs = [answered, not_offered, interrupted];
+    let Some(super::store::harness_content::ContentLocator::ClaudeCode { file, .. }) = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.content_locator())
+        .unwrap()
+    else {
+        panic!("a Claude Code session names its session file");
+    };
+    let journal = || {
+        let mut journal = crate::claude_code::journal::Journal::new(&file);
+        journal.refresh().unwrap();
+        journal.entries(true).unwrap()
+    };
+    // Each run ends on Claude Code's report of its turn's end, which can come before the
+    // host has taken the turn's last rows in: wait until the runner holds the file's.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let hashed = loop {
+        let hashed: Vec<String> = journal().into_iter().map(|entry| entry.hash_mid).collect();
+        if rig.runner.stored_mids(&reference).unwrap() == hashed {
+            break hashed;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the runner never held the file's entries"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    // What 2.1.318 wrote for each call's result, for the report.
+    let rows: Vec<Value> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut results = std::collections::BTreeMap::new();
+    for row in rows.iter().filter(|row| row["type"] == "user") {
+        for block in row["message"]["content"].as_array().into_iter().flatten() {
+            if block["type"] == "tool_result" {
+                let id = block["tool_use_id"].as_str().unwrap().to_owned();
+                eprintln!(
+                    "PRE_DEPLOY tool_result {id}: is_error={} permissionDecision={} content={}",
+                    block["is_error"], row["permissionDecision"], block["content"]
+                );
+                results.insert(id, row["permissionDecision"]["decision"].clone());
+            }
+        }
+    }
+    let before = everything_read(&rig, &binding, &runs).await;
+    assert_eq!(before["stored"], json!(hashed));
+    // The deploy: the follower keys answers by provider message id from here on.
+    crate::claude_code::host::HASH_IDS
+        .lock()
+        .unwrap()
+        .remove(&reference);
+    let steps = [
+        RewriteStep::Moved,
+        RewriteStep::Rekeyed,
+        RewriteStep::Stored,
+        RewriteStep::Finished,
+    ];
+    let reached = |step: RewriteStep| {
+        REWRITE_STEPS
+            .lock()
+            .unwrap()
+            .get(&(reference.clone(), step))
+            .copied()
+            .unwrap_or(0)
+    };
+    for (at, step) in steps.iter().enumerate() {
+        // The next interruption is set before the last is lifted, so no pass in between
+        // finishes the write.
+        let mut interrupt = INTERRUPT_REWRITE.lock().unwrap();
+        interrupt.insert((reference.clone(), *step));
+        if at > 0 {
+            interrupt.remove(&(reference.clone(), steps[at - 1]));
+        }
+        drop(interrupt);
+        let was = reached(*step);
+        rig.restart().await;
+        follow_again(&rig, &reference).await;
+        rig.runner.catch_up(&reference).await;
+        assert!(reached(*step) > was, "the write never reached {step:?}");
+        assert_reads_alike(
+            &everything_read(&rig, &binding, &runs).await,
+            &before,
+            &format!("interrupted after {step:?}"),
+        );
+    }
+    INTERRUPT_REWRITE
+        .lock()
+        .unwrap()
+        .remove(&(reference.clone(), RewriteStep::Finished));
+    rig.restart().await;
+    follow_again(&rig, &reference).await;
+    rig.runner.catch_up(&reference).await;
+    let after = everything_read(&rig, &binding, &runs).await;
+    assert_eq!(
+        after["version"].as_u64(),
+        Some(before["version"].as_u64().unwrap() + 1),
+        "one history version raise: {after}"
+    );
+    let entries_now = journal();
+    let ids: Vec<String> = entries_now.iter().map(|entry| entry.mid.clone()).collect();
+    for entry in &entries_now {
+        eprintln!(
+            "PRE_DEPLOY entry {} {} (was {})",
+            entry.role, entry.mid, entry.hash_mid
+        );
+    }
+    assert_eq!(after["stored"], json!(ids));
+    assert!(
+        entries_now
+            .iter()
+            .filter(|entry| entry.role == "assistant" && entry.mid != entry.hash_mid)
+            .all(|entry| entry.mid.starts_with("msg_")),
+        "{ids:?}"
+    );
+    assert!(ids.iter().any(|mid| mid.starts_with("msg_")), "{ids:?}");
+    assert_eq!(
+        ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        ids.len(),
+        "no entry twice: {ids:?}"
+    );
+    // Each message reads as it did, under its new id. While answers were keyed by content
+    // hash, a call couldn't be joined to the row holding its result, so the result's
+    // time and permission decision are compared apart.
+    let mut renamed = before.to_string();
+    for entry in &entries_now {
+        renamed = renamed.replace(&entry.hash_mid, &entry.mid);
+    }
+    let renamed: Value = serde_json::from_str(&renamed).unwrap();
+    for form in ["read", "history", "display", "facts"] {
+        let (now, was) = (&after[form]["messages"], &renamed[form]["messages"]);
+        assert_eq!(
+            now.as_array().map(Vec::len),
+            was.as_array().map(Vec::len),
+            "{form}"
+        );
+        for (now, was) in now.as_array().unwrap().iter().zip(was.as_array().unwrap()) {
+            assert_eq!(
+                without_result_facts(now.clone()),
+                without_result_facts(was.clone()),
+                "{form}"
+            );
+        }
+    }
+    assert_eq!(after["usage"], before["usage"], "no spend counted again");
+    assert_eq!(after["runs"], before["runs"], "each run's spend as it was");
+    // Each call reads as its stored result gives: finished when a result row holds it,
+    // and denied only when that row's permission decision refused it.
+    let mut calls = 0;
+    for entry in after["facts"]["messages"].as_array().unwrap() {
+        for call in entry["tool_times"].as_array().into_iter().flatten() {
+            calls += 1;
+            let id = call["tool_call_id"]
+                .as_str()
+                .or_else(|| call["call_key"].as_str()?.split('/').nth(1))
+                .unwrap();
+            assert_eq!(
+                call["call_key"],
+                format!("{}/{id}", entry["mid"].as_str().unwrap()),
+                "{call}"
+            );
+            match results.get(id) {
+                Some(decision) => {
+                    assert!(call["finished_at"].is_u64(), "{call}");
+                    let refused = matches!(decision.as_str(), Some("deny" | "denied" | "reject"));
+                    assert_eq!(call["unanswered"] == "denied", refused, "{call}");
+                }
+                None => assert!(call["finished_at"].is_null(), "{call}"),
+            }
+        }
+    }
+    assert!(
+        calls >= 2,
+        "the echo call and the call not offered: {after}"
+    );
+    // A further restart reads the whole index again and finds nothing to change.
+    rig.restart().await;
+    follow_again(&rig, &reference).await;
+    rig.runner.catch_up(&reference).await;
+    assert_reads_alike(
+        &everything_read(&rig, &binding, &runs).await,
+        &after,
+        "a restart after the upgrade",
+    );
+}
