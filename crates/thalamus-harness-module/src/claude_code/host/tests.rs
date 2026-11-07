@@ -531,3 +531,238 @@ fn an_answers_step_facts_are_its_responses_counts() {
         (None, None, None, None)
     );
 }
+
+/// A session hosted under `root` (a module root) as Claude Code session `id`, its private
+/// folder prepared as a launch prepares it.
+fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid) -> Arc<Session> {
+    let folder = root.join("claude-code/sessions").join(id.to_string());
+    process::prepare_folder(&folder).unwrap();
+    let file = folder.join("session.jsonl");
+    let session = Arc::new(Session {
+        reference: "runner/worker".into(),
+        id,
+        project: root.to_path_buf(),
+        model: "claude-haiku-5-5".into(),
+        folder,
+        file: file.clone(),
+        launch_secret: Mutex::new(None),
+        state: Mutex::new(State::default()),
+        process: Mutex::new(None),
+        starting: tokio::sync::Mutex::new(()),
+        journal: tokio::sync::Mutex::new(Journal::new(&file)),
+        handed: Mutex::new(None),
+        syncing: tokio::sync::Mutex::new(()),
+        wake: tokio::sync::Notify::new(),
+        closed: AtomicBool::new(false),
+    });
+    host.sessions
+        .lock()
+        .unwrap()
+        .insert("key".into(), session.clone());
+    session
+}
+
+/// A module root inside a scratch data home, so Astrocyte's acknowledgement file (beside
+/// the module root) stays inside the scratch folder too.
+fn data_home() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("thalamus-harness");
+    std::fs::create_dir_all(&root).unwrap();
+    (dir, root)
+}
+
+/// What the roots file says of Claude Code session `id`, as Astrocyte reads it.
+fn declared(root: &std::path::Path, id: uuid::Uuid) -> Option<Value> {
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(root.join("claude-code/roots.json")).ok()?).ok()?;
+    file["roots"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["session"] == id.to_string())
+        .cloned()
+}
+
+/// A session's roots entry is on disk before its process starts: the stand-in start reads
+/// the roots file at the moment it is asked to start the process, and what it reads lists
+/// the session, with its exact config folder, active and owned as declared. A session
+/// that can't be declared never starts.
+#[test]
+fn the_entry_is_on_disk_before_the_process_starts() {
+    let (_dir, root) = data_home();
+    let host = host_with(&root, Some(repo_plugin()));
+    let id = uuid::Uuid::new_v4();
+    let session = hosted_session(&host, &root, id);
+    let roots_file = root.join("claude-code/roots.json");
+    let at_start = host
+        .declare_then_start(&session, "prefrontal-core", || {
+            Ok(std::fs::read(&roots_file).ok())
+        })
+        .unwrap()
+        .expect("the roots file existed when the process started");
+    let file: Value = serde_json::from_slice(&at_start).unwrap();
+    let config = root
+        .canonicalize()
+        .unwrap()
+        .join("claude-code/sessions")
+        .join(id.to_string())
+        .join("config");
+    assert_eq!(
+        file,
+        json!({"version": 1, "roots": [{
+            "session": id.to_string(),
+            "session_ref": "runner/worker",
+            "path": config,
+            "owner_principal": "prefrontal-core",
+            "state": "active",
+            "done_at_ms": null,
+        }]})
+    );
+    // Without its config folder the session can't be declared, so nothing starts.
+    let undeclarable = hosted_session(&host, &root, uuid::Uuid::new_v4());
+    std::fs::remove_dir_all(undeclarable.folder.join("config")).unwrap();
+    let mut started = false;
+    let refused = host.declare_then_start(&undeclarable, "prefrontal-core", || {
+        started = true;
+        Ok(())
+    });
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        !started,
+        "a process started for a session Astrocyte doesn't know"
+    );
+}
+
+/// A head `harness.host_start` starts idle has no process until its first send, so it is
+/// declared when the runner records it: launching declares nothing yet, the record does,
+/// and no process starts. An owner that isn't attested is refused.
+#[tokio::test]
+async fn an_idle_head_is_declared_when_the_runner_records_it() {
+    let (_dir, root) = data_home();
+    let host = host_with(&root, Some(repo_plugin()));
+    let id = session_uuid("cctest-head-billing");
+    // A session the host ran before: launching it asks nothing of the executable.
+    std::fs::create_dir_all(root.join("claude-code/sessions").join(id.to_string())).unwrap();
+    let launched = host
+        .launch("key", &launch(&root, Some("cctest-head-billing")), None)
+        .await
+        .unwrap();
+    assert_eq!(declared(&root, id), None);
+    let owner = subc_protocol::Principal::Reserved {
+        module_id: "prefrontal-core".into(),
+    };
+    host.session_recorded("key", "ref", &launched.session.id, &owner, true)
+        .unwrap();
+    let config = root
+        .canonicalize()
+        .unwrap()
+        .join("claude-code/sessions")
+        .join(id.to_string())
+        .join("config");
+    assert_eq!(
+        declared(&root, id),
+        Some(
+            json!({"session": id.to_string(), "session_ref": "ref", "path": config,
+            "owner_principal": "prefrontal-core", "state": "active", "done_at_ms": null})
+        )
+    );
+    assert!(
+        host.session("key").unwrap().running().is_none(),
+        "no process runs"
+    );
+    assert!(host
+        .session_recorded(
+            "key",
+            "ref",
+            &launched.session.id,
+            &subc_protocol::Principal::Unverified,
+            true
+        )
+        .is_err());
+}
+
+/// Retention deletes a session through [`Host::delete`] after stopping it. The session
+/// becomes done at once; its folder is kept until Astrocyte acknowledged it and an hour
+/// passed since: not before the hour, never without the acknowledgement (the module's
+/// health names it a day on), and then the folder and the entry go. A folder never
+/// declared, whose owner nothing records, is kept.
+#[tokio::test]
+async fn deleting_a_session_waits_for_astrocytes_acknowledgement_and_an_hour() {
+    use crate::claude_code::billing::{DELETE_AFTER_MS, OVERDUE_MS};
+    let (dir, root) = data_home();
+    let host = host_with(&root, Some(repo_plugin()));
+    let health = Arc::new(crate::health::Health::default());
+    health.storage(None);
+    health.connected(true);
+    host.set_health(health.clone());
+    let launch = launch(&root, None);
+    let id = launch.open_id;
+    std::fs::create_dir_all(root.join("claude-code/sessions").join(id.to_string())).unwrap();
+    let launched = host.launch("key", &launch, None).await.unwrap();
+    let owner = subc_protocol::Principal::Reserved {
+        module_id: "prefrontal-core".into(),
+    };
+    host.session_recorded("key", "ref", &launched.session.id, &owner, false)
+        .unwrap();
+    let folder = root.join("claude-code/sessions").join(id.to_string());
+    let at = |now: u64| *host.clock.lock().unwrap() = Some(now);
+    let acknowledge = |listed: bool| {
+        let acks = dir.path().join("astrocyte/acks");
+        std::fs::create_dir_all(&acks).unwrap();
+        let read = if listed {
+            json!([{"session": id.to_string(), "at_ms": 1}])
+        } else {
+            json!([])
+        };
+        std::fs::write(
+            acks.join("claude-code.json"),
+            json!({"version": 1, "read_through": read}).to_string(),
+        )
+        .unwrap();
+    };
+    const T: u64 = 1_790_000_000_000;
+    at(T);
+    // Retention stops the session before deleting it, so it is no longer hosted here.
+    host.stop("key", &launched.session.id).await.unwrap();
+    assert!(!host.delete("key", &launched.session.id).await);
+    let entry = declared(&root, id).unwrap();
+    assert_eq!(
+        (entry["state"].clone(), entry["done_at_ms"].clone()),
+        (json!("done"), json!(T))
+    );
+    assert!(folder.exists());
+    // Acknowledged, but within the hour.
+    acknowledge(true);
+    at(T + DELETE_AFTER_MS - 1);
+    assert!(!host.delete("key", &launched.session.id).await);
+    assert!(folder.exists());
+    // Never without the acknowledgement: a day on, the folder is still kept and the
+    // module's health names the session.
+    acknowledge(false);
+    at(T + OVERDUE_MS + 1);
+    assert!(!host.delete("key", &launched.session.id).await);
+    assert!(folder.exists());
+    let (status, reason, _) = health.report();
+    assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
+    assert!(reason.unwrap().contains(&id.to_string()));
+    // Acknowledged and past the hour: the folder and the entry go, and health recovers.
+    acknowledge(true);
+    assert!(host.delete("key", &launched.session.id).await);
+    assert!(!folder.exists());
+    assert_eq!(declared(&root, id), None);
+    assert_eq!(
+        health.report().0,
+        subc_protocol::session::HealthStatus::Ok,
+        "{:?}",
+        health.report()
+    );
+    // A folder never declared, with no record of its owner, is kept.
+    let unknown = uuid::Uuid::new_v4();
+    let unknown_folder = root.join("claude-code/sessions").join(unknown.to_string());
+    std::fs::create_dir_all(unknown_folder.join("config")).unwrap();
+    assert!(
+        !host
+            .delete("runner:ref:2", &SessionId(unknown.to_string()))
+            .await
+    );
+    assert!(unknown_folder.exists());
+}

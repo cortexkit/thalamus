@@ -577,6 +577,72 @@ async fn real_claude_code_resumes_after_a_module_restart() {
     );
 }
 
+/// A session is declared to Astrocyte before Claude Code sends its first request: once its
+/// turn completed, `roots.json` lists it, active, with its config folder's exact path and
+/// its owner, and the file was last written before the stand-in model received anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_declares_its_session_to_astrocyte_before_its_first_request() {
+    let rig = Rig::start("real-claude-code-billing-roots").await;
+    let binding = rig.binding("cc-billing");
+    let done = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:plain]] a declared turn", "send_id": "cc-billing-1", "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(done["state"], "completed", "{done}");
+    let reference = binding.session_ref().unwrap();
+    let id = rig
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id
+        .0;
+    let roots_file = rig.root.join("claude-code/roots.json");
+    let roots: Value = serde_json::from_slice(&std::fs::read(&roots_file).unwrap()).unwrap();
+    let config = rig
+        .root
+        .canonicalize()
+        .unwrap()
+        .join("claude-code/sessions")
+        .join(&id)
+        .join("config");
+    assert!(
+        config.is_dir(),
+        "Claude Code's config folder is {}",
+        config.display()
+    );
+    assert_eq!(
+        roots,
+        json!({"version": 1, "roots": [{"session": id, "session_ref": reference,
+            "path": config, "owner_principal": "prefrontal-core", "state": "active",
+            "done_at_ms": null}]})
+    );
+    // The stand-in stamps each request it receives with its arrival time.
+    let first = std::fs::read_to_string(rig.out.join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|entry| entry["t"].as_f64())
+        .fold(f64::INFINITY, f64::min);
+    assert!(first.is_finite(), "the stand-in received no request");
+    let written = std::fs::metadata(&roots_file)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    assert!(
+        written <= first,
+        "roots.json was written at {written}, after the first request reached the model at {first}"
+    );
+}
+
 /// The binding of `module` calling on the same route as `binding`: a module the plan names
 /// as a sender or a reader, or one it doesn't name.
 fn as_module(binding: &super::Binding, module: &str) -> super::Binding {
@@ -621,6 +687,20 @@ async fn real_claude_code_head_starts_idle_and_takes_its_first_message_from_a_pl
     let id = crate::claude_code::host::session_uuid("cctest-head");
     let folder = rig.root.join("claude-code/sessions").join(id.to_string());
     assert!(folder.is_dir(), "the head's folder is prepared");
+    // The idle head is declared to Astrocyte by the time host_start answers, before any
+    // Claude Code starts.
+    let roots: Value = serde_json::from_slice(
+        &std::fs::read(rig.root.join("claude-code/roots.json"))
+            .expect("host_start declared the head"),
+    )
+    .unwrap();
+    assert_eq!(
+        roots["roots"],
+        json!([{"session": id.to_string(), "session_ref": binding.session_ref().unwrap(),
+            "path": folder.canonicalize().unwrap().join("config"),
+            "owner_principal": "prefrontal-core", "state": "active", "done_at_ms": null}]),
+        "{roots}"
+    );
     let project = std::fs::canonicalize(rig.root.join("project-cctest-head")).unwrap();
     let file = crate::claude_code::process::session_file(&folder, &project, id);
 

@@ -358,9 +358,31 @@ impl State {
     }
 }
 
+/// The health caller Claude Code billing reports under ([`crate::health::Health::host_for`]).
+const BILLING_HEALTH: &str = "claude_code_billing";
+
+/// How often the billing's health is looked at again, so a session whose acknowledgement
+/// became overdue is named within this long of the moment it did.
+const BILLING_CHECK: Duration = Duration::from_secs(60);
+
+/// The runner session a host key names: the runner keys a session's host
+/// `runner:<session_ref>:<lineage number>`.
+fn reference_of(key: &str) -> Option<&str> {
+    key.strip_prefix("runner:")?
+        .rsplit_once(':')
+        .map(|(reference, _)| reference)
+}
+
 pub struct ClaudeCodeHost {
     config: super::Config,
     folder: PathBuf,
+    /// The sessions declared to Astrocyte, in `roots.json` in [`Self::folder`].
+    billing: super::billing::Billing,
+    /// The module's health, which names a session Astrocyte is overdue to acknowledge.
+    health: OnceLock<Arc<crate::health::Health>>,
+    /// The time a test sets in the clock's place.
+    #[cfg(test)]
+    clock: Mutex<Option<u64>>,
     ledger: SharedLedger,
     gateway: RwLock<Option<String>>,
     tools: RwLock<Option<Tools>>,
@@ -376,6 +398,10 @@ impl ClaudeCodeHost {
         Arc::new_cyclic(|me| Self {
             config,
             folder: root.join("claude-code"),
+            billing: super::billing::Billing::new(&root.join("claude-code")),
+            health: OnceLock::new(),
+            #[cfg(test)]
+            clock: Mutex::new(None),
             ledger,
             gateway: RwLock::new(None),
             tools: RwLock::new(None),
@@ -389,6 +415,116 @@ impl ClaudeCodeHost {
     /// The runner this host reports to.
     pub fn attach_runner(&self, runner: &Arc<Runner>) {
         let _ = self.runner.set(Arc::downgrade(runner));
+    }
+
+    /// The module's health, which reports Degraded, naming the session, while a done
+    /// session's read acknowledgement is overdue (or the roots file can't be read). It is
+    /// looked at now and every [`BILLING_CHECK`] while the host lives.
+    pub fn set_health(&self, health: Arc<crate::health::Health>) {
+        let _ = self.health.set(health);
+        self.report_billing();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let host = self.me.clone();
+            runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(BILLING_CHECK).await;
+                    let Some(host) = host.upgrade() else {
+                        return;
+                    };
+                    host.report_billing();
+                }
+            });
+        }
+    }
+
+    /// The roots file that declares this host's sessions to Astrocyte.
+    pub fn billing(&self) -> &super::billing::Billing {
+        &self.billing
+    }
+
+    /// Tell the module's health what Claude Code billing is waiting for, if anything.
+    fn report_billing(&self) {
+        if let Some(health) = self.health.get() {
+            health.host_for(BILLING_HEALTH, self.billing.health_reason(self.now_ms()));
+        }
+    }
+
+    /// Now, in Unix milliseconds: the runner's clock once one is attached.
+    fn now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(now) = *self.clock.lock().unwrap_or_else(|p| p.into_inner()) {
+            return now;
+        }
+        match self.runner() {
+            Some(runner) => runner.now(),
+            None => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as u64),
+        }
+    }
+
+    /// Declare `session` to Astrocyte, owned by `owner`, then `start` its process. The
+    /// entry is written and synced before Claude Code can write a call into the session's
+    /// folder, so Astrocyte always knows whose calls it reads. A declaration that fails
+    /// starts nothing.
+    fn declare_then_start<T>(
+        &self,
+        session: &Session,
+        owner: &str,
+        start: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.billing
+            .declare(session.id, &session.reference, owner)
+            .map_err(|error| format!("the session couldn't be declared to Astrocyte: {error}"))?;
+        start()
+    }
+
+    /// Whether the runner records the session `key` names as a head, whose folder is never
+    /// deleted.
+    fn recorded_head(&self, key: &str) -> bool {
+        let Some(reference) = reference_of(key) else {
+            return false;
+        };
+        self.runner()
+            .and_then(|runner| runner.session(reference).ok().flatten())
+            .is_some_and(|record| record.head)
+    }
+
+    /// Retire Claude Code session `id` as done, if it isn't yet, then delete its folder if
+    /// Astrocyte's acknowledgement and the wait after it allow ([`super::billing`]).
+    /// True once the folder and its entry are gone. A session the roots file doesn't list
+    /// (one that ran before sessions were declared) is declared done first, owned as the
+    /// runner records it; without that record its folder is kept.
+    fn retire_and_delete(&self, key: &str, id: uuid::Uuid, now: u64) -> bool {
+        let result = (|| -> Result<super::billing::Deletion, String> {
+            if self.billing.retire(id, now)?.is_none() {
+                if self.billing.session_folder(id)?.is_none() {
+                    return Ok(super::billing::Deletion::Deleted);
+                }
+                let reference = reference_of(key).ok_or("the host key names no session")?;
+                let record = self
+                    .runner()
+                    .ok_or("the runner isn't attached")?
+                    .session(reference)
+                    .map_err(|refusal| refusal.message)?
+                    .ok_or("the runner holds no record of the session")?;
+                let owner = super::billing::owner_principal(&record.owner.principal)?;
+                self.billing.declare(id, reference, &owner)?;
+                self.billing.retire(id, now)?;
+            }
+            self.billing.delete_if_read(id, now)
+        })();
+        match result {
+            Ok(super::billing::Deletion::Deleted) => true,
+            Ok(super::billing::Deletion::Waiting) => {
+                tracing::debug!(target: "claude_code", session = %id, "the session's folder waits for Astrocyte's acknowledgement");
+                false
+            }
+            Err(error) => {
+                tracing::warn!(target: "claude_code", session = %id, %error, "the session's folder is kept");
+                false
+            }
+        }
     }
 
     /// The loopback address of the module's gateway (`Gateway::base_url`), which every
@@ -497,12 +633,18 @@ impl ClaudeCodeHost {
         }
         let host: Arc<dyn Host> = self.me.upgrade().ok_or("the host is shutting down")?;
         self.checked_version().await?;
+        let runner = self.runner().ok_or("the runner isn't attached")?;
         // The plan's system text and tools, as the runner froze them for the session.
-        let surface = self
-            .runner()
-            .ok_or("the runner isn't attached")?
+        let surface = runner
             .surface_on_record(&session.reference)
             .map_err(|refusal| refusal.message)?;
+        // The session's owner as the runner records it (the module that adopted a head,
+        // once one did), which the roots file declares.
+        let record = runner
+            .session(&session.reference)
+            .map_err(|refusal| refusal.message)?
+            .ok_or("the runner holds no record of the session")?;
+        let owner = super::billing::owner_principal(&record.owner.principal)?;
         let spec = Spec {
             executable: self.config.executable.clone(),
             folder: session.folder.clone(),
@@ -551,7 +693,7 @@ impl ClaudeCodeHost {
             .launch_secret
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(secret);
-        let started = match process::start(&spec) {
+        let started = match self.declare_then_start(session, &owner, || process::start(&spec)) {
             Ok(started) => started,
             Err(error) => {
                 tools.server.release(&session.id.to_string());
@@ -1503,19 +1645,43 @@ impl Host for ClaudeCodeHost {
         Ok(())
     }
 
+    /// Declare the session to Astrocyte as the runner records it, so a head started idle
+    /// by `harness.host_start` is declared before the start answers, long before its
+    /// first process.
+    fn session_recorded(
+        &self,
+        key: &str,
+        session_ref: &str,
+        session: &SessionId,
+        owner: &subc_protocol::Principal,
+        _head: bool,
+    ) -> Result<(), String> {
+        let found = self
+            .matching(key, session)
+            .ok_or("the session isn't hosted here")?;
+        let owner = super::billing::owner_principal(owner)?;
+        self.billing.declare(found.id, session_ref, &owner)
+    }
+
+    /// Retire the session for good: its process stops, and its roots entry becomes done.
+    /// Its folder is deleted, and true answered, only once Astrocyte has acknowledged
+    /// reading it and an hour has passed since it became done; until then this answers
+    /// false, and the runner's retention asks again. A head's folder is never deleted.
     async fn delete(&self, key: &str, session: &SessionId) -> bool {
-        let Some(found) = self.detach(key, session) else {
+        if let Some(found) = self.detach(key, session) {
+            Self::stop_process(&found).await;
+        }
+        if self.recorded_head(key) {
+            tracing::warn!(target: "claude_code", session = %session.0, "a head's folder is never deleted");
+            return false;
+        }
+        let Ok(id) = session.0.parse::<uuid::Uuid>() else {
+            tracing::warn!(target: "claude_code", session = %session.0, "not a Claude Code session id; no folder is deleted");
             return false;
         };
-        Self::stop_process(&found).await;
-        match std::fs::remove_dir_all(&found.folder) {
-            Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => {
-                tracing::warn!(target: "claude_code", session = %found.reference, %error, "the session's folder wasn't removed");
-                false
-            }
-        }
+        let deleted = self.retire_and_delete(key, id, self.now_ms());
+        self.report_billing();
+        deleted
     }
 }
 

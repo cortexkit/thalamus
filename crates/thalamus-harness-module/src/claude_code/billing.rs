@@ -1,0 +1,436 @@
+//! The Claude Code sessions this module hosts, declared to Astrocyte for billing, and the
+//! read acknowledgement that has to come before a session's folder is deleted.
+//!
+//! Astrocyte bills a session's model calls by reading its private config folder
+//! (`CLAUDE_CONFIG_DIR`), which it finds in the roots file kept here,
+//! `<module root>/claude-code/roots.json`. The shape and the rules are Astrocyte's
+//! contract for these sessions (`docs/thalamus-claude-code-sessions-contract.md` in
+//! astrocyte, version 1):
+//!
+//! - a session's entry is written before its first `claude` process starts, and stays
+//!   `active` while the session may still write; a head is never anything else;
+//! - a session the runner retires for good becomes `done`, with `done_at_ms` the time of
+//!   the write that first says so;
+//! - its folder is deleted only once Astrocyte's acknowledgement file,
+//!   `<data home>/astrocyte/acks/claude-code.json`, lists it as read through and
+//!   [`DELETE_AFTER_MS`] has passed since it became done; its entry goes with it. Nothing
+//!   is deleted on a timer, and Astrocyte's folders are only ever read;
+//! - a done session still unacknowledged [`OVERDUE_MS`] after it became done is named in
+//!   the module's health, which reports Degraded.
+//!
+//! The module root is the store's folder, `<data home>/thalamus-harness`, the folder the
+//! OpenCode billing roots live under too (`runner::billing`), so the data home is its
+//! parent.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// The roots file's name, in the host's folder.
+pub const ROOTS: &str = "roots.json";
+
+/// How long after a session became done its folder is kept, even once Astrocyte has
+/// acknowledged reading it.
+pub const DELETE_AFTER_MS: u64 = 60 * 60 * 1000;
+
+/// How long after a session became done Astrocyte's acknowledgement may stay missing
+/// before the module's health names the session.
+pub const OVERDUE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Whether a session may still write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Active,
+    Done,
+}
+
+/// One session in the roots file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Root {
+    /// Claude Code's own session id, which the host passes with `--session-id`.
+    pub session: String,
+    /// The runner's name for the session.
+    pub session_ref: String,
+    /// The session's config folder, symlinks resolved:
+    /// `<module root>/claude-code/sessions/<session>/config`.
+    pub path: PathBuf,
+    /// The module that owns the session, as its attested module id.
+    pub owner_principal: String,
+    pub state: State,
+    pub done_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Document {
+    version: u32,
+    roots: Vec<Root>,
+}
+
+/// Astrocyte's acknowledgement file. Only the sessions it lists are read; other fields
+/// are ignored, as Astrocyte may add some.
+#[derive(Deserialize)]
+struct Acks {
+    version: u64,
+    read_through: Vec<Read>,
+}
+
+#[derive(Deserialize)]
+struct Read {
+    session: String,
+}
+
+/// What a deletion check did with a done session's folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deletion {
+    /// The folder is gone and the session has no entry left.
+    Deleted,
+    /// The folder is kept: Astrocyte hasn't acknowledged reading it, or it became done
+    /// less than [`DELETE_AFTER_MS`] ago.
+    Waiting,
+}
+
+/// The module that owns a session, as the bare module id the roots file records: the
+/// rule the OpenCode billing roots follow (`runner::billing`).
+pub fn owner_principal(principal: &subc_protocol::Principal) -> Result<String, String> {
+    match principal {
+        subc_protocol::Principal::Reserved { module_id } => Ok(module_id.clone()),
+        subc_protocol::Principal::Direct => Ok(crate::MODULE_ID.to_owned()),
+        subc_protocol::Principal::Unverified => {
+            Err("the Claude Code session's owner is not attested".into())
+        }
+    }
+}
+
+/// The roots file of the Claude Code host whose folder is `folder`, and its deletion rule.
+pub struct Billing {
+    /// `<module root>/claude-code`: the roots file and the `sessions` folder are in it.
+    folder: PathBuf,
+    /// Astrocyte's acknowledgement file, under the data home (the module root's parent).
+    acks: Option<PathBuf>,
+    /// The roots file as last written, read from disk on first use. A file that can't be
+    /// read is never written over, since it may list done sessions still waiting for
+    /// Astrocyte.
+    document: Mutex<Option<Document>>,
+}
+
+impl Billing {
+    /// The billing of the Claude Code host keeping its sessions under `folder`, which is
+    /// `<module root>/claude-code`.
+    pub fn new(folder: &Path) -> Self {
+        let acks = folder
+            .parent()
+            .and_then(Path::parent)
+            .map(|home| home.join("astrocyte").join("acks").join("claude-code.json"));
+        Self {
+            folder: folder.to_path_buf(),
+            acks,
+            document: Mutex::new(None),
+        }
+    }
+
+    /// The roots file Astrocyte reads.
+    pub fn roots_file(&self) -> PathBuf {
+        self.folder.join(ROOTS)
+    }
+
+    /// The roots file's entries, as last written.
+    pub fn roots(&self) -> Result<Vec<Root>, String> {
+        let mut document = self.lock();
+        Ok(self.loaded(&mut document)?.roots.clone())
+    }
+
+    /// Declare `session` active, owned by `owner_principal`, writing the roots file and
+    /// syncing it before this returns. The host calls this before each start of the
+    /// session's process (and when the runner records a head), so Astrocyte knows the
+    /// folder before Claude Code writes a call into it. An entry already written as it
+    /// would be is left alone. A session retired as done never runs again, so declaring
+    /// one is refused.
+    pub fn declare(
+        &self,
+        session: uuid::Uuid,
+        session_ref: &str,
+        owner_principal: &str,
+    ) -> Result<(), String> {
+        let mut document = self.lock();
+        let current = self.loaded(&mut document)?;
+        let entry = Root {
+            session: session.to_string(),
+            session_ref: session_ref.to_owned(),
+            path: self.config_path(session)?,
+            owner_principal: owner_principal.to_owned(),
+            state: State::Active,
+            done_at_ms: None,
+        };
+        let mut next = current.clone();
+        match next
+            .roots
+            .iter_mut()
+            .find(|root| root.session == entry.session)
+        {
+            Some(root) if root.state == State::Done => {
+                return Err(format!(
+                    "Claude Code session {session} was retired and never runs again"
+                ));
+            }
+            Some(root) if *root == entry && self.roots_file().exists() => return Ok(()),
+            Some(root) => *root = entry,
+            None => next.roots.push(entry),
+        }
+        self.write(&next)?;
+        *current = next;
+        Ok(())
+    }
+
+    /// Mark `session` done: the runner retired it for good, and it never writes again.
+    /// The write that first says so stamps `done_at_ms` with `now`; a later call keeps
+    /// that time. Answers the session's done time, or `None` when it has no entry.
+    pub fn retire(&self, session: uuid::Uuid, now: u64) -> Result<Option<u64>, String> {
+        let mut document = self.lock();
+        let current = self.loaded(&mut document)?;
+        let id = session.to_string();
+        let Some(at) = current.roots.iter().position(|root| root.session == id) else {
+            return Ok(None);
+        };
+        let root = &current.roots[at];
+        if let (State::Done, Some(done)) = (root.state, root.done_at_ms) {
+            return Ok(Some(done));
+        }
+        let mut next = current.clone();
+        next.roots[at].state = State::Done;
+        next.roots[at].done_at_ms = Some(now);
+        self.write(&next)?;
+        *current = next;
+        Ok(Some(now))
+    }
+
+    /// Delete done session `session`'s folder once Astrocyte's acknowledgement lists it
+    /// and [`DELETE_AFTER_MS`] has passed since it became done, then drop its entry.
+    /// Without the acknowledgement the folder is kept however long ago the session
+    /// became done. An active session is never deleted, and a session without an entry
+    /// counts as deleted only when it has no folder either.
+    pub fn delete_if_read(&self, session: uuid::Uuid, now: u64) -> Result<Deletion, String> {
+        let acknowledged = self.acknowledged();
+        let mut document = self.lock();
+        let current = self.loaded(&mut document)?;
+        let id = session.to_string();
+        let folder = self.session_folder(session)?;
+        let Some(at) = current.roots.iter().position(|root| root.session == id) else {
+            return match folder {
+                None => Ok(Deletion::Deleted),
+                Some(_) => Err(format!(
+                    "Claude Code session {session} isn't declared to Astrocyte; its folder is kept"
+                )),
+            };
+        };
+        let root = &current.roots[at];
+        let done = match (root.state, root.done_at_ms) {
+            (State::Done, Some(done)) => done,
+            _ => {
+                return Err(format!(
+                    "Claude Code session {session} isn't done; its folder is kept"
+                ))
+            }
+        };
+        if !acknowledged.contains(&id) || now < done.saturating_add(DELETE_AFTER_MS) {
+            return Ok(Deletion::Waiting);
+        }
+        if let Some(folder) = folder {
+            match std::fs::remove_dir_all(&folder) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "Claude Code session {session}'s folder wasn't removed: {error}"
+                    ))
+                }
+            }
+        }
+        let mut next = current.clone();
+        next.roots.remove(at);
+        self.write(&next)?;
+        *current = next;
+        Ok(Deletion::Deleted)
+    }
+
+    /// Why Claude Code billing puts the module's health in Degraded, if it does: the done
+    /// sessions Astrocyte still hasn't acknowledged more than [`OVERDUE_MS`] after they
+    /// became done, each by its id, or a roots file that can't be read.
+    pub fn health_reason(&self, now: u64) -> Option<String> {
+        let acknowledged = self.acknowledged();
+        let mut document = self.lock();
+        let current = match self.loaded(&mut document) {
+            Ok(current) => current,
+            Err(error) => return Some(error),
+        };
+        let overdue: Vec<&str> = current
+            .roots
+            .iter()
+            .filter(|root| {
+                root.state == State::Done
+                    && root
+                        .done_at_ms
+                        .is_some_and(|done| now.saturating_sub(done) > OVERDUE_MS)
+                    && !acknowledged.contains(&root.session)
+            })
+            .map(|root| root.session.as_str())
+            .collect();
+        (!overdue.is_empty()).then(|| {
+            format!(
+                "Astrocyte hasn't acknowledged reading Claude Code session(s) {} more than 24 hours after they ended; their folders are kept",
+                overdue.join(", ")
+            )
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Document>> {
+        self.document.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The roots file's document, read from disk into `slot` the first time. A missing
+    /// file is an empty document; one that can't be read or is another version is an
+    /// error, and stays unread, so it is never written over.
+    fn loaded<'a>(&self, slot: &'a mut Option<Document>) -> Result<&'a mut Document, String> {
+        let document = match slot.take() {
+            Some(document) => document,
+            None => {
+                let document = match std::fs::read(self.roots_file()) {
+                    Ok(bytes) => serde_json::from_slice::<Document>(&bytes).map_err(|error| {
+                        format!("Claude Code's billing roots file can't be read: {error}")
+                    })?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Document {
+                        version: 1,
+                        roots: Vec::new(),
+                    },
+                    Err(error) => {
+                        return Err(format!(
+                            "Claude Code's billing roots file can't be read: {error}"
+                        ))
+                    }
+                };
+                if document.version != 1 {
+                    return Err(format!(
+                        "Claude Code's billing roots file is version {}; this module writes version 1",
+                        document.version
+                    ));
+                }
+                document
+            }
+        };
+        Ok(slot.insert(document))
+    }
+
+    /// Session `session`'s config folder with symlinks resolved, which must be exactly
+    /// `<host folder resolved>/sessions/<session>/config`: Astrocyte refuses any other.
+    fn config_path(&self, session: uuid::Uuid) -> Result<PathBuf, String> {
+        let folder = self.folder.canonicalize().map_err(|error| {
+            format!(
+                "Claude Code's folder {} can't be resolved: {error}",
+                self.folder.display()
+            )
+        })?;
+        let expected = folder
+            .join("sessions")
+            .join(session.to_string())
+            .join("config");
+        let resolved = expected.canonicalize().map_err(|error| {
+            format!("Claude Code session {session}'s config folder can't be resolved: {error}")
+        })?;
+        if resolved != expected {
+            return Err(format!(
+                "Claude Code session {session}'s config folder resolves to {}, not {}",
+                resolved.display(),
+                expected.display()
+            ));
+        }
+        Ok(resolved)
+    }
+
+    /// Session `session`'s private folder, `<host folder>/sessions/<session>`, when there
+    /// is one. A folder a symlink takes anywhere else is refused, never deleted.
+    pub fn session_folder(&self, session: uuid::Uuid) -> Result<Option<PathBuf>, String> {
+        let folder = match self.folder.canonicalize() {
+            Ok(folder) => folder,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("Claude Code's folder can't be resolved: {error}")),
+        };
+        let expected = folder.join("sessions").join(session.to_string());
+        match expected.canonicalize() {
+            Ok(resolved) if resolved == expected => Ok(Some(resolved)),
+            Ok(resolved) => Err(format!(
+                "Claude Code session {session}'s folder resolves to {}; it is kept",
+                resolved.display()
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!(
+                "Claude Code session {session}'s folder can't be resolved: {error}"
+            )),
+        }
+    }
+
+    /// The sessions Astrocyte's acknowledgement file lists as read through. A file that is
+    /// missing, can't be read or isn't version 1 lists none, so nothing is deleted on it.
+    fn acknowledged(&self) -> BTreeSet<String> {
+        let Some(path) = &self.acks else {
+            return BTreeSet::new();
+        };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeSet::new(),
+            Err(error) => {
+                tracing::debug!(target: "claude_code", %error, "Astrocyte's acknowledgement file can't be read; no Claude Code folder is deleted");
+                return BTreeSet::new();
+            }
+        };
+        match serde_json::from_slice::<Acks>(&bytes) {
+            Ok(acks) if acks.version == 1 => acks
+                .read_through
+                .into_iter()
+                .map(|read| read.session)
+                .collect(),
+            Ok(acks) => {
+                tracing::debug!(target: "claude_code", version = acks.version, "Astrocyte's acknowledgement file is another version; no Claude Code folder is deleted");
+                BTreeSet::new()
+            }
+            Err(error) => {
+                tracing::debug!(target: "claude_code", %error, "Astrocyte's acknowledgement file can't be decoded; no Claude Code folder is deleted");
+                BTreeSet::new()
+            }
+        }
+    }
+
+    /// Replace the roots file with `document` the way the OpenCode billing roots are
+    /// written (`runner::billing`): a new owner-only temporary file beside it, synced,
+    /// renamed over it, then the folder synced. A reader sees the old file or the new one,
+    /// never part of one, and an entry this returned for survives a crash.
+    fn write(&self, document: &Document) -> Result<(), String> {
+        use std::io::Write;
+        let temporary = self
+            .folder
+            .join(format!(".roots-{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| -> std::io::Result<()> {
+            std::fs::create_dir_all(&self.folder)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = options.open(&temporary)?;
+            file.write_all(&serde_json::to_vec(document)?)?;
+            file.sync_all()?;
+            std::fs::rename(&temporary, self.roots_file())?;
+            #[cfg(unix)]
+            std::fs::File::open(&self.folder)?.sync_all()?;
+            Ok(())
+        })();
+        result.map_err(|error| {
+            let _ = std::fs::remove_file(&temporary);
+            format!("Claude Code's billing roots file wasn't written: {error}")
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
