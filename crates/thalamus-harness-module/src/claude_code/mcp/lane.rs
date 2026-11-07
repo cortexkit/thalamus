@@ -20,7 +20,8 @@ impl ModuleLane {
         let transport = Arc::new(crate::bridge::shim_v4::Transport::default());
         transport.set_ingest(runner.clone());
         Arc::new(Self {
-            // Claude Code names its calls by their call ids alone, so none is recorded.
+            // Claude Code names its calls only by their call ids, so they are tracked in memory
+            // rather than written to durable call records.
             tools: HeadTools::new(runner.clone(), transport, ledger, None),
             runner,
         })

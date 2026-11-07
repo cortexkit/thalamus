@@ -210,6 +210,18 @@ impl CallLog for RecordLog {
         }
     }
 
+    fn withdrawal(&self, answer: &Value) {
+        if let Err(error) = self.runner.record_withdrawal(
+            &self.reference,
+            &self.key,
+            &self.incarnation,
+            self.dispatches,
+            answer,
+        ) {
+            tracing::warn!(target: "head_tools", key = %self.key, %error, "a withdrawal's answer was not recorded");
+        }
+    }
+
     fn late(&self, outcome: &Outcome) {
         if let Err(error) = self.runner.settle_tool_call(
             &self.reference,
@@ -375,6 +387,7 @@ impl HeadTools {
             outcome: None,
             provider_key: key.to_owned(),
             dispatches: 1,
+            withdrawal: None,
         };
         match self.runner.record_tool_call(reference, &record) {
             Ok(true) => {}
@@ -590,6 +603,7 @@ impl HeadTools {
         let transport = self.transport.clone();
         let ledger = self.ledger.clone();
         let keyed = self.keyed.clone();
+        let carrier = self.carrier;
         // From here the call is out, and the session's next model request carries its
         // result, which decides how a queued send may go out (`runner::dispatched_calls`).
         runner.plan_call_dispatched(&sending.reference, &sending.key);
@@ -597,7 +611,9 @@ impl HeadTools {
             let sent = &sending;
             let dispatch = |module: &str, pin: &str| -> Result<(), ()> {
                 if let Some((prior_key, scope)) = &sent.prior {
-                    if let Some(result) = stored_late_result(&ledger, module, prior_key, scope) {
+                    if let Some(result) =
+                        stored_late_result(&ledger, module, prior_key, scope, carrier)
+                    {
                         // The provider kept the earlier sending's result after all: it is
                         // the call's outcome, and the call isn't sent again.
                         let outcome = bounded_late(Outcome::Completed { result });
@@ -676,6 +692,7 @@ impl HeadTools {
         tokio::spawn(await_late(
             self.runner.clone(),
             self.ledger.clone(),
+            self.carrier,
             reference.to_owned(),
             record.clone(),
             settled,
@@ -783,9 +800,13 @@ impl HeadTools {
         if let Some(source) = late_source(&self.runner, reference, &record.provider, &scope) {
             read_late_once(&self.ledger, &record.provider, source, LATE_CHECK).await;
         }
-        if let Some(result) =
-            stored_late_result(&self.ledger, &record.provider, &record.provider_key, &scope)
-        {
+        if let Some(result) = stored_late_result(
+            &self.ledger,
+            &record.provider,
+            &record.provider_key,
+            &scope,
+            self.carrier,
+        ) {
             let outcome = bounded_late(Outcome::Completed { result });
             return match self.runner.settle_tool_call(
                 reference,
@@ -973,10 +994,12 @@ impl HeadTools {
 /// record it in the transaction that takes the feed's entries. A call still `dispatched`
 /// (its provider never said it holds it) is given up at its deadline, and then recorded
 /// lost unless its tool is pure: a lost pure call is sent again by the next request for
-/// it. `settled` then carries what the record answers.
+/// it. `settled` then carries what the record answers. `carrier` is the module that sent
+/// the call, the custodian its provider names.
 async fn await_late(
     runner: Arc<Runner>,
     ledger: SharedLedger,
+    carrier: &'static str,
     reference: String,
     record: ToolCallRecord,
     settled: watch::Sender<Option<Value>>,
@@ -997,9 +1020,13 @@ async fn await_late(
         (Some(scope), Some(source)) => {
             let waiter = late_waiter(&ledger, &record.provider, &record.provider_key, source);
             loop {
-                if let Some(result) =
-                    stored_late_result(&ledger, &record.provider, &record.provider_key, &scope)
-                {
+                if let Some(result) = stored_late_result(
+                    &ledger,
+                    &record.provider,
+                    &record.provider_key,
+                    &scope,
+                    carrier,
+                ) {
                     break Some(result);
                 }
                 tokio::select! {

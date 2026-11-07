@@ -66,6 +66,9 @@ pub(crate) struct HeadTools {
     incarnation: String,
     /// Keyed calls this instance waits on, by session reference and call key.
     keyed: durable::Keyed,
+    /// The module this process runs as, which carries its calls to their providers: the
+    /// custodian a provider names on their late results.
+    carrier: &'static str,
 }
 
 impl HeadTools {
@@ -88,6 +91,7 @@ impl HeadTools {
             running: Arc::default(),
             incarnation: uuid::Uuid::new_v4().to_string(),
             keyed: Arc::default(),
+            carrier: crate::config::ModuleMode::running().module_id(),
         });
         tools.resume();
         tools

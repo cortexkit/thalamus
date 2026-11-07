@@ -420,7 +420,16 @@ pub(crate) trait CallLog: Send + Sync {
     /// that takes the provider's stored feed entries for the call, so the result is never
     /// lost between the two.
     fn late(&self, outcome: &Outcome);
+    /// The held call was withdrawn from its provider ([`OwnerLane::withdraw`]), which
+    /// answered `answer`: the provider's reply as it came, or, when none came,
+    /// `{"unanswered": <why>}`.
+    fn withdrawal(&self, answer: &Value);
 }
+
+/// How long a provider has to answer a `tool.withdraw`, and how many times one that a
+/// route refused for a passing reason is sent.
+const WITHDRAW_BUDGET: Duration = Duration::from_secs(10);
+const WITHDRAW_ATTEMPTS: u32 = 3;
 
 /// What a call of one tool is sent under ([`Lane::dispatch_facts`]).
 pub(crate) struct DispatchFacts {
@@ -597,6 +606,8 @@ struct OwnerContext {
     bind: Option<SessionBind>,
     calls: Calls,
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// The module that carries the session's calls to their providers ([`Lane::freeze`]).
+    carrier: String,
 }
 
 /// A session's running calls, by call key, each with the sender that cancels it. A plain
@@ -1062,13 +1073,15 @@ fn held_result(entry: &cortexkit_role_tool_provider::late_results::LateEntry) ->
 }
 
 /// The late result stored for held call `call_key` from `provider`, if one is: only that
-/// call's own result, from this module's custody, under `scope`'s owner, ref and epoch,
-/// and not a person's command.
+/// call's own result, in the custody of `carrier` (the module that sent the call: a
+/// provider names its caller's attested module as the custodian), under `scope`'s owner,
+/// ref and epoch, and not a person's command.
 pub(crate) fn stored_late_result(
     ledger: &SharedLedger,
     provider: &str,
     call_key: &str,
     scope: &crate::management::SessionScope,
+    carrier: &str,
 ) -> Option<Value> {
     let owner = match &scope.owner {
         subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
@@ -1086,7 +1099,7 @@ pub(crate) fn stored_late_result(
                 .ok()
         })
         .filter(|entry| {
-            entry.custodian == format!("reserved:{}", crate::MODULE_ID)
+            entry.custodian == format!("reserved:{carrier}")
                 && entry.owner == owner
                 && entry.scope_ref == scope.scope_ref
                 && entry.scope_epoch == scope.epoch
@@ -1122,6 +1135,8 @@ struct OwnerLane {
     scope: crate::management::SessionScope,
     /// The session's own identity, which this module's routes bind with ([`tool_bind`]).
     bind: Option<SessionBind>,
+    /// The module that carries this lane's calls ([`OwnerContext::carrier`]).
+    carrier: String,
 }
 impl Lane {
     /// Keep the frozen catalog, but retire every old-epoch route and notice subscription.
@@ -1146,6 +1161,7 @@ impl Lane {
                         closed: closed.clone(),
                         scope: scope.clone(),
                         bind: entry.bind.clone(),
+                        carrier: entry.carrier.clone(),
                     })
                 })
                 .collect(),
@@ -1155,6 +1171,27 @@ impl Lane {
     /// Freeze a session's tools from `selections`. `bind` is the session's own identity,
     /// which every module's tool routes bind with ([`tool_bind`]).
     pub async fn freeze(
+        provider: Arc<dyn Provider>,
+        ledger: SharedLedger,
+        scope: crate::management::SessionScope,
+        selections: &[Selection],
+        bind: Option<SessionBind>,
+    ) -> Result<Arc<Self>, OpenSessionError> {
+        // The module this process runs as is the one its routes attest, so providers name
+        // it as the custodian of the late results of the calls it sends.
+        Self::freeze_carried_by(
+            crate::config::ModuleMode::running().module_id(),
+            provider,
+            ledger,
+            scope,
+            selections,
+            bind,
+        )
+        .await
+    }
+    /// [`Lane::freeze`], for calls `carrier` sends.
+    pub(crate) async fn freeze_carried_by(
+        carrier: &str,
         provider: Arc<dyn Provider>,
         ledger: SharedLedger,
         scope: crate::management::SessionScope,
@@ -1174,6 +1211,7 @@ impl Lane {
             bind,
             calls: calls.clone(),
             closed: closed.clone(),
+            carrier: carrier.to_owned(),
         };
         for selection in selections {
             let module_id = selection.module_id.clone();
@@ -1348,6 +1386,117 @@ impl OwnerLane {
         self.forget_late(call_id);
         result
     }
+    /// Withdraw held call `call_id` from its provider with `tool.withdraw`, as a stop of a
+    /// call whose first reply held it must be (tool-provider §5): the held reply was the
+    /// request's terminal frame, so a CANCEL reaches nothing and the provider could still
+    /// run the call (once a person approves it, say). The answer says what became of the
+    /// call, and the call ends so: `withdrawn` or `refused` means it never ran
+    /// (`cancelled`); `completed` gives its result; `already_started` its outcome, or
+    /// `outcome_unknown`. Any other answer, or none, proves nothing about whether the
+    /// call stopped, and the call ends `outcome_unknown`. The answer is recorded with
+    /// the call when the caller keeps a record of it.
+    async fn withdraw(
+        &self,
+        route: &Arc<dyn Route>,
+        session: &SessionHandle,
+        call_id: &str,
+        log: Option<&dyn CallLog>,
+    ) -> Outcome {
+        use cortexkit_role_tool_provider::withdraw::{
+            CompletedResult, StartedOutcome, WithdrawAnswer, WithdrawArguments,
+        };
+        let body = json!({"name": cortexkit_role_tool_provider::ops::TOOL_WITHDRAW,
+            "arguments": WithdrawArguments::new(call_id)});
+        let mut reply = Err("withdraw_unanswered".to_owned());
+        for attempt in 1..=WITHDRAW_ATTEMPTS {
+            let sent = if route.is_closed() {
+                // The provider closed the call's route since it held the call; the
+                // provider keeps the call under this module's identity, not the route.
+                match self.open_for(session).await {
+                    Ok(opened) => {
+                        let sent = opened.route.request(body.clone(), WITHDRAW_BUDGET).await;
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(250), opened.route.close())
+                                .await;
+                        sent
+                    }
+                    Err(outcome) => Err(outcome),
+                }
+            } else {
+                route.request(body.clone(), WITHDRAW_BUDGET).await
+            };
+            match sent {
+                Ok(answer) => {
+                    // The reply's body is the answer itself (a `completed` answer has a
+                    // `result` member of its own); a relay may wrap it in `result`.
+                    reply = Ok(match answer.get("answer") {
+                        Some(_) => answer,
+                        None => answer.get("result").cloned().unwrap_or(answer),
+                    });
+                    break;
+                }
+                Err(Outcome::ProviderError { code, .. })
+                    if cortexkit_role_tool_provider::errors::is_transient(&code)
+                        && attempt < WITHDRAW_ATTEMPTS =>
+                {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(Outcome::ProviderError { code, .. }) => {
+                    reply = Err(code);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        let recorded = match &reply {
+            Ok(answer) => answer.clone(),
+            Err(why) => json!({"unanswered": why}),
+        };
+        if let Some(log) = log {
+            log.withdrawal(&recorded);
+        }
+        let retained_only = |code: &str| Outcome::Completed {
+            result: json!({"content":[{"type":"text","text":format!("The provider retained only the call outcome: {code}.")}]}),
+        };
+        let outcome = match reply.as_ref().map(WithdrawAnswer::decode) {
+            Ok(Ok(WithdrawAnswer::Withdrawn | WithdrawAnswer::Refused { .. })) => {
+                Outcome::Cancelled
+            }
+            Ok(Ok(WithdrawAnswer::Completed {
+                result: CompletedResult::Retained(result),
+            })) => Outcome::Completed { result },
+            Ok(Ok(WithdrawAnswer::Completed {
+                result: CompletedResult::OutcomeOnly(code),
+            }))
+            | Ok(Ok(WithdrawAnswer::AlreadyStarted {
+                outcome: StartedOutcome::Known(code),
+            })) => retained_only(&code),
+            Ok(Ok(WithdrawAnswer::AlreadyStarted {
+                outcome: StartedOutcome::Unknown,
+            })) => Outcome::OutcomeUnknown {
+                code: "withdraw_already_started".into(),
+            },
+            Ok(Ok(WithdrawAnswer::UnknownCall)) => Outcome::OutcomeUnknown {
+                code: "withdraw_unknown_call".into(),
+            },
+            Ok(Ok(WithdrawAnswer::Unclassified { .. })) | Ok(Err(_)) => Outcome::OutcomeUnknown {
+                code: "withdraw_unclassified".into(),
+            },
+            Err(_) => Outcome::OutcomeUnknown {
+                code: "withdraw_unanswered".into(),
+            },
+        };
+        self.held
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(call_id);
+        // A result the provider kept before the withdrawal stays stored for the caller's
+        // record to take ([`CallLog::late`]); with no record it goes now.
+        if log.is_none() {
+            self.forget_late(call_id);
+        }
+        outcome
+    }
     /// Drop the late results stored for held call `call_id`, once it took its result.
     fn forget_late(&self, call_id: &str) {
         if let Ok(mut ledger) = self.ledger.lock() {
@@ -1376,9 +1525,13 @@ impl OwnerLane {
         );
         loop {
             // The call's result may already be stored, read by any session's reader.
-            if let Some(result) =
-                stored_late_result(&self.ledger, &self.module_id, call_id, &self.scope)
-            {
+            if let Some(result) = stored_late_result(
+                &self.ledger,
+                &self.module_id,
+                call_id,
+                &self.scope,
+                &self.carrier,
+            ) {
                 self.held
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -1437,6 +1590,7 @@ impl OwnerLane {
             closed: context.closed,
             scope: context.scope,
             bind: context.bind,
+            carrier: context.carrier,
         }))
     }
 
@@ -1578,7 +1732,9 @@ impl OwnerLane {
                             }
                             tokio::select! {
                                 biased;
-                                _ = &mut cancelled => Outcome::Cancelled,
+                                // The held reply ended the request, so a CANCEL no longer
+                                // reaches the call: it is withdrawn.
+                                _ = &mut cancelled => self.withdraw(&route, &session, call_id, identity.log).await,
                                 result = self.await_held_result(&route, &session, call_id) => {
                                     let outcome = bounded(tool, Outcome::Completed { result });
                                     match identity.log {

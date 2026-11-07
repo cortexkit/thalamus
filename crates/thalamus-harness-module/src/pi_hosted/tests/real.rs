@@ -714,8 +714,9 @@ async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
 /// provider was asked to run the call once.
 ///
 /// The module restarts in-process: the first start's tasks can still run in the test
-/// process, so either start may record the late result (both writes are fenced on the
-/// sending, and one wins). That the new start takes the result up alone is shown by
+/// process, so either start may record the late result. Each write names the start that
+/// sent the call and how many times it was sent, and only the first to land is kept. That
+/// the new start takes the result up alone is shown by
 /// `head_tools::tests::a_held_call_survives_a_module_restart`, whose first run's runtime
 /// is dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

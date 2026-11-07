@@ -9,7 +9,7 @@ pub(crate) const NAMESPACE: &str = "runner_tool_calls";
 pub(crate) const VERSION: u32 = 1;
 pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
     version: VERSION,
-    statements: "CREATE TABLE harness_runner_tool_call (session_ref TEXT NOT NULL, call_key TEXT NOT NULL CHECK(length(call_key)>0), tool_call_id TEXT NOT NULL, incarnation TEXT NOT NULL, provider TEXT NOT NULL, tool TEXT NOT NULL, schema_pin TEXT NOT NULL, args_digest TEXT NOT NULL, args TEXT, execution_mode TEXT, scope TEXT NOT NULL, deadline_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('dispatched','held','done','unknown','tombstone')), outcome TEXT, provider_key TEXT NOT NULL, dispatches INTEGER NOT NULL CHECK(dispatches>0), changed_at INTEGER NOT NULL, PRIMARY KEY(session_ref,call_key)) WITHOUT ROWID;
+    statements: "CREATE TABLE harness_runner_tool_call (session_ref TEXT NOT NULL, call_key TEXT NOT NULL CHECK(length(call_key)>0), tool_call_id TEXT NOT NULL, incarnation TEXT NOT NULL, provider TEXT NOT NULL, tool TEXT NOT NULL, schema_pin TEXT NOT NULL, args_digest TEXT NOT NULL, args TEXT, execution_mode TEXT, scope TEXT NOT NULL, deadline_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('dispatched','held','done','unknown','tombstone')), outcome TEXT, provider_key TEXT NOT NULL, dispatches INTEGER NOT NULL CHECK(dispatches>0), withdrawal TEXT, changed_at INTEGER NOT NULL, PRIMARY KEY(session_ref,call_key)) WITHOUT ROWID;
 CREATE INDEX harness_runner_tool_call_open ON harness_runner_tool_call(provider,provider_key) WHERE state IN ('dispatched','held');
 CREATE INDEX harness_runner_tool_call_model ON harness_runner_tool_call(session_ref,tool_call_id);",
 }];
@@ -100,6 +100,12 @@ pub(crate) struct ToolCallRecord {
     pub provider_key: String,
     /// How many times the call was sent.
     pub dispatches: u64,
+    /// The provider's answer to the call's withdrawal (`tool.withdraw`), when the host
+    /// stopped the call while its provider held it: `withdrawn` or `refused` (it never
+    /// ran), `completed`, `already_started`, or any other reply as it came. A withdrawal
+    /// with no answer is `{"unanswered": <why>}`, which proves nothing about whether the
+    /// call stopped.
+    pub withdrawal: Option<Value>,
 }
 
 impl ToolCallRecord {
@@ -141,12 +147,13 @@ impl ToolCallRecord {
                 outcome: json(row.get(13)?)?,
                 provider_key: row.get(14)?,
                 dispatches: row.get::<_, i64>(15)? as u64,
+                withdrawal: json(row.get(16)?)?,
             },
         ))
     }
 }
 
-const COLUMNS: &str = "session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches";
+const COLUMNS: &str = "session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches,withdrawal";
 
 impl Tx<'_> {
     /// The session's record of call `key`, if one was written.
@@ -244,6 +251,23 @@ impl Tx<'_> {
             }
         }
         Ok(changed)
+    }
+
+    /// The provider answered call `key`'s withdrawal `answer`, while the call was out as
+    /// sent the `dispatches`-th time by `incarnation`.
+    pub(crate) fn record_withdrawal(
+        &self,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        answer: &Value,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        Ok(self.tx.execute(
+            "UPDATE harness_runner_tool_call SET withdrawal=?5, changed_at=?6 \
+             WHERE session_ref=?1 AND call_key=?2 AND state IN ('dispatched','held') AND incarnation=?3 AND dispatches=?4",
+            params![self.session_ref, key, incarnation, dispatches as i64, answer.to_string(), now as i64],
+        )? == 1)
     }
 
     /// Call `key`'s result was lost and it may have run: it is answered so from now on,

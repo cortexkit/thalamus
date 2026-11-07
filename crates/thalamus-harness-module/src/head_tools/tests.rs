@@ -682,6 +682,9 @@ async fn a_lost_mutating_call_is_answered_outcome_unknown_and_never_sent_again()
             .any(|(_, body)| body["name"] == "bash")
     });
     gate.add_permits(10);
+    // The provider declares the tool pure by now: the mode recorded when the call was
+    // sent decides, not the catalog's.
+    hosted.bash_is(ExecutionMode::Pure);
     // Its answer is overdue.
     hosted
         .runner
@@ -745,7 +748,8 @@ async fn a_call_whose_result_the_history_holds_is_not_answered_again() {
 }
 
 /// A held call's late result reaches the run that sent it: it is recorded as the
-/// call's outcome in the write that takes the feed's stored entries, then answered.
+/// call's outcome, and the copy stored from the provider's late-results feed is dropped in
+/// the same store write, before the host is answered.
 #[tokio::test]
 async fn a_held_calls_late_result_is_recorded_before_it_is_answered() {
     let hosted = hosted().await;
@@ -787,4 +791,191 @@ async fn a_held_calls_late_result_is_recorded_before_it_is_answered() {
         .is_empty());
     assert_eq!(hosted.execute(call).await.unwrap(), answer);
     assert_eq!(hosted.runs("bash"), 1);
+}
+
+/// A lost call of a tool its provider declares nothing about counts as mutating: once its
+/// answer is overdue it is answered that it may have run, and never sent again.
+#[tokio::test]
+async fn a_lost_call_of_a_tool_with_no_declared_mode_counts_as_mutating() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "WROTE"}]}));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *hosted.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let call = bash("call_17", json!({"command": "echo y >> notes"}));
+    let provider = hosted.provider.clone();
+    hosted.earlier_run(call.clone(), move || {
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["name"] == "bash")
+    });
+    gate.add_permits(10);
+    hosted
+        .runner
+        .set_tool_call_deadline_for_test(&hosted.reference, "msg_1/call_17", 0);
+    let restarted = hosted.restarted();
+    let answer = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answer = hosted
+                .call_on(&restarted, ToolOp::Execute, &call)
+                .await
+                .unwrap();
+            if answer != json!({"pending": true}) {
+                return answer;
+            }
+        }
+    })
+    .await
+    .expect("the call was answered");
+    assert_eq!(answer["result"]["outcome"], "outcome_unknown", "{answer}");
+    let record = hosted.record("msg_1/call_17").unwrap();
+    assert_eq!((record.state, record.dispatches), (CallState::Unknown, 1));
+    assert_eq!(record.execution_mode, None);
+    assert_eq!(
+        hosted.runs("bash"),
+        1,
+        "a call of unknown mode was sent again"
+    );
+}
+
+/// The host stops a call its provider holds (it waits on a person's approval, say): the
+/// held reply ended the request, so the call is withdrawn with `tool.withdraw`, and the
+/// provider's answer is recorded with the call. `withdrawn` means it never ran, and the
+/// call ends `cancelled`.
+#[tokio::test]
+async fn a_stopped_held_call_is_withdrawn_and_the_answer_recorded() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"held": {"reason": "awaiting_consent"}}));
+    hosted
+        .provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    hosted.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "tool.withdraw".into()),
+        json!({"answer": "withdrawn"}),
+    );
+    let call = bash("call_18", json!({"command": "deploy"}));
+    let (answer, ()) = tokio::join!(hosted.execute(call.clone()), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while hosted
+                .record("msg_1/call_18")
+                .is_none_or(|record| record.state != CallState::Held)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the provider held the call");
+        let cancelled = hosted
+            .call_on(&hosted.tools, ToolOp::Cancel, &call)
+            .await
+            .unwrap();
+        assert_eq!(cancelled, json!({"accepted": true}));
+    });
+    assert_eq!(answer.unwrap()["result"]["outcome"], "cancelled");
+    let withdrawals: Vec<Value> = hosted
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(module, body)| module == "aft" && body["name"] == "tool.withdraw")
+        .map(|(_, body)| body.clone())
+        .collect();
+    assert_eq!(withdrawals.len(), 1, "{withdrawals:?}");
+    assert_eq!(withdrawals[0]["arguments"]["call_key"], "msg_1/call_18");
+    assert!(
+        withdrawals[0].get("call_key").is_none(),
+        "{:?}",
+        withdrawals[0]
+    );
+    let record = hosted.record("msg_1/call_18").unwrap();
+    assert_eq!(record.withdrawal, Some(json!({"answer": "withdrawn"})));
+    assert_eq!(record.state, CallState::Done);
+    assert_eq!(record.outcome, Some(json!({"outcome": "cancelled"})));
+}
+
+/// A withdrawal's answer decides how a stopped held call ends: the call ran
+/// (`completed`) and its result is its outcome; it had started, with no outcome known
+/// (`already_started`, `unknown`); or no answer came, which proves nothing about whether
+/// it stopped. Each answer, or its absence, is recorded with the call.
+#[tokio::test]
+async fn a_withdrawal_that_finds_the_call_ran_or_gets_no_answer_does_not_claim_it_stopped() {
+    for (n, (reply, outcome)) in [
+        (
+            Some(json!({"answer": "completed", "result_retained": true,
+                "result": {"content": [{"type": "text", "text": "APPROVED AND RAN"}]}})),
+            json!({"outcome": "completed",
+                "result": {"content": [{"type": "text", "text": "APPROVED AND RAN"}]}}),
+        ),
+        (
+            Some(json!({"answer": "already_started", "outcome": "unknown"})),
+            json!({"outcome": "outcome_unknown", "code": "withdraw_already_started"}),
+        ),
+        (
+            None,
+            json!({"outcome": "outcome_unknown", "code": "withdraw_unanswered"}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hosted = hosted().await;
+        hosted.bash_answers(json!({"held": {"reason": "awaiting_consent"}}));
+        hosted
+            .provider
+            .result_formats
+            .lock()
+            .unwrap()
+            .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+        if let Some(reply) = &reply {
+            hosted
+                .provider
+                .tool_replies
+                .lock()
+                .unwrap()
+                .insert(("aft".into(), "tool.withdraw".into()), reply.clone());
+        }
+        let key = format!("msg_1/call_w{n}");
+        let call = json!({"call_id": format!("call_w{n}"), "call_key": key, "tool": "bash",
+            "args": {"command": "deploy"}});
+        let (answer, ()) = tokio::join!(hosted.execute(call.clone()), async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while hosted
+                    .record(&key)
+                    .is_none_or(|record| record.state != CallState::Held)
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the provider held the call");
+            if reply.is_none() {
+                // The provider can no longer be reached, on the call's route or another.
+                hosted.provider.down.lock().unwrap().insert("aft".into());
+            }
+            hosted
+                .call_on(&hosted.tools, ToolOp::Cancel, &call)
+                .await
+                .unwrap();
+        });
+        assert_eq!(answer.unwrap()["result"], outcome, "case {n}");
+        let record = hosted.record(&key).unwrap();
+        assert_eq!(record.outcome, Some(outcome), "case {n}");
+        match reply {
+            Some(reply) => assert_eq!(record.withdrawal, Some(reply), "case {n}"),
+            None => assert!(
+                record
+                    .withdrawal
+                    .as_ref()
+                    .is_some_and(|w| w.get("unanswered").is_some()),
+                "case {n}: {:?}",
+                record.withdrawal
+            ),
+        }
+    }
 }

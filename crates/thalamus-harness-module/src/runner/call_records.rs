@@ -83,6 +83,20 @@ impl Runner {
         })
     }
 
+    /// The provider answered call `key`'s withdrawal ([`store::Tx::record_withdrawal`]).
+    pub(crate) fn record_withdrawal(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        answer: &Value,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.record_withdrawal(key, incarnation, dispatches, answer, crate::now().0)
+        })
+    }
+
     /// Call `key`'s result was lost ([`store::Tx::lose_tool_call`]).
     pub(crate) fn lose_tool_call(
         &self,
@@ -140,8 +154,8 @@ impl Runner {
             .unwrap();
     }
 
-    /// The host stored `message` in the session's history, as window ingest sees it, for
-    /// tests.
+    /// The host stored `message` in the session's history, as the runner sees it when it
+    /// stores the host's messages, for tests.
     #[cfg(test)]
     pub(crate) fn results_stored_for_test(&self, session_ref: &str, message: &Value) {
         self.store
@@ -175,6 +189,7 @@ mod tests {
             outcome: None,
             provider_key: key.into(),
             dispatches: 1,
+            withdrawal: None,
         }
     }
 
