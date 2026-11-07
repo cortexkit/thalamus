@@ -22,10 +22,16 @@ use cortexkit_role_llm_runner::read::NoticeFact;
 /// id together, so two senders' ids never collide; records from before that hold the
 /// caller's id alone.
 pub(super) fn wire_send_id(send: &SendRecord) -> String {
-    serde_json::from_str::<Vec<String>>(&send.send_id)
+    caller_send_id(&send.send_id)
+}
+
+/// [`wire_send_id`] from a send record's key as stored (`["sender","id"]`, or the bare
+/// id on records from before sender namespaces), for readers that have only that key.
+pub(super) fn caller_send_id(record_key: &str) -> String {
+    serde_json::from_str::<Vec<String>>(record_key)
         .ok()
         .and_then(|key| key.get(1).cloned())
-        .unwrap_or_else(|| send.send_id.clone())
+        .unwrap_or_else(|| record_key.to_owned())
 }
 
 /// The key a ride's carrying call is served under: the key display rows and live events
@@ -291,6 +297,18 @@ mod tests {
         );
         assert_eq!(delivered.text, "status\nline");
         assert_eq!(delivered.speaks_for.unwrap().agent_id, "agent-a");
+    }
+
+    /// A send record's key holds the sender and the sender's own key; readers are served
+    /// the sender's key alone, and a record from before sender namespaces holds that key
+    /// bare, served as it is.
+    #[test]
+    fn a_records_key_is_served_as_the_senders_own_key() {
+        assert_eq!(
+            caller_send_id(&json!(["aft", "wake-7"]).to_string()),
+            "wake-7"
+        );
+        assert_eq!(caller_send_id("legacy-key"), "legacy-key");
     }
 
     /// A send that rode a tool result, as the ride record keeps it.

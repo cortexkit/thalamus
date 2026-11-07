@@ -597,6 +597,7 @@ pub(super) fn opencode2_unanswered(item: &Value) -> Option<&'static str> {
 struct Beside {
     client_message_id: Option<String>,
     sender: Option<String>,
+    send_id: Option<String>,
     speaks_for: Option<cortexkit_role_llm_runner::message_marks::SpeaksFor>,
     notice: bool,
     tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
@@ -623,10 +624,13 @@ pub(super) struct Entry<'a> {
     /// when the read asks for display facts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<String>,
-    /// The module whose send wrote the message, and that send's display marks, served
-    /// when the read asks for display facts and on every raw history entry.
+    /// The module whose send wrote the message, that send's own `send_id` (llm-runner
+    /// `send_ids`) and its display marks, served when the read asks for display facts
+    /// and on every raw history entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sender: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaks_for: Option<cortexkit_role_llm_runner::message_marks::SpeaksFor>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1152,6 +1156,7 @@ impl Runner {
                 rich_ui,
                 client_message_id: beside.client_message_id,
                 sender: beside.sender,
+                send_id: beside.send_id,
                 speaks_for: beside.speaks_for,
                 notice: beside.notice,
                 notices: beside.notices,
@@ -1550,6 +1555,7 @@ impl Runner {
                 beside.client_message_id = facts.client_message_id;
             }
             beside.sender = facts.sender;
+            beside.send_id = facts.send_id;
             beside.speaks_for = facts.marks.speaks_for;
             beside.notice = facts.marks.notice;
         }
@@ -1679,6 +1685,7 @@ impl Runner {
             rich_ui,
             client_message_id: beside.client_message_id,
             sender: beside.sender,
+            send_id: beside.send_id,
             speaks_for: beside.speaks_for,
             notice: beside.notice,
             notices: beside.notices,

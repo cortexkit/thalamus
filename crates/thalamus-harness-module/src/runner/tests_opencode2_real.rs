@@ -2584,6 +2584,123 @@ async fn real_opencode2_display_rows_name_each_messages_sender() {
     rig.running.shutdown().await;
 }
 
+/// Each user message a module's send wrote names, beside its sender, the `send_id` that
+/// send carried (llm-runner `send_ids`), on reads with display facts and on raw history:
+/// the owner's key on the owner's prompt, the plan-named sender's own key on its message.
+/// Exactly the entries naming a sender carry one, so a model reply carries none, and a
+/// default read serves neither fact over the same message bytes. This runner admits no
+/// unkeyed send, so no `submission_id` ever stands in for a key: the plan-named sender's
+/// unkeyed send is refused `scope_owner_mismatch` and leaves no message behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_module_messages_name_their_send_ids() {
+    let rig = Rig::start("real-opencode2-send-ids").await;
+    let binding = rig.binding("ses_sendidsnamed001");
+    let mut named = plan(&["prefrontal-core"]);
+    named["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "From core.", "send_id": "core-wake-1",
+                "model": model(), "plan": named}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let mut phone = binding.clone();
+    phone.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "occipital".into(),
+    });
+    let unkeyed = json!({"method": "session.send", "params":
+        {"prompt": "Unkeyed from the phone.", "delivery": ["idle_start"]}})
+    .to_string();
+    let refused = rig
+        .runner
+        .dispatch(&phone, unkeyed.as_bytes())
+        .await
+        .expect_err("an unkeyed send from a plan-named sender was taken");
+    assert_eq!(refused.code, "scope_owner_mismatch", "{refused:?}");
+    let run_id = loop {
+        let reply = rig
+            .call(
+                &phone,
+                "session.send",
+                json!({"prompt": "From the phone.", "send_id": "phone-wake-7",
+                    "delivery": ["idle_start"]}),
+            )
+            .await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let second = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(second["state"], "completed", "{second}");
+
+    let facts = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let history = rig
+        .call(&binding, "session.history", json!({"limit": 50}))
+        .await;
+    let plain = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
+    let user = |page: &Value, text: &str| -> Value {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["role"] == "user" && entry["message"].to_string().contains(text))
+            .cloned()
+            .unwrap_or_else(|| panic!("no user entry holds {text}: {page}"))
+    };
+    for (text, sender, key) in [
+        ("From core.", "prefrontal-core", "core-wake-1"),
+        ("From the phone.", "occipital", "phone-wake-7"),
+    ] {
+        let default = user(&plain, text);
+        assert!(
+            default.get("send_id").is_none() && default.get("sender").is_none(),
+            "{default}"
+        );
+        for surface in [user(&facts, text), user(&history, text)] {
+            assert_eq!(surface["sender"], sender, "{surface}");
+            assert_eq!(surface["send_id"], key, "{surface}");
+            assert_eq!(surface["message"], default["message"], "{surface}");
+        }
+    }
+    for page in [&facts, &history] {
+        let entries = page["messages"].as_array().unwrap();
+        assert!(
+            entries.iter().any(|entry| entry["role"] == "assistant"),
+            "{page}"
+        );
+        for entry in entries {
+            assert_eq!(
+                entry.get("send_id").is_some(),
+                entry.get("sender").is_some(),
+                "{entry}"
+            );
+            assert!(
+                !entry["message"]
+                    .to_string()
+                    .contains("Unkeyed from the phone."),
+                "the refused send left a message: {entry}"
+            );
+        }
+    }
+    assert_eq!(facts["history_version"], plain["history_version"]);
+    rig.running.shutdown().await;
+}
+
 /// A plan-named sender's `tool_result` send, accepted while a tool call runs, rides that
 /// call's result (llm-runner `delivery_order`): the next model request carries its text
 /// right after the result, every later request carries the same bytes, and no request

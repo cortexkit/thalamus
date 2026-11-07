@@ -2455,6 +2455,122 @@ async fn a_plan_named_sender_stops_a_running_pi_turn() {
     assert_eq!(status["state"], "completed", "{status}");
 }
 
+/// On a Pi head, each user message a module's send wrote names, beside its sender, the
+/// `send_id` that send carried (llm-runner `send_ids`), on reads with display facts and on
+/// raw history: core's key on core's prompt, the plan-named sender's own key on its
+/// message. Exactly the entries naming a sender carry one, so Pi's replies carry none,
+/// and a default read serves neither fact over the same message bytes. This runner admits
+/// no unkeyed send, so no `submission_id` ever stands in for a key: the plan-named
+/// sender's unkeyed send is refused `scope_owner_mismatch` and leaves no message behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_module_messages_name_their_send_ids() {
+    let f = fixture();
+    f.source.senders.store(true, Ordering::SeqCst);
+    let pi = start_real_pi(&f).await;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let notifier = head_binding(&session, "notifier");
+    let plan = head_plan(false, false, true);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let sent = went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "core-wake-1", "prompt": "CORE_KEYED",
+            "model": {"provider": "probe", "model": "probe"}}),
+    )
+    .await;
+    let status = run_end(&runner, &core, &sent["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let refused = call_as(
+        &runner,
+        &notifier,
+        "session.send",
+        json!({"prompt": "NOTIFIER_UNKEYED", "delivery": ["idle_start"]}),
+    )
+    .await
+    .expect_err("an unkeyed send from a plan-named sender was taken");
+    assert_eq!(refused.code, "scope_owner_mismatch", "{refused:?}");
+    let sent = went_out(
+        &runner,
+        &notifier,
+        &json!({"send_id": "notifier-wake-7", "prompt": "NOTIFIER_KEYED",
+            "delivery": ["idle_start"]}),
+    )
+    .await;
+    let status = run_end(&runner, &core, &sent["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let call = |params: Value, method: &'static str| {
+        let runner = runner.clone();
+        let core = core.clone();
+        async move {
+            call_as(&runner, &core, method, params)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"))
+        }
+    };
+    let facts = call(
+        json!({"from_ordinal": 1, "limit": 100, "include_display_facts": true}),
+        "session.read",
+    )
+    .await;
+    let history = call(json!({"limit": 100}), "session.history").await;
+    let plain = call(json!({"from_ordinal": 1, "limit": 100}), "session.read").await;
+    let user = |page: &Value, text: &str| -> Value {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["role"] == "user" && entry["message"].to_string().contains(text))
+            .cloned()
+            .unwrap_or_else(|| panic!("no user entry holds {text}: {page}"))
+    };
+    for (text, sender, key) in [
+        ("CORE_KEYED", "prefrontal-core", "core-wake-1"),
+        ("NOTIFIER_KEYED", "notifier", "notifier-wake-7"),
+    ] {
+        let default = user(&plain, text);
+        assert!(
+            default.get("send_id").is_none() && default.get("sender").is_none(),
+            "{default}"
+        );
+        for surface in [user(&facts, text), user(&history, text)] {
+            assert_eq!(surface["sender"], sender, "{surface}");
+            assert_eq!(surface["send_id"], key, "{surface}");
+            assert_eq!(surface["message"], default["message"], "{surface}");
+        }
+    }
+    for page in [&facts, &history] {
+        let entries = page["messages"].as_array().unwrap();
+        assert!(
+            entries.iter().any(|entry| entry["role"] == "assistant"),
+            "{page}"
+        );
+        for entry in entries {
+            assert_eq!(
+                entry.get("send_id").is_some(),
+                entry.get("sender").is_some(),
+                "{entry}"
+            );
+            assert!(
+                !entry["message"].to_string().contains("NOTIFIER_UNKEYED"),
+                "the refused send left a message: {entry}"
+            );
+        }
+    }
+    assert_eq!(facts["history_version"], plain["history_version"]);
+}
+
 /// Sends `params` as `binding` and re-sends the same send until it has gone out. A
 /// send waiting for its boundary answers `pending`; once it goes out, a re-send answers
 /// how, naming its run.

@@ -305,6 +305,9 @@ pub const GROUPS_PI: &[&str] = &[
     // runner holds that start until Pi has stored the message and the extension has
     // reported which delivery, if any, wrote it.
     groups::MESSAGE_SENDERS,
+    // Beside each sender, on reads with display facts and raw history, the `send_id` its
+    // send carried, as on OpenCode 2.
+    groups::SEND_IDS,
     // A steer joins the running turn: Pi takes it as a delivery its extension claims
     // and hands to Pi's model loop as a steer.
     groups::STEER,
@@ -429,6 +432,10 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // stored message's start goes out only once it is stored, so the row is readable
     // with its sender when `message_started` arrives.
     groups::MESSAGE_SENDERS,
+    // Beside each sender, on reads with display facts and raw history, the `send_id` its
+    // send carried, taken from the same send record (`runner::read`). Every send this
+    // runner admits is keyed, so no entry serves a `submission_id` instead.
+    groups::SEND_IDS,
     // Each tool call carries its durable key, `<message id>/<call id>`, and the schema pin
     // it ran under, on reads, display rows and live tool events.
     groups::CALL_IDENTITY,
