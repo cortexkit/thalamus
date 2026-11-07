@@ -258,6 +258,7 @@ impl HeadTools {
     /// One keyed plan tool call: started, waited on again, or stopped. Its record is read
     /// first, before any check of the session or its plan, so a call already sent is
     /// answered from its record whatever changed since.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn keyed_call(
         &self,
         target: NoticeTarget,
