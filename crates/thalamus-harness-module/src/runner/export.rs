@@ -20,10 +20,11 @@
 //!
 //! It is refused, with nothing written, unless the session is held and idle:
 //! `session_not_held` while anything is still on its way to the session (a run whose
-//! prompt hasn't landed, a send waiting for its boundary, a delivery not yet bound to the
-//! message it wrote, a pending plan change, an adoption or a moved head's history intake
-//! not yet done), and `session_busy` while a run is active or the host isn't known to be
-//! idle. Both are worth asking again; `detail.condition` names what failed.
+//! prompt waits to be handed to the host, a send waiting for its boundary, a delivery not
+//! yet bound to the message it wrote, a pending plan change, an adoption or a moved head's
+//! history intake not yet done), and `session_busy` while a run is active (its prompt is
+//! with the host) or the host isn't known to be idle. Both are worth asking again;
+//! `detail.condition` names what failed.
 //!
 //! What the runner holds is checked under the session's lock, together with the newest
 //! message and the tag floor the answer names. The host is asked and the file written
@@ -546,7 +547,26 @@ impl Runner {
                 Some(("run_id", run.run_id.as_str())),
             ));
         }
-        if let Some(run) = runs.iter().find(|run| run.state == "pending") {
+        // A run whose prompt the host already has is running there, though no step has
+        // confirmed its landing yet (Pi confirms it only once the turn's entries are
+        // written): `session.send_status` answers it `active` too. One whose prompt still
+        // waits in the ledger is on its way to the session.
+        let handed = |run: &RunRecord| {
+            sends
+                .iter()
+                .find(|send| send.send_id == run.send_id)
+                .is_some_and(|send| self.handed(send))
+        };
+        let pending: Vec<&RunRecord> = runs.iter().filter(|run| run.state == "pending").collect();
+        if let Some(run) = pending.iter().find(|run| handed(run)) {
+            return Err(refused(
+                SESSION_BUSY,
+                "run_active",
+                "a run is active",
+                Some(("run_id", run.run_id.as_str())),
+            ));
+        }
+        if let Some(run) = pending.first() {
             return Err(refused(
                 SESSION_NOT_HELD,
                 "run_pending",
