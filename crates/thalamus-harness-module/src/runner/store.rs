@@ -567,6 +567,39 @@ impl Tx<'_> {
             records::Kind::Send,
         )
     }
+    /// [`Tx::turn_note_sends_among`]'s query. The send ids are one JSON array parameter,
+    /// so a plan naming many rides stays under SQLite's limit on parameters. The join
+    /// starts from the ids: ordered by `seq` alone, SQLite would walk the session's sends
+    /// in that order to skip a sort.
+    pub(crate) const TURN_NOTE_SENDS_AMONG: &'static str = "SELECT s.record \
+         FROM json_each(?2) AS j CROSS JOIN harness_runner_send AS s \
+         WHERE s.session_ref=?1 AND s.send_id=j.value \
+         AND json_extract(s.record,'$.ordered.tool_result') IS NOT NULL \
+         AND json_extract(s.record,'$.ordered.landed_as')='turn_system' \
+         AND json_extract(s.record,'$.state')='accepted' \
+         AND json_extract(s.record,'$.lineage')=(SELECT json_extract(record,'$.lineage') \
+             FROM harness_runner_session WHERE session_ref=?1) \
+         ORDER BY s.seq";
+    /// The sends of [`Self::turn_note_sends`] among `ids` (each named once), oldest first:
+    /// one lookup of the send table's key per id, so a model request reads only the notes
+    /// its plan's rides name, not every note or tool-result send the session ever had.
+    pub fn turn_note_sends_among<T: DeserializeOwned>(
+        &self,
+        ids: &[&str],
+    ) -> rusqlite::Result<Vec<T>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut query = self.tx.prepare_cached(Self::TURN_NOTE_SENDS_AMONG)?;
+        let raw = query.query_map(params![self.session_ref, encode(&ids)?], |row| {
+            row.get::<_, String>(0)
+        })?;
+        raw.map(|raw| {
+            records::decoded(records::Kind::Send);
+            decode(&raw?)
+        })
+        .collect()
+    }
     /// [`Tx::tool_result_sends_on`]'s query. The messages are one JSON array parameter,
     /// so a whole transcript's ids stay under SQLite's limit on parameters.
     pub(crate) const TOOL_RESULT_SENDS_ON: &'static str =
