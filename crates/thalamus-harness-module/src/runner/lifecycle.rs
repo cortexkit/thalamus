@@ -1,4 +1,5 @@
 //! Private-host parking and the idle-run watchdog. Neither timer runs on a model step.
+use super::record_patch::RecordPatch;
 use super::*;
 
 const IDLE_MS: u64 = 60_000;
@@ -61,6 +62,10 @@ impl Runner {
                 session: &request.session_id,
             });
         let _gate = self.send_gate(&reference).await;
+        // Other operations read and write this session's record under its lock, so an
+        // attach that read and wrote it without the lock could lose their write, or have
+        // its own lost to theirs.
+        let mut guard = Some(self.lock(&reference).await);
         let record = match self.session(&reference)? {
             Some(record) => {
                 if record.project_root != request.cwd
@@ -69,12 +74,24 @@ impl Runner {
                 {
                     return Err(Refusal::invalid("session_id"));
                 }
+                let mut attached = record.clone();
                 // Pi may have restarted on another model since the session froze one.
-                let record = self.record_pi_model(&reference, record, &request.model)?;
-                let record = self.seed_pi_selection(&reference, record, &request.model)?;
-                self.record_pi_journal(&reference, record, request)?
+                self.record_pi_model(&mut attached, &request.model);
+                self.seed_pi_selection(&mut attached, &request.model);
+                record_pi_journal(&mut attached, request);
+                let patch = RecordPatch::between(&record, &attached);
+                if patch.is_empty() {
+                    attached
+                } else {
+                    self.write_patch(&reference, &patch, |_, _| Ok(()))?
+                        .ok_or_else(|| Refusal::invalid("session_id"))?
+                        .0
+                }
             }
             None => {
+                // A first attach writes a new record, after a fetch that can take seconds;
+                // the send gate keeps every other admission of the session out meanwhile.
+                drop(guard.take());
                 let fetch = async {
                     let selected = source.plan(request).await?;
                     let spec = plan::PlanSpec::decode(
@@ -213,6 +230,7 @@ impl Runner {
                 record
             }
         };
+        drop(guard);
         let native = thalamus_harness::contract::SessionId(request.session_id.clone());
         host.attach(&record.key, &reference, native, request.model.clone())
             .map_err(|_| {
@@ -229,55 +247,20 @@ impl Runner {
     /// its Pi reports now becomes it. A selection already recorded stays, since a Pi
     /// started again resumes the model of its last run, which may have been a send's
     /// own choice.
-    fn seed_pi_selection(
-        &self,
-        reference: &str,
-        mut record: SessionRecord,
-        model: &crate::pi_head::Model,
-    ) -> Result<SessionRecord, Refusal> {
-        if record.head_selection.current.is_some() {
-            return Ok(record);
+    fn seed_pi_selection(&self, record: &mut SessionRecord, model: &crate::pi_head::Model) {
+        if record.head_selection.current.is_none() {
+            record.head_selection = pi_selection(model, self.now());
         }
-        record.head_selection = pi_selection(model, self.now());
-        self.store
-            .write(reference, |tx| tx.put_session(&record, self.now()))?;
-        Ok(record)
     }
 
-    fn record_pi_model(
-        &self,
-        reference: &str,
-        mut record: SessionRecord,
-        model: &crate::pi_head::Model,
-    ) -> Result<SessionRecord, Refusal> {
+    fn record_pi_model(&self, record: &mut SessionRecord, model: &crate::pi_head::Model) {
         let recorded = json!({"provider": model.model.provider, "model": model.model.id});
         if record.frozen.get("model") == Some(&recorded) {
-            return Ok(record);
+            return;
         }
         record.frozen.make_mut().insert("model".into(), recorded);
         record.launch.model = Some(model.model.clone());
         record.host_model = Some(model.model.clone());
-        self.store
-            .write(reference, |tx| tx.put_session(&record, self.now()))?;
-        Ok(record)
-    }
-
-    /// Record where Pi keeps this session's entries, when the attach names another file
-    /// than the one recorded (Pi moved or the session was resumed from a copy).
-    fn record_pi_journal(
-        &self,
-        reference: &str,
-        mut record: SessionRecord,
-        request: &crate::pi_head::OpenRequest,
-    ) -> Result<SessionRecord, Refusal> {
-        let journal = pi_journal(request);
-        if journal.is_none() || record.content == journal {
-            return Ok(record);
-        }
-        record.content = journal;
-        self.store
-            .write(reference, |tx| tx.put_session(&record, self.now()))?;
-        Ok(record)
     }
 
     /// Events already delivered off-step reset the watchdog, including streaming deltas.
@@ -418,7 +401,7 @@ impl Runner {
     }
 
     /// Resume the host without discarding its result for unrelated window or transport updates.
-    /// Merge only the resumed host fields into the current session after I/O.
+    /// Only the members the relaunch set are written onto the session after I/O.
     pub(super) async fn awaken_for_read(
         &self,
         reference: &str,
@@ -454,15 +437,17 @@ impl Runner {
                 }
                 return Err(Refusal::transient("parked host could not be resumed"));
             }
-            current.relaunch_failure = None;
-            current.host = session.host;
-            current.host_model = session.host_model;
-            current.launches = session.launches;
-            current.parked = false;
-            current.last_activity = self.now();
-            self.store
-                .write(reference, |tx| tx.put_session(&current, self.now()))?;
-            session = current;
+            session.relaunch_failure = None;
+            session.parked = false;
+            session.last_activity = self.now();
+            session = self
+                .write_patch(
+                    reference,
+                    &RecordPatch::between(&previous, &session),
+                    |_, _| Ok(()),
+                )?
+                .ok_or_else(|| Refusal::transient("session vanished while its host resumed"))?
+                .0;
         }
         self.finish_parked_recovery(reference, &mut session, guard)
             .await?;
@@ -484,6 +469,10 @@ impl Runner {
             && self.expiry(reference, &session).is_none()
         {
             self.host_uncaptured(reference)?;
+            // The relaunch runs without the session's lock, and an operation that commits
+            // meanwhile (a plan change accepted, say) changes members the relaunch never
+            // touches: only the members the wake set are written back.
+            let read = Box::new(session.clone());
             if let Err(failure) = self
                 .session_io_identity(reference, guard, self.relaunch(reference, &mut session))
                 .await?
@@ -497,8 +486,12 @@ impl Runner {
             session.relaunch_failure = None;
             session.parked = false;
             session.last_activity = self.now();
-            self.store
-                .write(reference, |tx| tx.put_session(&session, self.now()))?;
+            session = self
+                .write_patch(reference, &RecordPatch::between(&read, &session), |_, _| {
+                    Ok(())
+                })?
+                .ok_or_else(|| Refusal::transient("session vanished while its host resumed"))?
+                .0;
         }
         self.finish_parked_recovery(reference, &mut session, guard)
             .await?;
@@ -531,11 +524,13 @@ impl Runner {
             tracing::warn!(target: "runner", reason, session_ref = reference,
                 "a session's host could not be relaunched; the session stays, and its next run ends host_relaunch_failed unless a relaunch then succeeds");
         }
+        // The caller's copy may have been read before a wait on the host: only the two
+        // members recording the failure are written, onto the record as stored.
+        let read = session.clone();
         session.relaunch_failure = Some(reason.to_owned());
         session.parked = true;
         let now = self.now();
-        self.store.write(reference, |tx| {
-            tx.put_session(session, now)?;
+        let written = self.write_patch(reference, &RecordPatch::between(&read, session), |tx, _| {
             if let Some(cut_off) = cut_off {
                 let runs: Vec<RunRecord> = tx.runs()?;
                 for mut run in runs.into_iter().filter(|run| !run.terminal()) {
@@ -555,6 +550,9 @@ impl Runner {
             }
             Ok(())
         })?;
+        if let Some((written, ())) = written {
+            *session = written;
+        }
         Ok(())
     }
 
@@ -802,6 +800,15 @@ impl Runner {
                 .await?;
         }
         Ok(())
+    }
+}
+
+/// Record where Pi keeps this session's entries, when the attach names another file than
+/// the one recorded (Pi moved or the session was resumed from a copy).
+fn record_pi_journal(record: &mut SessionRecord, request: &crate::pi_head::OpenRequest) {
+    let journal = pi_journal(request);
+    if journal.is_some() && record.content != journal {
+        record.content = journal;
     }
 }
 

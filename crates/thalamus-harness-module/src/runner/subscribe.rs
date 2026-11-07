@@ -22,6 +22,10 @@ fn cursor_expired() -> Refusal {
 pub struct Subscription {
     pub session_ref: String,
     pub after: Option<Cursor>,
+    /// The route the subscription was opened on. Its caller is admitted again before
+    /// every page goes out, so a plan change that drops a reader ends that reader's
+    /// open subscriptions, not only its later ones.
+    binding: Binding,
     changes: tokio::sync::watch::Receiver<u64>,
     display: tokio::sync::broadcast::Receiver<Value>,
     attach: Vec<Value>,
@@ -162,6 +166,7 @@ impl Runner {
         Ok(Subscription {
             session_ref,
             after,
+            binding: binding.clone(),
             changes,
             display,
             attach,
@@ -477,6 +482,15 @@ impl Runner {
             result.push(control);
         }
         result.extend(displays.map(|(_, event)| event));
+        // Every frame of this page was read before this check: a frame made after a plan
+        // change that dropped the caller is read after the change too, so the check sees
+        // the change and nothing of the page goes out.
+        if let Err(refusal) = self.admit_session(&subscription.binding, ops::SESSION_SUBSCRIBE) {
+            subscription.invalidated = true;
+            tracing::info!(target: "runner", session = %subscription.session_ref,
+                code = %refusal.code, "a session.subscribe stream ended: its caller may no longer read the session");
+            return Err(Box::new(ReadRevoked(refusal)));
+        }
         for event in &mut result {
             subscription.seq += 1;
             event["seq"] = json!(subscription.seq);
@@ -484,6 +498,24 @@ impl Runner {
         Ok(result)
     }
 }
+
+/// The caller of an open subscription may no longer read its session (a plan change
+/// dropped it from the readers, say): the subscription ends, and a new one is refused
+/// with the same refusal.
+#[derive(Debug)]
+pub(crate) struct ReadRevoked(pub Refusal);
+
+impl std::fmt::Display for ReadRevoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the subscription's caller may no longer read the session ({})",
+            self.0.code
+        )
+    }
+}
+
+impl std::error::Error for ReadRevoked {}
 
 /// Remove and return the production order an event was given, if any.
 fn take_order(event: &mut Value) -> Option<u64> {

@@ -19,8 +19,8 @@
 //! per-call check, so a removal never waits for a restart to succeed.
 
 use super::{
-    errors, host, plan, session_lock::SessionGuard, Binding, Refusal, RunRecord, Runner,
-    SessionRecord,
+    errors, host, plan, record_patch::RecordPatch, session_lock::SessionGuard, Binding, Refusal,
+    RunRecord, Runner, SessionRecord,
 };
 use crate::native_tools::{Registration, Selection};
 use crate::runner::Shared;
@@ -256,6 +256,49 @@ fn remember<T>(list: &mut Vec<T>, item: T) {
     }
 }
 
+/// Where `request` stands against the changes `session` accepted: `None` for a new
+/// change, the earlier answer for an identical repeat of an accepted one, or
+/// `generation_stale` for a generation at or below the accepted one.
+fn standing(
+    session: &SessionRecord,
+    request: &RelaunchRefreshRequest,
+    identity: &str,
+) -> Result<Option<Value>, Refusal> {
+    let earlier = session
+        .change
+        .refreshes
+        .iter()
+        .find(|refresh| refresh.generation == request.generation);
+    let accepted = session.baseline.accepted_generation;
+    match refresh_order(
+        accepted,
+        request.generation,
+        identity,
+        &request.policy,
+        earlier.map(|e| (e.plan_identity.as_str(), e.policy.as_str())),
+    ) {
+        // An identical repeat also has the same `required` marker and `system_note`. The
+        // marker decides what a failed restart does to sends, and the note what the model
+        // is told, so a repeat that changes either would reuse an accepted generation for
+        // different behaviour: that is stale.
+        RefreshOrder::Repeat
+            if earlier.is_some_and(|earlier| {
+                earlier.required == request.required() && earlier.system_note == request.system_note
+            }) =>
+        {
+            Ok(Some(
+                earlier.expect("a repeat has its refresh").answer.clone(),
+            ))
+        }
+        RefreshOrder::Repeat | RefreshOrder::Stale => Err(Refusal::new(
+            errors::GENERATION_STALE,
+            "the generation is at or below one already accepted",
+            Some(json!(GenerationStaleDetail::new(accepted))),
+        )),
+        RefreshOrder::New => Ok(None),
+    }
+}
+
 fn decode<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, Refusal> {
     serde_json::from_value(params.clone()).map_err(|error| {
         let text = error.to_string();
@@ -336,39 +379,8 @@ impl Runner {
         super::plan_notes::check_refresh_policy(&request, groups).map_err(Refusal::invalid)?;
         self.live_session(&session_ref, &session)?;
         let identity = plan::identity(&request.plan)?;
-        let earlier = session
-            .change
-            .refreshes
-            .iter()
-            .find(|refresh| refresh.generation == request.generation);
-        let accepted = session.baseline.accepted_generation;
-        match refresh_order(
-            accepted,
-            request.generation,
-            &identity,
-            &request.policy,
-            earlier.map(|e| (e.plan_identity.as_str(), e.policy.as_str())),
-        ) {
-            // An identical repeat also has the same `required` marker and `system_note`.
-            // The marker decides what a failed restart does to sends, and the note what the
-            // model is told, so a repeat that changes either would reuse an accepted
-            // generation for different behaviour: that is stale.
-            RefreshOrder::Repeat
-                if earlier.is_some_and(|earlier| {
-                    earlier.required == request.required()
-                        && earlier.system_note == request.system_note
-                }) =>
-            {
-                return Ok(earlier.expect("a repeat has its refresh").answer.clone())
-            }
-            RefreshOrder::Repeat | RefreshOrder::Stale => {
-                return Err(Refusal::new(
-                    errors::GENERATION_STALE,
-                    "the generation is at or below one already accepted",
-                    Some(json!(GenerationStaleDetail::new(accepted))),
-                ))
-            }
-            RefreshOrder::New => {}
+        if let Some(answer) = standing(&session, &request, &identity)? {
+            return Ok(answer);
         }
         let spec = plan::PlanSpec::decode(
             &request.plan,
@@ -432,10 +444,19 @@ impl Runner {
             &request.plan,
             super::groups_for_harness(self.mode, &session.harness),
         )?;
-        // The fetch ran without the session's guard: start again from its record.
-        let Some(mut session) = self.owned(binding)? else {
+        // The fetch ran without the session's guard: start again from its record. Another
+        // change may have been accepted meanwhile, so this one is ordered against the
+        // record as it is now: a generation at or below the one accepted since is stale,
+        // and an identical change accepted since is answered as a repeat.
+        let Some(read) = self.owned(binding)? else {
             return Err(Refusal::not_owner(None));
         };
+        if let Some(answer) = standing(&read, &request, &identity)? {
+            return Ok(answer);
+        }
+        // Boxed, as the record is held while the change applies below.
+        let read = Box::new(read);
+        let mut session = (*read).clone();
         if let Some(structured) = session
             .frozen
             .get(cortexkit_role_llm_runner::structured_output::FIELD)
@@ -543,19 +564,22 @@ impl Runner {
                 system_note: request.system_note.clone(),
             },
         );
-        let now = self.now();
-        self.store.write(&session_ref, |tx| {
-            tx.put_output_ref_catalog(
-                &session
-                    .change
-                    .pending
-                    .as_ref()
-                    .expect("accepted plan")
-                    .plan_identity,
-                &admitted.reference_slots,
-            )?;
-            tx.put_session(&session, now)
-        })?;
+        let catalog = session
+            .change
+            .pending
+            .as_ref()
+            .expect("accepted plan")
+            .plan_identity
+            .clone();
+        self.write_patch(
+            &session_ref,
+            &RecordPatch::between(&read, &session),
+            |tx, _| tx.put_output_ref_catalog(&catalog, &admitted.reference_slots),
+        )?
+        .ok_or_else(|| Refusal::transient("session vanished while a plan change was fetched"))?;
+        // Who may read the session changed with this write: an open subscription is woken
+        // to check its reader against the new plan, and one the plan dropped ends here.
+        self.store.window_changed(&session_ref);
         Box::pin(self.apply_change(&session_ref, &mut guard)).await?;
         Ok(answer)
     }
