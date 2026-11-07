@@ -1240,10 +1240,10 @@ fn sender_settled(tx: &mut store::Tx<'_>, mid: &str) -> rusqlite::Result<bool> {
 }
 
 /// Send each held message start that may go out now, with its finish if that arrived
-/// meanwhile: a user message's once its sender is settled, any other message's once it
-/// is stored. Runs after the runner stores entries and after a delivery is bound to its
-/// message. A start held while a handed delivery never lands stays held until that
-/// delivery settles.
+/// meanwhile: a user message's once its sender is known ([`sender_settled`]), any other
+/// message's once it is stored. Runs after the runner stores entries and after a delivery
+/// is bound to its message. A user message's start stays held while a delivery handed to
+/// the host is still waiting to be matched to the message it wrote.
 pub(super) fn release_held_starts(tx: &mut store::Tx<'_>) -> rusqlite::Result<bool> {
     let (_, mut state) = tx.transport()?;
     let held: Vec<String> = state["canonical_controls"]

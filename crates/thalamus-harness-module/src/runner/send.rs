@@ -1522,9 +1522,10 @@ impl Runner {
         let base = match read {
             None => None,
             Some(read) => {
-                // What the send changed on its copy so far (see `follow`): the session's
-                // agent, or a newer epoch of the owner's scope, learned from the send's route
-                // stamp; a model the host switched to on its own; the send's retention.
+                // What the send changed on its copy so far (see `follow`): the agent and
+                // the newer scope version (`launch.agent`, `launch.scope`) that the daemon's
+                // stamp on the send's route named; a model the host switched to on its own;
+                // the send's retention.
                 let changes = RecordPatch::between(&read, &session);
                 if delivery == "steer" && ordered.is_none() {
                     Box::pin(self.refresh_ended_turn(session_ref, guard)).await?;
