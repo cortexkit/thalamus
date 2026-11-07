@@ -201,11 +201,13 @@ pub struct Journal {
     deliveries: HashMap<String, u64>,
     /// The assistant run answering each request, by request id: its newest prefix.
     replies: HashMap<String, Hash>,
+    reply_ids: HashMap<String, String>,
     /// Request ids that assistant rows name (`requestRef`) but no `api-request` entry has
     /// had yet, with when the reader first met each.
     unjournalled: HashMap<String, Instant>,
     /// The newest request's messages, by hash.
     latest: Result<Vec<Hash>, JournalError>,
+    latest_mids: Vec<String>,
 }
 
 fn hex(hash: &Hash) -> String {
@@ -390,8 +392,10 @@ impl Journal {
             priming: Priming::Off,
             deliveries: HashMap::new(),
             replies: HashMap::new(),
+            reply_ids: HashMap::new(),
             unjournalled: HashMap::new(),
             latest: Ok(Vec::new()),
+            latest_mids: Vec::new(),
         }
     }
 
@@ -487,6 +491,7 @@ impl Journal {
                             );
                         }
                         if ids.len() == 1 {
+                            self.unlinked_blobs.remove(&hash);
                             self.name_assistant(hash, ids.into_iter().next().unwrap());
                         } else {
                             // Equal body hashes can already name distinct responses. An
@@ -522,6 +527,7 @@ impl Journal {
         let Some(id) = entry["id"].as_str() else {
             return;
         };
+        let previous_mids = std::mem::take(&mut self.latest_mids);
         let tail: Option<Vec<Hash>> = entry["tail"]
             .as_array()
             .map(|tail| {
@@ -568,6 +574,14 @@ impl Journal {
             Some(path) => Ok(path),
             None => self.path_of(latest_index),
         };
+        if let Ok(path) = &self.latest {
+            self.latest_mids = self.mids(path, self.reply_ids.get(id).map(String::as_str));
+            // A copied prefix names the same entries, not merely equal bodies.
+            // New response rows must not rename those already identified entries.
+            if extends && keep <= previous_mids.len() && keep <= self.latest_mids.len() {
+                self.latest_mids[..keep].clone_from_slice(&previous_mids[..keep]);
+            }
+        }
     }
 
     fn take_row(&mut self, entry: &Value, span: Span) {
@@ -665,6 +679,9 @@ impl Journal {
         if role == "assistant" {
             if message["model"] != "<synthetic>" {
                 if let Some(mid) = message_id.filter(|id| id.starts_with("msg_")) {
+                    if let Some(request) = entry["requestRef"].as_str() {
+                        self.reply_ids.insert(request.to_owned(), mid.clone());
+                    }
                     self.assistant_rows.insert(mid.clone(), run.rows.clone());
                     let mut visible = run.visible_hasher.clone();
                     visible.update(b"]");
@@ -696,7 +713,6 @@ impl Journal {
     }
 
     fn name_assistant(&mut self, hash: Hash, mid: String) {
-        self.unlinked_blobs.remove(&hash);
         let ids = self.assistant_ids.entry(hash).or_default();
         if !ids.contains(&mid) {
             ids.push(mid.clone());
@@ -704,8 +720,13 @@ impl Journal {
         self.assistant_bodies.insert(mid, hash);
     }
 
-    fn mids(&self, path: &[Hash]) -> Vec<String> {
+    fn mids(&self, path: &[Hash], exclude: Option<&str>) -> Vec<String> {
+        let mut totals = HashMap::<Hash, usize>::new();
+        for hash in path {
+            *totals.entry(*hash).or_default() += 1;
+        }
         let mut seen = HashMap::<Hash, usize>::new();
+        let mut candidates = HashMap::<Hash, Vec<&String>>::new();
         path.iter()
             .zip(mids_of(path))
             .map(|(hash, fallback)| {
@@ -713,11 +734,23 @@ impl Journal {
                 let mid = if self.unlinked_blobs.contains(hash) {
                     fallback
                 } else {
-                    self.assistant_ids
-                        .get(hash)
-                        .and_then(|ids| ids.get(*occurrence))
-                        .cloned()
-                        .unwrap_or(fallback)
+                    let ids = candidates.entry(*hash).or_insert_with(|| {
+                        self.assistant_ids
+                            .get(hash)
+                            .map(|ids| {
+                                ids.iter()
+                                    .filter(|mid| Some(mid.as_str()) != exclude)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    });
+                    if ids.len() > totals[hash] {
+                        fallback
+                    } else {
+                        ids.get(*occurrence)
+                            .map(|mid| (*mid).clone())
+                            .unwrap_or(fallback)
+                    }
                 };
                 *occurrence += 1;
                 mid
@@ -730,6 +763,27 @@ impl Journal {
             .get(mid)
             .copied()
             .or_else(|| hash_of_mid(mid))
+    }
+
+    fn row_spans(&self, mid: &str) -> Option<&[Span]> {
+        if let Some(spans) = self.assistant_rows.get(mid) {
+            return Some(spans);
+        }
+        let hash = hash_of_mid(mid)?;
+        if self.unlinked_blobs.contains(&hash) {
+            return None;
+        }
+        if self
+            .assistant_ids
+            .get(&hash)
+            .is_some_and(|ids| ids.len() > 1)
+        {
+            return None;
+        }
+        match &self.messages.get(&hash)?.source {
+            Source::Rows(spans) => Some(spans),
+            Source::Blob(_) => None,
+        }
     }
 
     /// The messages of request `index`, by hash: its base's first `keep`, then its tail.
@@ -801,7 +855,19 @@ impl Journal {
                 path.push(*reply);
             }
         }
-        let mids = self.mids(&path);
+        let mut mids = self.latest_mids.clone();
+        if mids.len() < path.len() {
+            mids.push(mid_at(&path, path.len() - 1));
+        }
+        if with_reply {
+            // The appended reply has explicit requestRef ownership, even if its
+            // body equals an older response no longer present in this request.
+            if let Some(mid) = self.latest_request().and_then(|id| self.reply_ids.get(id)) {
+                if let Some(reply) = mids.last_mut() {
+                    *reply = mid.clone();
+                }
+            }
+        }
         path.iter()
             .zip(mids)
             .enumerate()
@@ -809,7 +875,7 @@ impl Journal {
                 let indexed = self.messages.get(hash).ok_or_else(|| {
                     JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
                 })?;
-                if indexed.role == "assistant" && self.unlinked_blobs.contains(hash)
+                if indexed.role == "assistant" && (self.unlinked_blobs.contains(hash) || self.assistant_ids.get(hash).is_some_and(|ids| ids.len() > 1)) && !self.assistant_rows.contains_key(&mid)
                     && self.logged_unlinked.lock().unwrap_or_else(|poison| poison.into_inner()).insert((*hash, slot)) {
                     tracing::warn!(target: "claude_code", session = ?self.path.file_stem(), slot = slot + 1, "assistant blob has no unique provider identity");
                 }
@@ -908,11 +974,7 @@ impl Journal {
         if indexed.role != "assistant" {
             return Ok(None);
         }
-        let spans = if let Some(spans) = self.assistant_rows.get(mid) {
-            spans
-        } else if let Source::Rows(spans) = &indexed.source {
-            spans
-        } else {
+        let Some(spans) = self.row_spans(mid) else {
             return Ok(None);
         };
         let Some(last) = spans.last() else {
@@ -941,15 +1003,9 @@ impl Journal {
         if let Some(response) = self.response(mid)? {
             return Ok(response.step_facts(mid));
         }
-        let Some(indexed) = self
-            .hash_for_mid(mid)
-            .and_then(|hash| self.messages.get(&hash))
-        else {
-            return Ok(Default::default());
-        };
-        match &indexed.source {
-            Source::Rows(spans) => self.row_facts(mid, spans),
-            _ => Ok(crate::bridge::shim_v4::StepFacts {
+        match self.row_spans(mid) {
+            Some(spans) => self.row_facts(mid, spans),
+            None => Ok(crate::bridge::shim_v4::StepFacts {
                 mid: mid.into(),
                 ..Default::default()
             }),

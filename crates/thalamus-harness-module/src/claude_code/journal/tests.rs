@@ -422,7 +422,36 @@ fn assistant_identities_do_not_collapse_identical_bodies() {
         .map(|entry| entry.mid)
         .collect();
     assert_eq!(&ids[1..], ["msg_one", "msg_two"]);
+    assert_eq!(journal.entries(false).unwrap()[1].mid, "msg_one");
     assert_eq!(journal.bodies(&["msg_one", "msg_two"]).unwrap().len(), 2);
+}
+
+#[test]
+fn a_reply_keeps_its_identity_when_an_older_equal_body_is_omitted() {
+    let user = json!({"role":"user","content":"one"});
+    let answer = json!({"role":"assistant","content":[{"type":"text","text":"same"}]});
+    let rows = [
+        json!({"type":"user","message":user}),
+        json!({"type":"api-request","id":"r1","tail":[message_hash(&user)]}),
+        json!({"type":"assistant","requestRef":"r1","message":{"id":"msg_one","role":"assistant","model":"first","content":answer["content"]}}),
+        json!({"type":"api-request","id":"r2","tail":[message_hash(&user)]}),
+        json!({"type":"assistant","requestRef":"r2","message":{"id":"msg_two","role":"assistant","model":"second","content":answer["content"]}}),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let text = rows
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let journal = whole(&dir, &text);
+    let entries = journal.entries(true).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].mid, "msg_two");
+    assert_eq!(
+        journal.display_facts(&entries[1].mid).unwrap().model,
+        "second"
+    );
 }
 
 #[test]
@@ -450,7 +479,8 @@ fn ambiguous_text_only_rewrites_keep_the_hash_instead_of_guessing() {
             .collect::<Vec<_>>()
             .join("\n")
             + "\n";
-        let journal = whole(&tempfile::tempdir().unwrap(), &text);
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = whole(&dir, &text);
         assert_eq!(
             journal.entries(false).unwrap()[0].mid,
             message_hash(&stripped)
@@ -458,6 +488,32 @@ fn ambiguous_text_only_rewrites_keep_the_hash_instead_of_guessing() {
         assert_eq!(journal.logged_unlinked.lock().unwrap().len(), 1);
         journal.entries(false).unwrap();
         assert_eq!(journal.logged_unlinked.lock().unwrap().len(), 1);
+        assert!(journal
+            .response(&message_hash(&stripped))
+            .unwrap()
+            .is_none());
+        assert!(journal
+            .display_facts(&message_hash(&stripped))
+            .unwrap()
+            .model
+            .is_empty());
+
+        let reply = json!({"type":"assistant","requestRef":"r3","message":{"id":"msg_three","role":"assistant","model":"third","content":stripped["content"]}});
+        std::fs::write(&journal.path, format!("{text}{reply}\n")).unwrap();
+        journal.refresh().unwrap();
+        let entries = journal.entries(true).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.mid.clone())
+                .collect::<Vec<_>>(),
+            [message_hash(&stripped), "msg_three".into()]
+        );
+        assert!(journal
+            .response(&message_hash(&stripped))
+            .unwrap()
+            .is_none());
+        assert_eq!(journal.display_facts("msg_three").unwrap().model, "third");
     }
 }
 
