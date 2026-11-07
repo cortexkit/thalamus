@@ -338,9 +338,13 @@ async fn real_claude_code_runs_a_plan_tool_and_its_requests_carry_only_the_plan(
     let served = serve().await;
     let token = served.server.admit(
         &session,
-        hosted
-            .lane
-            .session(&hosted.reference, &session, hosted.host.clone(), "plan"),
+        hosted.lane.session(
+            &hosted.reference,
+            &session,
+            hosted.host.clone(),
+            "plan",
+            Arc::new(super::Keys::default()),
+        ),
     );
     let plan = hosted
         .runner

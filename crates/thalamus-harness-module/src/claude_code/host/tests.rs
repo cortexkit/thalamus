@@ -117,6 +117,7 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         syncing: tokio::sync::Mutex::new(()),
         wake: tokio::sync::Notify::new(),
         closed: AtomicBool::new(false),
+        tool_uses: Mutex::default(),
     });
     host.sessions
         .lock()
@@ -557,6 +558,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         syncing: tokio::sync::Mutex::new(()),
         wake: tokio::sync::Notify::new(),
         closed: AtomicBool::new(false),
+        tool_uses: Mutex::default(),
     });
     host.sessions
         .lock()

@@ -248,6 +248,12 @@ impl HeadTools {
         self.modes.lock().unwrap().remove(session);
     }
 
+    /// This instance's name in the call records it writes: a record naming another was
+    /// sent by an earlier run of the module, and no lane here can stop that call.
+    pub(crate) fn incarnation(&self) -> &str {
+        &self.incarnation
+    }
+
     /// Whether the call `value` names by its key was already sent: then every request for
     /// it is answered from its record, before any check of the session's runs or plan.
     pub(crate) fn recorded(&self, reference: &str, value: &Value) -> bool {

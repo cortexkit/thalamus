@@ -175,6 +175,12 @@ pub trait GatewaySessions: Send + Sync {
     /// How a forwarded request's response ended, once it has (or Claude Code stopped
     /// reading it).
     fn response_finished(&self, _session_ref: &str, _outcome: &ResponseOutcome) {}
+
+    /// A main-thread response of the session, provider message id `message`, makes the
+    /// tool call the model names `tool_use`. Told before any byte of the call reaches
+    /// Claude Code, so before Claude Code can run its tool: the call's key is
+    /// `<message>/<tool_use>`.
+    fn tool_use(&self, _session_ref: &str, _message: &str, _tool_use: &str) {}
 }
 
 /// What the gateway is started with.
@@ -414,13 +420,17 @@ async fn serve(
     let headers = forward::response_headers(response.headers());
     let sessions = state.sessions.clone();
     let session_ref = hosted.session_ref.clone();
+    let (calls_to, calls_of) = (state.sessions.clone(), hosted.session_ref.clone());
     let tee = stream::Tee::new(
         response.into_body(),
         status.as_u16(),
         &content_type,
         Arc::new(request.offered),
         Box::new(move |outcome| sessions.response_finished(&session_ref, &outcome)),
-    );
+    )
+    .with_calls(Box::new(move |message, tool_use| {
+        calls_to.tool_use(&calls_of, message, tool_use)
+    }));
     let mut answer = Response::new(UnsyncBoxBody::new(tee));
     *answer.status_mut() = status;
     *answer.headers_mut() = headers;

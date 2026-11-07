@@ -252,6 +252,11 @@ struct Session {
     syncing: tokio::sync::Mutex<()>,
     wake: tokio::sync::Notify,
     closed: AtomicBool,
+    /// The provider message ids of the main-thread responses the gateway saw make each
+    /// tool call, by the call's `tool_use` id: what keys a call when Claude Code asks for
+    /// its tool ([`SessionKeys`]). Kept in memory only; the session file holds the same
+    /// once Claude Code wrote the response.
+    tool_uses: Mutex<HashMap<String, std::collections::BTreeSet<String>>>,
 }
 
 impl Session {
@@ -547,9 +552,9 @@ impl ClaudeCodeHost {
         self.runner.get().and_then(Weak::upgrade)
     }
 
-    /// `session` is no longer hosted here: the MCP server's record of the plan its calls
-    /// ran on goes, so a later registration of the same Claude Code session starts on a
-    /// lane of its own plan.
+    /// `session` is no longer hosted here: the MCP server stops serving it and stops the
+    /// calls it still runs, and its record of the plan its calls ran on goes, so a later
+    /// registration of the same Claude Code session starts on a lane of its own plan.
     fn ended(&self, session: &Session) {
         if let Some(tools) = self
             .tools
@@ -557,7 +562,24 @@ impl ClaudeCodeHost {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
         {
-            tools.lane.ended(&session.id.to_string());
+            tools.server.release(&session.id.to_string());
+            tools
+                .lane
+                .ended(&session.reference, &session.id.to_string());
+        }
+    }
+
+    /// Stop every tool call of `session` still out, as a cancel of its run or an
+    /// interrupting send asks ([`super::mcp::ModuleLane::stop_calls`]).
+    async fn stop_calls(&self, session: &Session) {
+        let lane = self
+            .tools
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|tools| tools.lane.clone());
+        if let Some(lane) = lane {
+            lane.stop_calls(&session.reference).await;
         }
     }
 
@@ -642,9 +664,15 @@ impl ClaudeCodeHost {
                     .collect();
                 let token = tools.server.admit(
                     &claude_session,
-                    tools
-                        .lane
-                        .session(&session.reference, &claude_session, host, &plan),
+                    tools.lane.session(
+                        &session.reference,
+                        &claude_session,
+                        host,
+                        &plan,
+                        Arc::new(SessionKeys {
+                            session: Arc::downgrade(session),
+                        }),
+                    ),
                 );
                 super::mcp::config_for(&tools.url, &token)
             },
@@ -672,7 +700,7 @@ impl ClaudeCodeHost {
         let started = match self.declare_then_start(session, &owner, || process::start(&spec)) {
             Ok(started) => started,
             Err(error) => {
-                tools.server.release(&session.id.to_string());
+                tools.server.revoke(&session.id.to_string());
                 return Err(error);
             }
         };
@@ -893,6 +921,15 @@ impl ClaudeCodeHost {
             }
             (bodies, responses)
         };
+        // The calls whose results the new messages hold.
+        let results: std::collections::BTreeSet<String> = fresh
+            .iter()
+            .filter(|entry| entry.role != "assistant")
+            .filter_map(|entry| bodies.get(&entry.mid))
+            .flat_map(|body| body["content"].as_array().cloned().unwrap_or_default())
+            .filter(|block| block["type"] == "tool_result")
+            .filter_map(|block| block["tool_use_id"].as_str().map(str::to_owned))
+            .collect();
         drop(journal);
         if rewritten {
             tracing::info!(target: "claude_code", session = %session.reference, kept = common, held = stored, "Claude Code rewrote the newest messages; keeping the ones before");
@@ -908,6 +945,7 @@ impl ClaudeCodeHost {
                 session.retry_later();
                 return;
             }
+            self.results_stored(&runner, session, &results).await;
         }
         // The runner now holds the journal's entries, unless it held more than the
         // journal names (then the next pass reads its index again).
@@ -917,6 +955,46 @@ impl ClaudeCodeHost {
         self.release(&runner, session);
         runner.host_reported(&session.reference).await;
         runner.settle_held_starts(&session.reference);
+    }
+
+    /// The runner now holds the messages carrying the results of `session`'s calls among
+    /// `results` (`tool_use` ids), so their records need keep only that the calls ran
+    /// ([`Runner::tombstone_tool_calls`]). A call whose record's outcome differs from what
+    /// its stored result tells keeps its outcome: say Claude Code stopped waiting for the
+    /// call and stored an error, and the call then succeeded. The record says what the
+    /// call did, and the stored result only what the model was told, so the record stays.
+    async fn results_stored(
+        &self,
+        runner: &Runner,
+        session: &Session,
+        results: &std::collections::BTreeSet<String>,
+    ) {
+        if results.is_empty() {
+            return;
+        }
+        let stored: Vec<(String, super::journal::StoredResult)> = {
+            let journal = session.journal.lock().await;
+            journal
+                .results_among(results)
+                .into_iter()
+                .filter_map(|(mid, id)| {
+                    let stored = journal.stored_result(&mid, &id).ok().flatten()?;
+                    Some((format!("{mid}/{id}"), stored))
+                })
+                .collect()
+        };
+        let keys: Vec<String> = stored
+            .into_iter()
+            .filter(|(key, stored)| {
+                matches!(runner.tool_call_record(&session.reference, key),
+                    Ok(Some(record)) if recorded_result(&record) == Some(*stored))
+            })
+            .map(|(key, _)| key)
+            .collect();
+        if let Err(error) = runner.tombstone_tool_calls(&session.reference, &keys) {
+            tracing::warn!(target: "claude_code", session = %session.reference, %error,
+                "stored calls' records were kept whole");
+        }
     }
 
     /// Record the landing of every delivery handed to `session` that a model request has
@@ -1226,7 +1304,8 @@ async fn wait_for_exit(
         return;
     };
     // The process's MCP token and its secret go with it, unless a newer process already
-    // took their place.
+    // took their place. The calls it started run on: a process started again for the
+    // session (`--resume`) asks for them by their keys, and is answered from their records.
     let current = session
         .state
         .lock()
@@ -1234,7 +1313,7 @@ async fn wait_for_exit(
         .generation
         == generation;
     if current {
-        tools.release(&session.id.to_string());
+        tools.revoke(&session.id.to_string());
         session
             .launch_secret
             .lock()
@@ -1378,10 +1457,119 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 .refusal = (!(200..300).contains(&status)).then_some((status, retry_after_secs));
         }
     }
+
+    fn tool_use(&self, session_ref: &str, message: &str, tool_use: &str) {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|session| session.reference == session_ref)
+            .cloned();
+        if let Some(session) = session {
+            session
+                .tool_uses
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(tool_use.to_owned())
+                .or_default()
+                .insert(message.to_owned());
+        }
+    }
 }
 
 fn refusal(code: &str, message: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": code, "message": message.to_string()})
+}
+
+/// How a call ended as its record tells, in the terms of a stored result
+/// ([`super::journal::StoredResult`]); `None` while the record holds no outcome (the call
+/// is still out, or may have run with its result lost).
+fn recorded_result(
+    record: &crate::runner::store::tool_call_records::ToolCallRecord,
+) -> Option<super::journal::StoredResult> {
+    use super::journal::StoredResult;
+    use crate::runner::store::tool_call_records::CallState;
+    if record.state != CallState::Done {
+        return None;
+    }
+    let succeeded = record.withdrawal.is_none()
+        && record
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome["outcome"] == "completed");
+    Some(if succeeded {
+        StoredResult::Succeeded
+    } else {
+        StoredResult::Failed
+    })
+}
+
+/// How often a call's key is looked for again while no response is known to hold its
+/// `tool_use` id.
+const KEY_POLL: Duration = Duration::from_millis(50);
+
+/// A session's call keys ([`super::mcp::CallKeys`]): a call's key is the provider message
+/// id of the response that made its `tool_use` id, as the gateway saw the response
+/// stream, or, with that lost (a module restart), as the session file holds it.
+struct SessionKeys {
+    session: Weak<Session>,
+}
+
+impl SessionKeys {
+    /// The responses known to have made `tool_use`: those the gateway saw, and the
+    /// answers the session file holds.
+    async fn holders(session: &Session, tool_use: &str) -> std::collections::BTreeSet<String> {
+        let mut holders = session
+            .tool_uses
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(tool_use)
+            .cloned()
+            .unwrap_or_default();
+        let mut journal = session.journal.lock().await;
+        // A file not written yet holds nothing; the gateway's record may.
+        if journal.refresh().is_ok() {
+            holders.extend(journal.tool_use_holders(tool_use));
+        }
+        holders
+    }
+}
+
+#[async_trait]
+impl super::mcp::CallKeys for SessionKeys {
+    /// Claude Code writes a response's rows within moments of streaming it, so a
+    /// `tool_use` id no response is known to hold is looked for in the file for as long
+    /// as a model request may go without its journal entry ([`JOURNAL_WAIT`]).
+    async fn key(&self, tool_use: &str) -> Result<String, super::mcp::Unkeyed> {
+        let deadline = Instant::now() + JOURNAL_WAIT;
+        loop {
+            let Some(session) = self.session.upgrade() else {
+                return Err(super::mcp::Unkeyed::NotFound);
+            };
+            let mut holders = Self::holders(&session, tool_use).await.into_iter();
+            drop(session);
+            match (holders.next(), holders.next()) {
+                (Some(_), Some(_)) => return Err(super::mcp::Unkeyed::Ambiguous),
+                (Some(message), None) => return Ok(format!("{message}/{tool_use}")),
+                (None, _) if Instant::now() >= deadline => {
+                    return Err(super::mcp::Unkeyed::NotFound)
+                }
+                (None, _) => tokio::time::sleep(KEY_POLL).await,
+            }
+        }
+    }
+
+    async fn result_stored(&self, key: &str) -> Result<bool, ()> {
+        let (message, tool_use) = key.split_once('/').ok_or(())?;
+        let session = self.session.upgrade().ok_or(())?;
+        let mut journal = session.journal.lock().await;
+        journal.refresh().map_err(|_| ())?;
+        journal
+            .stored_result(message, tool_use)
+            .map(|stored| stored.is_some())
+            .map_err(|_| ())
+    }
 }
 
 #[async_trait]
@@ -1508,6 +1696,7 @@ impl Host for ClaudeCodeHost {
             syncing: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
+            tool_uses: Mutex::default(),
         });
         let replaced = self
             .sessions
@@ -1606,18 +1795,23 @@ impl Host for ClaudeCodeHost {
             let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
             state.alive && state.busy
         };
-        if !running {
+        let interrupted = if running {
+            let request = format!("interrupt-{}", uuid::Uuid::new_v4());
+            tracing::info!(target: "claude_code", session = %found.reference, %request, "interrupting the running turn");
+            match self.write(&found, &stream::interrupt_line(&request)).await {
+                // A process that stopped reading its input is stopped instead, which ends
+                // its turn as interrupted all the same.
+                Ok(()) | Err(WriteError::Stuck) => Ok(()),
+                Err(_) => Err(InterruptError::TransportUnavailable),
+            }
+        } else {
             tracing::info!(target: "claude_code", session = %found.reference, "no turn runs; nothing to interrupt");
-            return Ok(());
-        }
-        let request = format!("interrupt-{}", uuid::Uuid::new_v4());
-        tracing::info!(target: "claude_code", session = %found.reference, %request, "interrupting the running turn");
-        match self.write(&found, &stream::interrupt_line(&request)).await {
-            // A process that stopped reading its input is stopped instead, which ends its
-            // turn as interrupted all the same.
-            Ok(()) | Err(WriteError::Stuck) => Ok(()),
-            Err(_) => Err(InterruptError::TransportUnavailable),
-        }
+            Ok(())
+        };
+        // The run's tool calls stop with it. Each runs in the module apart from the MCP
+        // request that asked for it, so Claude Code dropping that request stops none.
+        self.stop_calls(&found).await;
+        interrupted
     }
 
     async fn message(
