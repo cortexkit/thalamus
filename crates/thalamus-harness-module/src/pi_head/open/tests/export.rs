@@ -199,7 +199,8 @@ async fn exports_for_broca() {
     }
     let status = run_end(&runner, &core, &held["run_id"]).await;
     assert_eq!(status["state"], "completed", "{status}");
-    // The steer is final once a model step carried it.
+    // Re-sending the steer now answers how it went out: a model step carried it, so its
+    // delivery is settled and the export's side file can list it.
     went_out(
         &runner,
         &core,

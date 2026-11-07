@@ -3228,8 +3228,8 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
     // A newer view cuts past Pi's compaction marker, as a moved-in head's first view cuts
     // past the compactions its history already holds: the marker's entry stays out of
     // what's rendered, nothing below it is needed, and the turn renders from the newer
-    // view. The cut stops just before the sixth turn: a view may never cut the newest
-    // entry, the turn a request would end on (compaction rule PR6), so the sixth turn
+    // view. The cut stops just before the sixth turn: the compaction contract forbids a
+    // view that cuts the newest entry, the turn a request would end on, so the sixth turn
     // stays whole.
     let page = call(
         provider.clone(),

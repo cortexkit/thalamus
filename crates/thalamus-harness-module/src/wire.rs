@@ -1232,14 +1232,12 @@ fn refusal_frame(request: &Frame, refusal: &crate::runner::Refusal) -> Result<Fr
     reply(request, FrameType::Error, serde_json::to_value(refusal)?)
 }
 
-/// Serve one `session.subscribe`: refuse a bad attach point, otherwise stream every
-/// durable event after it, then the current display and live updates, as STREAM_DATA
-/// frames until the caller cancels or the connection closes. Sequence numbers belong
-/// to the subscription, so both lanes use the same counter.
 /// The frame that ends a subscription whose next page failed with `e`, and the reason the
-/// stream's close line names. A caller that may no longer read the session (a plan change
-/// dropped it) gets the refusal a new subscribe would get, not a retryable error: a retry
-/// would only be refused again. Any other failure is retryable.
+/// stream's close line names. A caller that may no longer read the session gets the
+/// refusal a new subscribe would get, not a retryable error, since a retry would only be
+/// refused again. That happens once the session's plan stops listing the caller among its
+/// readers, or an adoption gives the session another owner. Any other failure is
+/// retryable.
 fn stream_end_frame(frame: &Frame, e: &crate::Error) -> (&'static str, Result<Frame, Error>) {
     match e.downcast_ref::<crate::runner::subscribe::ReadRevoked>() {
         Some(revoked) => ("read revoked", refusal_frame(frame, &revoked.0)),
@@ -1247,6 +1245,10 @@ fn stream_end_frame(frame: &Frame, e: &crate::Error) -> (&'static str, Result<Fr
     }
 }
 
+/// Serve one `session.subscribe`: refuse a bad attach point, otherwise stream every
+/// durable event after it, then the current display and live updates, as STREAM_DATA
+/// frames until the caller cancels or the connection closes. Sequence numbers belong
+/// to the subscription, so both lanes use the same counter.
 async fn subscribe_stream(
     runner: Arc<crate::runner::Runner>,
     binding: crate::runner::Binding,
