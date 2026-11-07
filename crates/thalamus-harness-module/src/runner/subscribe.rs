@@ -1170,8 +1170,8 @@ fn record_canonical(
             // A call reported running has been handed to execution, so it has its key:
             // the message holding it and its call id, for a Pi entry
             // (`call_identity::pi_key`) as for an OpenCode 2 message
-            // (`call_identity::opencode2_key`). The schema pin is added when the event is
-            // served.
+            // (`call_identity::opencode2_key`). The call's `schema_pin`, the tool definition
+            // it was dispatched against, is added when the event is served.
             let opencode2 = harness == crate::opencode2::HARNESS;
             let call_key = ((harness == "pi" || opencode2) && !call.is_empty())
                 .then(|| format!("{mid}/{call}"));
@@ -1194,7 +1194,8 @@ fn record_canonical(
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())
                         .unwrap_or_else(|| event["arguments"].clone());
-                    // Only the lineage is read: a head's record holds its whole plan.
+                    // Only the lineage is decoded: a session's record holds its whole plan,
+                    // hundreds of kilobytes for a session with many tools.
                     let session = tx
                         .session::<SessionGlance>()?
                         .ok_or(rusqlite::Error::InvalidQuery)?;

@@ -4706,7 +4706,8 @@ async fn real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs(
     assert!(cancelled.get("error").is_none(), "{cancelled}");
     let status = settle(&rig.runner, &binding, &run_id, 120).await;
     assert_eq!(status["state"], "cancelled", "{status}");
-    // The stopped call's module side returns, as a tool that heard of the stop would.
+    // Release the stand-in tool still holding the stopped call, so it returns as a tool
+    // that heard of the stop would.
     gate.add_permits(1);
     let reference = binding.session_ref().unwrap();
     let started = events
