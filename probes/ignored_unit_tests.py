@@ -180,6 +180,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_turn_opencode_failed_ends_its_run_with_the_error",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_persons_turn_opencode_failed_ends_its_run_with_the_error",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_subscription_carries_typed_run_message_and_tool_events",
+    # The same server: a running tool call's start reaches a subscriber while the call
+    # runs, before its finish, and a replay from the start taken mid-call carries it.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_survives_a_module_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_honours_run_limits",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_send_rides_the_next_tool_result",

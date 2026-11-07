@@ -12,7 +12,9 @@
 //!
 //! The same stream carries a reply's text while the model writes it. The driver passes it
 //! on as live display frames under the reply's message id ([`live`]), so readers see the
-//! words before the message is stored; the stored message then replaces them.
+//! words before the message is stored; the stored message then replaces them. It also
+//! says when the reply hands a tool call to execution, which the driver passes on as the
+//! call's start, so readers see a call while it runs rather than once its reply is stored.
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::runner::store::entry_codec::opencode2::model_role;
@@ -1361,12 +1363,14 @@ mod live {
     use std::sync::{Arc, Mutex, Weak};
     use tokio::sync::Notify;
 
-    /// The event types that start a reply, add a content item to it or stream its text.
+    /// The event types that start a reply, add a content item to it, stream its text or
+    /// hand one of its tool calls to execution.
     const TYPES: &[&str] = &[
         "session.step.started",
         "session.text.started",
         "session.reasoning.started",
         "session.tool.input.started",
+        "session.tool.called",
         "session.text.delta",
         "session.reasoning.delta",
         "session.message.content.updated",
@@ -1382,10 +1386,18 @@ mod live {
     /// reply's whole content, which the lane never needs.
     pub(super) fn slim(event: &Value) -> Value {
         let data = &event["data"];
-        let kept: serde_json::Map<String, Value> = ["assistantMessageID", "ordinal", "delta"]
-            .into_iter()
-            .filter_map(|key| Some((key.to_owned(), data.get(key)?.clone())))
-            .collect();
+        let kept: serde_json::Map<String, Value> = [
+            "assistantMessageID",
+            "ordinal",
+            "delta",
+            "callID",
+            "tool",
+            "input",
+            "timestamp",
+        ]
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), data.get(key)?.clone())))
+        .collect();
         json!({"type": event["type"], "data": kept})
     }
 
@@ -1397,9 +1409,10 @@ mod live {
     /// queue up to [`QUEUE_BYTES`] of text; past that they are dropped, and the next
     /// frames the runner takes carry a display gap, so readers know words are missing
     /// until the stored message replaces them. The events that place fragments (a
-    /// reply's start, each content item's start, a content replacement) are never
-    /// dropped: they are a few per step, and without them later fragments would land in
-    /// the wrong part, and a reply's `message_started` would never go out.
+    /// reply's start, each content item's start, a content replacement) and a tool call's
+    /// hand-over to execution are never dropped: they are a few per step, and without them
+    /// later fragments would land in the wrong part, and a reply's `message_started` or a
+    /// running call's `tool_started` would never go out.
     #[derive(Default)]
     pub(super) struct Queue {
         waiting: Mutex<Waiting>,
@@ -1545,6 +1558,33 @@ mod live {
                 }
                 Vec::new()
             }
+            // OpenCode 2 handed one of the reply's tool calls to execution: the call runs
+            // from now on, and the reply is stored only once its step ends, after the call
+            // returns. Its start goes out now, so readers see a long call while it runs;
+            // storing the reply later starts no call twice (`record_stored_opencode2`).
+            // OpenCode records this event's time on the call as when it ran, which is the
+            // time the stored call's start carries too. A reply whose step started before
+            // the stream connected has had no start sent yet, so it starts here first: a
+            // message always starts before its calls, and the runner sends a message's
+            // start only once.
+            "session.tool.called" => {
+                let Some(call) = data["callID"].as_str().filter(|call| !call.is_empty()) else {
+                    return Vec::new();
+                };
+                let mut made = Vec::new();
+                if !replies.contains_key(mid) {
+                    made.push(json!({"kind": "control", "role": "assistant",
+                        "event": {"type": "message_started", "mid": mid, "unless_stored": true}}));
+                }
+                let mut started = json!({"type": "tool_started", "mid": mid,
+                    "tool_call_id": call, "name": data["tool"], "arguments": data["input"],
+                    "unless_stored": true});
+                if let Some(at) = data["timestamp"].as_u64() {
+                    started["started_at"] = json!(at);
+                }
+                made.push(json!({"kind": "control", "role": "assistant", "event": started}));
+                made
+            }
             kind @ ("session.text.delta" | "session.reasoning.delta") => {
                 let text = kind == "session.text.delta";
                 let part = replies.get(mid).zip(ordinal).and_then(|(reply, ordinal)| {
@@ -1670,6 +1710,64 @@ mod live {
                 ),
             );
             assert!(frames(&mut replies, &event("session.text.delta", delta)).is_empty());
+        }
+
+        /// A reply that hands a tool call to execution starts the call at once, with the
+        /// call's name, its arguments and the time OpenCode recorded it as run, unless the
+        /// reply is stored by then. A reply whose own start the stream never saw starts
+        /// first; one it saw doesn't start again. The call takes no content position.
+        #[test]
+        fn a_call_handed_to_execution_starts_while_it_runs() {
+            let called = |mid: &str| {
+                event(
+                    "session.tool.called",
+                    json!({"assistantMessageID": mid, "callID": "call_1", "tool": "bash",
+                        "input": {"command": "sleep 20"}, "timestamp": 1_700_000_000_123u64}),
+                )
+            };
+            let start = json!({"kind": "control", "role": "assistant", "event": {
+                "type": "tool_started", "mid": "msg_c", "tool_call_id": "call_1",
+                "name": "bash", "arguments": {"command": "sleep 20"},
+                "started_at": 1_700_000_000_123u64, "unless_stored": true}});
+            let mut replies = HashMap::new();
+            frames(
+                &mut replies,
+                &event(
+                    "session.step.started",
+                    json!({"assistantMessageID": "msg_c"}),
+                ),
+            );
+            assert_eq!(frames(&mut replies, &called("msg_c")), vec![start.clone()]);
+            // The slimmed event the live queue holds keeps every member the start reads.
+            assert_eq!(
+                frames(&mut replies, &slim(&called("msg_c"))),
+                vec![start.clone()]
+            );
+            frames(
+                &mut replies,
+                &event(
+                    "session.text.started",
+                    json!({"assistantMessageID": "msg_c", "ordinal": 0}),
+                ),
+            );
+            let text = frames(
+                &mut replies,
+                &event(
+                    "session.text.delta",
+                    json!({"assistantMessageID": "msg_c", "ordinal": 0, "delta": "x"}),
+                ),
+            );
+            assert_eq!(text[0]["event"]["part"], "0");
+            let unseen = frames(&mut HashMap::new(), &called("msg_c"));
+            assert_eq!(
+                unseen,
+                vec![
+                    json!({"kind": "control", "role": "assistant", "event": {
+                        "type": "message_started", "mid": "msg_c", "unless_stored": true}}),
+                    start,
+                ]
+            );
+            assert!(relevant(&called("msg_c")));
         }
 
         /// Streamed text past the queue's budget is dropped and the next take says so,
