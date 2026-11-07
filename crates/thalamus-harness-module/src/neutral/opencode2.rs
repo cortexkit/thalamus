@@ -383,7 +383,7 @@ fn attachments(content: &[Value]) -> Vec<Attachment> {
 }
 
 /// The counts OpenCode stored for an assistant step. It stores 0 for a count the provider
-/// didn't report, so a 0 is left out as unknown (contract W3.7). These are the billed
+/// didn't report, so a 0 is left out as unknown. These are the billed
 /// counts: a step answered from a rerun on another model reports both runs summed
 /// ([`fill`] says how full the window was).
 fn usage(tokens: &Value) -> Option<StepUsage> {
