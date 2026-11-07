@@ -135,17 +135,22 @@ export function activeRows(manager: EntryReader, plan?: HostPlan): Row[] {
   return path.reverse().filter(counted).map((entry) => ({ id: entry.id, entry: servedEntry(entry, edits.get(entry.id)) }));
 }
 
-// The sends riding each tool call of a plan's `items`, by the call's id (a Pi tool part's
-// contract id): each tool part's `rides`, the sends the module delivered with that
-// call's result (llm-runner `tool_result` delivery), in delivery order, exactly as the
-// view library planned them. A ride with no text to show is left out.
+// The sends riding each tool call of a plan's `items`, by the entry holding the call and
+// then the call's id (a Pi tool part's contract id): each tool part's `rides`, the sends
+// the module delivered with that call's result (llm-runner `tool_result` delivery), in
+// delivery order, exactly as the view library planned them. A ride with no text to show
+// is left out. A model may reuse a call id in a later step, so the id alone doesn't name
+// a call.
 function ridesOf(items: readonly PlanItem[] | undefined) {
-  const rides = new Map<string, Ride[]>();
+  const rides = new Map<string, Map<string, Ride[]>>();
   for (const item of Array.isArray(items) ? items : []) {
     if (item?.item !== "entry" || !Array.isArray(item.parts)) continue;
     for (const part of item.parts) {
       const listed = (Array.isArray(part?.rides) ? part.rides : []).filter((ride: Ride) => typeof ride?.text === "string");
-      if (listed.length > 0) rides.set(part.id, listed);
+      if (listed.length === 0) continue;
+      const calls = rides.get(item.mid) ?? new Map<string, Ride[]>();
+      rides.set(item.mid, calls);
+      calls.set(part.id, listed);
     }
   }
   return rides;
@@ -162,15 +167,19 @@ export const rideText = (rides: readonly Ride[]) => rides.map((ride) => `\n\n${r
 // `messages` with each delivered send's text after the result of the call it rode.
 // `items` are plan items, from the request's compaction plan or, for a session without
 // one, from the rides-only plan the module answers, so rides reach the model only as a
-// plan lists them. The text follows the result's last block when that is text, or is a
-// text block of its own after it when the result ends in another kind (an image); a
-// result given as a string is one text block. Messages that change are copies: Pi's
-// own message objects are never changed.
-export function withRides(messages: readonly AgentMessage[], items: readonly PlanItem[] | undefined): AgentMessage[] {
+// plan lists them. `owners` names, for each tool result, the entry holding its call
+// (`renderWithPlan`'s, or `contextOwners` for Pi's own messages). The text follows the
+// result's last block when that is text, or is a text block of its own after it when the
+// result ends in another kind (an image); a result given as a string is one text block.
+// Messages that change are copies: Pi's own message objects are never changed.
+export function withRides(messages: readonly AgentMessage[], items: readonly PlanItem[] | undefined,
+  owners: readonly (string | undefined)[]): AgentMessage[] {
   const byCall = ridesOf(items);
   if (byCall.size === 0) return messages as AgentMessage[];
-  return messages.map((message) => {
-    const rides = message?.role === "toolResult" ? byCall.get(message.toolCallId) : undefined;
+  return messages.map((message, index) => {
+    const owner = owners[index];
+    const rides = message?.role === "toolResult" && owner !== undefined
+      ? byCall.get(owner)?.get(message.toolCallId) : undefined;
     if (rides === undefined) return message;
     const text = rideText(rides);
     const result = message as ToolResultMessage;
@@ -188,6 +197,86 @@ export function withRides(messages: readonly AgentMessage[], items: readonly Pla
     if (last >= 0 && content[last]!.type === "text") (content[last] as TextBlock).text += text;
     else content.push({ type: "text", text });
     return { ...result, content } as AgentMessage;
+  });
+}
+
+// For each of Pi's own messages that is a tool result, the entry holding its call, as far
+// as the rides `items` list need it. A context handler gets copies of Pi's messages, so
+// only their order ties them to Pi's entries. A result follows the message holding its
+// call, so it belongs to the newest message before it holding a call with its id. A call
+// id one message holds, ridden under one entry, names that entry. One a later step
+// reused, or ridden under several entries, is told apart by counting: the newest message
+// holding it stands for the newest entry on Pi's active path holding it, and so on back,
+// found walking back from the leaf no further than the entries the rides name.
+export function contextOwners(messages: readonly AgentMessage[], items: readonly PlanItem[] | undefined,
+  manager: EntryReader): (string | undefined)[] {
+  // The entries a ride names, by the id of the call it rode.
+  const ridden = new Map<string, Set<string>>();
+  for (const [mid, calls] of ridesOf(items)) {
+    for (const call of calls.keys()) {
+      const mids = ridden.get(call) ?? new Set<string>();
+      ridden.set(call, mids);
+      mids.add(mid);
+    }
+  }
+  // The messages holding each ridden call, oldest first, and the one each result follows.
+  const holders = new Map<string, number[]>();
+  const holderOf = new Map<number, number>();
+  messages.forEach((message, index) => {
+    if (message?.role === "assistant" && Array.isArray(message.content)) {
+      for (const block of message.content as ContentBlock[]) {
+        if (block?.type !== "toolCall" || !ridden.has(block.id)) continue;
+        const list = holders.get(block.id) ?? [];
+        holders.set(block.id, list);
+        if (list.at(-1) !== index) list.push(index);
+      }
+    } else if (message?.role === "toolResult") {
+      const holder = holders.get(message.toolCallId)?.at(-1);
+      if (holder !== undefined) holderOf.set(index, holder);
+    }
+  });
+  const entryOf = new Map<number, string>();
+  const counted = new Map<string, number[]>();
+  for (const [call, list] of holders) {
+    const mids = ridden.get(call)!;
+    if (list.length === 1 && mids.size === 1) entryOf.set(list[0]!, [...mids][0]!);
+    else counted.set(call, list);
+  }
+  if (counted.size > 0) {
+    const unseen = new Set([...counted.keys()].flatMap((call) => [...ridden.get(call)!]));
+    // The entries holding each counted call, newest first, under the path's edits.
+    const found = new Map<string, string[]>();
+    const edits = new Map<string, EntryOf<"context_edit">>();
+    const visited = new Set<string>();
+    let id = manager.getLeafId();
+    while (unseen.size > 0 && id !== null && id !== undefined && !visited.has(id)) {
+      visited.add(id);
+      const entry = manager.getEntry(id);
+      if (!entry) break;
+      // Walking back from the leaf, the first edit of a target met is the path's last.
+      if (entry.type === "context_edit" && !edits.has(entry.targetId)) edits.set(entry.targetId, entry);
+      const served = servedEntry(entry, edits.get(entry.id));
+      if (served.type === "message" && served.message?.role === "assistant" && Array.isArray(served.message.content)) {
+        for (const block of served.message.content as ContentBlock[]) {
+          if (block?.type !== "toolCall" || !counted.has(block.id)) continue;
+          const list = found.get(block.id) ?? [];
+          found.set(block.id, list);
+          if (list.at(-1) !== entry.id) list.push(entry.id);
+        }
+      }
+      unseen.delete(entry.id);
+      id = entry.parentId;
+    }
+    for (const [call, list] of counted) {
+      const entries = found.get(call) ?? [];
+      [...list].reverse().forEach((holder, rank) => {
+        if (entries[rank] !== undefined) entryOf.set(holder, entries[rank]!);
+      });
+    }
+  }
+  return messages.map((_, index) => {
+    const holder = holderOf.get(index);
+    return holder === undefined ? undefined : entryOf.get(holder);
   });
 }
 
@@ -238,11 +327,13 @@ export function createStep({ queue, connection, helpers, clean = libraryClean, n
       if (answer?.per_request !== true) asking = false;
       if (!answer?.plan) {
         const items = answer?.ride_plan?.items;
-        return carriesRides(items) ? withRides(event?.messages ?? [], items) : undefined;
+        if (!carriesRides(items)) return undefined;
+        const messages = event?.messages ?? [];
+        return withRides(messages, items, contextOwners(messages, items, manager));
       }
       const cleaner = await clean();
-      const rendered = renderWithPlan(activeRows(manager, answer.plan), answer.plan, { clean: cleaner, toMessages: helpers.toMessages }).messages;
-      return withRides(rendered, answer.plan.items);
+      const rendered = renderWithPlan(activeRows(manager, answer.plan), answer.plan, { clean: cleaner, toMessages: helpers.toMessages });
+      return withRides(rendered.messages, answer.plan.items, rendered.owners);
     } catch (error) {
       const thrown = error as { fromModule?: boolean; code?: unknown; message?: unknown } | null | undefined;
       if (!thrown?.fromModule) {

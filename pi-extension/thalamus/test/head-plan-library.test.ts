@@ -56,8 +56,8 @@ test("the_plan_renders_what_the_library_renders", async () => {
   assert.ok(vectors.cases.length > 0);
   for (const vector of vectors.cases) {
     const rows = vector.rows.map((entry: SessionEntry) => ({ id: entry.id, entry }));
-    const { messages, sources } = renderWithPlan(rows, vector.plan, { clean, toMessages });
-    const sent = withRides(messages, vector.plan.items);
+    const { messages, sources, owners } = renderWithPlan(rows, vector.plan, { clean, toMessages });
+    const sent = withRides(messages, vector.plan.items, owners);
     assert.deepEqual(textsBySource(sent, sources), vector.expected, vector.name);
     if (vector.entries) {
       // The WebAssembly build plans the same parts and rides at the same plan version.
@@ -69,11 +69,12 @@ test("the_plan_renders_what_the_library_renders", async () => {
 });
 
 test("rides land where the shared helper puts them, on the helper's own vectors", () => {
-  // One tool call carrying the case's rides, each landed since rides record their forms.
+  // One tool call of entry `a` carrying the case's rides, each landed since rides record
+  // their forms.
   const listed = (texts: string[]): PlanItem[] => [{ item: "entry", ordinal: 1, mid: "a", parts: [{ id: "call", prefix: false,
     rides: texts.map((text, index) => ({ index, sender: "notifier", send_id: `send-${index}`, forms: ["tool_result"], text, text_bytes: text.length })) }] }];
   const carried = (content: unknown, texts: string[]) =>
-    (withRides([fake<AgentMessage>({ role: "toolResult", toolCallId: "call", content })], listed(texts))[0] as Observed).content;
+    (withRides([fake<AgentMessage>({ role: "toolResult", toolCallId: "call", content })], listed(texts), ["a"])[0] as Observed).content;
   for (const vector of rideVectors.strings) {
     // A result given as a string is one text block once a ride follows it.
     const expected = vector.rides.length === 0 ? vector.output : [{ type: "text", text: vector.expected }];

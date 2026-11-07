@@ -160,6 +160,9 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
     const state = messages.get(message!);
     if (!state || typeof mid !== "string" || !mid) return;
     if (state.mid && state.mid !== mid) throw new Error("pi_message_identity_changed");
+    // An entry names one message: one found for two (two equal extension messages Pi
+    // stored next to each other) is left to the message that has it.
+    if (!state.mid && [...states()].some((other) => other !== state && other.mid === mid)) return;
     state.mid = mid;
     release();
   }
@@ -230,7 +233,10 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
     queue, bind,
     agentStart() {
       if (run) return;
-      if (waiting.length) throw new Error("pi_message_identity_missing");
+      // A control can wait here only for a message never named, which nothing reports
+      // now: it goes, so a message never named costs its own lifecycle, never the
+      // stream's.
+      waiting = [];
       run = true;
       messages = new Map(); calls = new Map(); history = []; assistant = undefined;
     },
@@ -281,13 +287,17 @@ export function createEvents({ post, identify = () => undefined, ...options }: O
     agentSettled(_event: unknown, ctx: ExtensionContext) {
       if (!run) return;
       bindPending(ctx);
-      // A message Pi never stored (an aborted reply it dropped) has no id to report
-      // its lifecycle under: its held controls go, and its live text ends with a reset.
+      // A message Pi never stored (an aborted reply it dropped), or one whose entry was
+      // never found, has no id to report its lifecycle under: its controls go, from the
+      // replay too, those queued behind it go out, and its live text ends with a reset.
       const lost = [...states()].filter((state) => !state.mid);
       if (lost.length) {
-        waiting = waiting.filter(({ state }) => !lost.includes(state!));
+        const kept = ({ state }: { state?: MessageState }) => !state || !lost.includes(state);
+        waiting = waiting.filter(kept);
+        history = history.filter(kept);
         if (lost.some((state) => state.liveUsed)) emit("display", { type: "display_reset" });
       }
+      release();
       run = undefined;
     },
     attach() {
