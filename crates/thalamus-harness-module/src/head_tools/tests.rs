@@ -1009,3 +1009,117 @@ async fn a_withdrawal_that_finds_the_call_ran_or_gets_no_answer_does_not_claim_i
         }
     }
 }
+
+/// A stop of a call reaches the lane the call runs in, even after a plan change replaced
+/// the session's lane: the call ends cancelled, keyed or not, and the stop freezes no
+/// new lane.
+#[tokio::test]
+async fn a_stop_reaches_a_call_whose_lane_a_plan_change_replaced() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
+    // The tool answers only once the gate opens, which it never does here.
+    *hosted.provider.tool_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    for (n, call) in [
+        keyless("call_s1", json!({"command": "sleep 100"})),
+        bash("call_s2", json!({"command": "sleep 100"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (answer, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(10), hosted.execute(call.clone())),
+            async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while hosted.runs("bash") <= n {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the call reached its provider");
+                // A verified plan change: the session's next call freezes a new lane.
+                hosted.tools.forget(SESSION);
+                let opened = hosted.provider.opened.lock().unwrap().len();
+                assert_eq!(
+                    hosted
+                        .call_on(&hosted.tools, ToolOp::Cancel, &call)
+                        .await
+                        .unwrap(),
+                    json!({"accepted": true})
+                );
+                assert_eq!(
+                    hosted.provider.opened.lock().unwrap().len(),
+                    opened,
+                    "the stop froze a new lane"
+                );
+            }
+        );
+        let answer = answer.expect("the stop never reached the call").unwrap();
+        assert_eq!(
+            answer["result"]["outcome"], "cancelled",
+            "case {n}: {answer}"
+        );
+    }
+}
+
+/// The lane of a session the runner no longer serves is let go: forgotten and closed, so
+/// its routes to its providers close. A lane with a call still running stays until the
+/// call ends, and a served session's lane stays.
+#[tokio::test]
+async fn an_ended_sessions_lane_is_let_go_once_its_calls_end() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
+    let ran = hosted
+        .execute(keyless("call_l1", json!({"command": "date"})))
+        .await
+        .unwrap();
+    assert_eq!(ran["result"]["outcome"], "completed", "{ran}");
+    let lane = hosted.tools.lanes.lock().unwrap()[SESSION].lane.clone();
+    hosted.tools.let_go().await;
+    assert!(
+        hosted.tools.lanes.lock().unwrap().contains_key(SESSION),
+        "a served session's lane was let go"
+    );
+    // A call still runs when the session ends.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *hosted.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let call = keyless("call_l2", json!({"command": "sleep 100"}));
+    let (answer, ()) = tokio::join!(hosted.execute(call), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while hosted.runs("bash") < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the call reached its provider");
+        hosted.runner.end_session_for_test(&hosted.reference);
+        hosted.tools.let_go().await;
+        assert!(
+            hosted.tools.lanes.lock().unwrap().contains_key(SESSION),
+            "a lane was let go while a call ran in it"
+        );
+        gate.add_permits(1);
+    });
+    assert_eq!(answer.unwrap()["result"]["outcome"], "completed");
+    hosted.tools.let_go().await;
+    assert!(
+        !hosted.tools.lanes.lock().unwrap().contains_key(SESSION),
+        "an ended session's lane was kept"
+    );
+    // The lane was closed, not only forgotten: it takes no call any more.
+    let outcome = lane
+        .execute(
+            NoticeTarget::Host(hosted.host.clone(), hosted.key.clone()),
+            hosted
+                .runner
+                .session(&hosted.reference)
+                .unwrap()
+                .unwrap()
+                .host
+                .unwrap(),
+            "bash",
+            "call_l3",
+            json!({"command": "date"}),
+        )
+        .await;
+    assert_eq!(outcome, Outcome::Cancelled);
+}

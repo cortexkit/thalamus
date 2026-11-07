@@ -173,7 +173,13 @@ impl Provider for FakeAft {
                     break;
                 }
                 if body["name"] == "bash" && state == 5 {
-                    let push = json!({"type":"bash_completed","task_id":"task-fake","session_id":session,"status":"completed","output_preview":"NOTICE_MARKER"});
+                    // A finished background command, reported for the session the route
+                    // was bound for, as AFT echoes it, under a task named for the command.
+                    let task = format!(
+                        "task-{}",
+                        body["arguments"]["command"].as_str().unwrap_or("fake")
+                    );
+                    let push = json!({"type":"bash_completed","task_id":task,"session_id":session,"status":"completed","exit_code":0,"command":"fake","output_preview":"NOTICE_MARKER","output_truncated":false,"tokens_skipped":false,"live_descendants":null});
                     let response = Frame::build(
                         FrameType::Push,
                         Flags::new(false, Priority::Interactive, false),
@@ -805,4 +811,178 @@ fn a_catalog_read_binds_the_hosted_harness() {
     let body = subc_route::open_body("aft", None, Some(&scope()), identity).unwrap();
     assert_eq!(body["identity"]["harness"], "opencode2", "{body}");
     assert_eq!(body["identity"]["session"], "catalog-preflight", "{body}");
+}
+
+/// A runner send path that records each notice it is given, after waiting on `gate`
+/// when one is set, and answers `accept`.
+struct Recording {
+    sent: std::sync::Mutex<Vec<(String, ProviderNotice)>>,
+    accept: bool,
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl Recording {
+    fn new(accept: bool, gate: Option<Arc<tokio::sync::Semaphore>>) -> Arc<Self> {
+        Arc::new(Self {
+            sent: Default::default(),
+            accept,
+            gate,
+        })
+    }
+
+    fn send_ids(&self) -> Vec<String> {
+        let sent = self.sent.lock().unwrap();
+        sent.iter()
+            .map(|(_, notice)| notice.send_id.clone())
+            .collect()
+    }
+
+    async fn until(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.sent.lock().unwrap().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no notice {count} came: {:?}", self.send_ids()));
+    }
+}
+
+#[async_trait]
+impl NoticeSender for Recording {
+    async fn send(&self, module_id: &str, notice: &ProviderNotice) -> bool {
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        self.sent
+            .lock()
+            .unwrap()
+            .push((module_id.to_owned(), notice.clone()));
+        self.accept
+    }
+}
+
+/// A lane for a session the runner bound as `core-session`, which its host runs as
+/// `ses_native`, as an OpenCode 2 session started by a send is; its `aft` pushes a
+/// completion after every `bash` call.
+async fn pushing_lane() -> (tempfile::TempDir, Arc<FakeAft>, Arc<Lane>, SessionHandle) {
+    let (root, ledger) = freeze_ledger();
+    let provider = FakeAft::new(1000);
+    provider.mode.store(5, Ordering::SeqCst);
+    let policy = serde_json::from_value(json!({"module_id":"aft","allow":["bash"]})).unwrap();
+    let bind = SessionBind {
+        identity: subc_protocol::BindIdentity::new("opencode2", "core-session"),
+    };
+    let lane = Lane::freeze(provider.clone(), ledger, scope(), &[policy], Some(bind))
+        .await
+        .unwrap();
+    let session = SessionHandle {
+        id: SessionId("core-session".into()),
+        native_id: NativeSessionId("ses_native".into()),
+        host: HostHandle {
+            id: HostId("opencode2".into()),
+            harness: HarnessIdentity::Opencode2,
+        },
+    };
+    (root, provider, lane, session)
+}
+
+async fn run_bash(
+    lane: &Lane,
+    target: &Arc<Recording>,
+    session: &SessionHandle,
+    call: &str,
+    command: &str,
+) {
+    let outcome = lane
+        .execute(
+            NoticeTarget::Runner(target.clone()),
+            session.clone(),
+            "bash",
+            call,
+            json!({"command": command}),
+        )
+        .await;
+    assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+}
+
+/// A provider names the session a push is for by the identity the route was bound with,
+/// which AFT echoes. A session the runner started from a send is bound under the
+/// runner's session id while its host runs it under its own, and its pushes still reach
+/// the runner, as a notice from the module whose route carried them.
+#[tokio::test]
+async fn a_push_for_the_bound_session_reaches_the_runner_when_its_host_names_it_otherwise() {
+    let (_root, _provider, lane, session) = pushing_lane().await;
+    let target = Recording::new(true, None);
+    run_bash(&lane, &target, &session, "call-1", "one").await;
+    target.until(1).await;
+    let (module, notice) = target.sent.lock().unwrap()[0].clone();
+    assert_eq!(module, "aft");
+    assert_eq!(notice.send_id, "bash_completed:task-one");
+    assert!(notice.wakes);
+    assert_eq!(
+        notice.text,
+        "<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task task-one (exit 0)\n    NOTICE_MARKER\n</system-reminder>"
+    );
+    lane.close().await;
+}
+
+/// A completion pushed again (as AFT does whenever a route to it opens) is reported
+/// once the runner took its notice, and again while the runner hasn't.
+#[tokio::test]
+async fn a_completion_pushed_again_is_reported_once_the_runner_took_it() {
+    let (_root, _provider, lane, session) = pushing_lane().await;
+    let target = Recording::new(true, None);
+    run_bash(&lane, &target, &session, "call-1", "same").await;
+    target.until(1).await;
+    run_bash(&lane, &target, &session, "call-2", "same").await;
+    run_bash(&lane, &target, &session, "call-3", "other").await;
+    target.until(2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        target.send_ids(),
+        ["bash_completed:task-same", "bash_completed:task-other"]
+    );
+    lane.close().await;
+
+    let (_root, _provider, lane, session) = pushing_lane().await;
+    let refusing = Recording::new(false, None);
+    run_bash(&lane, &refusing, &session, "call-1", "same").await;
+    refusing.until(1).await;
+    run_bash(&lane, &refusing, &session, "call-2", "same").await;
+    refusing.until(2).await;
+    assert_eq!(
+        refusing.send_ids(),
+        ["bash_completed:task-same", "bash_completed:task-same"]
+    );
+    lane.close().await;
+}
+
+/// The pushes waiting when the forwarder comes back for more are one batch, reported in
+/// one notice.
+#[tokio::test]
+async fn pushes_waiting_together_make_one_notice() {
+    let (_root, _provider, lane, session) = pushing_lane().await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let target = Recording::new(true, Some(gate.clone()));
+    // The first notice waits on the gate while two more completions come.
+    run_bash(&lane, &target, &session, "call-1", "first").await;
+    run_bash(&lane, &target, &session, "call-2", "second").await;
+    run_bash(&lane, &target, &session, "call-3", "third").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gate.add_permits(2);
+    target.until(2).await;
+    assert_eq!(
+        target.send_ids(),
+        [
+            "bash_completed:task-first",
+            "bash_completed:task-second,task-third"
+        ]
+    );
+    let text = target.sent.lock().unwrap()[1].1.text.clone();
+    assert!(
+        text.contains("- task task-second (exit 0)\n    NOTICE_MARKER\n- task task-third"),
+        "{text}"
+    );
+    lane.close().await;
 }
