@@ -101,7 +101,7 @@ fn a_view_is_served_under_the_render_epoch_it_was_first_served_under() {
         UNRECORDED_RENDER_EPOCH,
         "a session with no view keeps the rules its requests went out under"
     );
-    let first = View::seal(1, vec![drop(1, "u2", "t3")]);
+    let first = View::seal(1, vec![drop(1, "u2", "text")]);
     let mut older: Views =
         serde_json::from_value(json!({"applied": first, "plan_version": 2})).unwrap();
     assert_eq!(older.applied_render_epoch(), UNRECORDED_RENDER_EPOCH);
@@ -110,7 +110,7 @@ fn a_view_is_served_under_the_render_epoch_it_was_first_served_under() {
         .unwrap()
         .get("render_epoch")
         .is_none());
-    let next = View::seal(2, vec![drop(1, "u2", "t3"), drop(2, "u1", "t1")]);
+    let next = View::seal(2, vec![drop(1, "u2", "text"), drop(2, "u1", "text")]);
     older.accept(next, &entries, None, &rules).unwrap();
     assert_eq!(
         older.applied_render_epoch(),

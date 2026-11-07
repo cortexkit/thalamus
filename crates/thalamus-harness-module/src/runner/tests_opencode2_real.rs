@@ -8149,6 +8149,8 @@ async fn a_step_needs_a_pass_unless_its_newest_message_is_stored_and_no_rewrite_
     f.host.answer(&f.host.only(), "the answer");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let newest = loop {
+        // The stand-in host stores what it answered only when the runner observes it.
+        f.observe(&key).await;
         if let Some(newest) = f.runner.newest_stored_mid(&key).unwrap() {
             break newest;
         }
