@@ -5,16 +5,18 @@
 //! a roster row that isn't a subscription is never offered, whichever way it was chosen.
 //!
 //! Routing picks the account, as it does for the other hosts' auth plugins: the gateway
-//! asks the module (`account_for`) for the session's active run, and reports back what
-//! the provider said about that account (`report`), in the same relay shape the plugins
-//! use. Only when routing has no say (no router, or no active run) does the gateway keep
-//! the account it used last for the session, or take the first subscription the vault
-//! lists. When routing refuses, holds past the gateway's wait, or can't answer, the
-//! request is refused: an account the gateway picked itself would bypass routing, which
-//! would never hear of it.
+//! asks the module (`account_for`) for the run the request belongs to, and reports back
+//! what the provider said about that account: a served answer in the same relay shape
+//! the plugins use (`report`), and a rate-limit refusal as a typed report only the
+//! module can make (`rate_limited`). Only when routing has no say (no router, or no run
+//! to admit for) does the gateway keep the account it used last for the session, or take
+//! the first subscription the vault lists; routing never chose that account, so nothing
+//! about it is reported. When routing refuses, holds past the gateway's wait, or can't
+//! answer, the request is refused: an account the gateway picked itself would bypass
+//! routing, which would never hear of it.
 
 use super::{GatewaySessions, Refusal};
-use crate::routing::Admission;
+use crate::routing::{Admission, Choice, RateLimited, ResetSource};
 use cortexkit_claustrum_client::{
     CredentialErrorClass, CredentialResolver, CredentialResolverError, ListedCredential,
 };
@@ -264,8 +266,34 @@ fn vault_refusal(error: &CredentialResolverError, doing: &str) -> Refusal {
 /// The account one request goes out with.
 pub(super) struct Chosen {
     pub lease: Lease,
-    /// Whether routing chose it, so the provider's answer is reported back.
-    pub routed: bool,
+    /// Who chose it. Only an account routing chose has the provider's answer reported
+    /// back.
+    pub by: ChosenBy,
+}
+
+/// Who chose a request's account, and why the gateway did when routing didn't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChosenBy {
+    Routing,
+    /// The gateway: no router chooses accounts here.
+    NoRouter,
+    /// The gateway: the session had no run for routing to admit the request for.
+    NoRun,
+}
+
+impl ChosenBy {
+    pub(super) fn routed(self) -> bool {
+        self == Self::Routing
+    }
+
+    /// The chooser and the gateway's reason, as the request's log line names them.
+    pub(super) fn log_fields(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Routing => ("routing", "-"),
+            Self::NoRouter => ("gateway", "no_router"),
+            Self::NoRun => ("gateway", "no_run"),
+        }
+    }
 }
 
 /// Choose the account for one model request of `session_ref`.
@@ -296,7 +324,7 @@ pub(super) async fn choose(
                     })?;
                 return Ok(Chosen {
                     lease: vault.lease(account, false).await?,
-                    routed: true,
+                    by: ChosenBy::Routing,
                 });
             }
             // Routing keeps the session on a blocked account for now. Once the hold is
@@ -310,9 +338,10 @@ pub(super) async fn choose(
                 let wait = Duration::from_millis(retry_after_ms).max(HOLD_RECHECK_MIN);
                 tokio::time::sleep(wait.min(left)).await;
             }
-            Admission::NoRouter | Admission::NoRun => {
-                return own(sessions, vault, session_ref).await
+            Admission::NoRouter => {
+                return own(sessions, vault, session_ref, ChosenBy::NoRouter).await
             }
+            Admission::NoRun => return own(sessions, vault, session_ref, ChosenBy::NoRun).await,
             Admission::Refused(code) => return Err(refused(&code)),
             Admission::Unavailable(why) => {
                 return Err(unanswered(&format!(
@@ -330,6 +359,7 @@ async fn own(
     sessions: &dyn GatewaySessions,
     vault: &Vault,
     session_ref: &str,
+    by: ChosenBy,
 ) -> Result<Chosen, Refusal> {
     let roster = vault.roster().await?;
     let kept = {
@@ -351,7 +381,7 @@ async fn own(
         .insert(session_ref.to_owned(), account.credential_id.clone());
     Ok(Chosen {
         lease: vault.lease(&account, false).await?,
-        routed: false,
+        by,
     })
 }
 
@@ -378,45 +408,131 @@ fn unanswered(message: &str) -> Refusal {
     )
 }
 
-/// What the provider's answer says about a routed account, in the relay's report shape:
-/// `served` with its quota headers, or `exhausted` when it names a spent subscription
-/// window. Anything else tells routing nothing and is not reported.
+/// What a successful answer says about a routed account, in the relay's report shape:
+/// `served` with its quota headers. Any other answer tells routing nothing through this
+/// shape; a rate-limit refusal goes to routing as [`rate_limited`] instead.
 pub(super) fn report(account: &Account, status: u16, headers: &HeaderMap) -> Option<Value> {
-    let pairs = || {
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    // Only the subscription quota headers: they are what routing reads, and no other
+    // provider header can carry anything routing should keep.
+    let quota = cortexkit_anthropic_policy::collect_unified_quota_headers(
         headers
             .iter()
-            .filter_map(|(name, value)| value.to_str().ok().map(|v| (name.as_str(), v)))
-    };
-    if (200..300).contains(&status) {
-        // Only the subscription quota headers: they are what routing reads, and no
-        // other provider header can carry anything routing should keep.
-        let quota = cortexkit_anthropic_policy::collect_unified_quota_headers(
-            headers
-                .iter()
-                .map(|(name, value)| (name.as_str(), value.as_bytes())),
-        );
-        return Some(
-            json!({"account_id": account.account_id, "credential_id": account.credential_id,
-                           "outcome": "served", "headers": quota}),
-        );
+            .map(|(name, value)| (name.as_str(), value.as_bytes())),
+    );
+    Some(
+        json!({"account_id": account.account_id, "credential_id": account.credential_id,
+               "outcome": "served", "headers": quota}),
+    )
+}
+
+/// The provider's rate-limit refusal (HTTP 429) of a request on a routed account, for
+/// routing to stop admitting that account. Every 429 counts, whether or not it names a
+/// spent subscription window: the account refused this conversation's request either
+/// way. A window routing doesn't know is left out, so the refusal covers the whole
+/// account. The reset is the provider's stated one when its headers name a spent window,
+/// else a time worked out from `retry-after`, marked as such, else none.
+pub(super) fn rate_limited(account: &Account, headers: &HeaderMap, now: SystemTime) -> RateLimited {
+    let mut kept = cortexkit_anthropic_policy::collect_unified_quota_headers(
+        headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_bytes())),
+    );
+    for name in ["retry-after", "retry-after-ms"] {
+        if let Some(value) = headers.get(name) {
+            kept.insert(
+                name.to_owned(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            );
+        }
     }
     let limit = cortexkit_anthropic_policy::classify_account_limit_exhausted(
-        status,
-        pairs(),
+        429,
+        header_pairs(headers),
         "",
-        SystemTime::now(),
-    )?;
-    let window = match limit.limit_window.as_deref()? {
-        "five_hour" | "5h" => "5h",
-        "seven_day" | "7d" => "7d",
-        _ => return None,
+        now,
+    );
+    let (limit_window, resets_at) = match limit {
+        Some(limit) => (
+            match limit.limit_window.as_deref() {
+                Some("five_hour" | "5h") => Some("five_hour"),
+                Some("seven_day" | "7d") => Some("seven_day"),
+                _ => None,
+            },
+            limit.resets_at_ms.zip(limit.resets_at_source).map(|(at, source)| {
+                let source = if source.as_str() == "header" {
+                    ResetSource::Header
+                } else {
+                    ResetSource::RetryAfter
+                };
+                (at, source)
+            }),
+        ),
+        None => (
+            None,
+            retry_after_secs(headers).map(|secs| {
+                let at = millis(now).saturating_add((secs * 1000.0) as u64);
+                (at, ResetSource::RetryAfter)
+            }),
+        ),
     };
-    let mut report = json!({"account_id": account.account_id, "credential_id": account.credential_id,
-                            "outcome": "exhausted", "window": window});
-    if let Some(resets_at) = limit.resets_at_ms {
-        report["resets_at"] = json!(resets_at);
+    RateLimited {
+        account: Choice {
+            account_id: account.account_id.clone(),
+            credential_id: account.credential_id.clone(),
+        },
+        limit_window,
+        resets_at,
+        headers: kept,
     }
-    Some(report)
+}
+
+/// How long the provider asked to wait before the next try, in seconds: its
+/// `retry-after-ms` or `retry-after` header, or, for a refusal naming a spent
+/// subscription window, the time until that window resets. A `retry-after` given as a
+/// date isn't read.
+pub(super) fn retry_wait_secs(status: u16, headers: &HeaderMap, now: SystemTime) -> Option<f64> {
+    retry_after_secs(headers).or_else(|| {
+        let limit = cortexkit_anthropic_policy::classify_account_limit_exhausted(
+            status,
+            header_pairs(headers),
+            "",
+            now,
+        )?;
+        let at = limit.resets_at_ms?;
+        Some(at.saturating_sub(millis(now)) as f64 / 1000.0)
+    })
+}
+
+fn retry_after_secs(headers: &HeaderMap) -> Option<f64> {
+    let number = |name: &str| {
+        headers
+            .get(name)?
+            .to_str()
+            .ok()?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+    };
+    number("retry-after-ms")
+        .map(|ms| ms / 1000.0)
+        .or_else(|| number("retry-after"))
+}
+
+fn header_pairs(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| value.to_str().ok().map(|v| (name.as_str(), v)))
+}
+
+fn millis(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
 }
 
 fn now_ms() -> i64 {

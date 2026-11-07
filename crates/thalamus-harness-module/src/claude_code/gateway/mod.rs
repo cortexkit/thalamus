@@ -30,7 +30,7 @@ pub use credential::Vault;
 pub use forward::Upstream;
 pub use stream::{ResponseOutcome, Usage};
 
-use crate::routing::Admission;
+use crate::routing::{Admission, RateLimited};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full};
@@ -155,6 +155,17 @@ pub trait GatewaySessions: Send + Sync {
     /// use: `{"op":"report","sequence","report"}`, whose answer is ignored. The module
     /// takes it as it takes the plugins' reports, for the session's active run.
     async fn route_account(&self, session_ref: &str, request: Value) -> Value;
+
+    /// The provider refused a request of the session, sent on an account routing chose,
+    /// with a rate limit (HTTP 429). `sequence` numbers it among the gateway's routing
+    /// reports. This never travels the plugins' report shape, so no plugin can send one.
+    async fn rate_limited(&self, _session_ref: &str, _sequence: u64, _limit: RateLimited) {}
+
+    /// The provider answered one of the session's model requests with `status`, asking
+    /// for `retry_after_secs` before the next try when it said so. Called once for every
+    /// request the provider answered, before its response is streamed back.
+    fn provider_answered(&self, _session_ref: &str, _status: u16, _retry_after_secs: Option<f64>) {
+    }
 
     /// The render plan for one main-thread request. Asked before the credential is
     /// chosen, so a refusal costs no account.
@@ -358,13 +369,24 @@ async fn serve(
     };
 
     let status = response.status();
-    if chosen.routed {
-        if let Some(report) =
+    let now = std::time::SystemTime::now();
+    let retry_after_secs = credential::retry_wait_secs(status.as_u16(), response.headers(), now);
+    log_answer(hosted, &chosen, status, response.headers());
+    state
+        .sessions
+        .provider_answered(&hosted.session_ref, status.as_u16(), retry_after_secs);
+    if chosen.by.routed() {
+        let sequence = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let sessions = state.sessions.clone();
+        let session_ref = hosted.session_ref.clone();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let limit = credential::rate_limited(&chosen.lease.account, response.headers(), now);
+            tokio::spawn(async move {
+                sessions.rate_limited(&session_ref, sequence, limit).await;
+            });
+        } else if let Some(report) =
             credential::report(&chosen.lease.account, status.as_u16(), response.headers())
         {
-            let sequence = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-            let sessions = state.sessions.clone();
-            let session_ref = hosted.session_ref.clone();
             tokio::spawn(async move {
                 sessions
                     .route_account(
@@ -404,6 +426,32 @@ async fn serve(
     *answer.status_mut() = status;
     *answer.headers_mut() = headers;
     Ok(answer)
+}
+
+/// The request's one log line, once the provider has answered: the session, the account
+/// it went out on (its id, never a token), who chose that account and, when the gateway
+/// did, why, and the provider's status. A refusal is logged as a warning with the wait
+/// the provider asked for (`retry-after`, else `retry-after-ms` in milliseconds).
+fn log_answer(
+    hosted: &HostedSession,
+    chosen: &credential::Chosen,
+    status: StatusCode,
+    headers: &HeaderMap,
+) {
+    let (chosen_by, why) = chosen.by.log_fields();
+    let account = chosen.lease.account.account_id.as_str();
+    if status.is_success() {
+        tracing::info!(target: "claude_code", session = %hosted.session_ref, account,
+            chosen_by, why, status = status.as_u16(), "gateway request");
+        return;
+    }
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let retry_after = header("retry-after")
+        .map(str::to_owned)
+        .or_else(|| header("retry-after-ms").map(|ms| format!("{ms}ms")))
+        .unwrap_or_else(|| "-".to_owned());
+    tracing::warn!(target: "claude_code", session = %hosted.session_ref, account,
+        chosen_by, why, status = status.as_u16(), retry_after = %retry_after, "gateway request");
 }
 
 /// A request the gateway answers itself, with an Anthropic-shaped error Claude Code
