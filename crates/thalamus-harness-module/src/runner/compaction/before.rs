@@ -23,9 +23,11 @@
 //!   every part of the session in order ([`Numbering`]). The window's base records the
 //!   highest number up to the cut, so the messages that end at the cut take the numbers
 //!   just below it, one after another. Any other message takes the numbers requests
-//!   showed it under, which the runner recorded when it rendered them. A message whose
-//!   recorded numbers don't fit its parts, or disagree with the base, isn't served this
-//!   way.
+//!   showed it under, which the runner recorded when it rendered them. The one exception
+//!   is the cut message of a session's move, whose numbers no request may have shown:
+//!   it takes the numbers the first whole-transcript read that served it gave it, which
+//!   the runner recorded then ([`Runner::record_moved_cut`]). A message whose recorded
+//!   numbers don't fit its parts, or disagree with the base, isn't served this way.
 //!
 //! The window itself doesn't change: model requests still render from the messages
 //! after the cut. Only the read's answer holds the entries before it.
@@ -105,7 +107,9 @@ type Recorded = Option<(u64, u64)>;
 /// move) end at the base's checkpoint, one after another: a run of messages ending at
 /// the cut takes the numbers just below it. A moved history's positional numbers count
 /// every part before them, which only the whole transcript holds, so a message there
-/// takes the numbers requests recorded for it.
+/// takes the numbers recorded for it: by a request that showed it, or, for the move's
+/// cut message, by a whole-transcript read that served it
+/// ([`Runner::record_moved_cut`]).
 struct Numbering {
     /// The ordinal of the window's cut, and the highest number up to it.
     cut: u64,
@@ -310,6 +314,82 @@ impl Runner {
             entries: before,
             messages,
         })
+    }
+
+    /// Record the numbers the whole transcript gave the cut message of the session's move,
+    /// once `answer`, a call the whole transcript (`entries`) answered, served that
+    /// message, unless something recorded its numbers already.
+    ///
+    /// A session moved here keeps positional numbers for its moved history
+    /// ([`crate::neutral::number_session`]). When its first step here renders from its
+    /// moved view, no request ever shows those numbers, so none records them, and only
+    /// the whole transcript gives them. A provider reads the move's cut message, the
+    /// newest summary's end, and pages from it on, every time it sets the session up.
+    /// With its numbers recorded, [`Numbering::one`] numbers it on its own, and those
+    /// reads stop reading the whole transcript.
+    ///
+    /// Only that one message is recorded, because no revert can make its record wrong:
+    /// a revert that removes it takes it out of the runner's index, and one that drops
+    /// some of its parts leaves the recorded numbers no longer fitting them
+    /// ([`Numbering::check`]). The moved messages before it are different. A revert that
+    /// removes the move's cut renumbers every one of them that stays above the provider's
+    /// checkpoint. Reverts leave recorded numbers in place, and a request records only the
+    /// newest messages back to the first one already recorded, so a record of theirs
+    /// would go on naming the old numbers.
+    ///
+    /// The record holds from time 0, older than any request's. The provider's checkpoint
+    /// can sit below the positional numbers, so one number can name a moved part and a
+    /// part after the move's cut. A request's record of the later part then stays what
+    /// that number names for every request after it.
+    pub(super) fn record_moved_cut(&self, session_ref: &str, entries: &[Entry], answer: &Value) {
+        if let Err(error) = self.try_record_moved_cut(session_ref, entries, answer) {
+            tracing::warn!(target: "compaction", session = %session_ref, %error,
+                "the numbers a whole-transcript read gave a moved session's cut message weren't recorded");
+        }
+    }
+
+    /// [`Self::record_moved_cut`]. `Err` when the session's compaction state can't be
+    /// read or written.
+    fn try_record_moved_cut(
+        &self,
+        session_ref: &str,
+        entries: &[Entry],
+        answer: &Value,
+    ) -> Result<(), String> {
+        let Some(compaction) = self.compaction() else {
+            return Ok(());
+        };
+        let Some(moved) = compaction.sessions.moved(session_ref)? else {
+            return Ok(());
+        };
+        let served = answer["entries"].as_array().is_some_and(|served| {
+            served
+                .iter()
+                .any(|entry| entry["mid"] == moved.through.as_str())
+        });
+        if !served {
+            return Ok(());
+        }
+        // Not among the entries when a revert removed it.
+        let Some(cut) = entries.iter().find(|entry| entry.mid == moved.through) else {
+            return Ok(());
+        };
+        let Some((low, high)) = tagged(cut) else {
+            return Ok(());
+        };
+        if compaction
+            .sessions
+            .shown_numbers(session_ref, &moved.through)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        compaction
+            .sessions
+            .record_numbers(session_ref, 0, std::slice::from_ref(cut))?;
+        tracing::info!(target: "compaction", session = %session_ref, mid = %moved.through,
+            low, high, "recorded the numbers a whole-transcript read gave a moved session's cut message");
+        Ok(())
     }
 
     /// How the parts of the messages up to `base`'s cut are numbered ([`Numbering`]).
