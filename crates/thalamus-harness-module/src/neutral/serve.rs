@@ -19,6 +19,7 @@ use cortexkit_role_compaction::view::{
 use cortexkit_role_compaction::wire::{params, Refusal};
 use serde_json::Value;
 
+use super::counts::Counting;
 use super::read::read;
 use super::store::Stored;
 use super::views::{Fit, WindowBase};
@@ -35,9 +36,9 @@ pub struct Served {
 
 /// Answer `method` with `params` for a session. `entries` are the session's numbered
 /// entries on the active path: its whole transcript when `window` is `None`, else the
-/// window after `window`'s cut. `Ok(None)` when the window can't answer (a read of
-/// entries before it, a view naming one), and nothing changed: answer again from the
-/// whole transcript.
+/// window after `window`'s cut. `counting` counts the entries a page carries
+/// ([`read`]). `Ok(None)` when the window can't answer (a read of entries before it, a
+/// view naming one), and nothing changed: answer again from the whole transcript.
 pub fn serve(
     method: &str,
     request: Value,
@@ -45,6 +46,7 @@ pub fn serve(
     window: Option<&WindowBase>,
     rules: &ProviderRules,
     stored: &mut Stored,
+    counting: Option<&Counting<'_>>,
 ) -> Result<Option<Served>, Refusal> {
     let answer = |value: Value, changed| {
         Ok(Some(Served {
@@ -70,7 +72,7 @@ pub fn serve(
                     return Ok(None);
                 }
             }
-            let page = read(entries, stored.views.applied_name(), &request);
+            let page = read(entries, stored.views.applied_name(), &request, counting);
             answer(serde_json::to_value(page).map_err(internal)?, false)
         }
         ops::SESSION_APPLY_VIEW => {
@@ -206,9 +208,11 @@ pub fn before_window(
 /// Whether an `after` read of `request` over `entries`, the session's entries from the
 /// read's first on, in order, as far as they were read, fills its page before their
 /// last: the read then stops inside them, so no entry after them changes its answer.
-/// When it doesn't, the page may take more, and more must be read.
+/// When it doesn't, the page may take more, and more must be read. Sizes are judged
+/// without token counts: counts only make each entry larger, so a page that stops
+/// inside `entries` without them stops inside them with them too.
 pub fn page_ends_within(request: &ReadRequest, entries: &[Entry]) -> bool {
-    read(entries, None, request).entries.len() < entries.len()
+    read(entries, None, request, None).entries.len() < entries.len()
 }
 
 /// Whether a read selecting `select` is answered by the window `entries` after `base`'s

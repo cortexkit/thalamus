@@ -98,12 +98,14 @@ pub struct SurfaceCounts {
 
 impl SurfaceCounts {
     /// Count `system` and `tools`, the tool definitions' JSON, with the tokenizer
-    /// family of `model`. `None` when that family isn't built into this binary.
+    /// family of `model`, the family every count a notice carries uses
+    /// ([`super::counts::TokenFamily`]). `None` when that family isn't built into this
+    /// binary.
     pub fn count(model: &ModelRef, system: &str, tools: &str) -> Option<Self> {
-        let family = cortexkit_tokens::family_for_model(&model.model).family;
+        let family = super::counts::TokenFamily::for_model(model);
         Some(Self {
-            system: cortexkit_tokens::count(family, system)?,
-            tools: cortexkit_tokens::count(family, tools)?,
+            system: family.count(system)?,
+            tools: family.count(tools)?,
         })
     }
 }
@@ -199,6 +201,8 @@ pub struct Compaction {
     set_up: Mutex<HashSet<String>>,
     /// The entries mapped from each session's window, kept for its next request.
     mapped: mapped::MappedWindows,
+    /// The token counts pages and notices carry, kept so each entry is counted once.
+    counts: super::counts::Cache,
     /// Set by tests that compare requests built from kept entries with requests built
     /// afresh, on the runner that builds them afresh: the view library's plan is then
     /// also run again rather than taken from the estimate.
@@ -215,6 +219,7 @@ impl Compaction {
             declined: Mutex::new(HashSet::new()),
             set_up: Mutex::new(HashSet::new()),
             mapped: mapped::MappedWindows::default(),
+            counts: super::counts::Cache::default(),
             #[cfg(test)]
             fresh: std::sync::atomic::AtomicBool::new(false),
         }
@@ -716,7 +721,12 @@ impl Compaction {
                 }
                 let applied = stored.views.applied_name();
                 let conditions = facts.notice_conditions(entries, stored.views.moved.as_ref());
-                let Some(notice) = stored.outbox.next(entries, applied, conditions) else {
+                let counting = self.counts.counting(&facts.model);
+                let Some(notice) =
+                    stored
+                        .outbox
+                        .next(entries, applied, conditions, Some(&counting))
+                else {
                     return Ok(());
                 };
                 self.save(session_ref, &mut stored)?;
@@ -1148,6 +1158,7 @@ impl Compaction {
             window,
             &facts.rules(),
             &mut stored,
+            Some(&self.counts.counting(&facts.model)),
         )?
         else {
             return Ok(None);

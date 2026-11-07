@@ -1,9 +1,11 @@
 use cortexkit_role_compaction::part::PartBody;
 use cortexkit_role_compaction::read::{Detail, Entry, ReadRequest, Select};
+use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_compaction::view::AppliedView;
 use serde_json::json;
 
 use super::read;
+use crate::neutral::counts::{carries_counts, Cache};
 use crate::neutral::{number, opencode2, Known};
 
 fn entries() -> Vec<Entry> {
@@ -48,6 +50,7 @@ fn a_page_after_an_ordinal_stops_within_its_budget_and_says_where_to_continue() 
             Detail::Full,
             Some(one * 2),
         ),
+        None,
     );
     let ordinals: Vec<u64> = page.entries.iter().map(|entry| entry.ordinal).collect();
     assert_eq!(ordinals, [2, 3], "the third would go past the budget");
@@ -66,6 +69,7 @@ fn a_page_after_an_ordinal_stops_within_its_budget_and_says_where_to_continue() 
             Detail::Full,
             Some(1),
         ),
+        None,
     );
     assert_eq!(
         tiny.entries.len(),
@@ -83,6 +87,7 @@ fn a_page_after_an_ordinal_stops_within_its_budget_and_says_where_to_continue() 
             Detail::Full,
             None,
         ),
+        None,
     );
     assert_eq!((end.entries.len(), end.next_after), (2, None));
 }
@@ -100,6 +105,7 @@ fn compact_parts_leave_out_tool_output_and_reasoning_and_keep_their_checksums() 
             Detail::Compact,
             None,
         ),
+        None,
     );
     assert_eq!(page.entries.len(), 1);
     let compact = &page.entries[0];
@@ -129,6 +135,7 @@ fn a_read_by_tags_finds_the_messages_holding_them_and_the_head_names_the_view() 
             Detail::Full,
             None,
         ),
+        None,
     );
     let mids: Vec<&str> = page
         .entries
@@ -137,4 +144,45 @@ fn a_read_by_tags_finds_the_messages_holding_them_and_the_head_names_the_view() 
         .collect();
     assert_eq!(mids, ["u1", "a2"], "in transcript order");
     assert_eq!(page.head.applied_view, Some(applied));
+}
+
+/// A reader drops counts that come without their family, so a page carrying any names
+/// it, in full and in compact form; a page carrying none names none.
+#[test]
+fn a_page_carrying_counts_names_their_family() {
+    let entries = entries();
+    let cache = Cache::default();
+    let counting = cache.counting(&ModelRef::new("anthropic", "claude-opus-5-5"));
+    let all = |detail| {
+        request(
+            Select::After {
+                after_ordinal: None,
+                limit: None,
+            },
+            detail,
+            None,
+        )
+    };
+    for detail in [Detail::Full, Detail::Compact] {
+        let page = read(&entries, None, &all(detail), Some(&counting));
+        assert!(page.entries.iter().all(carries_counts), "{page:?}");
+        let sent = serde_json::to_value(&page).unwrap();
+        assert_eq!(sent["token_family"], "claude-v5/1", "{sent}");
+        assert_eq!(sent["token_family_exact"], true, "{sent}");
+    }
+    let uncounted = read(&entries, None, &all(Detail::Full), None);
+    assert_eq!(uncounted.token_family, None);
+    let empty = read(
+        &entries,
+        None,
+        &request(
+            Select::Mids {
+                mids: vec!["gone".into()],
+            },
+            Detail::Full,
+            None,
+        ),
+        Some(&counting),
+    );
+    assert_eq!((empty.token_family, empty.token_family_exact), (None, None));
 }

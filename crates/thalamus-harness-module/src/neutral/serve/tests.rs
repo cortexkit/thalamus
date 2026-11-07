@@ -50,6 +50,7 @@ fn an_accepted_view_waits_for_the_next_step_and_a_refused_one_changes_nothing() 
             None,
             &rules,
             stored,
+            None,
         )
         .unwrap()
         .expect("the whole transcript answers")
@@ -100,6 +101,7 @@ fn the_applied_view_and_entries_are_read_back() {
         None,
         &rules,
         &mut stored,
+        None,
     )
     .unwrap()
     .unwrap();
@@ -112,6 +114,7 @@ fn the_applied_view_and_entries_are_read_back() {
         None,
         &rules,
         &mut stored,
+        None,
     )
     .unwrap()
     .unwrap();
@@ -142,6 +145,7 @@ fn a_window_answers_only_what_lies_inside_it() {
             Some(&base),
             &rules,
             stored,
+            None,
         )
         .unwrap()
     };
@@ -162,6 +166,7 @@ fn a_window_answers_only_what_lies_inside_it() {
         Some(&base),
         &rules,
         &mut stored,
+        None,
     )
     .unwrap();
     assert!(outside.is_none(), "a view naming u1, before the window");
@@ -179,6 +184,7 @@ fn bad_requests_and_unknown_methods_are_refused_by_name() {
         None,
         &rules,
         &mut stored,
+        None,
     )
     .unwrap_err();
     assert_eq!(bad.code, codes::INVALID_PARAMS);
@@ -189,6 +195,7 @@ fn bad_requests_and_unknown_methods_are_refused_by_name() {
         None,
         &rules,
         &mut stored,
+        None,
     )
     .unwrap_err();
     assert_eq!(unknown.code, codes::UNKNOWN_METHOD);

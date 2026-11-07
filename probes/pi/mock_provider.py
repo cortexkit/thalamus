@@ -98,6 +98,13 @@ class Mock(BaseHTTPRequestHandler):
             return self._error(400, "PROBE_FAILURE")
         delta: dict[str, object] = {"role": "assistant", "content": "PROBE_DONE"}
         finish = "stop"
+        usage = {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}
+        if "THINK_USAGE" in newest_user and not has_tool_result:
+            # A reply that thinks before it answers, its thinking billed only inside the
+            # output count, as Anthropic reports it: no separate reasoning figure.
+            delta = {"role": "assistant", "reasoning_content": "Weigh the request before answering it.",
+                     "content": "Thought it through."}
+            usage = {"prompt_tokens": 11, "completion_tokens": 400, "total_tokens": 411}
         if "HEAD_FIXTURE" in newest_user:
             delta = {"role": "assistant", "reasoning_content": "Fixture reasoning.",
                      "content": "Fixture assistant text."}
@@ -162,7 +169,7 @@ class Mock(BaseHTTPRequestHandler):
                  "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
         end = {"id": "chatcmpl-probe", "object": "chat.completion.chunk", "created": 1, "model": "probe",
                "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-               "usage": {"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13}}
+               "usage": usage}
         payload = "data: " + json.dumps(chunk) + "\n\ndata: " + json.dumps(end) + "\n\ndata: [DONE]\n\n"
         try:
             self.wfile.write(payload.encode())

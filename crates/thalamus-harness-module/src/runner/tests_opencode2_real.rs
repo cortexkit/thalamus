@@ -944,6 +944,110 @@ async fn real_opencode2_session_renders_its_compaction_view() {
     rig.running.shutdown().await;
 }
 
+/// A step that thinks before it answers, its thinking billed only inside its output
+/// tokens as Anthropic reports it (`THINK_USAGE`), so OpenCode 2 stores `reasoning: 0`.
+/// The provider's page carries the step's reasoning estimate, the output less its counted
+/// reply, under the family the page names: the provider weighs the kept thinking by what
+/// it costs, not by its short visible text. Every notice carrying a count names the
+/// family too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_pages_carry_a_steps_reasoning_estimate() {
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-reasoning-counts", Some(mc.clone())).await;
+    let binding = rig.binding("ses_reasoning_counts");
+    let mut managed = plan(&["prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "THINK_USAGE, then answer.", "send_id": "thinks-1",
+                "model": model(), "plan": managed}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let body = json!({"method": "session.entries",
+        "params": {"select": {"by": "after"}, "detail": "full"}})
+    .to_string();
+    let page: Value = serde_json::from_str(
+        &rig.runner
+            .dispatch(&provider, body.as_bytes())
+            .await
+            .unwrap_or_else(|refusal| panic!("session.entries refused: {refusal:?}")),
+    )
+    .unwrap();
+    // The stand-in model's name is no line the counting rules know: o200k stands in.
+    assert_eq!(page["token_family"], "o200k/1", "{page}");
+    assert_eq!(page["token_family_exact"], false, "{page}");
+    let step = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry.to_string().contains("Thought it through."))
+        .unwrap_or_else(|| panic!("no reply: {page}"));
+    let parts = step["parts"].as_array().unwrap();
+    assert!(
+        parts.iter().any(|part| part["kind"] == "reasoning"
+            && part["text"] == "Weigh the request before answering it."
+            && part.get("tokens").is_none()),
+        "the step kept its thinking, which has no count of its own: {step}"
+    );
+    assert_eq!(step["usage"]["output_tokens"], 400, "{step}");
+    assert!(step["usage"].get("reasoning_tokens").is_none(), "{step}");
+    let text: u64 = parts
+        .iter()
+        .filter(|part| part["kind"] == "text")
+        .map(|part| {
+            part["tokens"]["count"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("an uncounted reply: {step}"))
+        })
+        .sum();
+    assert!(text > 0, "{step}");
+    assert_eq!(
+        step["reasoning_tokens"],
+        json!({"count": 400 - text, "measured": false}),
+        "{step}"
+    );
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while mc.calls_to("compaction.notice").is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no notice: {:?}",
+            mc.calls.lock().unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let notices = mc.calls_to("compaction.notice");
+    let mut counted_notices = 0;
+    for notice in &notices {
+        let params = &notice["params"];
+        let counted = params["conditions"].get("system_tokens").is_some()
+            || params["entries"].to_string().contains("\"tokens\"")
+            || params["entries"].to_string().contains("reasoning_tokens");
+        if counted {
+            counted_notices += 1;
+            assert_eq!(params["token_family"], "o200k/1", "{params}");
+            assert_eq!(params["token_family_exact"], false, "{params}");
+        }
+    }
+    assert!(
+        counted_notices > 0,
+        "no notice carried a count: {notices:?}"
+    );
+    rig.running.shutdown().await;
+}
+
 /// A provider's read naming entries from before its view's window is answered from just
 /// those messages, each read from the server on its own, with the bytes reading the
 /// whole transcript gives: the server serves one message as its listing does, the
