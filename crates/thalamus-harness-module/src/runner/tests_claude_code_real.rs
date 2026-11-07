@@ -576,3 +576,185 @@ async fn real_claude_code_resumes_after_a_module_restart() {
         "the first turn keeps its ids"
     );
 }
+
+/// The binding of `module` calling on the same route as `binding`: a module the plan names
+/// as a sender or a reader, or one it doesn't name.
+fn as_module(binding: &super::Binding, module: &str) -> super::Binding {
+    let mut other = binding.clone();
+    other.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: module.into(),
+    });
+    other
+}
+
+/// A worker plan naming `occipital` as a sender that may start a run, and the modules
+/// besides the owner that read the session: `occipital` (which reads its grant on
+/// `session.head`) and `hippocampus`, which only reads.
+fn head_plan() -> Value {
+    let mut plan = plan();
+    plan["senders"] = json!([{"module": "occipital", "idle_start": true}]);
+    plan["readers"] = json!(["occipital", "hippocampus"]);
+    plan
+}
+
+/// A head starts as core starts every runner head. `harness.host_start` applies the plan
+/// and registers the session idle: no turn runs and no Claude Code starts. The first
+/// `session.adopt` with that plan makes its caller the owner. The head's first message
+/// comes from a sender the plan names, as an ordered delivery list: the idle head takes
+/// it as `idle_start`, which starts Claude Code and runs the turn, and a reader the plan
+/// names reads the message back as delivered so; a module the plan doesn't name reads
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_head_starts_idle_and_takes_its_first_message_from_a_plan_sender() {
+    let rig = Rig::start("real-claude-code-head").await;
+    let binding = rig.binding("cctest-head");
+    let plan = head_plan();
+    let started = rig
+        .call(
+            &binding,
+            super::HOST_START_EXTENSION,
+            json!({"send_id": "start-1", "plan": plan, "model": model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    let id = crate::claude_code::host::session_uuid("cctest-head");
+    let folder = rig.root.join("claude-code/sessions").join(id.to_string());
+    assert!(folder.is_dir(), "the head's folder is prepared");
+    let project = std::fs::canonicalize(rig.root.join("project-cctest-head")).unwrap();
+    let file = crate::claude_code::process::session_file(&folder, &project, id);
+
+    let adopted = rig
+        .call(
+            &binding,
+            "session.adopt",
+            json!({"send_id": "adopt-1", "plan": plan}),
+        )
+        .await;
+    assert_eq!(adopted["owner_bound"], true, "{adopted}");
+    assert_eq!(
+        adopted["applied_plan_digest"], started["applied_plan_digest"],
+        "{adopted}"
+    );
+    // No turn ran: the model was asked nothing, Claude Code wrote no session file, and
+    // the head holds no message.
+    let head = rig.call(&binding, "session.head", json!({})).await;
+    assert!(head.get("last_ordinal").is_none(), "{head}");
+    assert!(rig.requests().is_empty(), "{:?}", rig.requests());
+    assert!(!file.exists(), "Claude Code ran before the first send");
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
+    assert!(entries(&read).is_empty(), "{read}");
+
+    // The sender sees its grant, then sends the head's first message.
+    let phone = as_module(&binding, "occipital");
+    let grant = rig.call(&phone, "session.head", json!({})).await;
+    assert_eq!(
+        grant["sender"],
+        json!({"modes": ["steer", "idle_start"], "interrupt": false}),
+        "{grant}"
+    );
+    let send = json!({"prompt": "[[script:plain]] first words from the phone",
+        "send_id": "phone-1", "delivery": ["steer", "idle_start"]});
+    let run = rig.start_run(&phone, send).await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(file.exists(), "the first send started Claude Code");
+    let sent = rig
+        .call(&phone, "session.send_status", json!({"send_id": "phone-1"}))
+        .await;
+    assert_eq!(sent["delivered"]["as"], "turn", "{sent}");
+    assert_eq!(sent["run_id"], run, "{sent}");
+
+    // The reader the plan names reads the message, delivered as the run's start.
+    let reader = as_module(&binding, "hippocampus");
+    let read = entries(
+        &rig.call(
+            &reader,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await,
+    );
+    let message = read
+        .iter()
+        .find(|entry| {
+            entry["message"]["role"] == "user"
+                && entry["message"]
+                    .to_string()
+                    .contains("first words from the phone")
+        })
+        .unwrap_or_else(|| panic!("no entry holds the sender's message: {read:?}"));
+    assert_eq!(message["delivered_as"]["mode"], "idle_start", "{message}");
+    let answer = read.last().unwrap();
+    assert_eq!(answer["message"]["role"], "assistant", "{answer}");
+    let history = rig
+        .call(&reader, "session.history", json!({"limit": 50}))
+        .await;
+    assert_eq!(entries(&history).len(), read.len());
+    // A module the plan doesn't name reads nothing.
+    let stranger = as_module(&binding, "aft");
+    let body = json!({"method": "session.read", "params": {"from_ordinal": 1}}).to_string();
+    let refused = rig
+        .runner
+        .dispatch(&stranger, body.as_bytes())
+        .await
+        .expect_err("an unnamed module reads");
+    assert_eq!(refused.code, "scope_owner_mismatch");
+}
+
+/// A head is started and adopted on one plan only: once host start applied a plan,
+/// another plan is refused `plan_drift`, by host start and by adoption alike, and binds
+/// nothing; the head then adopts its own plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_head_refuses_another_plan_as_plan_drift() {
+    let rig = Rig::start("real-claude-code-head-drift").await;
+    let binding = rig.binding("cctest-drift");
+    let plan = head_plan();
+    let mut other = head_plan();
+    other["readers"] = json!(["hippocampus"]);
+    rig.call(
+        &binding,
+        super::HOST_START_EXTENSION,
+        json!({"send_id": "start-1", "plan": plan, "model": model()}),
+    )
+    .await;
+    let refuse = |method: &str, params: Value| {
+        let body = json!({"method": method, "params": params}).to_string();
+        let runner = rig.runner.clone();
+        let binding = binding.clone();
+        async move {
+            runner
+                .dispatch(&binding, body.as_bytes())
+                .await
+                .expect_err("another plan is taken")
+        }
+    };
+    let restarted = refuse(
+        super::HOST_START_EXTENSION,
+        json!({"send_id": "start-2", "plan": other, "model": model()}),
+    )
+    .await;
+    assert_eq!(restarted.code, "plan_drift", "{restarted:?}");
+    let drift = refuse(
+        "session.adopt",
+        json!({"send_id": "adopt-1", "plan": other}),
+    )
+    .await;
+    assert_eq!(drift.code, "plan_drift", "{drift:?}");
+    let adopted = rig
+        .call(
+            &binding,
+            "session.adopt",
+            json!({"send_id": "adopt-2", "plan": plan}),
+        )
+        .await;
+    assert_eq!(adopted["owner_bound"], true, "{adopted}");
+    assert!(rig.requests().is_empty(), "no turn ran");
+}

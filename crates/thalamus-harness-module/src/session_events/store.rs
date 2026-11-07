@@ -31,12 +31,17 @@ impl Bodies {
     pub(super) fn prune(&self, now: u64) -> Result<(), Error> {
         self.0.with_conn(|conn| {
             conn.execute("DELETE FROM harness_event_body WHERE retained_at < ?1", [now.saturating_sub(MAX_AGE_MS)])?;
-            conn.execute("DELETE FROM harness_event_body WHERE event_key IN (SELECT event_key FROM harness_event_body ORDER BY retained_at DESC,rowid DESC LIMIT -1 OFFSET ?1)", [MAX_BODIES])?;
+            // The count bound removes only published bodies: an unpublished body is the
+            // publisher's copy of record (`Publisher::enqueue`), so a burst during a bus
+            // outage waits here until it goes out, or until it is too old to matter.
+            conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND event_key IN (SELECT event_key FROM harness_event_body ORDER BY retained_at DESC,rowid DESC LIMIT -1 OFFSET ?1)", [MAX_BODIES])?;
             Ok(())
         })?;
         Ok(())
     }
-    pub(super) fn save(&self, notice: &Notice, now: u64) -> Result<Notice, Error> {
+    /// Store `notice`'s body unless one with its key is stored already, and nothing else:
+    /// no pruning, so queueing a notice costs one insert.
+    pub(super) fn insert(&self, notice: &Notice, now: u64) -> Result<(), Error> {
         let scope = notice
             .scope
             .as_ref()
@@ -46,10 +51,26 @@ impl Bodies {
             conn.execute("INSERT OR IGNORE INTO harness_event_body(event_key,event_name,body,digest,session_ref,agent,scope,retained_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)", params![notice.event_key, notice.event_name, notice.body, notice.digest, notice.session_ref, notice.agent, scope, now])?;
             Ok(())
         })?;
+        Ok(())
+    }
+    pub(super) fn save(&self, notice: &Notice, now: u64) -> Result<Notice, Error> {
+        self.insert(notice, now)?;
         self.prune(now)?;
         self.load(&notice.event_key)?
             .map(|(notice, _)| notice)
             .ok_or_else(|| "body_not_retained".into())
+    }
+    /// Remove an unpublished body that will never be published (a step hint older than
+    /// one already sent), so a later read of the unpublished bodies doesn't queue it again.
+    pub(super) fn forget(&self, key: &str) -> Result<(), Error> {
+        self.0.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM harness_event_body WHERE event_key=?1 AND published_at IS NULL",
+                [key],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
     }
     fn load(&self, key: &str) -> Result<Option<(Notice, Option<u64>)>, Error> {
         let row = self.0.with_conn(|conn| conn.query_row("SELECT event_name,body,digest,session_ref,agent,scope,published_at FROM harness_event_body WHERE event_key=?1", [key], |r| Ok((
@@ -74,9 +95,9 @@ impl Bodies {
         .transpose()
     }
     /// The oldest retained bodies with no recorded publish, at most `limit`, oldest first.
-    /// A body is saved before its publish, so one whose module stopped between the two
-    /// (an event raised while the module shuts down its hosts, say) is found here, as is
-    /// one the bus took but whose publish mark failed.
+    /// A body is stored when its notice is queued, so one whose module stopped before
+    /// publishing it is found here, as is one the memory queue had no room for and one
+    /// the bus took but whose publish mark failed.
     pub(super) fn unpublished(&self, limit: usize) -> Result<Vec<Notice>, Error> {
         let keys = self.0.with_conn(|conn| {
             let mut statement = conn.prepare("SELECT event_key FROM harness_event_body WHERE published_at IS NULL ORDER BY retained_at, rowid LIMIT ?1")?;

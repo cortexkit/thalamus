@@ -228,16 +228,13 @@ async fn republish_preserves_key_body_and_digest_header() {
     assert!(reply["published_at"].as_u64().is_some());
 }
 
+/// A bus that hangs never holds up the turn that raises an event, and an outage longer
+/// than the memory queue loses none of the events raised during it: they go out in
+/// order once the bus is back.
 #[tokio::test]
-async fn outage_drops_oldest_and_never_blocks_adapter_observation() {
+async fn an_outage_keeps_every_event_and_never_blocks_adapter_observation() {
     let (_root, store, _) = fixture();
-    let publisher = Arc::new(Publisher {
-        bodies: Bodies::open(store).unwrap(),
-        buffer: Mutex::new(Buffer::default()),
-        notify: tokio::sync::Notify::new(),
-        capacity: 2,
-        failure_reporter: Arc::new(TracingFailureReporter),
-    });
+    let publisher = Arc::new(small_publisher(store, 2));
     struct Hung(Arc<tokio::sync::Notify>);
     #[async_trait]
     impl Bus for Hung {
@@ -285,8 +282,9 @@ async fn outage_drops_oldest_and_never_blocks_adapter_observation() {
         started.elapsed() < Duration::from_millis(200),
         "a publish failure blocked the turn's adapter observation"
     );
+    // Two wait in memory, the other two in the store.
     assert_eq!(publisher.snapshot()["queued"], 2);
-    assert_eq!(publisher.snapshot()["dropped_oldest"], 2);
+    assert_eq!(publisher.snapshot()["dropped_oldest"], 0);
     worker.abort();
     let bus = FakeBus::default();
     bus.fail.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -294,12 +292,103 @@ async fn outage_drops_oldest_and_never_blocks_adapter_observation() {
     assert_eq!(publisher.snapshot()["reason"], "bus_outage");
     assert_eq!(publisher.snapshot()["queued"], 2);
     bus.fail.store(false, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..6 {
+        publisher.flush_one(&bus).await;
+    }
+    assert_eq!(published_sequences(&bus), [1, 2, 3, 4]);
+}
+
+/// The `idle` notice with event sequence `sequence`, so each one has its own key.
+fn idle(sequence: u64) -> Notice {
+    let binding = SessionBinding::new(
+        crate::MODULE_ID,
+        HarnessIdentity::Pi,
+        "native-session",
+        None,
+    )
+    .unwrap();
+    let event = AdapterEvent {
+        session: SessionId("module-session".into()),
+        sequence,
+        quality: Quality::Strong,
+        source: FactSource::Protocol,
+        kind: AdapterEventKind::Idle,
+    };
+    Notice::new(
+        &contract::from_adapter_event(&binding, &event, &Observation::default()).unwrap(),
+        None,
+        None,
+    )
+}
+
+/// A publisher over `store` whose memory queue holds only `capacity` notices.
+fn small_publisher(store: Arc<cortexkit_store::SqliteStore>, capacity: usize) -> Publisher {
+    Publisher {
+        bodies: Bodies::open(store).unwrap(),
+        buffer: Mutex::new(Buffer::default()),
+        notify: tokio::sync::Notify::new(),
+        capacity,
+        failure_reporter: Arc::new(TracingFailureReporter),
+    }
+}
+
+/// The event sequences `bus` received, in the order it received them.
+fn published_sequences(bus: &FakeBus) -> Vec<u64> {
+    bus.records
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, headers, _)| {
+            headers["Nats-Msg-Id"]
+                .rsplit(':')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// A burst longer than the memory queue loses nothing: every notice reaches the bus once
+/// the ones ahead of it have, in the order they were queued, including notices queued
+/// while the overflow is still being worked off.
+#[tokio::test]
+async fn a_burst_past_the_memory_queue_publishes_every_event_in_order() {
+    let (_root, store, _) = fixture();
+    let publisher = small_publisher(store, 2);
+    let bus = FakeBus::default();
+    for sequence in 1..=5 {
+        publisher.enqueue(idle(sequence));
+    }
     publisher.flush_one(&bus).await;
-    publisher.flush_one(&bus).await;
-    let records = bus.records.lock().unwrap();
-    assert_eq!(records.len(), 2);
-    assert!(records[0].1["Nats-Msg-Id"].ends_with(":idle:3"));
-    assert!(records[1].1["Nats-Msg-Id"].ends_with(":idle:4"));
+    publisher.enqueue(idle(6));
+    for _ in 0..10 {
+        publisher.flush_one(&bus).await;
+    }
+    publisher.enqueue(idle(7));
+    for _ in 0..10 {
+        publisher.flush_one(&bus).await;
+    }
+    assert_eq!(published_sequences(&bus), [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(publisher.snapshot()["dropped_oldest"], 0);
+    assert_eq!(publisher.snapshot()["queued"], 0);
+}
+
+/// A notice queued but not yet published when the module stops goes out after the next
+/// start, in queue order: the queue in memory is not its only copy.
+#[tokio::test]
+async fn a_queued_event_survives_a_stop_before_its_publish() {
+    let (_root, store, publisher) = fixture();
+    for sequence in 1..=3 {
+        publisher.enqueue(idle(sequence));
+    }
+    drop(publisher);
+    let restarted = Publisher::open(store, &Health::default()).unwrap();
+    let bus = FakeBus::default();
+    for _ in 0..5 {
+        restarted.flush_one(&bus).await;
+    }
+    assert_eq!(published_sequences(&bus), [1, 2, 3]);
 }
 
 #[test]
@@ -519,16 +608,30 @@ fn event_namespace_does_not_raise_old_ledger_floor_and_retention_is_bounded() {
         )
         .is_err());
     store.with_conn(|conn| {
-        conn.execute_batch("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<=10000) INSERT INTO harness_event_body(event_key,event_name,body,digest,session_ref,retained_at) SELECT CAST(x AS TEXT),'idle','{}','digest','ref',x FROM n")?;
+        conn.execute_batch("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<=10000) INSERT INTO harness_event_body(event_key,event_name,body,digest,session_ref,retained_at,published_at) SELECT CAST(x AS TEXT),'idle','{}','digest','ref',x+1,x+1 FROM n")?;
+        // Older than every published body, but never published: the count bound keeps it.
+        conn.execute_batch("INSERT INTO harness_event_body(event_key,event_name,body,digest,session_ref,retained_at) VALUES ('waiting','idle','{}','digest','ref',1)")?;
         Ok(())
     }).unwrap();
     publisher.bodies.prune(20_000).unwrap();
-    let count: usize = store
+    let waiting: Vec<String> = store
+        .with_conn(|conn| {
+            let mut query = conn
+                .prepare("SELECT event_key FROM harness_event_body WHERE published_at IS NULL")?;
+            let keys = query
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(keys)
+        })
+        .unwrap();
+    assert_eq!(waiting, ["waiting"]);
+    let total: usize = store
         .with_conn(|conn| {
             conn.query_row("SELECT COUNT(*) FROM harness_event_body", [], |r| r.get(0))
         })
         .unwrap();
-    assert_eq!(count, store::MAX_BODIES);
+    // The newest bodies up to the bound, and the unpublished one beyond it.
+    assert_eq!(total, store::MAX_BODIES + 1);
     drop(old);
     drop(publisher);
     drop(store);

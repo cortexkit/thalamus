@@ -119,6 +119,20 @@ impl Vault {
         ))
     }
 
+    /// The sessions the gateway keeps an account for, for a test.
+    #[cfg(test)]
+    pub(super) fn kept_sessions(&self) -> Vec<String> {
+        let mut kept: Vec<String> = self
+            .own
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        kept.sort();
+        kept
+    }
+
     /// The subscriptions the vault lists for the module, in credential id order.
     async fn roster(&self) -> Result<Vec<Account>, Refusal> {
         if let Some((read, accounts)) = &*self.roster.lock().unwrap_or_else(|p| p.into_inner()) {
@@ -296,7 +310,9 @@ pub(super) async fn choose(
                 let wait = Duration::from_millis(retry_after_ms).max(HOLD_RECHECK_MIN);
                 tokio::time::sleep(wait.min(left)).await;
             }
-            Admission::NoRouter | Admission::NoRun => return own(vault, session_ref).await,
+            Admission::NoRouter | Admission::NoRun => {
+                return own(sessions, vault, session_ref).await
+            }
             Admission::Refused(code) => return Err(refused(&code)),
             Admission::Unavailable(why) => {
                 return Err(unanswered(&format!(
@@ -308,15 +324,19 @@ pub(super) async fn choose(
 }
 
 /// The account the session used last when routing had no say, or the first subscription
-/// the vault lists. Routing never chose it, so it is never reported to routing.
-async fn own(vault: &Vault, session_ref: &str) -> Result<Chosen, Refusal> {
+/// the vault lists. Routing never chose it, so it is never reported to routing. The
+/// account kept for a session the module no longer hosts is dropped here.
+async fn own(
+    sessions: &dyn GatewaySessions,
+    vault: &Vault,
+    session_ref: &str,
+) -> Result<Chosen, Refusal> {
     let roster = vault.roster().await?;
-    let kept = vault
-        .own
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(session_ref)
-        .cloned();
+    let kept = {
+        let mut own = vault.own.lock().unwrap_or_else(|p| p.into_inner());
+        own.retain(|kept, _| kept == session_ref || sessions.hosts(kept));
+        own.get(session_ref).cloned()
+    };
     let account = kept
         .and_then(|id| roster.iter().find(|account| account.credential_id == id))
         .or_else(|| roster.first())

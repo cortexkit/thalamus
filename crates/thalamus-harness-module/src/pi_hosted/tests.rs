@@ -689,6 +689,14 @@ exec /bin/cat > /dev/null
                 .trim(),
             "each start has its own launch token"
         );
+        // The stand-in writes its token while the supervisor is still starting it, before
+        // the supervisor registers the token, and a refusal of a token it doesn't know yet
+        // is ignored. A real Pi attaches only once its extension has loaded, long after.
+        let session_file = layout.session_file.to_str().unwrap();
+        until("the Pi's launch to be registered", || {
+            host.check_launch(token, session_file).is_ok()
+        })
+        .await;
         let refused = std::time::Instant::now();
         host.refuse_launch(token, "fetch_unavailable");
         until("the refused Pi to stop", || !alive(third)).await;

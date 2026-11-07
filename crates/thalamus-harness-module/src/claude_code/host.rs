@@ -90,15 +90,61 @@ pub fn delivery_uuid(id: &DeliveryId) -> String {
         .to_string()
 }
 
+/// The Claude Code session id of a session the runner names `native`: Claude Code names
+/// its sessions by UUID, so a native id that is one is kept as it is (it is also what a
+/// relaunch names, the id this host answered at the first launch), and any other, such
+/// as a head's id its owner chose for `harness.host_start`, names the UUID derived from
+/// it, so a retried start finds the same session folder.
+pub fn session_uuid(native: &str) -> uuid::Uuid {
+    native.parse().unwrap_or_else(|_| {
+        let digest = Sha256::digest(format!("claude-code session {native}").as_bytes());
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        uuid::Builder::from_random_bytes(bytes).into_uuid()
+    })
+}
+
 /// One prompt handed to a session's process, as far as its stdout told.
 struct Prompt {
-    text: String,
     progress: Progress,
     /// The process the prompt was written to, by start count.
     generation: u64,
     /// How the turn that took the prompt ended, and that turn's number.
     ending: Option<(u64, TurnEnding)>,
+    /// When it got its ending: an ended prompt is kept a while for the runner to ask
+    /// about, then forgotten ([`ENDED_PROMPT_KEPT`]).
+    ended_at: Option<Instant>,
 }
+
+impl Prompt {
+    fn queued(generation: u64) -> Self {
+        Self {
+            progress: Progress::Queued,
+            generation,
+            ending: None,
+            ended_at: None,
+        }
+    }
+
+    fn end(&mut self, turn: u64, ending: TurnEnding) {
+        self.ending = Some((turn, ending));
+        self.ended_at = Some(Instant::now());
+    }
+}
+
+/// How long a prompt that ended is remembered. The runner asks how a run's prompts ended
+/// while it observes the run, and ends a run whose host goes quiet within five minutes
+/// at the latest (its idle backstop), so a prompt that ended longer ago than this is no
+/// longer asked about.
+const ENDED_PROMPT_KEPT: Duration = Duration::from_secs(15 * 60);
+
+/// How long a write to a process's input may take, waiting for an earlier write included.
+/// Claude Code reads its input as it arrives, also while a turn runs, so a pipe that stays
+/// full this long belongs to a process that stopped reading.
+const WRITE_GRACE: Duration = Duration::from_secs(30);
+
+/// How long the end of a process's stderr is waited for once it exited.
+const STDERR_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct State {
@@ -117,11 +163,59 @@ struct State {
     stuck: bool,
 }
 
-/// The running process's input and the authority to signal it.
+/// The running process: its input, and the authority to signal it. The input has a lock
+/// of its own, so a write blocked on a process that stopped reading never holds up the
+/// signals that stop it.
 struct Live {
-    stdin: tokio::process::ChildStdin,
+    /// `None` once closed: by a stop, or after a write that didn't finish.
+    stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
     group: thalamus_harness::process_identity::OwnedProcessGroup,
     exited: tokio::sync::watch::Receiver<bool>,
+    /// The process's start count.
+    generation: u64,
+}
+
+impl Live {
+    fn running(&self) -> bool {
+        !*self.exited.borrow()
+    }
+}
+
+/// What this host handed the runner of a session's history, as the journal named it:
+/// each entry's id fingerprint, and the newest id. A pass whose journal still begins
+/// with these, while the runner's newest entry is still the last of them, takes in only
+/// what follows, without reading the runner's whole entry index.
+struct Handed {
+    prints: Vec<u64>,
+    newest: Option<String>,
+}
+
+fn fingerprint(mid: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    mid.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Handed {
+    fn of(entries: &[super::journal::EntryRef]) -> Self {
+        Self {
+            prints: entries
+                .iter()
+                .map(|entry| fingerprint(&entry.mid))
+                .collect(),
+            newest: entries.last().map(|entry| entry.mid.clone()),
+        }
+    }
+
+    /// Whether the journal's `entries` begin with what was handed.
+    fn begins(&self, entries: &[super::journal::EntryRef]) -> bool {
+        entries.len() >= self.prints.len()
+            && entries
+                .iter()
+                .zip(&self.prints)
+                .all(|(entry, print)| fingerprint(&entry.mid) == *print)
+    }
 }
 
 struct Session {
@@ -134,8 +228,13 @@ struct Session {
     /// The secret the running process was launched with, which its model requests carry.
     launch_secret: Mutex<Option<super::gateway::LaunchSecret>>,
     state: Mutex<State>,
-    process: tokio::sync::Mutex<Option<Live>>,
+    /// The running process, if any. Held only for a moment, never across I/O.
+    process: Mutex<Option<Arc<Live>>>,
+    /// One start of a process at a time.
+    starting: tokio::sync::Mutex<()>,
     journal: tokio::sync::Mutex<Journal>,
+    /// What this host handed the runner, when it knows.
+    handed: Mutex<Option<Handed>>,
     /// One pass over the session file at a time.
     syncing: tokio::sync::Mutex<()>,
     wake: tokio::sync::Notify,
@@ -163,6 +262,62 @@ impl Session {
     /// follower's pace.
     fn retry_later(&self) {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).dirty = true;
+    }
+
+    /// The process that runs now, if one does.
+    fn running(&self) -> Option<Arc<Live>> {
+        self.process
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .filter(|live| live.running())
+    }
+}
+
+impl State {
+    /// Register a prompt written, or about to be written, to the process started
+    /// `generation`-th. A prompt for a process that already exited can never be taken,
+    /// so it ends at once, as the exit ended the prompts that process held. Prompts that
+    /// ended long ago are forgotten here.
+    fn register(&mut self, uuid: String, generation: u64) {
+        self.forget_ended(Instant::now());
+        let mut prompt = Prompt::queued(generation);
+        if generation != self.generation || !self.alive {
+            prompt.end(self.turns, TurnEnding::Interrupted);
+        }
+        self.prompts.insert(uuid, prompt);
+    }
+
+    /// Forget the prompts that ended [`ENDED_PROMPT_KEPT`] or longer before `now`.
+    fn forget_ended(&mut self, now: Instant) {
+        self.prompts.retain(|_, prompt| {
+            prompt
+                .ended_at
+                .is_none_or(|at| now.saturating_duration_since(at) < ENDED_PROMPT_KEPT)
+        });
+    }
+
+    /// The process started `generation`-th exited: the turn it ran ended without its
+    /// answer, and every prompt it was handed and hadn't finished ends with it, the ones
+    /// still waiting their turn included. Claude Code never wrote those, so none is sent
+    /// again; the runner ends their run, and its owner decides what to send next.
+    fn exited(&mut self, generation: u64) {
+        if self.generation != generation {
+            return;
+        }
+        self.alive = false;
+        self.busy = false;
+        self.turns += 1;
+        let turn = self.turns;
+        for prompt in self.prompts.values_mut() {
+            if prompt.generation == generation
+                && matches!(prompt.progress, Progress::Queued | Progress::Started)
+                && prompt.ending.is_none()
+            {
+                prompt.end(turn, TurnEnding::Interrupted);
+            }
+        }
+        self.settle_until = Some(Instant::now() + SETTLE);
     }
 }
 
@@ -243,6 +398,20 @@ impl ClaudeCodeHost {
         self.runner.get().and_then(Weak::upgrade)
     }
 
+    /// `session` is no longer hosted here: the MCP server's record of the plan its calls
+    /// ran on goes, so a later registration of the same Claude Code session starts on a
+    /// lane of its own plan.
+    fn ended(&self, session: &Session) {
+        if let Some(tools) = self
+            .tools
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            tools.lane.ended(&session.id.to_string());
+        }
+    }
+
     fn session(&self, key: &str) -> Option<Arc<Session>> {
         self.sessions
             .lock()
@@ -266,13 +435,13 @@ impl ClaudeCodeHost {
         Ok(())
     }
 
-    /// Start `session`'s process unless one runs. A process that exited is replaced, with
-    /// `--resume` once Claude Code has written the session file; prompts handed to it that
-    /// it never took are handed to the new one.
-    async fn ensure_running(&self, session: &Arc<Session>) -> Result<(), String> {
-        let mut process = session.process.lock().await;
-        if process.as_ref().is_some_and(|live| !*live.exited.borrow()) {
-            return Ok(());
+    /// Start `session`'s process unless one runs, answering the running process's start
+    /// count. A process that exited is replaced, with `--resume` once Claude Code has
+    /// written the session file.
+    async fn ensure_running(&self, session: &Arc<Session>) -> Result<u64, String> {
+        let _start = session.starting.lock().await;
+        if let Some(live) = session.running() {
+            return Ok(live.generation);
         }
         let gateway = self
             .gateway
@@ -286,6 +455,9 @@ impl ClaudeCodeHost {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
             .ok_or("the MCP server isn't running")?;
+        if let Some(problem) = self.config.plugin_problem() {
+            return Err(problem);
+        }
         let host: Arc<dyn Host> = self.me.upgrade().ok_or("the host is shutting down")?;
         self.checked_version().await?;
         // The plan's system text and tools, as the runner froze them for the session.
@@ -306,13 +478,18 @@ impl ClaudeCodeHost {
                 .unwrap_or_default()
                 .to_owned(),
             mcp_config: {
-                // The session's token is admitted before Claude Code can ask for its tools.
+                // The session's token is admitted before Claude Code can ask for its tools,
+                // and its calls run in a lane of the tools this process is started with.
                 let claude_session = session.id.to_string();
+                let plan: String = Sha256::digest(surface["tools"].to_string().as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
                 let token = tools.server.admit(
                     &claude_session,
                     tools
                         .lane
-                        .session(&session.reference, &claude_session, host),
+                        .session(&session.reference, &claude_session, host, &plan),
                 );
                 super::mcp::config_for(&tools.url, &token)
             },
@@ -344,70 +521,51 @@ impl ClaudeCodeHost {
                 return Err(error);
             }
         };
-        let generation = {
-            let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.generation += 1;
-            state.alive = true;
-            state.busy = false;
-            state.generation
-        };
+        let generation = install(session, started, tools.server.clone());
         tracing::info!(target: "claude_code", session = %session.reference, id = %session.id, resume = spec.resume, generation, "started Claude Code");
-        let (exited_tx, exited) = tokio::sync::watch::channel(false);
-        tokio::spawn(read_events(
-            Arc::downgrade(session),
-            started.stdout,
-            generation,
-        ));
-        tokio::spawn(wait_for_exit(
-            Arc::downgrade(session),
-            started.child,
-            generation,
-            exited_tx,
-            tools.server.clone(),
-        ));
-        let mut live = Live {
-            stdin: started.stdin,
-            group: started.group,
-            exited,
-        };
-        // Prompts an earlier process was handed but never took (it exited first) go to
-        // this one; Claude Code wrote nothing for them, so nothing is sent twice.
-        let lost: Vec<(String, String)> = {
-            let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
-            state
-                .prompts
-                .iter_mut()
-                .filter(|(_, prompt)| {
-                    prompt.progress == Progress::Queued && prompt.generation < generation
-                })
-                .map(|(uuid, prompt)| {
-                    prompt.generation = generation;
-                    (uuid.clone(), prompt.text.clone())
-                })
-                .collect()
-        };
-        for (uuid, text) in lost {
-            write_line(&mut live.stdin, &stream::prompt_line(&uuid, &text)).await?;
-        }
-        *process = Some(live);
-        Ok(())
+        Ok(generation)
     }
 
     /// Stop `session`'s process: close its input, which ends a headless Claude Code, then
-    /// signal its group politely and at last by force.
+    /// signal its group politely and at last by force. A write blocked on a process that
+    /// stopped reading holds the input, and gives it back only once the process is gone,
+    /// so then the signals go out at once, without waiting for the writer.
     async fn stop_process(session: &Session) {
-        let Some(live) = session.process.lock().await.take() else {
+        Self::stop_generation(session, None).await;
+    }
+
+    /// [`Self::stop_process`], only while the running process is the one started
+    /// `only`-th, when that is given.
+    async fn stop_generation(session: &Session, only: Option<u64>) {
+        let Some(live) = ({
+            let mut process = session.process.lock().unwrap_or_else(|p| p.into_inner());
+            if only.is_some_and(|generation| {
+                process
+                    .as_ref()
+                    .is_none_or(|live| live.generation != generation)
+            }) {
+                None
+            } else {
+                process.take()
+            }
+        }) else {
             return;
         };
-        let Live {
-            stdin,
-            group,
-            mut exited,
-        } = live;
-        drop(stdin);
-        for signal in [None, Some(libc::SIGTERM), Some(libc::SIGKILL)] {
+        let closed = match live.stdin.try_lock() {
+            Ok(mut stdin) => {
+                stdin.take();
+                true
+            }
+            Err(_) => false,
+        };
+        let mut exited = live.exited.clone();
+        let mut signals = vec![Some(libc::SIGTERM), Some(libc::SIGKILL)];
+        if closed {
+            signals.insert(0, None);
+        }
+        for signal in signals {
             if let Some(signal) = signal {
-                process::signal(&group, signal);
+                process::signal(&live.group, signal);
             }
             let gone = tokio::time::timeout(process::STOP_GRACE, exited.wait_for(|done| *done));
             if gone.await.is_ok() {
@@ -426,8 +584,10 @@ impl ClaudeCodeHost {
             return None;
         }
         let found = sessions.remove(key)?;
+        drop(sessions);
         found.closed.store(true, Ordering::SeqCst);
         found.wake.notify_one();
+        self.ended(&found);
         Some(found)
     }
 
@@ -478,22 +638,48 @@ impl ClaudeCodeHost {
             tracing::warn!(target: "claude_code", session = %session.reference, %error, "a landing couldn't be recorded; the next pass tries again");
             session.retry_later();
         }
-        let stored = match runner.stored_mids(&session.reference) {
-            Ok(stored) => stored,
-            Err(error) => {
-                tracing::warn!(target: "claude_code", session = %session.reference, %error, "the runner's entries couldn't be read");
-                return;
+        // How much of the journal's history the runner holds. While the journal still
+        // begins with what this host handed over and the runner's newest entry is still
+        // the last of that, the runner holds exactly that; otherwise (the first pass
+        // after a module restart, or Claude Code rewrote a message) the runner's whole
+        // entry index is read, which costs time in proportion to the history's length.
+        let handed = session
+            .handed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .filter(|handed| handed.begins(&entries))
+            .filter(|handed| {
+                runner
+                    .newest_stored_mid(&session.reference)
+                    .is_ok_and(|newest| newest == handed.newest)
+            });
+        let (stored, common) = match handed {
+            Some(handed) => (handed.prints.len(), handed.prints.len()),
+            None => {
+                #[cfg(test)]
+                {
+                    *INDEX_READS.lock().unwrap().entry(session.id).or_default() += 1;
+                }
+                let stored = match runner.stored_mids(&session.reference) {
+                    Ok(stored) => stored,
+                    Err(error) => {
+                        tracing::warn!(target: "claude_code", session = %session.reference, %error, "the runner's entries couldn't be read");
+                        return;
+                    }
+                };
+                let common = stored
+                    .iter()
+                    .zip(&entries)
+                    .take_while(|(held, entry)| **held == entry.mid)
+                    .count();
+                (stored.len(), common)
             }
         };
-        let common = stored
-            .iter()
-            .zip(&entries)
-            .take_while(|(held, entry)| **held == entry.mid)
-            .count();
         // Claude Code rewrote a message the runner holds: after an interrupt it merges the
         // stopped prompt with the record of the interruption into one message.
-        let rewritten = common < stored.len() && common < entries.len();
-        let held = if rewritten { common } else { stored.len() };
+        let rewritten = common < stored && common < entries.len();
+        let held = if rewritten { common } else { stored };
         let fresh: Vec<&super::journal::EntryRef> = entries.iter().skip(held).collect();
         let bodies = if fresh.is_empty() {
             HashMap::new()
@@ -506,7 +692,7 @@ impl ClaudeCodeHost {
         };
         drop(journal);
         if rewritten {
-            tracing::info!(target: "claude_code", session = %session.reference, kept = common, held = stored.len(), "Claude Code rewrote the newest messages; keeping the ones before");
+            tracing::info!(target: "claude_code", session = %session.reference, kept = common, held = stored, "Claude Code rewrote the newest messages; keeping the ones before");
             if let Err(error) = runner
                 .keep_surviving_prefix(&session.reference, common)
                 .await
@@ -522,6 +708,11 @@ impl ClaudeCodeHost {
                 session.retry_later();
                 return;
             }
+        }
+        // The runner now holds the journal's entries, unless it held more than the
+        // journal names (then the next pass reads its index again).
+        if held <= entries.len() {
+            *session.handed.lock().unwrap_or_else(|p| p.into_inner()) = Some(Handed::of(&entries));
         }
         self.release(&runner, session);
         runner.host_reported(&session.reference).await;
@@ -638,10 +829,56 @@ impl ClaudeCodeHost {
         }
     }
 
-    async fn write(&self, session: &Arc<Session>, line: &str) -> Result<(), String> {
-        let mut process = session.process.lock().await;
-        let live = process.as_mut().ok_or("Claude Code isn't running")?;
-        write_line(&mut live.stdin, line).await
+    /// Write `line` to `session`'s running process. A write that doesn't finish within
+    /// [`WRITE_GRACE`], waiting for an earlier write included, belongs to a process that
+    /// stopped reading its input: that process is stopped, since a half-written line
+    /// would garble the next one, and its exit ends the turn it ran and every prompt it
+    /// held.
+    async fn write(&self, session: &Arc<Session>, line: &str) -> Result<(), WriteError> {
+        let live = session.running().ok_or(WriteError::NotRunning)?;
+        let written = tokio::time::timeout(WRITE_GRACE, async {
+            let mut stdin = live.stdin.lock().await;
+            let pipe = stdin.as_mut().ok_or(WriteError::NotRunning)?;
+            write_line(pipe, line).await.map_err(|error| {
+                // A pipe that failed once may have taken part of the line.
+                stdin.take();
+                WriteError::Failed(error)
+            })
+        })
+        .await;
+        match written {
+            Ok(written) => written,
+            Err(_) => {
+                tracing::warn!(target: "claude_code", session = %session.reference, generation = live.generation,
+                    "Claude Code stopped reading its input; stopping it");
+                let session = session.clone();
+                tokio::spawn(async move {
+                    Self::stop_generation(&session, Some(live.generation)).await;
+                });
+                Err(WriteError::Stuck)
+            }
+        }
+    }
+}
+
+/// Why a line didn't reach a session's process.
+#[derive(Debug)]
+enum WriteError {
+    /// No process runs, or its input was closed.
+    NotRunning,
+    /// The pipe refused the line: the process is going away.
+    Failed(String),
+    /// The process stopped reading its input, and is being stopped.
+    Stuck,
+}
+
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning => f.write_str("Claude Code isn't running"),
+            Self::Failed(error) => f.write_str(error),
+            Self::Stuck => f.write_str("Claude Code stopped reading its input"),
+        }
     }
 }
 
@@ -654,6 +891,43 @@ async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Resul
         .flush()
         .await
         .map_err(|error| format!("writing to Claude Code: {error}"))
+}
+
+/// Take a started process on as `session`'s running one: follow its stdout, reap it when
+/// it exits, and answer its start count.
+fn install(
+    session: &Arc<Session>,
+    started: process::Started,
+    tools: Arc<super::mcp::Server>,
+) -> u64 {
+    let generation = {
+        let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.generation += 1;
+        state.alive = true;
+        state.busy = false;
+        state.generation
+    };
+    let (exited_tx, exited) = tokio::sync::watch::channel(false);
+    tokio::spawn(read_events(
+        Arc::downgrade(session),
+        started.stdout,
+        generation,
+    ));
+    tokio::spawn(wait_for_exit(
+        Arc::downgrade(session),
+        started.child,
+        started.stderr,
+        generation,
+        exited_tx,
+        tools,
+    ));
+    *session.process.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(Live {
+        stdin: tokio::sync::Mutex::new(Some(started.stdin)),
+        group: started.group,
+        exited,
+        generation,
+    }));
+    generation
 }
 
 /// Follow a process's stdout: turns opening and closing, and each prompt's progress.
@@ -684,7 +958,7 @@ fn apply(state: &mut State, generation: u64, event: Event) {
             // Every prompt the turn took (folded in as a steer or not) ended with it.
             for prompt in state.prompts.values_mut() {
                 if prompt.progress != Progress::Queued && prompt.ending.is_none() {
-                    prompt.ending = Some((turn, ending.clone()));
+                    prompt.end(turn, ending.clone());
                 }
             }
             state.busy = false;
@@ -702,17 +976,20 @@ fn apply(state: &mut State, generation: u64, event: Event) {
     }
 }
 
-/// Wait for a process to exit and reap it. A turn still running when it exits ended
-/// without its answer.
+/// Wait for a process to exit and reap it, and log how it exited with the last of what it
+/// wrote to stderr. The turn it ran, and every prompt it held, ended without an answer
+/// ([`State::exited`]).
 async fn wait_for_exit(
     session: Weak<Session>,
     mut child: thalamus_harness::process_identity::OwnedAsyncChild,
+    stderr: process::StderrTail,
     generation: u64,
     exited: tokio::sync::watch::Sender<bool>,
     tools: Arc<super::mcp::Server>,
 ) {
     let status = child.wait().await;
     let _ = exited.send(true);
+    let stderr = stderr.finish(STDERR_GRACE).await;
     let Some(session) = session.upgrade() else {
         return;
     };
@@ -732,30 +1009,22 @@ async fn wait_for_exit(
             .unwrap_or_else(|p| p.into_inner())
             .take();
     }
-    tracing::info!(target: "claude_code", session = %session.reference, ?status, generation, "Claude Code exited");
-    session.mark(|state| {
-        if state.generation != generation {
-            return;
-        }
-        state.alive = false;
-        state.busy = false;
-        state.turns += 1;
-        let turn = state.turns;
-        for prompt in state.prompts.values_mut() {
-            if prompt.generation == generation
-                && prompt.progress == Progress::Started
-                && prompt.ending.is_none()
-            {
-                prompt.ending = Some((turn, TurnEnding::Interrupted));
-            }
-        }
-        state.settle_until = Some(Instant::now() + SETTLE);
-    });
+    if status.as_ref().is_ok_and(|status| status.success()) {
+        tracing::info!(target: "claude_code", session = %session.reference, ?status, generation, %stderr, "Claude Code exited");
+    } else {
+        tracing::warn!(target: "claude_code", session = %session.reference, ?status, generation, %stderr, "Claude Code exited");
+    }
+    session.mark(|state| state.exited(generation));
 }
 
 /// For tests: how many passes each session's follower has made, by session id.
 #[cfg(test)]
 static FOLLOW_PASSES: Mutex<std::collections::BTreeMap<uuid::Uuid, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// For tests: how many times a pass read the runner's whole entry index, by session id.
+#[cfg(test)]
+pub(crate) static INDEX_READS: Mutex<std::collections::BTreeMap<uuid::Uuid, u64>> =
     Mutex::new(std::collections::BTreeMap::new());
 
 /// Read `session`'s file whenever something may have changed it, and at a steady pace,
@@ -808,6 +1077,14 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             session_ref: session.reference.clone(),
             launch_secret: secret,
         })
+    }
+
+    fn hosts(&self, session_ref: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .any(|session| session.reference == session_ref)
     }
 
     async fn account_for(
@@ -907,21 +1184,24 @@ impl Host for ClaudeCodeHost {
             .map(|(_, ending)| ending.clone())
     }
 
-    /// Register the session; its process starts with its first delivery. A session the
-    /// host never ran is checked against the pinned Claude Code first, so a wrong one is
-    /// refused at admission; a relaunch (after a module restart) never fails on the
-    /// process, which starts, or is refused, when the next send needs it.
+    /// Register the session; its process starts with its first delivery, so a head
+    /// started with `harness.host_start` stays idle, with no process, until its first
+    /// send. A session the host never ran is checked against the pinned Claude Code
+    /// first, so a wrong one is refused at admission; a relaunch (after a module restart)
+    /// never fails on the process, which starts, or is refused, when the next send needs
+    /// it. Without the module's mod no session is taken, since Claude Code's own context
+    /// would then reach the model.
     async fn launch(
         &self,
         key: &str,
         launch: &Launch,
         _stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
+        if let Some(problem) = self.config.plugin_problem() {
+            return Err(refusal("host_configuration_invalid", problem));
+        }
         let id = match &launch.native_id {
-            Some(native) => native
-                .0
-                .parse::<uuid::Uuid>()
-                .map_err(|_| refusal("invalid_open_reply", "the session id isn't a UUID"))?,
+            Some(native) => session_uuid(&native.0),
             None => launch.open_id,
         };
         let model = launch
@@ -954,8 +1234,10 @@ impl Host for ClaudeCodeHost {
             file: file.clone(),
             launch_secret: Mutex::new(None),
             state: Mutex::new(State::default()),
-            process: tokio::sync::Mutex::new(None),
+            process: Mutex::new(None),
+            starting: tokio::sync::Mutex::new(()),
             journal: tokio::sync::Mutex::new(Journal::new(&file)),
+            handed: Mutex::new(None),
             syncing: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
@@ -968,6 +1250,7 @@ impl Host for ClaudeCodeHost {
         if let Some(replaced) = replaced {
             replaced.closed.store(true, Ordering::SeqCst);
             replaced.wake.notify_one();
+            self.ended(&replaced);
             Self::stop_process(&replaced).await;
         }
         tokio::spawn(follow(self.me.clone(), session));
@@ -1007,15 +1290,19 @@ impl Host for ClaudeCodeHost {
 
     /// Start the process if none runs, accept the delivery, record it as handed over,
     /// then write it to stdin. A process that can't start hands nothing over, and the
-    /// runner offers the delivery again.
+    /// runner offers the delivery again. A prompt whose process exits before taking it
+    /// ends with that process ([`State::exited`]), so its run ends then.
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
         let session = self
             .matching(key, &request.session)
             .ok_or(DeliverError::SessionGone)?;
-        if let Err(error) = self.ensure_running(&session).await {
-            tracing::warn!(target: "claude_code", session = %session.reference, %error, "Claude Code couldn't be started for a delivery; it waits");
-            return Err(DeliverError::TransportUnavailable);
-        }
+        let generation = match self.ensure_running(&session).await {
+            Ok(generation) => generation,
+            Err(error) => {
+                tracing::warn!(target: "claude_code", session = %session.reference, %error, "Claude Code couldn't be started for a delivery; it waits");
+                return Err(DeliverError::TransportUnavailable);
+            }
+        };
         let id = request.delivery_id.clone();
         let receipt = {
             let mut ledger = self
@@ -1034,30 +1321,14 @@ impl Host for ClaudeCodeHost {
                 .map_err(|_| DeliverError::TransportUnavailable)?
         };
         let uuid = delivery_uuid(&id);
-        session.mark(|state| {
-            let generation = state.generation;
-            state.prompts.insert(
-                uuid.clone(),
-                Prompt {
-                    text: request.text.clone(),
-                    progress: Progress::Queued,
-                    generation,
-                    ending: None,
-                },
-            );
-        });
-        match self
+        session.mark(|state| state.register(uuid.clone(), generation));
+        if let Err(error) = self
             .write(&session, &stream::prompt_line(&uuid, &request.text))
             .await
         {
-            Ok(()) => Ok(receipt),
-            Err(error) => {
-                // The process went away under the write; a new one takes the prompt, as
-                // one Claude Code never took (`ensure_running`).
-                tracing::warn!(target: "claude_code", session = %session.reference, delivery = %id.0, %error, "a delivery's write failed; the next process takes it");
-                Ok(receipt)
-            }
+            tracing::warn!(target: "claude_code", session = %session.reference, delivery = %id.0, %error, "a delivery's write failed; it ends with the process");
         }
+        Ok(receipt)
     }
 
     async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError> {
@@ -1074,9 +1345,12 @@ impl Host for ClaudeCodeHost {
         }
         let request = format!("interrupt-{}", uuid::Uuid::new_v4());
         tracing::info!(target: "claude_code", session = %found.reference, %request, "interrupting the running turn");
-        self.write(&found, &stream::interrupt_line(&request))
-            .await
-            .map_err(|_| InterruptError::TransportUnavailable)
+        match self.write(&found, &stream::interrupt_line(&request)).await {
+            // A process that stopped reading its input is stopped instead, which ends its
+            // turn as interrupted all the same.
+            Ok(()) | Err(WriteError::Stuck) => Ok(()),
+            Err(_) => Err(InterruptError::TransportUnavailable),
+        }
     }
 
     async fn message(

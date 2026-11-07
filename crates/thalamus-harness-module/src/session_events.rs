@@ -139,6 +139,13 @@ impl FailureReporter for TracingFailureReporter {
 #[derive(Default)]
 struct Buffer {
     notices: VecDeque<Notice>,
+    // Set while stored notices wait that the memory queue doesn't hold, because it was
+    // full when they arrived. Until a read of the store finds none left behind, every
+    // new notice waits in the store too, so none overtakes an older one.
+    spilled: bool,
+    // How many notices went to the store alone, so a read of the store can tell whether
+    // one arrived while it ran and may be missing from what it read.
+    spills: u64,
     // Most recently published incarnations, oldest first; bounded like the queue.
     step_positions: VecDeque<cortexkit_role_llm_runner::step_events::StepRef>,
     dropped: u64,
@@ -184,12 +191,13 @@ impl Publisher {
         failure_reporter: Arc<dyn FailureReporter>,
     ) -> Result<Arc<Self>, Error> {
         let bodies = Bodies::open(store)?;
-        // The pending queue lives only in memory, so bodies saved with no recorded
-        // publish (the process stopped first, or the publish mark failed) are queued
-        // again, oldest first, ahead of new events. They keep their original keys, so a
-        // consumer that deduplicates by key recognizes one the bus did deliver. The
-        // queue's bound still applies: an overflow drops the oldest.
-        let notices = match bodies
+        // Every queued notice's body is stored first, so bodies with no recorded publish
+        // (the process stopped first, the memory queue had no room, or the publish mark
+        // failed) are queued again, oldest first, ahead of new events. They keep their
+        // original keys, so a consumer that deduplicates by key recognizes one the bus
+        // did deliver. More than the queue holds wait in the store and are read back as
+        // the queue drains.
+        let notices: VecDeque<Notice> = match bodies
             .prune(crate::now().0)
             .and_then(|()| bodies.unpublished(BUFFER_CAPACITY))
         {
@@ -202,6 +210,7 @@ impl Publisher {
         let publisher = Arc::new(Self {
             bodies,
             buffer: Mutex::new(Buffer {
+                spilled: notices.len() == BUFFER_CAPACITY,
                 notices,
                 ..Buffer::default()
             }),
@@ -236,7 +245,7 @@ impl Publisher {
                     publisher.failure_reporter.report(reason);
                 } else {
                     let mut buffer = publisher.buffer.lock().unwrap_or_else(|p| p.into_inner());
-                    if buffer.notices.is_empty() {
+                    if buffer.notices.is_empty() && !buffer.spilled {
                         buffer.reason = None;
                     }
                 }
@@ -248,7 +257,7 @@ impl Publisher {
             }
         });
     }
-    /// Mapping and a bounded memory push only: neither SQLite nor the bus runs on a turn.
+    /// Mapping, one SQLite insert and a memory push: the bus never runs on a turn.
     /// A missing v1 binding publishes nothing.
     pub fn observe(
         &self,
@@ -265,16 +274,60 @@ impl Publisher {
             self.enqueue(Notice::new(&event, agent, scope));
         }
     }
+    /// Store the notice's body, then queue it for the bus. The stored body is the copy of
+    /// record: a notice the memory queue has no room for waits in the store, and
+    /// [`Self::flush_one`] reads it back once the notices ahead of it have gone out. So a
+    /// burst longer than the queue loses nothing and keeps its order, and a notice still
+    /// queued when the module stops goes out after the next start. Storing waits on
+    /// SQLite, never on the bus. Only a notice whose body the store refused lives in
+    /// memory alone, where the queue's bound drops the oldest.
     pub(crate) fn enqueue(&self, notice: Notice) {
         let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
-        if buffer.notices.len() == self.capacity {
-            buffer.notices.pop_front();
-            buffer.dropped += 1;
-            tracing::warn!(target: "session_events", reason = "buffer_drop_oldest", "session event unavailable");
+        // Stored and queued under one lock, so the store's order of arrival and the
+        // memory queue's agree.
+        let stored = self.bodies.insert(&notice, crate::now().0).is_ok();
+        if stored && (buffer.spilled || buffer.notices.len() == self.capacity) {
+            buffer.spilled = true;
+            buffer.spills = buffer.spills.wrapping_add(1);
+        } else {
+            if buffer.notices.len() == self.capacity {
+                buffer.notices.pop_front();
+                buffer.dropped += 1;
+                tracing::warn!(target: "session_events", reason = "buffer_drop_oldest", "session event unavailable");
+            }
+            buffer.notices.push_back(notice);
         }
-        buffer.notices.push_back(notice);
         drop(buffer);
+        if !stored {
+            self.failure_reporter.report("body_store_failed");
+        }
         self.notify.notify_one();
+    }
+    /// Once the memory queue has drained, queue the stored notices it had no room for,
+    /// oldest first. False when the store could not be read.
+    async fn refill(&self) -> bool {
+        let seen = {
+            let buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
+            if !buffer.notices.is_empty() || !buffer.spilled {
+                return true;
+            }
+            buffer.spills
+        };
+        let bodies = self.bodies.clone();
+        let capacity = self.capacity;
+        let Ok(Ok(stored)) =
+            tokio::task::spawn_blocking(move || bodies.unpublished(capacity)).await
+        else {
+            self.failure_reporter.report("body_replay_failed");
+            return false;
+        };
+        let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
+        // Notices stay in the store while more wait there than the queue holds, or when one
+        // was stored while the read ran and may be missing from it: a later notice must
+        // not go out ahead of it.
+        buffer.spilled = stored.len() == capacity || buffer.spills != seen;
+        buffer.notices.extend(stored);
+        true
     }
     pub(crate) async fn flush_one(&self, bus: &dyn Bus) {
         let bodies = self.bodies.clone();
@@ -283,6 +336,9 @@ impl Publisher {
             .is_ok_and(|result| result.is_ok())
         {
             self.failure_reporter.report("body_prune_failed");
+        }
+        if !self.refill().await {
+            return;
         }
         let Some(notice) = self
             .buffer
@@ -295,26 +351,38 @@ impl Publisher {
             return;
         };
         let position = notice.step_position();
-        if let Some(position) = &position {
+        let stale = position.as_ref().is_some_and(|position| {
             let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
-            if buffer.step_positions.iter().any(|last| {
+            if !buffer.step_positions.iter().any(|last| {
                 last.session_ref == position.session_ref
                     && last.log_incarnation == position.log_incarnation
                     && last.seq >= position.seq
             }) {
-                if buffer
-                    .notices
-                    .front()
-                    .is_some_and(|front| front.event_key == notice.event_key)
-                {
-                    buffer.notices.pop_front();
-                }
-                tracing::debug!(target: "session_events", reason = "step_seq_not_increasing", "step hint dropped");
-                if !buffer.notices.is_empty() {
-                    self.notify.notify_one();
-                }
-                return;
+                return false;
             }
+            if buffer
+                .notices
+                .front()
+                .is_some_and(|front| front.event_key == notice.event_key)
+            {
+                buffer.notices.pop_front();
+            }
+            tracing::debug!(target: "session_events", reason = "step_seq_not_increasing", "step hint dropped");
+            if !buffer.notices.is_empty() || buffer.spilled {
+                self.notify.notify_one();
+            }
+            true
+        });
+        if stale {
+            let bodies = self.bodies.clone();
+            let key = notice.event_key;
+            if !tokio::task::spawn_blocking(move || bodies.forget(&key))
+                .await
+                .is_ok_and(|result| result.is_ok())
+            {
+                self.failure_reporter.report("body_store_failed");
+            }
+            return;
         }
         let result = async {
             let bodies = self.bodies.clone();
@@ -360,7 +428,7 @@ impl Publisher {
                 }
                 buffer.published += 1;
                 buffer.reason = None;
-                if !buffer.notices.is_empty() {
+                if !buffer.notices.is_empty() || buffer.spilled {
                     self.notify.notify_one();
                 }
             }

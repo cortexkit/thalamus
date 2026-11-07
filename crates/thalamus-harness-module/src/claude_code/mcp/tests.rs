@@ -90,6 +90,40 @@ async fn serve() -> Served {
     Served { server, listener }
 }
 
+/// A connection that couldn't be accepted (the module ran short of file descriptors, say)
+/// leaves the server serving the next one.
+#[tokio::test]
+async fn a_failed_accept_leaves_the_server_serving() {
+    let socket = Arc::new(
+        tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap(),
+    );
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let serving = tokio::spawn(super::serve(
+        move || {
+            let (socket, failed) = (socket.clone(), failed.clone());
+            async move {
+                if !failed.swap(true, Ordering::SeqCst) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+                }
+                socket.accept().await.map(|(stream, _)| stream)
+            }
+        },
+        Server::new(),
+    ));
+    // No token: the server's own refusal shows it answered.
+    let answered = tokio::time::timeout(
+        Duration::from_secs(5),
+        exchange(&url, request(Method::POST, None, &json!({}))),
+    )
+    .await;
+    serving.abort();
+    let (status, _, _) = answered.expect("the connection after the failed accept is served");
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
 /// A request to the server, with the token header when one is given.
 fn request(method: Method, token: Option<&str>, body: &Value) -> Request<Full<Bytes>> {
     let mut builder = Request::builder()
@@ -799,34 +833,52 @@ pub(super) struct Hosted {
     pub(super) provider: Arc<crate::runner::test_fakes::FakeProvider>,
     pub(super) lane: Arc<ModuleLane>,
     pub(super) host: Arc<dyn crate::runner::host::Host>,
+    pi: Arc<crate::pi_head::PiHeadHost>,
     pub(super) reference: String,
     pub(super) session: String,
 }
 
-pub(super) async fn hosted(session: &str) -> Hosted {
-    use crate::runner::plan::{HeadPlan, HeadPlanSource};
-    use crate::runner::test_fakes::{FakeProvider, ProviderHandle};
-    struct Source;
-    #[async_trait::async_trait]
-    impl HeadPlanSource for Source {
-        async fn plan(
-            &self,
-            _request: &crate::pi_head::OpenRequest,
-        ) -> Result<HeadPlan, crate::runner::Refusal> {
-            let plan = crate::pi_head::open::tests::head_plan(false, false, false);
-            Ok(HeadPlan {
-                plan: plan.as_object().unwrap().clone(),
-                scope: crate::management::SessionScope {
-                    owner: subc_protocol::Principal::Reserved {
-                        module_id: "core".into(),
-                    },
-                    scope_ref: "claude-code-mcp-test".into(),
-                    epoch: 1,
-                    project_id: None,
+/// Hands out one plan to every head opened with it.
+struct Source(Value);
+
+#[async_trait::async_trait]
+impl crate::runner::plan::HeadPlanSource for Source {
+    async fn plan(
+        &self,
+        _request: &crate::pi_head::OpenRequest,
+    ) -> Result<crate::runner::plan::HeadPlan, crate::runner::Refusal> {
+        Ok(crate::runner::plan::HeadPlan {
+            plan: self.0.as_object().unwrap().clone(),
+            scope: crate::management::SessionScope {
+                owner: subc_protocol::Principal::Reserved {
+                    module_id: "core".into(),
                 },
-            })
-        }
+                scope_ref: "claude-code-mcp-test".into(),
+                epoch: 1,
+                project_id: None,
+            },
+        })
     }
+}
+
+fn open_request(session: &str) -> crate::pi_head::OpenRequest {
+    serde_json::from_value(json!({
+        "session_id": session, "session_file": "/must-not-be-opened/session.jsonl", "cwd": "/project",
+        "pi_version": "1.4.0",
+        "model": {"provider": "test", "id": "test-model", "context_window": 1000, "max_output_tokens": 200}}))
+    .unwrap()
+}
+
+pub(super) async fn hosted(session: &str) -> Hosted {
+    hosted_with(
+        session,
+        crate::pi_head::open::tests::head_plan(false, false, false),
+    )
+    .await
+}
+
+async fn hosted_with(session: &str, plan: Value) -> Hosted {
+    use crate::runner::test_fakes::{FakeProvider, ProviderHandle};
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone()).unwrap());
@@ -839,22 +891,116 @@ pub(super) async fn hosted(session: &str) -> Hosted {
         Some(Arc::new(ProviderHandle(provider.clone()))),
     )
     .unwrap();
-    let request: crate::pi_head::OpenRequest = serde_json::from_value(json!({
-        "session_id": session, "session_file": "/must-not-be-opened/session.jsonl", "cwd": "/project",
-        "pi_version": "1.4.0",
-        "model": {"provider": "test", "id": "test-model", "context_window": 1000, "max_output_tokens": 200}}))
-    .unwrap();
-    let (reference, _) = runner.open_pi_head(&host, &Source, &request).await.unwrap();
+    let (reference, _) = runner
+        .open_pi_head(&host, &Source(plan), &open_request(session))
+        .await
+        .unwrap();
     let lane = ModuleLane::new(runner.clone(), ledger);
     Hosted {
         _dir: dir,
         runner,
         provider,
         lane,
-        host,
+        host: host.clone(),
+        pi: host,
         reference,
         session: session.to_owned(),
     }
+}
+
+/// The head plan with only `prefrontal-core`'s tools: no `aft` tool such as `bash`.
+fn plan_without_aft() -> Value {
+    let mut plan = crate::pi_head::open::tests::head_plan(false, false, false);
+    let keep = |item: &Value| item["provider"] == "prefrontal-core";
+    for list in ["tool_items", "system_text_items"] {
+        let items: Vec<Value> = plan[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| keep(item))
+            .cloned()
+            .collect();
+        plan[list] = json!(items);
+    }
+    let providers: Vec<Value> = plan["composition"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| keep(item))
+        .cloned()
+        .collect();
+    plan["composition"]["providers"] = json!(providers);
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    plan
+}
+
+/// A Claude Code session registered again on another plan (a head started again under
+/// the id its owner chose, say) runs its calls on that plan's tools: a tool the first
+/// plan lacked runs, rather than being refused by a lane frozen on the first plan.
+#[tokio::test]
+async fn a_session_started_on_another_plan_runs_that_plans_tools() {
+    let hosted = hosted_with("claude-session-1", plan_without_aft()).await;
+    hosted.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PLAN_TOOL_RAN"}]}),
+    );
+    let served = serve().await;
+    let url = &served.listener.url;
+    let call = |token: String, tool: &'static str, id: u64| async move {
+        let (_, _, body) = exchange(
+            url,
+            request(
+                Method::POST,
+                Some(&token),
+                &message(
+                    "tools/call",
+                    json!(id),
+                    json!({"name": tool, "arguments": {},
+                        "_meta": {TOOL_USE_ID: format!("toolu_plan_{id}")}}),
+                ),
+            ),
+        )
+        .await;
+        events(&body)
+            .pop()
+            .unwrap_or_else(|| panic!("no answer: {body}"))
+    };
+    // The first plan's process makes a call, which fixes the lane's tools.
+    let first = served.server.admit(
+        &hosted.session,
+        hosted.lane.session(
+            &hosted.reference,
+            &hosted.session,
+            hosted.host.clone(),
+            "plan-1",
+        ),
+    );
+    call(first, "knowhow", 1).await;
+    // The same Claude Code session, registered again on a plan with `aft`'s tools.
+    let (reference, _) = hosted
+        .runner
+        .open_pi_head(
+            &hosted.pi,
+            &Source(crate::pi_head::open::tests::head_plan(false, false, false)),
+            &open_request("claude-session-2"),
+        )
+        .await
+        .unwrap();
+    let second = served.server.admit(
+        &hosted.session,
+        hosted
+            .lane
+            .session(&reference, &hosted.session, hosted.host.clone(), "plan-2"),
+    );
+    let ran = call(second, "bash", 2).await;
+    assert_eq!(
+        ran["result"],
+        json!({"content": [{"type": "text", "text": "PLAN_TOOL_RAN"}]}),
+        "{ran}"
+    );
 }
 
 #[tokio::test]
@@ -867,9 +1013,12 @@ async fn a_hosted_sessions_plan_tools_are_listed_and_run_in_the_modules_lane() {
     let served = serve().await;
     let token = served.server.admit(
         &hosted.session,
-        hosted
-            .lane
-            .session(&hosted.reference, &hosted.session, hosted.host.clone()),
+        hosted.lane.session(
+            &hosted.reference,
+            &hosted.session,
+            hosted.host.clone(),
+            "plan",
+        ),
     );
     let url = &served.listener.url;
     // Exactly the plan's tools, as its record holds them.
