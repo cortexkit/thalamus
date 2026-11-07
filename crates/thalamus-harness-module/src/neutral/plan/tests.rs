@@ -94,6 +94,22 @@ fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoi
     assert_eq!(plan.items.len(), 4);
     assert!(plan.drop.is_empty());
     // A part the view drops still holds its number, so newer parts never reuse it.
+    // A person's photo follows the answer, so the request ends on the photo and the view
+    // may drop the answer's only part: a view never removes the turn the request ends on
+    // (the compaction contract's rule PR6). A photo takes no number, so the highest number
+    // is still the dropped answer's.
+    let mut entries = entries;
+    entries.extend(
+        opencode2::entries(
+            &[json!({"id": "u3", "type": "user", "time": {"created": 5},
+                     "files": [{"mime": "image/png", "name": "photo.png", "data": "AAAA",
+                                "source": {"type": "inline"}}]})],
+            5,
+            &Known::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(entries[4].parts[0].tag, None);
     let last = View::seal(
         1,
         vec![Edit::new(
@@ -114,7 +130,7 @@ fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoi
             PlanItem::Insert { .. } => None,
         })
         .collect();
-    assert_eq!(named, ["u1", "a1", "u2"]);
+    assert_eq!(named, ["u1", "a1", "u2", "u3"]);
     assert_eq!(plan.last_tag, 25);
     let empty = host_plan(&[], None, PLAN_VERSION, Some(&window(7))).unwrap();
     assert_eq!(
