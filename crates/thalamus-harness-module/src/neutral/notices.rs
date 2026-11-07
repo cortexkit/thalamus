@@ -16,6 +16,8 @@ use cortexkit_role_compaction::read::{Cursor, Entry};
 use cortexkit_role_compaction::view::AppliedView;
 use serde::{Deserialize, Serialize};
 
+use super::counts::{carries_counts, strip_counts, Counting};
+
 /// A session's notice state, kept with the session so a restart neither repeats a
 /// sequence number nor loses a change.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -81,12 +83,15 @@ impl Outbox {
 
     /// The notice to send now, or `None` while one is in flight or when nothing changed.
     /// `entries` are the session's numbered entries on the active path; a transcript a
-    /// revert emptied still gets its notice, with no `newest`.
+    /// revert emptied still gets its notice, with no `newest`. With `counting`, the
+    /// carried entries get their token counts, and a notice carrying any count, its
+    /// conditions' `system_tokens` and `tools_tokens` included, names their family.
     pub fn next(
         &mut self,
         entries: &[Entry],
         applied_view: Option<AppliedView>,
         conditions: Conditions,
+        counting: Option<&Counting<'_>>,
     ) -> Option<NoticeRequest> {
         if self.in_flight || !self.dirty {
             return None;
@@ -111,13 +116,25 @@ impl Outbox {
         let mut carried: Vec<Entry> = entries
             .iter()
             .filter(|entry| entry.ordinal >= resend_from)
-            .map(super::compact)
+            .map(|entry| {
+                let mut compact = super::compact(entry);
+                if let Some(counting) = counting {
+                    counting.add(entry, &mut compact);
+                }
+                compact
+            })
             .collect();
-        if serde_json::to_vec(&carried).map_or(usize::MAX, |bytes| bytes.len())
-            > ENTRIES_BUDGET_BYTES
-        {
+        // Over the budget, the entries' counts go first, then the entries themselves; the
+        // provider reads what it misses with `session.entries` (W4.11 "Notice budget").
+        if over_budget(&carried) && carried.iter().any(carries_counts) {
+            carried.iter_mut().for_each(strip_counts);
+        }
+        if over_budget(&carried) {
             carried.clear();
         }
+        let counted = carried.iter().any(carries_counts)
+            || conditions.system_tokens.is_some()
+            || conditions.tools_tokens.is_some();
         let mut events = Vec::new();
         self.sending_changed_from = self.changed_from.take();
         if let Some(from) = self.sending_changed_from {
@@ -142,6 +159,12 @@ impl Outbox {
         }
         if let Some(view) = applied_view {
             notice = notice.with_applied_view(view);
+        }
+        // A reader drops counts that come without their family.
+        if let (true, Some(counting)) = (counted, counting) {
+            notice = notice
+                .with_token_family(counting.family().label.clone())
+                .with_token_family_exact(counting.family().exact);
         }
         Some(notice)
     }
@@ -174,6 +197,11 @@ impl Outbox {
             _ => After::Idle,
         }
     }
+}
+
+/// Whether `entries`, a notice's compact entries, are over the notice's budget.
+fn over_budget(entries: &[Entry]) -> bool {
+    serde_json::to_vec(entries).map_or(usize::MAX, |bytes| bytes.len()) > ENTRIES_BUDGET_BYTES
 }
 
 #[cfg(test)]

@@ -10,8 +10,12 @@ use std::collections::BTreeSet;
 use cortexkit_role_compaction::read::{Cursor, Detail, Entry, Head, ReadPage, ReadRequest, Select};
 use cortexkit_role_compaction::view::AppliedView;
 
+use super::counts::{carries_counts, Counting};
+
 /// Answer `request` from `entries`, the session's entries on the active path in
 /// transcript order, numbered. `applied_view` is the view the runner renders with now.
+/// With `counting`, the page's entries get their token counts, and a page carrying any
+/// names their family.
 ///
 /// `max_bytes` bounds a page read `after` an ordinal: entries are added while the page
 /// stays within it, and `next_after` says where to continue. The page always holds at
@@ -21,10 +25,17 @@ pub fn read(
     entries: &[Entry],
     applied_view: Option<AppliedView>,
     request: &ReadRequest,
+    counting: Option<&Counting<'_>>,
 ) -> ReadPage {
-    let form = |entry: &Entry| match request.detail {
-        Detail::Full => entry.clone(),
-        Detail::Compact => super::compact(entry),
+    let form = |entry: &Entry| {
+        let mut formed = match request.detail {
+            Detail::Full => entry.clone(),
+            Detail::Compact => super::compact(entry),
+        };
+        if let Some(counting) = counting {
+            counting.add(entry, &mut formed);
+        }
+        formed
     };
     let mut head = Head::new();
     if let Some(entry) = entries.last() {
@@ -89,7 +100,16 @@ pub fn read(
         // `serve` refuses a selector this runner doesn't know before reading.
         _ => (Vec::new(), None),
     };
-    let page = ReadPage::new(page, head);
+    // A reader drops counts that come without their family.
+    let family = counting
+        .filter(|_| page.iter().any(carries_counts))
+        .map(Counting::family);
+    let mut page = ReadPage::new(page, head);
+    if let Some(family) = family {
+        page = page
+            .with_token_family(family.label.clone())
+            .with_token_family_exact(family.exact);
+    }
     match next_after {
         Some(after) => page.with_next_after(after),
         None => page,

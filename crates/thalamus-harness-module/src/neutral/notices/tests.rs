@@ -1,12 +1,14 @@
-use cortexkit_role_compaction::notice::{Conditions, Event, NoticeAnswer};
+use cortexkit_role_compaction::notice::{Conditions, Event, NoticeAnswer, ENTRIES_BUDGET_BYTES};
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
 use cortexkit_role_compaction::setup::ModelRef;
+use cortexkit_role_compaction::tokens::SurfaceTokens;
 use cortexkit_role_compaction::view::ViewRefusal;
 use serde_json::json;
 
 use super::{After, Outbox};
-use crate::neutral::{number, opencode2, Known};
+use crate::neutral::counts::{carries_counts, Cache, Counting};
+use crate::neutral::{compact, number, opencode2, Known};
 
 fn conditions() -> Conditions {
     Conditions::new(
@@ -44,18 +46,26 @@ fn ordinals(notice: &cortexkit_role_compaction::notice::NoticeRequest) -> Vec<u6
 fn changes_while_a_notice_is_unanswered_go_into_the_next_one() {
     let mut outbox = Outbox::default();
     outbox.wrote();
-    let first = outbox.next(&entries(2, "x"), None, conditions()).unwrap();
+    let first = outbox
+        .next(&entries(2, "x"), None, conditions(), None)
+        .unwrap();
     assert_eq!((first.seq, ordinals(&first)), (1, vec![1, 2]));
     // Two more writes while the first is unanswered: nothing goes out yet.
     outbox.wrote();
-    assert!(outbox.next(&entries(3, "x"), None, conditions()).is_none());
+    assert!(outbox
+        .next(&entries(3, "x"), None, conditions(), None)
+        .is_none());
     outbox.wrote();
-    assert!(outbox.next(&entries(4, "x"), None, conditions()).is_none());
+    assert!(outbox
+        .next(&entries(4, "x"), None, conditions(), None)
+        .is_none());
     assert_eq!(
         outbox.answered(Some(NoticeAnswer::Received)),
         After::SendNext
     );
-    let second = outbox.next(&entries(4, "x"), None, conditions()).unwrap();
+    let second = outbox
+        .next(&entries(4, "x"), None, conditions(), None)
+        .unwrap();
     assert_eq!(
         (second.seq, ordinals(&second)),
         (2, vec![3, 4]),
@@ -63,7 +73,9 @@ fn changes_while_a_notice_is_unanswered_go_into_the_next_one() {
     );
     assert_eq!(outbox.answered(Some(NoticeAnswer::Received)), After::Idle);
     assert!(
-        outbox.next(&entries(4, "x"), None, conditions()).is_none(),
+        outbox
+            .next(&entries(4, "x"), None, conditions(), None)
+            .is_none(),
         "nothing changed"
     );
 }
@@ -73,12 +85,12 @@ fn the_newest_entry_is_sent_again_when_it_changed_and_entries_are_compact() {
     let mut outbox = Outbox::default();
     outbox.wrote();
     outbox
-        .next(&entries(2, "running"), None, conditions())
+        .next(&entries(2, "running"), None, conditions(), None)
         .unwrap();
     outbox.answered(Some(NoticeAnswer::Received));
     outbox.wrote();
     let again = outbox
-        .next(&entries(2, "finished"), None, conditions())
+        .next(&entries(2, "finished"), None, conditions(), None)
         .unwrap();
     assert_eq!(ordinals(&again), [2]);
     match &again.entries[0].parts[0].body {
@@ -93,10 +105,14 @@ fn the_newest_entry_is_sent_again_when_it_changed_and_entries_are_compact() {
 fn a_revert_is_reported_once_and_its_entries_sent_again() {
     let mut outbox = Outbox::default();
     outbox.wrote();
-    outbox.next(&entries(4, "a"), None, conditions()).unwrap();
+    outbox
+        .next(&entries(4, "a"), None, conditions(), None)
+        .unwrap();
     outbox.answered(Some(NoticeAnswer::Received));
     outbox.changed_from(3);
-    let notice = outbox.next(&entries(3, "b"), None, conditions()).unwrap();
+    let notice = outbox
+        .next(&entries(3, "b"), None, conditions(), None)
+        .unwrap();
     assert_eq!(
         notice.events,
         [Event::TranscriptChanged { from_ordinal: 3 }]
@@ -110,10 +126,12 @@ fn a_revert_is_reported_once_and_its_entries_sent_again() {
 fn a_revert_to_an_empty_transcript_still_sends_its_notice() {
     let mut outbox = Outbox::default();
     outbox.wrote();
-    outbox.next(&entries(2, "a"), None, conditions()).unwrap();
+    outbox
+        .next(&entries(2, "a"), None, conditions(), None)
+        .unwrap();
     outbox.answered(Some(NoticeAnswer::Received));
     outbox.changed_from(1);
-    let notice = outbox.next(&[], None, conditions()).unwrap();
+    let notice = outbox.next(&[], None, conditions(), None).unwrap();
     assert_eq!(notice.newest, None);
     assert_eq!(
         notice.events,
@@ -130,7 +148,9 @@ fn events_a_failed_or_lost_notice_carried_go_with_the_next_one_without_a_retry_l
     };
     let mut outbox = Outbox::default();
     outbox.event(refused.clone());
-    let first = outbox.next(&entries(1, "a"), None, conditions()).unwrap();
+    let first = outbox
+        .next(&entries(1, "a"), None, conditions(), None)
+        .unwrap();
     assert_eq!(first.events, std::slice::from_ref(&refused));
     assert_eq!(
         outbox.answered(None),
@@ -138,7 +158,9 @@ fn events_a_failed_or_lost_notice_carried_go_with_the_next_one_without_a_retry_l
         "a failed call isn't retried at once"
     );
     outbox.event(Event::MarkerWritten { version: 3 });
-    let next = outbox.next(&entries(1, "a"), None, conditions()).unwrap();
+    let next = outbox
+        .next(&entries(1, "a"), None, conditions(), None)
+        .unwrap();
     assert_eq!(next.events, [refused, Event::MarkerWritten { version: 3 }]);
     assert_eq!(next.seq, 2);
     assert_eq!(
@@ -154,12 +176,16 @@ fn entries_a_failed_or_unknown_notice_carried_go_with_the_next_one() {
         let answer = || setup_required.then_some(NoticeAnswer::SetupRequired);
         let mut outbox = Outbox::default();
         outbox.wrote();
-        let first = outbox.next(&entries(5, "x"), None, conditions()).unwrap();
+        let first = outbox
+            .next(&entries(5, "x"), None, conditions(), None)
+            .unwrap();
         assert_eq!(ordinals(&first), vec![1, 2, 3, 4, 5]);
         assert_eq!(outbox.answered(Some(NoticeAnswer::Received)), After::Idle);
         // Entries 6 to 8 go out, and the notice fails or isn't taken.
         outbox.wrote();
-        let lost = outbox.next(&entries(8, "x"), None, conditions()).unwrap();
+        let lost = outbox
+            .next(&entries(8, "x"), None, conditions(), None)
+            .unwrap();
         assert_eq!(ordinals(&lost), vec![6, 7, 8]);
         outbox.answered(answer());
         assert!(
@@ -167,7 +193,9 @@ fn entries_a_failed_or_unknown_notice_carried_go_with_the_next_one() {
             "a notice that wasn't received leaves the outbox owing it"
         );
         // The next notice carries them again, with what was written since.
-        let next = outbox.next(&entries(9, "x"), None, conditions()).unwrap();
+        let next = outbox
+            .next(&entries(9, "x"), None, conditions(), None)
+            .unwrap();
         assert_eq!(
             ordinals(&next),
             vec![6, 7, 8, 9],
@@ -175,7 +203,9 @@ fn entries_a_failed_or_unknown_notice_carried_go_with_the_next_one() {
         );
         assert_eq!(outbox.answered(Some(NoticeAnswer::Received)), After::Idle);
         outbox.wrote();
-        let after = outbox.next(&entries(10, "x"), None, conditions()).unwrap();
+        let after = outbox
+            .next(&entries(10, "x"), None, conditions(), None)
+            .unwrap();
         assert_eq!(ordinals(&after), vec![10]);
     }
 }
@@ -184,19 +214,149 @@ fn entries_a_failed_or_unknown_notice_carried_go_with_the_next_one() {
 fn a_revert_reported_by_a_lost_notice_is_reported_again() {
     let mut outbox = Outbox::default();
     outbox.wrote();
-    outbox.next(&entries(5, "x"), None, conditions()).unwrap();
+    outbox
+        .next(&entries(5, "x"), None, conditions(), None)
+        .unwrap();
     outbox.answered(Some(NoticeAnswer::Received));
     outbox.changed_from(3);
-    let lost = outbox.next(&entries(4, "x"), None, conditions()).unwrap();
+    let lost = outbox
+        .next(&entries(4, "x"), None, conditions(), None)
+        .unwrap();
     assert_eq!(
         lost.events,
         vec![Event::TranscriptChanged { from_ordinal: 3 }]
     );
     outbox.answered(None);
-    let again = outbox.next(&entries(4, "x"), None, conditions()).unwrap();
+    let again = outbox
+        .next(&entries(4, "x"), None, conditions(), None)
+        .unwrap();
     assert_eq!(
         again.events,
         vec![Event::TranscriptChanged { from_ordinal: 3 }]
     );
     assert_eq!(ordinals(&again), vec![3, 4]);
+}
+
+fn counting(cache: &Cache) -> Counting<'_> {
+    cache.counting(&conditions().model)
+}
+
+fn with_surface_counts(conditions: Conditions) -> Conditions {
+    conditions
+        .with_system_tokens(SurfaceTokens::new(120, false))
+        .with_tools_tokens(SurfaceTokens::new(340, false))
+}
+
+fn compact_size(entries: &[Entry]) -> usize {
+    serde_json::to_vec(&entries.iter().map(compact).collect::<Vec<_>>())
+        .unwrap()
+        .len()
+}
+
+/// One user turn whose compact entries array is `size` bytes without counts.
+fn user_turn_of(size: usize) -> Vec<Entry> {
+    let turn = |text: String| {
+        let rows = [json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": text})];
+        let mut entries = opencode2::entries(&rows, 1, &Known::default()).unwrap();
+        number(0, &mut entries);
+        entries
+    };
+    let around = compact_size(&turn("a".into())) - 1;
+    // Words, so the tokenizer splits the text as it would prose.
+    let words = "lorem ".repeat((size - around) / 6);
+    let padding = "b".repeat(size - around - words.len());
+    let entries = turn(format!("{words}{padding}"));
+    assert_eq!(compact_size(&entries), size);
+    entries
+}
+
+/// A reader drops counts that come without their family, so a notice carrying any names
+/// it: entry counts, and the conditions' system and tool counts alone.
+#[test]
+fn a_notice_carrying_counts_names_their_family() {
+    let cache = Cache::default();
+    let mut outbox = Outbox::default();
+    outbox.wrote();
+    let notice = outbox
+        .next(
+            &entries(2, "x"),
+            None,
+            conditions(),
+            Some(&counting(&cache)),
+        )
+        .unwrap();
+    assert!(notice.entries.iter().all(carries_counts), "{notice:?}");
+    let sent = serde_json::to_value(&notice).unwrap();
+    assert_eq!(sent["token_family"], "claude-v5/1", "{sent}");
+    assert_eq!(sent["token_family_exact"], true, "{sent}");
+    outbox.answered(Some(NoticeAnswer::Received));
+
+    outbox.wrote();
+    let surface = outbox
+        .next(
+            &entries(2, "x"),
+            None,
+            with_surface_counts(conditions()),
+            Some(&counting(&cache)),
+        )
+        .unwrap();
+    assert!(surface.entries.is_empty(), "nothing new to carry");
+    assert_eq!(surface.token_family.as_deref(), Some("claude-v5/1"));
+    outbox.answered(Some(NoticeAnswer::Received));
+
+    outbox.wrote();
+    let bare = outbox
+        .next(
+            &entries(2, "x"),
+            None,
+            conditions(),
+            Some(&counting(&cache)),
+        )
+        .unwrap();
+    assert_eq!(
+        (bare.token_family, bare.token_family_exact),
+        (None, None),
+        "a notice carrying no count names no family"
+    );
+}
+
+/// Over the budget a notice's entries lose their counts first and are sent without
+/// them; only entries still over it are left out. The family stays while the
+/// conditions' counts do.
+#[test]
+fn over_its_budget_a_notice_drops_entry_counts_first_then_the_entries() {
+    let cache = Cache::default();
+    let fits_bare = user_turn_of(ENTRIES_BUDGET_BYTES);
+    for conditions in [conditions(), with_surface_counts(conditions())] {
+        let surface = conditions.system_tokens.is_some();
+        let mut outbox = Outbox::default();
+        outbox.wrote();
+        let notice = outbox
+            .next(&fits_bare, None, conditions, Some(&counting(&cache)))
+            .unwrap();
+        assert_eq!(ordinals(&notice), vec![1], "the entry fits without counts");
+        assert!(!notice.entries.iter().any(carries_counts));
+        assert_eq!(notice.token_family.is_some(), surface);
+    }
+    let mut counted = compact(&fits_bare[0]);
+    counting(&cache).add(&fits_bare[0], &mut counted);
+    assert!(
+        serde_json::to_vec(&[counted]).unwrap().len() > ENTRIES_BUDGET_BYTES,
+        "with its counts the entry is over the budget"
+    );
+
+    let mut outbox = Outbox::default();
+    outbox.wrote();
+    let over = user_turn_of(ENTRIES_BUDGET_BYTES + 1);
+    let notice = outbox
+        .next(
+            &over,
+            None,
+            with_surface_counts(conditions()),
+            Some(&counting(&cache)),
+        )
+        .unwrap();
+    assert!(notice.entries.is_empty());
+    assert_eq!(notice.newest.unwrap().digest, over[0].digest);
+    assert_eq!(notice.token_family.as_deref(), Some("claude-v5/1"));
 }
