@@ -1336,11 +1336,29 @@ impl Lane {
     }
 }
 impl OwnerLane {
+    /// [`OwnerLane::await_held_result`], then drop the stored entries for the call.
+    #[cfg(test)]
+    async fn await_held(
+        &self,
+        route: &Arc<dyn Route>,
+        session: &SessionHandle,
+        call_id: &str,
+    ) -> Value {
+        let result = self.await_held_result(route, session, call_id).await;
+        self.forget_late(call_id);
+        result
+    }
+    /// Drop the late results stored for held call `call_id`, once it took its result.
+    fn forget_late(&self, call_id: &str) {
+        if let Ok(mut ledger) = self.ledger.lock() {
+            let _ = ledger.forget_late(&self.module_id, call_id);
+        }
+    }
     /// Wait for held call `call_id`'s late result. The provider's one feed poller reads
     /// the feed for every waiting call, through this call's route among others, and
     /// wakes the call when an entry for it is stored. The stored entries stay until the
-    /// caller took the result ([`OwnerLane::took_late`]).
-    async fn await_held(
+    /// caller takes them with the call's outcome.
+    async fn await_held_result(
         &self,
         route: &Arc<dyn Route>,
         session: &SessionHandle,
@@ -1368,19 +1386,6 @@ impl OwnerLane {
                 return result;
             }
             waiter.woken().await;
-        }
-    }
-    /// Held call `call_id` took its late result, `outcome`: the feed's stored entries for
-    /// it go, in the transaction that records the outcome with the call when the caller
-    /// keeps a record of it.
-    fn took_late(&self, call_id: &str, log: Option<&dyn CallLog>, outcome: &Outcome) {
-        match log {
-            Some(log) => log.late(outcome),
-            None => {
-                if let Ok(mut ledger) = self.ledger.lock() {
-                    let _ = ledger.forget_late(&self.module_id, call_id);
-                }
-            }
         }
     }
     async fn freeze(
@@ -1574,9 +1579,14 @@ impl OwnerLane {
                             tokio::select! {
                                 biased;
                                 _ = &mut cancelled => Outcome::Cancelled,
-                                result = self.await_held(&route, &session, call_id) => {
+                                result = self.await_held_result(&route, &session, call_id) => {
                                     let outcome = bounded(tool, Outcome::Completed { result });
-                                    self.took_late(call_id, identity.log, &outcome);
+                                    match identity.log {
+                                        // Recorded with the call, in the write that takes
+                                        // the feed's stored entries for it.
+                                        Some(log) => log.late(&outcome),
+                                        None => self.forget_late(call_id),
+                                    }
                                     outcome
                                 }
                             }

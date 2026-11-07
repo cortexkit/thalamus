@@ -716,3 +716,30 @@ async fn a_lost_mutating_call_is_answered_outcome_unknown_and_never_sent_again()
         "a lost mutating call was sent again"
     );
 }
+
+/// Once the host's history holds a call's result, the call's record keeps only that it
+/// ran: a late `execute` of its key is told the result is no longer held, and the call
+/// isn't run again.
+#[tokio::test]
+async fn a_call_whose_result_the_history_holds_is_not_answered_again() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
+    let call = bash("call_15", json!({"command": "date"}));
+    let first = hosted.execute(call.clone()).await.unwrap();
+    assert_eq!(first["result"]["outcome"], "completed", "{first}");
+    hosted.runner.results_stored_for_test(
+        &hosted.reference,
+        &json!({"type": "message", "id": "e2", "parentId": "msg_1",
+            "timestamp": "2026-11-06T00:00:00.000Z",
+            "message": {"role": "toolResult", "toolCallId": "call_15", "content": []}}),
+    );
+    assert_eq!(
+        hosted.record("msg_1/call_15").unwrap().state,
+        CallState::Tombstone
+    );
+    assert_eq!(
+        hosted.execute(call).await.unwrap(),
+        json!({"accepted": false, "reason": super::durable::NO_LONGER_HELD})
+    );
+    assert_eq!(hosted.runs("bash"), 1);
+}
