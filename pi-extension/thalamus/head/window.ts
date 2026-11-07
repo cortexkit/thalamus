@@ -83,9 +83,9 @@ export function createWindow({ client, initial, persist = () => {}, queueOptions
     return { message: entry, parent_mid: parentMid(entry), tags: [] };
   }
 
-  // Only recovery walks behind the local handoff cursor, and it walks the whole active
-  // path back to the session's first entry: the runner numbers every entry from 1
-  // (llm-runner 0.8), whatever a compaction hides from the model.
+  // A resync walks the whole active path back to the session's first entry: the runner
+  // numbers every entry from 1 (llm-runner 0.8), whatever a compaction hides from the
+  // model, and a resync lists every entry it numbers.
   function snapshot(manager: EntryReader) {
     const reverse: SessionEntry[] = [];
     const nextEdits = new Map<string, EntryOf<"context_edit">>();
@@ -132,6 +132,41 @@ export function createWindow({ client, initial, persist = () => {}, queueOptions
     branchChanged = false;
   }
 
+  // Start the window at `acked`, the newest entry the runner's line holds, when that
+  // entry is on Pi's active path: the walk back from Pi's leaf ends there, so a head the
+  // module already holds costs its newest entries, not its history, and nothing before
+  // `acked` is kept. Answers the entries after it, newest first, or why the line must
+  // be rewritten instead: `initial` when `acked` isn't on the active path, `context_edit`
+  // when an edit was appended after it, since its target may be older than `acked` and
+  // the runner's line doesn't hold it edited.
+  function resume(manager: EntryReader, acked: string): SessionEntry[] | string {
+    const anchor = manager.getEntry(acked);
+    if (!anchor || !counted(anchor)) return "initial";
+    const newer: SessionEntry[] = [];
+    const visited = new Set<string>();
+    let id = manager.getLeafId();
+    while (id !== acked) {
+      if (id === null || id === undefined || visited.has(id)) return "initial";
+      visited.add(id);
+      const entry = manager.getEntry(id);
+      if (!entry) return "initial";
+      if (entry.type === "context_edit") return "context_edit";
+      newer.push(entry);
+      id = entry.parentId;
+    }
+    parents = new Map();
+    edits = new Map();
+    entries = [];
+    positions = new Map();
+    seen = new Set([acked]);
+    parentAnchor = acked;
+    tailId = acked;
+    cursor = { mid: acked, digest: digest(anchor) };
+    initialized = true;
+    branchChanged = false;
+    return newer;
+  }
+
   function handoff(manager: EntryReader, step: boolean): Handoff {
     let reason: string | null = initialized ? null : "initial";
     let next: SessionEntry[] = [];
@@ -160,15 +195,22 @@ export function createWindow({ client, initial, persist = () => {}, queueOptions
     let walked = false;
     if (reason === "initial") {
       // A first walk only rewrites the runner's line when the line disagrees with the
-      // journal. A line that holds nothing yet, or whose newest acknowledged entry is
-      // on the active path, just takes the entries after what it holds.
-      snapshot(manager);
-      walked = true;
+      // journal. A line that holds nothing yet takes every entry on the path as appended
+      // entries; one whose newest acknowledged entry is on the active path takes the
+      // entries after it.
       const acked = state.acked?.mid ?? null;
-      const from = acked === null ? -1 : positions.get(acked);
-      if (from !== undefined) {
-        next = entries.slice(from + 1);
+      if (acked === null) {
+        snapshot(manager);
+        walked = true;
+        next = entries.slice();
         reason = null;
+      } else {
+        const resumed = resume(manager, acked);
+        if (typeof resumed === "string") reason = resumed;
+        else {
+          next = resumed;
+          reason = null;
+        }
       }
     }
     if (reason) {

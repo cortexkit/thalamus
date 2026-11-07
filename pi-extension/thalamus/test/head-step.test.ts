@@ -96,9 +96,9 @@ test("a request renders from the module's plan, after the queue drains", async (
 });
 
 // A session manager over `entries` that records the id of every entry it is asked for.
-function counting(entries: readonly TestEntry[]) {
+function counting(entries: readonly TestEntry[], leaf?: string) {
   const looked: string[] = [];
-  const inner = manager(entries);
+  const inner = leaf === undefined ? manager(entries) : manager(entries, leaf);
   return { looked, getLeafId: inner.getLeafId, getEntry: (id: string) => { looked.push(id); return inner.getEntry(id); } };
 }
 const call = (id: string, parentId: string | null, callId: string): TestEntry => ({ type: "message", id, parentId,
@@ -171,6 +171,20 @@ test("a plan naming an entry off the active path is refused as stale", async () 
   const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
   await assert.rejects(step.render({}, manager(entries)), { code: "plan_stale" });
   assert.deepEqual(module.refusals.map((refusal) => refusal.reason), ["plan_stale"]);
+});
+
+// A plan cut at an entry Pi's path has left (a branch the person moved away from) is
+// refused without walking the session back to its first entry.
+test("a plan cut at an entry off the active path is refused without walking the whole path", async () => {
+  const entries = Array.from({ length: 200 }, (_, n) => message(`e${n}`, n ? `e${n - 1}` : null, n % 2 ? "assistant" : "user", `${n}`));
+  entries.push(message("x", "e150", "user", "abandoned branch"));
+  const plan = { items: [{ item: "keep", mid: "e100", parts: [] }], drop: {}, through: "x", last_tag: 0 };
+  const module = connection({ answer: { plan } });
+  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
+  const journal = counting(entries, "e199");
+  await assert.rejects(step.render({}, journal), { code: "plan_stale" });
+  const deepest = Math.min(...journal.looked.filter((id) => id !== "x").map((id) => Number(id.slice(1))));
+  assert.ok(deepest >= 100, `the walk looked as far back as e${deepest}`);
 });
 
 test("a session the module says needn't ask stops asking after the first answer", async () => {
@@ -341,10 +355,33 @@ test("no marker is added when the module no longer waits for one, or none was as
   const withdrawn = markerOf(async () => ({}));
   withdrawn.install({ marker: "mk1" });
   assert.equal(await withdrawn.boundary({}, manager(entries)), undefined);
-  const written = markerOf(async () => assert.fail("already written"));
+  // A marker already written after its cut, by an earlier boundary, isn't written again,
+  // and isn't asked for again.
+  let asked = 0;
+  const written = markerOf(async () => {
+    asked++;
+    return { id: "mk1", summary: "s", checkpoint: { checkpoint: 1, through: "a" } };
+  });
   written.install({ marker: "mk1" });
   const withMarker = [...entries, { type: "compaction", id: "k", parentId: "a", details: { [MARKER_DETAIL]: "mk1" } }];
   assert.equal(await written.boundary({}, manager(withMarker)), undefined);
+  assert.equal(await written.boundary({}, manager(withMarker)), undefined);
+  assert.equal(asked, 1);
+});
+
+// A marker's check walks back from Pi's leaf only to the marker's cut, however long the
+// session before it.
+test("a marker looks only at the entries after its cut", async () => {
+  const entries = Array.from({ length: 50 }, (_, n) => message(`e${n}`, n ? `e${n - 1}` : null, n % 2 ? "assistant" : "user", `${n}`));
+  const marker = { id: "mk1", summary: "s", checkpoint: { checkpoint: 40, through: "e40" } };
+  const marking = markerOf(async () => marker);
+  marking.install({ marker: "mk1" });
+  const looked: string[] = [];
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const reader = fake<EntryReader>({ getLeafId: () => "e49", getEntry: (id: string) => { looked.push(id); return byId.get(id); } });
+  const appended = await marking.boundary({}, reader);
+  assert.equal((appended!.entries![0] as Observed).firstKeptEntryId, "e41");
+  assert.deepEqual(looked.filter((id) => Number(id.slice(1)) < 40), [], "the walk went past the cut");
 });
 
 // A fake Pi package at `version`, as `readPiPackage` finds one: `dist/cli.js` beside

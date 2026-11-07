@@ -72,6 +72,42 @@ test("a_first_walk_appends_unless_the_runner_line_disagrees", async (t) => {
   assert.equal(stray.window.context({}, stray.manager).reason, "initial");
   await stray.window.queue.idle();
   assert.equal(stray.batches.filter((batch) => batch.resync).length, 1);
+  // ... and so does one whose newest entry is still in Pi's session, on a branch Pi left.
+  const left = rig(t, [...chain(3), message("x", "m0")], { initial: { lineage: "line", first_ordinal: 0,
+    acked: { mid: "x", ordinal: 1 } } });
+  left.manager.branch("m2");
+  assert.equal(left.window.context({}, left.manager).reason, "initial");
+  await left.window.queue.idle();
+  const [resync] = left.batches.filter((batch) => batch.resync);
+  assert.deepEqual(resync.messages.map(({ mid }) => mid), ["m0", "m1", "m2"]);
+});
+
+// A head the module already holds up to its newest entry resumes there: the first walk
+// ends at that entry instead of the session's first, nothing before it is kept, and the
+// entries Pi appends next go out after it.
+test("a_head_the_module_holds_resumes_from_its_newest_entry_without_walking_its_history", async (t) => {
+  const r = rig(t, chain(1000), { initial: { lineage: "line", first_ordinal: 1, acked: { mid: "m999", ordinal: 1000 } } });
+  assert.equal(r.window.context({}, r.manager).reason, null);
+  await r.window.queue.idle();
+  assert.ok(r.manager.calls.getEntry <= 3, `the first walk looked up ${r.manager.calls.getEntry} entries`);
+  assert.deepEqual(r.batches.flatMap((batch) => batch.messages), []);
+  r.manager.append(message("m1000", "m999"));
+  assert.equal(r.window.context({}, r.manager).reason, null);
+  await r.window.queue.idle();
+  assert.deepEqual(r.batches.flatMap((batch) => batch.messages.map(({ mid, parent_mid }) => [mid, parent_mid])),
+    [["m1000", "m999"]]);
+});
+
+// An edit Pi appended after the newest entry the module holds may edit an older one,
+// which the module holds unedited: the first walk rewrites the line with the edit.
+test("an_edit_after_the_newest_entry_the_module_holds_rewrites_the_line_on_resume", async (t) => {
+  const seed = [...chain(3), { type: "context_edit", id: "edit", parentId: "m2", targetId: "m0", replacement: { content: "edited" } }];
+  const r = rig(t, seed, { initial: { lineage: "line", first_ordinal: 1, acked: { mid: "m2", ordinal: 3 } } });
+  assert.equal(r.window.context({}, r.manager).reason, "context_edit");
+  await r.window.queue.idle();
+  const [resync] = r.batches.filter((batch) => batch.resync);
+  assert.deepEqual(resync.messages.map(({ mid }) => mid), ["m0", "m1", "m2"]);
+  assert.deepEqual(resync.messages[0]!.edit, seed[3]);
 });
 
 for (const [name, change] of [
