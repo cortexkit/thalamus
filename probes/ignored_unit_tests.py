@@ -183,6 +183,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_before_the_window_answer_as_the_whole_transcript",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_worker_rows_wait_for_astrocyte_then_go",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_slow_server_is_kept",
+    # The same server: one that exits is started again with no operation asking, and one
+    # that answers no liveness probe for the (shortened) budget is replaced.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_an_exited_server_is_started_again_unasked",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_hung_server_is_replaced_after_its_probes_fail",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_model_switch_starts_no_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_selection",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_foreign_agent_is_refused_then_replaced",
@@ -196,6 +200,11 @@ LOCAL_HOST_BINARY = {
     # lists, through turns, new views, an undo, a reconnected event stream and an
     # eviction, and a read of a kept window asks the server nothing.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_kept_windows_are_the_windows_the_server_lists",
+    # The same server: a kept transcript outlives a reconnect only when the session's
+    # durable log lists everything the stream missed, and a read after a message gone from
+    # a long session stops at once.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_kept_transcript_outlives_a_reconnect_its_log_accounts_for",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_read_after_a_message_gone_from_a_long_session_stops_at_once",
     # The same server: a tool result's image stored with the record an earlier build wrote
     # (no media_ref, no media index row) gets its record from the media backfill after a
     # module restart, and its session's history version rises once.

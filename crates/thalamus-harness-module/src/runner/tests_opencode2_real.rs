@@ -3683,6 +3683,17 @@ async fn real_opencode2_a_step_with_nothing_new_asks_the_server_nothing() {
         after.0 > before.0 && after.1 > before.1,
         "a step whose newest message isn't stored didn't bring the session in: {before:?} -> {after:?}"
     );
+    // OpenCode announced an in-place rewrite of a stored message that no pass has read
+    // yet: a step whose newest message is stored still brings the session in, or the
+    // step would read the message as it was before the rewrite.
+    rig.running.host().test_rewrote(&native, &newest);
+    let before_rewrite = asked();
+    let (_, answer) = step(newest.clone()).await;
+    assert_eq!(answer["managed"], true, "{answer}");
+    assert!(
+        asked().0 > before_rewrite.0,
+        "a step skipped its pass while a rewrite of a stored message waited for one"
+    );
     rig.call(&binding, "run.cancel", json!({"run_id": run_id}))
         .await;
     rig.running.shutdown().await;
@@ -6451,8 +6462,9 @@ async fn real_opencode2_kept_windows_are_the_windows_the_server_lists() {
     head.turn(&rig).await;
     quiet.push(kept_window_is_listed(&rig, &reference, &native, "the turn after the undo").await);
 
-    // The driver's event stream connects again: one read reads the window again.
-    rig.running.host().events_connected().await;
+    // The driver's event stream connects again without reading what the session missed:
+    // one read reads the window again.
+    rig.running.host().events_connected(&[]).await;
     let reread = kept_window_is_listed(&rig, &reference, &native, "after reconnecting").await;
     assert!(
         reread > 0,
@@ -6477,6 +6489,311 @@ async fn real_opencode2_kept_windows_are_the_windows_the_server_lists() {
     assert!(
         quiet.iter().all(|requests| *requests == 0),
         "reads of a kept window asked the server: {quiet:?}"
+    );
+    rig.running.shutdown().await;
+}
+
+/// A read of a session's messages after one the session no longer holds (an undo removed
+/// it) learns that from the server at once, by asking for that message, instead of paging
+/// through the whole session to find it isn't in it. A read after one it holds deeper than
+/// a page still answers what the server lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_read_after_a_message_gone_from_a_long_session_stops_at_once() {
+    const SIZE: usize = 1000;
+    let rig = Rig::start("real-opencode2-gone-anchor").await;
+    let (prompt, reply) = cost_shapes(&rig).await;
+    let id = "ses_goneanchor01";
+    seed_cost_history(&rig, id, &prompt, &reply, SIZE);
+    let mut rig = rig;
+    rig.restart().await;
+    let host = rig.running.host();
+    let before = window_requests(id);
+    let read = host
+        .finished_messages_after(id, Some("msg_000000000000goneBENCHxxxxx"))
+        .await
+        .unwrap();
+    assert!(
+        read.is_none(),
+        "a read after a message the session doesn't hold"
+    );
+    let made = window_requests(id) - before;
+    assert!(
+        made <= 2,
+        "{made} requests to learn a message is gone from a session of {SIZE}"
+    );
+    // An anchor deeper than a page is found by paging, as before.
+    let whole = host.server_messages_after(id, None).await.unwrap().unwrap();
+    let anchor = whole[whole.len() - 451]["id"].as_str().unwrap().to_owned();
+    let kept = host
+        .finished_messages_after(id, Some(&anchor))
+        .await
+        .unwrap()
+        .expect("the anchor is in the session");
+    let fresh = host
+        .server_messages_after(id, Some(&anchor))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.len(), 450);
+    assert!(kept == fresh, "{}", first_difference(&kept, &fresh));
+    rig.running.shutdown().await;
+}
+
+/// Rewrite stored assistant message `mid` of `session` behind the server's back, as
+/// OpenCode does when it replaces a message's content: each of its text parts says `text`,
+/// and the session's durable sequence moves on by one. With `listed`, the session's log
+/// also lists the `session.message.content.updated` event at that sequence; OpenCode
+/// 2.2.3 itself keeps a session's sequence but stores none of its events, so its log
+/// lists nothing. Nothing goes out on the event stream, so while the driver's stream is
+/// down this is a change the stream lost, as a dropped connection does.
+fn rewrite_unannounced(rig: &Rig, session: &str, mid: &str, text: &str, listed: bool) {
+    let mut db = server_store(rig);
+    let tx = db.transaction().unwrap();
+    let parts: Vec<(i64, String)> = tx
+        .prepare("SELECT ordinal, data FROM session_part WHERE message_id=?1 ORDER BY ordinal")
+        .unwrap()
+        .query_map([mid], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut content = Vec::new();
+    for (ordinal, data) in &parts {
+        let mut part: Value = serde_json::from_str(data).unwrap();
+        if part["type"] == "text" {
+            part["text"] = json!(text);
+            tx.execute(
+                "UPDATE session_part SET data=?1 WHERE message_id=?2 AND ordinal=?3",
+                rusqlite::params![part.to_string(), mid, ordinal],
+            )
+            .unwrap();
+        }
+        content.push(part);
+    }
+    // A message whose content has no rows of its own keeps it in the message's row.
+    if parts.is_empty() {
+        let data: String = tx
+            .query_row(
+                "SELECT data FROM session_message WHERE session_id=?1 AND id=?2",
+                [session, mid],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut data: Value = serde_json::from_str(&data).unwrap();
+        for part in data["content"].as_array_mut().into_iter().flatten() {
+            if part["type"] == "text" {
+                part["text"] = json!(text);
+            }
+            content.push(part.clone());
+        }
+        tx.execute(
+            "UPDATE session_message SET data=?1 WHERE session_id=?2 AND id=?3",
+            rusqlite::params![data.to_string(), session, mid],
+        )
+        .unwrap();
+    }
+    assert!(
+        content.iter().any(|part| part["type"] == "text"),
+        "message {mid} has no text to rewrite: {content:?}"
+    );
+    let seq = next_sequence(&tx, session);
+    if listed {
+        list_event(
+            &tx,
+            session,
+            seq,
+            "session.message.content.updated",
+            &json!({"sessionID": session, "messageID": mid, "content": content}),
+        );
+    }
+    tx.commit().unwrap();
+}
+
+/// Move `session`'s durable sequence on by one in the server's store, as each of its
+/// events does, and answer the new sequence.
+fn next_sequence(tx: &rusqlite::Transaction, session: &str) -> i64 {
+    let seq = tx
+        .query_row(
+            "SELECT seq FROM event_sequence WHERE aggregate_id=?1",
+            [session],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+        + 1;
+    tx.execute(
+        "UPDATE event_sequence SET seq=?1 WHERE aggregate_id=?2",
+        rusqlite::params![seq, session],
+    )
+    .unwrap();
+    seq
+}
+
+/// List an event of `kind` (version 1) with `data` at sequence `seq` in `session`'s
+/// durable log in the server's store, where its log route reads events from. The stored
+/// type names the version after the type, as OpenCode 2.2.3 stores it.
+fn list_event(tx: &rusqlite::Transaction, session: &str, seq: i64, kind: &str, data: &Value) {
+    let created_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    tx.execute(
+        "INSERT INTO event (id, aggregate_id, seq, created, type, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            format!("evt_unannounced{seq:011}"),
+            session,
+            seq,
+            created_ms,
+            format!("{kind}.1"),
+            data.to_string()
+        ],
+    )
+    .unwrap();
+}
+
+/// Take the driver's event stream down, make `change` while it is down, and let it
+/// connect again; answers once the driver has dealt with what the stream missed.
+async fn while_the_stream_is_down(rig: &Rig, change: impl FnOnce()) {
+    let driver = rig.running.driver();
+    let connections = driver.stream_connections();
+    driver.keep_stream_down(true);
+    // The driver leaves the stream as soon as it is told to; this is ample.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    change();
+    driver.keep_stream_down(false);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while driver.stream_connections() == connections {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the event stream never connected again"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// A session's kept transcript outlives the driver's event stream dropping when the
+/// session's durable log accounts for everything the stream missed: nothing at all (what
+/// OpenCode 2.2.3 says when nothing happened), or events it lists, whose rewritten
+/// messages are then read again by id. The kept window stays the window the server
+/// lists, read afresh, with no read of the window itself. A change the log doesn't list
+/// (OpenCode 2.2.3 keeps a session's sequence, not its events) or a log that can't be
+/// read through drops the kept transcript, and the window is read from the server again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_kept_transcript_outlives_a_reconnect_its_log_accounts_for() {
+    let rig = Rig::start("real-opencode2-reconnect-log").await;
+    let binding = rig.binding("ses_reconnect_log");
+    for (prompt, send) in [("First question.", "log-1"), ("Second question.", "log-2")] {
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": prompt, "send_id": send, "model": model()}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+    }
+    let native = native_of(&rig, &binding);
+    let rows = server_api(
+        &rig,
+        "GET",
+        &format!("/api/session/{native}/message?order=asc&limit=50"),
+        None,
+    );
+    let rows = rows["data"].as_array().unwrap().clone();
+    let ids_of = |kind: &str| -> Vec<String> {
+        rows.iter()
+            .filter(|row| row["type"] == kind)
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let (first, replies) = (ids_of("user")[0].clone(), ids_of("assistant"));
+    assert_eq!(replies.len(), 2, "{rows:?}");
+    let host = rig.running.host();
+    // The window from the first prompt on, as the host keeps it and as the server lists
+    // it, and how many requests the kept read made.
+    let window = || async {
+        host.bring_in(&native).await.unwrap();
+        let before = window_requests(&native);
+        let kept = host
+            .finished_messages_after(&native, Some(&first))
+            .await
+            .unwrap()
+            .unwrap();
+        let made = window_requests(&native) - before;
+        let listed = host
+            .server_messages_after(&native, Some(&first))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(kept == listed, "{}", first_difference(&kept, &listed));
+        (kept, made)
+    };
+    let says = |kept: &[crate::runner::store::harness_content::Row], mid: &str, text: &str| {
+        kept.iter()
+            .find(|row| row["id"] == mid)
+            .is_some_and(|row| row.to_string().contains(text))
+    };
+    window().await;
+    assert!(
+        !host.bring_in(&native).await.unwrap(),
+        "a pass that found nothing new said it handed something over"
+    );
+
+    // Nothing happened while the stream was down.
+    while_the_stream_is_down(&rig, || {}).await;
+    let (_, made) = window().await;
+    assert_eq!(
+        made, 0,
+        "the window was read again after a reconnect that missed nothing"
+    );
+
+    // A stored reply was rewritten meanwhile, and the log lists the event.
+    while_the_stream_is_down(&rig, || {
+        rewrite_unannounced(&rig, &native, &replies[0], "A rewritten answer.", true)
+    })
+    .await;
+    let (kept, made) = window().await;
+    assert_eq!(
+        made, 0,
+        "the window was read again after a reconnect its log accounts for"
+    );
+    assert!(says(&kept, &replies[0], "A rewritten answer."));
+
+    // Another was rewritten, and the log lists nothing, as OpenCode 2.2.3's does.
+    while_the_stream_is_down(&rig, || {
+        rewrite_unannounced(&rig, &native, &replies[1], "Rewritten unlisted.", false)
+    })
+    .await;
+    let (kept, made) = window().await;
+    assert!(
+        made > 0,
+        "a kept transcript outlived a change its log doesn't list"
+    );
+    assert!(says(&kept, &replies[1], "Rewritten unlisted."));
+
+    // An event whose stored data isn't even JSON breaks the session's log from here on:
+    // the server can't read it back.
+    while_the_stream_is_down(&rig, || {
+        let mut db = server_store(&rig);
+        let tx = db.transaction().unwrap();
+        let seq = next_sequence(&tx, &native);
+        tx.execute(
+            "INSERT INTO event (id, aggregate_id, seq, created, type, data) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+            rusqlite::params![
+                format!("evt_unreadable{seq:011}"),
+                &native,
+                seq,
+                "session.message.content.updated.1",
+                "{not json"
+            ],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    })
+    .await;
+    let (_, made) = window().await;
+    assert!(
+        made > 0,
+        "a kept transcript whose log couldn't be read outlived the reconnect"
     );
     rig.running.shutdown().await;
 }
@@ -7017,6 +7334,113 @@ async fn real_opencode2_slow_server_is_kept() {
     rig.running.shutdown().await;
 }
 
+/// Wait up to `seconds` for the shared server to run under a process other than `old`,
+/// asking nothing of it meanwhile, and answer the new process id.
+async fn replaced_server(rig: &Rig, old: u32, seconds: u64) -> u32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    loop {
+        match rig.running.server_pid().await {
+            Some(pid) if pid != old => return pid,
+            _ => {}
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the server wasn't replaced within {seconds} s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// A shared server that exits is started again by the module itself, with no operation
+/// asking for it: every head depends on it, and a head's terminal and the driver's
+/// passes reach it only through it. The new server then carries the head's next turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_an_exited_server_is_started_again_unasked() {
+    let mut rig = Rig::start("real-opencode2-exited-server").await;
+    let binding = rig.binding("ses_exited_server");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let pid = rig.running.server_pid().await.expect("a running server");
+    // The runner's watcher asks after the session's state now and then, which starts a
+    // server too; it stops here, so nothing but the host's own watch starts one.
+    rig._watcher.abort();
+    let killed = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let new = replaced_server(&rig, pid, 60).await;
+    rig._watcher = rig.runner.spawn_watcher();
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Second turn.", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rig.running.server_pid().await, Some(new));
+    rig.running.shutdown().await;
+}
+
+/// A shared server that answers nothing at all for the whole liveness budget is hung:
+/// the module stops it and starts a new one, which carries the head's next turn. Paused
+/// for less than the budget, it is kept. The budget is shortened here; the module's own is
+/// minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_hung_server_is_replaced_after_its_probes_fail() {
+    use std::time::Duration;
+    let rig = Rig::start("real-opencode2-hung-server").await;
+    rig.running.host().set_watch(crate::opencode2::Watch {
+        every: Duration::from_millis(200),
+        probe_every: Duration::from_secs(1),
+        probe_wait: Duration::from_secs(1),
+        hung_after: Duration::from_secs(8),
+        hung_probes: 4,
+        ..Default::default()
+    });
+    let binding = rig.binding("ses_hung_server");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // Paused for less than the budget: kept.
+    let (paused, pid) = rig.running.pause_server().await.expect("a running server");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    drop(paused);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        rig.running.server_pid().await,
+        Some(pid),
+        "a briefly paused server was replaced"
+    );
+    // Paused for good: replaced.
+    let (paused, _) = rig.running.pause_server().await.expect("a running server");
+    let new = replaced_server(&rig, pid, 60).await;
+    // The paused process is gone, so there is nothing left to resume.
+    std::mem::forget(paused);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Second turn.", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rig.running.server_pid().await, Some(new));
+    rig.running.shutdown().await;
+}
+
 /// A stand-in Astrocyte answering `watermark.get` with whatever `response` holds, wrapped
 /// in `result` as Astrocyte's management surface sends it.
 struct Astrocyte {
@@ -7237,6 +7661,31 @@ async fn real_opencode2_an_undo_is_confirmed_by_id_before_history_is_rewritten()
 
     // The server lists the second prompt after its reply: the first stored message a
     // pass meets is the prompt, not the runner's newest.
+    let host = rig.running.host();
+    let kept_is_listed = |label: &'static str| {
+        let native = native.clone();
+        let anchor = users[0].to_owned();
+        async move {
+            host.bring_in(&native).await.unwrap();
+            let kept = host
+                .finished_messages_after(&native, Some(&anchor))
+                .await
+                .unwrap()
+                .unwrap();
+            let listed = host
+                .server_messages_after(&native, Some(&anchor))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                kept == listed,
+                "{label}: {}",
+                first_difference(&kept, &listed)
+            );
+        }
+    };
+    // The host keeps the session's transcript from the first prompt on.
+    kept_is_listed("before the order changed").await;
     swap_listed_order(&rig, &native, users[1], replies[1]);
     let order = listed(&rig, &native);
     let at = |id: &str| order.iter().position(|listed| listed == id).unwrap();
@@ -7249,7 +7698,10 @@ async fn real_opencode2_an_undo_is_confirmed_by_id_before_history_is_rewritten()
         "history was rewritten with nothing undone"
     );
     assert_eq!(newest(), second_reply);
+    // What the host keeps is what the server lists, in its new order.
+    kept_is_listed("in the server's new order").await;
     swap_listed_order(&rig, &native, users[1], replies[1]);
+    kept_is_listed("in the server's order again").await;
 
     // A person undoes the second turn: the server removes its prompt and everything after.
     server_api(
@@ -7608,6 +8060,50 @@ async fn store_contention_never_ends_a_running_turn() {
     driver.pass_succeeded();
     assert_eq!(f.runner.step_refusal(&key), None);
     assert_eq!(status().await["state"], "completed");
+}
+
+/// A model request's step needs the driver's pass first unless the newest message it
+/// renders is already stored and no rewrite of a stored message waits for a pass: then a
+/// pass would bring nothing the step reads. A message the runner doesn't store yet, or a
+/// rewrite OpenCode announced since the last pass, needs one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_needs_a_pass_unless_its_newest_message_is_stored_and_no_rewrite_waits() {
+    use crate::opencode2::driver::TestDriver;
+    let f = super::tests::fixture();
+    let key = owner().session_ref().unwrap();
+    let reply = f
+        .call(
+            &owner(),
+            "session.send",
+            json!({"prompt": "hello", "send_id": "needed-1",
+                "model": {"provider": "anthropic", "model": "claude-opus-5"}}),
+        )
+        .await
+        .unwrap();
+    assert!(reply["run_id"].is_string(), "{reply}");
+    f.host.answer(&f.host.only(), "the answer", None);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let newest = loop {
+        if let Some(newest) = f.runner.newest_stored_mid(&key).unwrap() {
+            break newest;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session never stored a message"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let driver = TestDriver::hosting(&f.runner, &key);
+    assert!(
+        !driver.bring_in_needed(&newest),
+        "stored, with no rewrite waiting"
+    );
+    assert!(driver.bring_in_needed("msg_never_stored"), "not stored yet");
+    driver.rewrote(&newest);
+    assert!(
+        driver.bring_in_needed(&newest),
+        "stored, with a rewrite waiting for a pass"
+    );
 }
 
 /// Turn notes reach the Anthropic auth plugin, played here by a stand-in loaded into the

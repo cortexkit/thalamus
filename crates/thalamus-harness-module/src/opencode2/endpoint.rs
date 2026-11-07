@@ -542,20 +542,17 @@ impl Endpoint {
     }
 
     /// Whether a model request of session `native` whose newest stored message is `newest`
-    /// needs the session's new messages brought in before it is answered: it does unless
-    /// the runner already stores that message. This reads the runner's store alone, so it
-    /// doesn't know of a stored message OpenCode rewrote in place since the last pass,
-    /// which only the driver tracks and a pass reads again.
+    /// needs the session's new messages brought in before it is answered. It doesn't only
+    /// when the runner already stores that message and the driver holds no in-place
+    /// rewrite of a stored message waiting for a pass, since a pass would then bring
+    /// nothing the step reads. A request that names no message always needs one.
     fn bring_in_needed(&self, native: &str, newest: Option<&str>) -> bool {
-        let (Some(mid), Some((_, reference))) = (newest, self.host.hosted(native)) else {
-            return true;
-        };
-        !self.runner.message_stored(&reference, mid).unwrap_or(false)
+        newest.is_none_or(|mid| self.host.bring_in_needed(native, mid))
     }
 
-    /// Bring session `native`'s new messages in, answering whether the pass found
-    /// anything new. The host's pass doesn't report that, so a pass that ran counts as
-    /// having found something, and the request's limits bring the session in again.
+    /// Bring session `native`'s new messages in, answering whether the pass handed the
+    /// runner anything (new or changed messages, or an undo), so a request's limits can
+    /// skip a second pass when the first found nothing.
     async fn bring_in(&self, native: &str) -> Result<bool, &'static str> {
         #[cfg(test)]
         {
@@ -568,8 +565,7 @@ impl Endpoint {
         self.host
             .bring_in(native)
             .await
-            .map_err(|error| bring_in_failure(&error))?;
-        Ok(true)
+            .map_err(|error| bring_in_failure(&error))
     }
 
     /// Put the run limits the session froze on a model request's surface, and answer a

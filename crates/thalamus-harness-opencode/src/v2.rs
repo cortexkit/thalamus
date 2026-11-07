@@ -274,3 +274,79 @@ impl Client {
         Ok(reply["data"].clone())
     }
 }
+
+/// What [`Client::session_log`] read of a session's durable event log.
+#[derive(Debug)]
+pub struct SessionLog {
+    /// The session's durable events after the sequence asked for, oldest first, each as
+    /// the server sends it: `{id, created, type, durable: {aggregateID, seq, version},
+    /// data}`.
+    pub events: Vec<Value>,
+    /// The sequence the server's log holds every one of the session's events through,
+    /// from the log's closing `log.synced` marker; `None` when the session has no durable
+    /// event at all.
+    pub synced: Option<u64>,
+}
+
+impl Client {
+    /// The durable events of `session` after its sequence `after`, read from the server's
+    /// session log, `GET /api/experimental/session/:id/log?after=<seq>&follow=false`.
+    /// OpenCode marks the route experimental; this reads it as OpenCode 2.2.3 (the version
+    /// the module pins) serves it: server-sent events, one `data:` line per event with a
+    /// sequence above `after`, then one `log.synced` marker naming the sequence the log
+    /// was read through. A read that doesn't reach the marker within the budget, or whose
+    /// events outgrow a page of messages, fails, so a caller never takes a partial log
+    /// for the whole of it.
+    pub async fn session_log(&self, session: &str, after: u64) -> Result<SessionLog, RunnerError> {
+        use http_body_util::BodyExt;
+        let path = format!(
+            "/api/experimental/session/{}/log?after={after}&follow=false",
+            segment(session)
+        );
+        tokio::time::timeout(BUDGET, async {
+            let mut body = self.http.stream_at(&path, BUDGET).await?;
+            let mut events = Vec::new();
+            let mut pending: Vec<u8> = Vec::new();
+            // How much of `pending` holds no line end, and how much was read in all.
+            let mut searched = 0;
+            let mut read = 0;
+            loop {
+                let frame = match body.frame().await {
+                    Some(Ok(frame)) => frame,
+                    Some(Err(_)) => return Err(RunnerError::Transport),
+                    None => return Err(RunnerError::InvalidResponse),
+                };
+                let Some(bytes) = frame.data_ref() else {
+                    continue;
+                };
+                read += bytes.len();
+                if read > PAGE_BYTES {
+                    return Err(RunnerError::TooLarge);
+                }
+                pending.extend_from_slice(bytes);
+                let mut start = 0;
+                while let Some(end) = pending[searched..].iter().position(|byte| *byte == b'\n') {
+                    let line = &pending[start..searched + end];
+                    start = searched + end + 1;
+                    searched = start;
+                    let Some(data) = line.strip_prefix(b"data:") else {
+                        continue;
+                    };
+                    let item: Value =
+                        serde_json::from_slice(data).map_err(|_| RunnerError::InvalidResponse)?;
+                    if item["type"] == "log.synced" {
+                        return Ok(SessionLog {
+                            events,
+                            synced: item["seq"].as_u64(),
+                        });
+                    }
+                    events.push(item);
+                }
+                pending.drain(..start);
+                searched = pending.len();
+            }
+        })
+        .await
+        .map_err(|_| RunnerError::Transport)?
+    }
+}

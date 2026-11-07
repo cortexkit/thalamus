@@ -75,6 +75,15 @@ pub struct Driver {
     /// since the last pass. A pass reads only messages newer than the newest the runner
     /// stores, so it reads each of these again by id for the host's kept transcript.
     rewritten: Mutex<HashMap<String, std::collections::BTreeSet<String>>>,
+    /// Per session, the newest durable sequence of its events the stream delivered: where
+    /// a read of the session's log starts after the stream drops ([`Self::connected`]).
+    seqs: Mutex<HashMap<String, u64>>,
+    /// For tests: `true` keeps the event stream down (it is left, and not connected
+    /// again until this is `false`), and how many times it connected.
+    #[cfg(test)]
+    stream_down: tokio::sync::watch::Sender<bool>,
+    #[cfg(test)]
+    connections: std::sync::atomic::AtomicU64,
 }
 
 impl Driver {
@@ -86,7 +95,12 @@ impl Driver {
             passes: Mutex::new(HashMap::new()),
             handed: Mutex::new(HashMap::new()),
             rewritten: Mutex::new(HashMap::new()),
+            seqs: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            stream_down: tokio::sync::watch::channel(false).0,
+            #[cfg(test)]
+            connections: Default::default(),
         });
         tokio::spawn(follow(Arc::downgrade(&driver)));
         driver
@@ -124,7 +138,10 @@ impl Driver {
                         .entry(native.clone())
                         .or_default() += 1;
                 }
-                let outcome = driver.pass(&native, false).await;
+                let outcome = driver
+                    .pass(&native, false)
+                    .await
+                    .map(|(activity, _)| activity);
                 driver.note(&native, &outcome);
                 Some(outcome)
             }
@@ -134,7 +151,7 @@ impl Driver {
     /// Take `event`, one the server published for hosted session `native`: schedule a
     /// pass when it can change what the runner holds, and pass the reply events among
     /// them to the session's live task, which turns them into live frames.
-    fn event(self: &Arc<Self>, native: &str, event: &Value) {
+    pub(super) fn event(self: &Arc<Self>, native: &str, event: &Value) {
         let kind = event["type"].as_str().unwrap_or_default();
         #[cfg(test)]
         {
@@ -157,11 +174,7 @@ impl Driver {
             // content, which can be a message the runner already stores and so one no
             // pass reads again.
             "session.message.content.updated" => {
-                let data = &event["data"];
-                if let Some(mid) = data["messageID"]
-                    .as_str()
-                    .or_else(|| data["assistantMessageID"].as_str())
-                {
+                if let Some(mid) = rewritten_message(&event["data"]) {
                     self.rewritten
                         .lock()
                         .unwrap()
@@ -177,6 +190,16 @@ impl Driver {
         }
         if live::relevant(event) {
             self.live(native, event);
+        }
+        // Each durable event carries its place in the session's own sequence.
+        let durable = &event["durable"];
+        if let Some(seq) = durable["seq"]
+            .as_u64()
+            .filter(|_| durable["aggregateID"].as_str() == Some(native))
+        {
+            let mut seqs = self.seqs.lock().unwrap();
+            let seen = seqs.entry(native.to_owned()).or_default();
+            *seen = (*seen).max(seq);
         }
     }
 
@@ -201,6 +224,106 @@ impl Driver {
         queue.push(live::slim(event));
     }
 
+    /// The event stream connected, at the start or again after it dropped, and the events
+    /// published meanwhile are lost. A reply being written may have started content items
+    /// no live task saw, and every hosted session gets a pass, which reads what the lost
+    /// events added or removed. A pass reads only messages newer than the newest the
+    /// runner stores, though, so a stored message rewritten meanwhile is something it
+    /// never sees, and a kept transcript holding one would be wrong: each session's kept
+    /// transcript is kept only when the session's durable log accounts for every event
+    /// the stream missed (none at all, most often), and the messages those events
+    /// rewrote are read again at the next pass, as for a rewrite the stream delivered.
+    /// The log is read from the newest sequence the stream delivered for the session; a
+    /// transcript whose session's sequence isn't known, whose log can't be read through
+    /// to its end, or whose log leaves an event out, is dropped, and its next read reads
+    /// the server again.
+    async fn connected(self: &Arc<Self>, client: &Client) {
+        let mut followed = Vec::new();
+        for native in self.host.kept_transcripts().await {
+            let Some(after) = self.seqs.lock().unwrap().get(&native).copied() else {
+                continue;
+            };
+            match client.session_log(&native, after).await {
+                Ok(log) => {
+                    if let Some(synced) = log.synced {
+                        // The log was read through `synced`, and the event stream brings
+                        // every change after it: a transcript read from now on is
+                        // current through `synced`, so a later reconnect reads the log
+                        // from there.
+                        let mut seqs = self.seqs.lock().unwrap();
+                        let seen = seqs.entry(native.clone()).or_default();
+                        *seen = (*seen).max(synced);
+                    }
+                    // The log accounts for what the stream missed only when it lists
+                    // every event from `after` through the sequence it was read to.
+                    // OpenCode 2.2.3 keeps each session's sequence but not always the
+                    // events themselves, and an event the log doesn't list is a change
+                    // nothing describes.
+                    let listed: Vec<u64> = log
+                        .events
+                        .iter()
+                        .filter_map(|event| event["durable"]["seq"].as_u64())
+                        .collect();
+                    let whole = log.synced.is_some_and(|synced| {
+                        synced >= after
+                            && listed.len() == log.events.len()
+                            && listed.iter().copied().eq(after + 1..=synced)
+                    });
+                    if !whole {
+                        tracing::info!(target: "opencode2", session = %native, after, synced = ?log.synced,
+                            listed = listed.len(), "the session changed while the event stream was down in ways its log doesn't list; its kept transcript is read again");
+                        continue;
+                    }
+                    let rewritten: Vec<String> = log
+                        .events
+                        .iter()
+                        .filter(|event| event["type"] == "session.message.content.updated")
+                        .filter_map(|event| rewritten_message(&event["data"]))
+                        .map(str::to_owned)
+                        .collect();
+                    if !rewritten.is_empty() {
+                        self.rewritten
+                            .lock()
+                            .unwrap()
+                            .entry(native.clone())
+                            .or_default()
+                            .extend(rewritten);
+                    }
+                    followed.push(native);
+                }
+                Err(error) => {
+                    tracing::info!(target: "opencode2", session = %native, %error,
+                        "the session's log couldn't be read after the event stream connected again; its kept transcript is read again");
+                }
+            }
+        }
+        self.host.events_connected(&followed).await;
+        let queues: Vec<Arc<live::Queue>> = self.live.lock().unwrap().values().cloned().collect();
+        for queue in queues {
+            queue.reconnected();
+        }
+        for (_, _, native) in self.host.hosted_sessions() {
+            self.wake(&native);
+        }
+        #[cfg(test)]
+        self.connections
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// For tests: keep the event stream down (`true`), as a dropped connection does, or
+    /// let it connect again.
+    #[cfg(test)]
+    pub(crate) fn keep_stream_down(&self, down: bool) {
+        self.stream_down.send_replace(down);
+    }
+
+    /// For tests: how many times the event stream connected, each counted once the
+    /// driver has dealt with what the stream missed before it.
+    #[cfg(test)]
+    pub(crate) fn stream_connections(&self) -> u64 {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Drop everything the driver keeps for `native`, which is no longer hosted here: its
     /// schedule and live task end, and what it remembered of the last pass goes.
     pub(crate) fn forget(&self, native: &str) {
@@ -213,20 +336,44 @@ impl Driver {
         self.passes.lock().unwrap().remove(native);
         self.handed.lock().unwrap().remove(native);
         self.rewritten.lock().unwrap().remove(native);
+        self.seqs.lock().unwrap().remove(native);
+    }
+
+    /// Whether a step of `native` needs a pass before it reads the session: `false` only
+    /// when `newest`, the newest message the step renders, is already stored and no
+    /// rewrite of a stored message waits for a pass, so a pass would hand the runner
+    /// nothing the step reads. Anything it can't tell answers `true`.
+    pub(crate) fn bring_in_needed(&self, native: &str, newest: &str) -> bool {
+        if self
+            .rewritten
+            .lock()
+            .unwrap()
+            .get(native)
+            .is_some_and(|mids| !mids.is_empty())
+        {
+            return true;
+        }
+        let (Some(runner), Some((_, reference))) =
+            (self.runner.upgrade(), self.host.hosted(native))
+        else {
+            return true;
+        };
+        !matches!(runner.message_stored(&reference, newest), Ok(true))
     }
 
     /// Bring `native`'s new finished messages in now, so what the runner stores is
     /// current before a caller counts on it. When the server has nothing the runner
     /// doesn't hold, nothing else is done: the runner's own state is already current,
-    /// and the driver's own passes look after a running session.
-    pub(crate) async fn bring_in(&self, native: &str) -> Result<(), crate::Error> {
+    /// and the driver's own passes look after a running session. Answers whether the pass
+    /// handed the runner anything: new or changed messages, or an undo.
+    pub(crate) async fn bring_in(&self, native: &str) -> Result<bool, crate::Error> {
         // The pass is awaited here directly, not through another async layer: each layer
         // would keep its own copy of the pass's (large) future in a debug build. The host
         // runs this on a task of its own ([`Opencode2Host::bring_in`]).
         let outcome = self.pass(native, true).await;
-        self.note(native, &outcome);
+        self.note(native, &outcome.clone().map(|(activity, _)| activity));
         outcome
-            .map(drop)
+            .map(|(_, handed)| handed)
             .map_err(|failure| failure.to_string().into())
     }
 
@@ -274,10 +421,11 @@ impl Driver {
     }
 
     /// Bring `native`'s new finished messages in. Answers whether the session is still
-    /// running. With `quiet`, a pass that finds nothing new and nothing removed stops
+    /// running, and whether the pass handed the runner anything (new or changed messages,
+    /// or an undo). With `quiet`, a pass that finds nothing new and nothing removed stops
     /// there, without reporting to the runner or asking whether the session runs (and
     /// answers [`Activity::Unknown`]).
-    async fn pass(&self, native: &str, quiet: bool) -> Result<Activity, Failure> {
+    async fn pass(&self, native: &str, quiet: bool) -> Result<(Activity, bool), Failure> {
         let lock = self
             .passes
             .lock()
@@ -287,13 +435,13 @@ impl Driver {
             .clone();
         let _pass = lock.lock().await;
         let Some(runner) = self.runner.upgrade() else {
-            return Ok(Activity::Idle);
+            return Ok((Activity::Idle, false));
         };
         let Some((_, reference)) = self.host.hosted(native) else {
-            return Ok(Activity::Idle);
+            return Ok((Activity::Idle, false));
         };
         let Some(client) = self.host.running_client().await else {
-            return Ok(Activity::Idle);
+            return Ok((Activity::Idle, false));
         };
         let read =
             |error: thalamus_harness_opencode::http::ClientError| Failure::Read(error.to_string());
@@ -379,10 +527,13 @@ impl Driver {
         // Both are boxed so that the pass's own future, already large in a debug build,
         // doesn't grow by theirs.
         let rewritten = Box::pin(self.read_rewritten(&client, native, &fresh)).await;
-        Box::pin(
-            self.host
-                .passed(native, survivor.as_deref(), &fresh, rewritten.as_deref()),
-        )
+        Box::pin(self.host.passed(
+            native,
+            survivor.as_deref(),
+            &fresh,
+            rewritten.as_deref(),
+            removed,
+        ))
         .await;
         let hashes: HashMap<String, u64> = fresh
             .iter()
@@ -390,7 +541,7 @@ impl Driver {
             .collect();
         let unchanged = self.handed.lock().unwrap().get(native) == Some(&hashes);
         if quiet && unchanged && !removed {
-            return Ok(Activity::Unknown);
+            return Ok((Activity::Unknown, false));
         }
         #[cfg(test)]
         {
@@ -462,11 +613,12 @@ impl Driver {
             // The provider hears of the removal even when nothing new was written.
             runner.compaction_wrote(&reference);
         }
-        Ok(match client.active(native).await {
+        let activity = match client.active(native).await {
             Ok(true) => Activity::Busy,
             Ok(false) => Activity::Idle,
             Err(_) => Activity::Unknown,
-        })
+        };
+        Ok((activity, removed || !unchanged))
     }
 
     /// Keep in the host how each turn among `fresh` ended ([`turn_ends`]), each named by
@@ -816,6 +968,13 @@ fn event_session(event: &Value) -> Option<&str> {
         .or_else(|| event["sessionID"].as_str())
 }
 
+/// The message a `session.message.content.updated` event with `data` rewrote.
+fn rewritten_message(data: &Value) -> Option<&str> {
+    data["messageID"]
+        .as_str()
+        .or_else(|| data["assistantMessageID"].as_str())
+}
+
 /// How long the server's event stream may stay silent before the driver takes the
 /// connection for dead and connects again. OpenCode 2.2.3 sends a `: heartbeat` comment on
 /// an idle stream about every 15 s, so a live connection is never this quiet. A half-open
@@ -825,9 +984,22 @@ const EVENTS_IDLE: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Follow the running server's event stream for as long as the driver lives, handing each
 /// event to the session it names. Once the stream connects (again), every hosted session
-/// gets a pass, which covers the events missed meanwhile.
+/// gets a pass, which covers the events missed meanwhile ([`Driver::connected`]).
 async fn follow(driver: Weak<Driver>) {
     loop {
+        let Some(current) = driver.upgrade() else {
+            return;
+        };
+        #[cfg(test)]
+        let mut down = current.stream_down.subscribe();
+        #[cfg(test)]
+        {
+            drop(current);
+            if down.wait_for(|down| !*down).await.is_err() {
+                return;
+            }
+        }
+        #[cfg(test)]
         let Some(current) = driver.upgrade() else {
             return;
         };
@@ -841,11 +1013,7 @@ async fn follow(driver: Weak<Driver>) {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             continue;
         };
-        // Changes made while the stream was down may include ones no pass reads.
-        current.host.events_connected().await;
-        for (_, _, native) in current.host.hosted_sessions() {
-            current.wake(&native);
-        }
+        current.connected(&client).await;
         drop(current);
         let end = read_events(body, EVENTS_IDLE, |event| {
             let Some(session) = event_session(&event) else {
@@ -858,8 +1026,14 @@ async fn follow(driver: Weak<Driver>) {
                 current.event(session, &event);
             }
             true
-        })
-        .await;
+        });
+        #[cfg(test)]
+        let end = tokio::select! {
+            end = end => end,
+            _ = down.wait_for(|down| *down) => StreamEnd::Closed,
+        };
+        #[cfg(not(test))]
+        let end = end.await;
         match end {
             StreamEnd::Stopped => return,
             StreamEnd::Silent => {
@@ -893,7 +1067,7 @@ async fn read_events<B>(
 where
     B: hyper::body::Body<Data = bytes::Bytes> + Unpin,
 {
-    let mut pending = Vec::new();
+    let mut lines = Lines::default();
     loop {
         let frame = match tokio::time::timeout(idle, body.frame()).await {
             Err(_) => return StreamEnd::Silent,
@@ -903,19 +1077,72 @@ where
         let Some(bytes) = frame.data_ref() else {
             continue;
         };
-        pending.extend_from_slice(bytes);
-        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = pending.drain(..=end).collect();
+        let going = lines.feed(bytes, |line| {
             let Some(data) = line.strip_prefix(b"data:") else {
-                continue;
+                return true;
             };
             let Ok(value) = serde_json::from_slice::<Value>(data) else {
-                continue;
+                return true;
             };
-            if !event(value) {
-                return StreamEnd::Stopped;
+            event(value)
+        });
+        if !going {
+            return StreamEnd::Stopped;
+        }
+    }
+}
+
+/// The lines of a stream that arrives in pieces of any size. One large event (a long
+/// tool result, a replaced reply) can arrive in hundreds of small pieces, and the one task
+/// reading the stream serves every session's events: so each byte is searched for a line
+/// end once, from where the last search stopped, and the lines a piece completes leave
+/// the buffer together. The work then grows with the bytes that arrive, never with the
+/// bytes times the pieces or the lines they carry.
+#[derive(Default)]
+struct Lines {
+    /// The start of a line whose end hasn't arrived yet.
+    pending: Vec<u8>,
+    /// How much of `pending` was already searched for a line end and holds none.
+    searched: usize,
+    /// For tests: the bytes searched and the bytes moved within the buffer so far.
+    #[cfg(test)]
+    work: usize,
+}
+
+impl Lines {
+    /// Take `bytes`, handing each line they complete to `line` without its `\n`, oldest
+    /// first. Answers `false` as soon as `line` does, handing it nothing more.
+    fn feed(&mut self, bytes: &[u8], mut line: impl FnMut(&[u8]) -> bool) -> bool {
+        self.pending.extend_from_slice(bytes);
+        let mut start = 0;
+        let mut from = self.searched;
+        let mut going = true;
+        while going {
+            let Some(end) = self.pending[from..].iter().position(|byte| *byte == b'\n') else {
+                break;
+            };
+            #[cfg(test)]
+            {
+                self.work += end + 1;
+            }
+            let end = from + end;
+            going = line(&self.pending[start..end]);
+            start = end + 1;
+            from = start;
+        }
+        // Past the last line end, the bytes were searched to the end unless `line` stopped
+        // the search first.
+        let searched = if going { self.pending.len() } else { from };
+        #[cfg(test)]
+        {
+            self.work += searched - from;
+            if start > 0 {
+                self.work += self.pending.len() - start;
             }
         }
+        self.pending.drain(..start);
+        self.searched = searched - start;
+        going
     }
 }
 
@@ -1234,6 +1461,40 @@ mod live {
             drop(waiting);
             self.ready.notify_one();
         }
+
+        /// Mark where the server's event stream dropped and connected again, in order
+        /// with the events around it: what was published in between never arrives
+        /// ([`batch`]).
+        pub(super) fn reconnected(&self) {
+            self.push(json!({"type": RECONNECTED}));
+        }
+    }
+
+    /// The type of the marker [`Queue::reconnected`] queues. No OpenCode event has it.
+    const RECONNECTED: &str = "thalamus.events.reconnected";
+
+    /// The live frames `events` make, in order, and whether words a reader was being shown
+    /// went missing. Where the stream connected again, the events published while it was
+    /// down are lost: a reply being written may have started content items there, so the
+    /// positions its later fragments would be counted from no longer hold, and its words
+    /// from that time were never streamed. The positions of every reply are forgotten, so
+    /// the reply in flight streams nothing more (readers get it once it is stored), and
+    /// readers are told words are missing when a reply's positions were known.
+    pub(super) fn batch(
+        replies: &mut HashMap<String, Reply>,
+        events: &[Value],
+    ) -> (Vec<Value>, bool) {
+        let mut made = Vec::new();
+        let mut lost = false;
+        for event in events {
+            if event["type"] == RECONNECTED {
+                lost |= !replies.is_empty();
+                replies.clear();
+            } else {
+                made.extend(frames(replies, event));
+            }
+        }
+        (made, lost)
     }
 
     /// Where a reply's streamed fragments sit in its content. OpenCode 2 adds one content
@@ -1308,14 +1569,13 @@ mod live {
     }
 
     /// Turn `native`'s events into live frames and hand them to the runner in order, as
-    /// many at once as have arrived, with a display gap when streamed text was dropped.
+    /// many at once as have arrived, with a display gap when streamed text was dropped or
+    /// lost while the stream was down.
     pub(super) async fn follow(driver: Weak<Driver>, native: String, queue: Arc<Queue>) {
         let mut replies: HashMap<String, Reply> = HashMap::new();
-        while let Some((events, gap)) = queue.take().await {
-            let batch: Vec<Value> = events
-                .iter()
-                .flat_map(|event| frames(&mut replies, event))
-                .collect();
+        while let Some((events, dropped)) = queue.take().await {
+            let (batch, lost) = batch(&mut replies, &events);
+            let gap = dropped || lost;
             if batch.is_empty() && !gap {
                 continue;
             }
@@ -1482,6 +1742,71 @@ mod live {
             }
             assert_eq!(replies.keys().collect::<Vec<_>>(), ["msg_3"]);
         }
+
+        /// What `queue` holds, failing rather than waiting when it holds nothing.
+        async fn taken(queue: &Queue) -> (Vec<Value>, bool) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), queue.take())
+                .await
+                .expect("nothing was queued")
+                .unwrap()
+        }
+
+        /// Where the event stream dropped and connected again, the reply being written
+        /// streams nothing more: a content item it started while the stream was down
+        /// would put its later fragments under the wrong part. Readers are told words are
+        /// missing. The next reply streams as usual, and a reconnect with no reply's
+        /// positions known tells readers nothing.
+        #[tokio::test]
+        async fn a_reconnected_stream_stops_the_reply_in_flight_and_marks_a_gap() {
+            let queue = Queue::default();
+            let push = |kind: &str, data: Value| queue.push(slim(&event(kind, data)));
+            let at =
+                |mid: &str, ordinal: u64| json!({"assistantMessageID": mid, "ordinal": ordinal});
+            let delta = |mid: &str, ordinal: u64, text: &str| json!({"assistantMessageID": mid, "ordinal": ordinal, "delta": text});
+            let deltas = |frames: &[Value]| -> Vec<Value> {
+                frames
+                    .iter()
+                    .filter(|frame| frame["event"]["type"] == "text_delta")
+                    .map(|frame| frame["event"].clone())
+                    .collect()
+            };
+            let mut replies = HashMap::new();
+            push(
+                "session.step.started",
+                json!({"assistantMessageID": "msg_a"}),
+            );
+            push("session.text.started", at("msg_a", 0));
+            push("session.text.delta", delta("msg_a", 0, "Hel"));
+            queue.reconnected();
+            // While the stream was down the reply started a tool input, its content item 1,
+            // so its next text is item 2.
+            push("session.text.started", at("msg_a", 1));
+            push("session.text.delta", delta("msg_a", 1, "lo"));
+            let (events, dropped) = taken(&queue).await;
+            assert!(!dropped);
+            let (frames, lost) = batch(&mut replies, &events);
+            assert!(lost, "readers weren't told words are missing");
+            assert_eq!(
+                deltas(&frames),
+                [json!({"type": "text_delta", "mid": "msg_a", "part": "0", "delta": "Hel"})]
+            );
+            push(
+                "session.step.started",
+                json!({"assistantMessageID": "msg_b"}),
+            );
+            push("session.text.started", at("msg_b", 0));
+            push("session.text.delta", delta("msg_b", 0, "next"));
+            let (events, _) = taken(&queue).await;
+            let (frames, lost) = batch(&mut replies, &events);
+            assert!(!lost);
+            assert_eq!(
+                deltas(&frames),
+                [json!({"type": "text_delta", "mid": "msg_b", "part": "0", "delta": "next"})]
+            );
+            queue.reconnected();
+            let (events, _) = taken(&queue).await;
+            assert_eq!(batch(&mut HashMap::new(), &events), (Vec::new(), false));
+        }
     }
 }
 
@@ -1528,11 +1853,28 @@ impl TestDriver {
                 directory: root.display().to_string(),
             },
         );
+        let driver = Driver::start(host.clone(), Arc::downgrade(runner));
+        let _ = host.driver.set(Arc::downgrade(&driver));
         Self {
-            driver: Driver::start(host, Arc::downgrade(runner)),
+            driver,
             native,
             _store: store,
         }
+    }
+
+    /// Whether a step of the hosted session whose newest message is `newest` needs a pass
+    /// first, as the host answers it ([`Opencode2Host::bring_in_needed`]).
+    pub(crate) fn bring_in_needed(&self, newest: &str) -> bool {
+        self.driver.host.bring_in_needed(&self.native, newest)
+    }
+
+    /// Hand the driver the event OpenCode publishes when it rewrites stored message `mid`.
+    pub(crate) fn rewrote(&self, mid: &str) {
+        self.driver.event(
+            &self.native,
+            &serde_json::json!({"type": "session.message.content.updated",
+                "data": {"sessionID": self.native, "messageID": mid}}),
+        );
     }
 
     /// Report a pass that failed because the runner refused its batch with `refusal`. The
@@ -1713,6 +2055,59 @@ mod tests {
         assert_eq!((end, handled), (StreamEnd::Stopped, 1));
     }
 
+    /// One long event arriving in many small pieces, and many short events arriving in
+    /// one piece, each cost work in proportion to their bytes: each byte is searched for a
+    /// line end once, and the lines a piece completes leave the buffer together. Lines
+    /// split across pieces come out whole, and a handler that stops is handed nothing more.
+    #[test]
+    fn splitting_the_event_stream_into_lines_costs_each_byte_once() {
+        let long = format!("data: {{\"text\":\"{}\"}}\n", "x".repeat(1 << 20));
+        let mut lines = Lines::default();
+        let mut seen = Vec::new();
+        for piece in long.as_bytes().chunks(1024) {
+            assert!(lines.feed(piece, |line| {
+                seen.push(line.len());
+                true
+            }));
+        }
+        assert_eq!(seen, [long.len() - 1]);
+        assert!(
+            lines.work <= 2 * long.len(),
+            "{} bytes of work for one line of {} bytes in 1 KB pieces",
+            lines.work,
+            long.len()
+        );
+
+        let short: String = (0..4000)
+            .map(|n| format!("data: {{\"n\":{n}}}\n"))
+            .collect();
+        let mut lines = Lines::default();
+        let mut count = 0;
+        assert!(lines.feed(short.as_bytes(), |_| {
+            count += 1;
+            true
+        }));
+        assert_eq!(count, 4000);
+        assert!(
+            lines.work <= 2 * short.len(),
+            "{} bytes of work for 4,000 lines of {} bytes in one piece",
+            lines.work,
+            short.len()
+        );
+
+        let mut lines = Lines::default();
+        let mut got: Vec<String> = Vec::new();
+        let mut take = |line: &[u8]| {
+            got.push(String::from_utf8(line.to_vec()).unwrap());
+            line != b"stop"
+        };
+        assert!(lines.feed(b"data: a", &mut take));
+        assert!(lines.feed(b"b\ndata: c\nda", &mut take));
+        assert!(lines.feed(b"ta: d\n", &mut take));
+        assert!(!lines.feed(b"x\nstop\nnever\n", &mut take));
+        assert_eq!(got, ["data: ab", "data: c", "data: d", "x", "stop"]);
+    }
+
     /// A session that stops being hosted takes its schedule, live queue and handed rows
     /// with it, and its tasks end.
     #[tokio::test]
@@ -1757,6 +2152,170 @@ mod tests {
                 "a forgotten session's task kept running"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// When the event stream connects again, every session's live queue learns where, in
+    /// order with its events, so a reply its task was streaming stops there.
+    #[tokio::test]
+    async fn a_reconnect_reaches_every_live_queue() {
+        let root = crate::tests::scratch::scratch("opencode2-driver-reconnect");
+        let (_store, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = Arc::new(Opencode2Host::new(
+            ledger,
+            super::super::Config {
+                executable: root.join("opencode"),
+                plugin: root.join("plugin"),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            &root,
+        ));
+        let driver = Driver::start(host, Weak::new());
+        let queues: Vec<Arc<live::Queue>> = (0..2).map(|_| Arc::default()).collect();
+        for (n, queue) in queues.iter().enumerate() {
+            driver
+                .live
+                .lock()
+                .unwrap()
+                .insert(format!("ses_live_{n}"), queue.clone());
+        }
+        // No server answers here; with no kept transcript the driver reads no log.
+        let client = Client::new(thalamus_harness_opencode::runner::ServerEndpoint {
+            base_url: "http://127.0.0.1:9/".into(),
+            password: "unused".into(),
+        })
+        .unwrap();
+        driver.connected(&client).await;
+        for queue in queues {
+            let (events, _) = tokio::time::timeout(std::time::Duration::from_secs(5), queue.take())
+                .await
+                .expect("the reconnect queued nothing")
+                .unwrap();
+            let mut replies = HashMap::from([("msg_a".to_owned(), live::Reply::default())]);
+            let (frames, lost) = live::batch(&mut replies, &events);
+            assert!(frames.is_empty() && lost, "{events:?}");
+            assert!(replies.is_empty());
+        }
+    }
+
+    /// A loopback server that answers every request with `reply`, a whole HTTP response,
+    /// and a client of it.
+    async fn answering(reply: String) -> Client {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let _ = socket.read(&mut request).await;
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Client::new(thalamus_harness_opencode::runner::ServerEndpoint {
+            base_url: format!("http://127.0.0.1:{port}/"),
+            password: "unused".into(),
+        })
+        .unwrap()
+    }
+
+    /// A session log, as OpenCode 2.2.3's log route answers it: `events`, then the marker
+    /// naming the sequence the log was read through.
+    fn log_reply(events: &[Value], synced: u64) -> String {
+        let mut body = String::new();
+        for event in events {
+            body.push_str(&format!("data: {event}\n\n"));
+        }
+        body.push_str(&format!(
+            "data: {}\n\n",
+            json!({"type": "log.synced", "aggregateID": "ses_a", "seq": synced})
+        ));
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}"
+        )
+    }
+
+    /// When the event stream connects again, a session's kept transcript stays only when
+    /// its log, read from the newest sequence the stream delivered, lists every event
+    /// through the sequence it was read to; a message such an event rewrote waits for the
+    /// next pass. A log with an event left out, a log that can't be read, or a session
+    /// whose sequence the stream never delivered drops the transcript.
+    #[tokio::test]
+    async fn a_kept_transcript_outlives_a_reconnect_only_when_its_log_accounts_for_the_gap() {
+        let root = crate::tests::scratch::scratch("opencode2-driver-reconnect-log");
+        let (_store, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = Arc::new(Opencode2Host::new(
+            ledger,
+            super::super::Config {
+                executable: root.join("opencode"),
+                plugin: root.join("plugin"),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            &root,
+        ));
+        let driver = Driver::start(host.clone(), Weak::new());
+        let rewrite = json!({"type": "session.message.content.updated",
+            "durable": {"aggregateID": "ses_a", "seq": 6, "version": 1},
+            "data": {"sessionID": "ses_a", "messageID": "msg_1", "content": []}});
+        let failed =
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                .to_owned();
+        for (label, reply, kept, rewritten) in [
+            ("nothing missed", log_reply(&[], 5), true, false),
+            (
+                "a listed rewrite",
+                log_reply(std::slice::from_ref(&rewrite), 6),
+                true,
+                true,
+            ),
+            ("an event left out", log_reply(&[], 6), false, false),
+            (
+                "a log that ends early",
+                log_reply(&[rewrite], 7),
+                false,
+                false,
+            ),
+            ("a log that can't be read", failed, false, false),
+        ] {
+            for native in ["ses_a", "ses_b"] {
+                let rows = (0..3).map(|n| json!({"id": format!("msg_{n}")})).collect();
+                host.transcripts
+                    .lock()
+                    .await
+                    .keep(native, super::super::Held::new(rows, false));
+                let epoch = host.transcripts.lock().await.epoch;
+                host.transcripts
+                    .lock()
+                    .await
+                    .held
+                    .get_mut(native)
+                    .unwrap()
+                    .0
+                    .epoch = epoch;
+            }
+            // The stream delivered `ses_a`'s events through sequence 5, none of `ses_b`'s.
+            driver.seqs.lock().unwrap().insert("ses_a".into(), 5);
+            driver.rewritten.lock().unwrap().clear();
+            driver.connected(&answering(reply).await).await;
+            let transcripts = host.transcripts.lock().await;
+            assert_eq!(transcripts.held.contains_key("ses_a"), kept, "{label}");
+            assert!(!transcripts.held.contains_key("ses_b"), "{label}");
+            drop(transcripts);
+            assert_eq!(
+                driver
+                    .rewritten
+                    .lock()
+                    .unwrap()
+                    .get("ses_a")
+                    .is_some_and(|mids| mids.contains("msg_1")),
+                rewritten,
+                "{label}"
+            );
         }
     }
 }
