@@ -340,7 +340,7 @@ async fn real_claude_code_runs_a_plan_tool_and_its_requests_carry_only_the_plan(
         &session,
         hosted
             .lane
-            .session(&hosted.reference, &session, hosted.host.clone()),
+            .session(&hosted.reference, &session, hosted.host.clone(), "plan"),
     );
     let plan = hosted
         .runner

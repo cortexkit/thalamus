@@ -66,7 +66,10 @@ impl Rig {
             crate::claude_code::Config {
                 executable: "/nonexistent/claude".into(),
                 version: crate::claude_code::process::PINNED_VERSION.into(),
-                plugin: None,
+                plugin: Some(
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../claude-code-plugin/thalamus"),
+                ),
             },
             dir.path(),
         );
@@ -257,6 +260,98 @@ async fn reads_history_and_ingest_agree_on_each_entrys_id() {
     // A second pass over an unchanged file stores nothing twice.
     rig.catch_up().await;
     assert_eq!(rig.runner.stored_mids(&rig.reference()).unwrap(), ids);
+}
+
+/// While the session file only grows, each pass takes in what follows the entries the
+/// host already handed over, without reading the runner's whole entry index: that read
+/// costs time in proportion to the history's length, and a busy session makes a pass
+/// for every change Claude Code writes. Only the first pass, which knows nothing of what
+/// the runner holds, and a pass over a message Claude Code rewrote, read it.
+#[tokio::test]
+async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
+    let rig = Rig::new("").await;
+    let first = before_resume();
+    let lines: Vec<&str> = first.lines().collect();
+    // The file as it stood each time it named one more whole entry, and whether those
+    // entries began with the ones before (else Claude Code rewrote one, which only the
+    // runner's index can show).
+    let probe = rig.file.with_extension("probe");
+    let mut cuts = Vec::new();
+    let mut named: Vec<String> = Vec::new();
+    let mut rewrites: u64 = 0;
+    for end in 1..=lines.len() {
+        let text = lines[..end].join("\n") + "\n";
+        std::fs::write(&probe, &text).unwrap();
+        let mut journal = Journal::new(&probe);
+        journal.refresh().unwrap();
+        if let Ok(entries) = journal.entries(true) {
+            let mids: Vec<String> = entries.into_iter().map(|e| e.mid).collect();
+            if mids.len() > named.len() {
+                if !mids.starts_with(&named) {
+                    rewrites += 1;
+                }
+                named = mids;
+                cuts.push(text);
+            }
+        }
+    }
+    assert!(
+        cuts.len() as u64 >= rewrites + 3,
+        "the file grew {} times, {rewrites} of them rewriting",
+        cuts.len()
+    );
+    for text in &cuts {
+        std::fs::write(&rig.file, text).unwrap();
+        rig.catch_up().await;
+    }
+    let expected: Vec<String> = rig.journal_entries().into_iter().map(|e| e.mid).collect();
+    assert_eq!(rig.runner.stored_mids(&rig.reference()).unwrap(), expected);
+    let id: uuid::Uuid = rig.handle.0.parse().unwrap();
+    let reads = crate::claude_code::host::INDEX_READS
+        .lock()
+        .unwrap()
+        .get(&id)
+        .copied()
+        .unwrap_or_default();
+    assert_eq!(
+        reads,
+        1 + rewrites,
+        "index reads over {} passes, {rewrites} of them over a rewrite",
+        cuts.len()
+    );
+}
+
+/// The describe a Claude Code session's caller gets passes the consumer's check, names
+/// `harness.host_start` for starting a head, and declares what a head needs: adoption,
+/// plan-named senders with their grants on `session.head`, ordered delivery lists of the
+/// two modes Claude Code takes, and plan-named readers. `message_senders` isn't declared:
+/// it requires `live_events`, which Claude Code sessions don't serve.
+#[test]
+fn the_claude_code_describe_declares_what_a_head_needs() {
+    use cortexkit_role_llm_runner::capabilities as groups;
+    let value = describe_claude_code();
+    cortexkit_role_llm_runner::describe::check_describe(&value)
+        .expect("the describe fails the consumer check");
+    let decoded: cortexkit_role_llm_runner::describe::RoleDescribe =
+        serde_json::from_value(value.clone()).unwrap();
+    for group in [
+        groups::ADOPT,
+        groups::HEAD_SENDER,
+        groups::DELIVERY_ORDER,
+        groups::APP_READERS,
+        groups::STEER,
+        groups::QUEUE,
+    ] {
+        assert!(decoded.declares(group), "{group}");
+    }
+    assert!(!decoded.declares(groups::MESSAGE_SENDERS));
+    assert!(!decoded.declares(groups::LIVE_EVENTS));
+    assert_eq!(
+        decoded.delivery_order_modes,
+        Some(vec!["steer".into(), "idle_start".into()])
+    );
+    assert_eq!(value["extensions"], json!([HOST_START_EXTENSION]));
+    assert!(OPS_CLAUDE_CODE.contains(&ops::SESSION_ADOPT));
 }
 
 /// After an interrupt Claude Code merges the stopped prompt with the record of the

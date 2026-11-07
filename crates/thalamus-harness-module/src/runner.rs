@@ -530,8 +530,18 @@ const OPENCODE2_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer
 /// Claude Code's `result` event, and reads serve the messages of Claude Code's own model
 /// requests from its session file. Compaction, notices, rides and the plan-change groups
 /// aren't served yet, so they aren't declared.
+///
+/// A head starts as OpenCode 2's does: `harness.host_start` applies the plan and
+/// registers the session with no process and no turn, `session.adopt` makes its first
+/// adopter with that plan the owner, and the first send starts `claude`. The plan's named
+/// senders and ordered delivery lists (`delivery_order`, narrowed to `steer` and
+/// `idle_start`) are admitted by the shared runner, and each sender's grant is served on
+/// `session.head` (`head_sender`); its named readers are admitted to reads
+/// (`app_readers`). `message_senders` isn't declared: it requires `live_events`, and
+/// Claude Code sessions serve no `session.subscribe`.
 pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::PLANS,
+    groups::ADOPT,
     groups::QUEUE,
     groups::STEER,
     groups::SEND_STATUS,
@@ -539,6 +549,9 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::RUN_OPS,
     groups::RUN_CANCEL,
     groups::RUN_CANCEL_BY_INTERRUPT,
+    groups::DELIVERY_ORDER,
+    groups::HEAD_SENDER,
+    groups::APP_READERS,
     groups::TRANSCRIPT_READS,
     groups::HOST_HISTORY,
     groups::HISTORY_DISPLAY,
@@ -555,6 +568,7 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::RUN_RESULT,
     ops::RUN_STATUS,
     ops::RUN_CANCEL,
+    ops::SESSION_ADOPT,
 ];
 /// The delivery modes Claude Code sessions take: a prompt that starts a turn, and a steer
 /// into the running one. Claude Code has no way to carry a send with a tool result.
@@ -656,9 +670,12 @@ fn describe_pi_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
 }
 
 /// The `role.describe` of the module serving Claude Code sessions. It calls no step hook:
-/// a prompt reaches Claude Code as written.
+/// a prompt reaches Claude Code as written. A head is started with `harness.host_start`.
 pub fn describe_claude_code() -> Value {
-    serde_json::to_value(describe_claude_code_contract()).expect("role.describe is JSON")
+    let mut value =
+        serde_json::to_value(describe_claude_code_contract()).expect("role.describe is JSON");
+    value["extensions"] = json!([HOST_START_EXTENSION]);
+    value
 }
 
 fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {

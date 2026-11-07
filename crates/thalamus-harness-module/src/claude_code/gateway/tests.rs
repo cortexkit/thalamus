@@ -763,6 +763,47 @@ async fn a_request_without_its_sessions_launch_secret_is_refused() {
     assert!(rig.sessions.calls.lock().unwrap().is_empty());
 }
 
+/// The subscription kept for a session while routing had no say is forgotten once the
+/// module no longer hosts that session, so the gateway keeps nothing for ended sessions.
+#[tokio::test]
+async fn the_account_kept_for_a_session_goes_with_the_session() {
+    struct Hosting(Mutex<std::collections::BTreeSet<String>>);
+    #[async_trait]
+    impl GatewaySessions for Hosting {
+        fn session(&self, _claude_session_id: &str) -> Option<HostedSession> {
+            None
+        }
+        fn hosts(&self, session_ref: &str) -> bool {
+            self.0.lock().unwrap().contains(session_ref)
+        }
+        async fn account_for(&self, _: &str, _: &str, _: &str, _: u64) -> Admission {
+            Admission::NoRouter
+        }
+        async fn route_account(&self, _session_ref: &str, _request: Value) -> Value {
+            Value::Null
+        }
+    }
+    let sessions = Hosting(Mutex::new(["ses_a".into(), "ses_b".into()].into()));
+    let vault = Vault::new(Arc::new(FakeVault::new()));
+    let choose = |reference: &'static str| {
+        let (sessions, vault) = (&sessions, &vault);
+        async move {
+            assert!(
+                credential::choose(sessions, vault, reference, "claude-haiku-5-5")
+                    .await
+                    .is_ok(),
+                "{reference}"
+            );
+        }
+    };
+    choose("ses_a").await;
+    choose("ses_b").await;
+    assert_eq!(vault.kept_sessions(), ["ses_a", "ses_b"]);
+    sessions.0.lock().unwrap().remove("ses_a");
+    choose("ses_b").await;
+    assert_eq!(vault.kept_sessions(), ["ses_b"]);
+}
+
 /// Routing has no say when no router chooses accounts here or the session has no active
 /// run. Only then does the session keep one subscription of its own, never an API key.
 #[tokio::test]
