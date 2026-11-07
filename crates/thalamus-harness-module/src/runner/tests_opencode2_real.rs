@@ -6176,12 +6176,61 @@ async fn real_opencode2_kept_windows_are_the_windows_the_server_lists() {
     rig.running.shutdown().await;
 }
 
+/// A read of a session's messages after one the session no longer holds (an undo removed
+/// it) learns that from the server at once, by asking for that message, instead of paging
+/// through the whole session to find it isn't in it. A read after one it holds deeper than
+/// a page still answers what the server lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_read_after_a_message_gone_from_a_long_session_stops_at_once() {
+    const SIZE: usize = 1000;
+    let rig = Rig::start("real-opencode2-gone-anchor").await;
+    let (prompt, reply) = cost_shapes(&rig).await;
+    let id = "ses_goneanchor01";
+    seed_cost_history(&rig, id, &prompt, &reply, SIZE);
+    let mut rig = rig;
+    rig.restart().await;
+    let host = rig.running.host();
+    let before = window_requests(id);
+    let read = host
+        .finished_messages_after(id, Some("msg_000000000000goneBENCHxxxxx"))
+        .await
+        .unwrap();
+    assert!(
+        read.is_none(),
+        "a read after a message the session doesn't hold"
+    );
+    let made = window_requests(id) - before;
+    assert!(
+        made <= 2,
+        "{made} requests to learn a message is gone from a session of {SIZE}"
+    );
+    // An anchor deeper than a page is found by paging, as before.
+    let whole = host.server_messages_after(id, None).await.unwrap().unwrap();
+    let anchor = whole[whole.len() - 451]["id"].as_str().unwrap().to_owned();
+    let kept = host
+        .finished_messages_after(id, Some(&anchor))
+        .await
+        .unwrap()
+        .expect("the anchor is in the session");
+    let fresh = host
+        .server_messages_after(id, Some(&anchor))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.len(), 450);
+    assert!(kept == fresh, "{}", first_difference(&kept, &fresh));
+    rig.running.shutdown().await;
+}
+
 /// Rewrite stored assistant message `mid` of `session` behind the server's back, as
 /// OpenCode does when it replaces a message's content: each of its text parts says `text`,
-/// and the session's durable log records the `session.message.content.updated` event at
-/// the session's next sequence. Nothing goes out on the event stream, so while the
-/// driver's stream is down this is a change the stream lost, as a dropped connection does.
-fn rewrite_unannounced(rig: &Rig, session: &str, mid: &str, text: &str) {
+/// and the session's durable sequence moves on by one. With `listed`, the session's log
+/// also lists the `session.message.content.updated` event at that sequence; OpenCode
+/// 2.2.3 itself keeps a session's sequence but stores none of its events, so its log
+/// lists nothing. Nothing goes out on the event stream, so while the driver's stream is
+/// down this is a change the stream lost, as a dropped connection does.
+fn rewrite_unannounced(rig: &Rig, session: &str, mid: &str, text: &str, listed: bool) {
     let mut db = server_store(rig);
     let tx = db.transaction().unwrap();
     let parts: Vec<(i64, String)> = tx
@@ -6192,8 +6241,8 @@ fn rewrite_unannounced(rig: &Rig, session: &str, mid: &str, text: &str) {
         .map(Result::unwrap)
         .collect();
     let mut content = Vec::new();
-    for (ordinal, data) in parts {
-        let mut part: Value = serde_json::from_str(&data).unwrap();
+    for (ordinal, data) in &parts {
+        let mut part: Value = serde_json::from_str(data).unwrap();
         if part["type"] == "text" {
             part["text"] = json!(text);
             tx.execute(
@@ -6204,32 +6253,48 @@ fn rewrite_unannounced(rig: &Rig, session: &str, mid: &str, text: &str) {
         }
         content.push(part);
     }
+    // A message whose content has no rows of its own keeps it in the message's row.
+    if parts.is_empty() {
+        let data: String = tx
+            .query_row(
+                "SELECT data FROM session_message WHERE session_id=?1 AND id=?2",
+                [session, mid],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut data: Value = serde_json::from_str(&data).unwrap();
+        for part in data["content"].as_array_mut().into_iter().flatten() {
+            if part["type"] == "text" {
+                part["text"] = json!(text);
+            }
+            content.push(part.clone());
+        }
+        tx.execute(
+            "UPDATE session_message SET data=?1 WHERE session_id=?2 AND id=?3",
+            rusqlite::params![data.to_string(), session, mid],
+        )
+        .unwrap();
+    }
     assert!(
         content.iter().any(|part| part["type"] == "text"),
         "message {mid} has no text to rewrite: {content:?}"
     );
-    append_unannounced(
-        &tx,
-        session,
-        "session.message.content.updated",
-        &json!({"sessionID": session, "messageID": mid, "content": content}),
-    );
+    let seq = next_sequence(&tx, session);
+    if listed {
+        list_event(
+            &tx,
+            session,
+            seq,
+            "session.message.content.updated",
+            &json!({"sessionID": session, "messageID": mid, "content": content}),
+        );
+    }
     tx.commit().unwrap();
 }
 
-/// Append an event of `kind` with `data` to `session`'s durable log in the server's
-/// store, at the session's next sequence, stored as the session's own events are.
-fn append_unannounced(tx: &rusqlite::Transaction, session: &str, kind: &str, data: &Value) {
-    // The stored type carries the event's version as the session's creation event shows
-    // it; both are version 1.
-    let created: String = tx
-        .query_row(
-            "SELECT type FROM event WHERE aggregate_id=?1 AND type LIKE 'session.created%'",
-            [session],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let version = created.strip_prefix("session.created").unwrap();
+/// Move `session`'s durable sequence on by one in the server's store, as each of its
+/// events does, and answer the new sequence.
+fn next_sequence(tx: &rusqlite::Transaction, session: &str) -> i64 {
     let seq = tx
         .query_row(
             "SELECT seq FROM event_sequence WHERE aggregate_id=?1",
@@ -6238,6 +6303,18 @@ fn append_unannounced(tx: &rusqlite::Transaction, session: &str, kind: &str, dat
         )
         .unwrap()
         + 1;
+    tx.execute(
+        "UPDATE event_sequence SET seq=?1 WHERE aggregate_id=?2",
+        rusqlite::params![seq, session],
+    )
+    .unwrap();
+    seq
+}
+
+/// List an event of `kind` (version 1) with `data` at sequence `seq` in `session`'s
+/// durable log in the server's store, where its log route reads events from. The stored
+/// type names the version after the type, as OpenCode 2.2.3 stores it.
+fn list_event(tx: &rusqlite::Transaction, session: &str, seq: i64, kind: &str, data: &Value) {
     let created_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -6249,14 +6326,9 @@ fn append_unannounced(tx: &rusqlite::Transaction, session: &str, kind: &str, dat
             session,
             seq,
             created_ms,
-            format!("{kind}{version}"),
+            format!("{kind}.1"),
             data.to_string()
         ],
-    )
-    .unwrap();
-    tx.execute(
-        "UPDATE event_sequence SET seq=?1 WHERE aggregate_id=?2",
-        rusqlite::params![seq, session],
     )
     .unwrap();
 }
@@ -6282,10 +6354,12 @@ async fn while_the_stream_is_down(rig: &Rig, change: impl FnOnce()) {
 }
 
 /// A session's kept transcript outlives the driver's event stream dropping when the
-/// session's durable log says what the stream missed: a stored message OpenCode rewrote
-/// meanwhile is read again by id, and the kept window is the window the server lists,
-/// read afresh, with no read of the window itself. When the log can't be read through,
-/// the kept transcript is dropped, and the window is read from the server again.
+/// session's durable log accounts for everything the stream missed: nothing at all (what
+/// OpenCode 2.2.3 says when nothing happened), or events it lists, whose rewritten
+/// messages are then read again by id. The kept window stays the window the server
+/// lists, read afresh, with no read of the window itself. A change the log doesn't list
+/// (OpenCode 2.2.3 keeps a session's sequence, not its events) or a log that can't be
+/// read through drops the kept transcript, and the window is read from the server again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_kept_transcript_outlives_a_reconnect_its_log_accounts_for() {
@@ -6308,14 +6382,14 @@ async fn real_opencode2_a_kept_transcript_outlives_a_reconnect_its_log_accounts_
         None,
     );
     let rows = rows["data"].as_array().unwrap().clone();
-    let id_of = |kind: &str| -> String {
+    let ids_of = |kind: &str| -> Vec<String> {
         rows.iter()
-            .find(|row| row["type"] == kind)
-            .and_then(|row| row["id"].as_str())
-            .unwrap()
-            .to_owned()
+            .filter(|row| row["type"] == kind)
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect()
     };
-    let (first, reply) = (id_of("user"), id_of("assistant"));
+    let (first, replies) = (ids_of("user")[0].clone(), ids_of("assistant"));
+    assert_eq!(replies.len(), 2, "{rows:?}");
     let host = rig.running.host();
     // The window from the first prompt on, as the host keeps it and as the server lists
     // it, and how many requests the kept read made.
@@ -6336,32 +6410,66 @@ async fn real_opencode2_a_kept_transcript_outlives_a_reconnect_its_log_accounts_
         assert!(kept == listed, "{}", first_difference(&kept, &listed));
         (kept, made)
     };
+    let says = |kept: &[crate::runner::store::harness_content::Row], mid: &str, text: &str| {
+        kept.iter()
+            .find(|row| row["id"] == mid)
+            .is_some_and(|row| row.to_string().contains(text))
+    };
     window().await;
+    assert!(
+        !host.bring_in(&native).await.unwrap(),
+        "a pass that found nothing new said it handed something over"
+    );
 
+    // Nothing happened while the stream was down.
+    while_the_stream_is_down(&rig, || {}).await;
+    let (_, made) = window().await;
+    assert_eq!(
+        made, 0,
+        "the window was read again after a reconnect that missed nothing"
+    );
+
+    // A stored reply was rewritten meanwhile, and the log lists the event.
     while_the_stream_is_down(&rig, || {
-        rewrite_unannounced(&rig, &native, &reply, "A rewritten answer.")
+        rewrite_unannounced(&rig, &native, &replies[0], "A rewritten answer.", true)
     })
     .await;
     let (kept, made) = window().await;
     assert_eq!(
         made, 0,
-        "the window was read again after the stream connected"
+        "the window was read again after a reconnect its log accounts for"
     );
-    let rewritten = kept
-        .iter()
-        .find(|row| row["id"] == reply.as_str())
-        .expect("the reply is in the window");
-    assert!(
-        rewritten.to_string().contains("A rewritten answer."),
-        "{}",
-        Value::clone(rewritten)
-    );
+    assert!(says(&kept, &replies[0], "A rewritten answer."));
 
-    // An event the server can't read back breaks the session's log from here on.
+    // Another was rewritten, and the log lists nothing, as OpenCode 2.2.3's does.
+    while_the_stream_is_down(&rig, || {
+        rewrite_unannounced(&rig, &native, &replies[1], "Rewritten unlisted.", false)
+    })
+    .await;
+    let (kept, made) = window().await;
+    assert!(
+        made > 0,
+        "a kept transcript outlived a change its log doesn't list"
+    );
+    assert!(says(&kept, &replies[1], "Rewritten unlisted."));
+
+    // An event whose stored data isn't even JSON breaks the session's log from here on:
+    // the server can't read it back.
     while_the_stream_is_down(&rig, || {
         let mut db = server_store(&rig);
         let tx = db.transaction().unwrap();
-        append_unannounced(&tx, &native, "session.thalamus.unknown", &json!({}));
+        let seq = next_sequence(&tx, &native);
+        tx.execute(
+            "INSERT INTO event (id, aggregate_id, seq, created, type, data) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+            rusqlite::params![
+                format!("evt_unreadable{seq:011}"),
+                &native,
+                seq,
+                "session.message.content.updated.1",
+                "{not json"
+            ],
+        )
+        .unwrap();
         tx.commit().unwrap();
     })
     .await;

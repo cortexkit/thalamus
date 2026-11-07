@@ -947,14 +947,17 @@ impl Opencode2Host {
         }
         // Boxed: a read can run on a caller's stack (a driver pass's undo, a step), and the
         // paged read's future is large in a debug build.
-        let (mut held, _requests) = Box::pin(self.read_from_server(native, after)).await?;
+        let (held, _requests) = Box::pin(self.read_from_server(native, after)).await?;
         #[cfg(test)]
         {
             let mut reads = WINDOW_READS.lock().unwrap();
             let counts = reads.entry(native.to_owned()).or_default();
             counts.0 += _requests;
-            counts.1 += held.rows.len();
+            counts.1 += held.as_ref().map_or(0, |held| held.rows.len());
         }
+        let Some(mut held) = held else {
+            return Ok(None);
+        };
         held.epoch = epoch;
         let rows = crate::runner::store::harness_content::rows_after(&held.rows, after);
         self.transcripts.lock().await.keep(native, held);
@@ -963,12 +966,15 @@ impl Opencode2Host {
 
     /// `native`'s finished messages from `after` on, read from the server: newest first
     /// back to `after`, or the whole session, oldest first, when `after` is `None` or is
-    /// no longer in the session. Also answers how many requests the read took.
+    /// no longer in the session. `None` when the server holds no message `after` at all:
+    /// a read whose anchor isn't on its first page asks for the anchor by id, so a read
+    /// after a message an undo removed stops there, rather than paging through the whole
+    /// session to find it isn't in it. Also answers how many requests the read took.
     async fn read_from_server(
         &self,
         native: &str,
         after: Option<&str>,
-    ) -> Result<(Held, usize), ReadError> {
+    ) -> Result<(Option<Held>, usize), ReadError> {
         let client = self
             .client()
             .await
@@ -991,10 +997,20 @@ impl Opencode2Host {
                 }
                 fresh.push(row);
             }
-            match cursors["next"].as_str() {
-                Some(next) if found.is_none() => cursor = Some(next.to_owned()),
-                _ => break,
+            let Some(next) = cursors["next"].as_str().filter(|_| found.is_none()) else {
+                break;
+            };
+            if let (Some(after), 1) = (after, requests) {
+                requests += 1;
+                let held = client
+                    .message(native, after)
+                    .await
+                    .map_err(|_| ReadError::TransportUnavailable)?;
+                if held.is_none() {
+                    return Ok((None, requests));
+                }
             }
+            cursor = Some(next.to_owned());
         }
         let held = match (after, found) {
             (None, _) => Held::new(finished(fresh), true),
@@ -1004,13 +1020,14 @@ impl Opencode2Host {
                 rows.extend(finished(fresh));
                 Held::new(rows, false)
             }
-            // `after` isn't in the session any more: what was read is the whole session.
+            // `after` isn't in the session's list (it went after the check by id, or the
+            // list hides it): what was read is the whole session.
             (Some(_), None) => {
                 fresh.reverse();
                 Held::new(finished(fresh), true)
             }
         };
-        Ok((held, requests))
+        Ok((Some(held), requests))
     }
 
     /// `native`'s finished messages after `after` as the server lists them now, read
@@ -1023,9 +1040,8 @@ impl Opencode2Host {
         after: Option<&str>,
     ) -> Result<Option<Vec<Row>>, ReadError> {
         let (held, _) = self.read_from_server(native, after).await?;
-        Ok(crate::runner::store::harness_content::rows_after(
-            &held.rows, after,
-        ))
+        Ok(held
+            .and_then(|held| crate::runner::store::harness_content::rows_after(&held.rows, after)))
     }
 
     /// Drop `native`'s kept transcript, as the memory budget does when it runs out.

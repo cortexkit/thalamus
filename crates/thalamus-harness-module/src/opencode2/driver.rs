@@ -230,11 +230,13 @@ impl Driver {
     /// events added or removed. A pass reads only messages newer than the newest the
     /// runner stores, though, so a stored message rewritten meanwhile is something it
     /// never sees, and a kept transcript holding one would be wrong: each session's kept
-    /// transcript is kept only when the session's log says what it missed, and then its
-    /// rewritten messages are read again at the next pass, as for a rewrite the stream
-    /// delivered. The log is read from the newest sequence the stream delivered for the
-    /// session; one whose sequence isn't known, or whose log can't be read through to its
-    /// end, is dropped, and its next read reads the server again.
+    /// transcript is kept only when the session's durable log accounts for every event
+    /// the stream missed (none at all, most often), and the messages those events
+    /// rewrote are read again at the next pass, as for a rewrite the stream delivered.
+    /// The log is read from the newest sequence the stream delivered for the session; a
+    /// transcript whose session's sequence isn't known, whose log can't be read through
+    /// to its end, or whose log leaves an event out, is dropped, and its next read reads
+    /// the server again.
     async fn connected(self: &Arc<Self>, client: &Client) {
         let mut followed = Vec::new();
         for native in self.host.kept_transcripts().await {
@@ -243,6 +245,33 @@ impl Driver {
             };
             match client.session_log(&native, after).await {
                 Ok(log) => {
+                    if let Some(synced) = log.synced {
+                        // A copy read from here on holds every change up to `synced`,
+                        // and the stream brings the ones after it.
+                        let mut seqs = self.seqs.lock().unwrap();
+                        let seen = seqs.entry(native.clone()).or_default();
+                        *seen = (*seen).max(synced);
+                    }
+                    // The log accounts for what the stream missed only when it lists
+                    // every event from `after` through the sequence it was read to.
+                    // OpenCode 2.2.3 keeps each session's sequence but not always the
+                    // events themselves, and an event the log doesn't list is a change
+                    // nothing describes.
+                    let listed: Vec<u64> = log
+                        .events
+                        .iter()
+                        .filter_map(|event| event["durable"]["seq"].as_u64())
+                        .collect();
+                    let whole = log.synced.is_some_and(|synced| {
+                        synced >= after
+                            && listed.len() == log.events.len()
+                            && listed.iter().copied().eq(after + 1..=synced)
+                    });
+                    if !whole {
+                        tracing::info!(target: "opencode2", session = %native, after, synced = ?log.synced,
+                            listed = listed.len(), "the session changed while the event stream was down in ways its log doesn't list; its kept transcript is read again");
+                        continue;
+                    }
                     let rewritten: Vec<String> = log
                         .events
                         .iter()
@@ -257,11 +286,6 @@ impl Driver {
                             .entry(native.clone())
                             .or_default()
                             .extend(rewritten);
-                    }
-                    if let Some(synced) = log.synced {
-                        let mut seqs = self.seqs.lock().unwrap();
-                        let seen = seqs.entry(native.clone()).or_default();
-                        *seen = (*seen).max(synced);
                     }
                     followed.push(native);
                 }
@@ -2161,6 +2185,126 @@ mod tests {
             let (frames, lost) = live::batch(&mut replies, &events);
             assert!(frames.is_empty() && lost, "{events:?}");
             assert!(replies.is_empty());
+        }
+    }
+
+    /// A loopback server that answers every request with `reply`, a whole HTTP response,
+    /// and a client of it.
+    async fn answering(reply: String) -> Client {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 4096];
+                    let _ = socket.read(&mut request).await;
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Client::new(thalamus_harness_opencode::runner::ServerEndpoint {
+            base_url: format!("http://127.0.0.1:{port}/"),
+            password: "unused".into(),
+        })
+        .unwrap()
+    }
+
+    /// A session log, as OpenCode 2.2.3's log route answers it: `events`, then the marker
+    /// naming the sequence the log was read through.
+    fn log_reply(events: &[Value], synced: u64) -> String {
+        let mut body = String::new();
+        for event in events {
+            body.push_str(&format!("data: {event}\n\n"));
+        }
+        body.push_str(&format!(
+            "data: {}\n\n",
+            json!({"type": "log.synced", "aggregateID": "ses_a", "seq": synced})
+        ));
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}"
+        )
+    }
+
+    /// When the event stream connects again, a session's kept transcript stays only when
+    /// its log, read from the newest sequence the stream delivered, lists every event
+    /// through the sequence it was read to; a message such an event rewrote waits for the
+    /// next pass. A log with an event left out, a log that can't be read, or a session
+    /// whose sequence the stream never delivered drops the transcript.
+    #[tokio::test]
+    async fn a_kept_transcript_outlives_a_reconnect_only_when_its_log_accounts_for_the_gap() {
+        let root = crate::tests::scratch::scratch("opencode2-driver-reconnect-log");
+        let (_store, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = Arc::new(Opencode2Host::new(
+            ledger,
+            super::super::Config {
+                executable: root.join("opencode"),
+                plugin: root.join("plugin"),
+                providers: json!({}),
+                hosts: Default::default(),
+            },
+            &root,
+        ));
+        let driver = Driver::start(host.clone(), Weak::new());
+        let rewrite = json!({"type": "session.message.content.updated",
+            "durable": {"aggregateID": "ses_a", "seq": 6, "version": 1},
+            "data": {"sessionID": "ses_a", "messageID": "msg_1", "content": []}});
+        let failed =
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                .to_owned();
+        for (label, reply, kept, rewritten) in [
+            ("nothing missed", log_reply(&[], 5), true, false),
+            (
+                "a listed rewrite",
+                log_reply(std::slice::from_ref(&rewrite), 6),
+                true,
+                true,
+            ),
+            ("an event left out", log_reply(&[], 6), false, false),
+            (
+                "a log that ends early",
+                log_reply(&[rewrite], 7),
+                false,
+                false,
+            ),
+            ("a log that can't be read", failed, false, false),
+        ] {
+            for native in ["ses_a", "ses_b"] {
+                let rows = (0..3).map(|n| json!({"id": format!("msg_{n}")})).collect();
+                host.transcripts
+                    .lock()
+                    .await
+                    .keep(native, super::super::Held::new(rows, false));
+                let epoch = host.transcripts.lock().await.epoch;
+                host.transcripts
+                    .lock()
+                    .await
+                    .held
+                    .get_mut(native)
+                    .unwrap()
+                    .0
+                    .epoch = epoch;
+            }
+            // The stream delivered `ses_a`'s events through sequence 5, none of `ses_b`'s.
+            driver.seqs.lock().unwrap().insert("ses_a".into(), 5);
+            driver.rewritten.lock().unwrap().clear();
+            driver.connected(&answering(reply).await).await;
+            let transcripts = host.transcripts.lock().await;
+            assert_eq!(transcripts.held.contains_key("ses_a"), kept, "{label}");
+            assert!(!transcripts.held.contains_key("ses_b"), "{label}");
+            drop(transcripts);
+            assert_eq!(
+                driver
+                    .rewritten
+                    .lock()
+                    .unwrap()
+                    .get("ses_a")
+                    .is_some_and(|mids| mids.contains("msg_1")),
+                rewritten,
+                "{label}"
+            );
         }
     }
 }
