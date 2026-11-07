@@ -210,15 +210,20 @@ async fn a_repeated_call_key_runs_once_and_is_answered_its_stored_result() {
         .expect("the call was recorded before its provider saw it");
     assert_eq!(record.state, CallState::Dispatched);
     assert_eq!(hosted.sent_keys("bash"), ["msg_deploy/toolu_deploy"]);
-    // The connection drops under the call, which runs on.
+    // The connection drops under the call, which runs on; Claude Code asks for it again.
     connection.abort();
     drop(body);
-    let again = tokio::spawn(answer_of(
-        url.clone(),
-        first.clone(),
-        2,
-        bash_call("toolu_deploy", "deploy"),
-    ));
+    let (again, _again) = send(
+        &url,
+        request(
+            Method::POST,
+            Some(&first),
+            &message("tools/call", json!(2), bash_call("toolu_deploy", "deploy")),
+        ),
+    )
+    .await;
+    let mut again = again.into_body();
+    read_until(&mut again, |text| text.contains("notifications/progress")).await;
     // The process exits and is started again with `--resume` while the call runs.
     served.server.revoke(&hosted.session);
     let resumed = served
@@ -233,7 +238,13 @@ async fn a_repeated_call_key_runs_once_and_is_answered_its_stored_result() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(hosted.runs("bash"), 1, "a repeat ran the call again");
     gate.add_permits(10);
-    assert_eq!(again.await.unwrap(), text("DEPLOYED"));
+    let (rest, ended) = read_until(&mut again, |_| false).await;
+    assert!(ended);
+    assert_eq!(
+        events(&rest).pop().unwrap()["result"],
+        text("DEPLOYED"),
+        "{rest}"
+    );
     assert_eq!(after_resume.await.unwrap(), text("DEPLOYED"));
     // The module restarts: a new lane, and keys read again (the gateway's record of which
     // response made the call is gone; the session file gives the same key).

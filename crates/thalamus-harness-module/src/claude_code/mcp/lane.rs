@@ -65,15 +65,18 @@ pub struct ModuleLane {
 
 impl ModuleLane {
     /// The lane of `runner`'s sessions; `ledger` is the host's, which records each call's
-    /// provider so the provider's notices for the session are accepted.
+    /// provider so the provider's notices for the session are accepted. The calls of the
+    /// runner's Claude Code sessions that an earlier run of the module left out are taken
+    /// up at once ([`Self::with_host`]).
     pub fn new(runner: Arc<Runner>, ledger: crate::management::SharedLedger) -> Arc<Self> {
-        Self::with_host(runner, ledger, None)
+        let host = runner.host_of_harness(crate::claude_code::HARNESS);
+        Self::with_host(runner, ledger, host)
     }
 
     /// [`Self::new`], for the sessions `host` runs: the calls of those sessions an earlier
     /// run of the module left out are taken up at once (a held one waits for its late
     /// result, a lost read-only one is sent again), as `crate::head_tools` does for every
-    /// host whose calls are keyed.
+    /// host whose calls are keyed, each for its own sessions only.
     pub fn with_host(
         runner: Arc<Runner>,
         ledger: crate::management::SharedLedger,
