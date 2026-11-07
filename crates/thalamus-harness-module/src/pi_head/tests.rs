@@ -96,6 +96,18 @@ fn receipt(f: &Fixture, id: &str) -> Receipt {
         .unwrap()
 }
 
+impl PiHeadHost {
+    /// The RPC pipe of the Pi session `key` is bound to, for tests that drive Pi past
+    /// the module, as the extension does when it aborts a turn.
+    pub(crate) fn rpc_of(&self, key: &str) -> Option<Arc<PiRpc>> {
+        self.attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .and_then(Attached::rpc)
+    }
+}
+
 #[tokio::test]
 async fn a_push_is_durable_before_it_is_offered() {
     let f = fixture().await;
@@ -1248,4 +1260,42 @@ async fn opencode_watch_bytes_are_unchanged_and_cannot_receive_pi_pushes() {
     assert_eq!(after, before);
     assert_eq!(serde_json::from_str::<Value>(&after).unwrap(), original);
     assert!(!after.contains("pushes"));
+}
+
+/// The value of the constant `name` as `source` writes it (`const NAME = 10_000;`, or a
+/// Rust constant with its type).
+fn source_constant(source: &str, name: &str) -> u64 {
+    let line = source
+        .lines()
+        .find(|line| line.contains(&format!("const {name}")))
+        .unwrap_or_else(|| panic!("{name} not found"));
+    line.split('=')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .trim_end_matches(';')
+        .replace('_', "")
+        .parse()
+        .unwrap()
+}
+
+/// A typed message waits on the session's `pre_user` hooks, and the module lets one hook
+/// take up to its per-hook cap. An extension that gave up sooner would refuse text a hook
+/// was still allowed to transform, so its deadline must exceed that cap with room for the
+/// module's own work.
+#[test]
+fn the_extension_waits_longer_for_pre_user_hooks_than_one_hook_may_take() {
+    let cap = source_constant(
+        include_str!("../runner/step_transform.rs"),
+        "ENGINE_HOOK_CAP_MS",
+    );
+    let deadline = source_constant(
+        include_str!("../../../../pi-extension/thalamus/head/input.ts"),
+        "PRE_USER_DEADLINE_MS",
+    );
+    let room = 5_000;
+    assert!(
+        deadline >= cap + room,
+        "Pi's pre-user deadline {deadline} ms leaves no room past the module's {cap} ms hook cap"
+    );
 }

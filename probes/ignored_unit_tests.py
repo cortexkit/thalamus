@@ -103,6 +103,14 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_whose_attach_is_refused_is_stopped",
+    # The same setup: a steer Pi kept queued through an abort the module didn't make is
+    # cleared once Pi settles and the next send completes; the live stream carries on
+    # after a template send; after a restart a run with no thinking variant runs at Pi's
+    # default level; a variant the model can't run is refused before the model is called.
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_clears_a_steer_an_abort_left_in_pis_queue",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_streams_live_after_a_template_send",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refuses_a_variant_its_model_cant_run",
     # THALAMUS_OPENCODE2_BIN (2.2.3) and python3 (loopback model): the module starts the
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.

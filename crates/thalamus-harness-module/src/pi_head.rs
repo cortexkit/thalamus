@@ -877,7 +877,7 @@ impl PiHeadHost {
         drop(ledger);
         // The extension still holds each one as handed and not yet stored, and hands Pi
         // nothing more until it is stored, so the watch row names the cleared ones.
-        let named = self.store.write(&reference, |tx| {
+        let named = self.store.write(reference, |tx| {
             let (_, mut state) = tx.transport()?;
             let mut named: Vec<Value> = state[CLEARED].as_array().cloned().unwrap_or_default();
             named.extend(cleared.iter().map(|id| json!(id)));
@@ -890,8 +890,8 @@ impl PiHeadHost {
         if let Err(error) = named {
             tracing::warn!(target: "pi_head", session = %reference, %error, "the deliveries a stop cleared could not be named to the extension");
         }
-        self.offer(&reference);
-        self.state_changed(&reference);
+        self.offer(reference);
+        self.state_changed(reference);
     }
 
     /// The lock taken by whatever clears the queue of `rpc`, the Pi session `key` is
