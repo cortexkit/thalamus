@@ -1,7 +1,7 @@
 //! Which listed rows each auth plugin sees. A plugin names itself by its enrollment-name
-//! prefix when it asks its host for a client; the shares are what each plugin reads
-//! today, as its owner confirmed, and are decided by fields of the vault's own
-//! `credential.list_scoped` rows, never by id spellings.
+//! prefix when it asks its host for a client. Each share is what that plugin reads when it
+//! is its own vault consumer, decided by fields of the vault's own `credential.list_scoped`
+//! rows, never by id spellings.
 //!
 //! Every share lies inside the `llm-provider` category: a row an operator takes out of it
 //! leaves every share. A reserved API key no plugin reads today (`anthropic-platform`
@@ -65,13 +65,13 @@ impl Plugin {
         let adapter = row.refresh_adapter.as_deref();
         let method = row.auth_method.as_deref();
         match self {
-            // Claude subscriptions: its custody family's OAuth rows (`anthropic-native`,
-            // no API keys).
+            // Claude subscriptions: OAuth rows with the `anthropic` adapter, never an API
+            // key.
             Self::Anthropic => row.credential_type == "oauth" && adapter == Some("anthropic"),
-            // ChatGPT logins only; its family has no API keys.
+            // ChatGPT logins only, never an API key.
             Self::OpenAi => adapter == Some("openai") && method == Some("chatgpt"),
-            // Antigravity logins: its fixed family's OAuth rows, never the public Gemini
-            // API key it doesn't serve.
+            // Antigravity logins: OAuth rows with the `antigravity` adapter, never the
+            // public Gemini API key, which the plugin doesn't serve.
             Self::Antigravity => row.credential_type == "oauth" && adapter == Some("antigravity"),
             // Everything else in the category, by the host-independent part of its own
             // row classifier; the host-specific part stays in the plugin.

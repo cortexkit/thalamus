@@ -85,9 +85,9 @@ impl Drop for Subscription {
     }
 }
 
-/// The request that opens `service`'s watch: Claustrum's `auth.watch_scoped` with the
-/// route principal's (empty) parameters, and insula's `usage.watch` as common-auth sends
-/// it, with no parameters.
+/// The request that opens `service`'s watch: Claustrum's `auth.watch_scoped` with empty
+/// parameters (the module asks as itself, with no enrollment token), and insula's
+/// `usage.watch` as common-auth sends it, with no parameters.
 pub fn watch_request(service: Service) -> &'static [u8] {
     match service {
         Service::Claustrum => br#"{"method":"auth.watch_scoped","params":{}}"#,

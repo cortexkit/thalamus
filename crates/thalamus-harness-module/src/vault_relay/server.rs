@@ -49,7 +49,8 @@ const MAX_LINE: usize = 256 * 1024;
 /// How long a listing decides shares before it is read again.
 const LISTING_FRESH_FOR: Duration = Duration::from_secs(60);
 
-/// The listing request: the route principal's, with no parameters.
+/// The `credential.list_scoped` request, with no parameters: the module lists as itself,
+/// with no enrollment token.
 pub(crate) const LIST_REQUEST: &[u8] = br#"{"method":"credential.list_scoped","params":{}}"#;
 /// Claustrum's uniform refusal of a credential the caller may not read, byte for byte as
 /// `credential.list_scoped`, `credential.get_scoped`, `usage.report_scoped` and
