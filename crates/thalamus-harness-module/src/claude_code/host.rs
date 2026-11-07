@@ -463,19 +463,20 @@ impl ClaudeCodeHost {
         }
     }
 
-    /// Declare `session` to Astrocyte, owned by `owner`, then start its process as `spec`
-    /// says. The entry is written and synced before Claude Code can write a call into the
-    /// session's folder, so Astrocyte always knows whose calls it reads.
-    fn start_declared(
+    /// Declare `session` to Astrocyte, owned by `owner`, then `start` its process. The
+    /// entry is written and synced before Claude Code can write a call into the session's
+    /// folder, so Astrocyte always knows whose calls it reads. A declaration that fails
+    /// starts nothing.
+    fn declare_then_start<T>(
         &self,
         session: &Session,
         owner: &str,
-        spec: &Spec,
-    ) -> Result<process::Started, String> {
+        start: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         self.billing
             .declare(session.id, &session.reference, owner)
             .map_err(|error| format!("the session couldn't be declared to Astrocyte: {error}"))?;
-        process::start(spec)
+        start()
     }
 
     /// Whether the runner records the session `key` names as a head, whose folder is never
@@ -692,7 +693,7 @@ impl ClaudeCodeHost {
             .launch_secret
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(secret);
-        let started = match self.start_declared(session, &owner, &spec) {
+        let started = match self.declare_then_start(session, &owner, || process::start(&spec)) {
             Ok(started) => started,
             Err(error) => {
                 tools.server.release(&session.id.to_string());

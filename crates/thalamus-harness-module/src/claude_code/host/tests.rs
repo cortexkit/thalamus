@@ -582,55 +582,24 @@ fn declared(root: &std::path::Path, id: uuid::Uuid) -> Option<Value> {
         .cloned()
 }
 
-/// A session's roots entry is on disk before its process starts: the stand-in Claude Code
-/// copies the roots file as it finds it the moment it starts, and that copy lists the
-/// session, with its exact config folder, active and owned as declared.
-#[tokio::test]
-async fn the_entry_is_on_disk_before_the_process_starts() {
-    use crate::claude_code::process::tests::{script, script_spec};
-    let (dir, root) = data_home();
+/// A session's roots entry is on disk before its process starts: the stand-in start reads
+/// the roots file at the moment it is asked to start the process, and what it reads lists
+/// the session, with its exact config folder, active and owned as declared. A session
+/// that can't be declared never starts.
+#[test]
+fn the_entry_is_on_disk_before_the_process_starts() {
+    let (_dir, root) = data_home();
     let host = host_with(&root, Some(repo_plugin()));
     let id = uuid::Uuid::new_v4();
     let session = hosted_session(&host, &root, id);
-    let at_start = dir.path().join("roots-at-start.json");
-    let marker = dir.path().join("started");
-    let executable = script(
-        dir.path(),
-        "claude",
-        &format!(
-            "cp '{}' '{}' 2>/dev/null\necho started > '{}'\nexec sleep 600",
-            root.join("claude-code/roots.json").display(),
-            at_start.display(),
-            marker.display()
-        ),
-    );
-    let spec = Spec {
-        folder: session.folder.clone(),
-        session: id,
-        ..script_spec(dir.path(), executable)
-    };
-    // Another test's process may still hold a freshly written script open (`ETXTBSY`).
-    let mut started = None;
-    for _ in 0..50 {
-        match host.start_declared(&session, "prefrontal-core", &spec) {
-            Ok(process) => {
-                started = Some(process);
-                break;
-            }
-            Err(error) if error.contains("busy") => {
-                tokio::time::sleep(Duration::from_millis(20)).await
-            }
-            Err(error) => panic!("{error}"),
-        }
-    }
-    let started = started.expect("the script stayed busy");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !marker.exists() {
-        assert!(Instant::now() < deadline, "the stand-in never started");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let copy = std::fs::read(&at_start).expect("the roots file existed when the process started");
-    let file: Value = serde_json::from_slice(&copy).unwrap();
+    let roots_file = root.join("claude-code/roots.json");
+    let at_start = host
+        .declare_then_start(&session, "prefrontal-core", || {
+            Ok(std::fs::read(&roots_file).ok())
+        })
+        .unwrap()
+        .expect("the roots file existed when the process started");
+    let file: Value = serde_json::from_slice(&at_start).unwrap();
     let config = root
         .canonicalize()
         .unwrap()
@@ -648,7 +617,19 @@ async fn the_entry_is_on_disk_before_the_process_starts() {
             "done_at_ms": null,
         }]})
     );
-    process::signal(&started.group, libc::SIGKILL);
+    // Without its config folder the session can't be declared, so nothing starts.
+    let undeclarable = hosted_session(&host, &root, uuid::Uuid::new_v4());
+    std::fs::remove_dir_all(undeclarable.folder.join("config")).unwrap();
+    let mut started = false;
+    let refused = host.declare_then_start(&undeclarable, "prefrontal-core", || {
+        started = true;
+        Ok(())
+    });
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        !started,
+        "a process started for a session Astrocyte doesn't know"
+    );
 }
 
 /// A head `harness.host_start` starts idle has no process until its first send, so it is
