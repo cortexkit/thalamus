@@ -83,12 +83,14 @@ pub fn configured(root: &std::path::Path) -> Result<Option<Config>, crate::Error
     }
 }
 
-/// The running parts of the OpenCode 2 host: its plugin endpoint's listener and the
-/// driver that brings finished messages in. Dropping it stops both.
+/// The running parts of the OpenCode 2 host: its plugin endpoint's listener, the driver
+/// that brings finished messages in, and the watcher that keeps the shared server up.
+/// Dropping it stops all three.
 pub struct Running {
     host: Arc<Opencode2Host>,
     _listener: endpoint::Listener,
     _driver: Arc<driver::Driver>,
+    _watcher: Watcher,
 }
 
 impl Running {
@@ -127,6 +129,12 @@ impl Running {
         let server = self.host.server.lock().await;
         Some(server.as_ref()?.handle.record()?.process.pid)
     }
+
+    /// The driver that brings the host's sessions in.
+    #[cfg(test)]
+    pub(crate) fn driver(&self) -> &Arc<driver::Driver> {
+        &self._driver
+    }
 }
 
 /// Start the plugin endpoint and the driver for `host`. The server itself starts when its
@@ -145,6 +153,7 @@ pub async fn start(
     let driver = driver::Driver::start(host.clone(), Arc::downgrade(runner));
     let _ = host.driver.set(Arc::downgrade(&driver));
     let _ = host.runner.set(Arc::downgrade(runner));
+    let watcher = Watcher(tokio::spawn(watch(Arc::downgrade(&host))));
     // A session's messages are read from the server, so a module that restarts holding
     // sessions starts the server before serving reads, not when a session next runs.
     match runner.holds_live_session(HARNESS) {
@@ -162,6 +171,7 @@ pub async fn start(
         host,
         _listener: listener,
         _driver: driver,
+        _watcher: watcher,
     })
 }
 
@@ -174,6 +184,219 @@ pub struct PluginLink {
 struct Server {
     handle: launcher::HostHandle,
     client: Arc<Client>,
+}
+
+/// How the watcher keeps the shared server up between operations ([`watch`]). Every head
+/// depends on the one server, so a server that went away is started again without
+/// waiting for an operation to ask for it, and one that stopped answering altogether is
+/// replaced. A server that is only slow is kept: it may be building a large request, and
+/// it holds every head's turn in flight, so stopping it ends them all.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Watch {
+    /// How often the watcher looks whether the server's process exited.
+    pub(crate) every: std::time::Duration,
+    /// How often it asks a running server for its info, and how long it waits for the
+    /// answer.
+    pub(crate) probe_every: std::time::Duration,
+    pub(crate) probe_wait: std::time::Duration,
+    /// A server whose probes all went unanswered for this long, at least `hung_probes` of
+    /// them in a row, is taken for hung. Far longer than any request takes to build:
+    /// meanwhile every call the module makes to it fails after its own 10 s.
+    pub(crate) hung_after: std::time::Duration,
+    pub(crate) hung_probes: u32,
+    /// The wait after a first failed start; each further failure in a row doubles it, up
+    /// to `retry_max`.
+    pub(crate) retry_first: std::time::Duration,
+    pub(crate) retry_max: std::time::Duration,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        use std::time::Duration;
+        Self {
+            every: Duration::from_secs(1),
+            probe_every: Duration::from_secs(15),
+            probe_wait: Duration::from_secs(10),
+            hung_after: Duration::from_secs(120),
+            hung_probes: 8,
+            retry_first: Duration::from_secs(1),
+            retry_max: Duration::from_secs(60),
+        }
+    }
+}
+
+/// The running server's unanswered probes in a row ([`Watch::hung_after`]).
+#[derive(Debug, Default)]
+struct Liveness {
+    silent_since: Option<tokio::time::Instant>,
+    missed: u32,
+}
+
+/// What one probe's answer made of the server.
+#[derive(Debug, PartialEq, Eq)]
+enum Probe {
+    /// It answered; `after` probes in a row had gone unanswered before.
+    Answered { after: u32 },
+    /// It didn't answer, `missed` probes in a row, but not yet for long enough.
+    Missed { missed: u32 },
+    /// It answered no probe for `silent`, `missed` probes in a row: it is hung.
+    Hung {
+        silent: std::time::Duration,
+        missed: u32,
+    },
+}
+
+impl Liveness {
+    /// Record whether the probe sent at `now` was `answered`.
+    fn probed(&mut self, answered: bool, now: tokio::time::Instant, watch: &Watch) -> Probe {
+        if answered {
+            let after = std::mem::take(self).missed;
+            return Probe::Answered { after };
+        }
+        let since = *self.silent_since.get_or_insert(now);
+        self.missed += 1;
+        let silent = now - since;
+        if self.missed >= watch.hung_probes && silent >= watch.hung_after {
+            Probe::Hung {
+                silent,
+                missed: self.missed,
+            }
+        } else {
+            Probe::Missed {
+                missed: self.missed,
+            }
+        }
+    }
+}
+
+/// Failed starts of the server in a row, and when the next may be tried.
+#[derive(Debug, Default)]
+struct Retry {
+    failed: u32,
+    next: Option<tokio::time::Instant>,
+}
+
+impl Retry {
+    fn due(&self, now: tokio::time::Instant) -> bool {
+        self.next.is_none_or(|at| now >= at)
+    }
+
+    /// A start failed at `now`: answers how long until the next is tried.
+    fn failed(&mut self, now: tokio::time::Instant, watch: &Watch) -> std::time::Duration {
+        let wait = watch
+            .retry_first
+            .saturating_mul(1 << self.failed.min(16))
+            .min(watch.retry_max);
+        self.failed = self.failed.saturating_add(1);
+        self.next = Some(now + wait);
+        wait
+    }
+}
+
+/// The watcher's task; aborted when [`Running`] drops.
+struct Watcher(tokio::task::JoinHandle<()>);
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// What the watcher finds of the shared server ([`Opencode2Host::seen`]).
+enum Seen {
+    /// No server is wanted: none was asked for yet, or the module shut it down.
+    Unwanted,
+    /// One is wanted, and none runs: it exited, or the last start failed.
+    Gone,
+    /// One runs, reached through this client.
+    Running(Arc<Client>),
+}
+
+/// Keep `host`'s shared server up for as long as the host lives ([`Watch`]): start a new
+/// one when the one wanted exited or failed to start, retrying at a growing backoff, and
+/// replace one that answers no probe for [`Watch::hung_after`]. Starts and replacements
+/// go through the server's lock, as every operation's start does, so they never overlap.
+async fn watch(host: std::sync::Weak<Opencode2Host>) {
+    let mut liveness = Liveness::default();
+    let mut retry = Retry::default();
+    // The server the liveness record is about, and when it is probed next.
+    let mut probed: Option<Arc<Client>> = None;
+    let mut next_probe = tokio::time::Instant::now();
+    loop {
+        let Some(every) = host.upgrade().map(|host| host.watch().every) else {
+            return;
+        };
+        tokio::time::sleep(every).await;
+        let Some(host) = host.upgrade() else {
+            return;
+        };
+        let watch = host.watch();
+        let now = tokio::time::Instant::now();
+        let client = match host.seen().await {
+            Seen::Unwanted => {
+                (liveness, retry, probed) = Default::default();
+                continue;
+            }
+            Seen::Gone => {
+                (liveness, probed) = Default::default();
+                if !retry.due(now) {
+                    continue;
+                }
+                match host.client().await {
+                    Ok(_) => {
+                        tracing::info!(target: "opencode2", "a new OpenCode 2 server runs in place of the one that went away");
+                        retry = Retry::default();
+                    }
+                    Err(error) => {
+                        let wait = retry.failed(tokio::time::Instant::now(), &watch);
+                        tracing::warn!(target: "opencode2", %error, retry_s = wait.as_secs_f64(),
+                            "the OpenCode 2 server could not be started again; trying again later");
+                    }
+                }
+                continue;
+            }
+            Seen::Running(client) => client,
+        };
+        retry = Retry::default();
+        if !probed
+            .as_ref()
+            .is_some_and(|probed| Arc::ptr_eq(probed, &client))
+        {
+            // A server the watcher hasn't probed yet (just started, or replaced by an
+            // operation): its record starts afresh, and its first probe comes a full
+            // period later, once it has settled.
+            probed = Some(client.clone());
+            liveness = Liveness::default();
+            next_probe = now + watch.probe_every;
+        }
+        if now < next_probe {
+            continue;
+        }
+        let answered = matches!(
+            tokio::time::timeout(watch.probe_wait, client.request("GET", "/api/info", None)).await,
+            Ok(Ok(Some(_)))
+        );
+        let now = tokio::time::Instant::now();
+        next_probe = now + watch.probe_every;
+        match liveness.probed(answered, now, &watch) {
+            Probe::Answered { after: 0 } => {}
+            Probe::Answered { after } => {
+                tracing::info!(target: "opencode2", missed = after, "the OpenCode 2 server answers again");
+            }
+            Probe::Missed { missed } => {
+                tracing::warn!(target: "opencode2", missed, hung_after_s = watch.hung_after.as_secs(),
+                    "the OpenCode 2 server didn't answer a liveness probe; it is replaced if it stays silent");
+            }
+            Probe::Hung { silent, missed } => {
+                liveness = Liveness::default();
+                if let Err(error) = host.replace_hung(&client, silent, missed).await {
+                    let wait = retry.failed(tokio::time::Instant::now(), &watch);
+                    tracing::warn!(target: "opencode2", %error, retry_s = wait.as_secs_f64(),
+                        "the OpenCode 2 server could not be started in place of the hung one; trying again later");
+                }
+            }
+        }
+    }
 }
 
 struct Attached {
@@ -254,6 +477,12 @@ pub struct Opencode2Host {
     /// The driver that brings each session's finished messages into the runner.
     driver: OnceLock<std::sync::Weak<driver::Driver>>,
     server: tokio::sync::Mutex<Option<Server>>,
+    /// Whether a server is wanted: set when an operation first asks for one, cleared when
+    /// the module shuts it down. Changed only under `server`'s lock. The watcher keeps a
+    /// wanted server up ([`watch`]).
+    wanted: std::sync::atomic::AtomicBool,
+    /// How the watcher keeps the server up; tests shorten it.
+    watch: Mutex<Watch>,
     attached: Mutex<BTreeMap<String, Attached>>,
     /// Each session's finished messages from the runner's window on, oldest first, read
     /// once from the server and then extended with the ones it adds, so a step reads only
@@ -384,8 +613,11 @@ impl Held {
     /// after `survivor` are replaced by `fresh`'s finished ones, which is what reading the
     /// server again would hold: new messages are added, a message newer than the survivor
     /// that changed (one the runner doesn't store) is taken as it is now, and messages an
-    /// undo removed go. `false` when no row held is `survivor`.
-    fn passed(&mut self, survivor: &str, fresh: &[Value]) -> bool {
+    /// undo removed go. `false` when no row held is `survivor`, and when a row held after
+    /// it is missing from `fresh` with no undo (`undone`) to say it was removed: the
+    /// server then lists it before `survivor` now (it lists messages in another order
+    /// than when they were kept), so cutting it would lose a message the server holds.
+    fn passed(&mut self, survivor: &str, fresh: &[Value], undone: bool) -> bool {
         let Some(at) = self
             .rows
             .iter()
@@ -393,6 +625,14 @@ impl Held {
         else {
             return false;
         };
+        let listed = |id: Option<&str>| fresh.iter().any(|row| row["id"].as_str() == id);
+        if !undone
+            && !self.rows[at + 1..]
+                .iter()
+                .all(|row| listed(row["id"].as_str()))
+        {
+            return false;
+        }
         for (bytes, heap) in self.sizes.drain(at + 1..) {
             self.bytes -= bytes;
             self.heap -= heap;
@@ -461,7 +701,8 @@ struct Transcripts {
     /// The driver holds it too while it brings the transcript up to date.
     reading: BTreeMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// How many times the driver's event stream has connected. A transcript read under
-    /// an earlier connection isn't trusted ([`Opencode2Host::events_connected`]).
+    /// an earlier connection isn't trusted unless the driver read what its session missed
+    /// meanwhile ([`Opencode2Host::events_connected`]).
     epoch: u64,
 }
 
@@ -574,6 +815,8 @@ impl Opencode2Host {
             link: OnceLock::new(),
             driver: OnceLock::new(),
             server: tokio::sync::Mutex::new(None),
+            wanted: std::sync::atomic::AtomicBool::new(false),
+            watch: Mutex::new(Watch::default()),
             attached: Mutex::new(BTreeMap::new()),
             transcripts: tokio::sync::Mutex::new(Transcripts::default()),
             limits: Mutex::new(BTreeMap::new()),
@@ -666,8 +909,9 @@ impl Opencode2Host {
     /// current from the messages each of its passes reads ([`Self::passed`]), so a read
     /// whose `after` is kept asks the server nothing. The server is read again only when
     /// nothing is kept (after a module restart, or when the memory budget dropped it),
-    /// when the driver's event stream connected again since it was read
-    /// ([`Self::events_connected`]), when the read reaches before what is kept, and on a
+    /// when the driver's event stream connected again since it was read and the session's
+    /// missed changes couldn't be read ([`Self::events_connected`]), when the read reaches
+    /// before what is kept, and on a
     /// host whose driver isn't running, where nothing keeps it current.
     pub(crate) async fn finished_messages_after(
         &self,
@@ -791,15 +1035,15 @@ impl Opencode2Host {
     }
 
     /// The driver's pass over `native` read `fresh`: every message the server lists after
-    /// `survivor`, the newest message the runner stores, oldest first. `survivor` is
-    /// `None` when the pass can't say what the kept rows after it became: it met no stored
-    /// message, or the server lists the runner's messages in another order, so rows kept
-    /// after the one it met may be stored messages the server still holds. `rewritten` are
-    /// the messages OpenCode rewrote since
-    /// the pass before, as the server serves them now (`None` when they couldn't be read).
+    /// `survivor`, the newest message the runner stores, oldest first (`None` when the
+    /// pass met no stored message). `undone` when the pass found that an undo removed the
+    /// runner's newest messages from the server. `rewritten` are the messages OpenCode
+    /// rewrote since the pass before, as the server serves them now (`None` when they
+    /// couldn't be read).
     /// The kept transcript takes them ([`Held::rewrite`], [`Held::passed`]), and stays
     /// what reading the server would answer. One that can't take them (it doesn't hold
-    /// `survivor`, a rewritten message is gone or unfinished, or it was read before the
+    /// `survivor`, a rewritten message is gone or unfinished, the server lists its
+    /// messages in another order than when they were kept, or it was read before the
     /// event stream last connected) is dropped instead, and read from the server when
     /// next needed.
     pub(crate) async fn passed(
@@ -808,6 +1052,7 @@ impl Opencode2Host {
         survivor: Option<&str>,
         fresh: &[Value],
         rewritten: Option<&[(String, Option<Value>)]>,
+        undone: bool,
     ) {
         let reading = self.transcripts.lock().await.reading(native);
         let _reading = reading.lock().await;
@@ -821,22 +1066,39 @@ impl Opencode2Host {
                     .iter()
                     .all(|(mid, row)| held.rewrite(mid, row.as_ref()))
             })
-            && survivor.is_some_and(|survivor| held.passed(survivor, fresh));
+            && survivor.is_some_and(|survivor| held.passed(survivor, fresh, undone));
         if current {
             transcripts.keep(native, held);
         }
     }
 
+    /// The sessions whose transcript the host keeps now.
+    pub(crate) async fn kept_transcripts(&self) -> Vec<String> {
+        self.transcripts.lock().await.held.keys().cloned().collect()
+    }
+
     /// The driver's event stream connected, at the start or again after it dropped. The
     /// server's changes while it was down may include ones no pass reads (a stored
-    /// message rewritten), so every kept transcript is dropped, and each session's next
-    /// read reads its window from the server again.
-    pub(crate) async fn events_connected(&self) {
+    /// message rewritten), so a kept transcript stays only for the sessions in `followed`,
+    /// whose missed changes the driver read from their log and has their next pass apply
+    /// ([`driver::Driver`]'s `connected`). Every other kept transcript is dropped, and
+    /// its session's next read reads its window from the server again. A transcript read
+    /// or kept while this runs belongs to the connection before, and so is dropped too
+    /// unless its session is in `followed`.
+    pub(crate) async fn events_connected(&self, followed: &[String]) {
         let mut transcripts = self.transcripts.lock().await;
+        let before = transcripts.epoch;
         transcripts.epoch += 1;
         let natives: Vec<String> = transcripts.held.keys().cloned().collect();
         for native in natives {
-            transcripts.take(&native);
+            let keep = followed.contains(&native) && transcripts.held[&native].0.epoch == before;
+            if keep {
+                if let Some((held, _)) = transcripts.held.get_mut(&native) {
+                    held.epoch = before + 1;
+                }
+            } else {
+                transcripts.take(&native);
+            }
         }
     }
 
@@ -893,10 +1155,12 @@ impl Opencode2Host {
 
     /// Bring session `native`'s finished messages into the runner now: a caller that
     /// counts on the stored transcript (a run's completed steps) asks first. Nothing to do
-    /// before the driver starts.
-    pub(crate) async fn bring_in(&self, native: &str) -> Result<(), crate::Error> {
+    /// before the driver starts. Answers whether the pass handed the runner anything (new
+    /// or changed messages, or an undo), so a caller that asks twice in a row can tell the
+    /// second has nothing to bring.
+    pub(crate) async fn bring_in(&self, native: &str) -> Result<bool, crate::Error> {
         let Some(driver) = self.driver.get().and_then(std::sync::Weak::upgrade) else {
-            return Ok(());
+            return Ok(false);
         };
         // The pass runs as a task of its own, on a fresh stack: a pass is deep (it also
         // stores what it read, and keeps the kept transcript current), and its callers
@@ -916,22 +1180,97 @@ impl Opencode2Host {
         let _ = self.link.set(link);
     }
 
+    /// Whether a model request's step of `native` needs [`Self::bring_in`] before it
+    /// reads the session, given `newest`, the newest message the request renders:
+    /// `false` only when that message is already stored and no rewrite of a stored
+    /// message waits for a pass, so a pass would bring nothing the step reads. `true`
+    /// whenever that can't be told (no driver runs, the session isn't hosted, the store
+    /// can't answer).
+    // For the step endpoint, to skip a model request's pass when it would bring nothing;
+    // nothing outside tests calls it yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn bring_in_needed(&self, native: &str, newest: &str) -> bool {
+        self.driver
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_none_or(|driver| driver.bring_in_needed(native, newest))
+    }
+
     /// The running server's client, starting the server first if none runs or the last
-    /// one exited. A server is replaced only once its process has exited: a running one
-    /// may be slow to answer while it builds a large request, and it holds every head's
-    /// turn in flight, so stopping it for being slow would end them all.
+    /// one exited. An operation never replaces a running server: one may be slow to answer
+    /// while it builds a large request, and it holds every head's turn in flight, so
+    /// stopping it for being slow would end them all. Only the watcher replaces one, once
+    /// it has answered no probe for long ([`watch`]).
     async fn client(&self) -> Result<Arc<Client>, Value> {
         let mut server = self.server.lock().await;
+        self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(current) = server.as_ref() {
             if !current.handle.has_exited() {
                 return Ok(current.client.clone());
             }
-            if let Some(mut gone) = server.take() {
-                tracing::warn!(target: "opencode2", "the OpenCode 2 server exited; starting a new one");
-                let _ = gone.handle.shutdown().await;
-            }
-            publish_endpoint(&self.server_key(), None);
+            tracing::warn!(target: "opencode2", "the OpenCode 2 server exited; starting a new one");
+            self.stop_server(&mut server).await;
         }
+        self.launch(&mut server).await
+    }
+
+    /// Stop the server in `server`, if any, and stop naming its endpoint.
+    async fn stop_server(&self, server: &mut Option<Server>) {
+        if let Some(mut gone) = server.take() {
+            let _ = gone.handle.shutdown().await;
+        }
+        publish_endpoint(&self.server_key(), None);
+    }
+
+    /// How the watcher keeps the server up.
+    fn watch(&self) -> Watch {
+        *self.watch.lock().unwrap()
+    }
+
+    /// Watch the server as `watch` says, for a test that can't wait out the defaults.
+    #[cfg(test)]
+    pub(crate) fn set_watch(&self, watch: Watch) {
+        *self.watch.lock().unwrap() = watch;
+    }
+
+    /// What the watcher finds of the server now.
+    async fn seen(&self) -> Seen {
+        let server = self.server.lock().await;
+        if !self.wanted.load(std::sync::atomic::Ordering::SeqCst) {
+            return Seen::Unwanted;
+        }
+        match server.as_ref() {
+            Some(current) if !current.handle.has_exited() => Seen::Running(current.client.clone()),
+            _ => Seen::Gone,
+        }
+    }
+
+    /// Stop the server reached through `probed`, which answered no liveness probe for
+    /// `silent` (`missed` probes in a row), and start a new one. Nothing is done when that
+    /// server is no longer the one running (an operation replaced it after it exited) or
+    /// none is wanted.
+    async fn replace_hung(
+        &self,
+        probed: &Arc<Client>,
+        silent: std::time::Duration,
+        missed: u32,
+    ) -> Result<(), Value> {
+        let mut server = self.server.lock().await;
+        if !self.wanted.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        match server.as_ref() {
+            Some(current) if Arc::ptr_eq(&current.client, probed) => {}
+            _ => return Ok(()),
+        }
+        tracing::error!(target: "opencode2", silent_s = silent.as_secs(), missed,
+            "the OpenCode 2 server answered no liveness probe; stopping it and starting a new one");
+        self.stop_server(&mut server).await;
+        self.launch(&mut server).await.map(drop)
+    }
+
+    /// Start a new server into `server`, which holds none.
+    async fn launch(&self, server: &mut Option<Server>) -> Result<Arc<Client>, Value> {
         let link = self
             .link
             .get()
@@ -1048,12 +1387,12 @@ impl Opencode2Host {
             .map(|server| server.client.clone())
     }
 
-    /// Stop the server, for module shutdown.
+    /// Stop the server, for module shutdown. The watcher starts no other.
     pub async fn shutdown(&self) {
-        if let Some(mut server) = self.server.lock().await.take() {
-            let _ = server.handle.shutdown().await;
-        }
-        publish_endpoint(&self.server_key(), None);
+        let mut server = self.server.lock().await;
+        self.wanted
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.stop_server(&mut server).await;
     }
 }
 
@@ -1226,7 +1565,7 @@ impl Host for Opencode2Host {
         if self.session(key).as_ref() != Some(session) {
             return Ok(());
         }
-        self.bring_in(&session.0).await
+        self.bring_in(&session.0).await.map(drop)
     }
 
     /// OpenCode stores a marker first as `running` and fills in its text and checkpoint
@@ -1885,12 +2224,79 @@ mod tests {
         assert!(transcripts.heap <= transcripts.total);
     }
 
+    /// A server is taken for hung only once its probes have gone unanswered for the whole
+    /// budget, enough of them in a row: a slow answer or two never is, and any answer
+    /// starts the count again.
+    #[test]
+    fn a_server_is_hung_only_after_its_probes_fail_for_the_whole_budget() {
+        use std::time::Duration;
+        let watch = Watch::default();
+        let start = tokio::time::Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut liveness = Liveness::default();
+        assert_eq!(
+            liveness.probed(true, at(0), &watch),
+            Probe::Answered { after: 0 }
+        );
+        // Silent for less than the budget, however many probes.
+        for n in 0..20 {
+            assert_eq!(
+                liveness.probed(false, at(15 + n * 5), &watch),
+                Probe::Missed {
+                    missed: n as u32 + 1
+                }
+            );
+        }
+        assert_eq!(
+            liveness.probed(true, at(130), &watch),
+            Probe::Answered { after: 20 }
+        );
+        // Silent for the budget but too few probes in a row: not yet.
+        assert!(matches!(
+            liveness.probed(false, at(200), &watch),
+            Probe::Missed { missed: 1 }
+        ));
+        assert!(matches!(
+            liveness.probed(false, at(200 + 130), &watch),
+            Probe::Missed { missed: 2 }
+        ));
+        let mut hung = None;
+        for n in 3..=watch.hung_probes {
+            hung = Some(liveness.probed(false, at(330 + u64::from(n)), &watch));
+        }
+        assert_eq!(
+            hung,
+            Some(Probe::Hung {
+                silent: Duration::from_secs(130 + u64::from(watch.hung_probes)),
+                missed: watch.hung_probes,
+            })
+        );
+    }
+
+    /// Failed starts wait a growing backoff before the next, up to its longest.
+    #[test]
+    fn failed_server_starts_back_off_to_the_longest_wait() {
+        use std::time::Duration;
+        let watch = Watch::default();
+        let now = tokio::time::Instant::now();
+        let mut retry = Retry::default();
+        assert!(retry.due(now));
+        let waits: Vec<u64> = (0..9)
+            .map(|_| retry.failed(now, &watch).as_secs())
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert!(!retry.due(now + Duration::from_secs(59)));
+        assert!(retry.due(now + Duration::from_secs(60)));
+    }
+
     /// A driver pass's messages become the kept transcript's newest rows: everything after
     /// the survivor is replaced by the pass's finished messages, so new messages are
     /// added, a message the runner doesn't store is taken as the server serves it now,
     /// messages an undo removed go, and a reply still being written waits. A transcript
-    /// that doesn't hold the survivor can't take them. A message OpenCode rewrote is taken
-    /// in place. Each time the sizes add up.
+    /// that doesn't hold the survivor can't take them, and nor can one holding a message
+    /// after the survivor that the pass didn't read with no undo to remove it: the server
+    /// lists that message before the survivor now, and cutting it would lose it. A message
+    /// OpenCode rewrote is taken in place. Each time the sizes add up.
     #[test]
     fn a_kept_transcript_takes_what_a_pass_read() {
         let kept = || {
@@ -1918,7 +2324,7 @@ mod tests {
         // Appended after the survivor, the newest row a non-model row the pass reads again.
         let mut held = kept();
         let fresh = [idle.clone(), row("msg_4", "new"), row("msg_5", "newer")];
-        assert!(held.passed("msg_2", &fresh));
+        assert!(held.passed("msg_2", &fresh, false));
         assert_eq!(
             ids(&held),
             ["msg_0", "msg_1", "msg_2", "msg_3", "msg_4", "msg_5"]
@@ -1927,20 +2333,26 @@ mod tests {
         sums_hold(&held);
         // An undo removed the newest two; the survivor is the oldest of them and the next
         // turn's prompt follows it.
-        assert!(held.passed("msg_1", &[row("msg_6", "after the undo")]));
+        assert!(held.passed("msg_1", &[row("msg_6", "after the undo")], true));
         assert_eq!(ids(&held), ["msg_0", "msg_1", "msg_6"]);
         sums_hold(&held);
         // A reply still being written waits, and so does everything after it.
         let writing = json!({"id": "msg_7", "type": "assistant", "time": {"created": 1}});
-        assert!(held.passed("msg_6", &[writing, row("msg_8", "later")]));
+        assert!(held.passed("msg_6", &[writing, row("msg_8", "later")], false));
         assert_eq!(ids(&held), ["msg_0", "msg_1", "msg_6"]);
         sums_hold(&held);
         // Nothing new.
-        assert!(held.passed("msg_6", &[]));
+        assert!(held.passed("msg_6", &[], false));
         assert_eq!(ids(&held), ["msg_0", "msg_1", "msg_6"]);
+        // The server now lists the survivor after the message kept after it, with nothing
+        // undone: the pass met the survivor first and never read the other one.
+        let mut held = kept();
+        assert!(!held.passed("msg_2", &[], false));
+        let mut held = kept();
+        assert!(!held.passed("msg_2", &[row("msg_4", "new")], false));
         // The survivor is before what is kept (an undo reached past the window's start).
         let mut held = kept();
-        assert!(!held.passed("msg_older", &[row("msg_4", "new")]));
+        assert!(!held.passed("msg_older", &[row("msg_4", "new")], true));
         // A rewritten message is replaced in place; one gone or being written again can't
         // be; one not held needs nothing.
         let mut held = kept();
@@ -1954,10 +2366,12 @@ mod tests {
     }
 
     /// What a pass read reaches the kept transcript only when it was read under the
-    /// event stream's current connection; once the stream connects again, nothing kept
-    /// before is trusted, fed or not.
+    /// event stream's current connection. Once the stream connects again, a transcript
+    /// stays only when the driver read what its session missed meanwhile; nothing else
+    /// kept before is trusted, fed or not.
     #[tokio::test]
-    async fn a_reconnected_event_stream_drops_every_kept_transcript() {
+    async fn a_reconnected_event_stream_keeps_only_the_transcripts_whose_missed_changes_were_read()
+    {
         let root = crate::tests::scratch::scratch("opencode2-reconnect");
         let (_store, ledger) = crate::tests::open(&root.join("store.db"));
         let host = Opencode2Host::new(
@@ -1977,40 +2391,77 @@ mod tests {
             )
         };
         host.transcripts.lock().await.keep("ses_a", kept());
-        host.passed("ses_a", Some("msg_2"), &[row("msg_3", "new")], Some(&[]))
-            .await;
+        host.passed(
+            "ses_a",
+            Some("msg_2"),
+            &[row("msg_3", "new")],
+            Some(&[]),
+            false,
+        )
+        .await;
         assert_eq!(host.transcripts.lock().await.held["ses_a"].0.rows.len(), 4);
         // A rewritten message is taken as the server serves it now.
         let rewritten = [("msg_1".to_owned(), Some(row("msg_1", "rewritten")))];
-        host.passed("ses_a", Some("msg_3"), &[], Some(&rewritten))
+        host.passed("ses_a", Some("msg_3"), &[], Some(&rewritten), false)
             .await;
         assert_eq!(
             *host.transcripts.lock().await.held["ses_a"].0.rows[1],
             row("msg_1", "rewritten")
         );
         // One that couldn't be read drops what is kept.
-        host.passed("ses_a", Some("msg_3"), &[], None).await;
+        host.passed("ses_a", Some("msg_3"), &[], None, false).await;
         assert!(host.transcripts.lock().await.held.is_empty());
         // So does a pass that met no stored message: it can't place what it read.
         host.transcripts.lock().await.keep("ses_a", kept());
-        host.passed("ses_a", None, &[row("msg_4", "new")], Some(&[]))
+        host.passed("ses_a", None, &[row("msg_4", "new")], Some(&[]), false)
             .await;
         assert!(host.transcripts.lock().await.held.is_empty());
         host.transcripts.lock().await.keep("ses_a", kept());
         host.transcripts.lock().await.keep("ses_b", kept());
-        host.events_connected().await;
+        // The stream connects again, and the driver read what `ses_a` missed meanwhile but
+        // not what `ses_b` did: only `ses_a`'s transcript stays, under the new connection,
+        // and a pass feeds it.
+        host.events_connected(&["ses_a".to_owned()]).await;
+        let transcripts = host.transcripts.lock().await;
+        assert_eq!(transcripts.held.keys().collect::<Vec<_>>(), ["ses_a"]);
+        assert_eq!(transcripts.held["ses_a"].0.epoch, 1);
+        assert_eq!(transcripts.heap, kept().heap);
+        assert_eq!(transcripts.epoch, 1);
+        drop(transcripts);
+        host.passed(
+            "ses_a",
+            Some("msg_2"),
+            &[row("msg_3", "new")],
+            Some(&[]),
+            false,
+        )
+        .await;
+        assert_eq!(host.transcripts.lock().await.held["ses_a"].0.rows.len(), 4);
+        // It connects again, and nothing missed was read: nothing kept before is trusted.
+        host.events_connected(&[]).await;
         let transcripts = host.transcripts.lock().await;
         assert!(transcripts.held.is_empty());
         assert_eq!(transcripts.heap, 0);
-        assert_eq!(transcripts.epoch, 1);
+        assert_eq!(transcripts.epoch, 2);
         drop(transcripts);
         // One read under the connection before (taken out while the stream connected)
-        // isn't fed when it comes back.
+        // isn't fed when it comes back, nor kept at the next connection.
         let mut stale = kept();
-        stale.epoch = 0;
+        stale.epoch = 1;
         host.transcripts.lock().await.keep("ses_a", stale);
-        host.passed("ses_a", Some("msg_2"), &[row("msg_3", "new")], Some(&[]))
-            .await;
+        host.passed(
+            "ses_a",
+            Some("msg_2"),
+            &[row("msg_3", "new")],
+            Some(&[]),
+            false,
+        )
+        .await;
+        assert!(host.transcripts.lock().await.held.is_empty());
+        let mut stale = kept();
+        stale.epoch = 1;
+        host.transcripts.lock().await.keep("ses_a", stale);
+        host.events_connected(&["ses_a".to_owned()]).await;
         assert!(host.transcripts.lock().await.held.is_empty());
     }
 
