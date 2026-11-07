@@ -229,6 +229,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_openai_route",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_anthropic_route",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_refuses_tool_calls_and_answers_model_failures",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_a_request_built_past_a_marker",
     # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.318, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module
     # starts each session's headless Claude Code with a private HOME and config folder and
