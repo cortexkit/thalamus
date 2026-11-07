@@ -28,16 +28,34 @@ pub(super) fn wire_send_id(send: &SendRecord) -> String {
         .unwrap_or_else(|| send.send_id.clone())
 }
 
-/// The key a ride's carrying call is served under: the key display rows and live events
-/// give that call. An OpenCode 2 ride record holds it whole (`<message id>/<call id>`). A
-/// Pi ride record holds the call id alone, which is what Pi's extension matches a tool
-/// result by when it appends the ride, and the assistant entry holding the call, which
-/// together make the call's key.
-pub(super) fn served_call_key(harness: &str, landing: &Landing) -> String {
-    if harness == "pi" {
-        format!("{}/{}", landing.mid, landing.call_key)
+/// The key, and the carrier when another runner minted it, that a ride's carrying call is
+/// served under: what display rows and live events give that call. An OpenCode 2 ride
+/// record holds this module's key for it whole (`<message id>/<call id>`). A Pi ride
+/// record holds the call id alone, which is what Pi's extension matches a tool result by
+/// when it appends the ride, and the assistant entry holding the call, which together
+/// name the call ([`super::call_identity::CallKeys::pi_named`]).
+pub(super) fn served_call(
+    keys: &super::call_identity::CallKeys,
+    index: super::call_identity::Index<'_>,
+    harness: &str,
+    landing: &Landing,
+) -> rusqlite::Result<super::call_identity::Keyed> {
+    served_named(keys, index, harness, &landing.mid, &landing.call_key)
+}
+
+/// [`served_call`], for the carrying call a ride record would name by `mid` and
+/// `call_key`.
+pub(super) fn served_named(
+    keys: &super::call_identity::CallKeys,
+    index: super::call_identity::Index<'_>,
+    harness: &str,
+    mid: &str,
+    call_key: &str,
+) -> rusqlite::Result<super::call_identity::Keyed> {
+    if harness == crate::pi_head::HARNESS {
+        keys.pi_named(index, mid, call_key)
     } else {
-        landing.call_key.clone()
+        keys.derived(index, mid, call_key.to_owned())
     }
 }
 
@@ -51,7 +69,12 @@ fn ride_text(landing: &Landing) -> &str {
 }
 
 /// The fact a ride is served as, on the message and part holding its carrying result.
-pub(super) fn fact(send: &SendRecord, landing: &Landing, part: u32, call_key: &str) -> NoticeFact {
+pub(super) fn fact(
+    send: &SendRecord,
+    landing: &Landing,
+    part: u32,
+    call: &super::call_identity::Keyed,
+) -> NoticeFact {
     let sender = send
         .ordered
         .as_ref()
@@ -59,7 +82,11 @@ pub(super) fn fact(send: &SendRecord, landing: &Landing, part: u32, call_key: &s
         .or_else(|| send.sender.clone())
         .unwrap_or_default();
     let mut fact = NoticeFact::new(part, wire_send_id(send), sender, ride_text(landing))
-        .with_call_key(call_key);
+        .with_call_key(&call.key);
+    // A notice names the carrier of the call it rode, not its sender.
+    if let Some(carrier) = &call.carrier {
+        fact = fact.with_call_carrier(carrier);
+    }
     // A turn note shows where a ride shows, on its call, but says how it went out.
     if super::turn_notes::is_note(send) {
         fact.delivered_as = cortexkit_role_llm_runner::delivery_order::modes::TURN_SYSTEM.into();
@@ -84,6 +111,9 @@ pub(super) fn delivered_event(fact: &NoticeFact, mid: &str) -> Value {
     .with_text(&fact.text);
     if let Some(speaks_for) = fact.speaks_for.clone() {
         event = event.with_speaks_for(speaks_for);
+    }
+    if let Some(carrier) = &fact.call_carrier {
+        event = event.with_call_carrier(carrier);
     }
     let mut event = serde_json::to_value(event).expect("a notice event is JSON");
     event["type"] = json!(cortexkit_role_llm_runner::live::event_types::NOTICE_DELIVERED);
@@ -111,28 +141,23 @@ impl Runner {
             };
             // The assistant entry that made the call is the newest one before its result:
             // Pi stores a reply's results right after it, before anything else.
+            let keys = super::call_identity::CallKeys::of(session);
             let found = self.store.snapshot(session_ref, |tx| {
                 let Some(assistant) = tx.assistant_before(&session.lineage, ordinal)? else {
                     return Ok(None);
                 };
                 let sends: Vec<SendRecord> = tx.tool_result_sends_on(&[assistant.as_str()])?;
-                Ok(Some((assistant, sends)))
+                let index = super::call_identity::index_of(tx);
+                let mut facts = Vec::new();
+                for (send, landing) in landings(&sends, &session.lineage) {
+                    if landing.mid == assistant && landing.call_key == call {
+                        let served = served_call(&keys, &index, &session.harness, landing)?;
+                        facts.push(fact(send, landing, 0, &served));
+                    }
+                }
+                Ok(Some(facts))
             })?;
-            let Some((assistant, sends)) = found else {
-                return Ok(Vec::new());
-            };
-            return Ok(landings(&sends, &session.lineage)
-                .into_iter()
-                .filter(|(_, landing)| landing.mid == assistant && landing.call_key == call)
-                .map(|(send, landing)| {
-                    fact(
-                        send,
-                        landing,
-                        0,
-                        &served_call_key(&session.harness, landing),
-                    )
-                })
-                .collect());
+            return Ok(found.unwrap_or_default());
         }
         if message["type"] != "assistant" {
             return Ok(Vec::new());
@@ -140,21 +165,19 @@ impl Runner {
         let Some(mid) = message["id"].as_str() else {
             return Ok(Vec::new());
         };
-        let sends: Vec<SendRecord> = self
-            .store
-            .snapshot(session_ref, |tx| tx.tool_result_sends_on(&[mid]))?;
-        Ok(landings(&sends, &session.lineage)
-            .into_iter()
-            .filter(|(_, landing)| landing.mid == mid)
-            .map(|(send, landing)| {
-                fact(
-                    send,
-                    landing,
-                    landing.part,
-                    &served_call_key(&session.harness, landing),
-                )
-            })
-            .collect())
+        let keys = super::call_identity::CallKeys::of(session);
+        Ok(self.store.snapshot(session_ref, |tx| {
+            let sends: Vec<SendRecord> = tx.tool_result_sends_on(&[mid])?;
+            let index = super::call_identity::index_of(tx);
+            let mut facts = Vec::new();
+            for (send, landing) in landings(&sends, &session.lineage) {
+                if landing.mid == mid {
+                    let served = served_call(&keys, &index, &session.harness, landing)?;
+                    facts.push(fact(send, landing, landing.part, &served));
+                }
+            }
+            Ok(facts)
+        })?)
     }
 
     /// When Pi stored the answer to each tool call of the assistant entry at `ordinal`,
@@ -232,6 +255,10 @@ impl Runner {
 mod tests {
     use super::*;
 
+    fn own(key: &str) -> super::super::call_identity::Keyed {
+        super::super::call_identity::Keyed::own(key.into())
+    }
+
     fn landing(mid: &str, part: u32, call_key: &str, text: &str) -> Landing {
         Landing {
             mid: mid.into(),
@@ -247,10 +274,17 @@ mod tests {
 
     #[test]
     fn a_pi_ride_is_served_under_its_calls_key_and_an_opencode2_ride_as_recorded() {
-        let pi = landing("e1", 2, "toolu_2", "reminder");
-        assert_eq!(served_call_key("pi", &pi), "e1/toolu_2");
-        let opencode2 = landing("msg_a", 1, "msg_a/call_2", "reminder");
-        assert_eq!(served_call_key("opencode2", &opencode2), "msg_a/call_2");
+        let keys = super::super::call_identity::CallKeys::native("ses");
+        let served = |harness: &str, landing: &Landing| {
+            served_call(&keys, &|_| Ok(None), harness, landing).unwrap()
+        };
+        let pi = served("pi", &landing("e1", 2, "toolu_2", "reminder"));
+        assert_eq!((pi.key.as_str(), pi.carrier), ("ses/e1/toolu_2", None));
+        let opencode2 = served("opencode2", &landing("msg_a", 1, "msg_a/call_2", "reminder"));
+        assert_eq!(
+            (opencode2.key.as_str(), opencode2.carrier),
+            ("msg_a/call_2", None)
+        );
     }
 
     #[test]
@@ -265,7 +299,7 @@ mod tests {
         }))
         .unwrap();
         let ride = landing("msg_a", 3, "msg_a/call_2", "status\nline");
-        let plain = fact(&send, &ride, 3, "msg_a/call_2");
+        let plain = fact(&send, &ride, 3, &own("msg_a/call_2"));
         assert_eq!(
             plain,
             NoticeFact::new(3, "send-1", "notifier", "status\nline").with_call_key("msg_a/call_2")
@@ -273,9 +307,9 @@ mod tests {
         send.marks.speaks_for = Some(cortexkit_role_llm_runner::message_marks::SpeaksFor::new(
             "agent-a",
         ));
-        let marked = fact(&send, &ride, 3, "msg_a/call_2");
+        let marked = fact(&send, &ride, 3, &own("msg_a/call_2"));
         assert_eq!(marked.speaks_for.unwrap().agent_id, "agent-a");
-        let event = delivered_event(&fact(&send, &ride, 3, "msg_a/call_2"), "msg_a");
+        let event = delivered_event(&fact(&send, &ride, 3, &own("msg_a/call_2")), "msg_a");
         let decoded =
             cortexkit_role_llm_runner::live::LiveEvent::decode_strict(&event["event"]).unwrap();
         let cortexkit_role_llm_runner::live::LiveEvent::NoticeDelivered(delivered) = decoded else {

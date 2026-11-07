@@ -1284,6 +1284,7 @@ impl Runner {
                 ..Default::default()
             }),
             step_items,
+            imported_calls: Vec::new(),
         };
         if head.is_some() {
             // Host start applies the plan and starts the host; it writes no message and

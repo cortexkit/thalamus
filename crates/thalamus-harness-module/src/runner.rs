@@ -1134,6 +1134,11 @@ pub(crate) struct SessionRecord {
     /// hooks before it is written. Absent when the plan has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) step_items: Vec<step_transform::StepItem>,
+    /// The calls whose keys another runner minted, imported with the session by
+    /// `ck-thalamus-harness move-sessions` ([`call_identity::ImportedCalls`]). Empty for a
+    /// session this module has always hosted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) imported_calls: Vec<call_identity::ImportedCalls>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

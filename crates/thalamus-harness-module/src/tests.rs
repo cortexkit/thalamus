@@ -71,7 +71,7 @@ async fn a_full_start_records_exactly_the_reported_chains() {
 
 /// The schema a full start gives a store, as `(type, name, sql)` of every object the
 /// module's migrations create, sorted.
-fn started_schema(path: &Path) -> Vec<(String, String, String)> {
+pub(crate) fn started_schema(path: &Path) -> Vec<(String, String, String)> {
     let (store, ledger, data_root) = wire::open_ledger(&ack(path)).unwrap();
     let high_water = ledger.lock().unwrap().high_water().unwrap();
     let opened = wire::open_runner(
@@ -101,7 +101,7 @@ fn started_schema(path: &Path) -> Vec<(String, String, String)> {
 /// The committed baseline: the tables, indexes and rows (the recorded migration
 /// versions and the rows migrations seed) a fresh store had when the file was written,
 /// as SQL that recreates them.
-const SCHEMA_BASELINE: &str = "test-vectors/store-schema-baseline.sql";
+pub(crate) const SCHEMA_BASELINE: &str = "test-vectors/store-schema-baseline.sql";
 
 /// A store never reruns a migration version it recorded, so an edit to a version that
 /// has already shipped reaches only stores created after it: every store created

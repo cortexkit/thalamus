@@ -215,6 +215,7 @@ impl Runner {
                         ..Default::default()
                     }),
                     step_items: spec.step_items.clone(),
+                    imported_calls: Vec::new(),
                 };
                 self.store.write(&reference, |tx| {
                     tx.activate_setup_lifetime(&record.lineage)?;

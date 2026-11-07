@@ -505,11 +505,12 @@ impl Runner {
                     .and_then(|run| run.rich_ui);
             }
         }
+        let keys = super::call_identity::CallKeys::of(session);
         // Call keys, schema pins (the tool definition each call ran under) and output
         // references, for OpenCode 2 rows.
         if profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE {
             self.store.snapshot(reference, |tx| {
-                super::call_identity::display(tx, &entry.message, &mut row)?;
+                super::call_identity::display(tx, &keys, &entry.message, &mut row)?;
                 // An OpenCode 2 reply that names no reference shows its derived empty set.
                 super::output_refs::display(tx, &entry.mid, Some(&entry.message), &mut row)
             })?;
@@ -518,7 +519,7 @@ impl Runner {
         // times, which are the times Pi stored the reply and each call's result entry.
         if profile == crate::compaction::PI_SERIALIZER_PROFILE && role == "assistant" {
             self.store.snapshot(reference, |tx| {
-                super::call_identity::display(tx, &entry.message, &mut row)
+                super::call_identity::display(tx, &keys, &entry.message, &mut row)
             })?;
             let made = super::read::pi_entry_time(&entry.message);
             let answers = self.pi_answer_times(

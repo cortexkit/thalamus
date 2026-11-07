@@ -323,15 +323,16 @@ fn delivered_as(send: &SendRecord) -> Option<&'static str> {
 
 /// The side file's rows for `sends`, oldest first: one per send of the session's current
 /// history line that wrote a message `held` still finds (by `mid`), and one per send that
-/// rode a tool result in such a message (by the carrying call's `call_key`, with the text
-/// it carried). `mid_of` names the message a send wrote, from its delivery's receipt.
+/// rode a tool result in such a message (by the carrying call's `call_key`, the key
+/// `call_key` serves it under, with the text it carried). `mid_of` names the message a
+/// send wrote, from its delivery's receipt.
 ///
 /// A turn note (`turn_system`) is left out: it is shown only until the next user message,
 /// and an export happens only while the session is idle, so the first request after the
 /// move starts with a new user message and would never show it again. Listing it as a
 /// ride would make text the model saw for one turn a lasting part of the history.
 fn side_rows(
-    harness: &str,
+    call_key: impl Fn(&super::tool_result::Landing) -> String,
     lineage: &str,
     sends: &[SendRecord],
     mid_of: impl Fn(&SendRecord) -> Option<String>,
@@ -353,7 +354,7 @@ fn side_rows(
             let mut row = Map::new();
             row.insert(
                 "call_key".into(),
-                json!(super::notices::served_call_key(harness, landing)),
+                json!(call_key(landing)),
             );
             row.extend(row_facts(send, sender));
             row.insert("delivered_as".into(), json!(Mode::ToolResult.as_str()));
@@ -634,8 +635,30 @@ impl Runner {
             .into_iter()
             .map(|entry| entry.mid)
             .collect();
+        // The key each ride's carrying call is served under, looked up in one read.
+        let keys = super::call_identity::CallKeys::of(session);
+        let served: std::collections::HashMap<(String, String), String> =
+            self.store.snapshot(reference, |tx| {
+                let index = super::call_identity::index_of(tx);
+                let mut served = std::collections::HashMap::new();
+                for landing in sends
+                    .iter()
+                    .filter(|send| send.lineage == session.lineage)
+                    .filter_map(|send| send.ordered.as_ref()?.tool_result.as_ref())
+                {
+                    let keyed =
+                        super::notices::served_call(&keys, &index, &session.harness, landing)?;
+                    served.insert((landing.mid.clone(), landing.call_key.clone()), keyed.key);
+                }
+                Ok(served)
+            })?;
         Ok(side_rows(
-            &session.harness,
+            |landing| {
+                served
+                    .get(&(landing.mid.clone(), landing.call_key.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| landing.call_key.clone())
+            },
             &session.lineage,
             sends,
             mid_of,

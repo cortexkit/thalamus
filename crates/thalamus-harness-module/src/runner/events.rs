@@ -3253,6 +3253,8 @@ pub(crate) fn carry_concurrent_writes(
         incarnation: _,
         head: _,
         hosted_since: _,
+        // Written only by `move-sessions`, with the module stopped.
+        imported_calls: _,
         // Kept by the store's session transaction, whatever a writer's copy holds.
         history_version: _,
     } = stored;
