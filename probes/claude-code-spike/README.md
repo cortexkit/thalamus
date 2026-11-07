@@ -22,7 +22,9 @@ Nothing here is runner code. Nothing here talks to Anthropic, except
 | `analyze.py` | Turns a `probe.py` output folder into the text the report quotes. |
 | `mod/` | The mod: `hooks/hooks.json` names `hooks/mod.mjs`, which records hook events to files and answers `session.compact` in one of several modes (see the comment at its top). |
 | `mcp_stub.py` | A one-tool MCP server (`echo`) standing in for a plan's tools. |
+| `mcp_dynamic.py` | An MCP server whose tool list changes on cue and that sends `notifications/tools/list_changed`, over stdio or streamable HTTP (with or without a GET event stream), for the parity spikes. |
 | `run-linux.sh` | Installs `@anthropic-ai/claude-code@2.1.318` into a temporary folder, runs `probe.py` and `analyze.py`, and packs the result. |
+| `run-parity-linux.sh`, `analyze_parity.py` | The parity spikes: MCP tool-list changes (`mcp-*`), a model and effort switch from the mod's `turn.step` hook (`stepmodel`), and image and document blocks on stdin (`media*`). The script stages the pinned binary with `probes/claude-code-linux/fetch.sh`, runs those scenarios and summarises them. The findings are in `.cortexkit/internal-docs/investigations/claude-code-2.1.318-parity-spikes.md`. |
 | `real-haiku.sh`, `real_haiku.py`, `recording_proxy.py` | The real-model check, run by hand on a machine where Claude Code is signed in. |
 | `check-real-haiku-plumbing.sh` | Runs `real-haiku.sh` against the stand-in on a build machine, to test its plumbing without a real model. |
 
@@ -47,6 +49,13 @@ committed here.
 Every run uses a dummy API key, a loopback ANTHROPIC_BASE_URL and fresh config
 folders, so the captures hold no personal data. They do hold temporary paths
 and generated ids.
+
+The parity spikes run the same way:
+
+```sh
+probes/claude-code-spike/run-parity-linux.sh /tmp/parity.tar.xz           # mcp-, stepmodel, media
+probes/claude-code-spike/run-parity-linux.sh /tmp/out.tar.xz stepmodel     # by name prefix
+```
 
 ## Running the real-model check
 
