@@ -81,6 +81,64 @@ enum Span {
     Backward { end: u64 },
 }
 
+/// The entries a page may serve, `from..to`, the side its bound is on, and the bytes its
+/// entries may take with the commas between them: the cap less the page's envelope.
+struct Bounds {
+    from: u64,
+    to: u64,
+    forward: bool,
+    budget: usize,
+}
+
+/// One entry read for a page: the entry, its display row when the page is in display
+/// form, and its bytes in the page's form.
+struct Fitted {
+    entry: HistoryEntry,
+    row: Option<display::DisplayRow>,
+    bytes: usize,
+}
+
+/// What a test learns about the work the history reads on its thread did.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+struct HistoryProbe {
+    /// For each read of entries, whether the session's lock was free then.
+    lock_free: Vec<bool>,
+    /// History entries made from what was read.
+    entries: usize,
+    /// Display rows projected.
+    rows: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROBE: std::cell::RefCell<HistoryProbe> = Default::default();
+}
+
+/// The answer for a session this runner holds no record of, whose history is empty: an
+/// empty newest page, and for a positioned request the refusal it gets on any empty
+/// history. A cursor is still checked first: one that doesn't parse is the caller's
+/// mistake, and one that does names an entry this history doesn't hold.
+fn unwritten_history(
+    mode: HistoryMode<'_>,
+    (version, incarnation): (u64, String),
+) -> Result<String, Refusal> {
+    match mode {
+        HistoryMode::Newest => Ok(serde_json::to_string(&HistoryPage::new(
+            version,
+            incarnation,
+            Vec::new(),
+        ))
+        .expect("page is JSON")),
+        HistoryMode::Cursor(text) => {
+            HistoryCursor::decode(text)?;
+            Err(expired_cursor())
+        }
+        HistoryMode::FromMid(_) | HistoryMode::BeforeMid(_) => Err(unknown_mid()),
+        HistoryMode::FromOrdinal(_) | HistoryMode::BeforeOrdinal(_) => Err(unknown_ordinal()),
+    }
+}
+
 impl Runner {
     pub(super) async fn history(
         &self,
@@ -110,10 +168,13 @@ impl Runner {
             super::groups_for_harness(self.mode, binding.harness()),
         )?;
         let reference = binding.session_ref()?;
-        let mut guard = Some(self.lock(&reference).await);
         for attempt in 0..=HISTORY_RETRIES {
+            // The lock is held while the session is woken and the page's bounds are read;
+            // the attempt lets it go before it reads any entry.
+            let mut guard = Some(self.lock(&reference).await);
             let version = self.session(&reference)?.map(|s| s.history_version);
             let result = self.history_attempt(&reference, &request, &mut guard).await;
+            drop(guard);
             if self.session(&reference)?.map(|s| s.history_version) == version {
                 return result;
             }
@@ -129,7 +190,7 @@ impl Runner {
         Err(history_changing())
     }
 
-    async fn history_attempt(
+        async fn history_attempt(
         &self,
         reference: &str,
         request: &HistoryRequest,
@@ -140,11 +201,7 @@ impl Runner {
         // a plan-named reader, or the session's compaction provider), as it does for
         // `session.read`.
         let Some(session) = self.session(reference)? else {
-            let (version, incarnation) = self.unwritten_identity(reference);
-            return Ok(
-                serde_json::to_string(&HistoryPage::new(version, incarnation, Vec::new()))
-                    .expect("page is JSON"),
-            );
+            return unwritten_history(mode, self.unwritten_identity(reference));
         };
         let session = self
             .awaken_for_read(reference, guard)
@@ -160,6 +217,11 @@ impl Runner {
         let catalog = self
             .store
             .snapshot(reference, |tx| tx.entry_catalog(&session.lineage))?;
+        // Everything below reads this one history line through store snapshots and the
+        // harness. A rewrite meanwhile raises the history version, which the caller checks
+        // after the attempt, so the session's lock isn't needed for it: the session's next
+        // model request, a send or another read doesn't wait for this page's bodies.
+        drop(guard.take());
         let (first, end) = (catalog.first_ordinal, catalog.end);
         let limit = request.limit.unwrap_or(50).clamp(1, PAGE_LIMIT as u64);
         let cap = request
@@ -226,15 +288,6 @@ impl Runner {
             }
         };
         let forward = matches!(span, Span::Forward { .. });
-        let mut entries = self
-            .history_range(reference, &session, from, to, request)
-            .await?;
-        // The roles the index recorded, for the display rows' run stamps.
-        let roles: std::collections::BTreeMap<String, String> = entries
-            .iter()
-            .map(|(entry, role)| (entry.mid.clone(), role.clone()))
-            .collect();
-        let mut entries: Vec<HistoryEntry> = entries.drain(..).map(|(entry, _)| entry).collect();
         let identity = |entry: &HistoryEntry| -> Result<Anchor, Refusal> {
             let digest = self
                 .store
@@ -262,87 +315,128 @@ impl Runner {
         let codec = store::entry_codec::for_session(&session)
             .map_err(|_| Refusal::transient("this session's harness has no history projection"))?;
         let profile = codec.profile();
-        let encode = |page: &HistoryPage| -> Result<String, Refusal> {
-            if request.form() != HistoryForm::Display {
+        let display = request.form() == HistoryForm::Display;
+        // The page as served. A display page takes each entry's row from `rows`, by
+        // ordinal, each row projected once when its entry was read.
+        let encode = |page: &HistoryPage,
+                      rows: &std::collections::HashMap<u64, display::DisplayRow>|
+         -> Result<String, Refusal> {
+            if !display {
                 return serde_json::to_string(page)
                     .map_err(|_| Refusal::transient("history page unavailable"));
             }
             let display = DisplayPage::from_history(page, |entry| {
-                let role = roles
-                    .get(&entry.mid)
-                    .map(String::as_str)
-                    .unwrap_or_default();
-                self.display_row(
-                    reference,
-                    &session,
-                    profile,
-                    role,
-                    entry,
-                    request.limits.as_ref(),
-                )
+                rows.get(&entry.ordinal).cloned().ok_or(())
             })
             .map_err(|_| Refusal::transient("host display projection unavailable"))?;
             serde_json::to_string(&display)
                 .map_err(|_| Refusal::transient("display page unavailable"))
         };
-        loop {
-            let mut page = HistoryPage::new(
+        let new_page = || {
+            HistoryPage::new(
                 session.history_version,
                 session.incarnation(),
-                entries.clone(),
-            );
-            match (entries.first(), entries.last()) {
-                (Some(oldest), Some(newest)) => {
-                    if oldest.ordinal > first {
-                        page.older = Some(cursor(false, oldest.ordinal, identity(oldest)?));
-                    }
-                    if newest.ordinal + 1 < end {
-                        page.newer = Some(cursor(true, newest.ordinal + 1, identity(newest)?));
-                    }
-                }
-                // An empty page names the entry on its far side, so a reader can turn
-                // around from it; it has an older cursor only if something older exists.
-                _ => {
-                    if forward {
-                        if from > first {
-                            if let Some(anchor) = self.anchor_at(reference, &session, from - 1)? {
-                                page.older = Some(cursor(false, from, anchor));
-                            }
-                        }
-                    } else if to < end {
-                        if let Some(anchor) = self.anchor_at(reference, &session, to)? {
-                            page.newer = Some(cursor(true, to, anchor));
-                        }
-                    }
-                }
-            }
-            let encoded = encode(&page)?;
-            let framed = crate::wire::runner_reply_body(&encoded)
+                Vec::new(),
+            )
+        };
+        let no_rows = std::collections::HashMap::new();
+        // A page's bytes are its envelope's (the page with no entries, `[]` included),
+        // each entry's own, and a comma between each two: serde writes an entry in a list
+        // exactly as it writes it alone. With no cursors the envelope is at its smallest.
+        let bare = encode(&new_page(), &no_rows)?.len();
+        let fitted = self
+            .history_range(
+                reference,
+                &session,
+                Bounds {
+                    from,
+                    to,
+                    forward,
+                    budget: cap.saturating_sub(bare),
+                },
+                request,
+                profile,
+            )
+            .await?;
+        let frame = |encoded: &str| -> Result<u64, Refusal> {
+            Ok(crate::wire::runner_reply_body(encoded)
                 .map_err(|_| Refusal::transient("history reply unavailable"))?
                 .len() as u64
-                + FRAME_HEADER;
-            // `max_bytes` is soft for one entry, as on `session.read` (llm-runner §4.2; §4.6
-            // gives history the read's oversize and `reply_too_large` rules): an entry over
-            // the cap is served alone. Only the transport frame is hard.
-            if framed <= FRAME_LIMIT && (encoded.len() <= cap || entries.len() <= 1) {
-                return Ok(encoded);
-            }
-            if entries.len() <= 1 {
-                let ordinal = entries.first().map_or(from, |entry| entry.ordinal);
-                return Err(Refusal::new(
-                    errors::REPLY_TOO_LARGE,
-                    "the message does not fit one transport frame",
-                    Some(json!({"bytes": framed, "limit": FRAME_LIMIT,
-                        "subject": {"kind": "message", "session": reference, "ordinal": ordinal}})),
-                ));
-            }
-            // Keep the entries nearest the page's bound: a forward page keeps its
-            // oldest, a backward page its newest. The cursor picks up what was left.
+                + FRAME_HEADER)
+        };
+        if fitted.is_empty() {
+            // An empty page names the entry on its far side, so a reader can turn around
+            // from it; it has an older cursor only if something older exists.
+            let mut page = new_page();
             if forward {
-                entries.pop();
-            } else {
-                entries.remove(0);
+                if from > first {
+                    if let Some(anchor) = self.anchor_at(reference, &session, from - 1)? {
+                        page.older = Some(cursor(false, from, anchor));
+                    }
+                }
+            } else if to < end {
+                if let Some(anchor) = self.anchor_at(reference, &session, to)? {
+                    page.newer = Some(cursor(true, to, anchor));
+                }
             }
+            return encode(&page, &no_rows);
+        }
+        // The page keeps the entries nearest its bound: a forward page its oldest, a
+        // backward page its newest. The cursor picks up what was left. `nearest[k]` is
+        // the bytes of the `k` entries nearest the bound, with the commas between them.
+        let n = fitted.len();
+        let mut nearest = vec![0usize; n + 1];
+        for k in 1..=n {
+            let entry = if forward {
+                &fitted[k - 1]
+            } else {
+                &fitted[n - k]
+            };
+            nearest[k] = nearest[k - 1] + entry.bytes + usize::from(k > 1);
+        }
+        // `max_bytes` is soft for one entry, as on `session.read` (llm-runner §4.2; §4.6
+        // gives history the read's oversize and `reply_too_large` rules): an entry over
+        // the cap is served alone. Only the transport frame is hard. A count too large for
+        // the cap even without cursors is passed over without looking its cursors up.
+        let mut k = n;
+        while k > 1 && bare + nearest[k] > cap {
+            k -= 1;
+        }
+        loop {
+            let kept = if forward {
+                &fitted[..k]
+            } else {
+                &fitted[n - k..]
+            };
+            let (oldest, newest) = (&kept[0].entry, &kept[k - 1].entry);
+            let mut page = new_page();
+            if oldest.ordinal > first {
+                page.older = Some(cursor(false, oldest.ordinal, identity(oldest)?));
+            }
+            if newest.ordinal + 1 < end {
+                page.newer = Some(cursor(true, newest.ordinal + 1, identity(newest)?));
+            }
+            if encode(&page, &no_rows)?.len() + nearest[k] <= cap || k == 1 {
+                page.messages = kept.iter().map(|fitted| fitted.entry.clone()).collect();
+                let rows = kept
+                    .iter()
+                    .filter_map(|fitted| Some((fitted.entry.ordinal, fitted.row.clone()?)))
+                    .collect();
+                let encoded = encode(&page, &rows)?;
+                let framed = frame(&encoded)?;
+                if framed <= FRAME_LIMIT {
+                    return Ok(encoded);
+                }
+                if k == 1 {
+                    return Err(Refusal::new(
+                        errors::REPLY_TOO_LARGE,
+                        "the message does not fit one transport frame",
+                        Some(json!({"bytes": framed, "limit": FRAME_LIMIT,
+                            "subject": {"kind": "message", "session": reference, "ordinal": oldest.ordinal}})),
+                    ));
+                }
+            }
+            k -= 1;
         }
     }
 
@@ -377,6 +471,8 @@ impl Runner {
         // cleaning here.
         let mut row =
             projected.map_err(|_| Refusal::transient("host display projection unavailable"))?;
+        #[cfg(test)]
+        PROBE.with(|probe| probe.borrow_mut().rows += 1);
         if role == "user" {
             let facts = self
                 .store
@@ -451,24 +547,131 @@ impl Runner {
             }))
     }
 
-    /// The entries with ordinals in `from..to`, as `session.read` serves them, each with
-    /// the role the index recorded.
+        /// The entries of `bounds` a page can hold, oldest first, each read, projected and
+    /// measured once. They are read from the page's bound outwards a run at a time, until
+    /// what was read fills `bounds.budget`: the entries past that can't share the page.
+    /// A run takes the entries whose stored sizes fit what is left of the budget, at
+    /// least one, so the bodies read follow the bytes the page can carry rather than its
+    /// count. Each entry is read through the `session.read` serializer, so bytes, run
+    /// envelopes and digests cannot drift between the two methods.
     async fn history_range(
         &self,
         reference: &str,
         session: &SessionRecord,
-        from: u64,
-        to: u64,
+        bounds: Bounds,
         request: &HistoryRequest,
-    ) -> Result<Vec<(HistoryEntry, String)>, Refusal> {
+        profile: &str,
+    ) -> Result<Vec<Fitted>, Refusal> {
+        let Bounds {
+            from,
+            to,
+            forward,
+            budget,
+        } = bounds;
+        let sizes: Vec<usize> = self.store.snapshot(reference, |tx| {
+            (from..to)
+                .map(|ordinal| Ok(tx.entry_size(&session.lineage, ordinal)?.unwrap_or(0)))
+                .collect::<rusqlite::Result<_>>()
+        })?;
+        let stored = |ordinal: u64| sizes[(ordinal - from) as usize];
+        let mut taken: Vec<Fitted> = Vec::new();
+        // The bytes of the entries taken, with the commas between them.
+        let mut used = 0usize;
+        let (mut low, mut high) = (from, to);
+        while low < high && (taken.is_empty() || used < budget) {
+            let room = budget.saturating_sub(used + usize::from(!taken.is_empty()));
+            let (start, stop) = if forward {
+                let (mut stop, mut bytes) = (low, 0);
+                while stop < high && (stop == low || bytes + stored(stop) <= room) {
+                    bytes += stored(stop);
+                    stop += 1;
+                }
+                (low, stop)
+            } else {
+                let (mut start, mut bytes) = (high, 0);
+                while start > low && (start == high || bytes + stored(start - 1) <= room) {
+                    bytes += stored(start - 1);
+                    start -= 1;
+                }
+                (start, high)
+            };
+            let (read, blocked) = self
+                .history_run(reference, session, start..stop, forward, request)
+                .await?;
+            let mut run = Vec::with_capacity(read.len());
+            for (entry, role) in read {
+                let row = match request.form() {
+                    HistoryForm::Display => Some(self.display_row(
+                        reference,
+                        session,
+                        profile,
+                        &role,
+                        &entry,
+                        request.limits.as_ref(),
+                    )?),
+                    _ => None,
+                };
+                let bytes = match &row {
+                    Some(row) => serde_json::to_string(&display::DisplayEntry::from_history(
+                        &entry,
+                        row.clone(),
+                    )),
+                    None => serde_json::to_string(&entry),
+                }
+                .map_err(|_| Refusal::transient("history entry unavailable"))?
+                .len();
+                used += bytes + usize::from(!taken.is_empty() || !run.is_empty());
+                run.push(Fitted { entry, row, bytes });
+            }
+            let empty = run.is_empty();
+            if forward {
+                taken.extend(run);
+            } else {
+                taken.splice(0..0, run);
+            }
+            match blocked {
+                // The entry nearest the bound is too large for a frame: the page is refused.
+                Some(refusal) if taken.is_empty() => return Err(refusal),
+                // The page ends before an entry too large for a frame.
+                Some(_) => break,
+                None if empty => break,
+                None => {}
+            }
+            if forward {
+                low = stop;
+            } else {
+                high = start;
+            }
+        }
+        Ok(taken)
+    }
+
+    /// The entries with ordinals in `ordinals` as `session.read` serves them, each with
+    /// the role the index recorded: the run of them nearest the page's bound. An entry
+    /// too large for one transport frame ends that run, as it ends a `session.read` page:
+    /// a forward run stops before it, and a backward run keeps only the entries after it.
+    /// The refusal for that entry comes back beside the run, for a page with no entry
+    /// nearer its bound to serve instead.
+    async fn history_run(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        ordinals: std::ops::Range<u64>,
+        forward: bool,
+        request: &HistoryRequest,
+    ) -> Result<(Vec<(HistoryEntry, String)>, Option<Refusal>), Refusal> {
+        let to = ordinals.end;
         let mut out = Vec::new();
-        let mut next = from;
+        let mut blocked = None;
+        let mut next = ordinals.start;
         while next < to {
+            #[cfg(test)]
+            self.probe_history_read(reference);
             // The read serializer, so bytes, run envelopes and digests cannot drift
             // between `session.read` and `session.history`. History entries carry no
             // run stamp or display facts, but do carry the sender and display marks of
-            // the send that wrote them; a display row takes its run's stamp below.
-            let page = self
+            // the send that wrote them; a display row takes its run's stamp separately.
+            let page = match self
                 .page(
                     reference,
                     session,
@@ -482,7 +685,29 @@ impl Runner {
                         ..super::read::ReadOptions::default()
                     },
                 )
-                .await?;
+                .await
+            {
+                Ok(page) => page,
+                // The read refuses an entry too large for a frame only when it is the
+                // first one it would serve, so the refusal names the entry at `next` or
+                // the first after it.
+                Err(refusal) if refusal.code == errors::REPLY_TOO_LARGE => {
+                    if forward {
+                        return Ok((out, Some(refusal)));
+                    }
+                    let at = refusal
+                        .detail
+                        .as_ref()
+                        .and_then(|detail| detail["subject"]["ordinal"].as_u64())
+                        .unwrap_or(next)
+                        .max(next);
+                    out.clear();
+                    blocked = Some(refusal);
+                    next = at + 1;
+                    continue;
+                }
+                Err(refusal) => return Err(refusal),
+            };
             let page: Value = serde_json::from_str(&page)
                 .map_err(|_| Refusal::transient("history page unavailable"))?;
             let messages = page["messages"].as_array().cloned().unwrap_or_default();
@@ -493,16 +718,26 @@ impl Runner {
                 let message: ReadMessage = serde_json::from_value(message)
                     .map_err(|_| Refusal::transient("history entry unavailable"))?;
                 if message.ordinal >= to {
-                    return Ok(out);
+                    return Ok((out, blocked));
                 }
                 next = message.ordinal + 1;
                 let role = message.role.clone().unwrap_or_default();
                 let entry = HistoryEntry::from_read(message)
                     .ok_or_else(|| Refusal::transient("history entry has no creation time"))?;
+                #[cfg(test)]
+                PROBE.with(|probe| probe.borrow_mut().entries += 1);
                 out.push((entry, role));
             }
         }
-        Ok(out)
+        Ok((out, blocked))
+    }
+
+    /// For tests: note on this thread whether the session's lock was free when a history
+    /// read went to read entries.
+    #[cfg(test)]
+    fn probe_history_read(&self, reference: &str) {
+        let free = self.try_lock(reference).is_some();
+        PROBE.with(|probe| probe.borrow_mut().lock_free.push(free));
     }
 }
 
@@ -699,6 +934,154 @@ mod tests {
 
     async fn history(f: &Fixture, params: Value) -> Result<Value, Refusal> {
         f.call(&owner(), "session.history", params).await
+    }
+
+    /// What the history reads on this thread did since the last call.
+    fn probe() -> HistoryProbe {
+        PROBE.with(|probe| std::mem::take(&mut *probe.borrow_mut()))
+    }
+
+    /// A session this runner holds no record of has an empty history, which holds no
+    /// position: its newest page is empty, but a cursor that doesn't parse is still
+    /// refused `invalid_params`, one that does is expired, and a seek by id or ordinal is
+    /// refused as it would be on any history without that entry.
+    #[tokio::test]
+    async fn an_unwritten_session_still_checks_its_cursor_and_seeks() {
+        let f = fixture();
+        let newest = history(&f, json!({})).await.unwrap();
+        assert_eq!(ordinals(&newest), Vec::<u64>::new());
+        let cursor = HistoryCursor {
+            session: owner().session_ref().unwrap(),
+            history_version: 0,
+            forward: false,
+            at: 3,
+            anchor: Anchor {
+                ordinal: 3,
+                mid: "gone".into(),
+                digest: "digest".into(),
+            },
+        }
+        .encode();
+        for (params, code) in [
+            (json!({"cursor": "not a cursor"}), errors::INVALID_PARAMS),
+            (json!({"cursor": cursor}), errors::CURSOR_EXPIRED),
+            (json!({"from_mid": "unknown"}), errors::UNKNOWN_MID),
+            (json!({"before_mid": "unknown"}), errors::UNKNOWN_MID),
+            (json!({"from_ordinal": 0}), errors::UNKNOWN_ORDINAL),
+            (json!({"before_ordinal": 9}), errors::UNKNOWN_ORDINAL),
+        ] {
+            let answer = history(&f, params.clone()).await;
+            assert_eq!(
+                answer.as_ref().map_err(|refusal| refusal.code.as_str()),
+                Err(code),
+                "{params}: {answer:?}"
+            );
+        }
+    }
+
+    /// A history read takes the session's lock only to wake the session and read the
+    /// page's bounds. The session's next model request, a send or another read doesn't
+    /// wait while the page's entries are read.
+    #[tokio::test]
+    async fn a_history_read_reads_its_entries_with_the_session_lock_free() {
+        let f = seeded(20).await;
+        probe();
+        for params in [
+            json!({"limit": 5}),
+            json!({"from_ordinal": 3, "limit": 5}),
+            json!({"limit": 5, "form": "display"}),
+        ] {
+            history(&f, params.clone()).await.unwrap();
+            let reads = probe().lock_free;
+            assert!(
+                !reads.is_empty() && reads.iter().all(|free| *free),
+                "{params}: lock free at each read: {reads:?}"
+            );
+        }
+    }
+
+    /// A page over its byte cap is cut to fit once: only the entries the cap can hold
+    /// (and one past them) are read, and each is projected once, however many the
+    /// request's limit names.
+    #[tokio::test]
+    async fn a_capped_history_page_reads_and_projects_each_entry_once() {
+        let f = seeded(60).await;
+        probe();
+        let page = history(&f, json!({"limit": 50, "max_bytes": 1, "form": "display"}))
+            .await
+            .unwrap();
+        assert_eq!(ordinals(&page), [60]);
+        let done = probe();
+        assert!(done.entries <= 2, "entries read: {done:?}");
+        assert_eq!(done.rows, done.entries, "rows projected: {done:?}");
+        let page = history(&f, json!({"from_ordinal": 5, "limit": 50, "max_bytes": 1}))
+            .await
+            .unwrap();
+        assert_eq!(ordinals(&page), [5]);
+        assert!(probe().entries <= 2);
+        // A cap that holds a few entries reads about that many, not the limit's fifty.
+        let one = history(&f, json!({"limit": 1})).await.unwrap().to_string().len() as u64;
+        probe();
+        let page = history(&f, json!({"limit": 50, "max_bytes": one * 3}))
+            .await
+            .unwrap();
+        let served = ordinals(&page).len();
+        assert!((2..10).contains(&served), "{page}");
+        let done = probe();
+        assert!(done.entries < 25, "{served} served: {done:?}");
+    }
+
+    /// An entry too large for one transport frame ends a page before it, as on
+    /// `session.read`, when the page has entries nearer its bound; the page that would
+    /// start with it is refused `reply_too_large`, naming it.
+    #[tokio::test]
+    async fn a_page_ends_before_an_entry_too_large_for_a_frame() {
+        let f = seeded(10).await;
+        let key = owner().session_ref().unwrap();
+        let session = f.runner.session(&key).unwrap().unwrap();
+        let raw = json!({"info":{"id":"seed-huge","role":"assistant","time":{"created":11,"completed":11},"finish":"stop"},
+            "parts":[{"id":"part-huge","type":"text","text":"x".repeat(FRAME_LIMIT as usize)}]})
+        .to_string();
+        f.runner
+            .store
+            .write(&key, |tx| {
+                tx.append_entries(
+                    &session.lineage,
+                    &[EntryInput {
+                        mid: "seed-huge",
+                        raw: &raw,
+                        written_at: 11,
+                        role: "assistant",
+                        parent_mid: None,
+                        origin: "host",
+                        host_semantic_digest: "seed",
+                        entry_digest: "digest-huge",
+                        run_id: None,
+                        delivered_as: None,
+                        anchor_mid: None,
+                        tag_rendered: false,
+                    }],
+                    SourceCheckpoint::default(),
+                )
+            })
+            .unwrap();
+        f.host.push_raw(&raw);
+        seed(&f, 14);
+        let newest = history(&f, json!({"limit": 10})).await.unwrap();
+        assert_eq!(ordinals(&newest), [12, 13, 14]);
+        let refused = history(&f, json!({"cursor": newest["older"], "limit": 10}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, errors::REPLY_TOO_LARGE);
+        assert_eq!(refused.detail.unwrap()["subject"]["ordinal"], 11);
+        let forward = history(&f, json!({"from_ordinal": 8, "limit": 10}))
+            .await
+            .unwrap();
+        assert_eq!(ordinals(&forward), [8, 9, 10]);
+        let refused = history(&f, json!({"cursor": forward["newer"], "limit": 10}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, errors::REPLY_TOO_LARGE);
     }
 
     fn ordinals(page: &Value) -> Vec<u64> {
