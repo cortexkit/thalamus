@@ -4664,6 +4664,90 @@ async fn real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs(
         .unwrap_or_else(|| panic!("no call {call} in {entry}"));
     assert_eq!(live_start["started_at"], item["time"]["ran"], "{item}");
     assert_eq!(arguments(&live_start), item["state"]["input"], "{item}");
+
+    // A run stopped while its call runs: whether the run's end or the stored reply
+    // finishes the call first, the call still starts once and finishes once. A permit
+    // goes back to the gate when a call returns, so this call needs a gate of its own.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_livetoolcancel1");
+    let mut live = rig
+        .runner
+        .subscribe(&binding, &json!({"from": "live"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let mut send = send.clone();
+    send["send_id"] = json!("live-tool-cancel-1");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let run_id = loop {
+        let reply = rig.call(&binding, "session.send", send.clone()).await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no run started: {reply}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !events.iter().any(|e: &Value| e["type"] == "tool_started") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no tool start reached the subscriber while the call ran: {events:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        typed_events(&rig.runner, &mut live, &mut events);
+    }
+    let cancelled = rig
+        .call(&binding, "run.cancel", json!({"run_id": run_id}))
+        .await;
+    assert!(cancelled.get("error").is_none(), "{cancelled}");
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "cancelled", "{status}");
+    // The stopped call's module side returns, as a tool that heard of the stop would.
+    gate.add_permits(1);
+    let reference = binding.session_ref().unwrap();
+    let started = events
+        .iter()
+        .find(|e| e["type"] == "tool_started")
+        .unwrap()
+        .clone();
+    let holder = started["mid"].as_str().unwrap().to_owned();
+    // The stopped reply is stored once OpenCode ends its step.
+    wait_until("the stopped reply was never stored", || {
+        rig.runner.message_stored(&reference, &holder).unwrap()
+    })
+    .await;
+    for _ in 0..40 {
+        typed_events(&rig.runner, &mut live, &mut events);
+        if events
+            .iter()
+            .any(|e| e["type"] == "message_finished" && e["mid"] == holder.as_str())
+            && done(&events)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+    let of_call = |kind: &str| {
+        events
+            .iter()
+            .filter(|e| e["type"] == kind && e["tool_call_id"] == started["tool_call_id"])
+            .count()
+    };
+    assert_eq!(of_call("tool_started"), 1, "{kinds:?}");
+    assert_eq!(of_call("tool_finished"), 1, "{kinds:?}");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "message_started" && e["mid"] == holder.as_str())
+            .count(),
+        1,
+        "{kinds:?}"
+    );
     rig.running.shutdown().await;
 }
 
