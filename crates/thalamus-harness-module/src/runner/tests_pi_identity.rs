@@ -23,6 +23,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "live_events",
         "live_ids",
         "message_senders",
+        "send_ids",
         "steer",
         "run_cancel",
         "run_cancel_by_interrupt",

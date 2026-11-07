@@ -963,11 +963,20 @@ async fn an_ordinary_sessions_reads_still_wait_for_the_hosts_report() {
         }
     });
     tokio::time::sleep(HELD_FOR).await;
+    // The report's first batch comes in on its own schedule, which a loaded machine
+    // slows: wait for it, and check the reads are still waiting once it has.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while rig.held().len() < HISTORY + BATCH {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the report's first batch came in");
+    assert_eq!(rig.held().len(), HISTORY + BATCH);
     assert!(
         !head.is_finished() && !read.is_finished(),
         "a read answered before the host's report"
     );
-    assert_eq!(rig.held().len(), HISTORY + BATCH);
     rig.host.gate.send_replace(true);
     let head = tokio::time::timeout(Duration::from_secs(30), head)
         .await
