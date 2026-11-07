@@ -257,6 +257,52 @@ test("a session the module doesn't host is refused", async () => {
     { code: "thalamus_session_not_hosted" });
 });
 
+test("a module that failed refuses with its own code, never as a session it doesn't host", async () => {
+  const endpoint = module({ "/oc2/surface": { accepted: false, reason: "shim_unavailable" }, "/oc2/step/refused": {} });
+  const thalamus = createThalamus({ call: endpoint.call });
+  await assert.rejects(thalamus.context(context(), request({ sessionID: "ses_1", tools: { board: {} } })),
+    { code: "shim_unavailable" });
+  assert.deepEqual(endpoint.calls.filter((c) => c.path === "/oc2/step/refused").map((c) => c.body.reason), ["shim_unavailable"]);
+  await assert.rejects(thalamus.prompt(context(), delivered()), { code: "shim_unavailable" });
+  // A confirmation the module failed to record leaves the offered change unconfirmed,
+  // so the request doesn't go out as if it were in effect.
+  const offering = module({
+    "/oc2/surface": { ...plan, generation: 2, install: true },
+    "/oc2/surface/confirm": { accepted: false, reason: "shim_unavailable" },
+    "/oc2/step/refused": {},
+  });
+  await assert.rejects(createThalamus({ call: offering.call }).context(context(), request({ sessionID: "ses_1", tools: { board: {} } })),
+    { code: "shim_unavailable" });
+});
+
+test("a busy module is asked again while the request's wait lasts", async () => {
+  // The module answers busy twice, each after waiting 10 s on the session, then serves.
+  let clock = 0;
+  let busy = 2;
+  const endpoint = module({
+    "/oc2/surface": () => {
+      clock += 10_000;
+      return busy-- > 0 ? { accepted: false, reason: busy % 2 ? "session_busy" : "store_busy" } : plan;
+    },
+    "/oc2/step/refused": {},
+    "/oc2/step/rendered": {},
+  });
+  const thalamus = createThalamus({ call: endpoint.call, now: () => clock });
+  const event = request({ sessionID: "ses_1", tools: { board: {} } });
+  await thalamus.context(context(), event);
+  assert.deepEqual(event.system, [{ type: "text", text: plan.system_text }]);
+  assert.equal(endpoint.calls.filter((c) => c.path === "/oc2/surface").length, 3);
+  assert.ok(!endpoint.calls.some((c) => c.path === "/oc2/step/refused"));
+
+  // Busy past the step's wait: the request is refused busy, and the run ends so.
+  busy = Infinity;
+  endpoint.calls.length = 0;
+  await assert.rejects(thalamus.context(context(), request({ sessionID: "ses_1", tools: { board: {} } })),
+    { code: /^(session|store)_busy$/ });
+  assert.equal(endpoint.calls.filter((c) => c.path === "/oc2/surface").length, 3, "asked until 30 s had passed");
+  assert.equal(endpoint.calls.filter((c) => c.path === "/oc2/step/refused").length, 1);
+});
+
 test("only the plan's tools run", async () => {
   const thalamus = createThalamus({ call: module({ "/oc2/surface": plan }).call });
   await thalamus.context(context(), request({ sessionID: "ses_1", tools: { board: {} } }));
@@ -327,6 +373,30 @@ test("typed text is refused when the module can't be asked for its pre-user hook
     await thalamus.prompt(context(), delivered);
     assert.equal(endpoint.calls.filter((call) => call.path === "/oc2/pre_user").length, 1);
   }
+});
+
+test("typed text is refused unless the pre-user hooks answered it", async () => {
+  // The module failed while asking the hooks, its own deadline passed before they
+  // answered, or it answered in a shape the plugin can't apply.
+  const unanswered: [unknown, string[]][] = [
+    [{ accepted: false, reason: "shim_unavailable" }, ["shim_unavailable"]],
+    [{ accepted: false, reason: "session_busy" }, ["session_busy"]],
+    [{ blocks: null }, []],
+    [{}, []],
+    [{ blocks: ["one", "two"] }, []],
+  ];
+  for (const [answer, logged] of unanswered) {
+    const errors: { code?: string }[] = [];
+    const endpoint = module({ "/oc2/surface": plan, "/oc2/pre_user": answer });
+    const thalamus = createThalamus({ call: endpoint.call, onError: (error) => errors.push(error as { code?: string }) });
+    const typed = prompted({ sessionID: "ses_1", prompt: { text: "typed" } });
+    await assert.rejects(thalamus.prompt(context(), typed), { code: "pre_user_unavailable" }, JSON.stringify(answer));
+    assert.equal(typed.prompt.text, "typed");
+    assert.deepEqual(errors.map((error) => error.code), logged, "a module failure's reason is logged");
+  }
+  // A session the module stopped hosting meanwhile is left alone, as every route leaves it.
+  const released = createThalamus({ call: module({ "/oc2/surface": plan, "/oc2/pre_user": { managed: false } }).call });
+  await released.prompt(context(), prompted({ sessionID: "ses_1", prompt: { text: "typed" } }));
 });
 
 test("a folder whose plugin can't reach the module refuses every request", async () => {
@@ -401,6 +471,23 @@ test("a request carries the module's rides after their calls' results", async ()
   assert.deepEqual((event.messages[2]!.content[0] as ToolResultPart).result, { type: "text", value: "file contents\n\nRemember to reduce." });
   assert.deepEqual(result, { type: "text", value: "file contents" }, "OpenCode's own result object is never changed");
   assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface")!.body.step, true);
+});
+
+test("a request names the newest stored message it carries", async () => {
+  const endpoint = module({ "/oc2/surface": plan, "/oc2/step/rendered": {} });
+  const thalamus = createThalamus({ call: endpoint.call });
+  await thalamus.context(context(), request({ sessionID: "ses_1", tools: { board: {} }, messages: [
+    { id: "msg_u1", role: "user", content: "go" },
+    { id: "msg_a1", role: "assistant", content: [{ type: "tool-call", id: "call_1" }] },
+    // A tool result and an instruction update carry no id of their own.
+    { role: "tool", content: [{ type: "tool-result", id: "call_1", result: { type: "text", value: "done" } }] },
+    { role: "system", content: [{ type: "text", text: "Updated instructions." }] },
+  ] }));
+  // A request carrying no stored message names none.
+  await thalamus.context(context(), request({ sessionID: "ses_1", tools: { board: {} }, messages: [] }));
+  await thalamus.prompt(context(), delivered());
+  assert.deepEqual(endpoint.calls.filter((c) => c.path === "/oc2/surface").map((c) => c.body.newest),
+    ["msg_a1", undefined, undefined]);
 });
 
 test("a request names its model, and the module's turn notes reach the routing accessor", async () => {
@@ -513,4 +600,41 @@ test("a tool call still running in the module is asked for again until it settle
   await assert.rejects(running);
   const cancel = endpoint.calls.find((c) => c.path === "/oc2/tools/cancel");
   assert.equal(cancel?.body.call_key, "msg_2/call_2");
+});
+
+test("a held call waits as long as its own session's plan allows, whichever session registered the tool last", async () => {
+  const ctx = context();
+  // Two sessions' plans offer `board` with different reply limits: an hour for the
+  // first, a second for the other.
+  const held = { ...plan, tools: [{ ...plan.tools[0]!, reply: { max_ms: 3_600_000 } }] };
+  const quick = { ...plan, tools: [{ ...plan.tools[0]!, reply: { max_ms: 1_000 } }] };
+  const surfaces: Record<string, unknown> = { ses_1: held, ses_2: quick };
+  // How long each tool request may wait, by session.
+  const waits: Record<string, number[]> = { ses_1: [], ses_2: [] };
+  const answered = new Set<string>();
+  const call = fake<ModuleCall>(async (path: string, body: Record<string, unknown>, ms?: number) => {
+    const session = body.session_id as string;
+    if (path === "/oc2/surface") return surfaces[session];
+    if (path === "/oc2/tools/execute") return { pending: true };
+    if (path === "/oc2/tools/wait") {
+      waits[session]!.push(ms!);
+      if (answered.has(session)) return { result: { outcome: "completed", result: "done" } };
+      answered.add(session);
+      return { pending: true };
+    }
+    return {};
+  });
+  const thalamus = createThalamus({ call });
+  await thalamus.prompt(ctx, delivered("ses_1"));
+  await thalamus.context(ctx, request({ sessionID: "ses_1", tools: { board: {} } }));
+  // The other session's prompt registers its own definition of `board` over the first's.
+  await thalamus.prompt(ctx, delivered("ses_2"));
+  await thalamus.context(ctx, request({ sessionID: "ses_2", tools: { board: {} } }));
+  const board = ctx.registered.get("board")!;
+  await board.execute({}, { sessionID: "ses_1", id: "call_1", messageID: "msg_1" });
+  await board.execute({}, { sessionID: "ses_2", id: "call_1", messageID: "msg_2" });
+  // The held call asks with the full tool request wait, its hour being far off; the
+  // quick one with what is left of its second and the reply margin.
+  assert.deepEqual(waits.ses_1, [120_000, 120_000]);
+  assert.ok(waits.ses_2!.length === 2 && waits.ses_2!.every((ms) => ms <= 31_000), JSON.stringify(waits.ses_2));
 });

@@ -106,8 +106,9 @@ function inserted(item: PlanInsert) {
 // least the oldest one the plan names to Pi's leaf, from `plan`. `toMessages(entry)` gives an entry's
 // context messages as Pi sends them; `clean` cleans a reply's text of tag notation (the
 // view library's `clean_reply`). Returns the messages and, for each, the entry or
-// inserted message it came from. Throws `plan_stale` when the rows no longer hold what
-// the plan names.
+// inserted message it came from, and for each tool result the entry holding its call
+// (`owners`), which rides are keyed by. Throws `plan_stale` when the rows no longer hold
+// what the plan names.
 export function renderWithPlan(rows: readonly Row[], plan: HostPlan,
   { clean, toMessages }: { clean: (text: string) => string; toMessages: ToMessages }) {
   const at = new Map(rows.map((row, index) => [row.id, index]));
@@ -115,12 +116,15 @@ export function renderWithPlan(rows: readonly Row[], plan: HostPlan,
   if (through === undefined) throw stale();
   const messages: AgentMessage[] = [];
   const sources: string[] = [];
-  const emit = (message: Rendered, source: string) => { messages.push(message as AgentMessage); sources.push(source); };
+  const owners: (string | undefined)[] = [];
+  const emit = (message: Rendered, source: string, owner?: string) => {
+    messages.push(message as AgentMessage); sources.push(source); owners.push(owner);
+  };
 
   // Render one row with its instructions, then the result rows of the calls it keeps.
-  const renderRow = (index: number, instructions: Map<string, Instruction>, dropped: Set<string>,
-    results: Map<string, { id: string; message: ToolResultMessage }>) => {
+  const renderRow = (index: number, instructions: Map<string, Instruction>, dropped: Set<string>) => {
     const row = rows[index]!;
+    const own = results.get(row.id);
     for (const message of toMessages(row.entry)) {
       if (message.role === "toolResult") continue;
       emit(renderContent(message as Rendered, instructions, dropped, clean), row.id);
@@ -128,16 +132,29 @@ export function renderWithPlan(rows: readonly Row[], plan: HostPlan,
       for (const [blockIndex, block] of (message.content as ContentBlock[]).entries()) {
         const id = blockId(block, blockIndex);
         if (block?.type !== "toolCall" || dropped.has(id)) continue;
-        const result = results.get(block.id);
-        if (result) emit(renderResult(result.message, instructions.get(id) ?? {}), result.id);
+        const result = own?.get(block.id);
+        if (result) emit(renderResult(result.message, instructions.get(id) ?? {}), result.id, row.id);
       }
     }
   };
-  // Every stored result by its call's id; results are emitted beside their calls.
-  const results = new Map<string, { id: string; message: ToolResultMessage }>();
+  // Every stored result, by the entry holding its call and then the call's id. A model
+  // may reuse a call id in a later step, so a result belongs to the newest entry before
+  // it whose message holds a call with its id, never to every call with that id.
+  const results = new Map<string, Map<string, { id: string; message: ToolResultMessage }>>();
+  const holders = new Map<string, string>();
   for (const row of rows) {
-    if (row.entry?.type === "message" && row.entry.message?.role === "toolResult") {
-      results.set(row.entry.message.toolCallId, { id: row.id, message: row.entry.message as ToolResultMessage });
+    if (row.entry?.type !== "message") continue;
+    const message = row.entry.message;
+    if (message?.role === "assistant" && Array.isArray(message.content)) {
+      for (const block of message.content as ContentBlock[]) {
+        if (block?.type === "toolCall" && typeof block.id === "string") holders.set(block.id, row.id);
+      }
+    } else if (message?.role === "toolResult") {
+      const owner = holders.get(message.toolCallId);
+      if (owner === undefined) continue;
+      const own = results.get(owner) ?? new Map();
+      results.set(owner, own);
+      if (!own.has(message.toolCallId)) own.set(message.toolCallId, { id: row.id, message: message as ToolResultMessage });
     }
   }
 
@@ -149,14 +166,14 @@ export function renderWithPlan(rows: readonly Row[], plan: HostPlan,
     const index = at.get(item.mid);
     if (index === undefined || index > through) throw stale();
     const instructions = new Map<string, Instruction>(item.parts.map((part) => [part.id, part]));
-    renderRow(index, instructions, new Set(plan.drop?.[item.mid] ?? []), results);
+    renderRow(index, instructions, new Set(plan.drop?.[item.mid] ?? []));
   }
   const newer = rows.slice(through + 1);
   const numbers = numberAfter(plan.last_tag ?? 0, newer.map((row) => row.entry));
   for (let index = through + 1; index < rows.length; index++) {
     const tags = numbers.get(rows[index]!.id);
     const instructions = new Map<string, Instruction>([...(tags ?? [])].map(([id, tag]) => [id, { id, tag, prefix: true }]));
-    renderRow(index, instructions, new Set(), results);
+    renderRow(index, instructions, new Set());
   }
-  return { messages, sources };
+  return { messages, sources, owners };
 }

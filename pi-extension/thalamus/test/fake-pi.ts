@@ -135,13 +135,19 @@ export async function agentPi({ manager = new FakeSessionManager(), responses, t
   agent.subscribe(async (event) => {
     await pi.emit(event.type, event, ctx);
     if (event.type === "message_end") {
-      // Pi keeps the finished message object itself in its entry.
-      manager.append({ ...message(`entry-${++serial}`, manager.getLeafId()), message: event.message });
+      const stored = event.message as AgentMessage & { customType?: string; content?: unknown; display?: boolean; details?: unknown };
+      // Pi keeps the finished message object itself in its entry; an extension's message
+      // is stored as Pi's `custom_message` entry instead, which keeps its content but no
+      // message.
+      if (stored.role === "custom") {
+        manager.append({ type: "custom_message", id: `entry-${++serial}`, parentId: manager.getLeafId(),
+          customType: stored.customType, content: stored.content, display: stored.display, details: stored.details });
+      } else manager.append({ ...message(`entry-${++serial}`, manager.getLeafId()), message: event.message });
     }
   });
-  function start(text: string) {
+  function start(input: string | AgentMessage) {
     active = true;
-    run = agent.prompt(text).catch((error) => errors.push(error)).then(async () => {
+    run = (typeof input === "string" ? agent.prompt(input) : agent.prompt(input)).catch((error) => errors.push(error)).then(async () => {
       active = false;
       await pi.emit("agent_settled", { type: "agent_settled" }, ctx);
     });
@@ -154,6 +160,16 @@ export async function agentPi({ manager = new FakeSessionManager(), responses, t
     else if (options?.deliverAs === "followUp") agent.followUp(queued);
     else throw new Error("busy_without_delivery_mode");
   }) as ExtensionAPI["sendUserMessage"];
+  // An extension's own message, as Pi's `sendMessage` takes it: it starts a run when Pi is
+  // idle and asked to, and joins the running one as a steer.
+  pi.sendMessage = ((sent: { customType: string; content: unknown; display?: boolean; details?: unknown },
+    options: { deliverAs?: string; triggerTurn?: boolean } | undefined) => {
+    const custom = { role: "custom", customType: sent.customType, content: sent.content ?? [], display: sent.display,
+      details: sent.details, timestamp: 0 } as unknown as AgentMessage;
+    if (!active && options?.triggerTurn) { start(custom); return; }
+    if (active) agent.steer(custom);
+    else throw new Error("custom_message_without_turn");
+  }) as ExtensionAPI["sendMessage"];
   return { pi, ctx, manager, sends, errors, requests, agent, start,
     async idle() {
       let previous: Promise<void> | undefined;

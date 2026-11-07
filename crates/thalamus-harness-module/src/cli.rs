@@ -171,6 +171,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             crate::runner::store::ENTRY_INDEXES_VERSION,
         ),
         (
+            crate::runner::store::HISTORY_REWRITE_NAMESPACE,
+            crate::runner::store::HISTORY_REWRITE_VERSION,
+        ),
+        (
             thalamus_harness::ledger::DELIVERY_MESSAGE_NAMESPACE,
             last(thalamus_harness::ledger::DELIVERY_MESSAGE_MIGRATIONS),
         ),
@@ -335,7 +339,7 @@ mod tests {
         }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&migration_chains()).unwrap(),
-            serde_json::json!({"harness_delivery_handed":1,"harness_delivery_message":1,"harness_events":1,"harness_late_results":1,"harness_ledger":5,"harness_runner":8,"harness_runner_cleanup":1,"harness_shim":1,"high_water":1,"runner_call_identity":1,"runner_compaction_progress":1,"runner_compaction_session":1,"runner_display_rules":1,"runner_entry_indexes":1,"runner_event_lineage":1,"runner_history_floor":1,"runner_media":1,"runner_media_backfill":1,"runner_model_digest":1,"runner_output_ref_index":1,"runner_output_refs":1,"runner_part_numbers":1,"runner_reply_view":1,"runner_retention":1,"runner_session_parts":1,"runner_session_usage":1,"runner_tool_calls":1,"runner_uploads":1,"runner_user_commands":1,"runner_window":3})
+            serde_json::json!({"harness_delivery_handed":1,"harness_delivery_message":1,"harness_events":1,"harness_late_results":1,"harness_ledger":5,"harness_runner":8,"harness_runner_cleanup":1,"harness_shim":1,"high_water":1,"runner_call_identity":1,"runner_compaction_progress":1,"runner_compaction_session":1,"runner_display_rules":1,"runner_entry_indexes":1,"runner_event_lineage":1,"runner_history_floor":1,"runner_history_rewrite":1,"runner_media":1,"runner_media_backfill":1,"runner_model_digest":1,"runner_output_ref_index":1,"runner_output_refs":1,"runner_part_numbers":1,"runner_reply_view":1,"runner_retention":1,"runner_session_parts":1,"runner_session_usage":1,"runner_tool_calls":1,"runner_uploads":1,"runner_user_commands":1,"runner_window":3})
         );
         assert_eq!(
             provenance(None).wire_crate_version.as_deref(),

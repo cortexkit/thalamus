@@ -185,6 +185,15 @@ pub struct Compaction {
     /// in flight by an earlier process was never answered to this one, so its events go
     /// with the next notice.
     recovered: Mutex<HashSet<String>>,
+    /// Sessions with a write since their current step began reading the transcript
+    /// ([`Self::step_begins`]) whose notice went nowhere, because no Setup had been
+    /// answered yet ([`Self::owe_notice`]).
+    declined: Mutex<HashSet<String>>,
+    /// Sessions whose step had Setup answered `ready` after such a write. The step named
+    /// only the entries it read to Setup, and nothing sends the notice the write left owed
+    /// before the session's next write, so the runner takes each one
+    /// ([`Self::take_set_up`]) and sends that notice itself.
+    set_up: Mutex<HashSet<String>>,
     /// The entries mapped from each session's window, kept for its next request.
     mapped: mapped::MappedWindows,
     /// Set by tests that compare requests built from kept entries with requests built
@@ -200,6 +209,8 @@ impl Compaction {
             store,
             locks: Mutex::new(HashMap::new()),
             recovered: Mutex::new(HashSet::new()),
+            declined: Mutex::new(HashSet::new()),
+            set_up: Mutex::new(HashSet::new()),
             mapped: mapped::MappedWindows::default(),
             #[cfg(test)]
             fresh: std::sync::atomic::AtomicBool::new(false),
@@ -303,6 +314,22 @@ impl Compaction {
         self.store
             .history_floor(session_ref)
             .map_err(|e| e.to_string())
+    }
+
+    /// A step's request is about to read the session's transcript: what Setup names from
+    /// here on covers every write before now.
+    pub fn step_begins(&self, session_ref: &str) {
+        self.declined
+            .lock()
+            .expect("declined set")
+            .remove(session_ref);
+    }
+
+    /// Whether a step had the session's Setup answered `ready` after a write whose notice
+    /// went nowhere, since this was last asked. The notice that write left owed is then
+    /// the caller's to send: no other write may come to send it.
+    pub fn take_set_up(&self, session_ref: &str) -> bool {
+        self.set_up.lock().expect("set-up set").remove(session_ref)
     }
 
     /// Call Setup now. `newest` is the session's newest entry, `None` for an empty
@@ -629,7 +656,15 @@ impl Compaction {
         let mut stored = self.load(session_ref)?;
         stored.outbox.wrote();
         self.save(session_ref, &mut stored)?;
-        Ok(stored.setup.ready || stored.views.applied.is_some() || stored.views.pending.is_some())
+        let managed =
+            stored.setup.ready || stored.views.applied.is_some() || stored.views.pending.is_some();
+        if !managed {
+            self.declined
+                .lock()
+                .expect("declined set")
+                .insert(session_ref.to_owned());
+        }
+        Ok(managed)
     }
 
     /// The transcript changed durably: entries were written, or from `changed_from` on
@@ -672,7 +707,8 @@ impl Compaction {
                 if !stored.setup.ready {
                     // A session the provider doesn't manage gets Setup first, which the
                     // step path calls. Setup names the newest entry, and a success marks a
-                    // notice owed, which the session's next write sends.
+                    // notice owed, which the session's next write sends, or the step itself
+                    // when a write came while Setup was answered ([`Self::take_set_up`]).
                     return Ok(());
                 }
                 let applied = stored.views.applied_name();
@@ -771,15 +807,28 @@ impl Compaction {
             )
         };
         // A failed Setup is called again at the next step, never twice in one.
-        if !ready && failed_at.is_none_or(|at| at < before.now_ms) {
-            self.setup(
-                session_ref,
-                facts,
-                route,
-                entries.last().map(cursor),
-                before.now_ms,
-            )
-            .await?;
+        if !ready
+            && failed_at.is_none_or(|at| at < before.now_ms)
+            && self
+                .setup(
+                    session_ref,
+                    facts,
+                    route,
+                    entries.last().map(cursor),
+                    before.now_ms,
+                )
+                .await?
+                == SetupOutcome::Ready
+            && self
+                .declined
+                .lock()
+                .expect("declined set")
+                .remove(session_ref)
+        {
+            self.set_up
+                .lock()
+                .expect("set-up set")
+                .insert(session_ref.to_owned());
         }
         // The request sends the history the applied view renders, not the whole
         // transcript: a long session whose view keeps a fraction of it isn't over its

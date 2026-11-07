@@ -180,7 +180,7 @@ impl EntryCodec for OpenCode2 {
     }
 
     fn describe(&self, value: &Value, _tag_rendered: bool) -> super::Description {
-        let parts: Vec<(String, &Value)> = parts(value);
+        let parts: Vec<(String, &Value)> = described_parts(value);
         let payloads = payloads(value);
         let media = payloads
             .iter()
@@ -221,9 +221,13 @@ fn tool_ref(row: &Value, item: &Value) -> Option<super::ToolCallRef> {
     })
 }
 
-/// A row's parts and their ids, in the order the model sees them: an assistant row's
-/// content items by position, a user row's attached files as `file:<i>`. The ids match
-/// the row's contract entry parts (`neutral::opencode2`).
+/// A row's native parts and their ids, in the order the model sees them: an assistant
+/// row's content items by position, a user row's attached files as `file:<i>`. The ids
+/// match the row's contract entry parts (`neutral::opencode2`). The runner stores each
+/// part's position, and finds it again by that position when it re-applies a part edit
+/// after a crash and when it places a send after a tool's result, so this list stays as
+/// the stored rows were written; a user row's skills and text are listed only where a
+/// reader checks parts ([`described_parts`]).
 fn parts(row: &Value) -> Vec<(String, &Value)> {
     if row["type"] == "assistant" {
         return content(row)
@@ -239,6 +243,29 @@ fn parts(row: &Value) -> Vec<(String, &Value)> {
         .enumerate()
         .map(|(index, file)| (format!("file:{index}"), file))
         .collect()
+}
+
+/// A row's parts as a read's part digests list them, each with the JSON value the row
+/// holds it in: [`parts`], with a user row's skills and text ahead of its files, as
+/// `skill:<i>` and `text`. These are the contract entry parts `neutral::opencode2` maps a
+/// user row to, in the same order, so every part a reader can address by id is digested:
+/// a skill that carries text, and the row's text when it isn't empty.
+fn described_parts(row: &Value) -> Vec<(String, &Value)> {
+    if row["type"] != "user" {
+        return parts(row);
+    }
+    let skills = row["skills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, skill)| skill["text"].is_string())
+        .map(|(index, skill)| (format!("skill:{index}"), skill));
+    let text = row["text"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(|_| ("text".to_owned(), &row["text"]));
+    skills.chain(text).chain(parts(row)).collect()
 }
 
 /// Every payload location of `row`: inline file data and tool arguments, reasoning and
@@ -350,3 +377,63 @@ pub(crate) fn inline_media(file: &Value) -> Option<(&'static str, String, Vec<u8
 #[cfg(test)]
 #[path = "opencode2_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod described_parts_tests {
+    use super::*;
+    use cortexkit_role_llm_runner::read::descriptors::PartDigest;
+    use serde_json::json;
+
+    /// A user row's skills and text are parts a reader addresses by id, so a read's part
+    /// digests list them ahead of its files, in the order the model sees them, each over
+    /// the value the row holds it in. A skill without text and an empty text are no parts.
+    /// The row's native parts, whose stored positions older rows keep, stay its files.
+    #[test]
+    fn a_user_rows_skills_and_text_have_part_digests() {
+        let row = json!({
+            "id": "msg_u", "type": "user", "time": {"created": 1},
+            "text": "Look at this.",
+            "skills": [{"name": "review", "text": "Review carefully."}, {"name": "bare"}],
+            "files": [{"mime": "text/plain", "name": "a.txt", "data": "aGk=",
+                "source": {"type": "inline"}}],
+        });
+        let (described, stored, _) = OpenCode2.describe(&row, false).unwrap();
+        let expected: Vec<(String, String)> = [
+            ("skill:0", &row["skills"][0]),
+            ("text", &row["text"]),
+            ("file:0", &row["files"][0]),
+        ]
+        .into_iter()
+        .map(|(part, value)| {
+            let digest = PartDigest::new(part, value);
+            (digest.part, digest.digest)
+        })
+        .collect();
+        let listed: Vec<(String, String)> = stored
+            .iter()
+            .map(|part| (part.part.clone(), part.digest.clone()))
+            .collect();
+        assert_eq!(listed, expected);
+        let described: Vec<(String, String)> = described
+            .part_digests
+            .into_iter()
+            .map(|part| (part.part, part.digest))
+            .collect();
+        assert_eq!(described, expected);
+
+        let mut bare = row.clone();
+        bare["text"] = json!("");
+        let (_, stored, _) = OpenCode2.describe(&bare, false).unwrap();
+        let ids: Vec<&str> = stored.iter().map(|part| part.part.as_str()).collect();
+        assert_eq!(ids, ["skill:0", "file:0"]);
+
+        let native: Vec<String> = OpenCode2
+            .decode(&row)
+            .native_parts
+            .unwrap()
+            .into_iter()
+            .map(|part| part.id)
+            .collect();
+        assert_eq!(native, ["file:0"]);
+    }
+}

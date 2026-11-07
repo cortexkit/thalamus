@@ -154,23 +154,62 @@ function isEffortChange(message: Message) {
   return Array.isArray(message.content) && message.content.length === 1 && message.content[0]?.type === "effort";
 }
 
+// Where each tool call of a stored assistant row sits: its row's id and the call's
+// contract part id, its position in the row's content.
+type CallPlace = { owner: string; id: string };
+function callsOf(row: AssistantRow, into: Map<string, CallPlace>) {
+  (row.content ?? []).forEach((item, index) => {
+    if (item.type === "tool") into.set(item.id, { owner: row.id, id: String(index) });
+  });
+}
+
+// Finds the call a tool result answers. A model may reuse a call id in a later step, so a
+// call id alone can name calls in several rows: a result answers the call of the nearest
+// assistant message before it that holds that id, as OpenCode puts each step's results
+// right after the step's own message. A result with no such message before it (only a
+// request built some other way) falls back to the newest row holding the id.
+class CallFinder {
+  private readonly newest = new Map<string, CallPlace>();
+  private readonly seen = new Map<string, CallPlace>();
+  private readonly assistants: Map<string, AssistantRow>;
+
+  constructor(rows: readonly StoredRow[]) {
+    this.assistants = new Map();
+    for (const row of rows) {
+      if (row.type !== "assistant") continue;
+      this.assistants.set(row.id, row);
+      callsOf(row, this.newest);
+    }
+  }
+
+  // Note a request message: an assistant message built from a stored row makes its
+  // row's calls the ones later results answer. One that names no stored row leaves its
+  // calls' results to the fallback.
+  passed(message: Message) {
+    if (message.role !== "assistant") return;
+    const row = typeof message.id === "string" ? this.assistants.get(message.id) : undefined;
+    if (row) callsOf(row, this.seen);
+    else for (const part of parts(message)) if (part.type === "tool-call") this.seen.delete(part.id);
+  }
+
+  find(callId: string | undefined): CallPlace | undefined {
+    if (callId === undefined) return undefined;
+    return this.seen.get(callId) ?? this.newest.get(callId);
+  }
+}
+
 // Trace each request message to the row it came from: `owner` is that row's id (null
 // when no row precedes it), and `ids` the contract part id of each of its parts (null
 // for a part that is no contract part).
 export function trace(messages: readonly Message[], rows: readonly StoredRow[]): Traced[] {
   const byId = new Map(rows.map((row) => [row.id, row]));
-  const calls = new Map<string, { owner: string; id: string }>();
-  for (const row of rows) {
-    if (row.type !== "assistant") continue;
-    (row.content ?? []).forEach((item, index) => {
-      if (item.type === "tool") calls.set(item.id, { owner: row.id, id: String(index) });
-    });
-  }
+  const calls = new CallFinder(rows);
   const systemRows = rows.filter((row) => row.type === "system");
   const at = new Map(rows.map((row, index) => [row.id, index]));
   let systemSeen = 0;
   let previous: string | null = null;
   return messages.map((message, position) => {
+    calls.passed(message);
     const count = parts(message).length;
     let owner: string | null;
     let ids: (string | null)[];
@@ -189,7 +228,7 @@ export function trace(messages: readonly Message[], rows: readonly StoredRow[]):
       ids = new Array(count).fill(null);
     } else if (message.role === "tool") {
       // A tool message holds only tool results; a part without an id finds no call.
-      const found = parts(message).map((part) => calls.get((part as { id?: string }).id!));
+      const found = parts(message).map((part) => calls.find((part as { id?: string }).id));
       if (found.some((call) => !call) || new Set(found.map((call) => call!.owner)).size !== 1) {
         throw stale("a tool result has no stored call");
       }
@@ -356,8 +395,9 @@ export const rideText = (rides: readonly Ride[]) => rides.map((ride) => `\n\n${r
 // rides-only plan the module answers, so rides reach the model only as a plan lists
 // them. A result is found by its call: the stored assistant row holding the call
 // (`rows`, OpenCode's session context) and the call's position in that row's content,
-// which is the tool part's contract id. A ride whose result this request doesn't carry
-// is left out.
+// which is the tool part's contract id. The row is the one whose message the result
+// follows (`CallFinder`), so a call id a model used again in a later step takes each
+// step's own rides. A ride whose result this request doesn't carry is left out.
 export function withRides(
   messages: readonly Message[],
   rows: readonly StoredRow[],
@@ -365,19 +405,15 @@ export function withRides(
 ): readonly Message[] {
   const rides = ridesOf(items);
   if (rides.size === 0) return messages;
-  const calls = new Map<string, string>();
-  for (const row of rows) {
-    if (row.type !== "assistant") continue;
-    (row.content ?? []).forEach((item, index) => {
-      if (item.type === "tool") calls.set(item.id, placeOf(row.id, String(index)));
-    });
-  }
+  const calls = new CallFinder(rows);
   return messages.map((message) => {
+    calls.passed(message);
     if (message.role !== "tool" || !Array.isArray(message.content)) return message;
     let changed = false;
     const content = (message.content as readonly Part[]).map((part) => {
       if (part.type !== "tool-result") return part;
-      const listed = rides.get(calls.get(part.id)!);
+      const call = calls.find(part.id);
+      const listed = call && rides.get(placeOf(call.owner, call.id));
       if (listed === undefined) return part;
       changed = true;
       return { ...part, result: appendTo(part.result, rideText(listed)) };

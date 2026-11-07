@@ -249,6 +249,31 @@ test("a planned request carries exactly the rides its plan lists", async () => {
   assert.deepEqual(await render({ plan: plan(undefined) }), [{ type: "text", text: "file text" }]);
 });
 
+// Two steps whose calls share an id, as a model may reuse one: each send follows the
+// result of the call it was delivered with, on a planned request and on Pi's own
+// messages alike.
+test("a ride follows the call it rode when a later step reuses that call's id", async () => {
+  const entries = [
+    message("u", null, "user", "go"),
+    call("a0", "u", "call_0"), result("r0", "a0", "call_0", "first result"),
+    call("a1", "r0", "call_0"), result("r1", "a1", "call_0", "second result"),
+  ];
+  const items = [
+    { item: "entry", ordinal: 2, mid: "a0", parts: [{ id: "0", prefix: false }, { id: "call_0", prefix: false, rides: [ride(0, "first reminder")] }] },
+    { item: "entry", ordinal: 4, mid: "a1", parts: [{ id: "0", prefix: false }, { id: "call_0", prefix: false, rides: [ride(1, "second reminder")] }] },
+  ];
+  const results = (messages: Observed[]) => messages.filter((message) => message.role === "toolResult")
+    .map((message) => message.content.map((block: Observed) => block.text).join(""));
+  const expected = ["first result\n\nfirst reminder", "second result\n\nsecond reminder"];
+  const planned = makeStep({ queue, connection: connection({ answer: { plan: { items, drop: {}, through: "r1", last_tag: 0 } } }), helpers: { toMessages }, clean });
+  assert.deepEqual(results(await planned.render({}, manager(entries))), expected);
+  // Pi hands a context handler copies of its messages, so only their order ties them to
+  // the entries that store them.
+  const pi = structuredClone(entries.map((entry) => entry.message));
+  const ridesOnly = makeStep({ queue, connection: connection({ answer: { per_request: true, ride_plan: { items } } }), helpers: { toMessages }, clean });
+  assert.deepEqual(results(await ridesOnly.render({ messages: pi }, manager(entries))), expected);
+});
+
 test("a ride landed before the module recorded ride forms keeps Pi's old place, a newer one takes the helper's", async () => {
   const pi = [
     { role: "assistant", content: [{ type: "toolCall", id: "toolu_1", name: "read", arguments: {} }] },

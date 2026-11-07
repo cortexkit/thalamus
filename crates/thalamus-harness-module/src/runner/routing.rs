@@ -1,4 +1,5 @@
 use super::*;
+use crate::routing::Admission;
 
 impl Runner {
     pub(crate) fn routing_relay_snapshot(&self) -> Option<Value> {
@@ -24,23 +25,8 @@ impl Runner {
         if value["op"] == "report" && self.take_turn_note_report(session, &value["report"]).await {
             return Value::Null;
         }
-        let relay = self
-            .store
-            .routing
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let Some(relay) = relay else {
-            return Value::Null;
-        };
         match value["op"].as_str() {
             Some("account_for") => {
-                let (Some(provider), Some(model)) = (
-                    value["provider"].as_str().filter(|s| !s.is_empty()),
-                    value["model"].as_str().filter(|s| !s.is_empty()),
-                ) else {
-                    return Value::Null;
-                };
                 // Seconds, as the auth plugin computed them. A value that isn't a
                 // whole number of seconds is left out, so routing keeps its default.
                 let hold_wait_max_s = match value.get("hold_wait_max_s") {
@@ -53,66 +39,216 @@ impl Runner {
                         parsed
                     }
                 };
-                let run = self
-                    .store
-                    .snapshot(session, |tx| {
-                        Ok(tx
-                            .live_runs::<RunRecord>()?
-                            .into_iter()
-                            .rev()
-                            .find(|r| r.state == "active"))
-                    })
-                    .ok()
-                    .flatten();
-                let Some(run) = run else {
-                    return Value::Null;
-                };
-                // A run started under the caller's routing decision checked it with
-                // routing at its start: its later requests reuse that answer, and any
-                // request it still makes carries the decision.
-                let reused = run
-                    .route_decision_id
-                    .as_ref()
-                    .and_then(|_| relay.run_choice(session, &run.run_id));
-                let choice = match reused {
-                    Some(choice) => choice,
-                    None => {
-                        relay
-                            .select(
-                                session,
-                                &run.run_id,
-                                provider,
-                                model,
-                                hold_wait_max_s,
-                                run.route_decision_id.as_deref(),
-                                || self.now(),
-                            )
-                            .await
-                            .choice
-                    }
-                };
-                // A run may end while the provider answers. Never leave that late
-                // admission pinned, or offer it to a host whose run has ended.
-                let ended = self
-                    .store
-                    .snapshot(session, |tx| tx.run::<RunRecord>(&run.run_id))
-                    .ok()
-                    .flatten()
-                    .is_none_or(|r| r.terminal());
-                if ended {
-                    relay.run_finished(session, &run.run_id);
-                    Value::Null
-                } else {
-                    choice
-                }
+                self.admit_account(
+                    session,
+                    value["provider"].as_str().unwrap_or(""),
+                    value["model"].as_str().unwrap_or(""),
+                    hold_wait_max_s,
+                )
+                .await
+                .choice()
             }
             Some("report") => {
-                if let Some(sequence) = value["sequence"].as_u64().filter(|s| *s > 0) {
+                let relay = self
+                    .store
+                    .routing
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if let (Some(relay), Some(sequence)) =
+                    (relay, value["sequence"].as_u64().filter(|s| *s > 0))
+                {
                     relay.report(session, sequence, &value["report"]);
                 }
                 Value::Null
             }
             _ => Value::Null,
         }
+    }
+
+    /// Routing's answer for one model request of `session` on `provider` and `model`,
+    /// for the session's active run. Only `NoRouter` (no relay, or routing chooses no
+    /// accounts here) and `NoRun` (no active run) leave the account to the host.
+    pub(crate) async fn admit_account(
+        &self,
+        session: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+    ) -> Admission {
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(relay) = relay else {
+            return Admission::NoRouter;
+        };
+        if provider.is_empty() || model.is_empty() {
+            return Admission::Refused("invalid_request".into());
+        }
+        let run = match self.store.snapshot(session, |tx| {
+            Ok(tx
+                .live_runs::<RunRecord>()?
+                .into_iter()
+                .rev()
+                .find(|r| r.state == "active"))
+        }) {
+            Ok(Some(run)) => run,
+            Ok(None) => return Admission::NoRun,
+            // The store couldn't say whether a run is active: that is no reason for the
+            // host to choose an account itself.
+            Err(error) => {
+                tracing::warn!(target: "routing", session_ref = session, %error, "account_for could not read the session's runs");
+                return Admission::Unavailable("store");
+            }
+        };
+        // A run started under the caller's routing decision checked it with routing at
+        // its start: its later requests for that same provider and model reuse that
+        // answer, and any request it still makes carries the decision.
+        let reused = run
+            .route_decision_id
+            .as_ref()
+            .and_then(|_| relay.run_choice(session, &run.run_id, provider, model));
+        let admission = match reused {
+            Some(choice) => Admission::Chosen(choice),
+            None => {
+                relay
+                    .select(
+                        session,
+                        &run.run_id,
+                        provider,
+                        model,
+                        hold_wait_max_s,
+                        run.route_decision_id.as_deref(),
+                        || self.now(),
+                    )
+                    .await
+                    .admission
+            }
+        };
+        // A run may end while the provider answers. Never leave that late admission
+        // pinned, or offer it to a host whose run has ended.
+        match self
+            .store
+            .snapshot(session, |tx| tx.run::<RunRecord>(&run.run_id))
+        {
+            Ok(Some(current)) if !current.terminal() => admission,
+            Ok(_) => {
+                relay.run_finished(session, &run.run_id);
+                Admission::NoRun
+            }
+            Err(error) => {
+                relay.run_finished(session, &run.run_id);
+                tracing::warn!(target: "routing", session_ref = session, %error, "account_for could not read the run it asked for");
+                Admission::Unavailable("store")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routing::{tests::Fake, Relay};
+
+    #[tokio::test]
+    async fn health_reports_live_routing_relay_counters_without_changing_readiness() {
+        let f = super::super::tests::fixture();
+        let health = crate::health::Health::default();
+        health.runner(&f.runner);
+        let before = health.report();
+        assert!(before.2.get("routing_relay").is_none());
+        let fake = Fake::new();
+        let relay = Relay::new(fake.clone());
+        f.runner.set_routing(relay.clone());
+        assert_eq!(
+            health.report().2["routing_relay"]["account_for"]["total"],
+            0
+        );
+        *fake.module.lock().unwrap() = None;
+        relay
+            .account_for("s", "r", "anthropic", "opus", None, || 100)
+            .await;
+        let after = health.report();
+        assert_eq!(after.0, before.0);
+        assert_eq!(after.1, before.1);
+        assert_eq!(
+            after.2["routing_relay"]["account_for"],
+            json!({
+                "total":1,"chosen":0,"hold":0,"no_router":1,"refused":0,"unavailable":0,"timeout":0,"malformed":0,
+            })
+        );
+        assert_eq!(after.2["routing_relay"]["reports"]["total"], 0);
+        assert_eq!(after.2["routing_relay"]["observations"]["total"], 0);
+    }
+
+    /// Only no router and no active run leave the account to the host. A refusal keeps
+    /// routing's code for the host, though the plugins' relay shape still reads null.
+    #[tokio::test]
+    async fn only_no_router_and_no_run_leave_the_account_to_the_host() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let f = super::super::tests::fixture();
+        let binding = super::super::tests::owner();
+        let session = binding.session_ref().unwrap();
+        let admit = || {
+            f.runner
+                .admit_account(&session, "anthropic", "opus", Some(200))
+        };
+        assert_eq!(admit().await, Admission::NoRouter);
+        let fake = Fake::new();
+        f.runner.set_routing(Relay::new(fake.clone()));
+        assert_eq!(admit().await, Admission::NoRun);
+        f.call(&binding, "session.send", json!({"prompt":"hello", "send_id":"typed", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        f.observe(&session).await;
+        *fake.answer.lock().unwrap() = Err(json!({"code":"account_pool_exhausted"}));
+        assert_eq!(
+            admit().await,
+            Admission::Refused("account_pool_exhausted".into())
+        );
+        let request = json!({"op":"account_for","provider":"anthropic","model":"opus"});
+        assert_eq!(
+            f.runner.route_account(&session, &request).await,
+            Value::Null
+        );
+        fake.unreachable.store(true, Relaxed);
+        assert_eq!(admit().await, Admission::Unavailable("unreachable"));
+        fake.unreachable.store(false, Relaxed);
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&session).await;
+        assert_eq!(admit().await, Admission::NoRun);
+    }
+
+    /// A run's earlier answer is reused only for the provider and model it was given for:
+    /// a request for another model asks routing again, still under the run's decision.
+    #[tokio::test]
+    async fn a_decision_runs_answer_is_reused_only_for_its_provider_and_model() {
+        let f = super::super::tests::fixture();
+        let binding = super::super::tests::owner();
+        let session = binding.session_ref().unwrap();
+        let fake = Fake::new();
+        f.runner.set_routing(Relay::new(fake.clone()));
+        f.call(&binding, "session.send", json!({"prompt":"hello", "send_id":"decided", "route_decision_id":"d1", "model":{"provider":"anthropic","model":"opus"}})).await.unwrap();
+        f.observe(&session).await;
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"account":{"account_id":"b","credential_id":"cb"}}));
+        let request = json!({"op":"account_for","provider":"anthropic","model":"sonnet"});
+        assert_eq!(
+            f.runner.route_account(&session, &request).await["account_id"],
+            "b",
+            "the run's answer for opus was reused for sonnet"
+        );
+        let asked: Vec<Value> = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, method, _)| method == "route.account_for")
+            .map(|(_, _, params)| params.clone())
+            .collect();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert_eq!(asked[1]["decision_id"], "d1");
+        assert_eq!(asked[1]["model"], "sonnet");
     }
 }

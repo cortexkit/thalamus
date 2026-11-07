@@ -22,7 +22,7 @@ fn with_pre_user(mut plan: Value) -> Value {
 }
 
 /// The template the plan gives `notifier`.
-fn note_template() -> cortexkit_role_llm_runner::delivery_order::Template {
+pub(crate) fn note_template() -> cortexkit_role_llm_runner::delivery_order::Template {
     serde_json::from_value(json!({"id": "note", "text": "NOTE {n}",
         "slots": {"n": {"type": "integer", "min": 1, "max": 9}}}))
     .unwrap()
@@ -5024,4 +5024,59 @@ fn the_module_and_the_extension_accept_the_same_pi_versions() {
         .map(|(_, version)| version)
         .collect();
     assert_eq!(listed, super::SUPPORTED_PI_VERSIONS);
+}
+
+/// A send may name its run's model, and Pi runs that model for the run. The run's steps
+/// are sized by that model's limits, which Pi lists, not by the model Pi attached with:
+/// the provider's Setup names the run's model and its window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runs_steps_are_sized_by_the_model_it_runs_on() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    // Pi attaches on `pi-model`, with a 1000-token window; it lists `other-model` with
+    // a 4000-token one.
+    let opened = open(&f, "pi-one").await;
+    let token = opened["session_token"].as_str().unwrap().to_owned();
+    let core = head_binding("pi-one", "prefrontal-core");
+    let plan = head_plan(true, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.send",
+        json!({"send_id": "other", "prompt": "ON ANOTHER MODEL",
+            "model": {"provider": "test", "model": "other-model"}}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.send refused: {refusal:?}"));
+    // The step its prompt goes out with.
+    let (_, answer) = f
+        .endpoint
+        .exchange(
+            &token,
+            shim_v4::PI_STEP,
+            json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
+                "session_id": "pi-one", "at_ms": 1, "model": "other-model"}),
+        )
+        .await;
+    assert!(answer.get("refused").is_none(), "{answer}");
+    let setup = mc.calls_to("compaction.setup");
+    assert_eq!(setup.len(), 1, "{setup:?}");
+    let params = &setup[0]["params"];
+    assert_eq!(params["context_window"], 4000, "{params}");
+    assert!(
+        params["model"].to_string().contains("other-model"),
+        "{params}"
+    );
 }

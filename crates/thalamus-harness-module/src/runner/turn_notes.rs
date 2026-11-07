@@ -168,6 +168,20 @@ fn take_note_rides(
     rendered
 }
 
+/// The id of every send a ride in a render plan's `items` names.
+fn ride_send_ids(items: &Value) -> std::collections::BTreeSet<String> {
+    items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("parts")?.as_array())
+        .flatten()
+        .filter_map(|part| part.get("rides")?.as_array())
+        .flatten()
+        .filter_map(|ride| ride["send_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
 /// The notes a request lists, in landing order: those of `sends` (the session's note
 /// sends) that the request's plan rendered and that no skip ended.
 fn listed(sends: &[SendRecord], rendered: &std::collections::BTreeSet<String>) -> Vec<TurnNote> {
@@ -196,23 +210,34 @@ impl Runner {
     /// The live notes a model request lists, in landing order, given the items of the
     /// plan it renders from (its compaction plan, or the rides-only plan of a session
     /// without one). The notes' own rides are taken out of those items: the auth plugin
-    /// places a note, never the plugin's ride appending. A session that never landed a
-    /// note reads only the index of landed sends and decodes nothing.
+    /// places a note itself, and the host plugin must not also append it to the tool
+    /// result as it appends a ride's text. A note is listed only while the plan renders
+    /// it as a ride on its call's result, so only the sends the plan's rides name are
+    /// read: what a request reads follows its plan, never the notes and tool-result sends
+    /// the session gathered over its life. A request with no plan, or a plan with no
+    /// rides, reads nothing.
     pub(crate) fn request_turn_notes(
         &self,
         session_ref: &str,
         items: Option<&mut Value>,
     ) -> Result<Vec<TurnNote>, Error> {
-        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.turn_note_sends())?;
+        let Some(items) = items else {
+            return Ok(Vec::new());
+        };
+        let rides = ride_send_ids(items);
+        if rides.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rides: Vec<&str> = rides.iter().map(String::as_str).collect();
+        let sends: Vec<SendRecord> = self
+            .store
+            .read(session_ref, |tx| tx.turn_note_sends_among(&rides))?;
         if sends.is_empty() {
             return Ok(Vec::new());
         }
         let ids: std::collections::BTreeSet<&str> =
             sends.iter().map(|send| send.send_id.as_str()).collect();
-        let rendered = match items {
-            Some(items) => take_note_rides(items, &ids),
-            None => Default::default(),
-        };
+        let rendered = take_note_rides(items, &ids);
         Ok(listed(&sends, &rendered))
     }
 
@@ -412,6 +437,95 @@ mod tests {
         // A note the request's plan no longer renders (its turn left the view) is not listed.
         let only = std::collections::BTreeSet::from(["waited".to_owned()]);
         assert_eq!(listed(&sends, &only).len(), 1);
+    }
+
+    /// A model request reads only the notes its plan renders as rides. Notes whose turns
+    /// a view has since dropped stay unread, however many the session gathered, and a
+    /// request with no plan reads none.
+    #[tokio::test]
+    async fn a_request_reads_only_the_notes_its_plan_renders() {
+        let f = crate::runner::tests::fixture();
+        let owner = crate::runner::tests::owner();
+        f.call(
+            &owner,
+            "session.send",
+            json!({"prompt": "hello", "send_id": "first"}),
+        )
+        .await
+        .unwrap();
+        let key = owner.session_ref().unwrap();
+        let session = f.runner.session(&key).unwrap().unwrap();
+        f.runner
+            .store
+            .write(&key, |tx| {
+                for n in 0..50 {
+                    let id = format!("note-{n}");
+                    let send: SendRecord = serde_json::from_value(json!({
+                        "send_id": id, "lineage": session.lineage, "fields": {},
+                        "delivery": "turn_system", "run_id": "", "delivery_id": "",
+                        "state": "accepted", "first": false, "accepted_at": n,
+                        "ordered": {"modes": ["turn_system"], "sender": "notifier",
+                            "dedupe_key": null, "expires_at_ms": null,
+                            "landed_as": "turn_system", "template": "reminder",
+                            "tool_result": landing("e1", &format!("toolu_{n}"), &format!("{id} text"), n)},
+                    }))
+                    .unwrap();
+                    tx.put_send(&id, &send)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut items = json!([{"item": "entry", "mid": "e1", "parts": [{"id": "1", "rides": [
+            {"index": 0, "send_id": "note-49"}, {"index": 1, "send_id": "ride"}]}]}]);
+        crate::runner::store::records::take_cost();
+        let notes = f.runner.request_turn_notes(&key, Some(&mut items)).unwrap();
+        let decoded = crate::runner::store::records::take_cost().decoded[0];
+        assert_eq!(
+            notes,
+            [TurnNote {
+                after_tool_use_id: "toolu_49".into(),
+                text: "note-49 text".into()
+            }]
+        );
+        assert_eq!(decoded, 1, "sends the plan doesn't render were decoded");
+        assert_eq!(
+            items,
+            json!([{"item": "entry", "mid": "e1", "parts": [{"id": "1", "rides": [
+                {"index": 1, "send_id": "ride"}]}]}])
+        );
+        assert!(f.runner.request_turn_notes(&key, None).unwrap().is_empty());
+        assert_eq!(crate::runner::store::records::take_cost().decoded[0], 0);
+    }
+
+    /// The notes a plan's rides name are each read by the send table's key, not by
+    /// walking the session's sends.
+    #[tokio::test]
+    async fn the_note_lookup_reads_each_named_send_by_its_key() {
+        let f = crate::runner::tests::fixture();
+        let plan: Vec<String> = f
+            .store
+            .with_read(|conn| {
+                let mut plan = conn.prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    crate::runner::store::Tx::TURN_NOTE_SENDS_AMONG
+                ))?;
+                let rows = plan.query_map(rusqlite::params!["s", r#"["a","b"]"#], |row| {
+                    row.get::<_, String>(3)
+                })?;
+                rows.collect()
+            })
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH s USING")
+                && step.ends_with("(session_ref=? AND send_id=?)")),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(
+                |step| step.starts_with("SCAN s") || step.contains("harness_runner_send_order")
+            ),
+            "{plan:#?}"
+        );
     }
 
     #[test]

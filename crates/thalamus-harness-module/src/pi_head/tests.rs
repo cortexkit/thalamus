@@ -15,7 +15,7 @@ const SESSION_FILE: &str = "/pi/sessions/head.jsonl";
 struct Fixture {
     dir: tempfile::TempDir,
     ledger: SharedLedger,
-    host: PiHeadHost,
+    host: Arc<PiHeadHost>,
     session: SessionId,
     /// The stand-in Pi the session is bound to.
     pi: FakePi,
@@ -35,7 +35,7 @@ fn model() -> Model {
 async fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (_, ledger) = crate::tests::open(&dir.path().join("store.db"));
-    let host = PiHeadHost::new(ledger.clone()).unwrap();
+    let host = Arc::new(PiHeadHost::new(ledger.clone()).unwrap());
     let session = SessionId("hosted-pi".into());
     host.attach(KEY, REFERENCE, session.clone(), model())
         .unwrap();
@@ -94,6 +94,18 @@ fn receipt(f: &Fixture, id: &str) -> Receipt {
         .record(&DeliveryId(id.into()))
         .unwrap()
         .unwrap()
+}
+
+impl PiHeadHost {
+    /// The RPC pipe of the Pi session `key` is bound to, for tests that drive Pi past
+    /// the module, as the extension does when it aborts a turn.
+    pub(crate) fn rpc_of(&self, key: &str) -> Option<Arc<PiRpc>> {
+        self.attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .and_then(Attached::rpc)
+    }
 }
 
 #[tokio::test]
@@ -597,8 +609,15 @@ async fn a_late_abort_answer_leaves_a_delivery_handed_after_the_stop_began() {
     let meanwhile = async {
         // Pi settles at once, but its answer to `abort` is held back.
         f.pi.until_busy(Some(false)).await;
+        // The extension hands an idle Pi a run-starting delivery, never a steer.
         f.host
-            .deliver(KEY, request(&f.session, "next"))
+            .deliver(
+                KEY,
+                DeliveryRequest {
+                    class: DeliveryClass::Queue,
+                    ..request(&f.session, "next")
+                },
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -675,9 +694,191 @@ async fn a_delivery_handed_before_pi_answers_the_clear_can_be_cleared() {
     );
 }
 
+/// Waits until `id`'s receipt is `state`.
+async fn until_receipt(f: &Fixture, id: &str, state: ReceiptState) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while receipt(f, id).state != state {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{id} is {:?}, not {state:?}",
+            receipt(f, id).state
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+const WITHDRAWN: ReceiptState = ReceiptState::NotSent {
+    reason: NotSentReason::WithdrawnByInterrupt,
+};
+
+/// Pi keeps a queued steer through an abort it didn't get from the module, such as the
+/// extension aborting a turn whose model step it refused: the steer would run only with
+/// some later run, and the extension hands Pi nothing more while it waits for the steer
+/// to be stored. Once Pi settles aborted, its queue is cleared and the steer recorded as
+/// not delivered, so the extension is told and goes on.
+#[tokio::test]
+async fn an_aborted_turn_clears_a_steer_pi_kept_queued() {
+    let f = fixture().await;
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    let steer = request(&f.session, "steer");
+    f.host.deliver(KEY, steer.clone()).await.unwrap();
+    assert_eq!(
+        f.host.confirm_push(KEY, &f.session, "steer").unwrap(),
+        Claim::Handed
+    );
+    // The extension hands it to Pi, which queues it for the running turn.
+    f.pi.state.lock().unwrap().queued.push(steer.text.clone());
+    f.pi.emit(json!({"type": "agent_settled", "aborted": true}));
+    until_receipt(&f, "steer", WITHDRAWN).await;
+    assert_eq!(f.pi.kinds(), ["get_state", "clear_queue"]);
+    assert!(f.pi.state.lock().unwrap().queued.is_empty());
+    assert_eq!(
+        f.host.watch_snapshot(KEY, &f.session).unwrap().fields[CLEARED],
+        json!(["steer"])
+    );
+    // A turn that ends as usual leaves Pi's queue alone.
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.emit(json!({"type": "agent_settled", "aborted": false}));
+    f.pi.until_busy(Some(false)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(f.pi.kinds(), ["get_state", "clear_queue"]);
+}
+
+/// After an aborted turn only what Pi can still hold queued is cleared: a template send,
+/// which Pi queues as its own message and never lists, when Pi never stored it; a user
+/// steer only when Pi lists it among the messages the clear removed (one Pi hasn't queued
+/// yet starts a run of its own); and nothing handed once the abort was seen, which went
+/// to an idle Pi.
+#[tokio::test]
+async fn an_aborted_turn_clears_only_what_pi_can_still_hold_queued() {
+    let f = fixture().await;
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    let template = DeliveryRequest {
+        template: Some("note".into()),
+        ..request(&f.session, "template")
+    };
+    for delivery in [request(&f.session, "unlisted"), template] {
+        f.host.deliver(KEY, delivery).await.unwrap();
+    }
+    for id in ["unlisted", "template"] {
+        f.host.confirm_push(KEY, &f.session, id).unwrap();
+    }
+    f.host
+        .deliver(KEY, request(&f.session, "late"))
+        .await
+        .unwrap();
+    f.pi.state.lock().unwrap().hold = Some("clear_queue");
+    f.pi.emit(json!({"type": "agent_settled", "aborted": true}));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !f.pi.kinds().iter().any(|kind| kind == "clear_queue") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no clear followed the abort"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // Handed once the abort was seen, while the clear is on its way.
+    f.host.confirm_push(KEY, &f.session, "late").unwrap();
+    f.pi.release_held().await;
+    until_receipt(&f, "template", WITHDRAWN).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(receipt(&f, "unlisted").state, ReceiptState::HandedToHost);
+    assert_eq!(receipt(&f, "late").state, ReceiptState::HandedToHost);
+    assert_eq!(
+        f.host.watch_snapshot(KEY, &f.session).unwrap().fields[CLEARED],
+        json!(["template"])
+    );
+}
+
+/// A steer the extension hands Pi after Pi answered a stop's clear, while the turn is
+/// still stopping, waits in Pi's queue through the abort: the stop clears it once Pi has
+/// settled.
+#[tokio::test]
+async fn a_steer_queued_while_a_stop_aborts_the_turn_is_cleared_after_it() {
+    let f = fixture().await;
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    let steer = request(&f.session, "late");
+    f.host.deliver(KEY, steer.clone()).await.unwrap();
+    {
+        let mut state = f.pi.state.lock().unwrap();
+        // Pi takes its time to end the turn: it settles only when the test says so.
+        state.streaming = false;
+        state.hold = Some("abort");
+    }
+    let stop = f.host.interrupt(KEY, &f.session);
+    let meanwhile = async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !f.pi.kinds().iter().any(|kind| kind == "abort") {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            f.host.confirm_push(KEY, &f.session, "late").unwrap(),
+            Claim::Handed
+        );
+        f.pi.state.lock().unwrap().queued.push(steer.text.clone());
+        f.pi.emit(json!({"type": "agent_settled", "aborted": true}));
+        f.pi.release_held().await;
+    };
+    let (stopped, ()) = tokio::join!(stop, meanwhile);
+    stopped.unwrap();
+    until_receipt(&f, "late", WITHDRAWN).await;
+    assert_eq!(
+        f.pi.kinds(),
+        ["get_state", "clear_queue", "abort", "clear_queue"]
+    );
+    assert_eq!(
+        f.host.watch_snapshot(KEY, &f.session).unwrap().fields[CLEARED],
+        json!(["late"])
+    );
+}
+
+/// A delivery handed to a Pi that exits or is stopped before it lands can't be judged
+/// by the Pi started next, which never heard of it, and no landing for it can come: its
+/// outcome is unknown, so it no longer holds back the session's message starts. The same
+/// holds when another Pi binds the session before the first was released.
+#[tokio::test]
+async fn a_delivery_handed_to_a_pi_that_goes_away_has_an_unknown_outcome() {
+    let f = fixture().await;
+    f.host
+        .deliver(KEY, request(&f.session, "gone"))
+        .await
+        .unwrap();
+    f.host.confirm_push(KEY, &f.session, "gone").unwrap();
+    f.host.release_pi(LAUNCH);
+    assert_eq!(receipt(&f, "gone").state, ReceiptState::OutcomeUnknown);
+
+    let _first = f
+        .host
+        .host_pi("first", PathBuf::from(SESSION_FILE), f.pi.rpc.clone());
+    f.host
+        .bind_launch("first", KEY, &f.session, "/project")
+        .unwrap();
+    f.host
+        .deliver(KEY, request(&f.session, "replaced"))
+        .await
+        .unwrap();
+    f.host.confirm_push(KEY, &f.session, "replaced").unwrap();
+    let second = FakePi::start();
+    let _second = f
+        .host
+        .host_pi("second", PathBuf::from(SESSION_FILE), second.rpc.clone());
+    f.host
+        .bind_launch("second", KEY, &f.session, "/project")
+        .unwrap();
+    assert_eq!(receipt(&f, "replaced").state, ReceiptState::OutcomeUnknown);
+}
+
 /// A run-starting delivery has Pi run its run's model before it goes out: `set_model`
-/// for another model, `set_thinking_level` for a variant, `set_model` again to bring
-/// back Pi's own level after a run that named one, and nothing when Pi runs it already.
+/// for another model, `set_thinking_level` for a variant (then `get_state`, which says
+/// the level Pi runs), and for a run with no variant the level a fresh session would
+/// start the model at (`set_thinking_level` to Pi's own default, then `set_model`, which
+/// applies the level Pi's settings give the model; a switch to another model comes
+/// first, so the level is clamped to that model) unless Pi is known to run it already;
+/// nothing when Pi runs all of it already.
 #[tokio::test]
 async fn a_runs_model_is_switched_to_before_its_delivery_goes_out() {
     let f = fixture().await;
@@ -692,20 +893,28 @@ async fn a_runs_model_is_switched_to_before_its_delivery_goes_out() {
             })
             .collect()
     };
+    let set_model = |id: &str| json!({"type": "set_model", "provider": "test", "modelId": id});
+    let level = |level: &str| json!({"type": "set_thinking_level", "level": level});
     let steps = [
         (
             "other",
             "other-model",
             None,
-            vec![json!({"type": "set_model", "provider": "test", "modelId": "other-model"})],
+            vec![
+                set_model("other-model"),
+                level("medium"),
+                set_model("other-model"),
+            ],
         ),
+        ("again", "other-model", None, vec![]),
         (
             "high",
             "pi-model",
             Some("high"),
             vec![
-                json!({"type": "set_model", "provider": "test", "modelId": "pi-model"}),
-                json!({"type": "set_thinking_level", "level": "high"}),
+                set_model("pi-model"),
+                level("high"),
+                json!({"type": "get_state"}),
             ],
         ),
         ("same", "pi-model", Some("high"), vec![]),
@@ -713,10 +922,10 @@ async fn a_runs_model_is_switched_to_before_its_delivery_goes_out() {
             "default",
             "pi-model",
             None,
-            vec![json!({"type": "set_model", "provider": "test", "modelId": "pi-model"})],
+            vec![level("medium"), set_model("pi-model")],
         ),
     ];
-    for (id, model, variant, expected) in steps {
+    for (stored, (id, model, variant, expected)) in steps.into_iter().enumerate() {
         let from = f.pi.commands.lock().unwrap().len();
         let delivered = f
             .host
@@ -726,19 +935,83 @@ async fn a_runs_model_is_switched_to_before_its_delivery_goes_out() {
         assert_eq!(delivered.state, ReceiptState::Accepted);
         assert_eq!(commands(from), expected, "{id}");
         assert_eq!(pushes(&f.host, &f.session).len(), 1, "{id} didn't go out");
+        assert_eq!(
+            f.pi.state.lock().unwrap().level,
+            variant.unwrap_or("medium"),
+            "{id}"
+        );
         // The extension claims it, and Pi stores it, before the next one may switch.
         f.host.confirm_push(KEY, &f.session, id).unwrap();
         f.pi.emit(json!({"type": "message_end", "message": {"role": "user", "content": id}}));
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while f.host.attached.lock().unwrap()[KEY]
-            .handed
-            .values()
-            .any(|at| *at == f.pi.rpc.stored())
-        {
+        while f.pi.rpc.stored() <= stored as u64 {
             assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
+}
+
+/// Pi starts again at the thinking level its session last ran at, which may be an
+/// earlier run's variant, and `set_model` keeps the level Pi runs unless Pi's settings
+/// name one. So after each start the first run with no variant brings back the level a
+/// fresh session would start the model at: the settings' level when they name one, else
+/// Pi's own default.
+#[tokio::test]
+async fn after_pi_starts_a_run_with_no_variant_runs_at_the_level_a_fresh_session_would() {
+    for (settings, expected) in [(None, "medium"), (Some("low"), "low")] {
+        let f = fixture().await;
+        {
+            let mut state = f.pi.state.lock().unwrap();
+            state.level = "high".into();
+            state.settings_level = settings.map(str::to_owned);
+        }
+        f.host
+            .deliver(KEY, starting(&f.session, "plain", "pi-model", None))
+            .await
+            .unwrap();
+        assert_eq!(pushes(&f.host, &f.session).len(), 1);
+        assert_eq!(f.pi.state.lock().unwrap().level, expected, "{settings:?}");
+    }
+}
+
+/// Pi takes any of its thinking levels and quietly runs the nearest one the model
+/// supports (`off` on a model without reasoning). A run whose variant Pi would not run
+/// is refused before its delivery reaches Pi, naming both levels, as a level Pi doesn't
+/// know is.
+#[tokio::test]
+async fn a_variant_pi_would_run_at_another_level_is_refused() {
+    let f = fixture().await;
+    let mut plain = crate::pi_hosted::rpc::tests::model("test", "plain-model");
+    plain["reasoning"] = json!(false);
+    f.pi.state.lock().unwrap().models.push(plain);
+    let refused = f
+        .host
+        .deliver(
+            KEY,
+            starting(&f.session, "clamped", "plain-model", Some("high")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.state, ReceiptState::HandedToHost);
+    let metadata = refused.host_metadata.unwrap();
+    assert_eq!(metadata.encoding, PI_REFUSED_ENCODING);
+    assert!(pushes(&f.host, &f.session).is_empty());
+    let error = f
+        .host
+        .refused_delivery(KEY, &f.session, &metadata.message_id.0, 0)
+        .await
+        .unwrap();
+    let message = error["data"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("high") && message.contains("off"),
+        "{error}"
+    );
+    // The run after it, with no variant, goes out.
+    f.host
+        .deliver(KEY, starting(&f.session, "next", "plain-model", None))
+        .await
+        .unwrap();
+    assert_eq!(pushes(&f.host, &f.session).len(), 1);
 }
 
 /// While Pi runs a turn, a delivery whose run needs another model waits in the ledger
@@ -773,7 +1046,10 @@ async fn a_switch_waits_for_an_idle_pi_and_later_runs_wait_behind_it() {
         ["first"],
         "the second switched while the first waited for the extension"
     );
-    assert_eq!(f.pi.kinds(), ["get_state", "set_model"]);
+    assert_eq!(
+        f.pi.kinds(),
+        ["get_state", "set_model", "set_thinking_level", "set_model"]
+    );
 }
 
 /// Pi refusing a run's model ends that run with Pi's error before any model call: the
@@ -984,4 +1260,42 @@ async fn opencode_watch_bytes_are_unchanged_and_cannot_receive_pi_pushes() {
     assert_eq!(after, before);
     assert_eq!(serde_json::from_str::<Value>(&after).unwrap(), original);
     assert!(!after.contains("pushes"));
+}
+
+/// The value of the constant `name` as `source` writes it (`const NAME = 10_000;`, or a
+/// Rust constant with its type).
+fn source_constant(source: &str, name: &str) -> u64 {
+    let line = source
+        .lines()
+        .find(|line| line.contains(&format!("const {name}")))
+        .unwrap_or_else(|| panic!("{name} not found"));
+    line.split('=')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .trim_end_matches(';')
+        .replace('_', "")
+        .parse()
+        .unwrap()
+}
+
+/// A typed message waits on the session's `pre_user` hooks, and the module lets one hook
+/// take up to its per-hook cap. An extension that gave up sooner would refuse text a hook
+/// was still allowed to transform, so its deadline must exceed that cap with room for the
+/// module's own work.
+#[test]
+fn the_extension_waits_longer_for_pre_user_hooks_than_one_hook_may_take() {
+    let cap = source_constant(
+        include_str!("../runner/step_transform.rs"),
+        "ENGINE_HOOK_CAP_MS",
+    );
+    let deadline = source_constant(
+        include_str!("../../../../pi-extension/thalamus/head/input.ts"),
+        "PRE_USER_DEADLINE_MS",
+    );
+    let room = 5_000;
+    assert!(
+        deadline >= cap + room,
+        "Pi's pre-user deadline {deadline} ms leaves no room past the module's {cap} ms hook cap"
+    );
 }

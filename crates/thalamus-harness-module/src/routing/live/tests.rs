@@ -160,7 +160,7 @@ async fn provider_receives_attested_runner_route_without_scope_or_caller() {
     let (live, connections) = live(vec![Ok(fake.clone())]);
     let params =
         json!({"provider":"anthropic","model":"opus","conversation_key":"s","admission_id":"id"});
-    assert_eq!(live.discover().await.as_deref(), Some("router"));
+    assert_eq!(live.discover().await.as_deref(), Ok("router"));
     fake.replies
         .lock()
         .unwrap()
@@ -210,7 +210,7 @@ async fn consumer_and_provider_are_reused_across_choices_and_observations() {
         "route.account_observe",
         "route.account_for",
     ] {
-        assert_eq!(live.discover().await.as_deref(), Some("router"));
+        assert_eq!(live.discover().await.as_deref(), Ok("router"));
         live.call("router", method, json!({})).await.unwrap();
         *fake.module.lock().unwrap() = "changed-catalog".into();
     }
@@ -229,14 +229,14 @@ async fn transport_failure_reconnects_and_rediscovers_without_retrying_the_call(
         .push_back(Reply::Fail(Failure::Transport));
     let second = Fake::new("new-router");
     let (live, connections) = live(vec![Ok(first.clone()), Ok(second.clone())]);
-    assert_eq!(live.discover().await.as_deref(), Some("old-router"));
+    assert_eq!(live.discover().await.as_deref(), Ok("old-router"));
     assert_eq!(
         live.call("old-router", "route.account_for", json!({}))
             .await,
         Err(Value::Null)
     );
     assert_eq!(connections.load(Ordering::SeqCst), 1);
-    assert_eq!(live.discover().await.as_deref(), Some("new-router"));
+    assert_eq!(live.discover().await.as_deref(), Ok("new-router"));
     live.call("new-router", "route.account_for", json!({}))
         .await
         .unwrap();
@@ -259,7 +259,7 @@ async fn application_refusals_keep_the_consumer_and_discovered_provider() {
             .lock()
             .unwrap()
             .push_back(Reply::Fail(refused(code)));
-        assert_eq!(live.discover().await.as_deref(), Some("router"));
+        assert_eq!(live.discover().await.as_deref(), Ok("router"));
         assert_eq!(
             live.call("router", "route.account_for", json!({}))
                 .await
@@ -275,7 +275,7 @@ async fn application_refusals_keep_the_consumer_and_discovered_provider() {
 async fn unknown_module_rediscovers_without_reconnecting_or_clearing_a_newer_provider() {
     let fake = Fake::new("old-router");
     let (live, connections) = live(vec![Ok(fake.clone())]);
-    assert_eq!(live.discover().await.as_deref(), Some("old-router"));
+    assert_eq!(live.discover().await.as_deref(), Ok("old-router"));
     for _ in 0..2 {
         fake.replies
             .lock()
@@ -285,7 +285,7 @@ async fn unknown_module_rediscovers_without_reconnecting_or_clearing_a_newer_pro
             .await
             .unwrap_err();
         *fake.module.lock().unwrap() = "new-router".into();
-        assert_eq!(live.discover().await.as_deref(), Some("new-router"));
+        assert_eq!(live.discover().await.as_deref(), Ok("new-router"));
     }
     assert_eq!(connections.load(Ordering::SeqCst), 1);
     assert_eq!(fake.discoveries.load(Ordering::SeqCst), 2);
@@ -301,7 +301,7 @@ async fn late_failure_on_old_consumer_does_not_evict_its_replacement() {
     ]);
     let new = Fake::new("new-router");
     let (live, connections) = live(vec![Ok(old.clone()), Ok(new.clone())]);
-    assert_eq!(live.discover().await.as_deref(), Some("old-router"));
+    assert_eq!(live.discover().await.as_deref(), Ok("old-router"));
     let caller = live.clone();
     let late = tokio::spawn(async move {
         caller
@@ -312,13 +312,13 @@ async fn late_failure_on_old_consumer_does_not_evict_its_replacement() {
     live.call("old-router", "route.account_for", json!({}))
         .await
         .unwrap_err();
-    assert_eq!(live.discover().await.as_deref(), Some("new-router"));
+    assert_eq!(live.discover().await.as_deref(), Ok("new-router"));
     live.call("new-router", "route.account_for", json!({}))
         .await
         .unwrap();
     release.notify_one();
     late.await.unwrap().unwrap_err();
-    assert_eq!(live.discover().await.as_deref(), Some("new-router"));
+    assert_eq!(live.discover().await.as_deref(), Ok("new-router"));
     live.call("new-router", "route.account_for", json!({}))
         .await
         .unwrap();
@@ -336,17 +336,17 @@ async fn failed_connect_and_discovery_are_retried_only_on_the_next_request() {
         .push_back(Failure::Transport);
     let ready = Fake::new("router");
     let (live, connections) = live(vec![Err(Failure::Transport), Ok(broken), Ok(ready.clone())]);
-    assert_eq!(live.discover().await, None);
+    assert_eq!(live.discover().await, Err(Undiscovered::Unavailable));
     assert_eq!(connections.load(Ordering::SeqCst), 1);
-    assert_eq!(live.discover().await, None);
+    assert_eq!(live.discover().await, Err(Undiscovered::Unavailable));
     assert_eq!(connections.load(Ordering::SeqCst), 2);
-    assert_eq!(live.discover().await.as_deref(), Some("router"));
+    assert_eq!(live.discover().await.as_deref(), Ok("router"));
     assert_eq!(connections.load(Ordering::SeqCst), 3);
     assert_eq!(ready.discoveries.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn missing_or_ambiguous_provider_is_null_without_discarding_the_consumer() {
+async fn a_missing_provider_is_no_router_and_an_ambiguous_one_unavailable_keeping_the_consumer() {
     let fake = Fake::new("router");
     for error in [
         CallError::CapabilityUnprovided {
@@ -363,9 +363,10 @@ async fn missing_or_ambiguous_provider_is_null_without_discarding_the_consumer()
             .push_back(failure(error));
     }
     let (live, connections) = live(vec![Ok(fake.clone())]);
-    assert_eq!(live.discover().await, None);
-    assert_eq!(live.discover().await, None);
-    assert_eq!(live.discover().await.as_deref(), Some("router"));
+    // Only a daemon saying no module provides routing means there is no router.
+    assert_eq!(live.discover().await, Err(Undiscovered::NoRouter));
+    assert_eq!(live.discover().await, Err(Undiscovered::Unavailable));
+    assert_eq!(live.discover().await.as_deref(), Ok("router"));
     assert_eq!(connections.load(Ordering::SeqCst), 1);
     assert_eq!(fake.discoveries.load(Ordering::SeqCst), 3);
 }

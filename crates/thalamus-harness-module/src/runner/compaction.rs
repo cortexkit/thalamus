@@ -87,6 +87,14 @@ fn unavailable(message: impl Into<String>) -> Refusal {
 impl Runner {
     /// The session's provider, preset, model and the model's limits, or `None` when its
     /// plan names no compaction provider.
+    ///
+    /// The model is the one the session's run runs on: a send may name its run's model,
+    /// and the host switches to it for that run, so the model the host reported at launch
+    /// would size the run's steps by another model's window, and the step after a switch
+    /// would not ask the provider for a fresh view as a model change needs (the
+    /// `model_change` ride compares this model with the previous request's). The run
+    /// stepping is the oldest one not yet ended: the active run, else the one whose prompt
+    /// is going out. With no such run, or one that recorded no model, the host's model.
     pub(super) async fn compaction_facts(
         &self,
         session: &SessionRecord,
@@ -94,9 +102,28 @@ impl Runner {
         let Some(item) = &session.compaction else {
             return Ok(None);
         };
-        let model = session
-            .host_model
-            .clone()
+        let reference =
+            cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+                runner: crate::runner_module(&session.harness),
+                harness: &session.harness,
+                session: &session.session,
+            });
+        let running = self
+            .store
+            .read(&reference, |tx| {
+                Ok(tx
+                    .live_runs::<super::RunRecord>()?
+                    .into_iter()
+                    .next()
+                    .and_then(|run| run.model))
+            })
+            .map_err(|error| unavailable(format!("the session's runs are unreadable: {error}")))?;
+        let model = running
+            .map(|run| crate::management::OpenModel {
+                provider: run.provider,
+                id: run.model,
+            })
+            .or_else(|| session.host_model.clone())
             .or_else(|| session.launch.model.clone())
             .ok_or_else(|| unavailable("the session has no model"))?;
         let handle = session
@@ -772,7 +799,9 @@ impl Runner {
         // host or the transcript, so such a failure delays the notice but never loses it.
         // No notice goes to a provider that doesn't manage the session yet, so its
         // transcript isn't read for one: Setup, at the session's next step, names the
-        // newest entry, and the next write after it sends the notice.
+        // newest entry, and the next write after it sends the notice. A write that comes
+        // while that Setup is answered is past what Setup named; the step sends its
+        // notice once Setup is answered ([`Self::compaction_step`]).
         if !self
             .compaction()
             .expect("checked by implements_compaction_for")
@@ -1054,6 +1083,12 @@ impl Runner {
             return Err(refuse(self, refusal));
         }
         drop(installing);
+        let compaction = self
+            .compaction()
+            .expect("checked by implements_compaction_for");
+        // A write from here on is one Setup can't name: the step reads the transcript
+        // just after this.
+        compaction.sessions.step_begins(session_ref);
         // The entries' part sizes, kept with them, let the estimate count only the parts of
         // messages mapped since the last request.
         let (mut entries, window, sizes) =
@@ -1061,9 +1096,6 @@ impl Runner {
                 Ok(read) => read,
                 Err(refusal) => return Err(refuse(self, refusal)),
             };
-        let compaction = self
-            .compaction()
-            .expect("checked by implements_compaction_for");
         let now = self.now();
         let last = compaction
             .last_requests
@@ -1115,6 +1147,16 @@ impl Runner {
                 .sessions
                 .before_step(session_ref, &facts, route.as_ref(), &before, &entries, None)
                 .await;
+        }
+        // A write that came while Setup was answered found no Setup answered yet, so its
+        // notice went nowhere, and Setup named only the entries this step read before it.
+        // Nothing else sends what that write left owed before the session's next write,
+        // which may be long in coming when this request fails or waits. The notice reads
+        // the transcript afresh, so it carries the write.
+        if compaction.sessions.take_set_up(session_ref) {
+            if let Some(runner) = self.self_ref.upgrade() {
+                runner.compaction_wrote(session_ref);
+            }
         }
         let step = step.map_err(|error| refuse(self, unavailable(error)))?;
         let recording = span("record");
@@ -1571,6 +1613,206 @@ mod reuse_tests;
 mod rig;
 #[cfg(test)]
 mod undo_tests;
+
+/// A Setup a step's request asked for sends, once answered `ready`, the notice it leaves
+/// owed, with no further write needed.
+#[cfg(test)]
+mod setup_notice_tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use serde_json::{json, Value};
+
+    use super::rig::{mid, Shape, WindowHost};
+    use crate::compaction::client::{Client, Error as ClientError, ModuleRoutes, Transport};
+    use crate::neutral::provider::{CallError, Route};
+    use crate::neutral::route::SessionRoutes;
+    use crate::runner::tests::{fixture, owner};
+    use crate::runner::{Compacting, Runner};
+
+    /// A compaction provider whose Setup answers `ready` only once let go, and which
+    /// keeps every notice it receives.
+    #[derive(Default)]
+    struct Provider {
+        setups: AtomicUsize,
+        release: tokio::sync::Notify,
+        notices: Mutex<Vec<Value>>,
+    }
+
+    struct SessionRoute(Arc<Provider>);
+    #[async_trait::async_trait]
+    impl Route for SessionRoute {
+        async fn call(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, CallError> {
+            let call: Value = serde_json::from_slice(&body).unwrap();
+            let answer = match call["method"].as_str() {
+                Some("compaction.setup") => {
+                    self.0.setups.fetch_add(1, Ordering::SeqCst);
+                    self.0.release.notified().await;
+                    json!({"answer": "ready"})
+                }
+                Some("compaction.notice") => {
+                    self.0.notices.lock().unwrap().push(call["params"].clone());
+                    json!({"answer": "received"})
+                }
+                Some("compaction.ride") => json!({"answer": "nothing"}),
+                _ => return Err(CallError::Failed("not scripted".into())),
+            };
+            Ok(answer.to_string().into_bytes())
+        }
+    }
+
+    struct ModuleRoute;
+    #[async_trait::async_trait]
+    impl Transport for ModuleRoute {
+        async fn request(&self, _: Vec<u8>, _: Duration) -> Result<Vec<u8>, ClientError> {
+            Err(ClientError::Unavailable)
+        }
+    }
+
+    struct Routes(Arc<Provider>);
+    impl ModuleRoutes for Routes {
+        fn client(&self, _: &str, _: Option<&crate::management::SessionScope>) -> Client {
+            Client::new(Arc::new(ModuleRoute))
+        }
+    }
+    impl SessionRoutes for Routes {
+        fn compaction(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: crate::management::SessionScope,
+        ) -> Box<dyn Route> {
+            Box::new(SessionRoute(self.0.clone()))
+        }
+        fn hooks(
+            &self,
+            provider: &str,
+            harness: &str,
+            session: &str,
+            scope: crate::management::SessionScope,
+        ) -> Box<dyn Route> {
+            self.compaction(provider, harness, session, scope)
+        }
+    }
+
+    /// Waits up to five seconds for `done`.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// A write that comes while a step's Setup is being answered finds the provider not
+    /// managing the session yet, so its notice sends nothing. Once Setup is answered
+    /// `ready`, the notice it left owed goes without waiting for another write, and it
+    /// carries that write.
+    #[tokio::test]
+    async fn a_write_during_a_steps_setup_is_noticed_once_setup_is_ready() {
+        let shape = Shape::Opencode2;
+        let f = fixture();
+        let owner = owner();
+        f.call(
+            &owner,
+            "session.send",
+            json!({"prompt": "hello there", "send_id": "first",
+                "model": {"provider": "anthropic", "model": "claude-opus-5"}}),
+        )
+        .await
+        .unwrap();
+        let mut session = f
+            .runner
+            .session(&owner.session_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        let mut binding = owner;
+        binding.identity.harness = shape.harness().into();
+        let key = binding.session_ref().unwrap();
+        session.harness = shape.harness().into();
+        session.key = "window-host".into();
+        session.lineage_generation = 1;
+        session.lineage = crate::runner::lineage::lineage_id(&key, 1);
+        session.launch.session_ref = key.clone();
+        session.compaction = Some(crate::neutral::session::Item {
+            provider: "magic-context".into(),
+            preset: "head".into(),
+            params: Default::default(),
+            composition: Default::default(),
+        });
+        f.runner
+            .store
+            .write(&key, |tx| tx.put_session(&session, 1_000_000))
+            .unwrap();
+        let host = Arc::new(WindowHost::default());
+        *host.rows.lock().unwrap() = shape.turns(0, 1, 1, 1_000);
+        let tick = f.clock.clone();
+        let runner = Runner::with_hosts_and_clock(
+            f.store.clone(),
+            crate::high_water::test_handle(&f.store),
+            f.ledger.clone(),
+            BTreeMap::from([(
+                shape.harness().to_owned(),
+                host.clone() as Arc<dyn crate::runner::host::Host>,
+            )]),
+            None,
+            Arc::new(move || tick.load(Ordering::SeqCst)),
+        )
+        .unwrap();
+        let provider = Arc::new(Provider::default());
+        let routes = Arc::new(Routes(provider.clone()));
+        runner.set_compaction(Arc::new(Compacting {
+            sessions: crate::neutral::session::Compaction::new(
+                crate::neutral::store::CompactionStore::open(f.store.clone()).unwrap(),
+            ),
+            routes: routes.clone(),
+            modules: routes,
+            last_requests: Default::default(),
+            notices: Default::default(),
+            moved_views: None,
+        }));
+
+        let step = tokio::spawn({
+            let (runner, key) = (runner.clone(), key.clone());
+            async move {
+                runner
+                    .compaction_step(&key, "surface", Some(("system", "[]")), Some(10_000))
+                    .await
+                    .map(|plan| plan.is_some())
+            }
+        });
+        until("the step's Setup", || {
+            provider.setups.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        // The host stores a new message and the runner hears of it while Setup is out.
+        let newest = {
+            let mut rows = host.rows.lock().unwrap();
+            let n = rows.len();
+            rows.extend(shape.prompt(n, 3_000));
+            mid(n)
+        };
+        runner.compaction_wrote(&key);
+        let compaction = runner.compaction().unwrap();
+        until("the write's notice run to end", || {
+            !compaction.notices.0.lock().unwrap().contains_key(&key)
+        })
+        .await;
+        assert!(provider.notices.lock().unwrap().is_empty());
+
+        provider.release.notify_one();
+        assert!(step.await.unwrap().unwrap());
+        until("a notice", || !provider.notices.lock().unwrap().is_empty()).await;
+        let notices = provider.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), 1, "{notices:#?}");
+        assert_eq!(notices[0]["newest"]["mid"], newest, "{notices:#?}");
+    }
+}
 
 /// The part numbers a request shows, by message id and part id.
 struct ShownParts(BTreeMap<(String, String), u64>);

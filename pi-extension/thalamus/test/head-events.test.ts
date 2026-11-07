@@ -231,6 +231,57 @@ test("a_reply_pi_never_stores_ends_with_a_reset_and_reports_nothing", async () =
   r.events.close();
 });
 
+// A message whose stored entry is never found (such as an extension's message Pi stores
+// in a form the stream can't name) costs its own lifecycle only: the controls queued
+// behind it go out once the run settles, and the next run streams as usual.
+test("a_message_never_named_holds_back_only_its_own_controls", async () => {
+  const r = rig(), lost = fake<AgentMessage>({ role: "custom", content: "never named" }), reply = assistant();
+  const controls = () => r.frames().filter((item) => item.kind === "control").map(({ event }) => `${event.type} ${event.mid}`);
+  r.events.agentStart();
+  r.events.messageStart({ message: lost });
+  r.events.messageEnd({ message: lost });
+  r.ids.set(reply, "reply");
+  r.events.messageStart({ message: reply });
+  r.events.messageEnd({ message: reply });
+  r.events.agentSettled({ aborted: false });
+  await r.drain();
+  assert.deepEqual(controls(), ["message_started reply", "message_finished reply"]);
+  const next = assistant();
+  r.events.agentStart();
+  r.ids.set(next, "next");
+  r.events.messageStart({ message: next });
+  r.events.messageEnd({ message: next });
+  r.events.agentSettled({ aborted: false });
+  await r.drain();
+  assert.deepEqual(controls().slice(2), ["message_started next", "message_finished next"]);
+  r.events.close();
+});
+
+// A replay after such a run (a new connection attaches the stream) holds nothing back
+// either, and the next run starts.
+test("a_replay_after_a_message_never_named_leaves_the_next_run_streaming", async () => {
+  const r = rig(), lost = fake<AgentMessage>({ role: "custom", content: "never named" }), reply = assistant();
+  r.events.agentStart();
+  r.events.messageStart({ message: lost });
+  r.events.messageEnd({ message: lost });
+  r.ids.set(reply, "reply");
+  r.events.messageStart({ message: reply });
+  r.events.messageEnd({ message: reply });
+  r.events.agentSettled({ aborted: false });
+  r.events.attach();
+  await r.drain();
+  const next = assistant();
+  r.events.agentStart();
+  r.ids.set(next, "next");
+  r.events.messageStart({ message: next });
+  r.events.messageEnd({ message: next });
+  await r.drain();
+  const controls = r.frames().filter((item) => item.kind === "control").map(({ event }) => `${event.type} ${event.mid}`);
+  assert.deepEqual(controls.slice(-2), ["message_started next", "message_finished next"]);
+  assert.equal(controls.some((control) => control.endsWith("undefined")), false, "a control without a stored id went out");
+  r.events.close();
+});
+
 test("runs_are_not_reported_because_the_runner_owns_them", async () => {
   for (const aborted of [false, true]) {
     const r = rig(), message = assistant();

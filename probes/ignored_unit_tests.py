@@ -96,9 +96,17 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_whose_attach_is_refused_is_stopped",
-    # The same Pi, Node and python3: a held plan tool call's late result is taken up by a
-    # module restarted in-process, and the provider runs the call once.
+    # The same setup: a tool call held by its provider when the module stops is answered
+    # from its durable record after the module comes back, and reaches the provider once.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_held_tool_call_survives_a_module_restart",
+    # The same setup: a steer Pi kept queued through an abort the module didn't make is
+    # cleared once Pi settles and the next send completes; the live stream carries on
+    # after a template send; after a restart a run with no thinking variant runs at Pi's
+    # default level; a variant the model can't run is refused before the model is called.
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_clears_a_steer_an_abort_left_in_pis_queue",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_streams_live_after_a_template_send",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_refuses_a_variant_its_model_cant_run",
     # THALAMUS_OPENCODE2_BIN (2.2.3) and python3 (loopback model): the module starts the
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.
@@ -122,16 +130,20 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_holds_tools",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_model_change_applies_a_waiting_plan_change",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_the_pages_apps_read",
+    # A tool call held by its provider when the module stops is answered from its durable
+    # record after the module comes back, and reaches the provider exactly once.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_survives_a_module_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_run_endings",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_writes_a_marker_at_a_cut_and_requests_keep_their_messages",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_photo_below_a_marker_survives_a_server_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_pages_larger_than_one_reply",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_completes_with_its_late_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_outlives_five_minutes",
-    # The same server: a held plan tool call's late result is taken up by a module
-    # restarted in-process, and the provider runs the call once.
-    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_survives_a_module_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_on_an_idle_session_cost_a_few_messages",
+    # A model request whose newest message the runner already stores asks the server
+    # nothing before its step is answered; one whose newest message isn't stored yet
+    # brings the session's messages in first.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_step_with_nothing_new_asks_the_server_nothing",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_replay_reads_tool_calls_by_page",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_step_ends_its_run_without_a_model_call",
     # A turn OpenCode itself fails after a model step, with a send queued behind it, ends

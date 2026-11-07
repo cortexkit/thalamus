@@ -60,6 +60,12 @@ pub const MAX_STEPS_REACHED: &str = "max_steps_reached";
 pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
 /// The reason a tool call in a run's last allowed step is not run.
 pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";
+
+/// Per OpenCode session, for tests: how many passes model requests' steps started.
+#[cfg(test)]
+pub(crate) static STEP_PASSES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
 /// The error our plugin's gate gives a call to a tool the plan doesn't offer, so the tool
 /// never runs (`gate` in opencode2-plugin/thalamus/index.ts).
 pub const TOOL_NOT_SELECTED: &str = "tool_not_selected";
@@ -75,6 +81,25 @@ fn runs_first_request(
     match active {
         Some(run) => stepped.insert(reference.to_owned(), run.clone()).as_ref() != Some(&run),
         None => true,
+    }
+}
+
+/// How the driver words a pass the runner refused because other work held the session's
+/// lock or the store's writer past its wait (`Failure::Busy` in `driver::schedule`). The
+/// failure reaches the endpoint only as that text.
+const BUSY_PASS: &str = "the runner was busy with other work: ";
+
+/// The code a failed bring-in of a session's new messages answers the plugin with. A busy
+/// pass is `session_busy` or `store_busy`: nothing is wrong, and the plugin asks again
+/// while its step's wait lasts. Any other failure is the module's own, never the
+/// session's not being hosted.
+fn bring_in_failure(error: &crate::Error) -> &'static str {
+    use crate::bridge::shim_v4::{SESSION_BUSY, STORE_BUSY};
+    match error.to_string().strip_prefix(BUSY_PASS) {
+        Some(STORE_BUSY) => STORE_BUSY,
+        // The session's lock, or another pass rewriting its history meanwhile.
+        Some(_) => SESSION_BUSY,
+        None => "shim_unavailable",
     }
 }
 
@@ -247,12 +272,15 @@ impl Endpoint {
                 // OpenCode stores a turn's prompt before it asks for the model request, so
                 // the session's new messages are brought in first: the runner then knows
                 // the request's run, and reads made while the request is in flight serve
-                // the prompt it carries.
+                // the prompt it carries. When the runner already stores the newest message
+                // the request carries, there is nothing to bring in and the server is not
+                // asked. `fresh` is whether this request's pass found anything new.
+                let mut fresh = false;
                 if step {
-                    self.host
-                        .bring_in(session)
-                        .await
-                        .map_err(|_| "shim_unavailable")?;
+                    let newest = value["newest"].as_str().filter(|mid| !mid.is_empty());
+                    if self.bring_in_needed(session, newest) {
+                        fresh = self.bring_in(session).await?;
+                    }
                     phases.mark("bring_in");
                 }
                 // A plan change applies only at a run boundary: a model request is offered
@@ -354,8 +382,9 @@ impl Endpoint {
                         .record_request_first(reference, rendered)
                         .await
                         .map_err(|_| "shim_unavailable")?;
-                    if let Some(refused) =
-                        self.step_limits(reference, session, &mut surface).await?
+                    if let Some(refused) = self
+                        .step_limits(reference, session, &mut surface, fresh)
+                        .await?
                     {
                         return Ok(json!({"managed": true, "refused": refused}));
                     }
@@ -512,17 +541,51 @@ impl Endpoint {
         }
     }
 
+    /// Whether a model request of session `native` whose newest stored message is `newest`
+    /// needs the session's new messages brought in before it is answered: it does unless
+    /// the runner already stores that message. This reads the runner's store alone, so it
+    /// doesn't know of a stored message OpenCode rewrote in place since the last pass,
+    /// which only the driver tracks and a pass reads again.
+    fn bring_in_needed(&self, native: &str, newest: Option<&str>) -> bool {
+        let (Some(mid), Some((_, reference))) = (newest, self.host.hosted(native)) else {
+            return true;
+        };
+        !self.runner.message_stored(&reference, mid).unwrap_or(false)
+    }
+
+    /// Bring session `native`'s new messages in, answering whether the pass found
+    /// anything new. The host's pass doesn't report that, so a pass that ran counts as
+    /// having found something, and the request's limits bring the session in again.
+    async fn bring_in(&self, native: &str) -> Result<bool, &'static str> {
+        #[cfg(test)]
+        {
+            *STEP_PASSES
+                .lock()
+                .unwrap()
+                .entry(native.to_owned())
+                .or_default() += 1;
+        }
+        self.host
+            .bring_in(native)
+            .await
+            .map_err(|error| bring_in_failure(&error))?;
+        Ok(true)
+    }
+
     /// Put the run limits the session froze on a model request's surface, and answer a
     /// refusal code when the request is past its run's step limit, or continues a run
     /// that already ended. Steps are counted from the run's stored answers, so the
-    /// session's finished messages are brought in first. A request in the run's last
-    /// allowed step, or any request of a run with an output limit, is remembered: the
-    /// first so its tool calls are not run, both so a continuation is refused.
+    /// session's finished messages are brought in again first, unless the request's own
+    /// pass found nothing new (`fresh` false, also when it needed none): the stored
+    /// answers are then already current. A request in the run's last allowed step, or any
+    /// request of a run with an output limit, is remembered: the first so its tool calls
+    /// are not run, both so a continuation is refused.
     async fn step_limits(
         &self,
         reference: &str,
         session: &str,
         surface: &mut Value,
+        fresh: bool,
     ) -> Result<Option<&'static str>, &'static str> {
         let mut limits = self
             .runner
@@ -532,11 +595,8 @@ impl Endpoint {
             return Ok(None);
         }
         // The step count and the output cut are both read from the run's stored answers.
-        if limits["max_steps"].is_u64() || limits["max_output_tokens"].is_u64() {
-            self.host
-                .bring_in(session)
-                .await
-                .map_err(|_| "shim_unavailable")?;
+        if fresh && (limits["max_steps"].is_u64() || limits["max_output_tokens"].is_u64()) {
+            self.bring_in(session).await?;
             limits = self
                 .runner
                 .step_limits(reference)
@@ -664,7 +724,73 @@ pub async fn listen(endpoint: Arc<Endpoint>) -> Result<Listener, crate::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::runs_first_request;
+    use super::{bring_in_failure, runs_first_request, BUSY_PASS};
+
+    /// The value of constant `name` as `source` declares it, from the line declaring it.
+    fn declared_ms(source: &str, name: &str) -> u64 {
+        let line = source
+            .lines()
+            .find(|line| line.contains(&format!("const {name}")))
+            .unwrap_or_else(|| panic!("{name} not found"));
+        line.split('=')
+            .nth(1)
+            .unwrap()
+            .trim()
+            .trim_end_matches(';')
+            .replace('_', "")
+            .parse()
+            .unwrap()
+    }
+
+    /// Typed text goes in only as the session's pre-user hooks answered it, so the plugin
+    /// gives the module at least one hook's whole allowed budget, with room for the
+    /// module's own work, before a passed deadline refuses the text; and no more than the
+    /// module accepts. Both sides ship as source, so this is where they meet.
+    #[test]
+    fn the_plugin_waits_out_a_pre_user_hooks_whole_budget() {
+        let deadline = declared_ms(
+            include_str!("../../../../opencode2-plugin/thalamus/index.ts"),
+            "PRE_USER_DEADLINE_MS",
+        );
+        let cap = declared_ms(
+            include_str!("../runner/step_transform.rs"),
+            "ENGINE_HOOK_CAP_MS",
+        );
+        let room = 1_000;
+        assert!(
+            deadline >= cap + room,
+            "the plugin's pre-user deadline {deadline} ms leaves no room past a hook's {cap} ms"
+        );
+        // The pre-user route refuses a deadline above 10 s (`bridge::shim_v4`).
+        assert!(
+            deadline <= 10_000,
+            "the module refuses a {deadline} ms deadline"
+        );
+    }
+
+    /// A pass the runner refused as busy reaches the endpoint only as the driver's text
+    /// for it, and answers the plugin a busy code, which it asks again on, never the
+    /// generic failure. Any other failure is the module's own.
+    #[test]
+    fn a_busy_bring_in_answers_a_busy_code() {
+        use crate::bridge::shim_v4::{SESSION_BUSY, STORE_BUSY};
+        // The driver's own wording, read from its source, so a change there shows here.
+        assert!(
+            include_str!("driver/schedule.rs").contains(&format!("\"{BUSY_PASS}{{detail}}\"")),
+            "the driver no longer words a busy pass as the endpoint expects"
+        );
+        let failed = |text: String| bring_in_failure(&crate::Error::from(text));
+        assert_eq!(failed(format!("{BUSY_PASS}{SESSION_BUSY}")), SESSION_BUSY);
+        assert_eq!(failed(format!("{BUSY_PASS}{STORE_BUSY}")), STORE_BUSY);
+        assert_eq!(
+            failed(format!("{BUSY_PASS}undo_line_changed")),
+            SESSION_BUSY
+        );
+        assert_eq!(
+            failed("reading the server failed: connection refused".into()),
+            "shim_unavailable"
+        );
+    }
 
     /// A pending plan change is offered only on a run's first model request: later
     /// requests of the same run are not first, and a new run's first request is.

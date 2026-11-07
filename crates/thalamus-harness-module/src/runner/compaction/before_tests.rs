@@ -862,3 +862,179 @@ async fn reads_before_the_window_on_a_6000_message_session() {
         }
     }
 }
+
+/// A host whose models differ in size: `small` has a small window, every other model a
+/// large one. It serves only model limits.
+struct SizedHost;
+
+#[async_trait::async_trait]
+impl crate::runner::host::Host for SizedHost {
+    async fn model_limits(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+        model: &crate::management::OpenModel,
+    ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
+        Ok(Some(if model.id == "small" {
+            (8_000, Some(1_000))
+        } else {
+            (1_000_000, Some(32_000))
+        }))
+    }
+    async fn launch(
+        &self,
+        _key: &str,
+        _launch: &crate::runner::host::Launch,
+        _stamp: Option<&subc_protocol::scope::ScopeStamp>,
+    ) -> Result<crate::runner::host::Launched, Value> {
+        unimplemented!("a sized host launches nothing")
+    }
+    async fn deliver(
+        &self,
+        _key: &str,
+        _request: thalamus_harness::ledger::DeliveryRequest,
+    ) -> Result<thalamus_harness::ledger::Receipt, thalamus_harness::contract::DeliverError> {
+        unimplemented!("a sized host takes no prompt")
+    }
+    async fn prepare_ids(
+        &self,
+        _key: &str,
+        _request: thalamus_harness::ledger::DeliveryRequest,
+    ) -> Result<thalamus_harness::ledger::Receipt, thalamus_harness::contract::DeliverError> {
+        unimplemented!("a sized host takes no prompt")
+    }
+    async fn interrupt(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+    ) -> Result<(), thalamus_harness::contract::InterruptError> {
+        unimplemented!("a sized host runs nothing")
+    }
+    async fn message(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+        _mid: &str,
+    ) -> Result<Option<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+    {
+        unimplemented!("a sized host holds no messages")
+    }
+    async fn newest(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+    ) -> Result<Vec<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
+    {
+        unimplemented!("a sized host holds no messages")
+    }
+    async fn state(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+    ) -> Result<
+        (
+            crate::runner::host::HostState,
+            Option<thalamus_harness::read_surface::Usage>,
+        ),
+        thalamus_harness::read_surface::ReadError,
+    > {
+        Ok((crate::runner::host::HostState::Idle, None))
+    }
+    async fn delete(&self, _key: &str, _session: &thalamus_harness::contract::SessionId) -> bool {
+        unimplemented!("a sized host deletes nothing")
+    }
+    async fn stop(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+    ) -> Result<(), crate::Error> {
+        unimplemented!("a sized host stops nothing")
+    }
+}
+
+/// A send may name its run's model, and the host runs that model for the run (OpenCode 2
+/// switches its session's model). The run's steps are sized by that model's limits, not
+/// by the model the host reported at launch, which sizes them only while no run is live.
+#[tokio::test]
+async fn a_runs_steps_are_sized_by_the_model_it_runs_on() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    let f = super::super::tests::fixture();
+    let owner = super::super::tests::owner();
+    f.call(
+        &owner,
+        "session.send",
+        serde_json::json!({"prompt": "hello there", "send_id": "first",
+            "model": {"provider": "anthropic", "model": "claude-opus-5"}}),
+    )
+    .await
+    .unwrap();
+    // The stand-in's OpenCode 2 session, with a compaction provider, on the sized host.
+    let key = owner.session_ref().unwrap();
+    let mut session = f.runner.session(&key).unwrap().unwrap();
+    session.key = "sized-host".into();
+    session.host_model = Some(crate::management::OpenModel {
+        provider: "anthropic".into(),
+        id: "claude-opus-5".into(),
+    });
+    session.compaction = Some(crate::neutral::session::Item {
+        provider: "magic-context".into(),
+        preset: "head".into(),
+        params: Default::default(),
+        composition: Default::default(),
+    });
+    f.runner
+        .store
+        .write(&key, |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
+    let tick = f.clock.clone();
+    let runner = super::super::Runner::with_hosts_and_clock(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        f.ledger.clone(),
+        std::collections::BTreeMap::from([(
+            crate::opencode2::HARNESS.to_owned(),
+            Arc::new(SizedHost) as Arc<dyn crate::runner::host::Host>,
+        )]),
+        None,
+        Arc::new(move || tick.load(Ordering::SeqCst)),
+    )
+    .unwrap();
+    let sized = || async {
+        let session = runner.session(&key).unwrap().unwrap();
+        let facts = runner.compaction_facts(&session).await.unwrap().unwrap();
+        (
+            serde_json::to_value(&facts.model).unwrap().to_string(),
+            facts.context_window,
+        )
+    };
+    let (model, window) = sized().await;
+    assert!(model.contains("claude-opus-5"), "{model}");
+    assert_eq!(window, 1_000_000, "no run is live: the host's model");
+
+    // A run on the small model, as a send naming it starts one.
+    let mut run: super::super::RunRecord = f
+        .runner
+        .store
+        .read(&owner.session_ref().unwrap(), |tx| {
+            Ok(tx
+                .live_runs::<super::super::RunRecord>()?
+                .into_iter()
+                .next())
+        })
+        .unwrap()
+        .expect("the first send started a run");
+    run.lineage = session.lineage.clone();
+    run.model = Some(thalamus_harness::ledger::RunModel {
+        provider: "anthropic".into(),
+        model: "small".into(),
+        variant: None,
+    });
+    runner
+        .store
+        .write(&key, |tx| tx.put_run(&run.run_id, &run))
+        .unwrap();
+    let (model, window) = sized().await;
+    assert!(model.contains("small"), "{model}");
+    assert_eq!(window, 8_000, "the run's own model");
+}

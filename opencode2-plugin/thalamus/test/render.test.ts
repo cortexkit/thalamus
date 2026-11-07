@@ -188,6 +188,63 @@ test("a ride's text follows its call's result, and only that call's", () => {
   assert.deepEqual(withRides(messages, rows, []), messages);
 });
 
+// A model may use a call id again in a later step: OpenCode 2 stores both steps' tool
+// items under the same id, each in its own assistant row.
+const reusedRows = fake<StoredRow[]>([
+  { id: "u1", type: "user", text: "go" },
+  { id: "a1", type: "assistant", content: [{ type: "tool", id: "call_1", name: "read", state: { status: "completed", input: {}, content: [] } }] },
+  { id: "u2", type: "user", text: "again" },
+  { id: "a2", type: "assistant", content: [{ type: "tool", id: "call_1", name: "read", state: { status: "completed", input: {}, content: [] } }] },
+]);
+const reusedMessages = fake<Message[]>([
+  { id: "u1", role: "user", content: [{ type: "text", text: "go" }] },
+  { id: "a1", role: "assistant", content: [{ type: "tool-call", id: "call_1", name: "read", input: {} }] },
+  { role: "tool", content: [{ type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "first" } }] },
+  { id: "u2", role: "user", content: [{ type: "text", text: "again" }] },
+  { id: "a2", role: "assistant", content: [{ type: "tool-call", id: "call_1", name: "read", input: {} }] },
+  { role: "tool", content: [{ type: "tool-result", id: "call_1", name: "read", result: { type: "text", value: "second" } }] },
+]);
+
+test("a call id used again in a later step traces each result to its own step", () => {
+  assert.deepEqual(trace(reusedMessages, reusedRows).map(({ owner, ids }) => [owner, ids]), [
+    ["u1", ["text"]],
+    ["a1", ["0"]],
+    ["a1", ["0"]],
+    ["u2", ["text"]],
+    ["a2", ["0"]],
+    ["a2", ["0"]],
+  ]);
+  // A plan numbering both steps' tool parts numbers each result with its own step's tag,
+  // and keeps each result after its own call.
+  const plan: HostPlan = {
+    items: ["u1", "a1", "u2", "a2"].map((mid, index) => ({ item: "entry" as const, mid, parts: [
+      mid.startsWith("u") ? { id: "text", prefix: false } : { id: "0", prefix: true, tag: index + 1 },
+    ] })),
+    drop: {},
+    through: "a2",
+    last_tag: 4,
+  };
+  const out = renderWithPlan(reusedMessages, reusedRows, plan, clean);
+  assert.deepEqual(out.map((message) => message.id ?? message.role), ["u1", "a1", "tool", "u2", "a2", "tool"]);
+  assert.deepEqual(partOf(out[2], 0).result, { type: "text", value: "\u00a72\u00a7 first" });
+  assert.deepEqual(partOf(out[5], 0).result, { type: "text", value: "\u00a74\u00a7 second" });
+});
+
+test("a call id used again in a later step takes each step's own rides", () => {
+  const ride = (text: string): Ride => ({ index: 0, sender: "notifier", text, text_bytes: text.length });
+  const items: PlanItem[] = [
+    { item: "entry", ordinal: 2, mid: "a1", parts: [{ id: "0", prefix: false, rides: [ride("early")] }] },
+    { item: "entry", ordinal: 4, mid: "a2", parts: [{ id: "0", prefix: false, rides: [ride("late")] }] },
+  ];
+  const out = withRides(reusedMessages, reusedRows, items);
+  assert.deepEqual(partOf(out[2], 0).result, { type: "text", value: "first\n\nearly" });
+  assert.deepEqual(partOf(out[5], 0).result, { type: "text", value: "second\n\nlate" });
+  // Only the earlier step carries a ride: the later step's result stays as it was.
+  const early = withRides(reusedMessages, reusedRows, items.slice(0, 1));
+  assert.deepEqual(partOf(early[2], 0).result, { type: "text", value: "first\n\nearly" });
+  assert.equal(early[5], reusedMessages[5]);
+});
+
 test("a planned request carries exactly the rides its plan lists, and a view may name delivered", () => {
   const ride: Ride = { index: 0, sender: "notifier", send_id: "s", forms: ["tool_result"], text: "reminder", text_bytes: 8 };
   const plan = (part: Partial<PlanPart>): HostPlan => ({ items: [{ item: "entry", mid: "a1", parts: [{ id: "0", prefix: false }, { id: "2", prefix: false }, { id: "3", prefix: false, ...part }] }],
