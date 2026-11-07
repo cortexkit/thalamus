@@ -4,6 +4,7 @@ use crate::runner::test_fakes as fakes;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod export;
+mod moved;
 
 struct Source {
     calls: AtomicUsize,
@@ -105,7 +106,13 @@ pub(crate) fn fixture() -> Fixture {
 fn fixture_with(
     serve: impl FnOnce(fakes::ProviderHandle) -> Arc<dyn crate::native_tools::Provider>,
 ) -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
+    fixture_in(tempfile::tempdir().unwrap(), serve)
+}
+/// [`fixture_with`], on the store `dir` holds as `store.db`, made there if it isn't yet.
+fn fixture_in(
+    dir: tempfile::TempDir,
+    serve: impl FnOnce(fakes::ProviderHandle) -> Arc<dyn crate::native_tools::Provider>,
+) -> Fixture {
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let host = Arc::new(PiHeadHost::new(ledger.clone()).unwrap());
     let pi = crate::pi_hosted::rpc::tests::FakePi::start();
@@ -761,6 +768,16 @@ pub(crate) async fn start_real_pi(f: &Fixture) -> RealPi {
 /// [`start_real_pi`], with `extra` added to Pi's arguments, such as `--fork <file>` to
 /// start from a copy of another session's history.
 async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi {
+    start_real_pi_in(f, extra, None).await
+}
+
+/// [`start_real_pi_with`], with Pi run in `cwd` when one is named, such as the folder a
+/// session file it resumes was started in.
+async fn start_real_pi_in(
+    f: &Fixture,
+    extra: &[std::ffi::OsString],
+    cwd: Option<&Path>,
+) -> RealPi {
     let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
     // The module's warnings, such as a refused Pi request, print with the test output.
     let _ = tracing_subscriber::fmt()
@@ -833,7 +850,7 @@ async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi
             "--model",
             "probe",
         ])
-        .current_dir(root.path().join("work"))
+        .current_dir(cwd.map_or_else(|| root.path().join("work"), Path::to_path_buf))
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap())
         .env("HOME", root.path().join("home"))
