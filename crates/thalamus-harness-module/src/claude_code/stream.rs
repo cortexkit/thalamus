@@ -114,11 +114,11 @@ pub fn ending(result: &Value) -> TurnEnding {
 }
 
 /// The run error of a turn that ended on an API error, read from the structured fields
-/// 2.1.318 puts on its `result` (never from the message text): the HTTP status
+/// Claude Code puts on its `result` (never from the message text): the HTTP status
 /// (`api_error_status`), or for a request that got no answer, the typed kind
-/// (`api_error`). The class is what a reader decides a retry on, as for OpenCode 2's
-/// errors: `transient` may clear by itself, `auth_required` needs a sign-in, and
-/// `permanent` fails the same way until something changes. The provider code is the
+/// (`api_error`). The class tells a reader what a retry means: `transient` may clear by
+/// itself, `auth_required` needs a sign-in, and `permanent` fails the same way until
+/// something changes. The provider code is the
 /// contract's own where it names one, else Claude Code's own name for the failure (the
 /// names its `api_retry` events use); its finer kind, when it gives one, is kept as the
 /// detail code. `None` when the turn didn't end on an API error. The wait the provider
