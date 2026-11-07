@@ -14,12 +14,13 @@
 //!   replaces it at once, and a run takes the value in effect when it starts
 //!   (`RunRecord::cache`), so a refresh reaches the next run and never one in progress.
 //! - **The step answer.** Each model request's answer lists, as `cache`, the request its
-//!   run renders under, with `keep_warm` always stated ([`Runner::answer_cache`]). A run
-//!   that carries none answers `{"keep_warm": "off"}`, the contract's default, so
-//!   warming never becomes a cost nobody asked for, and the provider's normal lifetime
-//!   applies. The answer is `null`, meaning "use the plugin's own settings", only for a
-//!   request to a provider the configuration doesn't list. The plugin hands it to the auth
-//!   plugin through the routing handle's `cache()`.
+//!   run renders under, with `keep_warm` always stated ([`Runner::answer_cache`]). The
+//!   answer is `null`, meaning "use the plugin's own settings", for a run whose plan
+//!   carried no request and for a provider the configuration doesn't list. Core states a
+//!   request on every plan it sends a runner declaring the group, so `null` remains only
+//!   for sessions created before core did, where the plugin's own warming is what they
+//!   had. The plugin hands the answer to the auth plugin through the routing handle's
+//!   `cache()`.
 //! - **The reports.** The auth plugin reports through the handle's `report`:
 //!   `{kind: "cache_touch", at, ttl_ms, source}` when a provider answer (`response`) or a
 //!   keep-warm request (`warm`) touched the cache, with the lifetime the provider applied
@@ -335,9 +336,12 @@ impl Runner {
 
     /// Puts the request a model request to `provider` renders under in its answer, as
     /// `cache`, with `keep_warm` stated even where the request left it out, since the
-    /// contract reads an omitted mode as `off`. A run without a request answers
-    /// `{"keep_warm": "off"}`. A provider the configuration doesn't list answers `null`:
-    /// its auth plugin doesn't read the request, and keeps its own settings.
+    /// contract reads an omitted mode as `off`. A run whose plan carried no cache request
+    /// answers `null`, as does a provider the configuration doesn't list: the auth plugin
+    /// then keeps its own settings. The runner itself still warms nothing for such a run;
+    /// `null` only leaves the plugin's own choice in place, which core relies on for
+    /// sessions it created before it sent cache requests, and for runners and harnesses
+    /// that don't declare the group.
     pub(crate) fn answer_cache(
         &self,
         session_ref: &str,
@@ -345,12 +349,15 @@ impl Runner {
         answer: &mut Value,
     ) -> Result<(), Error> {
         let listed = provider.is_some_and(|provider| self.lists_cache_provider(provider));
-        answer[FIELD] = if listed {
-            let mut cache = self.request_cache(session_ref)?.unwrap_or_default();
-            cache.keep_warm = Some(cache.keep_warm());
-            serde_json::to_value(cache)?
-        } else {
-            Value::Null
+        answer[FIELD] = match listed
+            .then(|| self.request_cache(session_ref))
+            .transpose()?
+        {
+            Some(Some(mut cache)) => {
+                cache.keep_warm = Some(cache.keep_warm());
+                serde_json::to_value(cache)?
+            }
+            _ => Value::Null,
         };
         Ok(())
     }

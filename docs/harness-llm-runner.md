@@ -223,10 +223,11 @@ reports move.
   never a run in progress.
 - **What the plugin reads.** Each model request's answer from the module lists the
   request its run renders under, as `cache`, with `keep_warm` always stated (`off` when
-  the request left it out). A run with no request lists `{"keep_warm": "off"}`, the
-  contract's default: warming never becomes a cost nobody asked for, and the provider's
-  normal lifetime applies. A request to a provider the configuration doesn't list gets
-  `null`, and that provider's plugin keeps its own settings. The bridge plugin hands the
+  the request left it out). A run whose plan carried no request, and a request to a
+  provider the configuration doesn't list, get `null`, and the auth plugin keeps its own
+  settings. Core states a request on every plan it sends a runner declaring the group,
+  so `null` remains for sessions created before it did, which keep the warming they had.
+  The runner itself warms nothing for a run without a request. The bridge plugin hands the
   value to the auth plugin through the routing handle's synchronous `cache()`, which is
   also `null` before the module has answered any request of the session since the server
   started. The handle's `tool_wait()` answers `{since}`, the time the oldest plan tool
