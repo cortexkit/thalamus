@@ -898,19 +898,9 @@ impl Runner {
         let new = session.lineage.clone();
         self.store.write(session_ref, |tx| {
             tx.copy_lineage(&old, &new)?;
+            // Every send, landing intent and run of the old line moves with it, in SQL:
+            // no record is decoded, however many the session gathered over its life.
             tx.retarget_lineage(&old, &new)?;
-            for mut send in tx.sends::<SendRecord>()? {
-                if send.lineage == old {
-                    send.lineage = new.clone();
-                    tx.put_send(&send.send_id.clone(), &send)?;
-                }
-            }
-            for mut run in tx.runs::<RunRecord>()? {
-                if run.lineage == old {
-                    run.lineage = new.clone();
-                    tx.put_run(&run.run_id.clone(), &run)?;
-                }
-            }
             tx.put_session(&*session, now)?;
             Ok(())
         })?;
@@ -1024,5 +1014,49 @@ mod cursor_tests {
             .map(|entry| entry["ordinal"].as_u64().unwrap())
             .collect();
         assert_eq!(ordinals, [3, 4], "{page}");
+    }
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+    use crate::runner::tests::{fixture, owner};
+
+    /// Moving a session to a new history line (as a restored store's sessions are)
+    /// moves every send and run with it in SQL, without decoding the record of each
+    /// send and run the session ever had.
+    #[tokio::test]
+    async fn a_move_to_a_new_line_decodes_no_send_or_run() {
+        let f = fixture();
+        let key = owner().session_ref().unwrap();
+        for id in ["first", "second", "third"] {
+            f.call(
+                &owner(),
+                "session.send",
+                json!({"prompt": id, "send_id": id,
+                    "model": {"provider": "anthropic", "model": "claude-opus-5"}}),
+            )
+            .await
+            .unwrap();
+            f.host.answer(&f.host.only(), &format!("{id} answer"), None);
+            f.observe(&key).await;
+        }
+        let mut session = f.runner.session(&key).unwrap().unwrap();
+        let line = format!("{}-moved", session.lineage);
+        crate::runner::store::records::take_cost();
+        f.runner
+            .move_lineage(&key, &mut session, line.clone())
+            .unwrap();
+        let cost = crate::runner::store::records::take_cost();
+        assert_eq!(cost.decoded, [0, 0, 0], "send, run and call records decoded");
+        let (sends, runs): (Vec<SendRecord>, Vec<RunRecord>) = f
+            .runner
+            .store
+            .snapshot(&key, |tx| Ok((tx.sends()?, tx.runs()?)))
+            .unwrap();
+        assert_eq!(sends.len(), 3);
+        assert!(!runs.is_empty());
+        assert!(sends.iter().all(|send| send.lineage == line), "{sends:?}");
+        assert!(runs.iter().all(|run| run.lineage == line));
     }
 }
