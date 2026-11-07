@@ -28,13 +28,16 @@ import { restoreRow } from "./restore.ts";
 import { installRouting, rememberTurnNotes } from "./routing.ts";
 import { load } from "./vendor/compaction-view/index.mjs";
 import type {
+  ConfirmAnswer,
   ConfirmBody,
   ModuleCall,
   NotHosted,
   PlanTool,
   PreUserAnswer,
+  Refused,
   Route,
   StepRenderedBody,
+  Surface,
   SurfaceBody,
 } from "./wire.ts";
 
@@ -54,6 +57,11 @@ const TOOL_REQUEST_MS = 120_000;
 // keeps this above the module's own bounds.
 export const STEP_MS = 30_000;
 export const PRE_USER_DEADLINE_MS = 3_000;
+// Module failures that mean other work held the session or the store longer than the
+// module waits for it: nothing is wrong, so the plugin asks again while its own wait for
+// the answer lasts, pausing this long first.
+const BUSY = new Set(["session_busy", "store_busy"]);
+const BUSY_PAUSE_MS = 200;
 // Step refusals the module decided and recorded itself.
 const MODULE_REFUSALS = new Set(["compaction_unavailable", "host_relaunch_failed", "max_steps_reached", "output_limit_reached"]);
 // Where the runner marks a message it delivered, in the prompt's metadata.
@@ -64,6 +72,14 @@ const TOOL_OPTIONS = Object.freeze({ codemode: false });
 
 function failure(code: string) {
   return Object.assign(new Error(code), { code });
+}
+
+// The module's failure code from an `{accepted: false, reason}` answer, or null for any
+// other answer. A reason that isn't a plain code is named only as a module failure.
+function moduleFailure(answer: unknown): string | null {
+  const refused = answer as Partial<Refused> | null | undefined;
+  if (refused?.accepted !== false) return null;
+  return typeof refused.reason === "string" && /^[a-z_]{1,64}$/.test(refused.reason) ? refused.reason : "thalamus_module_failed";
 }
 
 // How long a model request's render took, as the plugin reports it to the module: the
@@ -331,7 +347,9 @@ export function createThalamus({
   }
 
   // The session's surface: its plan's system text and tools. A session the module
-  // doesn't host is refused: this server serves none.
+  // doesn't host is refused: this server serves none. A module that failed to answer
+  // refuses with its own failure code instead, never as "not hosted", and one that was
+  // busy is asked again while the request's wait for the answer lasts.
   // With `step`, the surface of a model request: the module runs the session's
   // compaction first and answers the view's render plan, or refuses the request. `model`
   // is the model the request goes to, which tells the module whether the request can carry
@@ -342,7 +360,16 @@ export function createThalamus({
     const body: SurfaceBody = step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID };
     if (step && typeof model?.id === "string" && model.id) body.model = model.id;
     if (step && typeof model?.providerID === "string" && model.providerID) body.provider = model.providerID;
-    const surface = await call("/oc2/surface", body, step ? STEP_MS : ROUTE_MS);
+    const until = now() + (step ? STEP_MS : ROUTE_MS);
+    let answer = await call("/oc2/surface", body, until - now());
+    let failed = moduleFailure(answer);
+    while (failed !== null && BUSY.has(failed) && until - now() > BUSY_PAUSE_MS) {
+      await new Promise((resolve) => setTimeout(resolve, BUSY_PAUSE_MS));
+      answer = await call("/oc2/surface", body, until - now());
+      failed = moduleFailure(answer);
+    }
+    if (failed !== null) throw failure(failed);
+    const surface = answer as Surface | NotHosted | undefined;
     if (surface?.managed !== true) throw failure("thalamus_session_not_hosted");
     if (typeof surface.refused === "string") throw failure(surface.refused);
     const tools = Array.isArray(surface.tools) ? surface.tools.filter((tool) => typeof tool?.name === "string") : [];
@@ -499,7 +526,11 @@ export function createThalamus({
     const body: ConfirmBody = { session_id: sessionID, generation, verified };
     if (reason) body.reason = reason;
     const answer = await call("/oc2/surface/confirm", body);
-    if (answer?.abort) throw failure("host_relaunch_failed");
+    // A module that failed to record the confirmation leaves the change unconfirmed, so
+    // the request isn't sent as if it were in effect.
+    const failed = moduleFailure(answer);
+    if (failed !== null) throw failure(failed);
+    if ((answer as ConfirmAnswer | undefined)?.abort) throw failure("host_relaunch_failed");
   }
 
   // No tool runs for a hosted session unless its plan names it, whatever asked for it.
@@ -510,17 +541,19 @@ export function createThalamus({
 
   // Every prompt registers the session's plan tools first. Text the person typed into an
   // attached terminal then passes the session's pre-user hooks before OpenCode stores it;
-  // the runner's own deliveries passed them when written. When the module can't be asked
-  // (it is restarting, or doesn't answer in time) the hooks haven't run, and the plan may
-  // require one of them, so the text is refused as a hook planned to refuse would refuse
-  // it. The plugin doesn't know which sessions have such hooks, so this holds for every
-  // session the module hosts; admitting the prompt just above needs the module anyway.
+  // the runner's own deliveries passed them when written. The text is stored only as the
+  // hooks answered it. Whenever they didn't answer (the module can't be asked, it failed
+  // while asking them, its own deadline passed first, or it answered in a shape the
+  // plugin can't apply) the plan may require one of them, so the text is refused as a
+  // hook planned to refuse would refuse it. The plugin doesn't know which sessions have
+  // such hooks, so this holds for every session the module hosts; admitting the prompt
+  // just above needs the module anyway.
   async function prompt(ctx: HostContext, event: SessionPrompt) {
     await admit(ctx, event.sessionID);
     if (event?.metadata?.[DELIVERY_KEY]) return;
     const text = event?.prompt?.text;
     if (typeof text !== "string") return;
-    let reply: PreUserAnswer | NotHosted;
+    let reply: PreUserAnswer | NotHosted | Refused | undefined;
     try {
       reply = await call("/oc2/pre_user",
         { session_id: event.sessionID, blocks: [text], deadline_ms: PRE_USER_DEADLINE_MS },
@@ -529,10 +562,16 @@ export function createThalamus({
       onError(error);
       throw failure("pre_user_unavailable");
     }
-    if (reply?.managed === false) return;
-    if (reply?.refused === "pre_user_unavailable") throw failure("pre_user_unavailable");
-    const blocks = reply?.blocks;
-    if (Array.isArray(blocks) && blocks.length === 1 && typeof blocks[0] === "string") event.prompt.text = blocks[0];
+    if (reply && "managed" in reply && reply.managed === false) return;
+    const blocks = reply && "blocks" in reply ? reply.blocks : undefined;
+    if (Array.isArray(blocks) && blocks.length === 1 && typeof blocks[0] === "string") {
+      event.prompt.text = blocks[0];
+      return;
+    }
+    // A module failure names its reason, which the log keeps; the person sees the hooks
+    // were unavailable.
+    if (reply && "accepted" in reply && reply.accepted === false) onError(failure(String(reply.reason)));
+    throw failure("pre_user_unavailable");
   }
 
   return { context, gate, prompt, ensure, compaction };

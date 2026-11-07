@@ -78,6 +78,25 @@ fn runs_first_request(
     }
 }
 
+/// How the driver words a pass the runner refused because other work held the session's
+/// lock or the store's writer past its wait (`Failure::Busy` in `driver::schedule`). The
+/// failure reaches the endpoint only as that text.
+const BUSY_PASS: &str = "the runner was busy with other work: ";
+
+/// The code a failed bring-in of a session's new messages answers the plugin with. A busy
+/// pass is `session_busy` or `store_busy`: nothing is wrong, and the plugin asks again
+/// while its step's wait lasts. Any other failure is the module's own, never the
+/// session's not being hosted.
+fn bring_in_failure(error: &crate::Error) -> &'static str {
+    use crate::bridge::shim_v4::{SESSION_BUSY, STORE_BUSY};
+    match error.to_string().strip_prefix(BUSY_PASS) {
+        Some(STORE_BUSY) => STORE_BUSY,
+        // The session's lock, or another pass rewriting its history meanwhile.
+        Some(_) => SESSION_BUSY,
+        None => "shim_unavailable",
+    }
+}
+
 /// 32 bytes from the operating system's generator, as 64 lowercase hex characters.
 fn secret() -> String {
     use rand::RngCore;
@@ -235,7 +254,7 @@ impl Endpoint {
                     self.host
                         .bring_in(session)
                         .await
-                        .map_err(|_| "shim_unavailable")?;
+                        .map_err(|error| bring_in_failure(&error))?;
                     phases.mark("bring_in");
                 }
                 // A plan change applies only at a run boundary: a model request is offered
@@ -518,7 +537,7 @@ impl Endpoint {
             self.host
                 .bring_in(session)
                 .await
-                .map_err(|_| "shim_unavailable")?;
+                .map_err(|error| bring_in_failure(&error))?;
             limits = self
                 .runner
                 .step_limits(reference)
@@ -639,7 +658,28 @@ pub async fn listen(endpoint: Arc<Endpoint>) -> Result<Listener, crate::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::runs_first_request;
+    use super::{bring_in_failure, runs_first_request, BUSY_PASS};
+
+    /// A pass the runner refused as busy reaches the endpoint only as the driver's text
+    /// for it, and answers the plugin a busy code, which it asks again on, never the
+    /// generic failure. Any other failure is the module's own.
+    #[test]
+    fn a_busy_bring_in_answers_a_busy_code() {
+        use crate::bridge::shim_v4::{SESSION_BUSY, STORE_BUSY};
+        // The driver's own wording, read from its source, so a change there shows here.
+        assert!(
+            include_str!("driver/schedule.rs").contains(&format!("\"{BUSY_PASS}{{detail}}\"")),
+            "the driver no longer words a busy pass as the endpoint expects"
+        );
+        let failed = |text: String| bring_in_failure(&crate::Error::from(text));
+        assert_eq!(failed(format!("{BUSY_PASS}{SESSION_BUSY}")), SESSION_BUSY);
+        assert_eq!(failed(format!("{BUSY_PASS}{STORE_BUSY}")), STORE_BUSY);
+        assert_eq!(failed(format!("{BUSY_PASS}undo_line_changed")), SESSION_BUSY);
+        assert_eq!(
+            failed("reading the server failed: connection refused".into()),
+            "shim_unavailable"
+        );
+    }
 
     /// A pending plan change is offered only on a run's first model request: later
     /// requests of the same run are not first, and a new run's first request is.
