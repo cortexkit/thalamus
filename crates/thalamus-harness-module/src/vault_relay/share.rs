@@ -35,7 +35,12 @@ pub enum Plugin {
 }
 
 impl Plugin {
-    pub const ALL: [Self; 4] = [Self::Anthropic, Self::OpenAi, Self::Antigravity, Self::Claustrum];
+    pub const ALL: [Self; 4] = [
+        Self::Anthropic,
+        Self::OpenAi,
+        Self::Antigravity,
+        Self::Claustrum,
+    ];
 
     /// The plugin a host names by `id`, its enrollment-name prefix. Any other id is no
     /// plugin, and its client answers every call `not_found`.
@@ -67,9 +72,7 @@ impl Plugin {
             Self::OpenAi => adapter == Some("openai") && method == Some("chatgpt"),
             // Antigravity logins: its fixed family's OAuth rows, never the public Gemini
             // API key it doesn't serve.
-            Self::Antigravity => {
-                row.credential_type == "oauth" && adapter == Some("antigravity")
-            }
+            Self::Antigravity => row.credential_type == "oauth" && adapter == Some("antigravity"),
             // Everything else in the category, by the host-independent part of its own
             // row classifier; the host-specific part stays in the plugin.
             Self::Claustrum => {

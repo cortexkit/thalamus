@@ -1232,7 +1232,9 @@ async fn real_hosted_pi_heads_auth_plugin_reads_its_share_through_the_vault_rela
     use crate::vault_relay::{real_tests, stand_in::StandIn};
     let rig = rig().await;
     // The stand-in anthropic-auth reads the vault through the accessor.
-    let package = rig.home.join("auth/node_modules/@cortexkit/pi-anthropic-auth");
+    let package = rig
+        .home
+        .join("auth/node_modules/@cortexkit/pi-anthropic-auth");
     std::fs::write(
         package.join("index.js"),
         [

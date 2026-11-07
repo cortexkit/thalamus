@@ -13,7 +13,10 @@ use std::time::Duration;
 fn without_the_relay_hosts_get_the_configured_vault_settings_unchanged() {
     let configured: BTreeMap<String, String> = [
         ("CLAUSTRUM_SUBC_CONNECTION", "/vault/claustrum.json"),
-        ("OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE", "/vault/enrollment.json"),
+        (
+            "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE",
+            "/vault/enrollment.json",
+        ),
         ("OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR", "/state/antigravity"),
     ]
     .into_iter()
@@ -26,10 +29,22 @@ fn without_the_relay_hosts_get_the_configured_vault_settings_unchanged() {
 fn with_the_relay_hosts_get_it_instead_of_any_vault_connection_setting() {
     let configured: BTreeMap<String, String> = [
         ("CLAUSTRUM_SUBC_CONNECTION", "/vault/claustrum.json"),
-        ("OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE", "/vault/c.json"),
-        ("OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE", "/vault/e.json"),
-        ("PI_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE", "/vault/pc.json"),
-        ("PI_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE", "/vault/pe.json"),
+        (
+            "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE",
+            "/vault/c.json",
+        ),
+        (
+            "OPENCODE_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE",
+            "/vault/e.json",
+        ),
+        (
+            "PI_ANTHROPIC_AUTH_CLAUSTRUM_CONNECTION_FILE",
+            "/vault/pc.json",
+        ),
+        (
+            "PI_ANTHROPIC_AUTH_CLAUSTRUM_ENROLLMENT_FILE",
+            "/vault/pe.json",
+        ),
         ("SUBC_CONNECTION_FILE", "/vault/subc.json"),
         ("OPENCODE_ANTIGRAVITY_AUTH_VAULT_DIR", "/state/antigravity"),
         ("OPENCODE_CLAUSTRUM_AUTH_STATE_DIR", "/state/claustrum-auth"),
@@ -126,7 +141,8 @@ mod relay {
         pub(crate) async fn call(&mut self, op: &str, params: Value) -> Result<String, String> {
             let id = self.next_id;
             self.next_id += 1;
-            self.send(json!({"id": id, "op": op, "params": params})).await;
+            self.send(json!({"id": id, "op": op, "params": params}))
+                .await;
             loop {
                 let line = self.line().await.expect("the relay closed the connection");
                 #[derive(serde::Deserialize)]
@@ -214,8 +230,13 @@ mod relay {
         let vault = || -> Arc<dyn Vault> { StandIn::new() };
         // Off (no `vault_relay` section): no socket, and the configured settings.
         let off = host();
-        assert!(open_for_hosts(dir.path(), vault, Some(&off)).unwrap().is_none());
-        assert!(!dir.path().join("vault-relay").exists(), "a socket was opened");
+        assert!(open_for_hosts(dir.path(), vault, Some(&off))
+            .unwrap()
+            .is_none());
+        assert!(
+            !dir.path().join("vault-relay").exists(),
+            "a socket was opened"
+        );
         assert_eq!(off.host_env(), configured);
         // On: the relay instead of the vault connection.
         std::fs::write(
@@ -224,7 +245,9 @@ mod relay {
         )
         .unwrap();
         let on = host();
-        let relay = open_for_hosts(dir.path(), vault, Some(&on)).unwrap().unwrap();
+        let relay = open_for_hosts(dir.path(), vault, Some(&on))
+            .unwrap()
+            .unwrap();
         let launch = relay.launch();
         let expected: BTreeMap<String, String> = [
             ("CORTEXKIT_VAULT_HOST", "thalamus"),
@@ -237,7 +260,10 @@ mod relay {
         .collect();
         assert_eq!(on.host_env(), expected);
         let mut client = Client::connect(&launch, "anthropic-auth").await;
-        assert!(client.call("credential.list_scoped", json!({})).await.is_ok());
+        assert!(client
+            .call("credential.list_scoped", json!({}))
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -245,10 +271,12 @@ mod relay {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let (relay, _) = start(dir.path());
-        let mode = |path: &std::path::Path| {
-            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-        };
-        assert_eq!(relay.launch().address, dir.path().join("vault-relay/relay.sock").to_str().unwrap());
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            relay.launch().address,
+            dir.path().join("vault-relay/relay.sock").to_str().unwrap()
+        );
         assert_eq!(mode(&dir.path().join("vault-relay")), 0o700);
         assert_eq!(mode(&dir.path().join("vault-relay/relay.sock")), 0o600);
         assert_eq!(relay.launch().token.len(), 64);
@@ -283,7 +311,10 @@ mod relay {
         assert!(vault.requests.lock().unwrap().is_empty());
         // The right token is answered.
         let mut client = Client::connect(&launch, "anthropic-auth").await;
-        assert!(client.call("credential.list_scoped", json!({})).await.is_ok());
+        assert!(client
+            .call("credential.list_scoped", json!({}))
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -293,12 +324,18 @@ mod relay {
         let vault_reply: Value = serde_json::from_str(&stand_in::listing()).unwrap();
         for (plugin, share) in SHARES {
             let mut client = Client::connect(&relay.launch(), plugin).await;
-            let reply = client.call("credential.list_scoped", json!({})).await.unwrap();
+            let reply = client
+                .call("credential.list_scoped", json!({}))
+                .await
+                .unwrap();
             assert_eq!(ids(&reply), *share, "{plugin}'s share");
             let reply: Value = serde_json::from_str(&reply).unwrap();
             // Every other field is the vault's, and every row is as the vault wrote it.
             for field in ["view", "grants", "grant_tuples"] {
-                assert_eq!(reply["result"][field], vault_reply["result"][field], "{field}");
+                assert_eq!(
+                    reply["result"][field], vault_reply["result"][field],
+                    "{field}"
+                );
             }
             for row in reply["result"]["credentials"].as_array().unwrap() {
                 let original = ROWS
@@ -320,9 +357,24 @@ mod relay {
         let (relay, vault) = start(dir.path());
         let mut client = Client::connect(&relay.launch(), "someone-else-auth").await;
         let get = json!({"credential_id": "oauth:anthropic"});
-        assert_eq!(client.call("credential.list_scoped", json!({})).await.unwrap(), NOT_FOUND);
-        assert_eq!(client.call("credential.get_scoped", get.clone()).await.unwrap(), NOT_FOUND);
-        assert_eq!(client.call("credential.status", get.clone()).await.unwrap(), STATUS_NOT_FOUND);
+        assert_eq!(
+            client
+                .call("credential.list_scoped", json!({}))
+                .await
+                .unwrap(),
+            NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .call("credential.get_scoped", get.clone())
+                .await
+                .unwrap(),
+            NOT_FOUND
+        );
+        assert_eq!(
+            client.call("credential.status", get.clone()).await.unwrap(),
+            STATUS_NOT_FOUND
+        );
         assert_eq!(
             client
                 .call("credential.report_auth_failure",
@@ -333,12 +385,18 @@ mod relay {
         );
         assert_eq!(
             client
-                .call("usage.report_scoped", json!({"credential_id": "oauth:anthropic", "reading": {}}))
+                .call(
+                    "usage.report_scoped",
+                    json!({"credential_id": "oauth:anthropic", "reading": {}})
+                )
                 .await
                 .unwrap(),
             NOT_FOUND
         );
-        assert_eq!(client.call("usage.get", json!({})).await.unwrap_err(), "not_found");
+        assert_eq!(
+            client.call("usage.get", json!({})).await.unwrap_err(),
+            "not_found"
+        );
         let id = client.watch("auth.watch_scoped").await;
         assert_eq!(
             client.event().await,
@@ -349,7 +407,10 @@ mod relay {
             client.event().await,
             json!({"id": id, "end": {"kind": "refused", "code": "not_found"}})
         );
-        assert!(vault.requests.lock().unwrap().is_empty(), "the vault was asked");
+        assert!(
+            vault.requests.lock().unwrap().is_empty(),
+            "the vault was asked"
+        );
     }
 
     /// The refusals the relay gives are claustrum's: its own client decodes each as the
@@ -387,7 +448,12 @@ mod relay {
         let (relay, vault) = start(dir.path());
         let mut anthropic = Client::connect(&relay.launch(), "anthropic-auth").await;
         let mut unknown = Client::connect(&relay.launch(), "nobody").await;
-        for outside in ["chatgpt:openai", "apikey:anthropic-platform", "github_app:plex-alfonso", "no:such"] {
+        for outside in [
+            "chatgpt:openai",
+            "apikey:anthropic-platform",
+            "github_app:plex-alfonso",
+            "no:such",
+        ] {
             let id = json!({"credential_id": outside});
             for op in ["credential.get_scoped", "credential.status"] {
                 assert_eq!(
@@ -398,7 +464,9 @@ mod relay {
             }
             let report = json!({"credential_id": outside, "provider_status": 401, "record_version": 3, "reporter_source": "direct"});
             assert_eq!(
-                anthropic.call("credential.report_auth_failure", report.clone()).await,
+                anthropic
+                    .call("credential.report_auth_failure", report.clone())
+                    .await,
                 unknown.call("credential.report_auth_failure", report).await
             );
             let usage = json!({"credential_id": outside, "reading": {"provider": "claude"}});
@@ -413,9 +481,19 @@ mod relay {
             .lock()
             .unwrap()
             .iter()
-            .map(|(_, body)| serde_json::from_str::<Value>(body).unwrap()["method"].as_str().unwrap().to_owned())
+            .map(|(_, body)| {
+                serde_json::from_str::<Value>(body).unwrap()["method"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
             .collect();
-        assert!(methods.iter().all(|method| method == "credential.list_scoped"), "{methods:?}");
+        assert!(
+            methods
+                .iter()
+                .all(|method| method == "credential.list_scoped"),
+            "{methods:?}"
+        );
     }
 
     #[tokio::test]
@@ -437,7 +515,10 @@ mod relay {
             serde_json::from_str(&reply).unwrap(),
         )
         .unwrap();
-        assert_eq!(served.account_id.as_deref(), Some("00000000-0000-4000-8000-000000000000"));
+        assert_eq!(
+            served.account_id.as_deref(),
+            Some("00000000-0000-4000-8000-000000000000")
+        );
         // The request is the fixture's `credential.get_scoped` request under the module's
         // own principal: no enrollment token, the plugin's `min_ttl_ms` unchanged.
         let mut fixture: Value = serde_json::from_str(
@@ -451,7 +532,10 @@ mod relay {
         );
         // Without one, none is sent.
         client
-            .call("credential.get_scoped", json!({"credential_id": "oauth:anthropic"}))
+            .call(
+                "credential.get_scoped",
+                json!({"credential_id": "oauth:anthropic"}),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -468,7 +552,10 @@ mod relay {
         // The fixture's scoped report, sent with an enrollment token the relay drops.
         let report: Value = serde_json::from_str("{\"credential_id\":\"oauth:anthropic\",\"enrollment_token\":\"tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt\",\"provider_status\":401,\"record_version\":12,\"reporter_source\":\"direct\"}").unwrap();
         assert_eq!(
-            client.call("credential.report_auth_failure", report.clone()).await.unwrap(),
+            client
+                .call("credential.report_auth_failure", report.clone())
+                .await
+                .unwrap(),
             r#"{"result":{"accepted":true}}"#
         );
         let mut expected = report;
@@ -485,7 +572,10 @@ mod relay {
                 r#"{{"id":99,"op":"usage.report_scoped","params":{{"credential_id":"oauth:anthropic","reading":{reading}}}}}"#
             ))
             .await;
-        assert_eq!(client.line().await.unwrap(), r#"{"id":99,"reply":{"result":{"accepted":true}}}"#);
+        assert_eq!(
+            client.line().await.unwrap(),
+            r#"{"id":99,"reply":{"result":{"accepted":true}}}"#
+        );
         let sent: Vec<String> = vault
             .requests
             .lock()
@@ -510,7 +600,10 @@ mod relay {
         let mut openai = Client::connect(&relay.launch(), "openai-auth").await;
         let first = anthropic.watch("auth.watch_scoped").await;
         let second = openai.watch("auth.watch_scoped").await;
-        eventually("both plugins watch", || relay.shared().watching(Service::Claustrum) == 2).await;
+        eventually("both plugins watch", || {
+            relay.shared().watching(Service::Claustrum) == 2
+        })
+        .await;
         assert_eq!(vault.open_watches(Service::Claustrum), 1);
         assert_eq!(
             vault.sent(Service::Claustrum, "auth.watch_scoped"),
@@ -525,7 +618,10 @@ mod relay {
         }
         // One plugin stopping leaves the other's watch running.
         anthropic.stop(first).await;
-        eventually("one plugin watches", || relay.shared().watching(Service::Claustrum) == 1).await;
+        eventually("one plugin watches", || {
+            relay.shared().watching(Service::Claustrum) == 1
+        })
+        .await;
         vault.notify(Service::Claustrum, NOTICES[1]);
         assert_eq!(
             openai.line().await.unwrap(),
@@ -542,7 +638,10 @@ mod relay {
         // The last one to stop closes the vault's watch.
         anthropic.stop(late).await;
         openai.stop(second).await;
-        eventually("the vault watch closes", || vault.open_watches(Service::Claustrum) == 0).await;
+        eventually("the vault watch closes", || {
+            vault.open_watches(Service::Claustrum) == 0
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -554,7 +653,10 @@ mod relay {
             let mut claustrum = Client::connect(&relay.launch(), "claustrum-auth").await;
             let first = anthropic.watch("auth.watch_scoped").await;
             let second = claustrum.watch("auth.watch_scoped").await;
-            eventually("both watch", || relay.shared().watching(Service::Claustrum) == 2).await;
+            eventually("both watch", || {
+                relay.shared().watching(Service::Claustrum) == 2
+            })
+            .await;
             vault.notify(Service::Claustrum, NOTICES[0]);
             anthropic.event().await;
             claustrum.event().await;
@@ -571,7 +673,10 @@ mod relay {
         let mut client = Client::connect(&relay.launch(), "openai-auth").await;
         let id = client.watch("auth.watch_scoped").await;
         eventually("it watches", || vault.open_watches(Service::Claustrum) == 1).await;
-        vault.end_watches(Service::Claustrum, End::Reply(NOT_FOUND.as_bytes().to_vec()));
+        vault.end_watches(
+            Service::Claustrum,
+            End::Reply(NOT_FOUND.as_bytes().to_vec()),
+        );
         assert_eq!(
             client.event().await,
             json!({"id": id, "end": {"kind": "refused", "reply": serde_json::from_str::<Value>(NOT_FOUND).unwrap()}})
@@ -579,7 +684,10 @@ mod relay {
         // A vault unreachable at open is transport_lost too.
         vault.set_unreachable(true);
         let id = client.watch("auth.watch_scoped").await;
-        assert_eq!(client.event().await, json!({"id": id, "end": {"kind": "transport_lost"}}));
+        assert_eq!(
+            client.event().await,
+            json!({"id": id, "end": {"kind": "transport_lost"}})
+        );
     }
 
     #[tokio::test]
@@ -588,7 +696,10 @@ mod relay {
         let (relay, vault) = start(dir.path());
         let usage: Value = serde_json::from_str(USAGE).unwrap();
         let entries = |reply: &str| -> Vec<Value> {
-            serde_json::from_str::<Value>(reply).unwrap()["result"].as_array().unwrap().clone()
+            serde_json::from_str::<Value>(reply).unwrap()["result"]
+                .as_array()
+                .unwrap()
+                .clone()
         };
         let mut anthropic = Client::connect(&relay.launch(), "anthropic-auth").await;
         let reply = anthropic.call("usage.get", json!({})).await.unwrap();
@@ -600,7 +711,10 @@ mod relay {
         );
         let mut openai = Client::connect(&relay.launch(), "openai-auth").await;
         // By credential id.
-        assert_eq!(entries(&openai.call("usage.get", json!({})).await.unwrap()), [usage["result"][1].clone()]);
+        assert_eq!(
+            entries(&openai.call("usage.get", json!({})).await.unwrap()),
+            [usage["result"][1].clone()]
+        );
         let mut claustrum = Client::connect(&relay.launch(), "claustrum-auth").await;
         assert!(entries(&claustrum.call("usage.get", json!({})).await.unwrap()).is_empty());
         assert_eq!(vault.sent(Service::Insula, "usage.get").len(), 3);
@@ -609,18 +723,33 @@ mod relay {
         // names, and one naming none goes to both.
         let first = anthropic.watch("usage.watch").await;
         let second = openai.watch("usage.watch").await;
-        eventually("both watch", || relay.shared().watching(Service::Insula) == 2).await;
+        eventually("both watch", || {
+            relay.shared().watching(Service::Insula) == 2
+        })
+        .await;
         assert_eq!(vault.open_watches(Service::Insula), 1);
-        assert_eq!(vault.sent(Service::Insula, "usage.watch"), [json!({"method": "usage.watch"})]);
+        assert_eq!(
+            vault.sent(Service::Insula, "usage.watch"),
+            [json!({"method": "usage.watch"})]
+        );
         let opening = r#"{"epoch":"e1","kind":"changed","seq":1}"#;
         let others = r#"{"account":"99999999-9999-4999-8999-999999999999","epoch":"e1","kind":"changed","provider":"claude","seq":2}"#;
         let mine = r#"{"account":"00000000-0000-4000-8000-000000000000","epoch":"e1","kind":"changed","provider":"claude","seq":3}"#;
         for notice in [opening, others, mine] {
             vault.notify(Service::Insula, notice);
         }
-        assert_eq!(anthropic.line().await.unwrap(), format!(r#"{{"id":{first},"notice":{opening}}}"#));
-        assert_eq!(anthropic.line().await.unwrap(), format!(r#"{{"id":{first},"notice":{mine}}}"#));
-        assert_eq!(openai.line().await.unwrap(), format!(r#"{{"id":{second},"notice":{opening}}}"#));
+        assert_eq!(
+            anthropic.line().await.unwrap(),
+            format!(r#"{{"id":{first},"notice":{opening}}}"#)
+        );
+        assert_eq!(
+            anthropic.line().await.unwrap(),
+            format!(r#"{{"id":{first},"notice":{mine}}}"#)
+        );
+        assert_eq!(
+            openai.line().await.unwrap(),
+            format!(r#"{{"id":{second},"notice":{opening}}}"#)
+        );
         vault.end_watches(Service::Insula, End::Refused("usage_watch_limit".into()));
         assert_eq!(
             openai.event().await,
@@ -636,10 +765,17 @@ mod relay {
         vault.set_unreachable(true);
         for (op, params) in [
             ("credential.list_scoped", json!({})),
-            ("credential.get_scoped", json!({"credential_id": "oauth:anthropic"})),
+            (
+                "credential.get_scoped",
+                json!({"credential_id": "oauth:anthropic"}),
+            ),
             ("usage.get", json!({})),
         ] {
-            assert_eq!(client.call(op, params).await.unwrap_err(), "unavailable", "{op}");
+            assert_eq!(
+                client.call(op, params).await.unwrap_err(),
+                "unavailable",
+                "{op}"
+            );
         }
     }
 
@@ -648,17 +784,23 @@ mod relay {
         let dir = tempfile::tempdir().unwrap();
         let (relay, vault) = start(dir.path());
         let mut client = Client::connect(&relay.launch(), "anthropic-auth").await;
-        client.call("credential.list_scoped", json!({})).await.unwrap();
+        client
+            .call("credential.list_scoped", json!({}))
+            .await
+            .unwrap();
         let added = r#"{"account_id":"22222222-2222-4222-8222-222222222222","auth_method":"oauth","categories":["anthropic-native","llm-provider"],"id":"oauth:anthropic:second","operations":["read"],"provider_ids":["anthropic"],"record_version":1,"refresh_adapter":"anthropic","serves":["anthropic"],"state":"active","type":"oauth"}"#;
-        *vault.listing.lock().unwrap() = stand_in::listing().replacen("[", &format!("[{added},"), 1);
-        vault
-            .receipts
-            .lock()
-            .unwrap()
-            .insert("oauth:anthropic:second".into(), stand_in::receipt("oauth:anthropic:second"));
+        *vault.listing.lock().unwrap() =
+            stand_in::listing().replacen("[", &format!("[{added},"), 1);
+        vault.receipts.lock().unwrap().insert(
+            "oauth:anthropic:second".into(),
+            stand_in::receipt("oauth:anthropic:second"),
+        );
         assert_eq!(
             client
-                .call("credential.get_scoped", json!({"credential_id": "oauth:anthropic:second"}))
+                .call(
+                    "credential.get_scoped",
+                    json!({"credential_id": "oauth:anthropic:second"})
+                )
                 .await
                 .unwrap(),
             stand_in::receipt("oauth:anthropic:second")
@@ -682,19 +824,28 @@ mod relay {
         }
         assert!(
             seen.iter()
-                .all(|line| *line == format!(r#"{{"end":{{"kind":"transport_lost"}},"id":{watch}}}"#)),
+                .all(|line| *line
+                    == format!(r#"{{"end":{{"kind":"transport_lost"}},"id":{watch}}}"#)),
             "{seen:?}"
         );
-        eventually("the vault watch closes", || vault.open_watches(Service::Claustrum) == 0).await;
+        eventually("the vault watch closes", || {
+            vault.open_watches(Service::Claustrum) == 0
+        })
+        .await;
         let (relay, _) = start(dir.path());
         let new = relay.launch();
         assert_eq!(new.address, old.address);
         assert_ne!(new.token, old.token);
         let mut stale = Client::open(&new.address).await;
-        stale.send(json!({"token": old.token, "plugin": "anthropic-auth"})).await;
+        stale
+            .send(json!({"token": old.token, "plugin": "anthropic-auth"}))
+            .await;
         assert_eq!(stale.line().await, None);
         let mut client = Client::connect(&new, "anthropic-auth").await;
-        assert!(client.call("credential.list_scoped", json!({})).await.is_ok());
+        assert!(client
+            .call("credential.list_scoped", json!({}))
+            .await
+            .is_ok());
     }
 
     /// The canary for turning the relay on: one read through a running module's relay,
@@ -713,8 +864,8 @@ mod relay {
             address: variable(ADDRESS_ENV),
             token: variable(TOKEN_ENV),
         };
-        let plugin = std::env::var("VAULT_RELAY_CANARY_PLUGIN")
-            .unwrap_or_else(|_| "anthropic-auth".into());
+        let plugin =
+            std::env::var("VAULT_RELAY_CANARY_PLUGIN").unwrap_or_else(|_| "anthropic-auth".into());
         let mut client = Client::connect(&launch, &plugin).await;
         let listing = client
             .call("credential.list_scoped", json!({}))
@@ -724,7 +875,11 @@ mod relay {
             serde_json::from_str(&listing).unwrap(),
         )
         .expect("the vault listed the share");
-        let ids: Vec<&str> = listed.credentials.iter().map(|row| row.id.as_str()).collect();
+        let ids: Vec<&str> = listed
+            .credentials
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect();
         println!("{plugin}'s share: {ids:?}");
         let first = *ids.first().expect("the share holds a credential");
         let receipt = client
@@ -734,10 +889,10 @@ mod relay {
             )
             .await
             .expect("the relay answered the read");
-        let served =
-            cortexkit_claustrum_client::decode_credential_reply(serde_json::from_str(&receipt).unwrap())
-                .ok()
-                .expect("the vault served the credential");
+        let served = cortexkit_claustrum_client::decode_credential_reply(
+            serde_json::from_str(&receipt).unwrap(),
+        )
+        .expect("the vault served the credential");
         println!(
             "{first}: record version {}, account {:?}",
             served.record_version, served.account_id
@@ -749,9 +904,17 @@ mod relay {
         let dir = tempfile::tempdir().unwrap();
         let (relay, vault) = start(dir.path());
         let mut client = Client::connect(&relay.launch(), "anthropic-auth").await;
-        for op in ["credential.get", "credential.sign", "admin.enroll_approve", "auth.enroll_propose"] {
+        for op in [
+            "credential.get",
+            "credential.sign",
+            "admin.enroll_approve",
+            "auth.enroll_propose",
+        ] {
             assert_eq!(
-                client.call(op, json!({"credential_id": "oauth:anthropic"})).await.unwrap_err(),
+                client
+                    .call(op, json!({"credential_id": "oauth:anthropic"}))
+                    .await
+                    .unwrap_err(),
                 "unknown_method"
             );
         }

@@ -156,7 +156,9 @@ impl Shared {
     fn fresh(&self, listing: &Listing) -> bool {
         let newest = self.newest_view.lock().unwrap_or_else(|p| p.into_inner());
         listing.at.elapsed() < LISTING_FRESH_FOR
-            && newest.as_ref().is_none_or(|view| listing.view.as_ref() == Some(view))
+            && newest
+                .as_ref()
+                .is_none_or(|view| listing.view.as_ref() == Some(view))
     }
 
     /// Keep the listing in `body` (a `credential.list_scoped` reply) for share decisions.
@@ -183,7 +185,10 @@ impl Shared {
         if let Some(listing) = self.cached().filter(|listing| listing.at >= asked) {
             return Ok(listing);
         }
-        let body = self.vault.call(Service::Claustrum, LIST_REQUEST.to_vec()).await?;
+        let body = self
+            .vault
+            .call(Service::Claustrum, LIST_REQUEST.to_vec())
+            .await?;
         Ok(self.remember(&body))
     }
 
@@ -259,9 +264,7 @@ fn line(id: u64, answer: Answer) -> String {
             Some(raw) => format!(r#"{{"id":{id},"reply":{}}}"#, raw.get()),
             None => line(id, Answer::Error("invalid_response".into())),
         },
-        Answer::Error(code) => {
-            serde_json::json!({"id": id, "error": {"code": code}}).to_string()
-        }
+        Answer::Error(code) => serde_json::json!({"id": id, "error": {"code": code}}).to_string(),
     }
 }
 
@@ -389,7 +392,10 @@ async fn answer(shared: &Arc<Shared>, plugin: Option<Plugin>, op: &str, params: 
             Service::Claustrum,
             request(
                 scoped.method(),
-                &[("credential_id", Some(&id)), ("reading", raw(&params.reading))],
+                &[
+                    ("credential_id", Some(&id)),
+                    ("reading", raw(&params.reading)),
+                ],
             ),
         ),
     };
@@ -405,7 +411,11 @@ async fn list(shared: &Arc<Shared>, plugin: Option<Plugin>) -> Answer {
     let Some(plugin) = plugin else {
         return Answer::Reply(NOT_FOUND.as_bytes().to_vec());
     };
-    let body = match shared.vault.call(Service::Claustrum, LIST_REQUEST.to_vec()).await {
+    let body = match shared
+        .vault
+        .call(Service::Claustrum, LIST_REQUEST.to_vec())
+        .await
+    {
         Ok(body) => body,
         Err(failure) => return from_failure(failure),
     };
@@ -428,15 +438,16 @@ pub(crate) fn share_of_listing(body: &[u8], plugin: Plugin) -> Option<Vec<u8>> {
     let rows: Vec<Box<RawValue>> = serde_json::from_str(result.get("credentials")?.get()).ok()?;
     let kept: Vec<Box<RawValue>> = rows
         .into_iter()
-        .filter(|row| {
-            serde_json::from_str::<Row>(row.get()).is_ok_and(|row| plugin.shares(&row))
-        })
+        .filter(|row| serde_json::from_str::<Row>(row.get()).is_ok_and(|row| plugin.shares(&row)))
         .collect();
     result.insert(
         "credentials".into(),
         serde_json::value::to_raw_value(&kept).ok()?,
     );
-    reply.insert("result".into(), serde_json::value::to_raw_value(&result).ok()?);
+    reply.insert(
+        "result".into(),
+        serde_json::value::to_raw_value(&result).ok()?,
+    );
     serde_json::to_vec(&reply).ok()
 }
 
@@ -452,7 +463,10 @@ async fn usage(shared: &Arc<Shared>, plugin: Option<Plugin>) -> Answer {
     };
     let body = match shared
         .vault
-        .call(Service::Insula, br#"{"method":"usage.get","params":{}}"#.to_vec())
+        .call(
+            Service::Insula,
+            br#"{"method":"usage.get","params":{}}"#.to_vec(),
+        )
         .await
     {
         Ok(body) => body,
@@ -497,7 +511,10 @@ pub(crate) fn share_of_usage(
             })
         })
         .collect();
-    reply.insert("result".into(), serde_json::value::to_raw_value(&kept).ok()?);
+    reply.insert(
+        "result".into(),
+        serde_json::value::to_raw_value(&kept).ok()?,
+    );
     serde_json::to_vec(&reply).ok()
 }
 
@@ -760,7 +777,10 @@ impl Relay {
         #[cfg(windows)]
         {
             let _ = data;
-            let name = format!(r"\\.\pipe\thalamus-harness-vault-relay-{}", &new_token()[..32]);
+            let name = format!(
+                r"\\.\pipe\thalamus-harness-vault-relay-{}",
+                &new_token()[..32]
+            );
             let first = tokio::net::windows::named_pipe::ServerOptions::new()
                 .first_pipe_instance(true)
                 .reject_remote_clients(true)
@@ -883,7 +903,10 @@ async fn accept_pipe(
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         }
-        let next = match ServerOptions::new().reject_remote_clients(true).create(&name) {
+        let next = match ServerOptions::new()
+            .reject_remote_clients(true)
+            .create(&name)
+        {
             Ok(next) => next,
             Err(error) => {
                 tracing::error!(target: "vault_relay", %error, "the vault relay could not open its next pipe instance; it stops taking connections");

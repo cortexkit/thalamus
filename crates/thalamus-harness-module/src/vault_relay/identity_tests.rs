@@ -80,7 +80,10 @@ pub(crate) async fn settled(pid: u32, program: &str) {
         if running {
             return;
         }
-        assert!(tokio::time::Instant::now() < deadline, "process {pid} never ran {program}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "process {pid} never ran {program}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
@@ -115,7 +118,13 @@ fn run_module(test: &str) -> (Value, String) {
     let inode = handed.split_once(':').unwrap().1.to_owned();
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            test,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env(REPORT_ENV, &report)
         .env("SUBC_MODULE_ID", crate::MODULE_ID)
         .env("SUBC_LAUNCH_NONCE", NONCE)
@@ -216,9 +225,13 @@ async fn opencode2_module() {
         },
         &root,
     );
-    let relay = super::open_for_hosts(&root, || -> std::sync::Arc<dyn super::Vault> { StandIn::new() }, Some(&host))
-        .unwrap()
-        .expect("the configuration turns the relay on");
+    let relay = super::open_for_hosts(
+        &root,
+        || -> std::sync::Arc<dyn super::Vault> { StandIn::new() },
+        Some(&host),
+    )
+    .unwrap()
+    .expect("the configuration turns the relay on");
     host.set_link(crate::opencode2::PluginLink {
         url: "http://127.0.0.1:9".into(),
         token: "plugin-link-token".into(),
@@ -231,4 +244,3 @@ async fn opencode2_module() {
     host.shutdown().await;
     drop(relay);
 }
-

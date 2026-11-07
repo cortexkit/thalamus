@@ -136,7 +136,9 @@ impl StandIn {
     pub(crate) fn notify(&self, service: Service, notice: &str) {
         for watch in self.watches.lock().unwrap().iter() {
             if watch.service == service {
-                let _ = watch.events.send(Pushed::Notice(notice.as_bytes().to_vec()));
+                let _ = watch
+                    .events
+                    .send(Pushed::Notice(notice.as_bytes().to_vec()));
             }
         }
     }
@@ -176,7 +178,11 @@ impl Vault for StandIn {
                 .receipts
                 .lock()
                 .unwrap()
-                .get(request["params"]["credential_id"].as_str().unwrap_or_default())
+                .get(
+                    request["params"]["credential_id"]
+                        .as_str()
+                        .unwrap_or_default(),
+                )
                 .cloned()
                 .unwrap_or_else(|| NOT_FOUND.to_owned()),
             (Service::Claustrum, "credential.status") => format!(
@@ -184,18 +190,16 @@ impl Vault for StandIn {
                 request["params"]["credential_id"]
             ),
             (Service::Claustrum, "credential.report_auth_failure")
-            | (Service::Claustrum, "usage.report_scoped") => r#"{"result":{"accepted":true}}"#.into(),
+            | (Service::Claustrum, "usage.report_scoped") => {
+                r#"{"result":{"accepted":true}}"#.into()
+            }
             (Service::Insula, "usage.get") => self.usage.lock().unwrap().clone(),
             _ => return Err(Failure::Refused("unknown_method".into())),
         };
         Ok(reply.into_bytes())
     }
 
-    async fn subscribe(
-        &self,
-        service: Service,
-        body: Vec<u8>,
-    ) -> Result<Box<dyn Stream>, Failure> {
+    async fn subscribe(&self, service: Service, body: Vec<u8>) -> Result<Box<dyn Stream>, Failure> {
         self.requests
             .lock()
             .unwrap()
@@ -205,7 +209,10 @@ impl Vault for StandIn {
         }
         let (events, received) = mpsc::unbounded_channel();
         self.opened.lock().unwrap().push(service);
-        self.watches.lock().unwrap().push(OpenWatch { service, events });
+        self.watches
+            .lock()
+            .unwrap()
+            .push(OpenWatch { service, events });
         Ok(Box::new(StandInStream {
             events: received,
             end: None,

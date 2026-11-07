@@ -70,8 +70,7 @@ pub trait Vault: Send + Sync {
     /// Send `body` (`{"method", "params"}`) to `service`, answering its reply body.
     async fn call(&self, service: Service, body: Vec<u8>) -> Result<Vec<u8>, Failure>;
     /// Send `body` as a held-open request to `service`.
-    async fn subscribe(&self, service: Service, body: Vec<u8>)
-        -> Result<Box<dyn Stream>, Failure>;
+    async fn subscribe(&self, service: Service, body: Vec<u8>) -> Result<Box<dyn Stream>, Failure>;
 }
 
 /// How long one request may take, and how long a watch may take to open.
@@ -184,11 +183,7 @@ impl Vault for Live {
         }
     }
 
-    async fn subscribe(
-        &self,
-        service: Service,
-        body: Vec<u8>,
-    ) -> Result<Box<dyn Stream>, Failure> {
+    async fn subscribe(&self, service: Service, body: Vec<u8>) -> Result<Box<dyn Stream>, Failure> {
         let identity = self.identity()?;
         let consumer = self.consumer().await?;
         let options = SubscribeOptions {

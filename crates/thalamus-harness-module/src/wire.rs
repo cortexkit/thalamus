@@ -554,7 +554,8 @@ async fn run_pi_heads(connection_file_path: PathBuf) -> Result<(), Error> {
     // Heads listed with `pi-head add` start once the endpoint they attach to listens,
     // and stop before it goes away. thalamus-pi holds no vault grant, so it runs no vault
     // relay; its heads keep the vault settings `hosted_heads.env` names.
-    let hosted = crate::pi_hosted::start(root.clone(), discovery, config.hosted_heads, pi_host, None);
+    let hosted =
+        crate::pi_hosted::start(root.clone(), discovery, config.hosted_heads, pi_host, None);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
     let mut writer_task = tokio::spawn(async move {
@@ -665,7 +666,12 @@ async fn run_inner(
             // then reach the vault only through it. It lives until this start ends.
             let vault_relay = crate::vault_relay::open_for_hosts(
                 &root,
-                || Arc::new(crate::vault_relay::Live::new(connection_file_path.clone(), nonce.as_ref())),
+                || {
+                    Arc::new(crate::vault_relay::Live::new(
+                        connection_file_path.clone(),
+                        nonce.as_ref(),
+                    ))
+                },
                 opencode2.as_deref(),
             )?;
             (

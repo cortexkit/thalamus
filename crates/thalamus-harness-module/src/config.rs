@@ -218,8 +218,8 @@ mod tests {
             read(r#"{"vault_relay": {"enabled": true}}"#).unwrap(),
             VaultRelayConfig { enabled: true }
         );
-        let refused = read(r#"{"vault_relay": {"enabled": true, "socket": "/tmp/x"}}"#)
-            .unwrap_err();
+        let refused =
+            read(r#"{"vault_relay": {"enabled": true, "socket": "/tmp/x"}}"#).unwrap_err();
         assert!(refused.contains("socket"), "{refused}");
     }
 

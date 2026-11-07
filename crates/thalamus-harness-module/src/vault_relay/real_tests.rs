@@ -93,7 +93,10 @@ pub(crate) fn check(report: &Value, vault: &StandIn) {
         ("email", "email"),
         ("org_name", "orgName"),
     ] {
-        assert_eq!(served[client], result[wire], "{client} isn't the vault's {wire}");
+        assert_eq!(
+            served[client], result[wire],
+            "{client} isn't the vault's {wire}"
+        );
     }
     assert_eq!(
         served.as_object().unwrap().len(),
@@ -106,9 +109,16 @@ pub(crate) fn check(report: &Value, vault: &StandIn) {
         (&json!("not_found"), &json!("permanent"), &json!("gone")),
         "{report}"
     );
-    assert!(!outside["message"].as_str().unwrap().contains("chatgpt"), "{outside}");
+    assert!(
+        !outside["message"].as_str().unwrap().contains("chatgpt"),
+        "{outside}"
+    );
     assert_eq!(report["marker"], "thalamus");
-    assert_eq!(report["environment"], json!([]), "the plugin's environment still holds these");
+    assert_eq!(
+        report["environment"],
+        json!([]),
+        "the plugin's environment still holds these"
+    );
     assert_eq!(
         vault.sent(Service::Claustrum, "credential.get_scoped"),
         [json!({"method": "credential.get_scoped",
@@ -126,12 +136,17 @@ async fn real_opencode2_auth_plugin_reads_its_share_through_the_vault_relay() {
         .with_test_writer()
         .try_init();
     let executable = std::path::PathBuf::from(
-        std::env::var_os("THALAMUS_OPENCODE2_BIN").expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.2.3"),
+        std::env::var_os("THALAMUS_OPENCODE2_BIN")
+            .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.2.3"),
     );
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     // A short label: the relay's socket path lives under it.
     let root = crate::tests::scratch::scratch("vr");
-    std::fs::write(root.join("config.json"), r#"{"vault_relay": {"enabled": true}}"#).unwrap();
+    std::fs::write(
+        root.join("config.json"),
+        r#"{"vault_relay": {"enabled": true}}"#,
+    )
+    .unwrap();
     let plugin = root.join("stand-in-auth");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(
@@ -183,9 +198,13 @@ export default {
     );
     let vault = StandIn::new();
     let shared = vault.clone();
-    let relay = super::open_for_hosts(&root, move || -> Arc<dyn super::Vault> { shared }, Some(&host))
-        .unwrap()
-        .expect("the configuration turns the relay on");
+    let relay = super::open_for_hosts(
+        &root,
+        move || -> Arc<dyn super::Vault> { shared },
+        Some(&host),
+    )
+    .unwrap()
+    .expect("the configuration turns the relay on");
     // The plugin's link to the module's head endpoint: no session runs, so nothing calls it.
     host.set_link(crate::opencode2::PluginLink {
         url: "http://127.0.0.1:9".into(),

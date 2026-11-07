@@ -58,12 +58,15 @@ struct State {
     newest: Option<Arc<[u8]>>,
 }
 
+/// Called with every notice body before it is handed out.
+type OnNotice = Box<dyn Fn(&[u8]) + Send + Sync>;
+
 /// One service's shared watch.
 pub struct Fanout {
     service: Service,
     vault: Arc<dyn Vault>,
     /// Called with every notice before it is handed out.
-    on_notice: Box<dyn Fn(&[u8]) + Send + Sync>,
+    on_notice: OnNotice,
     state: Mutex<State>,
 }
 
@@ -93,11 +96,7 @@ pub fn watch_request(service: Service) -> &'static [u8] {
 }
 
 impl Fanout {
-    pub fn new(
-        service: Service,
-        vault: Arc<dyn Vault>,
-        on_notice: Box<dyn Fn(&[u8]) + Send + Sync>,
-    ) -> Arc<Self> {
+    pub fn new(service: Service, vault: Arc<dyn Vault>, on_notice: OnNotice) -> Arc<Self> {
         Arc::new(Self {
             service,
             vault,
@@ -107,7 +106,9 @@ impl Fanout {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Start one plugin's watch, opening the shared one if none is open.
@@ -193,9 +194,12 @@ impl Fanout {
         }
         state.newest = Some(notice.clone());
         // A plugin that let its events pile up is dropped; it sees its watch lost.
-        state
-            .subscribers
-            .retain(|_, subscriber| subscriber.events.try_send(Event::Notice(notice.clone())).is_ok());
+        state.subscribers.retain(|_, subscriber| {
+            subscriber
+                .events
+                .try_send(Event::Notice(notice.clone()))
+                .is_ok()
+        });
         true
     }
 
