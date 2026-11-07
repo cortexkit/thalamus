@@ -60,6 +60,12 @@ pub const MAX_STEPS_REACHED: &str = "max_steps_reached";
 pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
 /// The reason a tool call in a run's last allowed step is not run.
 pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";
+
+/// Per OpenCode session, for tests: how many passes model requests' steps started.
+#[cfg(test)]
+pub(crate) static STEP_PASSES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
 /// The error our plugin's gate gives a call to a tool the plan doesn't offer, so the tool
 /// never runs (`gate` in opencode2-plugin/thalamus/index.ts).
 pub const TOOL_NOT_SELECTED: &str = "tool_not_selected";
@@ -249,12 +255,15 @@ impl Endpoint {
                 // OpenCode stores a turn's prompt before it asks for the model request, so
                 // the session's new messages are brought in first: the runner then knows
                 // the request's run, and reads made while the request is in flight serve
-                // the prompt it carries.
+                // the prompt it carries. When the runner already stores the newest message
+                // the request carries, there is nothing to bring in and the server is not
+                // asked. `fresh` is whether this request's pass found anything new.
+                let mut fresh = false;
                 if step {
-                    self.host
-                        .bring_in(session)
-                        .await
-                        .map_err(|error| bring_in_failure(&error))?;
+                    let newest = value["newest"].as_str().filter(|mid| !mid.is_empty());
+                    if self.bring_in_needed(session, newest) {
+                        fresh = self.bring_in(session).await?;
+                    }
                     phases.mark("bring_in");
                 }
                 // A plan change applies only at a run boundary: a model request is offered
@@ -356,8 +365,9 @@ impl Endpoint {
                         .record_request_first(reference, rendered)
                         .await
                         .map_err(|_| "shim_unavailable")?;
-                    if let Some(refused) =
-                        self.step_limits(reference, session, &mut surface).await?
+                    if let Some(refused) = self
+                        .step_limits(reference, session, &mut surface, fresh)
+                        .await?
                     {
                         return Ok(json!({"managed": true, "refused": refused}));
                     }
@@ -513,17 +523,51 @@ impl Endpoint {
         }
     }
 
+    /// Whether a model request of session `native` whose newest stored message is `newest`
+    /// needs the session's new messages brought in before it is answered: it does unless
+    /// the runner already stores that message. This reads the runner's store alone, so it
+    /// doesn't know of a stored message OpenCode rewrote in place since the last pass,
+    /// which only the driver tracks and a pass reads again.
+    fn bring_in_needed(&self, native: &str, newest: Option<&str>) -> bool {
+        let (Some(mid), Some((_, reference))) = (newest, self.host.hosted(native)) else {
+            return true;
+        };
+        !self.runner.message_stored(&reference, mid).unwrap_or(false)
+    }
+
+    /// Bring session `native`'s new messages in, answering whether the pass found
+    /// anything new. The host's pass doesn't report that, so a pass that ran counts as
+    /// having found something, and the request's limits bring the session in again.
+    async fn bring_in(&self, native: &str) -> Result<bool, &'static str> {
+        #[cfg(test)]
+        {
+            *STEP_PASSES
+                .lock()
+                .unwrap()
+                .entry(native.to_owned())
+                .or_default() += 1;
+        }
+        self.host
+            .bring_in(native)
+            .await
+            .map_err(|error| bring_in_failure(&error))?;
+        Ok(true)
+    }
+
     /// Put the run limits the session froze on a model request's surface, and answer a
     /// refusal code when the request is past its run's step limit, or continues a run
     /// that already ended. Steps are counted from the run's stored answers, so the
-    /// session's finished messages are brought in first. A request in the run's last
-    /// allowed step, or any request of a run with an output limit, is remembered: the
-    /// first so its tool calls are not run, both so a continuation is refused.
+    /// session's finished messages are brought in again first, unless the request's own
+    /// pass found nothing new (`fresh` false, also when it needed none): the stored
+    /// answers are then already current. A request in the run's last allowed step, or any
+    /// request of a run with an output limit, is remembered: the first so its tool calls
+    /// are not run, both so a continuation is refused.
     async fn step_limits(
         &self,
         reference: &str,
         session: &str,
         surface: &mut Value,
+        fresh: bool,
     ) -> Result<Option<&'static str>, &'static str> {
         let mut limits = self
             .runner
@@ -533,11 +577,8 @@ impl Endpoint {
             return Ok(None);
         }
         // The step count and the output cut are both read from the run's stored answers.
-        if limits["max_steps"].is_u64() || limits["max_output_tokens"].is_u64() {
-            self.host
-                .bring_in(session)
-                .await
-                .map_err(|error| bring_in_failure(&error))?;
+        if fresh && (limits["max_steps"].is_u64() || limits["max_output_tokens"].is_u64()) {
+            self.bring_in(session).await?;
             limits = self
                 .runner
                 .step_limits(reference)
@@ -674,7 +715,10 @@ mod tests {
         let failed = |text: String| bring_in_failure(&crate::Error::from(text));
         assert_eq!(failed(format!("{BUSY_PASS}{SESSION_BUSY}")), SESSION_BUSY);
         assert_eq!(failed(format!("{BUSY_PASS}{STORE_BUSY}")), STORE_BUSY);
-        assert_eq!(failed(format!("{BUSY_PASS}undo_line_changed")), SESSION_BUSY);
+        assert_eq!(
+            failed(format!("{BUSY_PASS}undo_line_changed")),
+            SESSION_BUSY
+        );
         assert_eq!(
             failed("reading the server failed: connection refused".into()),
             "shim_unavailable"

@@ -86,8 +86,10 @@ export type PlanNote = { after: string; texts: string[] };
 // POST /oc2/surface. A plain call answers the session's surface (`session_change::surface`
 // with `managed: true`); a model request's (`step: true`) adds its render plan, limits
 // and turn notes, or refuses the request. `provider` and `model` name where the request
-// goes, which decides the plan-note form the module chooses.
-export type SurfaceBody = { session_id: string; step?: true; at_ms?: number; model?: string; provider?: string };
+// goes, which decides the plan-note form the module chooses. `newest` is the id of the
+// newest stored message the request carries; the module brings the session's new
+// messages in from OpenCode first only when it doesn't store that one yet.
+export type SurfaceBody = { session_id: string; step?: true; at_ms?: number; model?: string; provider?: string; newest?: string };
 export type Surface = {
   managed: true;
   // The step's refusal code, such as `compaction_unavailable` or `tool_result_unrecorded`.

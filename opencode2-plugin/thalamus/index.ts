@@ -94,6 +94,17 @@ function asRequestMessages(messages: readonly Message[]): SessionContext["messag
   return messages as SessionContext["messages"];
 }
 
+// The id of the newest stored message a model request carries: OpenCode gives each message
+// built from a stored row that row's id, except a tool result (which follows its call's
+// message), an instruction update and an effort marker, so it is the last id listed.
+export function newestId(messages: readonly Message[] | undefined): string | undefined {
+  for (let at = (messages?.length ?? 0) - 1; at >= 0; at--) {
+    const id = messages![at]?.id;
+    if (typeof id === "string" && id) return id;
+  }
+  return undefined;
+}
+
 // OpenCode 2 runs a plugin's setup once per project folder, but the token pipe can be
 // read only once, so every copy of the plugin in the process shares one read.
 const LINK = Symbol.for("thalamus.opencode2.link");
@@ -353,13 +364,17 @@ export function createThalamus({
   // With `step`, the surface of a model request: the module runs the session's
   // compaction first and answers the view's render plan, or refuses the request. `model`
   // is the model the request goes to, which tells the module whether the request can carry
-  // turn notes, and which form a plan note takes on its provider's protocol.
-  async function surfaceOf(sessionID: string, step = false, model: SessionContext["model"] | undefined = undefined) {
+  // turn notes, and which form a plan note takes on its provider's protocol. `newest` is
+  // the newest stored message the request carries: when the module already stores it,
+  // it has nothing to bring in from OpenCode before answering.
+  async function surfaceOf(sessionID: string, step = false, model: SessionContext["model"] | undefined = undefined,
+    newest: string | undefined = undefined) {
     // A request's `at_ms` is when it is rendered, by OpenCode's clock: its reply is
     // stamped later, which is how the module knows the view it was produced under.
     const body: SurfaceBody = step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID };
     if (step && typeof model?.id === "string" && model.id) body.model = model.id;
     if (step && typeof model?.providerID === "string" && model.providerID) body.provider = model.providerID;
+    if (step && newest !== undefined) body.newest = newest;
     const until = now() + (step ? STEP_MS : ROUTE_MS);
     let answer = await call("/oc2/surface", body, until - now());
     let failed = moduleFailure(answer);
@@ -424,7 +439,7 @@ export function createThalamus({
 
   async function render(ctx: HostContext, event: SessionContext, timing: Timing) {
     const asked = now();
-    const surface = await surfaceOf(event.sessionID, true, event.model);
+    const surface = await surfaceOf(event.sessionID, true, event.model, newestId(event.messages));
     timing.wait_ms = now() - asked;
     timing.view_version = Number.isSafeInteger(surface.view_version) ? surface.view_version! : null;
     // The session's live turn notes, which the auth plugin reads through the routing

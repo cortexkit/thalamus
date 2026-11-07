@@ -473,6 +473,23 @@ test("a request carries the module's rides after their calls' results", async ()
   assert.equal(endpoint.calls.find((c) => c.path === "/oc2/surface")!.body.step, true);
 });
 
+test("a request names the newest stored message it carries", async () => {
+  const endpoint = module({ "/oc2/surface": plan, "/oc2/step/rendered": {} });
+  const thalamus = createThalamus({ call: endpoint.call });
+  await thalamus.context(context(), request({ sessionID: "ses_1", tools: { board: {} }, messages: [
+    { id: "msg_u1", role: "user", content: "go" },
+    { id: "msg_a1", role: "assistant", content: [{ type: "tool-call", id: "call_1" }] },
+    // A tool result and an instruction update carry no id of their own.
+    { role: "tool", content: [{ type: "tool-result", id: "call_1", result: { type: "text", value: "done" } }] },
+    { role: "system", content: [{ type: "text", text: "Updated instructions." }] },
+  ] }));
+  // A request carrying no stored message names none.
+  await thalamus.context(context(), request({ sessionID: "ses_1", tools: { board: {} }, messages: [] }));
+  await thalamus.prompt(context(), delivered());
+  assert.deepEqual(endpoint.calls.filter((c) => c.path === "/oc2/surface").map((c) => c.body.newest),
+    ["msg_a1", undefined, undefined]);
+});
+
 test("a request names its model, and the module's turn notes reach the routing accessor", async () => {
   installRouting(fake<ModuleCall>(async () => ({})));
   const notes = [{ after_tool_use_id: "toolu_1", text: "Reduce your context." }];
