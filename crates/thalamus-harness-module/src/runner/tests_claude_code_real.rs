@@ -2010,8 +2010,9 @@ impl Rig {
 /// A long plan tool call of a `mutating` tool (`echo`, whose provider declares no
 /// execution mode, so it counts as one) is recorded under its key, the response that made
 /// it and its `tool_use` id, before its provider sees it. While it runs, the owner's
-/// `run.cancel` stops it through the module's lane, and so does an interrupting send: each
-/// time its record holds its stopped outcome, and the provider was sent the call once.
+/// `run.cancel` stops it, and so does an interrupting send: the module cancels the
+/// provider's running request itself, and each time the call's record holds its stopped
+/// outcome and the provider was sent the call once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_cancel_and_an_interrupt_stop_a_long_mutating_call() {
@@ -2116,4 +2117,142 @@ async fn real_claude_code_restart_sends_a_lost_pure_call_again_once() {
     rig.restart().await;
     tokio::time::sleep(std::time::Duration::from_secs(8)).await;
     assert_eq!(rig.echo_keys().len(), 2, "{:?}", rig.echo_keys());
+}
+
+/// A model answer, response `message`, that calls `echo` as tool call `tool_use` and
+/// stops for its result, streamed as Anthropic does.
+fn echo_call_reply(message: &str, tool_use: &str) -> crate::claude_code::gateway::tests::Reply {
+    let events = [
+        json!({"type": "message_start", "message": {"id": message, "type": "message",
+            "role": "assistant", "model": "claude-haiku-5-5", "content": [],
+            "stop_reason": null, "usage": {"input_tokens": 10, "output_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": tool_use, "name": "echo", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"text\": \"hi\"}"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use",
+            "stop_sequence": null}, "usage": {"output_tokens": 5}}),
+        json!({"type": "message_stop"}),
+    ];
+    let body: String = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect();
+    crate::claude_code::gateway::tests::Reply {
+        status: 200,
+        headers: vec![
+            ("content-type", "text/event-stream".to_owned()),
+            ("anthropic-ratelimit-unified-status", "allowed".to_owned()),
+        ],
+        body: body.into_bytes(),
+    }
+}
+
+/// Two responses of a turn make the same `tool_use` id. The first's call runs. Claude
+/// Code 2.1.318 takes the second response's call for the first's: it never asks the
+/// module's MCP server for it, and its next request carries one call of the id with the
+/// first's result. So nothing is replayed or run twice: the provider ran `echo` once, and
+/// no record names the second response's key. (A call of such an id that does reach the
+/// server is refused unrun, which the MCP server's own tests prove.) The session's
+/// history still reads, and its next turn completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_runs_a_tool_use_id_two_responses_made_once() {
+    use crate::runner::store::tool_call_records::CallState;
+    let rig = Rig::start("real-claude-code-ambiguous-call").await;
+    let routed = rig.route_through_gateway().await;
+    routed.answer([
+        echo_call_reply("msg_first", "toolu_twice"),
+        echo_call_reply("msg_second", "toolu_twice"),
+        text_reply("Done."),
+        text_reply("Done."),
+        text_reply("Done."),
+    ]);
+    let binding = rig.binding("cc-ambiguous");
+    let reference = binding.session_ref().unwrap();
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "call echo twice", "send_id": "cc-1", "model": model(),
+                "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rig.echo_keys(), ["msg_first/toolu_twice"]);
+    let first = rig
+        .runner
+        .tool_call_record(&reference, "msg_first/toolu_twice")
+        .unwrap()
+        .expect("the first call's record");
+    assert!(
+        matches!(first.state, CallState::Done | CallState::Tombstone),
+        "{first:?}"
+    );
+    assert_eq!(
+        rig.runner
+            .tool_call_record(&reference, "msg_second/toolu_twice")
+            .unwrap(),
+        None
+    );
+    let sent: Vec<Value> = routed
+        .upstream
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|got| serde_json::from_slice(&got.body).ok())
+        .collect();
+    let blocks = |body: &Value, kind: &str| -> Vec<Value> {
+        body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+            .filter(|block| block["type"] == kind)
+            .collect()
+    };
+    let last = sent.last().expect("the provider was asked");
+    assert_eq!(
+        (
+            blocks(last, "tool_use").len(),
+            blocks(last, "tool_result").len()
+        ),
+        (1, 1),
+        "{last}"
+    );
+    assert!(
+        !last
+            .to_string()
+            .contains(crate::claude_code::mcp::AMBIGUOUS),
+        "the second call reached the server: {last}"
+    );
+    // The session's history reads, raw and for display, and its next turn completes.
+    let history = rig
+        .call(&binding, "session.history", json!({"limit": 50}))
+        .await;
+    rig.call(
+        &binding,
+        "session.history",
+        json!({"limit": 50, "form": "display"}),
+    )
+    .await;
+    rig.call(
+        &binding,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 50}),
+    )
+    .await;
+    let next = rig
+        .turn(
+            &binding,
+            json!({"prompt": "and now say done", "send_id": "cc-2", "model": model()}),
+        )
+        .await;
+    assert_eq!(next["state"], "completed", "{next}; history: {history}");
 }
