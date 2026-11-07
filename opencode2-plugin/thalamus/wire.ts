@@ -108,6 +108,29 @@ export type Surface = {
   limits?: { max_output_tokens?: number | null; final_step?: boolean };
   turn_notes?: TurnNote[];
   plan_notes?: PlanNote[];
+  // A head's model request is numbered (`opencode2::endpoint`), and the plugin names the
+  // number when it reports what it served (`StepRenderedBody.served`), so the module pairs
+  // the report with this answer.
+  serve_id?: number;
+  // A fork's model request (`runner::fork`): what to rebuild the head's request from.
+  fork?: ForkStep;
+};
+
+// What a fork's model request is built from: the head's last served request, named by
+// the head's session, the newest stored message the request carried and the compaction
+// marker it was built from, the module's answer to that request's step, and the digest
+// the plugin recorded when it served it. `branch` lists the child session's stored
+// messages that are the fork's earlier questions and answers, and `question` is the one
+// this request asks.
+export type ForkStep = {
+  head: string;
+  digest: string;
+  parts?: Record<string, string>;
+  newest: string | null;
+  marker: string | null;
+  surface: Surface;
+  branch: string[];
+  question: string;
 };
 
 // POST /oc2/surface/confirm (`Runner::confirm_surface`): the surface after the
@@ -167,6 +190,13 @@ export type StepRenderedBody = {
   cached: boolean;
   // The `after` of each plan note whose anchor message the request no longer carried.
   plan_notes_missing?: string[];
+  // What a head's request handed OpenCode, for forks to rebuild it: the step answer's
+  // `serve_id`, the request's digest (fork.ts `servedDigest`) and each part's
+  // (`servedParts`), the newest stored message it carried, the compaction marker it was
+  // built from, and the model it went to, which a fork's child session is created on.
+  served?: {
+    serve_id: number; digest: string; parts: Record<string, string>; newest: string | null; marker: string | null; model: unknown;
+  };
 };
 
 // POST /oc2/routing (`Runner::route_account`): an auth plugin's account question or

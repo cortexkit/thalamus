@@ -46,6 +46,10 @@ pub(crate) fn chains() -> Vec<(&'static str, &'static [Migration])> {
             crate::runner::store::tool_call_records::MIGRATIONS,
         ),
         (
+            crate::runner::store::forks::NAMESPACE,
+            crate::runner::store::forks::MIGRATIONS,
+        ),
+        (
             crate::runner::store::HISTORY_REWRITE_NAMESPACE,
             crate::runner::store::HISTORY_REWRITE_MIGRATIONS,
         ),

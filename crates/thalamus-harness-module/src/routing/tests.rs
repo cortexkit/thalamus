@@ -590,3 +590,95 @@ async fn the_plugins_hold_cap_is_forwarded_only_when_it_sent_one() {
         "routing keeps its default"
     );
 }
+
+/// A fork attempt's account request carries exactly the head's frozen route, its own
+/// conversation key and admission id, the head's account as a request, and no wait for a
+/// held account (llm-runner `fork_answer.routing_admission`); its release is the same
+/// `run_finished` observation a head run's admission gets. Nothing is kept for the head's
+/// session, so a head report or run end never touches it.
+#[tokio::test]
+async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    let requested = Choice {
+        account_id: "a".into(),
+        credential_id: "c".into(),
+    };
+    let admitted = relay
+        .fork_account_for(ForkAccountRequest {
+            provider: "anthropic",
+            model: "opus",
+            conversation_key: "fork:k",
+            admission_id: "fork:a",
+            requested: &requested,
+        })
+        .await;
+    assert_eq!(
+        admitted,
+        ForkAdmission::Admitted(ForkAdmitted {
+            admission_id: "fork:a".into(),
+            module: "router".into(),
+            account: requested.clone(),
+            service_tier: None,
+        })
+    );
+    {
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "route.account_for");
+        assert_eq!(
+            calls[0].2,
+            json!({
+                "provider": "anthropic",
+                "model": "opus",
+                "conversation_key": "fork:k",
+                "admission_id": "fork:a",
+                "hold_wait_max_s": 0,
+                "requested_account": {"account_id": "a", "credential_id": "c"},
+            })
+        );
+    }
+    assert!(
+        relay.latest_admission("fork:k").is_none(),
+        "a fork's admission is never a session's latest"
+    );
+    relay.fork_release("router", "fork:a", "fork-run");
+    assert_eq!(
+        fake.observations(1).await,
+        vec![json!({
+            "kind": "run_finished",
+            "admission_id": "fork:a",
+            "event_id": "fork:a:end:run_finished",
+            "run_id": "fork-run",
+        })]
+    );
+    // Routing's refusal keeps its code, and a tier routing chose comes back as chosen.
+    *fake.answer.lock().unwrap() = Err(json!({"code": "account_hold"}));
+    assert_eq!(
+        relay
+            .fork_account_for(ForkAccountRequest {
+                provider: "anthropic",
+                model: "opus",
+                conversation_key: "fork:k",
+                admission_id: "fork:b",
+                requested: &requested,
+            })
+            .await,
+        ForkAdmission::Refused("account_hold".into())
+    );
+    *fake.answer.lock().unwrap() =
+        Ok(json!({"account":{"account_id":"a","credential_id":"c"},"service_tier_chosen":"fast"}));
+    let ForkAdmission::Admitted(fast) = relay
+        .fork_account_for(ForkAccountRequest {
+            provider: "anthropic",
+            model: "opus",
+            conversation_key: "fork:k",
+            admission_id: "fork:c",
+            requested: &requested,
+        })
+        .await
+    else {
+        panic!("admitted");
+    };
+    assert_eq!(fast.service_tier.as_deref(), Some("fast"));
+}

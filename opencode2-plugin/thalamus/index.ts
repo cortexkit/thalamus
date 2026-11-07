@@ -21,6 +21,7 @@ import type {
   ToolContext,
   ToolEditor,
 } from "./host.ts";
+import { branchMessages, differingParts, FORK_BASE_UNAVAILABLE, rebuildFromMarker, servedDigest, servedParts, servedRows } from "./fork.ts";
 import { rememberHostMedia } from "./host-media.ts";
 import { carriesRides, placePlanNotes, renderWithPlan, UNRECORDED_RENDER_EPOCH, withRides } from "./render.ts";
 import type { Message } from "./render.ts";
@@ -30,6 +31,7 @@ import { load } from "./vendor/compaction-view/index.mjs";
 import type {
   ConfirmAnswer,
   ConfirmBody,
+  ForkStep,
   ModuleCall,
   NotHosted,
   PlanTool,
@@ -90,7 +92,15 @@ function moduleFailure(answer: unknown): string | null {
 // wait on the module's answer and the view the request rendered from. `missing` names the
 // plan notes whose anchor message the request didn't carry, and `cached` whether the
 // rows kept below the session's compaction marker came from the plugin's cache.
-type Timing = { wait_ms: number; view_version: number | null; missing: string[]; cached: boolean };
+// `served` is what a head's request handed OpenCode, which the module keeps so a fork can
+// rebuild it (`StepRenderedBody.served`).
+type Timing = {
+  wait_ms: number;
+  view_version: number | null;
+  missing: string[];
+  cached: boolean;
+  served?: NonNullable<StepRenderedBody["served"]>;
+};
 
 // The messages a render hands back to OpenCode: OpenCode's own message objects, copies of
 // them with parts replaced, and inserted text messages, all in the shapes OpenCode itself
@@ -438,6 +448,7 @@ export function createThalamus({
       view_version: timing.view_version, cached: timing.cached,
     };
     if (timing.missing.length) report.plan_notes_missing = timing.missing;
+    if (timing.served) report.served = timing.served;
     setTimeout(() => {
       Promise.resolve().then(() => call("/oc2/step/rendered", report, ROUTE_MS)).catch(() => {});
     }, 0);
@@ -445,9 +456,13 @@ export function createThalamus({
 
   async function render(ctx: HostContext, event: SessionContext, timing: Timing) {
     const asked = now();
-    const surface = await surfaceOf(event.sessionID, true, event.model, newestId(event.messages));
+    const newest = newestId(event.messages);
+    const surface = await surfaceOf(event.sessionID, true, event.model, newest);
     timing.wait_ms = now() - asked;
     timing.view_version = Number.isSafeInteger(surface.view_version) ? surface.view_version! : null;
+    // A fork's request is the head's last request rebuilt, with the fork's own messages
+    // after it.
+    if (surface.fork) return renderFork(ctx, event, surface.fork);
     // The lowering rules the plan's view renders by. A session without a view's epoch
     // renders by the rules every request was rendered by before epochs were recorded.
     const epoch = Number.isSafeInteger(surface.render_epoch) ? surface.render_epoch! : UNRECORDED_RENDER_EPOCH;
@@ -474,6 +489,8 @@ export function createThalamus({
     event.system = typeof surface.system_text === "string" ? [{ type: "text", text: surface.system_text }] : [];
     // A session whose plan names a compaction provider renders from its view's plan.
     let rows: StoredRow[] | undefined;
+    // The compaction marker the request is built from, if any.
+    let marker: string | null = null;
     if (surface.plan) {
       rememberHostMedia(event.messages);
       rows = await ctx.session.context({ sessionID: event.sessionID });
@@ -482,6 +499,7 @@ export function createThalamus({
       // The rows the view keeps below the marker are read back from OpenCode through
       // the module and rebuilt as OpenCode would build them.
       if (rows[0]?.type === "compaction") {
+        marker = rows[0].id;
         const below = await keptBelow(event.sessionID, rows[0].id);
         timing.cached = below.cached;
         messages = [...below.rows.flatMap((row) => restoreRow(row, event.model)), ...messages];
@@ -516,6 +534,74 @@ export function createThalamus({
       input: structuredClone(inputSchema(tool)) as SessionContext["tools"][string]["input"],
     }]));
     if (surface.install === true) await confirm(event.sessionID, surface.generation, true);
+    // The request as handed to OpenCode, for a fork to rebuild and check. A digest that
+    // can't be computed leaves the request unrecorded, so no fork is based on it; the
+    // request itself goes out unchanged.
+    if (Number.isSafeInteger(surface.serve_id)) {
+      try {
+        timing.served = {
+          serve_id: surface.serve_id!, digest: servedDigest(event), parts: servedParts(event),
+          newest: newest ?? null, marker, model: event.model,
+        };
+      } catch (error) {
+        onError(error);
+      }
+    }
+  }
+
+  // A fork's model request (llm-runner `fork_answer`), in the head's empty child session.
+  // The head's last served request is rebuilt from the head's stored rows and the module's
+  // answer to that request's step, exactly as `render` built it then, and checked against
+  // the digest recorded when it was served. Only an exact rebuild goes out, with the
+  // fork's earlier questions and answers and its new question after it; anything else is
+  // refused `fork_base_unavailable`, so a fork never sends near-identical bytes.
+  async function renderFork(ctx: HostContext, event: SessionContext, fork: ForkStep) {
+    const base = fork.surface;
+    const epoch = Number.isSafeInteger(base.render_epoch) ? base.render_epoch! : UNRECORDED_RENDER_EPOCH;
+    // The auth plugin writes the head's turn notes into the fork's request too, as it did
+    // into the head's.
+    rememberTurnNotes(event.sessionID, base.turn_notes);
+    // The head's tools are offered byte for byte, but the gate refuses every call a
+    // fork's model makes: a fork only answers.
+    allowed.set(event.sessionID, new Map());
+    const tools = Array.isArray(base.tools) ? base.tools.filter((tool) => typeof tool?.name === "string") : [];
+    const offered: SessionContext["tools"] = event.tools ?? {};
+    if (tools.some((tool) => !offered[tool.name])) throw failure(FORK_BASE_UNAVAILABLE);
+    const cut = servedRows(await ctx.session.context({ sessionID: fork.head }), { newest: fork.newest, marker: fork.marker });
+    if (!cut) throw failure(FORK_BASE_UNAVAILABLE);
+    let rows: StoredRow[] = cut;
+    let messages: readonly Message[] = rebuildFromMarker(cut, event.model);
+    if (fork.marker !== null) {
+      const below = await keptBelow(fork.head, fork.marker);
+      messages = [...below.rows.flatMap((row) => restoreRow(row, event.model)), ...messages];
+      rows = [...below.rows, ...rows];
+    }
+    const system: SessionContext["system"] = typeof base.system_text === "string" ? [{ type: "text", text: base.system_text }] : [];
+    if (base.plan) messages = renderWithPlan(messages, rows, base.plan, await clean(), epoch);
+    const items = base.plan?.items ?? base.ride_plan?.items;
+    if (carriesRides(items)) messages = withRides(messages, rows, items, epoch);
+    messages = placePlanNotes(messages, base.plan_notes).messages;
+    let options = event.options;
+    const cap = base.limits?.max_output_tokens;
+    if (Number.isSafeInteger(cap) && cap! > 0) {
+      const own = options?.maxTokens;
+      options = { ...options, maxTokens: Number.isSafeInteger(own) && own! > 0 ? Math.min(own!, cap!) : cap! };
+    }
+    const offeredTools: SessionContext["tools"] = Object.fromEntries(tools.map((tool) => [tool.name, {
+      description: typeof tool.description === "string" ? tool.description : "",
+      input: structuredClone(inputSchema(tool)) as SessionContext["tools"][string]["input"],
+    }]));
+    const rebuilt = { system, messages: asRequestMessages(messages), tools: offeredTools, model: event.model, options };
+    if (servedDigest(rebuilt) !== fork.digest) {
+      // The message names which parts differ, for the module's log; never their content.
+      const parts = differingParts(rebuilt, fork.parts).join(",") || "order";
+      throw Object.assign(new Error(`${FORK_BASE_UNAVAILABLE}: the rebuilt request differs from the head's in ${parts}`),
+        { code: FORK_BASE_UNAVAILABLE });
+    }
+    event.system = system;
+    event.messages = asRequestMessages([...messages, ...branchMessages(event.messages, new Set([...fork.branch, fork.question]))]);
+    event.tools = offeredTools;
+    event.options = options;
   }
 
   // The rows the view keeps below compaction marker `marker`, oldest first, and whether

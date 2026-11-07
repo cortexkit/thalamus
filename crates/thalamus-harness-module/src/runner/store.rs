@@ -29,6 +29,8 @@ pub(crate) mod display_rules;
 #[allow(dead_code)]
 pub(crate) mod entries;
 pub(crate) mod entry_codec;
+// Fork answers' records, in a namespace of their own (`runner::fork`).
+pub(crate) mod forks;
 pub(crate) mod harness_content;
 pub(crate) mod media;
 pub(crate) mod media_backfill;
@@ -992,6 +994,7 @@ impl Store {
         media_backfill::enable(&store)?;
         session_parts::enable(&store)?;
         tool_call_records::enable(&store)?;
+        forks::enable(&store)?;
         let opened = Self {
             db: store,
             content,

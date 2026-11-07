@@ -161,6 +161,15 @@ fn secret_eq(expected: &str, supplied: &str) -> bool {
     difference == 0
 }
 
+/// A fork's child session between its questions: a model request is refused, so nothing
+/// is ever sent there unmanaged; any other call is refused too.
+fn fork_idle(path: &str) -> Value {
+    match path {
+        SURFACE => json!({"managed": true, "refused": crate::runner::fork::NOT_ASKING}),
+        _ => json!({"accepted": false, "reason": crate::runner::fork::NOT_ASKING}),
+    }
+}
+
 impl Endpoint {
     pub fn new(runner: Arc<Runner>, host: Arc<Opencode2Host>) -> Arc<Self> {
         let transport = Arc::new(Transport::default());
@@ -269,7 +278,20 @@ impl Endpoint {
             return (StatusCode::UNAUTHORIZED, json!({"error": "not_admitted"}));
         }
         let session = value["session_id"].as_str().unwrap_or_default().to_owned();
+        // A fork's child session asking its question now: answered for the fork
+        // (`runner::fork`), never as a hosted session.
+        if let Some(flight) = self.host.forks().flight(&session) {
+            return (
+                StatusCode::OK,
+                self.fork_request(&flight, path, &value).await,
+            );
+        }
         let Some((key, reference)) = self.host.hosted(&session) else {
+            // A fork's child session between its questions: whatever asks for a model
+            // request there is refused, never sent unmanaged.
+            if self.runner.fork_child(&session) {
+                return (StatusCode::OK, fork_idle(path));
+            }
             // Not a session the module hosts: the plugin leaves it alone.
             return (StatusCode::OK, json!({"managed": false}));
         };
@@ -461,6 +483,9 @@ impl Endpoint {
                             "a model step was refused: its plan notes could not be read");
                         return Ok(json!({"managed": true, "refused": "plan_notes_unavailable"}));
                     }
+                    // Numbered and kept until the plugin reports the request it served from
+                    // it, which a fork of this head is then based on.
+                    self.host.forks().answered(session, &mut surface);
                 }
                 Ok(surface)
             }
@@ -567,6 +592,10 @@ impl Endpoint {
                     .take(64)
                     .collect();
                 self.runner.plan_notes_lost(reference, &missing).await;
+                // What the request handed OpenCode, which a fork of this head is based on.
+                if let Some(served) = value.get("served") {
+                    self.host.forks().served(session, served);
+                }
                 Ok(json!({}))
             }
             ROWS => {
@@ -580,6 +609,53 @@ impl Endpoint {
                 Ok(json!({"row_texts": texts}))
             }
             _ => Err("unknown_route"),
+        }
+    }
+
+    /// The plugin's call `path` for a fork's child session while `flight` is the fork's
+    /// question (`runner::fork`). A model request is answered with what the plugin
+    /// rebuilds the head's request from, after the fork's own account admission; the
+    /// prompt's surface is the head's tools, so registering them changes nothing; a
+    /// refused request is recorded for the question; no tool ever runs.
+    async fn fork_request(
+        &self,
+        flight: &crate::runner::fork::Flight,
+        path: &str,
+        value: &Value,
+    ) -> Value {
+        match path {
+            SURFACE if value["step"] == true => self.runner.fork_step(flight).await,
+            SURFACE => flight.tools.clone(),
+            STEP_REFUSED => {
+                let reason = value["reason"]
+                    .as_str()
+                    .filter(|reason| {
+                        !reason.is_empty()
+                            && reason.len() <= 64
+                            && reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    })
+                    .unwrap_or("fork_step_refused");
+                // What failed, as the plugin reports it, only to the log.
+                let detail: String = value["detail"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(300)
+                    .collect();
+                tracing::info!(target: "opencode2", fork = %flight.fork_id, %reason, %detail,
+                    "the plugin refused a fork's model request");
+                flight.refuse(crate::runner::Refusal::new(
+                    reason,
+                    &format!("the fork's model request was refused: {detail}"),
+                    None,
+                ));
+                json!({})
+            }
+            ROUTING if value["op"] == "account_for" => json!({"choice": flight.choice()}),
+            TOOLS_EXECUTE | TOOLS_WAIT | TOOLS_CANCEL => {
+                json!({"accepted": false, "reason": crate::runner::fork::TOOL_CALL_REFUSED})
+            }
+            _ => json!({}),
         }
     }
 

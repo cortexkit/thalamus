@@ -27,6 +27,8 @@ mod dispatched_calls;
 mod event_publish;
 mod events;
 pub mod export;
+// Fork answers (llm-runner `fork_answer`) on OpenCode 2 heads.
+pub(crate) mod fork;
 mod head_selection;
 mod history;
 pub mod host;
@@ -472,6 +474,11 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // reads serve the stored prefix, and a send is accepted at once but its run starts
     // once the whole history is stored (`Runner::intakes`).
     groups::HISTORY_INTAKE,
+    // A fork answers side questions against the head's last served request in an empty
+    // child session of the head, which shares the head's prompt cache: the plugin
+    // rebuilds the head's request, checks it against the digest recorded when it was
+    // served, and appends the fork's questions (`runner::fork`).
+    groups::FORK_ANSWER,
 ];
 pub const OPS_OPENCODE2: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -502,6 +509,9 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_OUTPUT_REF_READ,
     // A Thalamus extension, not an llm-runner op: core moves a held head to Broca with it.
     export::SESSION_EXPORT,
+    ops::SESSION_FORK_PREPARE,
+    ops::SESSION_FORK_ASK,
+    ops::SESSION_FORK_END,
 ];
 /// The delivery list modes OpenCode 2 sessions take. Its plugin appends a `tool_result`
 /// send to the tool result it rode, and hands a `turn_system` send to the session's
@@ -630,6 +640,7 @@ fn describe_opencode2_contract() -> cortexkit_role_llm_runner::describe::RoleDes
             .collect(),
     )
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
+    .with_fork_idle_s(fork::FORK_IDLE_S)
 }
 
 pub fn describe_pi() -> Value {
@@ -711,6 +722,7 @@ pub fn serves(method: &str, _params: Option<&Value>) -> bool {
         || UNSERVED_OPS.contains(&method)
         || method == HOST_START_EXTENSION
         || method == export::SESSION_EXPORT
+        || fork::OPS.contains(&method)
         || compaction::COMPACTION_RUNNER_OPS.contains(&method)
 }
 
@@ -1903,6 +1915,11 @@ impl Runner {
         if !self.serves_method(method) {
             return Err(Refusal::invalid("method"));
         }
+        // Fork operations admit their own callers, the principals a plan lists in
+        // `fork_callers`, and never write the head's session (`runner::fork`).
+        if fork::OPS.contains(&method) && declares_group(binding.harness(), groups::FORK_ANSWER) {
+            return text(self.fork_dispatch(binding, method, &params).await?);
+        }
         self.admit_session(binding, method)?;
         if matches!(
             method,
@@ -1911,6 +1928,16 @@ impl Runner {
             if let Some(plan) = params.get("plan") {
                 plan::check_output_refs(plan, groups_for_harness(self.mode, binding.harness()))?;
             }
+        }
+        // A plan's fork callers are checked before anything is written.
+        let fork_plan = matches!(
+            method,
+            ops::SESSION_SEND | ops::SESSION_REFRESH | ops::SESSION_ADOPT | HOST_START_EXTENSION
+        )
+        .then(|| params.get("plan").cloned())
+        .flatten();
+        if let Some(plan) = &fork_plan {
+            self.fork_check_plan(binding, plan)?;
         }
         // A send's display marks are refused before anything is written, the wake of a
         // parked session below included.
@@ -1951,7 +1978,7 @@ impl Runner {
             let reference = binding.session_ref()?;
             self.awaken(&reference).await?;
         }
-        match method {
+        let answered = match method {
             ops::ROLE_DESCRIBE => {
                 if self.mode == crate::config::ModuleMode::PiHeads {
                     return text(describe_pi());
@@ -2041,7 +2068,17 @@ impl Runner {
             // Subscriptions stream; the wire serves them through `subscribe`.
             ops::SESSION_SUBSCRIBE => Err(Refusal::invalid("method")),
             _ => Err(Refusal::invalid("method")),
+        };
+        // An accepted plan names the session's fork callers: an admitting one when none
+        // are recorded yet, a refresh from now on.
+        if let (Ok(_), Some(plan)) = (&answered, &fork_plan) {
+            if method == ops::SESSION_REFRESH {
+                self.fork_refreshed(binding, plan);
+            } else {
+                self.fork_admitted(binding, plan);
+            }
         }
+        answered
     }
 
     pub(crate) fn session(&self, session_ref: &str) -> Result<Option<SessionRecord>, Refusal> {

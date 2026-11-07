@@ -163,6 +163,10 @@ pub fn chain_versions() -> Vec<(&'static str, u32)> {
             crate::runner::store::tool_call_records::VERSION,
         ),
         (
+            crate::runner::store::forks::NAMESPACE,
+            crate::runner::store::forks::VERSION,
+        ),
+        (
             crate::runner::store::EVENT_LINEAGE_NAMESPACE,
             crate::runner::store::EVENT_LINEAGE_VERSION,
         ),
