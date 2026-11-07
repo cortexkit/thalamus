@@ -251,32 +251,33 @@ impl Forks {
             .cloned()
     }
 
-    /// The forks' clock: the wall clock in milliseconds, plus what a test moved it on by
-    /// ([`test_clock_offset_ms`]).
+    /// The forks' clock, in Unix milliseconds: the wall clock, or the time a test set
+    /// ([`test_clock_ms`]).
     pub(crate) fn now_ms(&self) -> u64 {
-        crate::now().0.saturating_add(test_clock_offset_ms())
+        test_clock_ms().unwrap_or_else(|| crate::now().0)
     }
 }
 
-/// The file whose number, in milliseconds, a test build adds to the forks' clock, so the
-/// conformance kit can move a fork past its idle lifetime without waiting it out. The
-/// module runs as its own process there, so the kit writes the file and the module reads
-/// it on every fork operation.
+/// The environment variable naming the file a test build reads the forks' clock from.
+/// The file holds the time in Unix milliseconds, and the clock stands still until the
+/// test writes a later one, so a conformance case can put a fork exactly at the edge of
+/// its idle lifetime without waiting it out. The module runs as its own process there,
+/// so the case writes the file and the module reads it on every fork operation.
 #[cfg(feature = "test-support")]
 pub(crate) const TEST_CLOCK_FILE: &str = "THALAMUS_TEST_FORK_CLOCK_FILE";
 
-/// How far a test moved the forks' clock on ([`TEST_CLOCK_FILE`]); 0 outside test builds.
-fn test_clock_offset_ms() -> u64 {
+/// The time a test set for the forks' clock ([`TEST_CLOCK_FILE`]); `None` outside test
+/// builds, and while the file is missing or holds no number.
+fn test_clock_ms() -> Option<u64> {
     #[cfg(feature = "test-support")]
     {
         if let Some(path) = std::env::var_os(TEST_CLOCK_FILE) {
             return std::fs::read_to_string(path)
                 .ok()
-                .and_then(|text| text.trim().parse().ok())
-                .unwrap_or(0);
+                .and_then(|text| text.trim().parse().ok());
         }
     }
-    0
+    None
 }
 
 /// A fork marked busy ([`Forks::claim`]). Dropping it frees the fork.

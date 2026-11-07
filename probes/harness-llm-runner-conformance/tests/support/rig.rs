@@ -401,6 +401,7 @@ impl Subject {
                 json!({"name":format!("Claude script {n}"),"limit":{"context":1048576,"output":32768}}),
             );
         }
+        start_fork_clock(root)?;
         let harness_config = root.join("harness.json");
         json_file(
             &harness_config,
@@ -1425,20 +1426,36 @@ impl LlmRunnerSubject for Subject {
     }
 }
 
-/// The file, in an instance's root, whose number of milliseconds the module adds to its
-/// forks' idle clock (the module's `THALAMUS_TEST_FORK_CLOCK_FILE`, read on every fork
-/// operation), so a case moves a fork past its idle lifetime without waiting it out.
+/// The file, in an instance's root, holding the time of the module's forks' idle clock in
+/// Unix milliseconds (the module's `THALAMUS_TEST_FORK_CLOCK_FILE`, read on every fork
+/// operation). The clock stands still between advances, so a case can put a fork exactly
+/// at the edge of its idle lifetime.
 const FORK_CLOCK_FILE: &str = "fork-clock";
+
+/// The time the forks' clock of the instance at `root` shows: the file's, or the wall
+/// clock's before the first advance.
+fn fork_clock(root: &Path) -> u64 {
+    std::fs::read_to_string(root.join(FORK_CLOCK_FILE))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64)
+        })
+}
+
+/// Stop the forks' clock of the instance at `root` at the time it shows, unless it is
+/// stopped already (a restart keeps the root and its clock).
+fn start_fork_clock(root: &Path) -> Result<(), HarnessError> {
+    std::fs::write(root.join(FORK_CLOCK_FILE), fork_clock(root).to_string()).map_err(error)
+}
 
 /// Move the forks' clock of the instance at `root` on by `milliseconds`. Expiry is
 /// decided when a fork is next used, so nothing else has to finish first.
 fn advance_fork_clock(root: &Path, milliseconds: u64) -> Result<(), HarnessError> {
-    let file = root.join(FORK_CLOCK_FILE);
-    let now: u64 = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(0);
-    std::fs::write(&file, now.saturating_add(milliseconds).to_string()).map_err(error)
+    let later = fork_clock(root).saturating_add(milliseconds);
+    std::fs::write(root.join(FORK_CLOCK_FILE), later.to_string()).map_err(error)
 }
 
 /// Whether `session` belongs to one of the kit's attachment cases. The kit names each
