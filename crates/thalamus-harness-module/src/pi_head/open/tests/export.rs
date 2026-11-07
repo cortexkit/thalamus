@@ -37,9 +37,31 @@ async fn export(
     call_as(runner, binding, SESSION_EXPORT, params).await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// The test runs on a thread with an 8 MiB stack. In a debug build the Pi head's attach path
+/// polled from this test's own thread needs a little over the default 2 MiB (measured
+/// 2026-11-07: it overflows at 2 MiB and passes at 3 MiB). A release build of the same test
+/// passes on a 512 KiB stack, so production, which runs release code on the runtime's 2 MiB
+/// worker threads, has ample room; only the unoptimized test frames are this large.
+#[test]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
-async fn real_pi_head_exports_for_broca() {
+fn real_pi_head_exports_for_broca() {
+    std::thread::Builder::new()
+        .name("real_pi_head_exports_for_broca".into())
+        .stack_size(8 << 20)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(exports_for_broca())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn exports_for_broca() {
     use crate::runner::test_providers::{attach_to_runner, Mc};
     let f = fixture();
     f.source.senders.store(true, Ordering::SeqCst);
