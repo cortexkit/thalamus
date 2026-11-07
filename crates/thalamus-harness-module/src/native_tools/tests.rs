@@ -604,6 +604,7 @@ async fn native_execution_uses_the_exact_owner_deadline() {
             tool_call_id: "call_deadline",
             call_key: "prt_deadline",
             record: Some(&record),
+            log: None,
         },
         json!({"command":"hold","wait":true}),
     );

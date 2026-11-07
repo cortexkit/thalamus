@@ -1,0 +1,365 @@
+//! Durable records of the plan tool calls a host plugin runs in the module, one per
+//! session and call key (`head_tools`). A call is recorded before it is sent to its
+//! provider, and its outcome before anyone is answered, so however many of its replies
+//! are lost, a repeated `execute` is answered from the record and the provider never sees
+//! the call twice. Its own namespace, so a build without it still opens the store.
+use super::*;
+
+pub(crate) const NAMESPACE: &str = "runner_tool_calls";
+pub(crate) const VERSION: u32 = 1;
+pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
+    version: VERSION,
+    statements: "CREATE TABLE harness_runner_tool_call (session_ref TEXT NOT NULL, call_key TEXT NOT NULL CHECK(length(call_key)>0), tool_call_id TEXT NOT NULL, incarnation TEXT NOT NULL, provider TEXT NOT NULL, tool TEXT NOT NULL, schema_pin TEXT NOT NULL, args_digest TEXT NOT NULL, args TEXT, execution_mode TEXT, scope TEXT NOT NULL, deadline_at INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('dispatched','held','done','unknown','tombstone')), outcome TEXT, provider_key TEXT NOT NULL, dispatches INTEGER NOT NULL CHECK(dispatches>0), changed_at INTEGER NOT NULL, PRIMARY KEY(session_ref,call_key)) WITHOUT ROWID;
+CREATE INDEX harness_runner_tool_call_open ON harness_runner_tool_call(provider,provider_key) WHERE state IN ('dispatched','held');
+CREATE INDEX harness_runner_tool_call_model ON harness_runner_tool_call(session_ref,tool_call_id);",
+}];
+
+pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
+    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
+        return Err("runner tool call schema ahead".into());
+    }
+    Ok(())
+}
+
+/// How long a call's record is kept once the host's history holds the call's result: the
+/// record then only says the call ran, so a late repeat of it is told its result is no
+/// longer held instead of running it again.
+pub(crate) const TOMBSTONE_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// The condition under which the ledger keeps a stored late result however old it is
+/// (`Ledger::keep_late_results_while`): it belongs to a call whose record still waits for
+/// its outcome, under the key the provider was last sent.
+pub(crate) const LATE_KEPT_WHILE: &str = "EXISTS(SELECT 1 FROM harness_runner_tool_call c \
+     WHERE c.provider=harness_late_result.provider AND c.provider_key=harness_late_result.call_key \
+     AND c.state IN ('dispatched','held'))";
+
+/// Where a recorded call stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallState {
+    /// Sent to its provider, with no answer yet.
+    Dispatched,
+    /// The provider holds it: its result comes on the provider's late-results feed.
+    Held,
+    /// Its outcome is recorded.
+    Done,
+    /// Its result was lost and it may have run; it is never sent again.
+    Unknown,
+    /// The host's history holds its result, so the outcome is no longer kept.
+    Tombstone,
+}
+
+impl CallState {
+    fn parse(text: &str) -> rusqlite::Result<Self> {
+        Ok(match text {
+            "dispatched" => Self::Dispatched,
+            "held" => Self::Held,
+            "done" => Self::Done,
+            "unknown" => Self::Unknown,
+            "tombstone" => Self::Tombstone,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        })
+    }
+
+    /// Whether the call still waits for its outcome.
+    pub(crate) fn open(self) -> bool {
+        matches!(self, Self::Dispatched | Self::Held)
+    }
+}
+
+/// One recorded call.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ToolCallRecord {
+    /// The host's durable key for the call.
+    pub call_key: String,
+    /// The model's id for the call, which a later step may reuse.
+    pub tool_call_id: String,
+    /// The module instance that last sent the call to its provider.
+    pub incarnation: String,
+    /// The module that serves the tool.
+    pub provider: String,
+    pub tool: String,
+    pub schema_pin: String,
+    /// The digest of the call's arguments (`head_tools::args_digest`).
+    pub args_digest: String,
+    /// The call's arguments, kept only for a tool its provider declares `pure`: such a
+    /// call may be sent again after its result was lost, with no host asking.
+    pub args: Option<Value>,
+    /// The tool's execution mode as its provider declared it when the call was sent
+    /// (`pure`, `mutating` or `unfenceable`), or `None` when it declared none.
+    pub execution_mode: Option<String>,
+    /// The session's scope the call was sent under, as JSON: its late result must name it.
+    pub scope: String,
+    /// When, in milliseconds since the epoch, the provider's answer was due at the latest.
+    pub deadline_at: u64,
+    pub state: CallState,
+    /// The call's outcome (`native_tools::Outcome` as JSON) once it is done.
+    pub outcome: Option<Value>,
+    /// The key the provider was last sent: the call key, or `<call key>#rerun-<n>` for the
+    /// n-th time a lost read-only call was sent again, since a provider never runs a key
+    /// it has seen twice.
+    pub provider_key: String,
+    /// How many times the call was sent.
+    pub dispatches: u64,
+}
+
+impl ToolCallRecord {
+    /// The key the provider is sent for the `dispatch`-th sending of call `call_key`.
+    pub(crate) fn provider_key_for(call_key: &str, dispatch: u64) -> String {
+        match dispatch {
+            0 | 1 => call_key.to_owned(),
+            n => format!("{call_key}#rerun-{}", n - 1),
+        }
+    }
+
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Self)> {
+        let json = |text: Option<String>| -> rusqlite::Result<Option<Value>> {
+            text.map(|text| serde_json::from_str(&text))
+                .transpose()
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })
+        };
+        Ok((
+            row.get(0)?,
+            Self {
+                call_key: row.get(1)?,
+                tool_call_id: row.get(2)?,
+                incarnation: row.get(3)?,
+                provider: row.get(4)?,
+                tool: row.get(5)?,
+                schema_pin: row.get(6)?,
+                args_digest: row.get(7)?,
+                args: json(row.get(8)?)?,
+                execution_mode: row.get(9)?,
+                scope: row.get(10)?,
+                deadline_at: row.get::<_, i64>(11)? as u64,
+                state: CallState::parse(&row.get::<_, String>(12)?)?,
+                outcome: json(row.get(13)?)?,
+                provider_key: row.get(14)?,
+                dispatches: row.get::<_, i64>(15)? as u64,
+            },
+        ))
+    }
+}
+
+const COLUMNS: &str = "session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches";
+
+impl Tx<'_> {
+    /// The session's record of call `key`, if one was written.
+    pub(crate) fn tool_call_record(&self, key: &str) -> rusqlite::Result<Option<ToolCallRecord>> {
+        self.tx
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2"),
+                params![self.session_ref, key],
+                ToolCallRecord::from_row,
+            )
+            .optional()
+            .map(|found| found.map(|(_, record)| record))
+    }
+
+    /// Record a call about to be sent to its provider, unless its key is already
+    /// recorded. Whether it was recorded here decides whether it is sent: a key recorded
+    /// first by another request is answered from that record instead.
+    pub(crate) fn record_tool_call(
+        &self,
+        record: &ToolCallRecord,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        let changed = self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_tool_call(session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches,changed_at) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'dispatched',NULL,?13,?14,?15)",
+            params![
+                self.session_ref,
+                record.call_key,
+                record.tool_call_id,
+                record.incarnation,
+                record.provider,
+                record.tool,
+                record.schema_pin,
+                record.args_digest,
+                record.args.as_ref().map(Value::to_string),
+                record.execution_mode,
+                record.scope,
+                record.deadline_at as i64,
+                record.provider_key,
+                record.dispatches as i64,
+                now as i64,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// The provider holds call `key`, as sent the `dispatches`-th time by `incarnation`.
+    pub(crate) fn tool_call_held(
+        &self,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        Ok(self.tx.execute(
+            "UPDATE harness_runner_tool_call SET state='held', changed_at=?5 \
+             WHERE session_ref=?1 AND call_key=?2 AND state='dispatched' AND incarnation=?3 AND dispatches=?4",
+            params![self.session_ref, key, incarnation, dispatches as i64, now as i64],
+        )? == 1)
+    }
+
+    /// Record call `key`'s outcome, when it still waits for one as sent the
+    /// `dispatches`-th time by `incarnation`, and take the late results stored under
+    /// every key its provider was sent, in this transaction: an outcome taken from the
+    /// late-results feed is never lost between the two. Answers whether it was recorded
+    /// here; when it wasn't, the record had already moved on and says what the call's
+    /// answer is.
+    pub(crate) fn settle_tool_call(
+        &self,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        let changed = self.tx.execute(
+            "UPDATE harness_runner_tool_call SET state='done', outcome=?5, args=NULL, changed_at=?6 \
+             WHERE session_ref=?1 AND call_key=?2 AND state IN ('dispatched','held') AND incarnation=?3 AND dispatches=?4",
+            params![self.session_ref, key, incarnation, dispatches as i64, outcome.to_string(), now as i64],
+        )? == 1;
+        if changed {
+            let provider: String = self.tx.query_row(
+                "SELECT provider FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2",
+                params![self.session_ref, key],
+                |r| r.get(0),
+            )?;
+            // A result that comes for an earlier sending of the call after this outcome
+            // is ignored; one already stored goes now.
+            for sent in 1..=dispatches {
+                thalamus_harness::ledger::forget_late_in(
+                    self.tx,
+                    &provider,
+                    &ToolCallRecord::provider_key_for(key, sent),
+                )?;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Call `key`'s result was lost and it may have run: it is answered so from now on,
+    /// and never sent again. Only when it is still out as sent the `dispatches`-th time
+    /// by `incarnation`.
+    pub(crate) fn lose_tool_call(
+        &self,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        Ok(self.tx.execute(
+            "UPDATE harness_runner_tool_call SET state='unknown', args=NULL, changed_at=?5 \
+             WHERE session_ref=?1 AND call_key=?2 AND state='dispatched' AND incarnation=?3 AND dispatches=?4",
+            params![self.session_ref, key, incarnation, dispatches as i64, now as i64],
+        )? == 1)
+    }
+
+    /// Send call `key` again, from `incarnation`, when its result was lost as sent the
+    /// `dispatches`-th time by `from`: the record counts the new sending and names the key
+    /// the provider is sent this time. Answers that key, or `None` when the record had
+    /// moved on.
+    pub(crate) fn resend_tool_call(
+        &self,
+        key: &str,
+        from: (&str, u64),
+        incarnation: &str,
+        deadline_at: u64,
+        now: u64,
+    ) -> rusqlite::Result<Option<String>> {
+        let (from_incarnation, dispatches) = from;
+        let provider_key = ToolCallRecord::provider_key_for(key, dispatches + 1);
+        let changed = self.tx.execute(
+            "UPDATE harness_runner_tool_call SET incarnation=?5, dispatches=?4+1, provider_key=?6, deadline_at=?7, changed_at=?8 \
+             WHERE session_ref=?1 AND call_key=?2 AND state='dispatched' AND incarnation=?3 AND dispatches=?4",
+            params![
+                self.session_ref,
+                key,
+                from_incarnation,
+                dispatches as i64,
+                incarnation,
+                provider_key,
+                deadline_at as i64,
+                now as i64,
+            ],
+        )?;
+        Ok((changed == 1).then_some(provider_key))
+    }
+
+    /// The host's history now holds the results of the session's calls named by `keys`,
+    /// and of the calls the model named `call_ids`: their records keep only that they ran,
+    /// for [`TOMBSTONE_KEPT_MS`]. A call still out is left alone. Tombstones older than
+    /// that go now.
+    pub(crate) fn tombstone_tool_calls(
+        &self,
+        keys: &[String],
+        call_ids: &[String],
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        if keys.is_empty() && call_ids.is_empty() {
+            return Ok(());
+        }
+        for key in keys {
+            self.tx.execute(
+                "UPDATE harness_runner_tool_call SET state='tombstone', outcome=NULL, args=NULL, changed_at=?3 \
+                 WHERE session_ref=?1 AND call_key=?2 AND state IN ('done','unknown')",
+                params![self.session_ref, key, now as i64],
+            )?;
+        }
+        for call in call_ids {
+            self.tx.execute(
+                "UPDATE harness_runner_tool_call SET state='tombstone', outcome=NULL, args=NULL, changed_at=?3 \
+                 WHERE session_ref=?1 AND tool_call_id=?2 AND state IN ('done','unknown')",
+                params![self.session_ref, call, now as i64],
+            )?;
+        }
+        self.tx.execute(
+            "DELETE FROM harness_runner_tool_call WHERE session_ref=?1 AND state='tombstone' AND changed_at<?2",
+            params![self.session_ref, now.saturating_sub(TOMBSTONE_KEPT_MS) as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Move call `key`'s answer deadline to `at`, as time passing would, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_tool_call_deadline(&self, key: &str, at: u64) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "UPDATE harness_runner_tool_call SET deadline_at=?3 WHERE session_ref=?1 AND call_key=?2",
+            params![self.session_ref, key, at as i64],
+        )?;
+        Ok(())
+    }
+}
+
+impl Store {
+    /// Every recorded call still waiting for its outcome, with its session reference.
+    pub(crate) fn open_tool_calls(&self) -> Result<Vec<(String, ToolCallRecord)>, Error> {
+        Ok(self.db.with_read(|connection| {
+            let mut query = connection.prepare(&format!(
+                "SELECT {COLUMNS} FROM harness_runner_tool_call WHERE state IN ('dispatched','held') ORDER BY session_ref, call_key"
+            ))?;
+            let rows = query
+                .query_map([], ToolCallRecord::from_row)?
+                .collect();
+            rows
+        })?)
+    }
+
+    /// Drop every tombstone kept longer than [`TOMBSTONE_KEPT_MS`] before `now`.
+    pub(crate) fn prune_tool_call_tombstones(&self, now: u64) -> Result<usize, Error> {
+        Ok(self.db.with_conn_fenced(|tx| {
+            tx.execute(
+                "DELETE FROM harness_runner_tool_call WHERE state='tombstone' AND changed_at<?1",
+                params![now.saturating_sub(TOMBSTONE_KEPT_MS) as i64],
+            )
+        })?)
+    }
+}

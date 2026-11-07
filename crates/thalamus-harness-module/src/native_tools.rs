@@ -165,6 +165,15 @@ pub trait Provider: Send + Sync {
     async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
         Ok(Vec::new())
     }
+    /// The execution mode each tool declares in the manifest its module registered with
+    /// the daemon, as `(module id, tool name, mode)`: whether a call of the tool whose
+    /// result was lost may be run again. A provider without daemon access knows none,
+    /// and a tool with no known mode counts as mutating.
+    async fn execution_modes(
+        &self,
+    ) -> Result<Vec<(String, String, subc_protocol::manifest::ExecutionMode)>, Outcome> {
+        Ok(Vec::new())
+    }
     /// Open a route to tool module `module_id` under `scope`, bound for one session as
     /// `bind` says ([`tool_bind`]), or for no session (a catalog read) when it's `None`.
     async fn open(
@@ -273,12 +282,24 @@ const REFUSAL_DISCARDED: &str = "The tool call was refused, and the refusal's me
 /// refusal keeps its code and only its message is replaced. Nothing is shortened and the
 /// call is never sent again.
 fn bounded(tool: &CatalogTool, outcome: Outcome) -> Outcome {
+    bounded_as(tool.result_format.as_ref(), outcome)
+}
+
+/// A held call's late result as the model may see it ([`bounded`]). Only a tool that
+/// answers in `tool-result/v1` can hold a call ([`held_reason`]), so a late result is
+/// measured as one.
+pub(crate) fn bounded_late(outcome: Outcome) -> Outcome {
+    bounded_as(Some(&ResultFormat::ToolResultV1), outcome)
+}
+
+/// [`bounded`], for a tool whose catalog entry declares `format`.
+fn bounded_as(format: Option<&ResultFormat>, outcome: Outcome) -> Outcome {
     use cortexkit_role_llm_runner::tool_result_limit as limit;
     use cortexkit_role_tool_provider::result;
     match outcome {
         Outcome::Completed { result: reply } => {
             let body = reply.get("result").unwrap_or(&reply);
-            let decoded = (tool.result_format == Some(ResultFormat::ToolResultV1))
+            let decoded = (format == Some(&ResultFormat::ToolResultV1))
                 .then(|| serde_json::from_value::<result::ToolResult>(body.clone()).ok())
                 .flatten();
             let bytes = match &decoded {
@@ -316,6 +337,11 @@ impl Provider for SubcProvider {
     }
     async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
         subc_route::system_text_default_modules(&self.connection_file).await
+    }
+    async fn execution_modes(
+        &self,
+    ) -> Result<Vec<(String, String, subc_protocol::manifest::ExecutionMode)>, Outcome> {
+        subc_route::execution_modes(&self.connection_file).await
     }
     async fn open(
         &self,
@@ -382,6 +408,29 @@ pub(crate) struct CallIdentity<'a> {
     pub tool_call_id: &'a str,
     pub call_key: &'a str,
     pub record: Option<&'a DispatchRecorder<'a>>,
+    /// The call's durable record, when the caller keeps one (`head_tools`).
+    pub log: Option<&'a dyn CallLog>,
+}
+
+/// A call's durable record, as the lane running the call updates it.
+pub(crate) trait CallLog: Send + Sync {
+    /// The provider holds the call: its result comes on the provider's late-results feed.
+    fn held(&self);
+    /// The held call's late result arrived as `outcome`. Record it in the transaction
+    /// that takes the provider's stored feed entries for the call, so the result is never
+    /// lost between the two.
+    fn late(&self, outcome: &Outcome);
+}
+
+/// What a call of one tool is sent under ([`Lane::dispatch_facts`]).
+pub(crate) struct DispatchFacts {
+    /// The module that serves the tool.
+    pub module_id: String,
+    pub schema_pin: String,
+    /// How long the provider has to answer the call, in milliseconds.
+    pub deadline_ms: u64,
+    /// The session's scope the call runs under.
+    pub scope: crate::management::SessionScope,
 }
 #[derive(Debug, Hash, PartialEq, Eq)]
 struct CatalogCacheKey {
@@ -845,14 +894,14 @@ pub(crate) async fn read_late_once(
 }
 
 /// A held call's place in a feed, and the route it lends the feed while it waits.
-struct LateWaiter {
+pub(crate) struct LateWaiter {
     feed: Arc<LateFeed>,
     id: u64,
     notify: Arc<tokio::sync::Notify>,
 }
 impl LateWaiter {
     /// Wait until an entry for the call is stored, or was since the last wait.
-    async fn woken(&self) {
+    pub(crate) async fn woken(&self) {
         self.notify.notified().await
     }
 }
@@ -1010,6 +1059,52 @@ fn held_result(entry: &cortexkit_role_tool_provider::late_results::LateEntry) ->
         _ => return None,
     };
     Some(json!({"content":[{"type":"text","text":text}],"isError":true}))
+}
+
+/// The late result stored for held call `call_key` from `provider`, if one is: only that
+/// call's own result, from this module's custody, under `scope`'s owner, ref and epoch,
+/// and not a person's command.
+pub(crate) fn stored_late_result(
+    ledger: &SharedLedger,
+    provider: &str,
+    call_key: &str,
+    scope: &crate::management::SessionScope,
+) -> Option<Value> {
+    let owner = match &scope.owner {
+        subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
+        _ => String::new(),
+    };
+    let stored = ledger
+        .lock()
+        .ok()
+        .and_then(|ledger| ledger.late_entries(provider, call_key).ok())
+        .unwrap_or_default();
+    stored
+        .iter()
+        .filter_map(|entry| {
+            serde_json::from_str::<cortexkit_role_tool_provider::late_results::LateEntry>(entry)
+                .ok()
+        })
+        .filter(|entry| {
+            entry.custodian == format!("reserved:{}", crate::MODULE_ID)
+                && entry.owner == owner
+                && entry.scope_ref == scope.scope_ref
+                && entry.scope_epoch == scope.epoch
+                && entry.invocation_id.is_none()
+        })
+        .find_map(|entry| held_result(&entry))
+}
+
+/// Wait on `provider`'s late-results feed for `call_key`'s entries, lending `source` to
+/// the feed while the returned waiter lives: for a call that no lane of this module
+/// holds, such as one an earlier run of the module sent.
+pub(crate) fn late_waiter(
+    ledger: &SharedLedger,
+    provider: &str,
+    call_key: &str,
+    source: Arc<dyn LateSource>,
+) -> LateWaiter {
+    late_feed(ledger, provider).wait(call_key, source)
 }
 
 struct OwnerLane {
@@ -1170,6 +1265,22 @@ impl Lane {
     pub fn deadline(&self, tool: &CatalogTool, args: &Value) -> u64 {
         OwnerLane::deadline(tool, args)
     }
+    /// What a call of `name` with `args` is sent under, from the frozen catalog: the
+    /// module serving it, its schema pin, its reply budget and the session's scope.
+    /// `None` when the lane offers no such tool.
+    pub(crate) fn dispatch_facts(&self, name: &str, args: &Value) -> Option<DispatchFacts> {
+        self.entries.iter().find_map(|entry| {
+            let tool = entry.tools.iter().find(|tool| tool.name == name)?;
+            Some(DispatchFacts {
+                module_id: entry.module_id.clone(),
+                schema_pin: SchemaPin::new(name, &tool.schema_digest, tool.semantics)
+                    .encode()
+                    .ok()?,
+                deadline_ms: OwnerLane::deadline(tool, args),
+                scope: entry.scope.clone(),
+            })
+        })
+    }
     pub async fn execute(
         &self,
         runner: impl Into<NoticeTarget>,
@@ -1186,6 +1297,7 @@ impl Lane {
                 tool_call_id: call_id,
                 call_key: call_id,
                 record: None,
+                log: None,
             },
             args,
         )
@@ -1226,17 +1338,14 @@ impl Lane {
 impl OwnerLane {
     /// Wait for held call `call_id`'s late result. The provider's one feed poller reads
     /// the feed for every waiting call, through this call's route among others, and
-    /// wakes the call when an entry for it is stored.
+    /// wakes the call when an entry for it is stored. The stored entries stay until the
+    /// caller took the result ([`OwnerLane::took_late`]).
     async fn await_held(
         &self,
         route: &Arc<dyn Route>,
         session: &SessionHandle,
         call_id: &str,
     ) -> Value {
-        let owner = match &self.scope.owner {
-            subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
-            _ => String::new(),
-        };
         let waiter = late_feed(&self.ledger, &self.module_id).wait(
             call_id,
             Arc::new(RouteSource {
@@ -1249,34 +1358,9 @@ impl OwnerLane {
         );
         loop {
             // The call's result may already be stored, read by any session's reader.
-            let stored = self
-                .ledger
-                .lock()
-                .ok()
-                .and_then(|ledger| ledger.late_entries(&self.module_id, call_id).ok())
-                .unwrap_or_default();
-            let result = stored
-                .iter()
-                .filter_map(|entry| {
-                    serde_json::from_str::<cortexkit_role_tool_provider::late_results::LateEntry>(
-                        entry,
-                    )
-                    .ok()
-                })
-                // Only this call's own result: from this module's custody, under the
-                // session's owner and scope, and not a person's command.
-                .filter(|entry| {
-                    entry.custodian == format!("reserved:{}", crate::MODULE_ID)
-                        && entry.owner == owner
-                        && entry.scope_ref == self.scope.scope_ref
-                        && entry.scope_epoch == self.scope.epoch
-                        && entry.invocation_id.is_none()
-                })
-                .find_map(|entry| held_result(&entry));
-            if let Some(result) = result {
-                if let Ok(mut ledger) = self.ledger.lock() {
-                    let _ = ledger.forget_late(&self.module_id, call_id);
-                }
+            if let Some(result) =
+                stored_late_result(&self.ledger, &self.module_id, call_id, &self.scope)
+            {
                 self.held
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -1284,6 +1368,19 @@ impl OwnerLane {
                 return result;
             }
             waiter.woken().await;
+        }
+    }
+    /// Held call `call_id` took its late result, `outcome`: the feed's stored entries for
+    /// it go, in the transaction that records the outcome with the call when the caller
+    /// keeps a record of it.
+    fn took_late(&self, call_id: &str, log: Option<&dyn CallLog>, outcome: &Outcome) {
+        match log {
+            Some(log) => log.late(outcome),
+            None => {
+                if let Ok(mut ledger) = self.ledger.lock() {
+                    let _ = ledger.forget_late(&self.module_id, call_id);
+                }
+            }
         }
     }
     async fn freeze(
@@ -1471,10 +1568,17 @@ impl OwnerLane {
                         let value = result.get("result").unwrap_or(&result);
                         if let Some(reason) = held_reason(tool, value) {
                             self.held.lock().unwrap_or_else(|p| p.into_inner()).insert(call_id.into(), cortexkit_role_llm_runner::run::HeldCall::new(call_id, name, &self.module_id, reason, crate::now().0));
+                            if let Some(log) = identity.log {
+                                log.held();
+                            }
                             tokio::select! {
                                 biased;
                                 _ = &mut cancelled => Outcome::Cancelled,
-                                result = self.await_held(&route, &session, call_id) => Outcome::Completed { result },
+                                result = self.await_held(&route, &session, call_id) => {
+                                    let outcome = bounded(tool, Outcome::Completed { result });
+                                    self.took_late(call_id, identity.log, &outcome);
+                                    outcome
+                                }
                             }
                         } else {
                             Outcome::Completed { result }

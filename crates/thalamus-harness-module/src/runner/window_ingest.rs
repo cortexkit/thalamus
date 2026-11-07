@@ -615,6 +615,7 @@ impl Runner {
                 }
                 for (message, fresh) in batch.messages.iter().zip(&fresh) {
                     if *fresh {
+                        super::call_records::results_stored(tx, codec, &message.message, now)?;
                         if message.message["info"]["role"] == "assistant"
                             && tx.output_ref_request(&message.mid)?.is_none()
                         {

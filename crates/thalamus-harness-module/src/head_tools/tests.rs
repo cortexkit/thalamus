@@ -1,9 +1,12 @@
 //! Plan tool calls from a host plugin, run through a session the module hosts with the
 //! fake tool provider the runner tests use.
+use super::durable::KEY_CONFLICT;
 use super::*;
 use crate::native_tools::{OpenedRoute, Provider};
 use crate::runner::plan::{HeadPlan, HeadPlanSource};
+use crate::runner::store::tool_call_records::CallState;
 use crate::runner::test_fakes::{FakeProvider, ProviderHandle};
+use subc_protocol::manifest::ExecutionMode;
 
 /// The plan every session here is opened with: the Broca worker fixture, whose `bash`
 /// tool the `aft` module serves.
@@ -43,6 +46,11 @@ impl Provider for Slow {
     async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
         self.0.system_text_default_modules().await
     }
+    async fn execution_modes(
+        &self,
+    ) -> Result<Vec<(String, String, subc_protocol::manifest::ExecutionMode)>, Outcome> {
+        self.0.execution_modes().await
+    }
     async fn open(
         &self,
         module_id: &str,
@@ -58,10 +66,13 @@ impl Provider for Slow {
 struct Hosted {
     _dir: tempfile::TempDir,
     provider: Arc<FakeProvider>,
-    tools: HeadTools,
+    tools: Arc<HeadTools>,
     host: Arc<dyn crate::runner::host::Host>,
     key: String,
     reference: String,
+    runner: Arc<Runner>,
+    transport: Arc<Transport>,
+    ledger: SharedLedger,
 }
 
 const SESSION: &str = "head-tools-session";
@@ -88,36 +99,145 @@ async fn hosted() -> Hosted {
     let key = runner.session(&reference).unwrap().unwrap().key;
     let transport = Arc::new(Transport::default());
     transport.set_ingest(runner.clone());
+    let host = host as Arc<dyn crate::runner::host::Host>;
     Hosted {
         _dir: dir,
         provider,
-        tools: HeadTools::new(runner, transport, ledger),
+        tools: HeadTools::new(
+            runner.clone(),
+            transport.clone(),
+            ledger.clone(),
+            Some(host.clone()),
+        ),
         host,
         key,
         reference,
+        runner,
+        transport,
+        ledger,
     }
 }
 
 impl Hosted {
     async fn execute(&self, value: Value) -> Result<Value, &'static str> {
-        self.tools
+        self.call_on(&self.tools, ToolOp::Execute, &value).await
+    }
+
+    async fn call_on(
+        &self,
+        tools: &HeadTools,
+        op: ToolOp,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
+        tools
             .call(
                 NoticeTarget::Host(self.host.clone(), self.key.clone()),
                 &self.reference,
                 SESSION,
-                ToolOp::Execute,
-                &value,
+                op,
+                value,
             )
             .await
     }
 
     /// How many times the provider was asked to run `tool`.
     fn runs(&self, tool: &str) -> usize {
+        self.sent_keys(tool).len()
+    }
+
+    /// The call keys the provider was sent with each request to run `tool`, in order.
+    fn sent_keys(&self, tool: &str) -> Vec<String> {
         let requests = self.provider.requests.lock().unwrap();
         requests
             .iter()
             .filter(|(_, body)| body["name"] == tool)
-            .count()
+            .map(|(_, body)| body["call_key"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// What `aft`'s `bash` answers when it runs.
+    fn bash_answers(&self, reply: Value) {
+        self.provider
+            .tool_replies
+            .lock()
+            .unwrap()
+            .insert(("aft".into(), "bash".into()), reply);
+    }
+
+    /// The daemon's catalog declares `aft`'s `bash` `mode`.
+    fn bash_is(&self, mode: subc_protocol::manifest::ExecutionMode) {
+        *self.provider.execution_modes.lock().unwrap() = vec![("aft".into(), "bash".into(), mode)];
+    }
+
+    /// The call `key`'s record, if one was written.
+    fn record(&self, key: &str) -> Option<crate::runner::store::tool_call_records::ToolCallRecord> {
+        self.runner.tool_call_record(&self.reference, key).unwrap()
+    }
+
+    /// The module started again: a new instance serving the session's tool calls over the
+    /// same store, which takes up the calls the last one left open.
+    fn restarted(&self) -> Arc<HeadTools> {
+        HeadTools::new(
+            self.runner.clone(),
+            self.transport.clone(),
+            self.ledger.clone(),
+            Some(self.host.clone()),
+        )
+    }
+
+    /// Ask for `call` in an earlier run of the module, which ends as soon as `until`
+    /// holds: its runtime stops every task it started where it is, as the end of the
+    /// module's process would, so nothing the call would do next is done or recorded.
+    fn earlier_run(&self, call: Value, until: impl Fn() -> bool + Send + 'static) {
+        let (runner, transport, ledger) = (
+            self.runner.clone(),
+            self.transport.clone(),
+            self.ledger.clone(),
+        );
+        let (host, key, reference) = (self.host.clone(), self.key.clone(), self.reference.clone());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let tools = HeadTools::new(runner, transport, ledger, Some(host.clone()));
+                tokio::spawn(async move {
+                    let _ = tools
+                        .call(
+                            NoticeTarget::Host(host, key),
+                            &reference,
+                            SESSION,
+                            ToolOp::Execute,
+                            &call,
+                        )
+                        .await;
+                });
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !until() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the earlier run got as far as the test needs");
+            });
+            drop(runtime);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A late result for the call the provider was sent as `key`, kept on its feed, as
+    /// the provider writes one for this module and the session's scope.
+    fn late_result(&self, key: &str, text: &str) {
+        let mut late = self.provider.late.lock().unwrap();
+        let event = format!("event-{}", late.len());
+        late.push(json!({
+            "kind": "result", "owner": "reserved:core", "ref": "head-tools-test",
+            "scope_epoch": 1, "custodian": format!("reserved:{}", crate::MODULE_ID),
+            "call_key": key, "event_id": event, "settled_at": 1,
+            "result": {"content": [{"type": "text", "text": text}]},
+        }));
     }
 }
 
@@ -195,18 +315,16 @@ async fn a_call_cancelled_mid_flight_leaves_no_call_out() {
     assert_eq!(runner.plan_calls_out(&hosted.reference), 0);
 }
 
-/// A call that can't start frees its key: a request that came for it meanwhile gets the
-/// same refusal, and the host's next `execute` of the call runs it.
+/// A call with no key that can't start frees its call id: a request that came for it
+/// meanwhile gets the same refusal, and the host's next `execute` of the call runs it.
+/// (A keyed call asked for at once with other arguments is a conflict instead.)
 #[tokio::test]
 async fn a_call_that_cannot_start_answers_its_waiters_and_frees_its_key() {
     let hosted = hosted().await;
-    hosted.provider.tool_replies.lock().unwrap().insert(
-        ("aft".into(), "bash".into()),
-        json!({"content": [{"type": "text", "text": "RAN"}]}),
-    );
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
     let (refused, waiting) = tokio::join!(
-        hosted.execute(bash("call_2", json!("not an object"))),
-        hosted.execute(bash("call_2", json!({"command": "true"}))),
+        hosted.execute(keyless("call_2", json!("not an object"))),
+        hosted.execute(keyless("call_2", json!({"command": "true"}))),
     );
     assert_eq!(refused, Err("invalid_request"));
     assert_eq!(
@@ -215,9 +333,386 @@ async fn a_call_that_cannot_start_answers_its_waiters_and_frees_its_key() {
     );
     assert_eq!(hosted.runs("bash"), 0);
     let ran = hosted
-        .execute(bash("call_2", json!({"command": "true"})))
+        .execute(keyless("call_2", json!({"command": "true"})))
         .await
         .unwrap();
     assert_eq!(ran["result"]["outcome"], "completed", "{ran}");
     assert_eq!(hosted.runs("bash"), 1);
+}
+
+fn keyless(call_id: &str, args: Value) -> Value {
+    json!({"call_id": call_id, "tool": "bash", "args": args})
+}
+
+/// A keyed call refused before it was sent leaves no record, so the host's next
+/// `execute` of its key is checked afresh and runs it.
+#[tokio::test]
+async fn a_keyed_call_refused_before_it_was_sent_leaves_no_record() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
+    let refused = hosted.execute(bash("call_4", json!("not an object"))).await;
+    assert_eq!(refused, Err("invalid_request"));
+    assert_eq!(hosted.record("msg_1/call_4"), None);
+    let ran = hosted
+        .execute(bash("call_4", json!({"command": "true"})))
+        .await
+        .unwrap();
+    assert_eq!(ran["result"]["outcome"], "completed", "{ran}");
+    assert_eq!(hosted.runs("bash"), 1);
+}
+
+/// The answer to a keyed call's first `execute` is lost after the call ran: the host's
+/// next `execute` of it, to this run of the module or the next, is answered the same
+/// outcome from the call's record, and the provider ran the call once.
+#[tokio::test]
+async fn a_lost_reply_is_answered_from_the_record_and_the_call_runs_once() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
+    let call = bash("call_5", json!({"command": "date"}));
+    let first = hosted.execute(call.clone()).await.unwrap();
+    assert_eq!(first["result"]["outcome"], "completed", "{first}");
+    // The host never read `first`, and asks again.
+    let again = hosted.execute(call.clone()).await.unwrap();
+    assert_eq!(again, first);
+    let restarted = hosted.restarted();
+    let after_restart = hosted
+        .call_on(&restarted, ToolOp::Execute, &call)
+        .await
+        .unwrap();
+    assert_eq!(after_restart, first);
+    assert_eq!(hosted.runs("bash"), 1, "the provider ran the call again");
+    let record = hosted.record("msg_1/call_5").expect("the call's record");
+    assert_eq!(record.dispatches, 1);
+    // `wait` reads the record too.
+    assert_eq!(
+        hosted
+            .call_on(&restarted, ToolOp::Wait, &call)
+            .await
+            .unwrap(),
+        first
+    );
+}
+
+/// A lost answer is served from the call's record even after the session's tool was
+/// removed, its provider's catalog changed and became unreachable, and the session
+/// ended: the record is read before any of that is checked.
+#[tokio::test]
+async fn a_lost_reply_outlives_tool_removal_a_catalog_change_and_session_end() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
+    let call = bash("call_6", json!({"command": "date"}));
+    let first = hosted.execute(call.clone()).await.unwrap();
+    assert_eq!(first["result"]["outcome"], "completed", "{first}");
+    // The tool is gone and its provider's catalog moved on, out of reach.
+    hosted.provider.tool_replies.lock().unwrap().clear();
+    hosted
+        .provider
+        .catalog_salt
+        .lock()
+        .unwrap()
+        .insert("aft".into(), "-changed".into());
+    hosted.provider.down.lock().unwrap().insert("aft".into());
+    hosted.tools.forget(SESSION);
+    hosted.runner.end_session_for_test(&hosted.reference);
+    // A new call is refused now, which shows the checks it skips would refuse it.
+    assert_eq!(
+        hosted
+            .execute(bash("call_7", json!({"command": "date"})))
+            .await,
+        Err("tool_catalog_unavailable")
+    );
+    assert_eq!(hosted.execute(call.clone()).await.unwrap(), first);
+    let restarted = hosted.restarted();
+    assert_eq!(
+        hosted
+            .call_on(&restarted, ToolOp::Execute, &call)
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(hosted.runs("bash"), 1);
+}
+
+/// A key names one call: an `execute` naming it with other arguments, or another tool,
+/// is refused `call_key_conflict` and runs nothing, whether the first call is still
+/// running or done.
+#[tokio::test]
+async fn a_reused_key_with_other_arguments_is_refused() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *hosted.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let call = bash("call_8", json!({"command": "date"}));
+    let other = bash("call_8", json!({"command": "rm -rf /"}));
+    let (first, ()) = tokio::join!(hosted.execute(call.clone()), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while hosted.runs("bash") == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the call reached its provider");
+        assert_eq!(hosted.execute(other.clone()).await, Err(KEY_CONFLICT));
+        gate.add_permits(1);
+    });
+    assert_eq!(first.unwrap()["result"]["outcome"], "completed");
+    assert_eq!(hosted.execute(other).await, Err(KEY_CONFLICT));
+    let mut renamed = call.clone();
+    renamed["tool"] = json!("read");
+    assert_eq!(hosted.execute(renamed).await, Err(KEY_CONFLICT));
+    // The same call again is answered from its record.
+    assert_eq!(
+        hosted.execute(call).await.unwrap()["result"]["outcome"],
+        "completed"
+    );
+    assert_eq!(hosted.runs("bash"), 1);
+}
+
+/// A call with no key keeps today's behaviour: nothing is recorded, an answer once
+/// collected is forgotten, so the host's next `execute` runs the call again, and a
+/// `wait` for it then finds no call.
+#[tokio::test]
+async fn keyless_calls_keep_no_record() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "RAN"}]}));
+    let call = keyless("call_9", json!({"command": "date"}));
+    let first = hosted.execute(call.clone()).await.unwrap();
+    assert_eq!(first["result"]["outcome"], "completed", "{first}");
+    assert_eq!(hosted.record("call_9"), None);
+    assert_eq!(
+        hosted
+            .call_on(&hosted.tools, ToolOp::Wait, &call)
+            .await
+            .unwrap(),
+        json!({"accepted": false, "reason": "unknown_call"})
+    );
+    assert_eq!(hosted.execute(call).await.unwrap(), first);
+    assert_eq!(hosted.runs("bash"), 2);
+    // The provider is sent the call id as the call's key, as before.
+    assert_eq!(hosted.sent_keys("bash"), vec!["call_9", "call_9"]);
+}
+
+/// A keyed `wait` or `cancel` for a key no call was recorded under finds no call.
+#[tokio::test]
+async fn wait_and_cancel_of_an_unrecorded_key_find_no_call() {
+    let hosted = hosted().await;
+    let call = bash("call_10", json!({"command": "date"}));
+    for op in [ToolOp::Wait, ToolOp::Cancel] {
+        assert_eq!(
+            hosted.call_on(&hosted.tools, op, &call).await.unwrap(),
+            json!({"accepted": false, "reason": "unknown_call"})
+        );
+    }
+}
+
+/// The module restarts while its provider holds a call: the new run waits for the
+/// call's late result on the provider's feed, under the scope the call was sent with,
+/// and the host's `execute` after the restart is answered that result. The provider ran
+/// the call once, and the feed's entry is taken in the same write as the outcome.
+#[tokio::test]
+async fn a_held_call_survives_a_module_restart() {
+    let hosted = hosted().await;
+    hosted.bash_answers(json!({"held": {"reason": "awaiting_consent"}}));
+    hosted
+        .provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    let call = bash("call_11", json!({"command": "deploy"}));
+    let (runner, reference) = (hosted.runner.clone(), hosted.reference.clone());
+    hosted.earlier_run(call.clone(), move || {
+        runner
+            .tool_call_record(&reference, "msg_1/call_11")
+            .unwrap()
+            .is_some_and(|record| record.state == CallState::Held)
+    });
+    let restarted = hosted.restarted();
+    hosted.late_result("msg_1/call_11", "DEPLOYED");
+    let answer = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answer = hosted
+                .call_on(&restarted, ToolOp::Execute, &call)
+                .await
+                .unwrap();
+            if answer != json!({"pending": true}) {
+                return answer;
+            }
+        }
+    })
+    .await
+    .expect("the late result reached the new run");
+    assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+    assert_eq!(
+        answer["result"]["result"]["content"][0]["text"], "DEPLOYED",
+        "{answer}"
+    );
+    assert_eq!(hosted.runs("bash"), 1);
+    assert_eq!(
+        hosted.record("msg_1/call_11").unwrap().state,
+        CallState::Done
+    );
+    let stored = hosted
+        .ledger
+        .lock()
+        .unwrap()
+        .late_entries("aft", "msg_1/call_11")
+        .unwrap();
+    assert!(
+        stored.is_empty(),
+        "the late result was left in the feed's store"
+    );
+}
+
+/// The module ends while a call of a tool its provider declares pure is out, and the
+/// call's answer goes with it. The next run sends the call again at once, under a key of
+/// its own (a provider never runs a key twice), counted in the same record, and the
+/// host's `execute` with the original key is answered the new sending's outcome. It is
+/// sent again once only.
+#[tokio::test]
+async fn a_lost_pure_call_is_sent_again_once_under_a_derived_key() {
+    let hosted = hosted().await;
+    hosted.bash_is(ExecutionMode::Pure);
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "READ"}]}));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *hosted.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let call = bash("call_12", json!({"command": "cat notes"}));
+    let provider = hosted.provider.clone();
+    hosted.earlier_run(call.clone(), move || {
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["name"] == "bash")
+    });
+    gate.add_permits(10);
+    let restarted = hosted.restarted();
+    // Sent again at start, before the host asks.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while hosted.runs("bash") < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the lost call was sent again at start");
+    let answer = hosted
+        .call_on(&restarted, ToolOp::Execute, &call)
+        .await
+        .unwrap();
+    assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+    assert_eq!(answer["result"]["result"]["content"][0]["text"], "READ");
+    assert_eq!(
+        hosted.sent_keys("bash"),
+        vec!["msg_1/call_12", "msg_1/call_12#rerun-1"]
+    );
+    let record = hosted.record("msg_1/call_12").unwrap();
+    assert_eq!((record.dispatches, record.state), (2, CallState::Done));
+    assert_eq!(record.provider_key, "msg_1/call_12#rerun-1");
+    assert_eq!(record.execution_mode.as_deref(), Some("pure"));
+    // Asked again, after another restart, it is answered from the record.
+    let again = hosted
+        .call_on(&hosted.restarted(), ToolOp::Execute, &call)
+        .await
+        .unwrap();
+    assert_eq!(again, answer);
+    assert_eq!(hosted.runs("bash"), 2);
+}
+
+/// A lost pure call whose provider kept the first sending's result on its late-results
+/// feed is answered that result at the next start, and isn't sent again.
+#[tokio::test]
+async fn a_lost_pure_call_takes_a_kept_late_result_instead_of_running_again() {
+    let hosted = hosted().await;
+    hosted.bash_is(ExecutionMode::Pure);
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "READ AGAIN"}]}));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *hosted.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let call = bash("call_13", json!({"command": "cat notes"}));
+    let provider = hosted.provider.clone();
+    hosted.earlier_run(call.clone(), move || {
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["name"] == "bash")
+    });
+    gate.add_permits(10);
+    hosted.late_result("msg_1/call_13", "READ ONCE");
+    let restarted = hosted.restarted();
+    let answer = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answer = hosted
+                .call_on(&restarted, ToolOp::Execute, &call)
+                .await
+                .unwrap();
+            if answer != json!({"pending": true}) {
+                return answer;
+            }
+        }
+    })
+    .await
+    .expect("the call was answered");
+    assert_eq!(
+        answer["result"]["result"]["content"][0]["text"], "READ ONCE",
+        "{answer}"
+    );
+    assert_eq!(hosted.sent_keys("bash"), vec!["msg_1/call_13"]);
+    assert_eq!(hosted.record("msg_1/call_13").unwrap().dispatches, 1);
+}
+
+/// A lost call of a tool that isn't declared pure (here it declares it mutates) is,
+/// once its answer is overdue, answered that it may have run, and never sent again.
+#[tokio::test]
+async fn a_lost_mutating_call_is_answered_outcome_unknown_and_never_sent_again() {
+    let hosted = hosted().await;
+    hosted.bash_is(ExecutionMode::Mutating);
+    hosted.bash_answers(json!({"content": [{"type": "text", "text": "WROTE"}]}));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *hosted.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let call = bash("call_14", json!({"command": "echo x >> notes"}));
+    let provider = hosted.provider.clone();
+    hosted.earlier_run(call.clone(), move || {
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["name"] == "bash")
+    });
+    gate.add_permits(10);
+    // Its answer is overdue.
+    hosted
+        .runner
+        .set_tool_call_deadline_for_test(&hosted.reference, "msg_1/call_14", 0);
+    let restarted = hosted.restarted();
+    let answer = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answer = hosted
+                .call_on(&restarted, ToolOp::Execute, &call)
+                .await
+                .unwrap();
+            if answer != json!({"pending": true}) {
+                return answer;
+            }
+        }
+    })
+    .await
+    .expect("the call was answered");
+    assert_eq!(answer["result"]["outcome"], "outcome_unknown", "{answer}");
+    assert_eq!(answer["result"]["message"], super::durable::LOST);
+    let record = hosted.record("msg_1/call_14").unwrap();
+    assert_eq!((record.state, record.dispatches), (CallState::Unknown, 1));
+    assert_eq!(record.execution_mode.as_deref(), Some("mutating"));
+    let again = hosted
+        .call_on(&hosted.restarted(), ToolOp::Execute, &call)
+        .await
+        .unwrap();
+    assert_eq!(again, answer);
+    assert_eq!(
+        hosted.runs("bash"),
+        1,
+        "a lost mutating call was sent again"
+    );
 }

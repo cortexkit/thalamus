@@ -1,0 +1,1039 @@
+//! Keyed plan tool calls. A call the host names by a durable key is recorded before it is
+//! sent to its provider (`runner::store::tool_call_records`), and its outcome is recorded
+//! before anyone is answered. So the provider sees the call at most once however many
+//! replies are lost: a repeated `execute`, or one after the module started again, is
+//! answered from the record, whatever the session's plan or catalog says by then.
+//!
+//! A call an earlier run of the module sent lost its provider's direct answer with that
+//! run. A held one still gets its result from the provider's late-results feed. Any
+//! other is lost: a call of a tool its provider declared `pure` when the call was sent is
+//! sent again under a key of its own, since a provider never runs a key it has seen
+//! twice, and any other is answered that it may have run, and is never sent again.
+use super::*;
+use crate::management::SessionScope;
+use crate::native_tools::{
+    bounded_late, late_waiter, read_late_once, stored_late_result, CallLog, LateSource,
+    RouteSource, RELAY_MARGIN_MS,
+};
+use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
+use sha2::{Digest, Sha256};
+use subc_protocol::manifest::ExecutionMode;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+/// What a call whose result was lost, and which may have run, is answered.
+pub(crate) const LOST: &str = "this call may have run; check its effects before repeating it";
+/// The reason a repeated call is refused when the host's history already holds its
+/// result and its record no longer does.
+pub(crate) const NO_LONGER_HELD: &str = "result_no_longer_held";
+/// The reason a call is refused that names the key of another call.
+pub(crate) const KEY_CONFLICT: &str = "call_key_conflict";
+
+/// How long a lost read-only call waits for one read of its provider's late-results feed
+/// before it is sent again: a result the provider kept for the earlier sending is used
+/// instead.
+const LATE_CHECK: Duration = Duration::from_secs(5);
+
+/// How many times one request reads a call's record before it answers `pending`. A
+/// request reads it again only when the record moved on while it waited.
+const LOOKS: usize = 4;
+
+/// The execution modes the daemon's catalog declares: `(module id, tool, mode)`.
+pub(super) type Modes = Vec<(String, String, ExecutionMode)>;
+
+/// Keyed calls this instance waits on, by session reference and call key.
+pub(super) type Keyed = Arc<Mutex<BTreeMap<(String, String), KeyedEntry>>>;
+
+/// A keyed call this instance waits on.
+pub(super) struct KeyedEntry {
+    /// Settles to the call's answer.
+    answer: watch::Receiver<Option<Value>>,
+    /// The call it is, so a request naming its key for another call is refused.
+    fingerprint: Fingerprint,
+}
+
+/// What a request for a recorded key must match to be the same call: its tool and the
+/// digest of its arguments. The schema pin is not in the request; a call is only ever
+/// sent again under the pin its record names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Fingerprint {
+    tool: String,
+    args_digest: String,
+}
+
+impl Fingerprint {
+    fn of(value: &Value) -> Self {
+        Self {
+            tool: value["tool"].as_str().unwrap_or_default().to_owned(),
+            args_digest: args_digest(&value["args"]),
+        }
+    }
+
+    fn of_record(record: &ToolCallRecord) -> Self {
+        Self {
+            tool: record.tool.clone(),
+            args_digest: record.args_digest.clone(),
+        }
+    }
+}
+
+/// The SHA-256, in hex, of `args` as canonical JSON: object members sorted by name, so
+/// the same arguments give the same digest whatever order a host wrote them in.
+pub(crate) fn args_digest(args: &Value) -> String {
+    fn canonical(value: &Value, out: &mut Vec<u8>) {
+        match value {
+            Value::Object(members) => {
+                let mut members: Vec<_> = members.iter().collect();
+                members.sort_by(|a, b| a.0.cmp(b.0));
+                out.push(b'{');
+                for (at, (name, member)) in members.into_iter().enumerate() {
+                    if at > 0 {
+                        out.push(b',');
+                    }
+                    out.extend(serde_json::to_vec(name).expect("a name is JSON"));
+                    out.push(b':');
+                    canonical(member, out);
+                }
+                out.push(b'}');
+            }
+            Value::Array(items) => {
+                out.push(b'[');
+                for (at, item) in items.iter().enumerate() {
+                    if at > 0 {
+                        out.push(b',');
+                    }
+                    canonical(item, out);
+                }
+                out.push(b']');
+            }
+            other => out.extend(serde_json::to_vec(other).expect("a value is JSON")),
+        }
+    }
+    let mut bytes = Vec::new();
+    canonical(args, &mut bytes);
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// The answer of a call whose result was lost and which may have run.
+fn lost() -> Value {
+    json!({"result": {"outcome": "outcome_unknown", "code": "result_lost", "message": LOST}})
+}
+
+/// What a call's record answers, or `None` while the call is still out.
+fn answer_of(record: &ToolCallRecord) -> Option<Value> {
+    match record.state {
+        CallState::Done => Some(json!({"result": record.outcome.clone().unwrap_or(Value::Null)})),
+        CallState::Unknown => Some(lost()),
+        CallState::Tombstone => Some(json!({"accepted": false, "reason": NO_LONGER_HELD})),
+        CallState::Dispatched | CallState::Held => None,
+    }
+}
+
+/// What call `key`'s record answers now, or `None` while it is still out or unreadable.
+fn recorded_answer(runner: &Runner, reference: &str, key: &str) -> Option<Value> {
+    runner
+        .tool_call_record(reference, key)
+        .ok()
+        .flatten()
+        .and_then(|record| answer_of(&record))
+}
+
+fn outcome_json(outcome: &Outcome) -> Value {
+    serde_json::to_value(outcome).expect("an outcome is JSON")
+}
+
+/// Whether the call's tool was declared `pure` when the call was sent: then it may be
+/// sent again after its result was lost. A tool declared nothing counts as mutating.
+fn pure(record: &ToolCallRecord) -> bool {
+    record.execution_mode.as_deref() == Some("pure")
+}
+
+/// The moment `at`, in milliseconds since the epoch, falls on the runtime's clock.
+fn instant_at(at: u64) -> Instant {
+    Instant::now() + Duration::from_millis(at.saturating_sub(crate::now().0))
+}
+
+/// A route the late-results feed of `provider` can be read through for the session
+/// `reference`: the session's own, under its scope as it is now. A call's own result is
+/// still told apart by the scope it was sent under.
+fn late_source(
+    runner: &Runner,
+    reference: &str,
+    provider: &str,
+    sent_under: &SessionScope,
+) -> Option<Arc<dyn LateSource>> {
+    let plans = runner.plan_provider()?;
+    let session = runner.session(reference).ok().flatten()?;
+    let host = session.host.as_ref()?;
+    let scope = session
+        .launch
+        .scope
+        .clone()
+        .unwrap_or_else(|| sent_under.clone());
+    Some(Arc::new(RouteSource::opening(
+        plans,
+        provider,
+        &host.native_id.0,
+        Some(&session.session_bind()),
+        scope,
+    )))
+}
+
+/// How one wait for a keyed call's answer ended.
+enum Settled {
+    /// The call's answer.
+    Answer(Value),
+    /// Nothing yet.
+    Pending,
+    /// The call's task ended without an answer: its record says what became of it.
+    Ended,
+}
+
+/// The call's record, as the lane running the call updates it.
+struct RecordLog {
+    runner: Arc<Runner>,
+    reference: String,
+    key: String,
+    incarnation: String,
+    dispatches: u64,
+}
+
+impl CallLog for RecordLog {
+    fn held(&self) {
+        if let Err(error) = self.runner.tool_call_held(
+            &self.reference,
+            &self.key,
+            &self.incarnation,
+            self.dispatches,
+        ) {
+            tracing::warn!(target: "head_tools", key = %self.key, %error, "a held call's record was not updated");
+        }
+    }
+
+    fn late(&self, outcome: &Outcome) {
+        if let Err(error) = self.runner.settle_tool_call(
+            &self.reference,
+            &self.key,
+            &self.incarnation,
+            self.dispatches,
+            &outcome_json(outcome),
+        ) {
+            tracing::warn!(target: "head_tools", key = %self.key, %error, "a held call's late result was not recorded");
+        }
+    }
+}
+
+/// One sending of a keyed call to its provider.
+struct Sending {
+    reference: String,
+    key: String,
+    /// The model's id for the call.
+    call: String,
+    /// The key the provider is sent.
+    provider_key: String,
+    incarnation: String,
+    /// Which sending of the call this is.
+    dispatches: u64,
+    /// For a call sent again: the key it was last sent under, and the scope it was sent
+    /// under. A result the provider stored for that sending before this one goes out is
+    /// used instead.
+    prior: Option<(String, SessionScope)>,
+}
+
+/// How sending a lost call again went.
+enum Resend {
+    /// Sent, or settled from a result its provider kept: the sender given carries its
+    /// answer.
+    Sent,
+    /// Its record moved on meanwhile and says what the call's answer is.
+    MovedOn,
+    /// Its session's tools can't be reached now; it stays lost and is tried again by the
+    /// next request for it.
+    Later,
+    /// It can't be sent as it was sent before; the sender is handed back.
+    Impossible(watch::Sender<Option<Value>>),
+}
+
+impl HeadTools {
+    /// One keyed plan tool call: started, waited on again, or stopped. Its record is read
+    /// first, before any check of the session or its plan, so a call already sent is
+    /// answered from its record whatever changed since.
+    pub(super) async fn keyed_call(
+        &self,
+        target: NoticeTarget,
+        reference: &str,
+        session: &str,
+        op: ToolOp,
+        call: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<Value, &'static str> {
+        if op == ToolOp::Cancel {
+            return self.keyed_cancel(reference, session, key).await;
+        }
+        let until = Instant::now() + Duration::from_millis(WAIT_SLICE_MS.load(Ordering::Relaxed));
+        let asked = (op == ToolOp::Execute).then(|| Fingerprint::of(value));
+        for _ in 0..LOOKS {
+            let record = self
+                .runner
+                .tool_call_record(reference, key)
+                .map_err(|_| "shim_unavailable")?;
+            let answer = match (record, &asked) {
+                (None, Some(asked)) => {
+                    self.start_keyed(
+                        target.clone(),
+                        reference,
+                        session,
+                        call,
+                        key,
+                        value,
+                        asked,
+                        until,
+                    )
+                    .await?
+                }
+                (None, None) => self.wait_unrecorded(reference, key, until).await,
+                (Some(record), Some(asked)) if *asked != Fingerprint::of_record(&record) => {
+                    return Err(KEY_CONFLICT)
+                }
+                (Some(record), _) => {
+                    self.answer_recorded(target.clone(), reference, &record, until)
+                        .await
+                }
+            };
+            if let Some(answer) = answer {
+                return Ok(answer);
+            }
+        }
+        Ok(json!({"pending": true}))
+    }
+
+    /// A new key: the checks before a call starts, then the call's record, then the call.
+    /// Answers `None` when another request recorded the key first, whose record then
+    /// answers this one.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_keyed(
+        &self,
+        target: NoticeTarget,
+        reference: &str,
+        session: &str,
+        call: &str,
+        key: &str,
+        value: &Value,
+        asked: &Fingerprint,
+        until: Instant,
+    ) -> Result<Option<Value>, &'static str> {
+        let map_key = (reference.to_owned(), key.to_owned());
+        // The key is claimed before anything below waits, so a repeated `execute` that
+        // comes while this one is still being checked waits on this call's answer.
+        let (settled, answer) = match self.claim(&map_key, asked.clone()) {
+            Ok(claimed) => claimed,
+            Err((_, claimed)) if claimed != *asked => return Err(KEY_CONFLICT),
+            Err((already, _)) => return Ok(self.answer_of_wait(&map_key, already, until).await),
+        };
+        let (lane, tool, handle) = match self.admit(reference, session, value).await {
+            Ok(Admitted::Run { lane, tool, handle }) => (lane, tool, handle),
+            Ok(Admitted::Answer(reply)) => {
+                self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
+                return Ok(Some(reply));
+            }
+            Err(reason) => {
+                let reply = json!({"accepted": false, "reason": reason});
+                self.unclaim_keyed(&map_key, settled, &answer, Some(reply));
+                return Err(reason);
+            }
+        };
+        let args = value["args"].clone();
+        let Some(facts) = lane.dispatch_facts(&tool, &args) else {
+            // The lane doesn't offer the tool: the call is refused without reaching any
+            // provider, and nothing is recorded.
+            let reply = json!({"result": Outcome::ProviderError {
+                code: "tool_not_selected".into(),
+                message: "tool not selected at open".into(),
+                detail: Value::Null,
+            }});
+            self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
+            return Ok(Some(reply));
+        };
+        let mode = self.execution_mode(session, &facts.module_id, &tool).await;
+        let record = ToolCallRecord {
+            call_key: key.to_owned(),
+            tool_call_id: call.to_owned(),
+            incarnation: self.incarnation.clone(),
+            provider: facts.module_id.clone(),
+            tool: tool.clone(),
+            schema_pin: facts.schema_pin.clone(),
+            args_digest: asked.args_digest.clone(),
+            args: (mode == Some(ExecutionMode::Pure)).then(|| args.clone()),
+            execution_mode: mode
+                .and_then(|mode| serde_json::to_value(mode).ok())
+                .and_then(|mode| mode.as_str().map(str::to_owned)),
+            scope: serde_json::to_string(&facts.scope).expect("a scope is JSON"),
+            deadline_at: crate::now().0 + facts.deadline_ms + RELAY_MARGIN_MS,
+            state: CallState::Dispatched,
+            outcome: None,
+            provider_key: key.to_owned(),
+            dispatches: 1,
+        };
+        match self.runner.record_tool_call(reference, &record) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.unclaim_keyed(&map_key, settled, &answer, None);
+                return Ok(None);
+            }
+            Err(_) => {
+                let reply = json!({"accepted": false, "reason": "shim_unavailable"});
+                self.unclaim_keyed(&map_key, settled, &answer, Some(reply));
+                return Err("shim_unavailable");
+            }
+        }
+        self.send_keyed(
+            target,
+            Sending {
+                reference: reference.to_owned(),
+                key: key.to_owned(),
+                call: call.to_owned(),
+                provider_key: key.to_owned(),
+                incarnation: self.incarnation.clone(),
+                dispatches: 1,
+                prior: None,
+            },
+            lane,
+            tool,
+            handle,
+            args,
+            settled,
+        );
+        Ok(self.answer_of_wait(&map_key, answer, until).await)
+    }
+
+    /// A `wait` for a key with no record: the call is still being checked, or unknown.
+    async fn wait_unrecorded(&self, reference: &str, key: &str, until: Instant) -> Option<Value> {
+        let map_key = (reference.to_owned(), key.to_owned());
+        let answer = self
+            .keyed
+            .lock()
+            .unwrap()
+            .get(&map_key)
+            .map(|entry| entry.answer.clone());
+        match answer {
+            Some(answer) => self.answer_of_wait(&map_key, answer, until).await,
+            None => Some(json!({"accepted": false, "reason": "unknown_call"})),
+        }
+    }
+
+    /// A recorded call's answer: from its record, or, while it is out, from waiting on it
+    /// up to `until`. `None` when the record moved on meanwhile.
+    async fn answer_recorded(
+        &self,
+        target: NoticeTarget,
+        reference: &str,
+        record: &ToolCallRecord,
+        until: Instant,
+    ) -> Option<Value> {
+        if let Some(answer) = answer_of(record) {
+            return Some(answer);
+        }
+        let map_key = (reference.to_owned(), record.call_key.clone());
+        let waiting = self
+            .keyed
+            .lock()
+            .unwrap()
+            .get(&map_key)
+            .map(|entry| entry.answer.clone());
+        if let Some(answer) = waiting {
+            return self.answer_of_wait(&map_key, answer, until).await;
+        }
+        if record.incarnation == self.incarnation {
+            // This instance sent the call and no longer waits on it here: the record is
+            // a moment ahead of the wait being entered, or the task sending the call
+            // ended without an outcome. The call is not taken up again before the module
+            // restarts.
+            return Some(json!({"pending": true}));
+        }
+        // An earlier run of the module sent the call, and its provider's direct answer
+        // went with that run. One its provider never said it holds is lost: a read-only
+        // one at once, any other once its answer is overdue, until when a result its
+        // provider kept may still come on the late-results feed.
+        let lost = record.state == CallState::Dispatched
+            && (pure(record) || crate::now().0 >= record.deadline_at);
+        if lost {
+            return self.lost_call(Some(target), reference, record, until).await;
+        }
+        let answer = self.attach(reference, record);
+        self.answer_of_wait(&map_key, answer, until).await
+    }
+
+    /// Wait up to `until` for a keyed call's answer: the answer, collected, or
+    /// `{"pending": true}`; `None` when the call's task ended without one.
+    async fn answer_of_wait(
+        &self,
+        map_key: &(String, String),
+        answer: watch::Receiver<Option<Value>>,
+        until: Instant,
+    ) -> Option<Value> {
+        match self.settle_keyed(map_key, answer, until).await {
+            Settled::Answer(answer) => Some(answer),
+            Settled::Pending => Some(json!({"pending": true})),
+            Settled::Ended => None,
+        }
+    }
+
+    /// Wait up to `until` for a keyed call's answer. One collected, or a task that ended,
+    /// is forgotten here: its record answers from now on.
+    async fn settle_keyed(
+        &self,
+        map_key: &(String, String),
+        mut answer: watch::Receiver<Option<Value>>,
+        until: Instant,
+    ) -> Settled {
+        let settled = match tokio::time::timeout_at(until, answer.wait_for(Option::is_some)).await {
+            Err(_) => return Settled::Pending,
+            Ok(Ok(value)) => value.clone(),
+            Ok(Err(_)) => None,
+        };
+        self.release(map_key, &answer);
+        settled.map_or(Settled::Ended, Settled::Answer)
+    }
+
+    /// Release the key a call claimed but never sent: a request waiting on `answer` gets
+    /// `reply`, or reads the key's record again when there is none.
+    fn unclaim_keyed(
+        &self,
+        map_key: &(String, String),
+        settled: watch::Sender<Option<Value>>,
+        answer: &watch::Receiver<Option<Value>>,
+        reply: Option<Value>,
+    ) {
+        if let Some(reply) = reply {
+            let _ = settled.send(Some(reply));
+        }
+        drop(settled);
+        self.release(map_key, answer);
+    }
+
+    /// Wait on a new channel for the call `map_key` names, unless this instance already
+    /// waits on it: then that wait's answer is handed back instead. One instance never
+    /// takes up one call twice at once.
+    #[allow(clippy::type_complexity)]
+    fn claim(
+        &self,
+        map_key: &(String, String),
+        fingerprint: Fingerprint,
+    ) -> Result<
+        (watch::Sender<Option<Value>>, watch::Receiver<Option<Value>>),
+        (watch::Receiver<Option<Value>>, Fingerprint),
+    > {
+        let mut keyed = self.keyed.lock().unwrap();
+        if let Some(entry) = keyed.get(map_key) {
+            return Err((entry.answer.clone(), entry.fingerprint.clone()));
+        }
+        let (settled, answer) = watch::channel(None);
+        keyed.insert(
+            map_key.clone(),
+            KeyedEntry {
+                answer: answer.clone(),
+                fingerprint,
+            },
+        );
+        Ok((settled, answer))
+    }
+
+    /// Stop waiting on `answer` for the call `map_key` names.
+    fn release(&self, map_key: &(String, String), answer: &watch::Receiver<Option<Value>>) {
+        let mut keyed = self.keyed.lock().unwrap();
+        if keyed
+            .get(map_key)
+            .is_some_and(|entry| entry.answer.same_channel(answer))
+        {
+            keyed.remove(map_key);
+        }
+    }
+
+    /// Forget `answer` as what this instance waits on for `map_key` once it was
+    /// collected, or [`UNCOLLECTED`] after it settled.
+    fn forget_uncollected(
+        &self,
+        map_key: (String, String),
+        mut answer: watch::Receiver<Option<Value>>,
+    ) {
+        let keyed = self.keyed.clone();
+        tokio::spawn(async move {
+            let _ = answer.wait_for(Option::is_some).await;
+            tokio::time::sleep(UNCOLLECTED).await;
+            let mut keyed = keyed.lock().unwrap();
+            if keyed
+                .get(&map_key)
+                .is_some_and(|entry| entry.answer.same_channel(&answer))
+            {
+                keyed.remove(&map_key);
+            }
+        });
+    }
+
+    /// Send a keyed call to its provider apart from the request that asked for it. Its
+    /// outcome is recorded before `settled` carries the answer, which is read back from
+    /// the record: a host that loses this answer and asks again gets the same one.
+    #[allow(clippy::too_many_arguments)]
+    fn send_keyed(
+        &self,
+        target: NoticeTarget,
+        sending: Sending,
+        lane: Arc<Lane>,
+        tool: String,
+        handle: thalamus_harness::contract::SessionHandle,
+        args: Value,
+        settled: watch::Sender<Option<Value>>,
+    ) {
+        let runner = self.runner.clone();
+        let transport = self.transport.clone();
+        let ledger = self.ledger.clone();
+        let keyed = self.keyed.clone();
+        // From here the call is out, and the session's next model request carries its
+        // result, which decides how a queued send may go out (`runner::dispatched_calls`).
+        runner.plan_call_dispatched(&sending.reference, &sending.key);
+        tokio::spawn(async move {
+            let sent = &sending;
+            let dispatch = |module: &str, pin: &str| -> Result<(), ()> {
+                if let Some((prior_key, scope)) = &sent.prior {
+                    if let Some(result) = stored_late_result(&ledger, module, prior_key, scope) {
+                        // The provider kept the earlier sending's result after all: it is
+                        // the call's outcome, and the call isn't sent again.
+                        let outcome = bounded_late(Outcome::Completed { result });
+                        let _ = runner.settle_tool_call(
+                            &sent.reference,
+                            &sent.key,
+                            &sent.incarnation,
+                            sent.dispatches,
+                            &outcome_json(&outcome),
+                        );
+                        return Err(());
+                    }
+                }
+                transport
+                    .record_call_dispatch(&sent.reference, &sent.key, module, pin)
+                    .map_err(|_| ())
+            };
+            let log = RecordLog {
+                runner: runner.clone(),
+                reference: sent.reference.clone(),
+                key: sent.key.clone(),
+                incarnation: sent.incarnation.clone(),
+                dispatches: sent.dispatches,
+            };
+            let outcome = lane
+                .execute_identified(
+                    target,
+                    handle,
+                    &tool,
+                    CallIdentity {
+                        tool_call_id: &sent.call,
+                        call_key: &sent.provider_key,
+                        record: Some(&dispatch),
+                        log: Some(&log),
+                    },
+                    args,
+                )
+                .await;
+            if let Err(error) = runner.settle_tool_call(
+                &sent.reference,
+                &sent.key,
+                &sent.incarnation,
+                sent.dispatches,
+                &outcome_json(&outcome),
+            ) {
+                tracing::warn!(target: "head_tools", key = %sent.key, %error, "a call's outcome was not recorded");
+            }
+            let answer = recorded_answer(&runner, &sent.reference, &sent.key)
+                .unwrap_or_else(|| json!({"result": outcome}));
+            if answer["result"]["outcome"] == "cancelled" {
+                runner.plan_call_cancelled(&sent.reference, &sent.key);
+            }
+            let _ = settled.send(Some(answer));
+            // The host collects the answer with its next request; one it never asks for
+            // again is forgotten after a while. Its record keeps it.
+            tokio::time::sleep(UNCOLLECTED).await;
+            let map_key = (sent.reference.clone(), sent.key.clone());
+            let mut keyed = keyed.lock().unwrap();
+            if keyed
+                .get(&map_key)
+                .is_some_and(|current| current.answer.same_channel(&settled.subscribe()))
+            {
+                keyed.remove(&map_key);
+            }
+        });
+    }
+
+    /// Wait, apart from any request, for the result of a call an earlier run of the
+    /// module sent ([`await_late`]). A request already waiting for it here is joined.
+    fn attach(&self, reference: &str, record: &ToolCallRecord) -> watch::Receiver<Option<Value>> {
+        let map_key = (reference.to_owned(), record.call_key.clone());
+        let (settled, answer) = match self.claim(&map_key, Fingerprint::of_record(record)) {
+            Ok(claimed) => claimed,
+            Err((already, _)) => return already,
+        };
+        tokio::spawn(await_late(
+            self.runner.clone(),
+            self.ledger.clone(),
+            reference.to_owned(),
+            record.clone(),
+            settled,
+        ));
+        self.forget_uncollected(map_key, answer.clone());
+        answer
+    }
+
+    /// A call an earlier run of the module sent whose result was lost ([`Self::resend_or_lose`]),
+    /// answered within `until`. `None` when its record moved on meanwhile.
+    async fn lost_call(
+        &self,
+        target: Option<NoticeTarget>,
+        reference: &str,
+        record: &ToolCallRecord,
+        until: Instant,
+    ) -> Option<Value> {
+        let map_key = (reference.to_owned(), record.call_key.clone());
+        let (settled, answer) = match self.claim(&map_key, Fingerprint::of_record(record)) {
+            Ok(claimed) => claimed,
+            Err((already, _)) => return self.answer_of_wait(&map_key, already, until).await,
+        };
+        let taken_up = self
+            .resend_or_lose(target, reference, record, settled)
+            .await;
+        if taken_up != Some(true) {
+            self.release(&map_key, &answer);
+        }
+        match taken_up {
+            Some(true) => {
+                self.forget_uncollected(map_key.clone(), answer.clone());
+                self.answer_of_wait(&map_key, answer, until).await
+            }
+            Some(false) => None,
+            None => Some(json!({"pending": true})),
+        }
+    }
+
+    /// A call an earlier run of the module sent whose result was lost: sent again when
+    /// its tool was declared `pure` when it was sent and it can still be sent as it was
+    /// then; otherwise recorded lost, so it is answered that it may have run and never
+    /// sent again. The caller has claimed the call's key ([`Self::claim`]) for the wait
+    /// `settled` answers. Answers whether `settled` carries the call's answer; when it
+    /// doesn't, the record moved on meanwhile and says what the answer is. `None` when the
+    /// call can't be sent again now but may be later.
+    async fn resend_or_lose(
+        &self,
+        target: Option<NoticeTarget>,
+        reference: &str,
+        record: &ToolCallRecord,
+        settled: watch::Sender<Option<Value>>,
+    ) -> Option<bool> {
+        let settled = if pure(record) {
+            match self.resend(target, reference, record, settled).await {
+                Resend::Sent => return Some(true),
+                Resend::MovedOn => return Some(false),
+                Resend::Later => return None,
+                Resend::Impossible(settled) => settled,
+            }
+        } else {
+            settled
+        };
+        match self.runner.lose_tool_call(
+            reference,
+            &record.call_key,
+            &record.incarnation,
+            record.dispatches,
+        ) {
+            Ok(true) => {
+                let _ = settled.send(Some(lost()));
+                Some(true)
+            }
+            _ => Some(false),
+        }
+    }
+
+    /// Send a lost read-only call again, under the key [`ToolCallRecord::provider_key_for`]
+    /// names, as it was sent before: the session still served, and its lane offering the
+    /// tool from the same module under the same schema pin. A result the provider kept
+    /// for the earlier sending, read from its late-results feed before the call goes out,
+    /// is used instead. Provider notices about the call go to `target`, or to the
+    /// session on this instance's host.
+    async fn resend(
+        &self,
+        target: Option<NoticeTarget>,
+        reference: &str,
+        record: &ToolCallRecord,
+        settled: watch::Sender<Option<Value>>,
+    ) -> Resend {
+        let (Some(args), Ok(scope)) = (
+            record.args.clone(),
+            serde_json::from_str::<SessionScope>(&record.scope),
+        ) else {
+            return Resend::Impossible(settled);
+        };
+        let session = match self.runner.session(reference) {
+            Ok(Some(session)) if session.ended_reason.is_none() && session.expired_at.is_none() => {
+                session
+            }
+            _ => return Resend::Impossible(settled),
+        };
+        let Some(handle) = session.host.clone() else {
+            return Resend::Impossible(settled);
+        };
+        if let Some(source) = late_source(&self.runner, reference, &record.provider, &scope) {
+            read_late_once(&self.ledger, &record.provider, source, LATE_CHECK).await;
+        }
+        if let Some(result) =
+            stored_late_result(&self.ledger, &record.provider, &record.provider_key, &scope)
+        {
+            let outcome = bounded_late(Outcome::Completed { result });
+            return match self.runner.settle_tool_call(
+                reference,
+                &record.call_key,
+                &record.incarnation,
+                record.dispatches,
+                &outcome_json(&outcome),
+            ) {
+                Ok(true) => {
+                    let _ =
+                        settled.send(recorded_answer(&self.runner, reference, &record.call_key));
+                    Resend::Sent
+                }
+                _ => Resend::MovedOn,
+            };
+        }
+        let Ok(lane) = self.lane(reference, &handle.native_id.0).await else {
+            return Resend::Later;
+        };
+        let Some(target) = target.or_else(|| {
+            let host = self.host.clone()?;
+            Some(NoticeTarget::Host(host, session.key.clone()))
+        }) else {
+            return Resend::Later;
+        };
+        if !lane
+            .dispatch_facts(&record.tool, &args)
+            .is_some_and(|facts| {
+                facts.module_id == record.provider && facts.schema_pin == record.schema_pin
+            })
+        {
+            return Resend::Impossible(settled);
+        }
+        let deadline_ms = lane
+            .dispatch_facts(&record.tool, &args)
+            .map_or(0, |facts| facts.deadline_ms);
+        // The caller already waits on the call here, so a request that reads the record
+        // naming this instance finds the wait. Should the record have moved on, `settled`
+        // is dropped unsent and the request reads the record again.
+        let provider_key = match self.runner.resend_tool_call(
+            reference,
+            &record.call_key,
+            (&record.incarnation, record.dispatches),
+            &self.incarnation,
+            crate::now().0 + deadline_ms + RELAY_MARGIN_MS,
+        ) {
+            Ok(Some(provider_key)) => provider_key,
+            _ => return Resend::MovedOn,
+        };
+        self.send_keyed(
+            target,
+            Sending {
+                reference: reference.to_owned(),
+                key: record.call_key.clone(),
+                call: record.tool_call_id.clone(),
+                provider_key,
+                incarnation: self.incarnation.clone(),
+                dispatches: record.dispatches + 1,
+                prior: Some((record.provider_key.clone(), scope)),
+            },
+            lane,
+            record.tool.clone(),
+            handle,
+            args,
+            settled,
+        );
+        Resend::Sent
+    }
+
+    /// A `cancel` of a keyed call. Only a call this instance sent runs in its lane; one an
+    /// earlier run of the module sent can't be reached any more, and its record waits on.
+    async fn keyed_cancel(
+        &self,
+        reference: &str,
+        session: &str,
+        key: &str,
+    ) -> Result<Value, &'static str> {
+        let record = self
+            .runner
+            .tool_call_record(reference, key)
+            .map_err(|_| "shim_unavailable")?;
+        let claimed = self
+            .keyed
+            .lock()
+            .unwrap()
+            .contains_key(&(reference.to_owned(), key.to_owned()));
+        if record.is_none() && !claimed {
+            return Ok(json!({"accepted": false, "reason": "unknown_call"}));
+        }
+        // The host stopped waiting for the call, so no result of it follows.
+        self.runner.plan_call_cancelled(reference, key);
+        let running_here = record
+            .as_ref()
+            .is_none_or(|record| record.state.open() && record.incarnation == self.incarnation);
+        if running_here {
+            let lane = self.lane(reference, session).await?;
+            // The lane knows a running call by the key its provider was sent.
+            lane.cancel(record.as_ref().map_or(key, |record| &record.provider_key))
+                .await;
+        }
+        Ok(json!({"accepted": true}))
+    }
+
+    /// The execution mode `module` declared for `tool` in the daemon's catalog, as read
+    /// once for the session's lane: a call records it when it is sent, and only a call of
+    /// a `pure` tool is ever sent again. `None` when the daemon declares none or can't be
+    /// read, which counts as mutating.
+    async fn execution_mode(
+        &self,
+        session: &str,
+        module: &str,
+        tool: &str,
+    ) -> Option<ExecutionMode> {
+        let cached = self.modes.lock().unwrap().get(session).cloned();
+        let modes = match cached {
+            Some(modes) => modes,
+            None => {
+                let read = match self.runner.plan_provider() {
+                    Some(plans) => plans.execution_modes().await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                self.modes
+                    .lock()
+                    .unwrap()
+                    .entry(session.to_owned())
+                    .or_insert_with(|| Arc::new(read))
+                    .clone()
+            }
+        };
+        modes
+            .iter()
+            .find(|(declared_module, declared_tool, _)| {
+                declared_module == module && declared_tool == tool
+            })
+            .map(|(_, _, mode)| *mode)
+    }
+
+    /// Take up again every call an earlier run of the module sent and still waits for: a
+    /// held call, or one of a tool that may not run twice, waits for its result on its
+    /// provider's late-results feed; a lost read-only call is sent again at once. Old
+    /// tombstones go.
+    pub(super) fn resume(self: &Arc<Self>) {
+        if self.host.is_none() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        if let Err(error) = self.runner.prune_tool_call_tombstones() {
+            tracing::warn!(target: "head_tools", %error, "old call records were not pruned");
+        }
+        let open = match self.runner.open_tool_calls() {
+            Ok(open) => open,
+            Err(error) => {
+                tracing::warn!(target: "head_tools", %error, "open call records were not read");
+                return;
+            }
+        };
+        for (reference, record) in open {
+            if record.incarnation == self.incarnation {
+                continue;
+            }
+            if record.state == CallState::Dispatched && pure(&record) {
+                let map_key = (reference.clone(), record.call_key.clone());
+                let Ok((settled, answer)) = self.claim(&map_key, Fingerprint::of_record(&record))
+                else {
+                    continue;
+                };
+                self.forget_uncollected(map_key.clone(), answer.clone());
+                let tools = self.clone();
+                tokio::spawn(async move {
+                    let taken_up = tools
+                        .resend_or_lose(None, &reference, &record, settled)
+                        .await;
+                    if taken_up != Some(true) {
+                        tools.release(&map_key, &answer);
+                    }
+                });
+            } else {
+                self.attach(&reference, &record);
+            }
+        }
+    }
+}
+
+/// Wait for the late result of `record`'s call, which an earlier run of the module sent,
+/// on its provider's late-results feed, under the scope the call was sent with, and
+/// record it in the transaction that takes the feed's entries. A call still `dispatched`
+/// (its provider never said it holds it) is given up at its deadline, and then recorded
+/// lost unless its tool is pure: a lost pure call is sent again by the next request for
+/// it. `settled` then carries what the record answers.
+async fn await_late(
+    runner: Arc<Runner>,
+    ledger: SharedLedger,
+    reference: String,
+    record: ToolCallRecord,
+    settled: watch::Sender<Option<Value>>,
+) {
+    let lapses = (record.state == CallState::Dispatched).then(|| instant_at(record.deadline_at));
+    let overdue = async {
+        match lapses {
+            Some(lapses) => tokio::time::sleep_until(lapses).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(overdue);
+    let scope = serde_json::from_str::<SessionScope>(&record.scope).ok();
+    let source = scope
+        .as_ref()
+        .and_then(|scope| late_source(&runner, &reference, &record.provider, scope));
+    let result = match (scope, source) {
+        (Some(scope), Some(source)) => {
+            let waiter = late_waiter(&ledger, &record.provider, &record.provider_key, source);
+            loop {
+                if let Some(result) =
+                    stored_late_result(&ledger, &record.provider, &record.provider_key, &scope)
+                {
+                    break Some(result);
+                }
+                tokio::select! {
+                    _ = waiter.woken() => {}
+                    _ = &mut overdue => break None,
+                }
+            }
+        }
+        // The feed can't be read for the session any more: the call waits for its
+        // deadline, if it has one, and is lost then.
+        _ => {
+            overdue.await;
+            None
+        }
+    };
+    let recorded = match result {
+        Some(result) => runner.settle_tool_call(
+            &reference,
+            &record.call_key,
+            &record.incarnation,
+            record.dispatches,
+            &outcome_json(&bounded_late(Outcome::Completed { result })),
+        ),
+        None if !pure(&record) => runner.lose_tool_call(
+            &reference,
+            &record.call_key,
+            &record.incarnation,
+            record.dispatches,
+        ),
+        None => Ok(false),
+    };
+    if let Err(error) = recorded {
+        tracing::warn!(target: "head_tools", key = %record.call_key, %error, "a late call's record was not updated");
+    }
+    if let Some(answer) = recorded_answer(&runner, &reference, &record.call_key) {
+        let _ = settled.send(Some(answer));
+    }
+}

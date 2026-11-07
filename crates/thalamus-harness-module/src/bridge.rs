@@ -714,6 +714,7 @@ async fn native_exchange(
                         tool_call_id: value["tool_call_id"].as_str().unwrap_or(call_key),
                         call_key,
                         record: Some(&record),
+                        log: None,
                     },
                     value["args"].clone(),
                 )
