@@ -1,0 +1,93 @@
+{
+  "first_reply": {
+    "providers": [
+      {
+        "items": [
+          {
+            "id": "task-7",
+            "kind": "shell",
+            "label": "Workspace tests",
+            "outcome": "stopped"
+          }
+        ],
+        "outcome": "answered",
+        "provider": "aft"
+      },
+      {
+        "outcome": "not_declared",
+        "provider": "magic-context"
+      },
+      {
+        "items": [
+          {
+            "id": "consult-2",
+            "kind": "consult",
+            "label": "Asking the reviewer",
+            "outcome": "paused"
+          },
+          {
+            "id": "worker-3",
+            "kind": "worker",
+            "label": "Refactor worker",
+            "outcome": "could_not_stop",
+            "progress": 0.9,
+            "reason": "finishing_a_commit"
+          }
+        ],
+        "more": 2,
+        "outcome": "answered",
+        "provider": "prefrontal-core"
+      }
+    ],
+    "runner": {
+      "items": []
+    }
+  },
+  "repeat_reply": {
+    "providers": [
+      {
+        "items": [
+          {
+            "id": "task-7",
+            "kind": "shell",
+            "label": "Workspace tests",
+            "outcome": "stopped"
+          }
+        ],
+        "outcome": "answered",
+        "provider": "aft"
+      },
+      {
+        "outcome": "not_declared",
+        "provider": "magic-context"
+      },
+      {
+        "items": [
+          {
+            "id": "consult-2",
+            "kind": "consult",
+            "label": "Asking the reviewer",
+            "outcome": "paused"
+          },
+          {
+            "id": "worker-3",
+            "kind": "worker",
+            "label": "Refactor worker",
+            "outcome": "could_not_stop",
+            "progress": 0.9,
+            "reason": "finishing_a_commit"
+          }
+        ],
+        "more": 2,
+        "outcome": "answered",
+        "provider": "prefrontal-core"
+      }
+    ],
+    "runner": {
+      "items": []
+    }
+  },
+  "request": {
+    "request_id": "stop-3"
+  }
+}

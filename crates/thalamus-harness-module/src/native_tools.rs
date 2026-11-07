@@ -156,6 +156,12 @@ pub trait Provider: Send + Sync {
     async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
         Ok(Vec::new())
     }
+    /// Modules whose manifest declares `capability` in `capabilities.provides`, such as
+    /// `call-yield/v1` (it serves `tool.yield`) or `stop-session/v1` (it serves
+    /// `tool.stop_session`). A provider without daemon access knows of none.
+    async fn modules_providing(&self, _capability: &str) -> Result<Vec<String>, Outcome> {
+        Ok(Vec::new())
+    }
     /// The execution mode each tool declares in the manifest its module registered with
     /// the daemon, as `(module id, tool name, mode)`: whether a call of the tool whose
     /// result was lost may be run again. A provider without daemon access knows none,
@@ -302,6 +308,9 @@ impl Provider for SubcProvider {
     async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
         subc_route::system_text_default_modules(&self.connection_file).await
     }
+    async fn modules_providing(&self, capability: &str) -> Result<Vec<String>, Outcome> {
+        subc_route::modules_providing(&self.connection_file, capability).await
+    }
     async fn execution_modes(
         &self,
     ) -> Result<Vec<(String, String, subc_protocol::manifest::ExecutionMode)>, Outcome> {
@@ -329,6 +338,22 @@ impl Provider for SubcProvider {
 
 mod bash_notices;
 pub use bash_notices::ProviderNotice;
+mod call_yield;
+pub(crate) use call_yield::{deliver_late_notice, hand_back, HandedBack, NoticeDone};
+
+/// List call `call_key` of session `session`, sent to `module_id` on `route`, as a waiting
+/// call that can be handed back, as a running call of a tagged tool is: for tests of what
+/// asks for a hand-back. Dropping the answer takes the call off the list.
+#[cfg(test)]
+pub(crate) fn list_waiting_for_test(
+    provider: &Arc<dyn Provider>,
+    session: &str,
+    module_id: &str,
+    call_key: &str,
+    route: Arc<dyn Route>,
+) -> impl Drop {
+    call_yield::list(provider, session, module_id, call_key, route)
+}
 
 /// Where a provider's own notices for a session go.
 #[derive(Clone)]
@@ -393,6 +418,14 @@ pub(crate) trait CallLog: Send + Sync {
     /// answered `answer`: the provider's reply as it came, or, when none came,
     /// `{"unanswered": <why>}`.
     fn withdrawal(&self, answer: &Value);
+    /// The provider handed the call back on the person's steer, and the call ends now on
+    /// `outcome`, its interim content, while the work goes on at the provider. Record that
+    /// outcome with `call`, in one write, so the call's later result still reaches the
+    /// session as a notice after a restart. Answers what marks that notice dealt with, or
+    /// `None` when nothing was recorded.
+    fn yielded(&self, _call: &HandedBack, _outcome: &Outcome) -> Option<NoticeDone> {
+        None
+    }
 }
 
 /// How long a provider has to answer a `tool.withdraw`, and how many times one is sent
@@ -1111,6 +1144,9 @@ struct OwnerLane {
     /// [`ProviderNotice::keys`]: AFT pushes each completion it still holds again whenever
     /// a route to it opens, and a session hears of each one once.
     notified: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Whether the module's catalog declares `late_results`: it may settle a call later,
+    /// so a call it hands back can still deliver its result ([`call_yield`]).
+    late_results: bool,
 }
 impl Lane {
     /// Freeze a session's tools from `selections`. `bind` is the session's own identity,
@@ -1537,6 +1573,9 @@ impl OwnerLane {
             bind: context.bind,
             carrier: context.carrier,
             notified: Arc::default(),
+            late_results: catalog.declares(
+                cortexkit_role_tool_provider::catalog::session_capabilities::LATE_RESULTS,
+            ),
         }))
     }
 
@@ -1644,10 +1683,11 @@ impl OwnerLane {
         }
         // `biased`: a cancel that has already arrived wins over a route or a reply that is
         // ready at the same moment, so a cancelled call never reaches its provider.
+        let target: NoticeTarget = runner.into();
         let route = tokio::select! {
             biased;
             _ = &mut cancelled => Err(Outcome::Cancelled),
-            route = self.execution_route(runner.into(), session.clone()) => route,
+            route = self.execution_route(target.clone(), session.clone()) => route,
         };
         let route = match route {
             Ok(route) => route,
@@ -1683,40 +1723,81 @@ impl OwnerLane {
             if let Some(preset) = &self.preset {
                 body["preset"] = json!(preset);
             }
-            tokio::select! {
+            // While its request waits, a recorded call of a tool that can hand back is
+            // listed, so the person's steer can ask its provider to hand it back. A call
+            // with no record of its own couldn't keep that it was handed back across a
+            // restart, so it is never listed.
+            let listed = (identity.log.is_some()
+                && call_yield::can_hand_back(tool, self.late_results))
+            .then(|| {
+                call_yield::list(
+                    &self.provider,
+                    &session.id.0,
+                    &self.module_id,
+                    call_id,
+                    route.clone(),
+                )
+            });
+            let reply = tokio::select! {
                 biased;
-                _ = &mut cancelled => Outcome::Cancelled,
-                result = tokio::time::timeout(budget, route.request(body, budget)) => match result {
-                    Ok(Ok(result)) => {
-                        let value = result.get("result").unwrap_or(&result);
-                        if let Some(reason) = held_reason(tool, value) {
-                            self.held.lock().unwrap_or_else(|p| p.into_inner()).insert(call_id.into(), cortexkit_role_llm_runner::run::HeldCall::new(call_id, name, &self.module_id, reason, crate::now().0));
-                            if let Some(log) = identity.log {
-                                log.held();
-                            }
-                            tokio::select! {
-                                biased;
-                                // The held reply ended the request, so a CANCEL no longer
-                                // reaches the call: it is withdrawn.
-                                _ = &mut cancelled => self.withdraw(&route, &session, call_id, identity.log).await,
-                                result = self.await_held_result(&route, &session, call_id) => {
-                                    let outcome = bounded(tool, Outcome::Completed { result });
-                                    match identity.log {
-                                        // Recorded with the call, in the write that takes
-                                        // the feed's stored entries for it.
-                                        Some(log) => log.late(&outcome),
-                                        None => self.forget_late(call_id),
-                                    }
-                                    outcome
-                                }
-                            }
-                        } else {
-                            Outcome::Completed { result }
+                _ = &mut cancelled => None,
+                result = tokio::time::timeout(budget, route.request(body, budget)) => Some(result),
+            };
+            // The request ended, so the call can't be handed back any more.
+            let asked = listed.is_some_and(|listed| listed.asked());
+            match reply {
+                None => Outcome::Cancelled,
+                Some(Ok(Ok(result))) => {
+                    let value = result.get("result").unwrap_or(&result);
+                    if asked
+                        && held_reason(tool, value).is_some()
+                        && call_yield::is_yielded_reply(value)
+                    {
+                        self.handed_back(
+                            target,
+                            &route,
+                            &session,
+                            tool,
+                            call_id,
+                            identity.log,
+                            &result,
+                        )
+                    } else if let Some(reason) = held_reason(tool, value) {
+                        self.held.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                            call_id.into(),
+                            cortexkit_role_llm_runner::run::HeldCall::new(
+                                call_id,
+                                name,
+                                &self.module_id,
+                                reason,
+                                crate::now().0,
+                            ),
+                        );
+                        if let Some(log) = identity.log {
+                            log.held();
                         }
-                    },
-                    Ok(Err(outcome)) => outcome,
-                    Err(_) => Outcome::DeadlineExceeded,
-                },
+                        tokio::select! {
+                            biased;
+                            // The held reply ended the request, so a CANCEL no longer
+                            // reaches the call: it is withdrawn.
+                            _ = &mut cancelled => self.withdraw(&route, &session, call_id, identity.log).await,
+                            result = self.await_held_result(&route, &session, call_id) => {
+                                let outcome = bounded(tool, Outcome::Completed { result });
+                                match identity.log {
+                                    // Recorded with the call, in the write that takes
+                                    // the feed's stored entries for it.
+                                    Some(log) => log.late(&outcome),
+                                    None => self.forget_late(call_id),
+                                }
+                                outcome
+                            }
+                        }
+                    } else {
+                        Outcome::Completed { result }
+                    }
+                }
+                Some(Ok(Err(outcome))) => outcome,
+                Some(Err(_)) => Outcome::DeadlineExceeded,
             }
         };
         self.held
@@ -1726,6 +1807,57 @@ impl OwnerLane {
         self.leave(call_id);
         // A held call is measured on its late result, the payload the model sees.
         bounded(tool, outcome)
+    }
+    /// End call `call_id`, which its provider handed back on the person's steer with the
+    /// held reply `reply`, on that reply's interim content. The call is never put among
+    /// the held calls and never pauses the run: the work goes on at the provider, and its
+    /// late result is sent to the session through `target` as a notice from the provider
+    /// ([`deliver_late_notice`]). The call's record keeps that it was handed back
+    /// ([`CallLog::yielded`]) in the write that records this outcome, so the notice is
+    /// still sent after a restart.
+    #[allow(clippy::too_many_arguments)]
+    fn handed_back(
+        &self,
+        target: NoticeTarget,
+        route: &Arc<dyn Route>,
+        session: &SessionHandle,
+        tool: &CatalogTool,
+        call_id: &str,
+        log: Option<&dyn CallLog>,
+        reply: &Value,
+    ) -> Outcome {
+        let call = HandedBack {
+            call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(&self.carrier, call_id),
+            provider: self.module_id.clone(),
+            tool: tool.name.clone(),
+            scope: self.scope.clone(),
+        };
+        let outcome = bounded(
+            tool,
+            Outcome::Completed {
+                result: call_yield::interim(reply),
+            },
+        );
+        let done = log.and_then(|log| log.yielded(&call, &outcome));
+        if done.is_none() {
+            tracing::warn!(target: "native_tools", provider = %self.module_id, call_key = call_id,
+                "a handed-back call was not recorded: its result reaches the session only while this module runs");
+        }
+        let source: Arc<dyn LateSource> = Arc::new(RouteSource {
+            route: Some(route.clone()),
+            provider: self.provider.clone(),
+            module_id: self.module_id.clone(),
+            bind: tool_bind(&session.native_id.0, self.bind.as_ref()),
+            scope: self.scope.clone(),
+        });
+        let ledger = self.ledger.clone();
+        tokio::spawn(async move {
+            deliver_late_notice(ledger, call, source, target).await;
+            if let Some(done) = done {
+                done();
+            }
+        });
+        outcome
     }
     /// Forget a call that ended, so its key can't be cancelled any more.
     fn leave(&self, call_id: &str) {
@@ -1762,6 +1894,8 @@ impl OwnerLane {
     }
 }
 
+#[cfg(test)]
+mod call_yield_tests;
 #[cfg(test)]
 mod held_tests;
 #[cfg(test)]

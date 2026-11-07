@@ -743,6 +743,16 @@ impl Runner {
                 .await
             }
             Some(session) => {
+                // The person's own steer asks the session's waiting calls to hand back
+                // (`call_yield`). That goes out only once the send is stored, on a task of
+                // its own: the reply never waits on a provider, and no provider is called
+                // under the session's lock.
+                let (session, hand_back) = delivery::hand_back_target(
+                    binding,
+                    session,
+                    &object,
+                    super::groups_for_harness(self.mode, binding.harness()),
+                );
                 let reply = self
                     .follow(
                         binding,
@@ -758,6 +768,9 @@ impl Runner {
                         &mut _guard,
                     )
                     .await?;
+                if let (Some(host_session), Some(provider)) = (hand_back, self.plan_provider()) {
+                    crate::native_tools::hand_back(&provider, &host_session);
+                }
                 self.await_steer_row(&session_ref, &send_id, &mut _guard, send_gate, reply)
                     .await
             }
@@ -2336,10 +2349,17 @@ impl Runner {
         self.store
             .write(&session_ref, |tx| tx.put_run(&run.run_id.clone(), &run))?;
         if let Some(host) = &session.host {
-            let _ = self
-                .host_for(&session)?
-                .interrupt(&session.key, &host.id)
-                .await;
+            let target = self.host_for(&session)?;
+            let interrupt = target.interrupt(&session.key, &host.id);
+            // The host is stopped with the session's lock released. Stopping a turn can
+            // wait on the host's own next step: Pi answers its abort only once it is idle,
+            // and a step it starts first hands Pi's new entries to the runner, which needs
+            // this lock. Held here, the two would wait on each other until the step's own
+            // deadline (30 s) refused it. The cancel is recorded above, and the run's end is
+            // read from the host below, under the lock again.
+            drop(_guard.take());
+            let _ = interrupt.await;
+            _guard = Some(self.lock(&session_ref).await);
         }
         self.observe_locked(&session_ref, &mut _guard).await;
         Ok(json!("ack"))

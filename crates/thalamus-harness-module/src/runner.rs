@@ -52,6 +52,7 @@ mod session_lock;
 mod step_events;
 mod step_transform;
 pub(crate) mod steps;
+mod stop_all;
 pub(crate) mod store;
 pub use store::session_parts::Shared;
 #[cfg(test)]
@@ -67,6 +68,8 @@ mod turn_events;
 pub(crate) use tests::fakes as test_fakes;
 #[cfg(test)]
 mod tests_adopt_speed;
+#[cfg(test)]
+mod tests_call_yield;
 #[cfg(test)]
 mod tests_claude_code;
 #[cfg(test)]
@@ -342,6 +345,14 @@ pub const GROUPS_PI: &[&str] = &[
     // 2 switches its session's model (`runner::head_selection`). Only the standard tier
     // is taken: no `service_tier`.
     groups::HEAD_SELECTION,
+    // The person's steer hands back the waiting calls of providers that can hand back
+    // (`native_tools::call_yield`): the call ends on its interim content, the steer goes
+    // in at the next step boundary, and the call's later result arrives as a notice from
+    // the provider naming it.
+    groups::CALL_YIELD,
+    // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
+    // provider of the plan to stop what it runs for the session (`runner::stop_all`).
+    groups::STOP_ALL,
 ];
 /// The delivery list modes Pi heads take (runner contract `delivery_order_modes`).
 const PI_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
@@ -364,6 +375,7 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_FLUSH_PREFIX,
     // A Thalamus extension, not an llm-runner op: core moves a held head to Broca with it.
     export::SESSION_EXPORT,
+    ops::SESSION_STOP_ALL,
 ];
 
 /// OpenCode 2's groups: what its host, its plugin and the shared runner serve end to end
@@ -472,6 +484,14 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // reads serve the stored prefix, and a send is accepted at once but its run starts
     // once the whole history is stored (`Runner::intakes`).
     groups::HISTORY_INTAKE,
+    // The person's steer hands back the waiting calls of providers that can hand back
+    // (`native_tools::call_yield`): the call ends on its interim content, the steer goes
+    // in at the next step boundary, and the call's later result arrives as a notice from
+    // the provider naming it.
+    groups::CALL_YIELD,
+    // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
+    // provider of the plan to stop what it runs for the session (`runner::stop_all`).
+    groups::STOP_ALL,
 ];
 pub const OPS_OPENCODE2: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -502,6 +522,7 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_OUTPUT_REF_READ,
     // A Thalamus extension, not an llm-runner op: core moves a held head to Broca with it.
     export::SESSION_EXPORT,
+    ops::SESSION_STOP_ALL,
 ];
 /// The delivery list modes OpenCode 2 sessions take. Its plugin appends a `tool_result`
 /// send to the tool result it rode, and hands a `turn_system` send to the session's
@@ -2038,6 +2059,7 @@ impl Runner {
             ops::SESSION_REFRESH_POLICY => text(self.refresh_policy(binding, &params).await?),
             ops::SESSION_FLUSH_PREFIX => text(self.flush_prefix(binding, &params).await?),
             export::SESSION_EXPORT => text(self.export(binding, &params).await?),
+            ops::SESSION_STOP_ALL => text(self.stop_all(binding, &params).await?),
             // Subscriptions stream; the wire serves them through `subscribe`.
             ops::SESSION_SUBSCRIBE => Err(Refusal::invalid("method")),
             _ => Err(Refusal::invalid("method")),

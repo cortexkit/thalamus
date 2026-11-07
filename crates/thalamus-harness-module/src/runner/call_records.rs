@@ -129,6 +129,37 @@ impl Runner {
         self.store.open_tool_calls()
     }
 
+    /// Call `key` was handed back on the person's steer: record `outcome`, its interim
+    /// result, and that its late result is owed to the session as a notice, in one
+    /// transaction ([`store::Tx::settle_yielded_call`]).
+    pub(crate) fn settle_yielded_call(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+        call: &crate::native_tools::HandedBack,
+    ) -> Result<bool, Error> {
+        self.store.write(session_ref, |tx| {
+            tx.settle_yielded_call(key, incarnation, dispatches, outcome, call, crate::now().0)
+        })
+    }
+
+    /// Handed-back call `key`'s notice was dealt with ([`store::Tx::yielded_call_noticed`]).
+    pub(crate) fn yielded_call_noticed(&self, session_ref: &str, key: &str) -> Result<(), Error> {
+        self.store.write(session_ref, |tx| {
+            tx.yielded_call_noticed(key, crate::now().0)
+        })
+    }
+
+    /// Every handed-back call whose late result is still owed to its session.
+    pub(crate) fn waiting_notices(
+        &self,
+    ) -> Result<Vec<store::handed_back_calls::WaitingNotice>, Error> {
+        self.store.waiting_notices()
+    }
+
     /// Drop the tombstones of calls whose results the host has held for long enough.
     pub(crate) fn prune_tool_call_tombstones(&self) -> Result<usize, Error> {
         self.store.prune_tool_call_tombstones(crate::now().0)

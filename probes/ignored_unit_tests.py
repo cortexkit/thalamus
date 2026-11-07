@@ -155,6 +155,16 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_pages_larger_than_one_reply",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_completes_with_its_late_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_outlives_five_minutes",
+    # THALAMUS_OPENCODE2_BIN (OpenCode 2.2.3) or PI_BIN (Pi 1.5.0), and python3: the
+    # person's steer hands back a waiting call, whose late result then comes as a notice,
+    # and `session.stop_all` ends the turn and asks every provider to stop.
+    "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_persons_steer_hands_back_a_waiting_call",
+    "thalamus-harness-module runner::tests_call_yield::real_opencode2_stop_all_ends_the_turn_and_stops_every_provider",
+    "thalamus-harness-module runner::tests_call_yield::real_pi_the_persons_steer_hands_back_a_waiting_call",
+    "thalamus-harness-module runner::tests_call_yield::real_pi_stop_all_ends_the_turn_and_stops_every_provider",
+    # PI_BIN (Pi 1.5.0) and python3: a Stop while a plan tool call is out answers within
+    # seconds, rather than waiting on Pi's next model step until its deadline.
+    "thalamus-harness-module runner::tests_call_yield::real_pi_stop_with_a_tool_call_out_ends_the_turn_promptly",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_on_an_idle_session_cost_a_few_messages",
     # A model request whose newest message the runner already stores asks the server
     # nothing before its step is answered; one whose newest message isn't stored yet

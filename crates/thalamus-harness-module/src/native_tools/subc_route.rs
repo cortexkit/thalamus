@@ -2,7 +2,7 @@
 //! arrive independently. Dropping a waiting caller sends Cancel to the owner,
 //! because abandoning a local future alone would leave its command running.
 use super::*;
-use cortexkit_role_tool_provider::{HELD_REPLY_V1, TOOL_RESULT_V1_CAPABILITY};
+use cortexkit_role_tool_provider::{CALL_YIELD_V1, HELD_REPLY_V1, TOOL_RESULT_V1_CAPABILITY};
 use std::{
     collections::HashMap,
     path::Path,
@@ -18,6 +18,29 @@ pub(super) async fn modules(connection: &Path) -> Result<Vec<String>, Outcome> {
 
 pub(super) async fn system_text_default_modules(connection: &Path) -> Result<Vec<String>, Outcome> {
     system_text_default_providers(&catalog(connection).await?)
+}
+
+pub(super) async fn modules_providing(
+    connection: &Path,
+    capability: &str,
+) -> Result<Vec<String>, Outcome> {
+    providers_of(&catalog(connection).await?, capability)
+}
+
+/// The catalog's modules that list `capability` in `capabilities.provides`.
+pub(super) fn providers_of(catalog: &Value, capability: &str) -> Result<Vec<String>, Outcome> {
+    let rows = catalog["modules"]
+        .as_array()
+        .ok_or_else(Outcome::unavailable)?;
+    Ok(rows
+        .iter()
+        .filter(|row| {
+            row["capabilities"]["provides"]
+                .as_array()
+                .is_some_and(|provides| provides.iter().any(|token| token == capability))
+        })
+        .filter_map(|row| row["module_id"].as_str().map(str::to_owned))
+        .collect())
 }
 
 pub(super) async fn execution_modes(
@@ -267,10 +290,13 @@ pub(super) fn open_body(
     let binding = bind
         .cloned()
         .unwrap_or_else(|| BindIdentity::new(super::tool_harness(), "catalog-preflight"));
+    // A route also takes hand-backs (`call-yield/v1`): a provider then answers a call it
+    // was asked to hand back with a held reply marked `yielded`. Nothing is handed back
+    // unless the runner asks, which it does only for a runner declaring `call_yield`.
     Ok(
         json!({"op":"route.open","target":RouteTarget::ToolProvider { module_id: module_id.into() },
         "identity":binding, "consumer_identity":identity,
-        "scope":scope.selector(), "role_versions":{"tool-provider":"v1"}, "consumer_capabilities":[TOOL_RESULT_V1_CAPABILITY,HELD_REPLY_V1]}),
+        "scope":scope.selector(), "role_versions":{"tool-provider":"v1"}, "consumer_capabilities":[TOOL_RESULT_V1_CAPABILITY,HELD_REPLY_V1,CALL_YIELD_V1]}),
     )
 }
 pub(super) async fn open(

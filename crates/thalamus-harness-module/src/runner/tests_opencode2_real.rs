@@ -18,10 +18,10 @@ impl Drop for Kill {
 }
 
 /// A runner hosting OpenCode 2 sessions on one real server, against a stand-in model.
-struct Rig {
-    runner: Arc<Runner>,
+pub(super) struct Rig {
+    pub(super) runner: Arc<Runner>,
     running: crate::opencode2::Running,
-    provider: Arc<FakeProvider>,
+    pub(super) provider: Arc<FakeProvider>,
     /// What the stand-in tool provider pushes on a session's tool route.
     pushes: Arc<Pushes>,
     root: std::path::PathBuf,
@@ -96,6 +96,12 @@ impl crate::native_tools::Provider for Pushing {
     ) -> Result<Vec<String>, crate::native_tools::Outcome> {
         self.inner.system_text_default_modules().await
     }
+    async fn modules_providing(
+        &self,
+        capability: &str,
+    ) -> Result<Vec<String>, crate::native_tools::Outcome> {
+        self.inner.modules_providing(capability).await
+    }
     async fn execution_modes(
         &self,
     ) -> Result<
@@ -125,7 +131,7 @@ impl crate::native_tools::Provider for Pushing {
 }
 
 impl Rig {
-    async fn start(label: &str) -> Self {
+    pub(super) async fn start(label: &str) -> Self {
         Self::start_with(label, None).await
     }
 
@@ -315,7 +321,7 @@ impl Rig {
     }
 
     /// The owner's binding for OpenCode 2 session `session` in its own project folder.
-    fn binding(&self, session: &str) -> super::Binding {
+    pub(super) fn binding(&self, session: &str) -> super::Binding {
         let project = self.root.join(format!("project-{session}"));
         std::fs::create_dir_all(&project).unwrap();
         let mut binding = owner();
@@ -324,7 +330,12 @@ impl Rig {
         binding
     }
 
-    async fn call(&self, binding: &super::Binding, method: &str, params: Value) -> Value {
+    pub(super) async fn call(
+        &self,
+        binding: &super::Binding,
+        method: &str,
+        params: Value,
+    ) -> Value {
         let body = json!({"method": method, "params": params}).to_string();
         // Boxed: a send's dispatch is a deep future, and a test that waits on it beside
         // other work (`sampling`) would otherwise hold it on the test thread's stack.
@@ -359,7 +370,7 @@ impl Rig {
     }
 
     /// Every request the stand-in model received.
-    fn captures(&self) -> Vec<Value> {
+    pub(super) fn captures(&self) -> Vec<Value> {
         let body = std::process::Command::new("curl")
             .args(["-s", &format!("http://127.0.0.1:{}/", self.port)])
             .output()
@@ -410,7 +421,7 @@ impl Rig {
     }
 }
 
-fn model() -> Value {
+pub(super) fn model() -> Value {
     json!({"provider": "probe", "model": "probe"})
 }
 
@@ -427,7 +438,7 @@ fn offered(request: &Value) -> Vec<String> {
 }
 
 /// A worker plan from core, with the tools of `providers` only.
-fn plan(providers: &[&str]) -> Value {
+pub(super) fn plan(providers: &[&str]) -> Value {
     let mut plan: Value = serde_json::from_str(include_str!(
         "../../tests/fixtures/fetch-plan-v1/broca-worker.json"
     ))
@@ -1521,6 +1532,8 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "notices",
         "message_marks",
         "history_intake",
+        "call_yield",
+        "stop_all",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
