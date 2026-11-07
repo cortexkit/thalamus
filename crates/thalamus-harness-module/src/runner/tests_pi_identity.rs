@@ -86,7 +86,7 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
     assert_eq!(
         reference,
         cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-            runner: "thalamus-pi",
+            runner: "thalamus-harness",
             harness: "pi",
             session: &binding.identity.session,
         })

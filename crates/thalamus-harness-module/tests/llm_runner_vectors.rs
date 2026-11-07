@@ -100,10 +100,10 @@ fn role_describe_reply_is_pinned() {
     );
 }
 
-/// The documentation's `role.describe` table lists exactly what each running module
-/// serves: every op and capability group its `role.describe` declares, in that order,
-/// and nothing else. The table has one column per module, OpenCode 2's
-/// (`thalamus-harness`) and then Pi's (`thalamus-pi`).
+/// The documentation's `role.describe` table lists exactly what the module serves each
+/// harness's sessions: every op and capability group that harness's `role.describe`
+/// declares, in that order, and nothing else. The table has one column per harness,
+/// OpenCode 2's and then Pi's.
 #[test]
 fn role_describe_documentation_lists_actual_ops_and_groups() {
     let documentation = include_str!("../../../docs/harness-llm-runner.md");
@@ -133,8 +133,8 @@ fn role_describe_documentation_lists_actual_ops_and_groups() {
             .collect::<Vec<_>>()
     };
     for (module, column, describe) in [
-        ("thalamus-harness", 2, hm::runner::describe_opencode2()),
-        ("thalamus-pi", 3, hm::runner::describe_pi()),
+        ("opencode2", 2, hm::runner::describe_opencode2()),
+        ("pi", 3, hm::runner::describe_pi()),
     ] {
         assert_eq!(
             cell("ops", column),

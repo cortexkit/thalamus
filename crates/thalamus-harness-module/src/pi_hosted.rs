@@ -1,6 +1,6 @@
-//! Pi heads that thalamus-pi runs itself, headless.
+//! Pi heads that the module runs itself, headless.
 //!
-//! For each listed head, thalamus-pi starts `pi --mode rpc --session <file>
+//! For each listed head, the module starts `pi --mode rpc --session <file>
 //! --no-extensions -e <extension> -e <anthropic-auth>` and keeps it running. The module
 //! controls that Pi over Pi's RPC mode ([`rpc`]): it reads from Pi's own events whether
 //! a turn runs, stops turns, and has Pi run each run's model. The Thalamus extension
@@ -11,10 +11,10 @@
 //! refused, or doesn't come, is stopped, so no head runs without the module in control.
 //!
 //! The list is a folder of owner-only records in the module's data folder, one per head,
-//! managed by `ck-thalamus-harness pi-head add|remove|list --data <thalamus-pi folder>`.
+//! managed by `ck-thalamus-harness pi-head add|remove|list --data <module data folder>`.
 //! The command works whether the module runs or not; a running module reads the folder
 //! every few seconds, starts heads that were added and stops heads that were removed.
-//! Each head has its own Pi agent folder, `<data>/heads/<name>/agent`, whose settings
+//! Each head has its own Pi agent folder, `<data>/pi-heads/<name>/agent`, whose settings
 //! turn Pi's compaction and cache warming off and whose `auth.json` holds only
 //! anthropic-auth's vault placeholder; `add` refuses a head whose folder doesn't.
 //!
@@ -54,7 +54,7 @@ pub fn inventory(data: &Path) -> PathBuf {
 
 /// A head's own Pi agent folder.
 pub fn agent_folder(data: &Path, name: &str) -> PathBuf {
-    data.join("heads").join(name).join("agent")
+    data.join("pi-heads").join(name).join("agent")
 }
 
 /// One listed head.
@@ -305,7 +305,7 @@ enum Action {
     },
 }
 
-const USAGE: &str = "pi-head add --data <thalamus-pi folder> --name <head> --session-file <file> | remove --data <folder> --name <head> | list --data <folder>";
+const USAGE: &str = "pi-head add --data <module data folder> --name <head> --session-file <file> | remove --data <folder> --name <head> | list --data <folder>";
 
 fn parse(args: Vec<OsString>) -> Result<Action, String> {
     let mut args = args.into_iter();
@@ -332,7 +332,7 @@ fn parse(args: Vec<OsString>) -> Result<Action, String> {
             _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
         }
     }
-    let data = data.ok_or("--data <thalamus-pi folder> is required")?;
+    let data = data.ok_or("--data <module data folder> is required")?;
     match action.to_str() {
         Some("add") => Ok(Action::Add {
             data,
@@ -366,7 +366,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
             let record = check(&data, &name, &session_file)?;
             let path = put(&folder(&data), &record)?;
             Ok(format!(
-                "listed {name} in {}: Pi resumes {} with {}; a running thalamus-pi starts it within a few seconds",
+                "listed {name} in {}: Pi resumes {} with {}; a running module starts it within a few seconds",
                 path.display(),
                 record.session_file.display(),
                 record.agent_dir.display()
@@ -375,7 +375,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Action::Remove { data, name } => {
             remove(&folder(&data), &name)?;
             Ok(format!(
-                "removed {name}; a running thalamus-pi stops it within a few seconds"
+                "removed {name}; a running module stops it within a few seconds"
             ))
         }
         Action::List { data } => {

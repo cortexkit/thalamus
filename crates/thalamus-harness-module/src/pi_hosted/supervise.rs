@@ -103,10 +103,10 @@ pub(crate) fn commit_of(revision: &str, state: &str) -> Option<String> {
 }
 
 /// Start the heads listed in `data`'s hosted-head folder, and keep them running until
-/// [`Hosted::shutdown`]. Only the thalamus-pi module runs hosted heads; without a
-/// `hosted_heads` section in its configuration none starts, which is logged once. Each
-/// head's extension attaches to `host`, which controls the head's Pi once it has. With
-/// `vault_relay`, each head's plugins reach the vault through that relay.
+/// [`Hosted::shutdown`]. Without a `hosted_heads` member in the configuration's `pi`
+/// section none starts, which is logged once. Each head's extension attaches to `host`,
+/// which controls the head's Pi once it has. With `vault_relay`, each head's plugins
+/// reach the vault through that relay.
 pub fn start(
     data: PathBuf,
     discovery: PathBuf,
@@ -114,16 +114,12 @@ pub fn start(
     host: Arc<PiHeadHost>,
     vault_relay: Option<crate::vault_relay::HostVault>,
 ) -> Hosted {
-    if crate::config::ModuleMode::running() != crate::config::ModuleMode::PiHeads {
-        tracing::warn!(target: "pi_hosted", "hosted Pi heads run only in the thalamus-pi module; none is started");
-        return Hosted::idle();
-    }
     let Some(hosted) = config else {
         let (listed, _) = read_records(&folder(&data));
         tracing::info!(
             target: "pi_hosted",
             listed = listed.len(),
-            "thalamus-pi's config has no hosted_heads section; hosted Pi heads are not started"
+            "the module config's pi section has no hosted_heads; hosted Pi heads are not started"
         );
         return Hosted::idle();
     };

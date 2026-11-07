@@ -8,7 +8,7 @@ import type { OpenState, ReportedModel } from "../wire.ts";
 // The Pi versions a head attaches from: those whose session journal, extension events
 // and exported helpers this extension has been proven against on real Pi. The module
 // keeps the same list (`SUPPORTED_PI_VERSIONS`), and a module test keeps the two equal.
-// Only 1.5.0: thalamus-pi starts every head from that release, and plan tools check a
+// Only 1.5.0: thalamus-harness starts every head from that release, and plan tools check a
 // call's arguments with the schema validator it ships (head/arguments.ts), which
 // earlier releases don't have.
 export const SUPPORTED_VERSIONS = new Set(["1.5.0"]);
@@ -136,7 +136,7 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
         // A Pi the module didn't start has no RPC pipe the module holds, so nothing
         // could tell the module whether its turns run or stop them.
         if (!launch) {
-          warn(ctx, "Only a Pi head that thalamus-pi starts attaches; this Pi has no launch token from it.");
+          warn(ctx, "Only a Pi head that thalamus-harness starts attaches; this Pi has no launch token from it.");
           return;
         }
         const version = await readVersion() as string;

@@ -261,8 +261,7 @@ impl Runner {
     /// Whether sessions on `harness` take a cache policy: OpenCode 2's, while its
     /// configuration names a provider whose auth plugin reads it.
     pub(crate) fn declares_cache_policy(&self, harness: &str) -> bool {
-        self.mode != crate::config::ModuleMode::PiHeads
-            && harness == crate::opencode2::HARNESS
+        harness == crate::opencode2::HARNESS
             && !self
                 .cache
                 .providers
@@ -271,12 +270,13 @@ impl Runner {
                 .is_empty()
     }
 
-    /// Whether the configuration lists `provider` as one whose auth plugin reads the
-    /// session's request and reports its cache touches. Only then does a model request
-    /// to it get the request, and only then can the runner's clock prove its cache
-    /// expired.
-    pub(crate) fn lists_cache_provider(&self, provider: &str) -> bool {
-        self.mode != crate::config::ModuleMode::PiHeads
+    /// Whether the configuration lists `provider` as one whose auth plugin, in an
+    /// OpenCode 2 session (`harness`), reads the session's request and reports its cache
+    /// touches. Only then does a model request to it get the request, and only then can
+    /// the runner's clock prove its cache expired. Other hosts' plugins get no request
+    /// yet, so their sessions never qualify.
+    pub(crate) fn lists_cache_provider(&self, harness: &str, provider: &str) -> bool {
+        harness == crate::opencode2::HARNESS
             && self
                 .cache
                 .providers
@@ -344,7 +344,10 @@ impl Runner {
         provider: Option<&str>,
         answer: &mut Value,
     ) -> Result<(), Error> {
-        let listed = provider.is_some_and(|provider| self.lists_cache_provider(provider));
+        // Only OpenCode 2's endpoint asks.
+        let listed = provider.is_some_and(|provider| {
+            self.lists_cache_provider(crate::opencode2::HARNESS, provider)
+        });
         answer[FIELD] = if listed {
             let mut cache = self.request_cache(session_ref)?.unwrap_or_default();
             cache.keep_warm = Some(cache.keep_warm());

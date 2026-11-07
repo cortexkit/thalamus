@@ -11,7 +11,6 @@ pub enum Command {
     Version,
     MigrationChains,
     Run(PathBuf),
-    RunPiHeads(PathBuf),
     /// `restore-install` and the arguments after it, which its own parser reads.
     RestoreInstall(Vec<OsString>),
     /// `session-rows` and the arguments after it, which its own parser reads.
@@ -20,6 +19,8 @@ pub enum Command {
     InstallMovedView(Vec<OsString>),
     /// `pi-head` and the arguments after it, which its own parser reads.
     PiHead(Vec<OsString>),
+    /// `move-sessions` and the arguments after it, which its own parser reads.
+    MoveSessions(Vec<OsString>),
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error> {
@@ -52,14 +53,16 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
         args.next();
         return Ok(Command::PiHead(args.collect()));
     }
+    if args
+        .peek()
+        .is_some_and(|arg| arg == crate::move_sessions::SUBCOMMAND)
+    {
+        args.next();
+        return Ok(Command::MoveSessions(args.collect()));
+    }
     let mut command = None;
-    let mut pi_heads = false;
     while let Some(arg) = args.next() {
         let next = match arg.to_str() {
-            Some("--pi-heads") if !pi_heads => {
-                pi_heads = true;
-                continue;
-            }
             Some("--help" | "-h") => Command::Help,
             Some("--version" | "-V") => Command::Version,
             Some("--migration-chains") => Command::MigrationChains,
@@ -81,12 +84,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
             });
         }
     }
-    match (command, pi_heads) {
-        (Some(Command::Run(path)), true) => Ok(Command::RunPiHeads(path)),
-        (Some(command), false) => Ok(command),
-        (Some(_), true) => Err("--pi-heads requires --subc <connection-file>".into()),
-        (None, _) => Err("--subc <connection-file> is required".into()),
-    }
+    command.ok_or_else(|| "--subc <connection-file> is required".into())
 }
 
 pub fn version_line(version: &str, revision: &str, state: &str) -> String {
@@ -315,7 +313,7 @@ mod tests {
         );
         // The daemon appends `--subc` itself; a module entry that lists it too is named.
         assert_eq!(
-            parse(["--pi-heads", "--subc", "x", "--subc", "x"].map(OsString::from))
+            parse(["--subc", "x", "--subc", "x"].map(OsString::from))
                 .unwrap_err()
                 .to_string(),
             "--subc given more than once"
@@ -331,6 +329,12 @@ mod tests {
             Command::PiHead(vec!["list".into(), "--data".into(), "/d".into()])
         );
         assert!(parse(["--version", "pi-head"].map(OsString::from)).is_err());
+        assert_eq!(
+            parse(["move-sessions", "--dry-run"].map(OsString::from)).unwrap(),
+            Command::MoveSessions(vec!["--dry-run".into()])
+        );
+        // One module mode: the flag that chose a second identity is unknown.
+        assert!(parse(["--pi-heads", "--subc", "x"].map(OsString::from)).is_err());
     }
     #[test]
     fn provenance_and_migration_probes_are_honest() {

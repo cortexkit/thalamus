@@ -254,6 +254,12 @@ impl Runner {
             tx.session::<SessionGlance>()
         })?;
         let session_harness = session.as_ref().map(|session| session.harness.clone());
+        let keys = session.as_ref().map_or_else(Default::default, |session| {
+            super::call_identity::CallKeys::new(
+                session.session.clone(),
+                session.imported_calls.clone(),
+            )
+        });
         // A subscription opened before the session was written follows its first
         // lineage; any later change of lineage invalidates it as usual.
         if let Some(session) = session.as_ref() {
@@ -281,6 +287,7 @@ impl Runner {
         Ok(Ok(EventPage {
             events,
             harness: session_harness.unwrap_or_default(),
+            keys,
         }))
     }
 
@@ -293,7 +300,11 @@ impl Runner {
         page: EventPage,
         tools: ToolSources,
     ) -> Result<Vec<Value>, Error> {
-        let EventPage { events, harness } = page;
+        let EventPage {
+            events,
+            harness,
+            keys,
+        } = page;
         let mut result = Vec::new();
         let replaying = subscription.replay_through.as_ref().is_some_and(|through| {
             subscription
@@ -361,15 +372,41 @@ impl Runner {
                         event["event"]["call_key"] = json!(key);
                     }
                 }
-                if let Some(key) = event["event"]["call_key"].as_str() {
-                    let call = event["event"]["tool_call_id"].as_str().unwrap_or_default();
-                    let pin = self.store.snapshot(&subscription.session_ref, |tx| {
-                        if harness == "pi" {
-                            super::call_identity::pi_dispatch(tx, key, call)
-                        } else {
-                            tx.call_dispatch(key)
+                let pi = harness == crate::pi_head::HARNESS;
+                let mid = event["event"]["mid"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let call = event["event"]["tool_call_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let own = event["event"]["call_key"].as_str().map(str::to_owned);
+                // The key the call is served under, replays included: a call a moved
+                // session imported keeps its old runner's key and names that runner.
+                let served = self.store.snapshot(&subscription.session_ref, |tx| {
+                    let index = super::call_identity::index_of(tx);
+                    let keyed = if pi && !call.is_empty() {
+                        Some(keys.pi_named(&index, &mid, &call)?)
+                    } else {
+                        own.map(|own| keys.derived(&index, &mid, own)).transpose()?
+                    };
+                    let Some(keyed) = keyed else {
+                        return Ok(None);
+                    };
+                    let pin = super::call_identity::dispatch_of(tx, &keyed, &call, pi)?;
+                    Ok(Some((keyed, pin)))
+                })?;
+                if let Some((keyed, pin)) = served {
+                    event["event"]["call_key"] = json!(keyed.key);
+                    match keyed.carrier {
+                        Some(carrier) => event["event"]["call_carrier"] = json!(carrier),
+                        None => {
+                            if let Some(event) = event["event"].as_object_mut() {
+                                event.remove("call_carrier");
+                            }
                         }
-                    })?;
+                    }
                     if let Some((_, pin)) = pin {
                         event["event"]["schema_pin"] = json!(pin);
                     }
@@ -969,6 +1006,12 @@ struct SessionGlance {
     expired_at: Option<u64>,
     #[serde(default)]
     harness: String,
+    /// The host session id and the imported calls, which a tool event's key is served
+    /// by (`call_identity::CallKeys`).
+    #[serde(default)]
+    session: String,
+    #[serde(default)]
+    imported_calls: Vec<super::call_identity::ImportedCalls>,
 }
 
 /// One tool event's call name, input and call key ([`tool_sources`]). `None` for a call
@@ -997,6 +1040,7 @@ fn wanted_tools(events: &[(Cursor, Value)]) -> Vec<(&str, &str)> {
 struct EventPage {
     events: Vec<(Cursor, Value)>,
     harness: String,
+    keys: super::call_identity::CallKeys,
 }
 
 /// The first half of reading the calls of the tool events in `events` ([`tool_sources`]),
@@ -1154,9 +1198,21 @@ fn record_canonical(
                 return Ok(());
             };
             // A Pi call reported running has been handed to execution, so it has its
-            // key: the assistant entry holding it and its call id
-            // (`call_identity::pi_key`). The schema pin is added when the event is served.
-            let call_key = (harness == "pi" && !call.is_empty()).then(|| format!("{mid}/{call}"));
+            // key: the session, the assistant entry holding it and its call id
+            // (`call_identity::CallKeys::pi`). The schema pin and the carrier are added
+            // when the event is served.
+            let call_key = if harness == crate::pi_head::HARNESS && !call.is_empty() {
+                let session = tx
+                    .session::<SessionRecord>()?
+                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                let keys = super::call_identity::CallKeys::of(&session);
+                Some(
+                    keys.pi_named(&super::call_identity::index_of(tx), mid, call)?
+                        .key,
+                )
+            } else {
+                None
+            };
             let position = recorded["tools"].as_object().map_or(0, |tools| tools.len()) as u32;
             let tool = &mut recorded["tools"][call];
             if !tool.is_object() {

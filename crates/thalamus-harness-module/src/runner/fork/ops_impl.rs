@@ -677,7 +677,7 @@ impl Runner {
         let Some(plan) = plan.as_object() else {
             return Ok(());
         };
-        fork_answer::check_plan(plan, groups_for_harness(self.mode, binding.harness()))
+        fork_answer::check_plan(plan, groups_for_harness(binding.harness()))
             .map_err(Refusal::invalid)
     }
 

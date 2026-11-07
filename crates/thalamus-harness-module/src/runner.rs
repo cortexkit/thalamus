@@ -1,5 +1,5 @@
-//! The module's `llm-runner/v1` surface, shared by its hosts: OpenCode 2 sessions in
-//! `thalamus-harness` and Pi heads in `thalamus-pi`.
+//! The module's `llm-runner/v1` surface, shared by its hosts: OpenCode 2, Claude Code and
+//! Pi sessions, each served the profile of its own harness.
 //!
 //! Every op is a `{method, params}` request on a session-bound management route; the
 //! session is the route bind's `(harness, project_root, session)`, keyed by its
@@ -597,25 +597,11 @@ const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["steer", "idle_start"];
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[(groups::INTERRUPT, "H9a/H14")];
 
-/// The capability groups this runner declares: the Pi heads module serves Pi's list,
-/// every other mode OpenCode's. Plan and read checks use it, so a plan member for a
-/// group the runner doesn't serve is refused.
-pub(crate) fn groups_for(mode: crate::config::ModuleMode) -> &'static [&'static str] {
-    if mode == crate::config::ModuleMode::PiHeads {
-        GROUPS_PI
-    } else {
-        GROUPS
-    }
-}
-
-/// The capability groups a session on `harness` is checked against in `mode`: Pi's in
-/// the Pi heads module, OpenCode 2's and Claude Code's for their sessions, and the
-/// fallback list, [`GROUPS`], for any other harness name.
-pub(crate) fn groups_for_harness(
-    mode: crate::config::ModuleMode,
-    harness: &str,
-) -> &'static [&'static str] {
-    if mode == crate::config::ModuleMode::PiHeads {
+/// The capability groups a session on `harness` is checked against: Pi's for Pi heads,
+/// OpenCode 2's and Claude Code's for their sessions, and the fallback list, [`GROUPS`],
+/// for any other harness name.
+pub(crate) fn groups_for_harness(harness: &str) -> &'static [&'static str] {
+    if harness == crate::pi_head::HARNESS {
         GROUPS_PI
     } else if harness == crate::opencode2::HARNESS {
         GROUPS_OPENCODE2
@@ -628,12 +614,7 @@ pub(crate) fn groups_for_harness(
 
 /// Whether the runner serving `harness` declares `group`.
 pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
-    match harness {
-        "pi" => GROUPS_PI.contains(&group),
-        crate::opencode2::HARNESS => GROUPS_OPENCODE2.contains(&group),
-        crate::claude_code::HARNESS => GROUPS_CLAUDE_CODE.contains(&group),
-        _ => GROUPS.contains(&group),
-    }
+    groups_for_harness(harness).contains(&group)
 }
 
 /// The `role.describe` of the module serving OpenCode 2 sessions.
@@ -720,12 +701,11 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
 }
 
 /// The description send admission checks a delivery list against for a session on
-/// `harness` in `mode`: which delivery modes the runner takes.
+/// `harness`: which delivery modes the runner takes.
 pub(crate) fn delivery_describe(
-    mode: crate::config::ModuleMode,
     harness: &str,
 ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
-    if mode == crate::config::ModuleMode::PiHeads {
+    if harness == crate::pi_head::HARNESS {
         describe_pi_contract()
     } else if harness == crate::opencode2::HARNESS {
         describe_opencode2_contract()
@@ -1169,6 +1149,11 @@ pub(crate) struct SessionRecord {
     /// hooks before it is written. Absent when the plan has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) step_items: Vec<step_transform::StepItem>,
+    /// The calls whose keys another runner minted, imported with the session by
+    /// `ck-thalamus-harness move-sessions` ([`call_identity::ImportedCalls`]). Empty for a
+    /// session this module has always hosted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) imported_calls: Vec<call_identity::ImportedCalls>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1308,7 +1293,6 @@ pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 type ModelLimits = (Option<u64>, Option<u64>);
 
 pub struct Runner {
-    mode: crate::config::ModuleMode,
     self_ref: std::sync::Weak<Runner>,
     store: Store,
     ledger: crate::management::SharedLedger,
@@ -1476,11 +1460,13 @@ pub(crate) fn new_incarnation() -> String {
 }
 
 impl Runner {
-    /// Whether this runner serves `method` at all. Pi heads serve their llm-runner ops and
-    /// the compaction provider's three (thalamus-pi declares `compaction-runner/v1`);
-    /// which caller may use them is decided per route at dispatch.
-    pub(crate) fn serves_method(&self, method: &str) -> bool {
-        self.mode != crate::config::ModuleMode::PiHeads
+    /// Whether this runner serves `method` to a route bound to a session on `harness`.
+    /// Pi heads are served the ops of their own profile ([`OPS_PI`]) and the compaction
+    /// provider's three (the module declares `compaction-runner/v1`); every other
+    /// harness's sessions are served every op this surface recognizes. Which caller may
+    /// use them is decided per route at dispatch.
+    pub(crate) fn serves_method(&self, harness: &str, method: &str) -> bool {
+        harness != crate::pi_head::HARNESS
             || OPS_PI.contains(&method)
             || compaction::COMPACTION_RUNNER_OPS.contains(&method)
     }
@@ -1518,17 +1504,10 @@ impl Runner {
         plans: Option<Arc<dyn Provider>>,
         clock: Clock,
     ) -> Result<Arc<Self>, Error> {
-        Self::with_mode_and_clock(
-            store,
-            high_water,
-            ledger,
-            hosts,
-            plans,
-            clock,
-            crate::config::ModuleMode::OpenCode,
-        )
+        Self::build(store, high_water, ledger, hosts, plans, clock)
     }
 
+    /// A runner hosting Pi heads alone, on a new Pi host.
     pub fn pi_heads(
         store: Arc<cortexkit_store::SqliteStore>,
         high_water: Arc<thalamus_high_water::HighWater>,
@@ -1538,6 +1517,7 @@ impl Runner {
         Self::pi_heads_with(store, high_water, ledger, host, None)
     }
 
+    /// A runner hosting Pi heads alone, on `host`.
     pub fn pi_heads_with(
         store: Arc<cortexkit_store::SqliteStore>,
         high_water: Arc<thalamus_high_water::HighWater>,
@@ -1545,26 +1525,22 @@ impl Runner {
         host: Arc<crate::pi_head::PiHeadHost>,
         plans: Option<Arc<dyn Provider>>,
     ) -> Result<Arc<Self>, Error> {
-        Self::with_mode_and_clock(
+        Self::with_hosts(
             store,
             high_water,
             ledger,
-            BTreeMap::from([("pi".into(), host as Arc<dyn host::Host>)]),
+            BTreeMap::from([(crate::pi_head::HARNESS.into(), host as Arc<dyn host::Host>)]),
             plans,
-            Arc::new(|| crate::now().0),
-            crate::config::ModuleMode::PiHeads,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn with_mode_and_clock(
+    fn build(
         store: Arc<cortexkit_store::SqliteStore>,
         high_water: Arc<thalamus_high_water::HighWater>,
         ledger: crate::management::SharedLedger,
         hosts: BTreeMap<String, Arc<dyn host::Host>>,
         plans: Option<Arc<dyn Provider>>,
         clock: Clock,
-        mode: crate::config::ModuleMode,
     ) -> Result<Arc<Self>, Error> {
         let wake = Arc::new(tokio::sync::Notify::new());
         let store = Store::open(store)?.with_high_water(high_water);
@@ -1597,7 +1573,6 @@ impl Runner {
         let commands_started = clock();
         let lifecycle = lifecycle::Lifecycle::from_env()?;
         Ok(Arc::new_cyclic(|weak| Self {
-            mode,
             self_ref: weak.clone(),
             store,
             ledger,
@@ -1945,7 +1920,7 @@ impl Runner {
             }
             return text(self.compaction_serve(binding, method, params).await?);
         }
-        if !self.serves_method(method) {
+        if !self.serves_method(binding.harness(), method) {
             return Err(Refusal::invalid("method"));
         }
         // Fork operations admit their own callers, the principals a plan lists in
@@ -1959,7 +1934,7 @@ impl Runner {
             ops::SESSION_SEND | ops::SESSION_REFRESH | ops::SESSION_ADOPT
         ) {
             if let Some(plan) = params.get("plan") {
-                plan::check_output_refs(plan, groups_for_harness(self.mode, binding.harness()))?;
+                plan::check_output_refs(plan, groups_for_harness(binding.harness()))?;
             }
         }
         // A plan's fork callers are checked before anything is written.
@@ -1976,11 +1951,7 @@ impl Runner {
         // parked session below included.
         if method == ops::SESSION_SEND {
             if let Some(object) = params.as_object() {
-                send::message_marks(
-                    binding,
-                    groups_for_harness(self.mode, binding.harness()),
-                    object,
-                )?;
+                send::message_marks(binding, groups_for_harness(binding.harness()), object)?;
             }
         }
         if method != ops::ROLE_DESCRIBE && !self.reads_as_provider(binding, method) {
@@ -2013,7 +1984,11 @@ impl Runner {
         }
         let answered = match method {
             ops::ROLE_DESCRIBE => {
-                if self.mode == crate::config::ModuleMode::PiHeads {
+                // A Pi head's caller is told what Pi heads get, whatever other harness this
+                // module also hosts.
+                if binding.harness() == crate::pi_head::HARNESS
+                    && self.hosts.contains_key(crate::pi_head::HARNESS)
+                {
                     return text(describe_pi());
                 }
                 // A Claude Code session's caller is told what Claude Code sessions get,

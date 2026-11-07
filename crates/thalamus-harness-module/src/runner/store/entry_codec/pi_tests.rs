@@ -272,8 +272,9 @@ async fn pi_bad_timestamp_is_refused_as_transcript_unreadable() {
 }
 
 /// A Pi assistant entry names each call by its `toolCall` block's id: the block gives
-/// the tool's name and arguments. The call's key names the entry too, once Pi handed the
-/// reply's calls to execution, which it does for a reply that stopped to use tools.
+/// the tool's name and arguments. The codec gives no call a key: a Pi call's key names its
+/// session and, for a call a moved session imported, the runner that minted it, which the
+/// entry alone doesn't say (`call_identity::CallKeys`).
 #[test]
 fn a_pi_tool_call_is_found_by_its_block_id() {
     let mut entry = json!({"type": "message", "id": "e1", "message": {"role": "assistant",
@@ -282,16 +283,10 @@ fn a_pi_tool_call_is_found_by_its_block_id() {
     let found = Pi.tool_call(&entry, "call-1").expect("the call is found");
     assert_eq!(found.name, "read");
     assert_eq!(found.input, json!({"path": "a.txt"}));
-    assert!(
-        found.call_key.is_none(),
-        "a reply that never stopped to use tools ran no call"
-    );
+    assert!(found.call_key.is_none());
     assert!(Pi.tool_call(&entry, "call-2").is_none());
     entry["message"]["stopReason"] = json!("toolUse");
     let found = Pi.tool_call(&entry, "call-1").expect("the call is found");
-    assert_eq!(found.call_key.as_deref(), Some("e1/call-1"));
-    assert_eq!(
-        Pi.tool_call_at(&entry, 0).unwrap().call_key.as_deref(),
-        Some("e1/call-1")
-    );
+    assert!(found.call_key.is_none());
+    assert_eq!(Pi.tool_call_at(&entry, 0).unwrap().name, "read");
 }

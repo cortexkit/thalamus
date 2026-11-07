@@ -78,7 +78,7 @@ async fn a_reply_finished_before_its_entry_arrives_goes_out_with_its_ordinal_onc
         .await;
     assert_ne!(opened["accepted"], false, "{opened}");
     let key = cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-        runner: "thalamus-pi",
+        runner: "thalamus-harness",
         harness: "pi",
         session: SESSION,
     });

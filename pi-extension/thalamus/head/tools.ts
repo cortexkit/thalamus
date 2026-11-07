@@ -116,12 +116,19 @@ function readSurface(value: SurfaceAnswer | null | undefined): Surface | undefin
     system_text: value!.system_text, install: value!.install === true };
 }
 
-// A tool call's durable key, `<assistant entry id>/<call id>`: the call id is the
-// model's, which a model may reuse in a later step, and the entry holding the call tells
-// the two apart. Pi stores a reply before it runs the reply's calls and stores each
-// result after it, so the reply is the first assistant entry on the path back from the
-// session's leaf. Undefined when that entry doesn't hold the call, or isn't found.
-export function callKey(manager: Partial<EntryReader> | undefined, toolCallId: string) {
+// A tool call's durable key, `<Pi session id>/<assistant entry id>/<call id>`, as the
+// module keys it (`CallKeys::pi` in runner/call_identity.rs): the call id is the model's,
+// which a model may reuse in a later step, and the entry holding the call tells the two
+// apart; an entry id is unique only within its session, so the session id makes the key
+// unique across every session the module hosts. Pi stores a reply before it runs the
+// reply's calls and stores each result after it, so the reply is the first assistant
+// entry on the path back from the session's leaf. Undefined when that entry doesn't hold
+// the call, or isn't found. Calls Pi made before its session moved into this module keep
+// the key their old runner gave them (`<assistant entry id>/<call id>`); the module serves
+// those, and this keys only calls the extension runs now.
+export function callKey(manager: Partial<EntryReader> | undefined, sessionId: string | undefined,
+  toolCallId: string) {
+  if (!sessionId) return undefined;
   let id = manager?.getLeafId?.();
   const seen = new Set<string>();
   while (id !== null && id !== undefined && !seen.has(id) && seen.size < CALL_KEY_WALK) {
@@ -132,7 +139,7 @@ export function callKey(manager: Partial<EntryReader> | undefined, toolCallId: s
     if (message?.role === "assistant") {
       const holds = Array.isArray(message.content)
         && message.content.some((block) => block?.type === "toolCall" && block.id === toolCallId);
-      return holds ? `${entry.id}/${toolCallId}` : undefined;
+      return holds ? `${sessionId}/${entry.id}/${toolCallId}` : undefined;
     }
     id = entry.parentId;
   }
@@ -202,11 +209,12 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
         parameters: schemaOf as ToolDefinition["parameters"],
         prepareArguments: argumentCheck(tool.name, schemaOf, validator) as ToolDefinition["prepareArguments"],
         async execute(toolCallId, params, signal, _onUpdate, ctx) {
-          const current = session(ctx.sessionManager.getSessionId());
+          const sessionId = ctx.sessionManager.getSessionId();
+          const current = session(sessionId);
           if (!current) throw new Error("thalamus_session_detached");
           // The module records the call's dispatch under its key, which every reader of
           // the session is served; a call whose reply can't be found goes by its id alone.
-          const key = callKey(ctx.sessionManager, toolCallId);
+          const key = callKey(ctx.sessionManager, sessionId, toolCallId);
           const ids = key === undefined ? { call_id: toolCallId } : { call_id: toolCallId, call_key: key };
           const cancel = () => { void current.connection.cancelTool(ids).catch(onError); };
           if (signal?.aborted) throw new Error("cancelled");

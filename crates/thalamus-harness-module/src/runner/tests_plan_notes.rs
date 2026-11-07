@@ -177,14 +177,13 @@ async fn a_runner_without_plan_notes_refuses_the_policy_and_the_note() {
         .unwrap();
     let pi = Arc::new(crate::pi_head::PiHeadHost::new(f.ledger.clone()).unwrap());
     let tick = f.clock.clone();
-    let runner = Runner::with_mode_and_clock(
+    let runner = Runner::with_hosts_and_clock(
         f.store.clone(),
         crate::high_water::test_handle(&f.store),
         f.ledger.clone(),
         BTreeMap::from([("pi".into(), pi.clone() as Arc<dyn host::Host>)]),
         Some(Arc::new(fakes::ProviderHandle(f.provider.clone()))),
         Arc::new(move || tick.load(Ordering::SeqCst)),
-        crate::config::ModuleMode::PiHeads,
     )
     .unwrap();
     pi.attach(

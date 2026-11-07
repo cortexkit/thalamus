@@ -90,8 +90,14 @@ LOCAL_HOST_BINARY = {
     # null for a required string) never reaches the provider and the model reads why; a
     # valid call reaches it exactly as the model wrote it.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_runs_plan_tools_only_on_the_arguments_the_model_wrote",
+    # The same Pi, after `tests/pi_move/run.sh` ran the base build's first half into
+    # PI_MOVE_IN: `move-sessions` copies a head from `thalamus-pi` into this module, the
+    # head reattaches, its reads, compaction view and checkpoint are unchanged, the call
+    # before the move keeps its key and names `thalamus-pi` as its carrier, and a call
+    # after it has this module's key.
+    "thalamus-harness-module pi_head::open::tests::moved::real_pi_head_moved_from_thalamus_pi_keeps_its_history_view_and_calls",
     # PI_BIN (Pi 1.5.0), Node on PATH, python3 (loopback model) and a clean
-    # build (the extension folder is named by its commit): thalamus-pi starts a listed head's
+    # build (the extension folder is named by its commit): the module starts a listed head's
     # Pi headless, the head attaches and completes a runner send, a killed Pi is started and
     # attached again, and `pi-head remove` stops it with no Pi left.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_restarts_and_stops",
