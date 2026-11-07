@@ -43,7 +43,7 @@ fails when a fresh start records any chain or version the list lacks.
 | `runner_compaction_session`, `runner_compaction_progress`, `runner_part_numbers`, `runner_reply_view`, `runner_history_floor` | Compaction | Views, the notice outbox and whether the provider has accepted the session's Setup, part numbers, the view each reply was produced under, the highest history version served. |
 | `harness_events` | Session events | Published event bodies, kept for seven days and at most 10,000 bodies. |
 | `high_water` | `thalamus-high-water` | The store's restore marker (§4). |
-| `harness_shim` | The OpenCode 1 bridge | Still applied at start, though the module no longer starts that bridge. |
+| `harness_shim` | An earlier step protocol's journal | Nothing writes it any more; it is still applied at start so a store that holds it opens, and a rollback build still finds it. |
 
 The `harness_ledger` chain's versions:
 

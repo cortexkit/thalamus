@@ -98,8 +98,8 @@ pub const WATCH_TIMEOUT: Duration = Duration::from_secs(25);
 /// Window transport requests and replies carry this `protocol_version`.
 pub const PROTOCOL_VERSION: u64 = 4;
 
-// OPEN, BATCH and CHUNK are posted by the plugin with a 30 s deadline each
-// (`post` in opencode-plugin/thalamus/shim/transport.mjs). Every wait they make for
+// OPEN, BATCH and CHUNK are posted by Pi's extension with a 30 s deadline each
+// (`post` in pi-extension/thalamus/shim/transport.ts). Every wait they make for
 // a shared resource is bounded below that, so a request that cannot get what it
 // waits for answers with a named, retryable refusal while the plugin is still
 // listening, instead of running into the plugin's own deadline. The plugin retries

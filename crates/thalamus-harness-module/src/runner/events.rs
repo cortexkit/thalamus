@@ -2069,15 +2069,13 @@ impl Runner {
                 mid.clone(),
                 serde_json::value::RawValue::from_string(entry.raw).expect("stored JSON"),
             )]);
-            if !super::read::rows_name_their_prompt(&session.harness) {
-                // A Pi entry links to the previous journal entry and an OpenCode 2 row to
-                // nothing, not to the user message they answer. The answer follows the
-                // run's newest user entry when it is numbered after it.
-                if let (Some(row), Some(user)) = (parsed.first_mut(), latest_users.get(&run_id)) {
-                    let answer = (row.id == mid).then_some(ordinal);
-                    if matches!((answer, asked), (Some(answer), Some(asked)) if answer > asked) {
-                        row.parent = Some(user.clone());
-                    }
+            // A Pi entry links to the previous journal entry and an OpenCode 2 or Claude
+            // Code row to nothing, not to the user message they answer. The answer follows
+            // the run's newest user entry when it is numbered after it.
+            if let (Some(row), Some(user)) = (parsed.first_mut(), latest_users.get(&run_id)) {
+                let answer = (row.id == mid).then_some(ordinal);
+                if matches!((answer, asked), (Some(answer), Some(asked)) if answer > asked) {
+                    row.parent = Some(user.clone());
                 }
             }
             rows.extend(parsed);

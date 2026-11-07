@@ -1,9 +1,8 @@
 // Implements bridge v2's loopback POST envelope with the pipe-scoped bearer token, echoed
 // request IDs, response validation and fixed deadlines; the host contract is recorded in
 // `.cortexkit/internal-docs/designs/harness-bridge-protocol.md`.
-// This is a copy of opencode-plugin/thalamus/transport.mjs rather than an import: Pi loads the
-// extension from wherever the module stages this directory, so the directory must not reach into
-// another plugin's files. Keep the two copies' envelope rules identical.
+// Pi loads the extension from wherever the module stages this directory, so it imports nothing
+// from outside it.
 export const PROTOCOL_VERSION = 2;
 export const PLUGIN_VERSION = "0.1.0";
 export const DEADLINE_MS = 1_000;

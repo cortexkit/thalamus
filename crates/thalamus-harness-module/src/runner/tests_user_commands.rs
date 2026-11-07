@@ -18,7 +18,8 @@ async fn admit(f: &Fixture, plan: Value) -> Result<Value, Refusal> {
 }
 
 /// The module reads the late-results feed of every provider a hosted session's plan
-/// names from the first sweep on, with no call or command waiting: a provider keeps an
+/// names from the runner's first periodic pass over its sessions (`Runner::sweep`) on, with
+/// no call or command waiting: a provider keeps an
 /// entry until the module acknowledges it, also one for a call nobody waits for any more
 /// (the module restarted, or the call gave up). Each entry is stored and the page
 /// acknowledged, so the provider can erase it.

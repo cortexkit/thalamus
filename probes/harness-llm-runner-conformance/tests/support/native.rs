@@ -270,8 +270,8 @@ fn native_command_observation_rejects_missing_or_malformed_menus() {
     assert!(command_names(&json!([])).unwrap().is_empty());
 }
 
-/// OpenCode 1.18.35's menu as a fresh private host serves it: two built-in
-/// commands and one bundled skill, none registered by the runner.
+/// A fresh host's own menu: two built-in commands and one bundled skill, none registered
+/// by the runner.
 #[test]
 fn native_command_observation_reports_only_runner_registered_names() {
     let frozen: Vec<cortexkit_role_llm_runner::user_commands::FrozenUserCommand> =

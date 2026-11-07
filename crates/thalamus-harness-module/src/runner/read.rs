@@ -261,23 +261,6 @@ fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
     }
 }
 
-/// Whether `harness`'s assistant rows name the user row they answer. OpenCode 1's do
-/// (`parentID`); a Pi entry links to the previous journal entry and an OpenCode 2 row
-/// links to nothing, so for those the answer is found by numbering.
-pub(super) fn rows_name_their_prompt(harness: &str) -> bool {
-    harness == "opencode"
-}
-
-/// Where `harness` keeps a message's id: under `info` for OpenCode 1, at the top level
-/// otherwise.
-pub(super) fn message_id<'a>(harness: &str, message: &'a Value) -> Option<&'a str> {
-    if harness == "opencode" {
-        message["info"]["id"].as_str()
-    } else {
-        message["id"].as_str()
-    }
-}
-
 /// Host creation time when present; otherwise the durable observation time.
 pub(super) fn written_at(time: &Value, observed_at: u64) -> u64 {
     time["created"].as_u64().unwrap_or(observed_at)
@@ -1593,7 +1576,8 @@ impl Runner {
         };
         let found = self.stored_description(session_ref, session, stored, true)?;
         let base = &found.described.base;
-        let mid = message_id(&session.harness, base)
+        let mid = base["id"]
+            .as_str()
             .filter(|id| !id.is_empty())
             .ok_or_else(|| unreadable("message_id_missing"))?;
         let run = match &found.run_id {
@@ -2204,13 +2188,9 @@ mod loop_tests {
     fn completed_at_is_the_hosts_finish_on_finished_assistant_messages() {
         let finished = json!({"completed": 7, "created": 3});
         let unfinished = json!({"created": 3});
-        // OpenCode 1 and 2: the row's own finish time.
+        // OpenCode 2: the row's own finish time.
         assert_eq!(
             completed_at("opencode2", &json!({}), "assistant", &finished),
-            Some(7)
-        );
-        assert_eq!(
-            completed_at("opencode", &json!({}), "assistant", &finished),
             Some(7)
         );
         assert_eq!(

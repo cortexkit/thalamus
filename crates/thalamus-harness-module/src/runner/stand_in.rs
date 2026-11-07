@@ -592,8 +592,10 @@ fn runner_on(
         Arc::new(move || tick.load(Ordering::SeqCst)),
     )
     .unwrap();
-    // Production always attaches compaction state (`wire::start_compaction`): it keeps
-    // each session's history-version floor and is erased with the session.
+    // Production always attaches compaction state (`wire::start_compaction`), which is
+    // erased with the session. It also keeps each session's history-version floor, the
+    // lowest history version the session may serve next, so a session never serves a
+    // version it served before.
     super::test_providers::attach_to_runner(
         &runner,
         store,

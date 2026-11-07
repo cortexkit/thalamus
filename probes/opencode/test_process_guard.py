@@ -70,9 +70,6 @@ class ProcessGuardTests(unittest.TestCase):
     def test_opencode2_host_exception_stops_process_group(self):
         self.assert_exception_stops_host_group("opencode2")
 
-    def test_opencode1_host_exception_stops_process_group(self):
-        self.assert_exception_stops_host_group("opencode1")
-
     def test_pi_host_exception_stops_process_group(self):
         self.assert_exception_stops_host_group("pi")
 

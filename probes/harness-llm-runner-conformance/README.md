@@ -123,8 +123,7 @@ OpenCode or daemon:
 
 ## Status
 
-No result against OpenCode 2.2.3 and kit 0.17.19 is recorded here. Results recorded
-earlier were against OpenCode 1 and older kits and no longer apply; run the kit before
+No result against OpenCode 2.2.3 and kit 0.17.19 is recorded here; run the kit before
 quoting a verdict.
 
 The workspace's own checks:

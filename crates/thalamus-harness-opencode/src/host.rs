@@ -1348,8 +1348,8 @@ fn prepare_spawn_mode(
             }),
         };
         let process = handle.process.as_ref().unwrap();
-        // The record is written before readiness can admit the host. An interrupted launch
-        // is still RAII-owned.
+        // The record is written before readiness can admit the host. A launch interrupted
+        // here still stops its process: the handle owns it and stops it when dropped.
         if let Err(error) = persist_record(&process.record_path, &process.record) {
             // An inventory write failure must never admit an untracked host.
             if let Some(process) = handle.process.take() {

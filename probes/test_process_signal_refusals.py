@@ -1,4 +1,4 @@
-"""Refusal tests for the Python, Node and shell scripts that stop processes.
+"""Refusal tests for the Python scripts that stop processes.
 
 A test or probe script may signal only a process it created. These tests rebuild each
 way scripts here used to pick a target that broke that rule: a process found in the
@@ -235,89 +235,6 @@ class PythonProbeSites(unittest.TestCase):
         self.assertEqual(rows, [[6100, 6100, 4230]], "the measured row was not found by the test")
         namespace["report_survivors"]("test", rows)
         self.assertEqual(recorder.dispatched(), [])
-
-
-class NodeSites(unittest.TestCase):
-    """The Node private-host ledger in `probes/opencode/question_surface_probe.mjs`."""
-
-    def run_node(self, script):
-        result = subprocess.run(["node", "-e", script], text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout.strip()
-
-    def probe_source(self, start, end):
-        source = (ROOT / "probes/opencode/question_surface_probe.mjs").read_text()
-        return source[source.index(start):source.index(end)]
-
-    def test_record_requires_group_leadership_and_refuses_signal_zero(self):
-        """A matching non-leader is refused, and 0/1 are never read as a group."""
-        functions = self.probe_source("function identity(pid) {", "async function reapPreviousRun")
-        prelude = """
-const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const runtime = '/private';
-const ledgerPath = '/private/ledger.json';
-  // pid 200 leads its own group; pid 202 is alive with a matching start time and a command
-  // inside the private runtime, but it sits in group 200. Only the leadership check refuses
-  // pid 202, so removing that check lets its TERM and KILL reach the recorder below.
-const rows = {200: 'Wed Oct 23 10:15:04 2026 200 /private/run/bin/opencode --serve',
-              202: 'Wed Oct 23 10:15:04 2026 200 /private/run/bin/opencode --serve'};
-const sent = [];
-process.kill = (...args) => sent.push(args);
-const spawnSync = (program, args) => {
-  if (program !== 'ps') throw new Error('unexpected program ' + program);
-  const output = rows[args[1]] ?? '';
-  return {status: output ? 0 : 1, stdout: output};
-};
-"""
-        checks = """
-(async () => {
-  assert.equal(identity(200).pgid, 200);
-  // Group 0 and 1 are refused before any read: `identity` returns nothing for them.
-  assert.equal(identity(0), null, 'signal 0 target must be refused');
-  assert.equal(identity(1), null, 'signal 1 target must be refused');
-  const record = {pid: 202, pgid: 200, start_time: 'Wed Oct 23 10:15:04 2026', runtime_dir: '/private/run'};
-  assert.equal(recordMatches(record), false, 'a non-leader record must be refused');
-  let refused = false;
-  try { await terminateProcess(record); } catch (error) { refused = /unverified/.test(String(error)); }
-  assert.ok(refused, 'the non-leader target was not refused');
-  assert.deepEqual(sent, [], 'a signal reached a non-leader target');
-  // The positive control: the leader itself matches, so the refusals above are not vacuous.
-  assert.equal(recordMatches({pid: 200, pgid: 200, start_time: 'Wed Oct 23 10:15:04 2026',
-    runtime_dir: '/private/run'}), true);
-  console.log('refused');
-})();
-"""
-        self.assertEqual(self.run_node(prelude + functions + checks), "refused")
-
-    def test_terminate_process_refuses_special_ids(self):
-        """Pid 0 and 1 are refused before a signal call is made."""
-        # The helpers the ledger uses, copied in source order up to the start command.
-        functions = self.probe_source("function identity(pid) {", "async function reapPreviousRun")
-        prelude = """
-const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const runtime = '/private';
-const ledgerPath = '/private/ledger.json';
-const sent = [];
-const process = {kill: (...args) => sent.push(args)};
-const spawnSync = () => ({status: 1, stdout: ''});
-"""
-        checks = """
-(async () => {
-  for (const pid of [0, 1]) {
-    let refused = false;
-    try { await terminateProcess({pid, pgid: pid, start_time: 'x', runtime_dir: '/private'}); }
-    catch (error) { refused = /special process id/.test(String(error)) || /unverified/.test(String(error)); }
-    assert.ok(refused, 'pid ' + pid + ' must be refused');
-  }
-  assert.deepEqual(sent, []);
-  console.log('refused');
-})();
-"""
-        self.assertEqual(self.run_node(prelude + functions + checks), "refused")
 
 
 if __name__ == "__main__":
