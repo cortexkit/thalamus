@@ -88,15 +88,6 @@ thread_local! {
     static STEER_ROW_WAIT_ENTERED: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
-pub(super) fn observe_steer_row_wait() -> tokio::sync::oneshot::Receiver<()> {
-    let (entered, waiting) = tokio::sync::oneshot::channel();
-    STEER_ROW_WAIT_ENTERED.with(|slot| {
-        assert!(slot.borrow_mut().replace(entered).is_none());
-    });
-    waiting
-}
-
 /// The canonical (JCS) digest of one send member, named `name`. Members are plain JSON
 /// from the wire, so canonicalizing them does not fail in practice. If it ever does, the
 /// send is refused naming the member: replays are matched by these digests, and hashing

@@ -44,12 +44,6 @@ impl Tx<'_> {
             [self.session_ref],|row|row.get(0)).optional()?;
         record.as_deref().map(decode).transpose()
     }
-    #[cfg(test)]
-    pub(in crate::runner) fn user_commands<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
-        let mut statement = self.tx.prepare("SELECT record FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' ORDER BY rowid")?;
-        let rows = statement.query_map([self.session_ref], |row| row.get::<_, String>(0))?;
-        rows.map(|row| decode(&row?)).collect()
-    }
     pub(in crate::runner) fn user_command<T: DeserializeOwned>(
         &self,
         invocation: &str,

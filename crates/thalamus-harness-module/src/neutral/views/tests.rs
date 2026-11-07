@@ -241,7 +241,10 @@ fn a_window_checks_views_over_what_it_holds_and_moves_with_the_cut() {
     let before = views.clone();
     assert_eq!(
         views.accept(
-            View::seal(2, vec![cut(2, &base.through), drop(2, &base.through, "text")]),
+            View::seal(
+                2,
+                vec![cut(2, &base.through), drop(2, &base.through, "text")]
+            ),
             window,
             Some(&base),
             &rules
@@ -296,8 +299,10 @@ fn a_moved_window_keeps_the_whole_transcripts_numbers_and_marker_checkpoint() {
             json!({"id": format!("u{n}"), "type": "user", "time": {"created": 2 * n + 1},
             "skills": [{"text": "question"}], "text": "more"}),
         );
-        rows.push(json!({"id": format!("a{n}"), "type": "assistant", "time": {"created": 2 * n + 2},
-            "content": [{"type": "text", "text": "answer"}]}));
+        rows.push(
+            json!({"id": format!("a{n}"), "type": "assistant", "time": {"created": 2 * n + 2},
+            "content": [{"type": "text", "text": "answer"}]}),
+        );
     }
     let moved = super::Moved {
         through: "a2".into(),

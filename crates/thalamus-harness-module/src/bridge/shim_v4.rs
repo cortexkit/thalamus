@@ -228,7 +228,6 @@ pub struct Lifetime {
     pub removed: Vec<String>,
 }
 
-
 /// A message or session id as the transport takes it: non-blank and bounded.
 fn valid_id(value: &Value) -> bool {
     value

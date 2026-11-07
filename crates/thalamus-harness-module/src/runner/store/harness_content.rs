@@ -9,7 +9,9 @@
 //! message after the fact that the model never sees, left out of the served form so
 //! the harness's own bookkeeping can't change a message's served bytes.
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};

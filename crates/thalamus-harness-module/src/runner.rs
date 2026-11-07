@@ -50,12 +50,12 @@ mod step_transform;
 pub(crate) mod steps;
 pub(crate) mod store;
 pub use store::session_parts::Shared;
+#[cfg(test)]
+pub(crate) mod stand_in;
 mod structured;
 mod subscribe;
 #[cfg(test)]
 pub(crate) mod test_providers;
-#[cfg(test)]
-pub(crate) mod stand_in;
 #[cfg(test)]
 mod tests;
 mod turn_events;
@@ -1774,18 +1774,6 @@ impl Runner {
         gate.lock_owned().await
     }
 
-    #[cfg(test)]
-    #[track_caller]
-    fn try_lock(&self, session_ref: &str) -> Option<session_lock::SessionGuard> {
-        self.locks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(session_ref.to_owned())
-            .or_insert_with(|| Arc::new(session_lock::SessionMutex::new(session_ref)))
-            .clone()
-            .try_lock(std::panic::Location::caller())
-    }
-
     /// One session's mutations run one at a time.
     #[track_caller]
     fn lock(
@@ -2057,29 +2045,6 @@ impl Runner {
                     .expect("baseline is JSON")
             }
         })
-    }
-
-    /// Permanently erase both the native history and the module's session copies, as
-    /// retention expiry does: tests use it to reach that state directly.
-    #[cfg(test)]
-    pub(crate) async fn erase(&self, binding: &Binding) -> Result<Value, Refusal> {
-        let session_ref = binding.session_ref()?;
-        let _guard = self.lock(&session_ref).await;
-        let Some(mut record) = self.owned(binding)? else {
-            return Ok(json!({"ok": false, "error": "not_admitted"}));
-        };
-        record.ended_reason = Some("deleted".into());
-        let lineage = record.lineage.clone();
-        let deleted = match self.expire(&session_ref, record).await {
-            Ok(()) => self
-                .cleanup_complete(&session_ref, &lineage)
-                .unwrap_or(false),
-            Err(error) => {
-                tracing::warn!(target: "runner", %error, "permanent deletion will retry");
-                false
-            }
-        };
-        Ok(json!({"ok": deleted}))
     }
 }
 

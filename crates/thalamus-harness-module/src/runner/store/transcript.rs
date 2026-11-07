@@ -3,8 +3,6 @@
 //! compaction and crash-cut recovery still need full snapshots until their incremental
 //! readers replace them; status, result, pages and tool-result landing read the run
 //! summaries and indexes in `projections` instead.
-#[cfg(test)]
-use super::{decode, encode};
 use super::{entries::*, params, OptionalExtension, Tx};
 use crate::runner::{RunRecord, SessionRecord};
 use serde::{Deserialize, Serialize};
@@ -82,18 +80,6 @@ impl Tx<'_> {
         run: &str,
     ) -> rusqlite::Result<Option<u64>> {
         self.tx.query_row("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3 ORDER BY ordinal DESC LIMIT 1", params![self.session_ref,lineage,run], |r| r.get(0)).optional()
-    }
-    #[cfg(test)]
-    pub(crate) fn temporary_full_snapshot(&self, lineage: &str) -> rusqlite::Result<FullSnapshot> {
-        let page = self.full_entry_snapshot(lineage)?;
-        Ok(FullSnapshot {
-            cut: self.window_cut(lineage)?,
-            history: page.entries.iter().map(|e| e.raw.clone()).collect(),
-            mids: page.entries.iter().map(|e| e.mid.clone()).collect(),
-            written_at: page.entries.iter().map(|e| e.written_at).collect(),
-            entries: page.entries,
-            lineage: lineage.into(),
-        })
     }
 
     pub(crate) fn crash_edits(&self) -> rusqlite::Result<Vec<CrashEdit>> {
@@ -395,31 +381,6 @@ impl Tx<'_> {
             self.tx.execute(&format!("UPDATE {table} SET record=json_set(record,'$.lineage',?3) WHERE session_ref=?1 AND json_extract(record,'$.lineage')=?2"), params![self.session_ref,old,new])?;
         }
         self.tx.execute("UPDATE harness_runner_run SET record=json_set(record,'$.lineage',?3),summary=json_set(summary,'$.lineage',?3) WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2", params![self.session_ref,old,new])?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn landing_intent<T: serde::de::DeserializeOwned>(
-        &self,
-        send: &str,
-    ) -> rusqlite::Result<Option<T>> {
-        self.tx.query_row("SELECT record FROM harness_runner_landing_intent WHERE session_ref=?1 AND send_id=?2", params![self.session_ref,send], |r| r.get::<_,String>(0)).optional()?.map(|s| decode(&s)).transpose()
-    }
-    #[cfg(test)]
-    pub(crate) fn put_landing_intent<T: Serialize>(
-        &self,
-        send: &str,
-        intent: &T,
-    ) -> rusqlite::Result<()> {
-        self.tx.execute("INSERT INTO harness_runner_landing_intent(session_ref,send_id,record) VALUES (?1,?2,?3)", params![self.session_ref,send,encode(intent)?])?;
-        Ok(())
-    }
-    #[cfg(test)]
-    pub(crate) fn finish_landing_intent(&self, send: &str) -> rusqlite::Result<()> {
-        self.tx.execute(
-            "DELETE FROM harness_runner_landing_intent WHERE session_ref=?1 AND send_id=?2",
-            params![self.session_ref, send],
-        )?;
         Ok(())
     }
 }

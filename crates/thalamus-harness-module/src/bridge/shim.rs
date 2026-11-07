@@ -7,11 +7,11 @@
 use crate::Error;
 use cortexkit_store::{Migration, SqliteStore};
 #[cfg(test)]
-use std::sync::Arc;
-#[cfg(test)]
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(test)]
+use std::sync::Arc;
 
 pub const NAMESPACE: &str = "harness_shim";
 pub const MIGRATION_VERSION: u32 = 1;

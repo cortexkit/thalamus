@@ -4,8 +4,8 @@
 //! over. The real OpenCode 2 tests cover the same on a moved OpenCode 2 head.
 use super::stand_in::owner;
 use super::tests::worker_plan;
-use super::{host, Refusal, Runner, HOST_START_EXTENSION};
-use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
+use super::{host, Runner, HOST_START_EXTENSION};
+use crate::bridge::shim_v4::{Batch, WindowIngest};
 use crate::management::OpenModel;
 use serde_json::{json, value::RawValue, Value};
 use std::collections::BTreeMap;

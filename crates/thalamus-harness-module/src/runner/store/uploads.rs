@@ -49,10 +49,6 @@ pub(crate) struct UploadIo {
 thread_local! {
     static UPLOAD_IO: std::cell::Cell<UploadIo> = const { std::cell::Cell::new(UploadIo { read_bytes: 0, written_bytes: 0 }) };
 }
-#[cfg(test)]
-pub(crate) fn take_upload_io() -> UploadIo {
-    UPLOAD_IO.replace(UploadIo::default())
-}
 fn count_io(read: usize, written: usize) {
     #[cfg(test)]
     UPLOAD_IO.with(|io| {

@@ -367,9 +367,12 @@ fn an_estimate_counts_only_what_the_view_renders() {
     let mut messages = vec![
         json!({"id": "u0", "type": "user", "time": {"created": 1}, "text": "x".repeat(40_000)}),
     ];
-    messages.push(json!({"id": "a0", "type": "assistant", "time": {"created": 2},
-        "content": [{"type": "text", "text": "y".repeat(40_000)}]}));
-    messages.push(json!({"id": "u1", "type": "user", "time": {"created": 3}, "text": "new question"}));
+    messages.push(
+        json!({"id": "a0", "type": "assistant", "time": {"created": 2},
+        "content": [{"type": "text", "text": "y".repeat(40_000)}]}),
+    );
+    messages
+        .push(json!({"id": "u1", "type": "user", "time": {"created": 3}, "text": "new question"}));
     let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
     number(0, &mut entries);
     let whole = super::rendered_tokens(&entries, None, None);

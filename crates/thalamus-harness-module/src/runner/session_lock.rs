@@ -63,29 +63,6 @@ impl SessionMutex {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn try_lock(
-        self: Arc<Self>,
-        caller: &'static Location<'static>,
-    ) -> Option<SessionGuard> {
-        match self.inner.clone().try_lock_owned() {
-            Ok(guard) => Some(self.acquired(guard, caller)),
-            Err(_) => {
-                let current = self
-                    .measurements
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .current;
-                if let Some(held) = current {
-                    tracing::info!(target:"thalamus-harness.session-lock", session=%self.session,
-                        held_from=held.caller.file(), held_line=held.caller.line(),
-                        elapsed_us=held.started.elapsed().as_micros() as u64, "SESSION_LOCK_BUSY");
-                }
-                None
-            }
-        }
-    }
-
     fn acquired(
         self: Arc<Self>,
         guard: tokio::sync::OwnedMutexGuard<()>,

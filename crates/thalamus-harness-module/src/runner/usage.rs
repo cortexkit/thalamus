@@ -30,10 +30,6 @@
 //! counted in `unreported_steps`. §6.4 forbids writing a total no step reported as `0`;
 //! the cost is that a provider's genuine `0` reads as "not known", which §6.4 allows
 //! (an absent total is "not known", a present one a lower bound).
-#[cfg(test)]
-use super::read::Row;
-#[cfg(test)]
-use cortexkit_role_llm_runner::run::RunUsage;
 use cortexkit_role_llm_runner::run::StepUsage;
 use serde_json::Value;
 
@@ -101,33 +97,4 @@ pub(super) fn facts(value: &Value) -> EntryFacts {
         variant: info["variant"].as_str().map(str::to_owned),
         usage: step(info),
     }
-}
-
-/// The usage of run `run_id` computed from every row of the history at once. The runner
-/// itself keeps this as a stored per-run summary; tests compare the two.
-#[cfg(test)]
-pub(super) fn run_usage(rows: &[Row], attribution: &[Option<String>], run_id: &str) -> RunUsage {
-    let mut usage = RunUsage::new();
-    for (row, _) in rows
-        .iter()
-        .zip(attribution)
-        .filter(|(row, run)| run.as_deref() == Some(run_id) && is_step(row))
-    {
-        let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
-        let info = &value["info"];
-        usage.record_step(
-            info["providerID"].as_str().unwrap_or_default(),
-            info["modelID"].as_str().unwrap_or_default(),
-            info["variant"].as_str(),
-            step(info),
-        );
-    }
-    usage
-}
-
-/// A finished model step: a completed assistant row that is not OpenCode's compaction
-/// summary or marker.
-#[cfg(test)]
-fn is_step(row: &Row) -> bool {
-    row.role == "assistant" && row.completed && !row.summary && !row.marker
 }

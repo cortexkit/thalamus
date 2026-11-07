@@ -284,10 +284,7 @@ async fn readiness_inventory_and_password() {
         persisted.executable,
         fs::canonicalize(&fixture.config.executable).unwrap()
     );
-    assert_eq!(
-        persisted.arguments,
-        serve_arguments(persisted.port)
-    );
+    assert_eq!(persisted.arguments, serve_arguments(persisted.port));
     assert_eq!(
         persisted.state_dir,
         fs::canonicalize(&fixture.config.state_dir).unwrap()
@@ -936,8 +933,7 @@ async fn v2_bridge_launch_rules_are_checked_before_spawn() {
 async fn v2_bridge_that_appears_late_is_awaited_before_ready() {
     // Mirrors the measured 2.0.26 order: /api/info answers first, built-ins are listed next,
     // and the configured plugin turns up about a second later.
-    let fixture =
-        Fixture::new(serde_json::json!({"plugins_after": 0.2, "bridge_after": 1.2}));
+    let fixture = Fixture::new(serde_json::json!({"plugins_after": 0.2, "bridge_after": 1.2}));
     let mut host = start_managed(fixture.config.clone(), fixture.bridge())
         .await
         .unwrap();
@@ -1019,10 +1015,7 @@ async fn bridge_token_reaches_bridge_only_through_inherited_fd() {
         );
         let read: serde_json::Value =
             serde_json::from_slice(&fs::read(state_dir.join("token_read.json")).unwrap()).unwrap();
-        assert_eq!(
-            read["token"], bridge.token,
-            "plugin side lost the token"
-        );
+        assert_eq!(read["token"], bridge.token, "plugin side lost the token");
         let record = fs::read_to_string(host.record_path().unwrap()).unwrap();
         assert!(!record.contains(&bridge.token));
         host.shutdown().await.unwrap();

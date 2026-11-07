@@ -1,28 +1,20 @@
 //! In-memory doubles for the `llm-runner/v1` surface's tests: a tool-provider factory that
 //! answers `tool.catalog` from the plan's own composition. The host the runner's tests
-//! drive is `runner::journal_rig`'s.
+//! drive is `runner::stand_in`'s.
 //!
 //! Included by the crate's unit tests as `use crate as hm;`, so it names the module only
 //! through `hm`.
 #![allow(dead_code)]
 use super::hm::{
-    management::{OpenModel, SessionScope, SharedLedger},
-    native_tools::{OpenedRoute, Outcome, Provider, Registration, Route},
-    runner::host::{Host, HostState, Launch, Launched, RunLimitSupport},
+    management::{OpenModel, SessionScope},
+    native_tools::{OpenedRoute, Outcome, Provider, Route},
 };
 use async_trait::async_trait;
-use serde_json::{json, value::RawValue, Value};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
-};
-use thalamus_harness::{
-    contract::*,
-    ledger::{
-        DeliveryRequest, HostDeliveryMetadata, LandedEvidence, Receipt, ReceiptState, Timestamp,
-    },
-    read_surface::{ReadError, Usage},
 };
 
 /// Tools as `(name, capability tags)`.

@@ -168,8 +168,3 @@ pub(crate) fn decode_with_id<'a>(
 thread_local! {
     static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-
-#[cfg(test)]
-pub(crate) fn take_decodes() -> usize {
-    DECODES.replace(0)
-}

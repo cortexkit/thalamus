@@ -469,14 +469,6 @@ impl Tx<'_> {
             .optional()
     }
 
-    /// The lineage's newest assistant entry, found through the role index: the only body
-    /// read.
-    #[cfg(test)]
-    pub(crate) fn newest_assistant(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {
-        self.newest_assistant_index(lineage)
-            .and_then(|e| self.hydrate_one(e))
-    }
-
     /// The lineage's newest assistant entry, found through the role index, as its index
     /// row: its body is there only when the runner holds it, and the caller reads the
     /// rest back from the harness after its transaction.
@@ -506,24 +498,6 @@ impl Tx<'_> {
                  AND role='assistant' AND ordinal<?3 ORDER BY ordinal DESC LIMIT 1",
                 params![self.session_ref, lineage, ordinal],
                 |row| row.get(0),
-            )
-            .optional()
-    }
-
-    /// An entry's ordinal and whether the runner wrote it (a send delivered with a tool
-    /// result) rather than the host.
-    #[cfg(test)]
-    pub(crate) fn entry_place(
-        &self,
-        lineage: &str,
-        mid: &str,
-    ) -> rusqlite::Result<Option<(u64, bool)>> {
-        self.tx
-            .query_row(
-                "SELECT ordinal, origin='runner' FROM harness_runner_entry
-                 WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
-                params![self.session_ref, lineage, mid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
     }

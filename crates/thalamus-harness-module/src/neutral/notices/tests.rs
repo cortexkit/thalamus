@@ -20,7 +20,11 @@ fn conditions() -> Conditions {
 fn entries(count: u64, last_output: &str) -> Vec<Entry> {
     let messages: Vec<_> = (1..=count)
         .map(|n| {
-            let output = if n == count { last_output.to_owned() } else { "x".into() };
+            let output = if n == count {
+                last_output.to_owned()
+            } else {
+                "x".into()
+            };
             json!({"id": format!("m{n}"), "type": "assistant", "time": {"created": n},
                    "content": [{"type": "tool", "id": format!("c{n}"), "name": "bash",
                                 "state": {"status": "completed", "input": {},

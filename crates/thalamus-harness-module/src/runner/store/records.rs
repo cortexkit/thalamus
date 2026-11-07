@@ -32,10 +32,6 @@ pub(crate) struct Cost {
 }
 #[cfg(test)]
 thread_local! { static COST: std::cell::Cell<Cost> = const { std::cell::Cell::new(Cost { decoded:[0;3],encoded:[0;3],written:[0;3],view_decoded_bytes:0,view_encoded_bytes:0 }) }; }
-#[cfg(test)]
-pub(crate) fn take_cost() -> Cost {
-    COST.replace(Cost::default())
-}
 
 pub(super) fn decoded(kind: Kind) {
     #[cfg(test)]

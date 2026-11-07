@@ -890,9 +890,8 @@ fn a_moved_session_reports_no_prompt_size_from_before_its_move() {
                "tokens": {"input": input, "output": 5, "cache": {"read": 0, "write": 0}},
                "content": [{"type": "text", "text": "hi"}]})
     };
-    let question = |id: &str| {
-        json!({"id": id, "type": "user", "time": {"created": 1}, "text": "hello"})
-    };
+    let question =
+        |id: &str| json!({"id": id, "type": "user", "time": {"created": 1}, "text": "hello"});
     let moved = crate::neutral::views::Moved {
         through: "old".into(),
         checkpoint: 0,

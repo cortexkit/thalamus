@@ -295,9 +295,8 @@ impl Driver {
         let Some(client) = self.host.running_client().await else {
             return Ok(Activity::Idle);
         };
-        let read = |error: thalamus_harness_opencode::http::ClientError| {
-            Failure::Read(error.to_string())
-        };
+        let read =
+            |error: thalamus_harness_opencode::http::ClientError| Failure::Read(error.to_string());
         let stored = |detail: String| Failure::Ingest { detail, at: None };
         let record = runner
             .session(&reference)

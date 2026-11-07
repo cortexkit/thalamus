@@ -6839,8 +6839,8 @@ async fn real_opencode2_streamed_text_starts_no_pass() {
 /// refusal recorded for another reason is kept, and a recovery lifts only the driver's.
 #[tokio::test]
 async fn a_stuck_session_ends_its_turn_as_a_runner_error() {
-    use crate::opencode2::driver::{hold_up_run, release_run, STUCK_REASON};
     use super::stand_in::owner;
+    use crate::opencode2::driver::{hold_up_run, release_run, STUCK_REASON};
     let f = super::stand_in::fixture();
     let key = owner().session_ref().unwrap();
     let send = |text: &str, id: &str| json!({"prompt": text, "send_id": id, "model": {"provider": "anthropic", "model": "claude-opus-5"}});
@@ -6892,9 +6892,9 @@ async fn a_stuck_session_ends_its_turn_as_a_runner_error() {
 /// its own messages say, and the driver's next pass gets through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn store_contention_never_ends_a_running_turn() {
+    use super::stand_in::owner;
     use crate::bridge::shim_v4::{with_store_wait_for_test, Batch, WindowIngest, STORE_BUSY};
     use crate::opencode2::driver::TestDriver;
-    use super::stand_in::owner;
     let f = super::stand_in::fixture();
     let key = owner().session_ref().unwrap();
     let reply = f

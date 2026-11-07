@@ -239,15 +239,6 @@ async fn references_owed_when_a_process_stopped_are_resolved_at_the_next_start()
     }
 }
 
-/// The tables no reader needs: per-message facts an old compaction engine read, the
-/// model-view digests OpenCode 1's plugin compared at a host start, and output-reference
-/// sets, which now hold only sets that name something.
-const UNREAD: [&str; 3] = [
-    "harness_runner_entry_fact",
-    "harness_runner_model_digest",
-    "harness_runner_output_ref_set",
-];
-
 /// Sets stored before the index existed are in it once it is added, and it follows every
 /// set stored or removed after, whatever writes it.
 #[test]

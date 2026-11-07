@@ -112,12 +112,6 @@ thread_local! {
     };
 }
 
-/// For tests: the calling thread's body reads so far ([`HeldReads`]).
-#[cfg(test)]
-pub(crate) fn held_body_reads() -> HeldReads {
-    HELD_BODY_READS.with(std::cell::Cell::get)
-}
-
 /// For tests: marks the calling thread as holding a store connection until dropped, so
 /// [`held_body_reads`] can tell which body reads wait on the harness with one held.
 #[cfg(test)]
@@ -875,19 +869,11 @@ impl Store {
         self.sender(session_ref)
             .send_modify(|n| *n = n.wrapping_add(1));
     }
-    #[cfg(test)]
-    pub fn event_reads(&self) -> u64 {
-        self.event_reads.load(Ordering::SeqCst)
-    }
     /// Write transactions so far by the source line that opened each (reads through
     /// [`Store::read`] are not counted).
     #[cfg(test)]
     pub fn write_sites(&self) -> std::collections::BTreeMap<String, u64> {
         self.write_sites.lock().unwrap().clone()
-    }
-    #[cfg(test)]
-    pub fn write_transactions(&self) -> u64 {
-        self.write_transactions.load(Ordering::SeqCst)
     }
     /// Run `f` in one immediate transaction on `session_ref`'s records. The events it
     /// queues are appended before the commit.
@@ -1309,23 +1295,6 @@ impl Store {
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(refs)
-        })?)
-    }
-    /// The expiry tombstone of `lineage`, as `(expired_at_ms, deleted)`. Expiry reads
-    /// the same row inside its own transaction (`Tx::tombstone_host_deleted`).
-    #[cfg(test)]
-    pub fn tombstone(
-        &self,
-        session_ref: &str,
-        lineage: &str,
-    ) -> Result<Option<(u64, bool)>, Error> {
-        Ok(self.db.with_read(|c| {
-            c.query_row(
-                "SELECT expired_at, deleted FROM harness_runner_tombstone WHERE session_ref=?1 AND lineage=?2",
-                [session_ref, lineage],
-                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? != 0)),
-            )
-            .optional()
         })?)
     }
 }

@@ -34,7 +34,6 @@ impl Activity {
             stopped.await;
         }
     }
-
 }
 
 impl Drop for Request<'_> {

@@ -37,7 +37,6 @@ pub(crate) struct StandInSession {
     pub ended: bool,
     pub deleted: bool,
     pub interrupts: u32,
-    pub model: Option<OpenModel>,
     /// Prompts handed over while a turn ran, oldest first, as OpenCode 2 parks them in
     /// the session's inbox: the delivery, its message id and its text. The next one
     /// starts its turn as soon as the running turn ends.
@@ -154,7 +153,8 @@ impl StandInHost {
         let n = self.tick();
         let mut sessions = self.sessions.lock().unwrap();
         let s = sessions.get_mut(session).unwrap();
-        s.rows.push(self.message(&format!("m{n:04}"), "assistant", text, n));
+        s.rows
+            .push(self.message(&format!("m{n:04}"), "assistant", text, n));
         s.busy = false;
         // The server takes the next parked prompt at once: it stores the prompt, which
         // lands its delivery, and starts that prompt's turn.
@@ -181,12 +181,7 @@ impl StandInHost {
     /// The turn stops without an answer, as when the host's model call fails before
     /// anything is stored.
     pub fn stop_turn(&self, session: &str) {
-        self.sessions
-            .lock()
-            .unwrap()
-            .get_mut(session)
-            .unwrap()
-            .busy = false;
+        self.sessions.lock().unwrap().get_mut(session).unwrap().busy = false;
     }
     /// An OpenCode 2 row: a user prompt, or a finished assistant reply.
     fn message(&self, id: &str, role: &str, text: &str, n: u64) -> Value {
@@ -210,13 +205,7 @@ impl host::Host for StandInHost {
     /// first unfinished one.
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
         self.observations.fetch_add(1, Ordering::SeqCst);
-        let Some(runner) = self
-            .runner
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(Weak::upgrade)
-        else {
+        let Some(runner) = self.runner.lock().unwrap().as_ref().and_then(Weak::upgrade) else {
             return Ok(());
         };
         if self.keys.lock().unwrap().get(key) != Some(&session.0) {
@@ -236,8 +225,10 @@ impl host::Host for StandInHost {
         for row in rows.into_iter().take_while(finished) {
             let mid = row["id"].as_str().unwrap_or_default().to_owned();
             if !runner.message_stored(&reference, &mid)? {
-                fresh.push(json!({"mid": mid, "digest": super::store::transcript::digest(&row),
-                    "message": row, "tags": []}));
+                fresh.push(
+                    json!({"mid": mid, "digest": super::store::transcript::digest(&row),
+                    "message": row, "tags": []}),
+                );
             }
         }
         if fresh.is_empty() {
@@ -299,8 +290,7 @@ impl host::Host for StandInHost {
             // A relaunch resumes the same native history in a new host session.
             let rows = sessions
                 .values()
-                .filter(|s| s.native == native)
-                .last()
+                .rfind(|s| s.native == native)
                 .map(|s| s.rows.clone())
                 .unwrap_or_default();
             sessions.insert(
@@ -308,7 +298,6 @@ impl host::Host for StandInHost {
                 StandInSession {
                     native: native.clone(),
                     rows,
-                    model: model.clone(),
                     ..StandInSession::default()
                 },
             );
@@ -416,7 +405,8 @@ impl host::Host for StandInHost {
                 )
                 .unwrap()
         };
-        s.rows.push(self.message(&message.0, "user", &request.text, n));
+        s.rows
+            .push(self.message(&message.0, "user", &request.text, n));
         s.busy |= request.origin != DeliveryOrigin::SystemNotice;
         Ok(landed)
     }
@@ -553,7 +543,6 @@ impl host::Host for StandInHost {
     }
 }
 
-
 /// A runner whose OpenCode 2 sessions run on one [`StandInHost`], with the compaction
 /// state production attaches to every runner.
 pub(crate) struct Fixture {
@@ -663,4 +652,3 @@ pub(crate) fn owner() -> Binding {
     binding.set_folder("/tmp/project");
     binding
 }
-

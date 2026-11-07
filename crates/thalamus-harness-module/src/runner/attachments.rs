@@ -142,23 +142,6 @@ impl Runner {
         )))
     }
 
-    /// What a send that names no model can carry: the input facts of the session's
-    /// model in its host.
-    ///
-    /// The facts are fetched from the host once per session, host session and model, then
-    /// kept: they come from the host's model catalog, which is fixed for the host's
-    /// lifetime, and fetching them is a request to the host that the head would otherwise
-    /// make on every call while holding the session lock. A failed fetch is not kept, so
-    /// the facts read as unknown only until the host answers.
-    /// Forget every model's kept input facts, as a module restart does.
-    #[cfg(test)]
-    pub(super) fn forget_model_inputs(&self) {
-        self.model_inputs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
-    }
-
     pub(super) async fn attachment_input(
         &self,
         session: &SessionRecord,

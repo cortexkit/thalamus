@@ -125,9 +125,12 @@ fn history_confirms(receipt: &Receipt, native_id: &str, rows: &[Row], files: &[V
         else {
             return false;
         };
-        if !parts.iter().skip(1).zip(files).all(|(stored, file)| {
-            file_part_matches(stored, file, &ids.message_id.0, native_id)
-        }) {
+        if !parts
+            .iter()
+            .skip(1)
+            .zip(files)
+            .all(|(stored, file)| file_part_matches(stored, file, &ids.message_id.0, native_id))
+        {
             return false;
         }
         let part = &parts[0];
@@ -755,28 +758,6 @@ impl Runner {
                 "an operation's deadline passed while it waited for session recovery");
             Refusal::transient("session recovery did not finish within the operation deadline")
         })
-    }
-
-    #[cfg(test)]
-    pub(super) fn mark_recovery_pending(&self, session_ref: &str) {
-        self.recovery
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .pending
-            .insert(session_ref.to_owned());
-    }
-
-    /// Whether a caller has asked for this session's recovery to run ahead of the rest.
-    #[cfg(test)]
-    pub(super) fn recovery_prioritized(&self, session_ref: &str) -> bool {
-        let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
-        state.priority.iter().any(|queued| queued == session_ref)
-    }
-
-    #[cfg(test)]
-    pub(super) fn recovery_pass_active(&self) -> bool {
-        let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
-        state.running || state.scan_needed
     }
 
     /// Explicit recovery is also used by restart tests without the wire loop.

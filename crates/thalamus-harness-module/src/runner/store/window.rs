@@ -553,14 +553,8 @@ impl Tx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runner::{
-        store::{
-            entries::{EntryInput, SourceCheckpoint},
-            Store,
-        },
-        stand_in::{fixture, owner, Fixture},
-    };
-    use serde_json::{json, Value};
+    use crate::runner::stand_in::{fixture, owner, Fixture};
+    use serde_json::json;
 
     async fn setup() -> (Fixture, SessionRecord) {
         let f = fixture();

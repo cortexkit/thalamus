@@ -172,16 +172,6 @@ impl Publisher {
             notified.await;
         }
     }
-    #[cfg(test)]
-    pub(crate) fn queued_for_test(&self) -> Vec<Notice> {
-        self.buffer
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notices
-            .iter()
-            .cloned()
-            .collect()
-    }
     pub fn open(
         store: Arc<cortexkit_store::SqliteStore>,
         health: &Health,

@@ -194,12 +194,6 @@ impl Runner {
         }
     }
 
-    /// Read count used to prove an idle subscription costs nothing.
-    #[cfg(test)]
-    pub(crate) fn event_reads(&self) -> u64 {
-        self.store.event_reads()
-    }
-
     /// Read the next bounded page and advance the durable position. The calls of the
     /// page's tool events are read from the harness on the calling thread, with no store
     /// connection held; [`Self::poll_later`] awaits that read instead.

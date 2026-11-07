@@ -141,44 +141,6 @@ impl Tasks {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&(session.into(), key.into()));
     }
-
-    #[cfg(test)]
-    pub(in crate::runner) fn abort_invocations(&self) {
-        for flight in self
-            .flights
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-        {
-            if let Some(abort) = flight
-                .abort
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
-            {
-                abort.abort();
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(in crate::runner) async fn idle(&self) {
-        let _permits = self
-            .slots
-            .clone()
-            .acquire_many_owned(MAX_PULLS as u32)
-            .await;
-    }
-
-    #[cfg(test)]
-    pub(in crate::runner) fn active_pulls(&self) -> usize {
-        self.pulls
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .filter(|pull| pull.running)
-            .count()
-    }
 }
 
 impl Flight {

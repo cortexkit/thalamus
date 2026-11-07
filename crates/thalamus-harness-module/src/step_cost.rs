@@ -277,16 +277,6 @@ pub(crate) fn add(f: impl FnOnce(&mut Totals)) {
     GLOBAL.add(f)
 }
 
-/// See [`Recorder::record_step`].
-pub(crate) async fn record_step<T>(
-    request_bytes: usize,
-    last: bool,
-    serve: impl std::future::Future<Output = T>,
-    answer: impl FnOnce(&T) -> (u16, u64),
-) -> T {
-    GLOBAL.record_step(request_bytes, last, serve, answer).await
-}
-
 /// The time spent in each named phase of the compaction steps run since
 /// [`start_phases`], in nanoseconds, in the order the phases first ended; `None` while
 /// nothing records. Spans (`crate::neutral::session::timing`) add to it.
