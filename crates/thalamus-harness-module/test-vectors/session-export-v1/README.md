@@ -1,8 +1,8 @@
 # session-export-v1
 
-What Thalamus's runners write and answer for `session.export {session_ref}`, the op core
-calls to move a held head into Broca. Recorded from real hosts with a loopback stand-in
-model:
+What Thalamus's runners write and answer for `session.export {session_ref}`, the op
+Prefrontal core calls to move a head it holds into Broca. Recorded from real hosts with
+a loopback stand-in model:
 
 - `opencode2/`: module `thalamus-harness`, OpenCode 2.2.3, by
   `runner::export::tests_opencode2_real::real_opencode2_head_exports_for_broca`;

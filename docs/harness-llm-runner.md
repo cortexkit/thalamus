@@ -241,9 +241,10 @@ may call it, and `session_ref` must be the route's own session.
   session's requests show no numbers.
 - **Refusals.** Nothing is written when it is refused. `session_not_held` while
   anything is still on its way to the session: a run whose prompt hasn't reached the
-  host, a send waiting for its boundary, a delivery not yet bound to the message it
-  wrote, a pending plan change, an adoption or a moved head's history intake not yet
-  done, or a session the runner doesn't hold. `session_busy` while a run is active or
+  host, an ordered send still waiting for the point it may go out at (such as the next
+  tool result), a delivery not yet bound to the message it wrote, a pending plan change,
+  a started head not yet taken over with `session.adopt`, a moved head's first history
+  intake still running, or a session the runner doesn't hold. `session_busy` while a run is active or
   the host can't say the session is idle. Both are worth asking again, and
   `detail.condition` names what failed. What the runner holds is checked under the
   session's lock, and checked again after the host has written the export: a send or

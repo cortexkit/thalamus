@@ -342,7 +342,7 @@ async fn real_opencode2_head_exports_for_broca() {
     let status = settle(&rig.runner, &binding, &busy["run_id"], 120).await;
     assert_eq!(status["state"], "completed", "{status}");
 
-    // While a send waits for its boundary, the owner isn't holding the session: refused,
+    // While a send waits for a tool result to ride, the owner isn't holding the session: refused,
     // and nothing is written. Once it is withdrawn, the session is held again.
     let waiting = rig
         .call(
