@@ -252,6 +252,20 @@ impl Runner {
                 if current != Some((cursor.anchor.mid.clone(), cursor.anchor.digest.clone())) {
                     return Err(expired_cursor());
                 }
+                // A rewrite since then may have changed an entry older than the anchor
+                // and left the anchor as it was. One that changed only newer entries, or
+                // nothing, leaves the cursor valid.
+                if cursor.history_version != session.history_version
+                    && !self.store.snapshot(reference, |tx| {
+                        tx.history_kept_through(
+                            cursor.history_version,
+                            session.history_version,
+                            cursor.anchor.ordinal,
+                        )
+                    })?
+                {
+                    return Err(expired_cursor());
+                }
                 if cursor.forward {
                     Span::Forward { from: cursor.at }
                 } else {
@@ -1324,6 +1338,82 @@ mod tests {
         foreign["session"] = json!("another-session");
         let foreign = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&foreign).unwrap());
         let error = history(&f, json!({"cursor": foreign})).await.unwrap_err();
+        assert_eq!(error.code, errors::CURSOR_EXPIRED);
+    }
+
+    /// Moves the session to a new line of its entries with the entry at `ordinal`
+    /// changed there, through the store's own move, which raises the history version and
+    /// records what the move changed. The restart drops the runner's cached record.
+    fn move_changing(f: &mut Fixture, ordinal: u64) {
+        let key = owner().session_ref().unwrap();
+        let line = f
+            .runner
+            .store
+            .write(&key, |tx| {
+                let session: SessionRecord = tx.session()?.unwrap();
+                let line = format!("{}-moved", session.lineage);
+                tx.copy_lineage(&session.lineage, &line)?;
+                Ok(line)
+            })
+            .unwrap();
+        f.store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE harness_runner_entry SET entry_digest=entry_digest||'+' WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                    rusqlite::params![key, line, ordinal],
+                )
+            })
+            .unwrap();
+        f.runner
+            .store
+            .write(&key, |tx| {
+                let mut session: SessionRecord = tx.session()?.unwrap();
+                session.lineage = line.clone();
+                tx.put_session(&session, 1)
+            })
+            .unwrap();
+        f.restart();
+    }
+
+    /// A rewrite that changes an entry older than a cursor's anchor, and leaves the
+    /// anchor as it was, expires the cursor (llm-runner §4.6): the walk it would continue
+    /// is no longer the history it started on. Forward cursors too.
+    #[tokio::test]
+    async fn a_cursor_expires_when_a_rewrite_changes_an_entry_older_than_its_anchor() {
+        let mut f = seeded(20).await;
+        let newest = history(&f, json!({"limit": 5})).await.unwrap();
+        let older = newest["older"].clone();
+        let first = history(&f, json!({"from_ordinal": 1, "limit": 8}))
+            .await
+            .unwrap();
+        let newer = first["newer"].clone();
+        move_changing(&mut f, 3);
+        for cursor in [older, newer] {
+            let error = history(&f, json!({"cursor": cursor, "limit": 5}))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, errors::CURSOR_EXPIRED);
+        }
+    }
+
+    /// A rewrite that changes only entries newer than a cursor's anchor leaves the cursor
+    /// valid, through any number of such rewrites; one that changes an older entry later
+    /// still expires it.
+    #[tokio::test]
+    async fn a_cursor_survives_rewrites_that_change_only_newer_entries() {
+        let mut f = seeded(20).await;
+        let newest = history(&f, json!({"limit": 5})).await.unwrap();
+        let older = newest["older"].clone();
+        move_changing(&mut f, 18);
+        move_changing(&mut f, 20);
+        let page = history(&f, json!({"cursor": older.clone(), "limit": 5}))
+            .await
+            .unwrap();
+        assert_eq!(ordinals(&page), [11, 12, 13, 14, 15]);
+        move_changing(&mut f, 15);
+        let error = history(&f, json!({"cursor": older, "limit": 5}))
+            .await
+            .unwrap_err();
         assert_eq!(error.code, errors::CURSOR_EXPIRED);
     }
 

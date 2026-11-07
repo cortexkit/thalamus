@@ -213,6 +213,41 @@ pub(crate) const LINEAGE_START: &str = "SELECT wal_seq, sub_index FROM harness_r
      WHERE session_ref=?1 AND json_valid(event) AND json_extract(event,'$.lineage_id')=?2 \
      ORDER BY wal_seq DESC, sub_index DESC LIMIT 1";
 
+/// What each raise of a session's history version changed, for `session.history`'s
+/// cursors (llm-runner §4.6): a cursor holds while the entry it was minted beside and
+/// every older entry are unchanged. Each row names the lowest ordinal the raise to
+/// `history_version` changed, NULL when it changed none. A raised version with no row
+/// is one whose change isn't known (raised by a build before this table, by a store's
+/// restore, or by a new display rule), and a cursor from before it expires. A session
+/// keeps only its newest [`HISTORY_REWRITES_KEPT`] rows, so a cursor from before those
+/// expires the same way. A build before this table neither reads nor writes it.
+pub(crate) const HISTORY_REWRITE_NAMESPACE: &str = "runner_history_rewrite";
+pub(crate) const HISTORY_REWRITE_VERSION: u32 = 1;
+pub(crate) const HISTORY_REWRITE_MIGRATIONS: &[cortexkit_store::Migration] =
+    &[cortexkit_store::Migration {
+        version: HISTORY_REWRITE_VERSION,
+        statements: "CREATE TABLE harness_runner_history_rewrite (session_ref TEXT NOT NULL, history_version INTEGER NOT NULL, changed_from INTEGER, PRIMARY KEY(session_ref, history_version)) WITHOUT ROWID;",
+    }];
+/// How many raises of its history version a session keeps the record of.
+pub(crate) const HISTORY_REWRITES_KEPT: u64 = 1_000;
+
+/// [`Tx::line_changed_from`]'s query: the lowest ordinal, over the rows line `?2` holds
+/// up to its end, whose entry line `?3` lacks or holds with another id or checksum, or
+/// where `?3` holds an entry `?2` had none for. Entries below `?2`'s first row were not
+/// served from it, and entries from its end on are appends, so neither counts.
+const LINE_CHANGED_FROM: &str = "SELECT MIN(ordinal) FROM (
+     SELECT o.ordinal FROM harness_runner_entry o
+      WHERE o.session_ref=?1 AND o.lineage=?2
+        AND NOT EXISTS(SELECT 1 FROM harness_runner_entry n WHERE n.session_ref=?1 AND n.lineage=?3
+            AND n.ordinal=o.ordinal AND n.mid=o.mid AND n.entry_digest=o.entry_digest)
+     UNION ALL
+     SELECT n.ordinal FROM harness_runner_entry n
+      WHERE n.session_ref=?1 AND n.lineage=?3
+        AND n.ordinal>=(SELECT MIN(ordinal) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2)
+        AND n.ordinal<(SELECT entry_count FROM harness_runner_lineage WHERE session_ref=?1 AND lineage=?2)
+        AND NOT EXISTS(SELECT 1 FROM harness_runner_entry o WHERE o.session_ref=?1 AND o.lineage=?2
+            AND o.ordinal=n.ordinal))";
+
 #[derive(Clone)]
 pub(crate) struct Store {
     db: Arc<SqliteStore>,
@@ -442,6 +477,15 @@ impl Tx<'_> {
                 .checked_add(u64::from(rewritten))
                 .ok_or(rusqlite::Error::InvalidQuery)?;
             next["history_version"] = version.into();
+            if rewritten && next["expired_at"].is_null() {
+                // What the move changed, while both lines' rows are still stored: a
+                // replacement keeps the old line's rows until the move is complete.
+                let changed_from = self.line_changed_from(
+                    old["lineage"].as_str().unwrap_or_default(),
+                    next["lineage"].as_str().unwrap_or_default(),
+                )?;
+                self.record_history_rewrite(version, changed_from)?;
+            }
         }
         if let Some(lineage) = next["lineage"]
             .as_str()
@@ -485,6 +529,89 @@ impl Tx<'_> {
             params![self.session_ref, encode(&next)?, now as i64],
         )?;
         Ok(())
+    }
+    /// The lowest ordinal whose entry differs between the session's line `old` and line
+    /// `new` ([`LINE_CHANGED_FROM`]), `None` when `new` only appends to `old`. A line the
+    /// store no longer catalogues is taken as changed from the first ordinal.
+    fn line_changed_from(&self, old: &str, new: &str) -> rusqlite::Result<Option<u64>> {
+        let catalogued: bool = self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_lineage WHERE session_ref=?1 AND lineage=?2)",
+            params![self.session_ref, old],
+            |r| r.get(0),
+        )?;
+        if !catalogued {
+            return Ok(Some(1));
+        }
+        let lowest: Option<i64> = self.tx.query_row(
+            LINE_CHANGED_FROM,
+            params![self.session_ref, old, new],
+            |r| r.get(0),
+        )?;
+        Ok(lowest.map(|ordinal| ordinal.max(0) as u64))
+    }
+    /// Record that raising the session's history version to `version` changed its
+    /// history from ordinal `changed_from` on (`None`: changed none of it), keeping only
+    /// the session's newest [`HISTORY_REWRITES_KEPT`] records.
+    pub(crate) fn record_history_rewrite(
+        &self,
+        version: u64,
+        changed_from: Option<u64>,
+    ) -> rusqlite::Result<()> {
+        let as_sql = |value: u64| i64::try_from(value).map_err(|_| rusqlite::Error::InvalidQuery);
+        self.tx.execute(
+            "INSERT OR REPLACE INTO harness_runner_history_rewrite(session_ref,history_version,changed_from) VALUES (?1,?2,?3)",
+            params![self.session_ref, as_sql(version)?, changed_from.map(as_sql).transpose()?],
+        )?;
+        self.tx.execute(
+            "DELETE FROM harness_runner_history_rewrite WHERE session_ref=?1 AND history_version<=?2",
+            params![
+                self.session_ref,
+                as_sql(version.saturating_sub(HISTORY_REWRITES_KEPT))?
+            ],
+        )?;
+        Ok(())
+    }
+    /// [`Self::record_history_rewrite`] for the history version the session's record
+    /// holds now, which the caller has just raised.
+    pub(crate) fn note_history_rewrite(&self, changed_from: Option<u64>) -> rusqlite::Result<()> {
+        let version: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT json_extract(record,'$.history_version') FROM harness_runner_session WHERE session_ref=?1",
+                [self.session_ref],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        match version {
+            Some(version) => self.record_history_rewrite(version.max(0) as u64, changed_from),
+            None => Ok(()),
+        }
+    }
+    /// Whether every raise of the session's history version after `since`, up to
+    /// `current`, left the entries up to `ordinal` unchanged: each raise has its record
+    /// ([`Self::record_history_rewrite`]) and none changed an ordinal at or below it.
+    pub(crate) fn history_kept_through(
+        &self,
+        since: u64,
+        current: u64,
+        ordinal: u64,
+    ) -> rusqlite::Result<bool> {
+        let (Ok(since_sql), Ok(current_sql)) = (i64::try_from(since), i64::try_from(current))
+        else {
+            return Ok(false);
+        };
+        if since > current {
+            return Ok(false);
+        }
+        let (count, lowest): (i64, Option<i64>) = self.tx.query_row(
+            "SELECT COUNT(*), MIN(changed_from) FROM harness_runner_history_rewrite
+             WHERE session_ref=?1 AND history_version>?2 AND history_version<=?3",
+            params![self.session_ref, since_sql, current_sql],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(count == current_sql - since_sql
+            && lowest.is_none_or(|lowest| lowest.max(0) as u64 > ordinal))
     }
     pub fn send<T: DeserializeOwned>(&self, send_id: &str) -> rusqlite::Result<Option<T>> {
         self.tx
@@ -893,6 +1020,12 @@ impl Store {
             .store_ahead()
         {
             return Err("runner entry index schema ahead".into());
+        }
+        if store
+            .migrate(HISTORY_REWRITE_NAMESPACE, HISTORY_REWRITE_MIGRATIONS)?
+            .store_ahead()
+        {
+            return Err("runner history rewrite schema ahead".into());
         }
         let content = Arc::new(harness_content::ContentSources::default());
         store.with_conn(|conn| {

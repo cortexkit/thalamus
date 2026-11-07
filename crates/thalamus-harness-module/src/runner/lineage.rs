@@ -616,7 +616,15 @@ impl Runner {
         let now = self.now();
         let outcome = self
             .store
-            .write(session_ref, |tx| tx.truncate_line(&cut, now))
+            .write(session_ref, |tx| {
+                let outcome = tx.truncate_line(&cut, now)?;
+                if matches!(outcome, store::truncate::CutOutcome::Cut(_)) {
+                    // The cut raised the history version and changed nothing before
+                    // `keep_end`: a history cursor anchored before it still holds.
+                    tx.note_history_rewrite(Some(cut.keep_end))?;
+                }
+                Ok(outcome)
+            })
             .map_err(unreadable!())?;
         match outcome {
             store::truncate::CutOutcome::Cut(_) => {}
@@ -932,5 +940,89 @@ impl Runner {
         self.compaction()
             .and_then(|compaction| compaction.sessions.history_floor(session_ref).ok())
             .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::*;
+    use crate::runner::tests::{fixture, owner};
+
+    /// The host's answers to an undo's checks: it lists `0`, oldest first, the survivor
+    /// last, and holds nothing else.
+    struct Listed(Vec<String>);
+
+    #[async_trait::async_trait]
+    impl UndoWitness for Listed {
+        async fn holds(&self, mid: &str) -> Result<bool, String> {
+            Ok(self.0.iter().any(|id| id == mid))
+        }
+        async fn listed_older(&self) -> Result<(Vec<String>, bool), String> {
+            Ok((self.0.iter().rev().skip(1).cloned().collect(), true))
+        }
+    }
+
+    /// An undo cut in place raises the history version but changes nothing before the
+    /// cut, so a history cursor anchored there still pages on.
+    #[tokio::test]
+    async fn an_undo_cut_in_place_keeps_a_cursor_anchored_before_the_cut() {
+        let f = fixture();
+        let key = owner().session_ref().unwrap();
+        for id in ["first", "second", "third"] {
+            f.call(
+                &owner(),
+                "session.send",
+                json!({"prompt": id, "send_id": id,
+                    "model": {"provider": "anthropic", "model": "claude-opus-5"}}),
+            )
+            .await
+            .unwrap();
+            f.host.answer(&f.host.only(), &format!("{id} answer"), None);
+            f.observe(&key).await;
+        }
+        let first = f
+            .call(
+                &owner(),
+                "session.history",
+                json!({"from_ordinal": 1, "limit": 2}),
+            )
+            .await
+            .unwrap();
+        let newer = first["newer"].clone();
+        let all = f
+            .call(&owner(), "session.history", json!({"limit": 50}))
+            .await
+            .unwrap();
+        let mids: Vec<String> = all["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["mid"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(mids.len() >= 6, "{all}");
+        let kept = mids[..mids.len() - 2].to_vec();
+        let survivor = kept.last().unwrap().clone();
+        assert_eq!(
+            f.runner
+                .undo_in_place(&key, Some(&survivor), &Listed(kept))
+                .await
+                .unwrap(),
+            Undo::Cut
+        );
+        let page = f
+            .call(
+                &owner(),
+                "session.history",
+                json!({"cursor": newer, "limit": 2}),
+            )
+            .await
+            .unwrap();
+        let ordinals: Vec<u64> = page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["ordinal"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ordinals, [3, 4], "{page}");
     }
 }

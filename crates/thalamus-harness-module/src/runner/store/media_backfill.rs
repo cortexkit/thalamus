@@ -454,6 +454,8 @@ impl Tx<'_> {
             })?
             .collect::<rusqlite::Result<_>>()?;
         let mut fixed = Fixed::default();
+        // The lowest ordinal given a new record, by line.
+        let mut lowest: std::collections::BTreeMap<String, u64> = Default::default();
         for (lineage, ordinal, mid, entry_digest, digest, parts, payloads, media) in rows {
             if self.entry_identity(&lineage, ordinal)? != Some((mid.clone(), entry_digest)) {
                 continue;
@@ -468,12 +470,22 @@ impl Tx<'_> {
             self.put_media_index(&lineage, &mid, &media)?;
             fixed.messages += 1;
             fixed.media += media.len() as u64;
+            let low = lowest.entry(lineage).or_insert(ordinal);
+            *low = (*low).min(ordinal);
         }
         if fixed.messages > 0 && self.raise_history_version(now)? {
             fixed.sessions = 1;
             let lineage = self
                 .session::<Value>()?
                 .and_then(|record| record["lineage"].as_str().map(str::to_owned));
+            // A descriptors read serves the changed records' entries differently from
+            // here on: a history cursor anchored before the first of them on the
+            // session's line still holds, as does every cursor when none is on it.
+            self.note_history_rewrite(
+                lineage
+                    .as_ref()
+                    .map_or(Some(1), |lineage| lowest.get(lineage).copied()),
+            )?;
             if let Some(lineage) = lineage {
                 self.event(serde_json::json!({"event":"lineage_changed","lineage_id":lineage}));
             }
