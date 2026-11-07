@@ -314,8 +314,8 @@ impl Endpoint {
                 // the session's new messages are brought in first: the runner then knows
                 // the request's run, and reads made while the request is in flight serve
                 // the prompt it carries. When the runner already stores the newest message
-                // the request carries, there is nothing to bring in and the server is not
-                // asked. `fresh` is whether this request's pass found anything new.
+                // the request carries, there is nothing to bring in and the OpenCode server
+                // is not asked. `fresh` is whether this request's pass found anything new.
                 let mut fresh = false;
                 if step {
                     let newest = value["newest"].as_str().filter(|mid| !mid.is_empty());
@@ -585,9 +585,10 @@ impl Endpoint {
 
     /// Whether a model request of session `native` whose newest stored message is `newest`
     /// needs the session's new messages brought in before it is answered. It doesn't only
-    /// when the runner already stores that message and the driver holds no in-place
-    /// rewrite of a stored message waiting for a pass, since a pass would then bring
-    /// nothing the step reads. A request that names no message always needs one.
+    /// when the runner already stores that message and the driver (which follows the
+    /// OpenCode server's event stream and runs the passes that bring messages in) holds
+    /// no in-place rewrite of a stored message waiting for a pass, since a pass would then
+    /// bring nothing the step reads. A request that names no message always needs one.
     fn bring_in_needed(&self, native: &str, newest: Option<&str>) -> bool {
         newest.is_none_or(|mid| self.host.bring_in_needed(native, mid))
     }

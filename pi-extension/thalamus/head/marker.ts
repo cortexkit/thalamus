@@ -20,15 +20,19 @@ export const MARKER_DETAIL = "thalamus_marker";
 
 const counted = (entry: SessionEntry | undefined) => entry?.type === "message" || entry?.type === "custom_message" || entry?.type === "branch_summary";
 
-// The active path from the session's first entry to Pi's leaf.
-function activePath(manager: EntryReader) {
+// The entries on Pi's active path after `through`, oldest first: the walk back from the
+// leaf ends at `through`, so a marker's check costs the entries since its cut, not the
+// session's history. Undefined when `through` isn't on the active path.
+function pathAfter(manager: EntryReader, through: unknown) {
+  if (typeof through !== "string") return undefined;
   const path: SessionEntry[] = [];
   const visited = new Set<string>();
   let id = manager.getLeafId();
-  while (id !== null && id !== undefined && !visited.has(id)) {
+  while (id !== through) {
+    if (id === null || id === undefined || visited.has(id)) return undefined;
     visited.add(id);
     const entry = manager.getEntry(id);
-    if (!entry) break;
+    if (!entry) return undefined;
     path.push(entry);
     id = entry.parentId;
   }
@@ -53,15 +57,13 @@ export function createMarker({ queue, connection, deadlineMs = MARKER_DEADLINE_M
       pending = typeof update.marker === "string" && update.marker ? update.marker : null;
     },
     // A turn boundary: add the awaited marker's entry to what Pi appends, keeping any
-    // entries other extensions returned before this one.
+    // entries other extensions returned before this one. The module's answer names the
+    // marker's cut, and Pi appends the marker after the cut, so only the entries after
+    // the cut are looked at: for the marker, already written by an earlier boundary, and
+    // for the first entry the marker keeps.
     async boundary(event: BoundaryEvent, manager: EntryReader): Promise<BoundaryResult | undefined> {
       if (!pending) return undefined;
       const id = pending;
-      const path = activePath(manager);
-      if (path.some((entry) => entry.type === "compaction" && (entry.details as Record<string, unknown> | undefined)?.[MARKER_DETAIL] === id)) {
-        pending = null;
-        return undefined;
-      }
       const deadline = Date.now() + deadlineMs;
       try {
         // The marker's cut is checked against the entries the module holds.
@@ -72,10 +74,13 @@ export function createMarker({ queue, connection, deadlineMs = MARKER_DEADLINE_M
           pending = null;
           return undefined;
         }
-        const through = marker.checkpoint?.through;
-        const at = path.findIndex((entry) => entry.id === through);
-        if (at < 0) return undefined;
-        const kept = path.slice(at + 1).find(counted);
+        const after = pathAfter(manager, marker.checkpoint?.through);
+        if (!after) return undefined;
+        if (after.some((entry) => entry.type === "compaction" && (entry.details as Record<string, unknown> | undefined)?.[MARKER_DETAIL] === id)) {
+          pending = null;
+          return undefined;
+        }
+        const kept = after.find(counted);
         // Pi's compaction entry records the tokens it replaced; the provider's view, not
         // this entry, decides what is sent, so none are counted here.
         // Pi 1.5.0's draft type doesn't list `tokensBefore`; Pi's stored compaction

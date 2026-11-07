@@ -232,11 +232,12 @@ struct Server {
     client: Arc<Client>,
 }
 
-/// How the watcher keeps the shared server up between operations ([`watch`]). Every head
-/// depends on the one server, so a server that went away is started again without
-/// waiting for an operation to ask for it, and one that stopped answering altogether is
-/// replaced. A server that is only slow is kept: it may be building a large request, and
-/// it holds every head's turn in flight, so stopping it ends them all.
+/// How the watcher keeps the shared server up between operations ([`watch`]). Every
+/// session this module hosts on OpenCode 2 runs on the one server, so a server that went
+/// away is started again without waiting for an operation to ask for it, and one that
+/// stopped answering altogether is replaced. A server that is only slow is kept: it may
+/// be building a large request, and it holds every hosted session's turn in flight, so
+/// stopping it ends them all.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Watch {
     /// How often the watcher looks whether the server's process exited.
@@ -1274,8 +1275,8 @@ impl Opencode2Host {
 
     /// The running server's client, starting the server first if none runs or the last
     /// one exited. An operation never replaces a running server: one may be slow to answer
-    /// while it builds a large request, and it holds every head's turn in flight, so
-    /// stopping it for being slow would end them all. Only the watcher replaces one, once
+    /// while it builds a large request, and it holds every hosted session's turn in
+    /// flight, so stopping it for being slow would end them all. Only the watcher replaces one, once
     /// it has answered no probe for long ([`watch`]).
     async fn client(&self) -> Result<Arc<Client>, Value> {
         let mut server = self.server.lock().await;
