@@ -685,10 +685,10 @@ fn yielding(mut plan: Value) -> Value {
         }
         for tool in provider["tools"].as_array_mut().unwrap() {
             if tool["name"] == "bash" {
-                tool["capabilities"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!("call.yield/v1"));
+                let tags = tool["capabilities"].as_array_mut().unwrap();
+                tags.push(json!("call.yield/v1"));
+                // A composition lists each tool's tags in order.
+                tags.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
             }
         }
     }
@@ -751,10 +751,11 @@ async fn handed_back(provider: &FakeProvider, key: &str) {
     .await
 }
 
-/// Publish the handed-back call `key`'s terminal result on AFT's late-results feed, in
-/// `carrier`'s custody under the scope its route was opened with, as the provider does
-/// once the work finishes.
-fn finish(provider: &FakeProvider, key: &str, carrier: &str, text: &str) {
+/// Publish the handed-back call `key`'s terminal result on AFT's late-results feed, under
+/// the scope its route was opened with, as the provider does once the work finishes. The
+/// custodian is the module this process runs as, which carried the call.
+fn finish(provider: &FakeProvider, key: &str, text: &str) {
+    let carrier = crate::config::ModuleMode::running().module_id();
     let scope = provider
         .opened
         .lock()
@@ -865,7 +866,7 @@ async fn real_opencode2_the_persons_steer_hands_back_a_waiting_call() {
         status["held_calls"].as_array().is_none_or(Vec::is_empty),
         "{status}"
     );
-    finish(&rig.provider, &key, crate::MODULE_ID, "LATE_WORK_DONE");
+    finish(&rig.provider, &key, "LATE_WORK_DONE");
     check_handed_back_turn(|| rig.captures(), &key).await;
     gate.add_permits(16);
 }
@@ -994,14 +995,13 @@ async fn real_pi_the_persons_steer_hands_back_a_waiting_call() {
     let (f, real, core) = pi_head_with_person_plan().await;
     let runner = pi::runner(&f);
     let provider = pi::provider(&f);
-    let started = pi::call_as(
+    // The send's reply names its run once the extension has claimed its prompt.
+    let started = pi::went_out(
         &runner,
         &core,
-        "session.send",
-        json!({"send_id": "yield-1", "prompt": "TOOL_TURN, then wait on the worker."}),
+        &json!({"send_id": "yield-1", "prompt": "TOOL_TURN, then wait on the worker."}),
     )
-    .await
-    .unwrap();
+    .await;
     let key = bash_call_key(&provider).await;
     let run_id = started["run_id"].clone();
     assert!(!run_id.is_null(), "{started}");
@@ -1017,9 +1017,56 @@ async fn real_pi_the_persons_steer_hands_back_a_waiting_call() {
     handed_back(&provider, &key).await;
     let status = super::tests::settle(&runner, &core, &run_id, 120).await;
     assert_eq!(status["state"], "completed", "{status}");
-    finish(&provider, &key, crate::PI_MODULE_ID, "LATE_WORK_DONE");
+    finish(&provider, &key, "LATE_WORK_DONE");
     let port = real.port;
     check_handed_back_turn(|| pi::captures(port), &key).await;
+    drop(real);
+}
+
+/// How long a person's Stop may take on real Pi, from the request to the run's stored
+/// end. Stopping takes Pi about a second; the bound leaves room for a slow build machine
+/// and stays well under the 30 s a model step waits on the module before Pi gives up on
+/// it, which is what a Stop that waits on the step would take.
+const PROMPT_STOP: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// On real Pi: a Stop while a plan tool call is out answers within seconds, and the run
+/// ends `cancelled`. Stopping Pi waits for Pi to be idle, and Pi first starts its next
+/// step, which hands Pi's new entries to the runner under the session's lock. A Stop that
+/// held that lock while it waited made each wait on the other until the step's own 30 s
+/// deadline ran out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_stop_with_a_tool_call_out_ends_the_turn_promptly() {
+    use crate::pi_head::open::tests as pi;
+    let (f, real, core) = pi_head_with_person_plan().await;
+    let runner = pi::runner(&f);
+    let provider = pi::provider(&f);
+    let started = pi::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "stop-1", "prompt": "TOOL_TURN, then wait on the worker."}),
+    )
+    .await;
+    bash_call_key(&provider).await;
+    let app = pi::head_binding(&real.session, "app");
+    let asked = std::time::Instant::now();
+    let reply = pi::call_as(
+        &runner,
+        &app,
+        "run.cancel",
+        json!({"run_id": started["run_id"], "at": "now"}),
+    )
+    .await
+    .unwrap();
+    let answered = asked.elapsed();
+    assert_eq!(reply, "ack");
+    let status = pi::run_end(&runner, &core, &started["run_id"]).await;
+    let ended = asked.elapsed();
+    assert_eq!(status["state"], "cancelled", "{status}");
+    assert!(
+        answered < PROMPT_STOP && ended < PROMPT_STOP,
+        "the Stop answered after {answered:?} and the run ended after {ended:?}"
+    );
     drop(real);
 }
 
@@ -1032,16 +1079,15 @@ async fn real_pi_stop_all_ends_the_turn_and_stops_every_provider() {
     let (f, real, core) = pi_head_with_person_plan().await;
     let runner = pi::runner(&f);
     let provider = pi::provider(&f);
-    let started = pi::call_as(
+    let started = pi::went_out(
         &runner,
         &core,
-        "session.send",
-        json!({"send_id": "stop-1", "prompt": "TOOL_TURN, then wait on the worker."}),
+        &json!({"send_id": "stop-1", "prompt": "TOOL_TURN, then wait on the worker."}),
     )
-    .await
-    .unwrap();
+    .await;
     bash_call_key(&provider).await;
     let app = pi::head_binding(&real.session, "app");
+    let asked = std::time::Instant::now();
     let reply = pi::call_as(
         &runner,
         &app,
@@ -1050,14 +1096,10 @@ async fn real_pi_stop_all_ends_the_turn_and_stops_every_provider() {
     )
     .await
     .unwrap();
-    let status = pi::call_as(
-        &runner,
-        &core,
-        "run.status",
-        json!({"run_id": started["run_id"]}),
-    )
-    .await
-    .unwrap();
+    let answered = asked.elapsed();
+    let budget = std::time::Duration::from_millis(cortexkit_role_llm_runner::stop_all::BUDGET_MS);
+    assert!(answered < budget, "answered after {answered:?}: {reply}");
+    let status = pi::run_end(&runner, &core, &started["run_id"]).await;
     assert_eq!(status["state"], "cancelled", "{status}");
     check_stop_reply(&reply);
     let repeat = pi::call_as(

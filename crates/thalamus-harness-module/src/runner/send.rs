@@ -2328,10 +2328,17 @@ impl Runner {
         self.store
             .write(&session_ref, |tx| tx.put_run(&run.run_id.clone(), &run))?;
         if let Some(host) = &session.host {
-            let _ = self
-                .host_for(&session)?
-                .interrupt(&session.key, &host.id)
-                .await;
+            let target = self.host_for(&session)?;
+            let interrupt = target.interrupt(&session.key, &host.id);
+            // The host is stopped with the session's lock released. Stopping a turn can
+            // wait on the host's own next step: Pi answers its abort only once it is idle,
+            // and a step it starts first hands Pi's new entries to the runner, which needs
+            // this lock. Held here, the two would wait on each other until the step's own
+            // deadline (30 s) refused it. The cancel is recorded above, and the run's end is
+            // read from the host below, under the lock again.
+            drop(_guard.take());
+            let _ = interrupt.await;
+            _guard = Some(self.lock(&session_ref).await);
         }
         self.observe_locked(&session_ref, &mut _guard).await;
         Ok(json!("ack"))

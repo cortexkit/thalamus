@@ -66,8 +66,32 @@ impl Runner {
             None => self.active_run_id(&session_ref),
         };
         if let Some(run_id) = &ending {
-            self.cancel(binding, &json!({"run_id": run_id, "at": "now"}))
-                .await?;
+            let params = json!({"run_id": run_id, "at": "now"});
+            match self.self_ref.upgrade() {
+                // The Stop counts against the budget too. It runs as a task of its own, so
+                // a host slow to stop never holds the reply past the budget, and a Stop the
+                // budget runs out on still finishes rather than leaving the host half
+                // stopped. Each provider is then reported `no_answer`: none could be asked
+                // within the budget, as providers are asked only once the turn has ended.
+                Some(runner) => {
+                    let binding = binding.clone();
+                    let stop = tokio::spawn(async move { runner.cancel(&binding, &params).await });
+                    match tokio::time::timeout_at(deadline, stop).await {
+                        Ok(Ok(answer)) => {
+                            answer?;
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(target: "runner", session = %session_ref, %error,
+                                "stop_all: the turn's Stop failed");
+                            return Err(Refusal::transient("the turn could not be stopped"));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                None => {
+                    self.cancel(binding, &params).await?;
+                }
+            }
         }
         // Providers are asked only once the turn's end is stored.
         let ended = match &ending {
