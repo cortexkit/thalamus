@@ -156,9 +156,6 @@ pub(crate) struct Forks {
     busy: Mutex<HashMap<String, Option<Arc<Flight>>>>,
     /// Per child OpenCode session: the question its fork is asking now.
     children: Mutex<HashMap<String, Arc<Flight>>>,
-    /// Milliseconds added to the wall clock for forks' idle expiry, by tests and the
-    /// conformance kit only.
-    clock_offset_ms: AtomicU64,
 }
 
 impl Forks {
@@ -254,17 +251,32 @@ impl Forks {
             .cloned()
     }
 
-    /// The forks' clock: the wall clock in milliseconds, plus what tests advanced it by.
+    /// The forks' clock: the wall clock in milliseconds, plus what a test moved it on by
+    /// ([`test_clock_offset_ms`]).
     pub(crate) fn now_ms(&self) -> u64 {
-        crate::now()
-            .0
-            .saturating_add(self.clock_offset_ms.load(Ordering::SeqCst))
+        crate::now().0.saturating_add(test_clock_offset_ms())
     }
+}
 
-    /// Move the forks' clock on by `ms`, for tests and the conformance kit.
-    pub(crate) fn advance_clock(&self, ms: u64) {
-        self.clock_offset_ms.fetch_add(ms, Ordering::SeqCst);
+/// The file whose number, in milliseconds, a test build adds to the forks' clock, so the
+/// conformance kit can move a fork past its idle lifetime without waiting it out. The
+/// module runs as its own process there, so the kit writes the file and the module reads
+/// it on every fork operation.
+#[cfg(feature = "test-support")]
+pub(crate) const TEST_CLOCK_FILE: &str = "THALAMUS_TEST_FORK_CLOCK_FILE";
+
+/// How far a test moved the forks' clock on ([`TEST_CLOCK_FILE`]); 0 outside test builds.
+fn test_clock_offset_ms() -> u64 {
+    #[cfg(feature = "test-support")]
+    {
+        if let Some(path) = std::env::var_os(TEST_CLOCK_FILE) {
+            return std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+                .unwrap_or(0);
+        }
     }
+    0
 }
 
 /// A fork marked busy ([`Forks::claim`]). Dropping it frees the fork.

@@ -416,7 +416,7 @@ impl Subject {
                 "conformance-sender-b":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender-b")},
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
                 "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views")}},
-                "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash")}}
+                "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)}}
             }}),
         )?;
         // A restart reuses the root: files the previous daemon and its scope owners
@@ -1316,6 +1316,39 @@ impl LlmRunnerSubject for Subject {
         .await
         .map_err(error)
     }
+    async fn raw_model_requests(
+        &self,
+        session: &str,
+    ) -> Result<Vec<cortexkit_role_llm_runner_conformance::RawModelRequestObservation>, HarnessError>
+    {
+        let model = self.model(session);
+        Ok(self
+            .model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .raw
+            .iter()
+            .filter(|request| request.model == model)
+            .map(|request| {
+                cortexkit_role_llm_runner_conformance::RawModelRequestObservation::new(
+                    request.fork_id.clone(),
+                    request.body.clone(),
+                )
+            })
+            .collect())
+    }
+    async fn advance_fork_clock(
+        &self,
+        session: &str,
+        milliseconds: u64,
+    ) -> Result<(), HarnessError> {
+        advance_fork_clock(
+            &self.captures.lock().unwrap().root_for(session)?,
+            milliseconds,
+        )
+    }
     async fn hold_next_model_step(&self, session: &str) -> Result<(), HarnessError> {
         let model = self.model(session);
         self.model
@@ -1390,6 +1423,22 @@ impl LlmRunnerSubject for Subject {
     async fn pause(&self) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// The file, in an instance's root, whose number of milliseconds the module adds to its
+/// forks' idle clock (the module's `THALAMUS_TEST_FORK_CLOCK_FILE`, read on every fork
+/// operation), so a case moves a fork past its idle lifetime without waiting it out.
+const FORK_CLOCK_FILE: &str = "fork-clock";
+
+/// Move the forks' clock of the instance at `root` on by `milliseconds`. Expiry is
+/// decided when a fork is next used, so nothing else has to finish first.
+fn advance_fork_clock(root: &Path, milliseconds: u64) -> Result<(), HarnessError> {
+    let file = root.join(FORK_CLOCK_FILE);
+    let now: u64 = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0);
+    std::fs::write(&file, now.saturating_add(milliseconds).to_string()).map_err(error)
 }
 
 /// Whether `session` belongs to one of the kit's attachment cases. The kit names each

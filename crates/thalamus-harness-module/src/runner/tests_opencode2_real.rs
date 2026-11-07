@@ -8927,7 +8927,6 @@ fn appended_to(head: &str, fork: &str) -> Result<(Vec<Value>, Option<usize>), St
             names(&fork)
         ));
     }
-    let mut appended = Vec::new();
     for ((name, head), (_, fork)) in head.0.iter().zip(&fork.0) {
         if name != "messages" {
             if head.get() != fork.get() {
@@ -8972,7 +8971,7 @@ fn appended_to(head: &str, fork: &str) -> Result<(Vec<Value>, Option<usize>), St
                 "messages {moved:?} of the head's lost a breakpoint"
             ));
         }
-        appended = fork[head.len()..]
+        let appended = fork[head.len()..]
             .iter()
             .map(|raw| serde_json::from_str(raw.get()).unwrap())
             .collect();

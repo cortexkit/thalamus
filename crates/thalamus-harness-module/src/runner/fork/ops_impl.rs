@@ -326,8 +326,7 @@ impl Runner {
             };
             let settled = rows
                 .iter()
-                .filter(|row| row["type"] == "assistant")
-                .next_back()
+                .rfind(|row| row["type"] == "assistant")
                 .is_some_and(|row| {
                     row["time"]["completed"].is_number()
                         || row.get("error").is_some_and(|e| !e.is_null())
