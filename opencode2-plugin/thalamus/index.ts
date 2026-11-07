@@ -56,7 +56,11 @@ const TOOL_REQUEST_MS = 120_000;
 // sooner would refuse a step the module was still allowed to finish. A module test
 // keeps this above the module's own bounds.
 export const STEP_MS = 30_000;
-export const PRE_USER_DEADLINE_MS = 3_000;
+// How long the module may take to run a typed message through the session's pre-user
+// hooks. Text goes in only as the hooks answered it, so this covers one hook's whole
+// allowed budget with room for the module's own work, up to the most the module accepts
+// (10 s). A module test keeps it there.
+export const PRE_USER_DEADLINE_MS = 10_000;
 // Module failures that mean other work held the session or the store longer than the
 // module waits for it: nothing is wrong, so the plugin asks again while its own wait for
 // the answer lasts, pausing this long first.

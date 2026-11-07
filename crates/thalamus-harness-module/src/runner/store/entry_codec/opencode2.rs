@@ -224,9 +224,10 @@ fn tool_ref(row: &Value, item: &Value) -> Option<super::ToolCallRef> {
 /// A row's native parts and their ids, in the order the model sees them: an assistant
 /// row's content items by position, a user row's attached files as `file:<i>`. The ids
 /// match the row's contract entry parts (`neutral::opencode2`). The runner stores each
-/// one's position, which crash edits and tool-result landings are found by, so this list
-/// stays as stored rows were written; a user row's skills and text are listed only where
-/// a reader checks parts ([`described_parts`]).
+/// part's position, and finds it again by that position when it re-applies a part edit
+/// after a crash and when it places a send after a tool's result, so this list stays as
+/// the stored rows were written; a user row's skills and text are listed only where a
+/// reader checks parts ([`described_parts`]).
 fn parts(row: &Value) -> Vec<(String, &Value)> {
     if row["type"] == "assistant" {
         return content(row)

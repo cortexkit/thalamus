@@ -701,6 +701,48 @@ pub async fn listen(endpoint: Arc<Endpoint>) -> Result<Listener, crate::Error> {
 mod tests {
     use super::{bring_in_failure, runs_first_request, BUSY_PASS};
 
+    /// The value of constant `name` as `source` declares it, from the line declaring it.
+    fn declared_ms(source: &str, name: &str) -> u64 {
+        let line = source
+            .lines()
+            .find(|line| line.contains(&format!("const {name}")))
+            .unwrap_or_else(|| panic!("{name} not found"));
+        line.split('=')
+            .nth(1)
+            .unwrap()
+            .trim()
+            .trim_end_matches(';')
+            .replace('_', "")
+            .parse()
+            .unwrap()
+    }
+
+    /// Typed text goes in only as the session's pre-user hooks answered it, so the plugin
+    /// gives the module at least one hook's whole allowed budget, with room for the
+    /// module's own work, before a passed deadline refuses the text; and no more than the
+    /// module accepts. Both sides ship as source, so this is where they meet.
+    #[test]
+    fn the_plugin_waits_out_a_pre_user_hooks_whole_budget() {
+        let deadline = declared_ms(
+            include_str!("../../../../opencode2-plugin/thalamus/index.ts"),
+            "PRE_USER_DEADLINE_MS",
+        );
+        let cap = declared_ms(
+            include_str!("../runner/step_transform.rs"),
+            "ENGINE_HOOK_CAP_MS",
+        );
+        let room = 1_000;
+        assert!(
+            deadline >= cap + room,
+            "the plugin's pre-user deadline {deadline} ms leaves no room past a hook's {cap} ms"
+        );
+        // The pre-user route refuses a deadline above 10 s (`bridge::shim_v4`).
+        assert!(
+            deadline <= 10_000,
+            "the module refuses a {deadline} ms deadline"
+        );
+    }
+
     /// A pass the runner refused as busy reaches the endpoint only as the driver's text
     /// for it, and answers the plugin a busy code, which it asks again on, never the
     /// generic failure. Any other failure is the module's own.
