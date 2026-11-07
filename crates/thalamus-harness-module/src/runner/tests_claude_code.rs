@@ -321,7 +321,8 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
     );
 }
 
-/// The describe a Claude Code session's caller gets passes the consumer's check, names
+/// The describe a Claude Code session's caller gets passes the contract crate's
+/// `check_describe` (each declared group has its operations and dependencies), names
 /// `harness.host_start` for starting a head, and declares what a head needs: adoption,
 /// plan-named senders with their grants on `session.head`, ordered delivery lists of the
 /// two modes Claude Code takes, and plan-named readers. `message_senders` isn't declared:
