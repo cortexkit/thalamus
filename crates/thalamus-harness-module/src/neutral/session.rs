@@ -813,6 +813,7 @@ impl Compaction {
             let mut stored = self.load(session_ref)?;
             if let Some((version, refusal)) = stored.views.at_step_boundary(entries, window, &rules)
             {
+                log_refused(session_ref, version, &refusal, "step boundary");
                 stored.outbox.event(Event::ViewRefused { version, refusal });
             }
             stored.views.rebase(entries, window);
@@ -913,11 +914,13 @@ impl Compaction {
                     Err(Fit::Outside(_)) => stored.views.accept_unchecked(view).err(),
                 };
                 if let Some(refusal) = refused {
+                    log_refused(session_ref, version, &refusal, "ride answer");
                     stored.outbox.event(Event::ViewRefused { version, refusal });
                 }
             }
         }
         if let Some((version, refusal)) = stored.views.at_step_boundary(entries, window, &rules) {
+            log_refused(session_ref, version, &refusal, "step boundary");
             stored.outbox.event(Event::ViewRefused { version, refusal });
         }
         stored.views.rebase(entries, window);
@@ -946,6 +949,7 @@ impl Compaction {
                 // The applied view no longer fits (a revert removed what it names): the
                 // step renders without it, and the provider is told.
                 if let Some(applied) = stored.views.applied.take() {
+                    log_refused(session_ref, applied.version, &refusal, "applied view");
                     stored.outbox.event(Event::ViewRefused {
                         version: applied.version,
                         refusal,
@@ -1221,6 +1225,21 @@ fn keep_request(
 /// no longer starts at the applied view's cut: a pending first view didn't apply, or the
 /// applied view stopped fitting. The caller reads the whole transcript and calls again.
 pub const STALE_WINDOW: &str = "the window no longer starts at the applied view's cut";
+
+/// Log a view the runner refused after the provider handed it over, with the refusal
+/// the next notice carries (`view_refused`). A refused view throws away the provider's
+/// work on it, so the reason has to be readable on the runner's side too. `when` names
+/// where the refusal came from: a ride's answer, a pending view checked at a step
+/// boundary, or the applied view no longer fitting the transcript.
+fn log_refused(
+    session_ref: &str,
+    version: u64,
+    refusal: &cortexkit_role_compaction::view::ViewRefusal,
+    when: &'static str,
+) {
+    tracing::warn!(target: "compaction", session = session_ref, version, ?refusal, when,
+        "refused a compaction view; the provider's next notice says why");
+}
 
 /// The size of the request a step is about to send, in tokens, anchored on what the
 /// provider measured. `estimate` is the runner's own estimate of it (bytes over four,
