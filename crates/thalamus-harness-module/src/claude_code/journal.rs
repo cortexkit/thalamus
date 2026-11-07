@@ -127,6 +127,10 @@ pub struct EntryRef {
     pub mid: String,
     pub role: String,
     pub body_hash: String,
+    /// The id builds before provider message ids gave the entry: its content hash, with
+    /// `.<n>` for the n-th repeat of an identical earlier message. It equals `mid` for an
+    /// entry still keyed by its content hash.
+    pub hash_mid: String,
 }
 
 /// What Claude Code recorded about a model response beside the answer it wrote: the model
@@ -870,8 +874,9 @@ impl Journal {
         }
         path.iter()
             .zip(mids)
+            .zip(mids_of(&path))
             .enumerate()
-            .map(|(slot, (hash, mid))| {
+            .map(|(slot, ((hash, mid), hash_mid))| {
                 let indexed = self.messages.get(hash).ok_or_else(|| {
                     JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
                 })?;
@@ -883,6 +888,7 @@ impl Journal {
                     mid,
                     role: indexed.role.clone(),
                     body_hash: hex(hash),
+                    hash_mid,
                 })
             })
             .collect()
