@@ -1035,8 +1035,33 @@ async fn real_claude_code_keeps_every_turn_after_one_it_dropped() {
     else {
         panic!("a Claude Code session names its session file");
     };
+    // The session file's entries (every message of the newest request, then its answer)
+    // and the history page, once the history holds them. A run ends on Claude Code's own
+    // report of the turn's end, which can come before the host has taken the newest
+    // messages in from the file, so this waits for the history up to a minute.
+    let file = &file;
+    let caught_up = move || async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let mut journal = crate::claude_code::journal::Journal::new(file);
+            journal.refresh().unwrap();
+            let journalled: Vec<String> = journal
+                .entries(true)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.mid)
+                .collect();
+            let shown = history().await;
+            if mids(&shown) == journalled || tokio::time::Instant::now() >= deadline {
+                return (journal, journalled, shown);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let (_, journalled, shown) = caught_up().await;
+    let mut held = mids(&shown);
+    assert_eq!(held, journalled, "the dropped turn: {shown}");
     let mut version = head().await["history_version"].as_u64().unwrap();
-    let mut held = mids(&history().await);
     for (at, text) in ["turn two", "turn three", "turn four"]
         .into_iter()
         .enumerate()
@@ -1049,16 +1074,7 @@ async fn real_claude_code_keeps_every_turn_after_one_it_dropped() {
             )
             .await;
         assert_eq!(status["state"], "completed", "{text}: {status}");
-        // The session file's entries: every message of the newest request, then its answer.
-        let mut journal = crate::claude_code::journal::Journal::new(&file);
-        journal.refresh().unwrap();
-        let journalled: Vec<String> = journal
-            .entries(true)
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.mid)
-            .collect();
-        let shown = history().await;
+        let (journal, journalled, shown) = caught_up().await;
         let now = mids(&shown);
         assert_eq!(now, journalled, "{text}: {shown}");
         let read = rig
@@ -1120,16 +1136,44 @@ async fn real_claude_code_keeps_every_turn_after_one_it_dropped() {
 async fn real_claude_code_reports_each_steps_model_and_usage() {
     let rig = Rig::start("real-claude-code-step-usage").await;
     let binding = rig.binding("cc-usage");
-    let status = rig
-        .turn(
+    let run = rig
+        .start_run(
             &binding,
             json!({"prompt": "[[script:cc-echo]] call echo please", "send_id": "cc-1",
                 "model": model(), "plan": plan()}),
         )
         .await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
     assert_eq!(status["state"], "completed", "{status}");
     assert_eq!(rig.requests().len(), 2, "two steps");
+    // The run ends on Claude Code's own report of the turn's end, which can come before
+    // the host has taken the answer in from the session file: wait for the answer.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let read = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": 1, "limit": 50}),
+            )
+            .await;
+        let answered = entries(&read).last().is_some_and(|entry| {
+            entry["message"]["role"] == "assistant"
+                && entry["message"].to_string().contains("Echo said hi.")
+        });
+        if answered {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the answer never came: {read}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let head = rig.call(&binding, "session.head", json!({})).await;
+    let status = rig
+        .call(&binding, "run.status", json!({"run_id": run}))
+        .await;
     // Both steps' counts, under the one model that wrote them.
     let counted = [
         ("steps", 2),
