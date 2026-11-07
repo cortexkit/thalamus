@@ -34,6 +34,9 @@ fn is_turn(message: &Value) -> bool {
 }
 
 impl EntryCodec for Anthropic {
+    fn finish_source(&self) -> Option<&'static str> {
+        Some("anthropic.messages")
+    }
     fn profile(&self) -> &'static str {
         crate::compaction::ANTHROPIC_SERIALIZER_PROFILE
     }

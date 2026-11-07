@@ -70,8 +70,27 @@ fn entries_are_the_newest_request_with_its_answer_once_asked() {
     let last = wire().pop().unwrap();
     let entries = journal.entries(false).unwrap();
     assert_eq!(
-        entries.iter().map(|e| e.mid.clone()).collect::<Vec<_>>(),
+        entries
+            .iter()
+            .map(|entry| entry.body_hash.clone())
+            .collect::<Vec<_>>(),
         last.iter().map(message_hash).collect::<Vec<_>>()
+    );
+    let mut ids: Vec<_> = last.iter().map(message_hash).collect();
+    for (at, id) in [
+        (2, "msg_standin_0001"),
+        (4, "msg_standin_0002"),
+        (6, "msg_standin_0003"),
+        (8, "msg_standin_0004"),
+    ] {
+        ids[at] = id.into();
+    }
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.mid.clone())
+            .collect::<Vec<_>>(),
+        ids
     );
     assert_eq!(
         entries.iter().map(|e| e.role.as_str()).collect::<Vec<_>>(),
@@ -373,5 +392,101 @@ fn an_answer_names_the_model_and_usage_its_response_ended_with() {
         journal.response(&"0".repeat(64)).unwrap(),
         None,
         "an id the file lacks"
+    );
+}
+
+#[test]
+fn assistant_identities_do_not_collapse_identical_bodies() {
+    let user = json!({"role":"user","content":"one"});
+    let answer = json!({"role":"assistant","content":[{"type":"text","text":"same"}]});
+    let hash = message_hash(&answer);
+    let rows = [
+        json!({"type":"user","message":user}),
+        json!({"type":"api-request","id":"r1","tail":[message_hash(&user)]}),
+        json!({"type":"assistant","message":{"id":"msg_one","role":"assistant","model":"model","content":answer["content"]}}),
+        json!({"type":"api-request","id":"r2","tail":[message_hash(&user),hash]}),
+        json!({"type":"assistant","message":{"id":"msg_two","role":"assistant","model":"model","content":answer["content"]},"requestRef":"r2"}),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let text = rows
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let journal = whole(&dir, &text);
+    let ids: Vec<_> = journal
+        .entries(true)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.mid)
+        .collect();
+    assert_eq!(&ids[1..], ["msg_one", "msg_two"]);
+    assert_eq!(journal.bodies(&["msg_one", "msg_two"]).unwrap().len(), 2);
+}
+
+#[test]
+fn ambiguous_text_only_rewrites_keep_the_hash_instead_of_guessing() {
+    for thinking in [true, false] {
+        let stripped = json!({"role":"assistant","content":[{"type":"text","text":"same"}]});
+        let mut rows = [
+            json!({"type":"api-request","id":"r1"}),
+            json!({"type":"assistant","message":{"id":"msg_one","role":"assistant","model":"model","content":[{"type":"thinking","thinking":"one"},{"type":"text","text":"same"}]}}),
+            json!({"type":"api-request","id":"r2"}),
+            json!({"type":"assistant","message":{"id":"msg_two","role":"assistant","model":"model","content":[{"type":"redacted_thinking","data":"two"},{"type":"text","text":"same"}]}}),
+            json!({"type":"api-request-blob","hash":message_hash(&stripped),"message":stripped}),
+            json!({"type":"api-request","id":"r3","tail":[message_hash(&stripped)]}),
+        ];
+        if !thinking {
+            for row in &mut rows {
+                if row["type"] == "assistant" {
+                    row["message"]["content"] = stripped["content"].clone();
+                }
+            }
+        }
+        let text = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let journal = whole(&tempfile::tempdir().unwrap(), &text);
+        assert_eq!(
+            journal.entries(false).unwrap()[0].mid,
+            message_hash(&stripped)
+        );
+        assert_eq!(journal.logged_unlinked.lock().unwrap().len(), 1);
+        journal.entries(false).unwrap();
+        assert_eq!(journal.logged_unlinked.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn reused_tool_ids_join_results_to_the_preceding_provider_message() {
+    let call = json!({"role":"assistant","content":[{"type":"tool_use","id":"toolu_reused","name":"echo","input":{}}]});
+    let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_reused","content":"ok"}]});
+    let mut rows = Vec::new();
+    for (mid, second) in [("msg_first", 1), ("msg_second", 3)] {
+        rows.push(json!({"type":"api-request","id":mid}));
+        rows.push(json!({"type":"assistant","timestamp":format!("2026-01-01T00:00:{second:02}.000Z"),"message":{"id":mid,"role":"assistant","model":"model","content":call["content"]}}));
+        rows.push(json!({"type":"user","timestamp":format!("2026-01-01T00:00:{:02}.000Z",second+1),"message":result}));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(
+        &dir,
+        &(rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"),
+    );
+    assert_eq!(
+        journal.display_facts("msg_first").unwrap().tool_calls[0].finished_at_ms,
+        Some(1_767_225_602_000)
+    );
+    assert_eq!(
+        journal.display_facts("msg_second").unwrap().tool_calls[0].finished_at_ms,
+        Some(1_767_225_604_000)
     );
 }

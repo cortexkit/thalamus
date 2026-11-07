@@ -278,6 +278,9 @@ LOCAL_HOST_BINARY = {
     # The first rig: each of a turn's steps reports its model and usage, from the response
     # Claude Code recorded with the step's answer, in session usage and the run's usage.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_reports_each_steps_model_and_usage",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_model_switch_records_rewritten_rows_and_blobs",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_text_only_thinking_rewrite_keeps_provider_identity_once",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_retry_usage_is_counted_once_and_survives_restart",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",

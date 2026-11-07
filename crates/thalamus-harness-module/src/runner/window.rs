@@ -440,7 +440,19 @@ impl Runner {
 
     /// The ids of the entries on `session_ref`'s current history line, oldest first, read
     /// from the index alone: no message body is read. Empty for a session not recorded.
+    #[cfg(test)]
     pub(crate) fn stored_mids(&self, session_ref: &str) -> Result<Vec<String>, crate::Error> {
+        Ok(self
+            .stored_entry_index(session_ref)?
+            .into_iter()
+            .map(|entry| entry.mid)
+            .collect())
+    }
+
+    pub(crate) fn stored_entry_index(
+        &self,
+        session_ref: &str,
+    ) -> Result<Vec<super::store::entries::Entry>, crate::Error> {
         let Some(session) = self
             .session(session_ref)
             .map_err(|refusal| refusal.message)?
@@ -450,10 +462,7 @@ impl Runner {
         Ok(self
             .store
             .snapshot(session_ref, |tx| tx.full_entry_index(&session.lineage))?
-            .entries
-            .into_iter()
-            .map(|entry| entry.mid)
-            .collect())
+            .entries)
     }
 
     /// The id of the newest host message the runner holds in `session_ref`'s history,

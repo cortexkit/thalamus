@@ -71,32 +71,9 @@ const UNREADABLE: &str = "transcript_unreadable";
 /// The provider every model request of a Claude Code session goes to.
 const PROVIDER: &str = "anthropic";
 
-/// The step facts of the answer `mid`, from the response Claude Code recorded with it. The
-/// counts are Anthropic's: input apart from cache reads and cache writes, and output with
-/// any thinking in it, which is also counted on its own. A response whose four counts are
-/// all zero reported none, as Claude Code records a response it wrote itself (an API
-/// error's text), so its counts stay unknown.
+/// The accounting facts beside an answer, read from its final response row.
 fn step_facts(mid: &str, response: &super::journal::Response) -> crate::bridge::shim_v4::StepFacts {
-    let usage = &response.usage;
-    let count = |key: &str| usage[key].as_u64();
-    let counts = [
-        count("input_tokens"),
-        count("cache_read_input_tokens"),
-        count("cache_creation_input_tokens"),
-        count("output_tokens"),
-    ];
-    let reported = counts.iter().flatten().any(|count| *count > 0);
-    let reading = |count: Option<u64>| count.filter(|_| reported);
-    crate::bridge::shim_v4::StepFacts {
-        mid: mid.to_owned(),
-        provider: PROVIDER.into(),
-        model: response.model.clone(),
-        input_tokens: reading(counts[0]),
-        cached_input_tokens: reading(counts[1]),
-        cache_write_tokens: reading(counts[2]),
-        output_tokens: reading(counts[3]),
-        reasoning_tokens: reading(usage["output_tokens_details"]["thinking_tokens"].as_u64()),
-    }
+    response.step_facts(mid)
 }
 
 /// The module's MCP server for the sessions' plan tools, and the tool lane their calls
@@ -239,7 +216,7 @@ impl Handed {
         Self {
             prints: entries
                 .iter()
-                .map(|entry| fingerprint(&entry.mid))
+                .map(|entry| fingerprint(&format!("{}/{}", entry.mid, entry.body_hash)))
                 .collect(),
             newest: entries.last().map(|entry| entry.mid.clone()),
         }
@@ -248,10 +225,9 @@ impl Handed {
     /// Whether the journal's `entries` begin with what was handed.
     fn begins(&self, entries: &[super::journal::EntryRef]) -> bool {
         entries.len() >= self.prints.len()
-            && entries
-                .iter()
-                .zip(&self.prints)
-                .all(|(entry, print)| fingerprint(&entry.mid) == *print)
+            && entries.iter().zip(&self.prints).all(|(entry, print)| {
+                fingerprint(&format!("{}/{}", entry.mid, entry.body_hash)) == *print
+            })
     }
 }
 
@@ -698,17 +674,31 @@ impl ClaudeCodeHost {
                 {
                     *INDEX_READS.lock().unwrap().entry(session.id).or_default() += 1;
                 }
-                let stored = match runner.stored_mids(&session.reference) {
+                let stored = match runner.stored_entry_index(&session.reference) {
                     Ok(stored) => stored,
                     Err(error) => {
                         tracing::warn!(target: "claude_code", session = %session.reference, %error, "the runner's entries couldn't be read");
                         return;
                     }
                 };
+                let compared: Vec<_> = entries
+                    .iter()
+                    .take(stored.len())
+                    .map(|entry| entry.mid.as_str())
+                    .collect();
+                let compared = match journal.bodies(&compared) {
+                    Ok(bodies) => bodies,
+                    Err(error) => return self.hold_up(&runner, session, &error.to_string()),
+                };
                 let common = stored
                     .iter()
                     .zip(&entries)
-                    .take_while(|(held, entry)| **held == entry.mid)
+                    .take_while(|(held, entry)| {
+                        held.mid == entry.mid
+                            && compared.get(&entry.mid).is_some_and(|body| {
+                                held.entry_digest == crate::runner::store::transcript::digest(body)
+                            })
+                    })
                     .count();
                 (stored.len(), common)
             }
@@ -733,6 +723,12 @@ impl ClaudeCodeHost {
                 match journal.response(&entry.mid) {
                     Ok(Some(response)) => responses.push(step_facts(&entry.mid, &response)),
                     Ok(None) => {}
+                    Err(error) => return self.hold_up(&runner, session, &error.to_string()),
+                }
+            }
+            for entry in fresh.iter().filter(|entry| entry.role != "assistant") {
+                match journal.entry_facts(&entry.mid) {
+                    Ok(facts) => responses.push(facts),
                     Err(error) => return self.hold_up(&runner, session, &error.to_string()),
                 }
             }

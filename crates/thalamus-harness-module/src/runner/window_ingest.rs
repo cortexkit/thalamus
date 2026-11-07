@@ -524,6 +524,42 @@ impl Runner {
                     }
                 }
                 let assigned = tx.ingest_decoded_window(&session, &inputs, &decoded, None)?;
+                for (at, message) in batch.messages.iter().enumerate() {
+                    if decoded[at].run_facts.errored
+                        && session.harness == crate::claude_code::HARNESS
+                        && assigned.iter().any(|entry| entry.mid == message.mid)
+                    {
+                        if let Some(owner) = &owners[at] {
+                            if let Some(mut run) = tx.run_state::<super::RunRecord>(owner)? {
+                                if run.error.is_none() {
+                                    let text = message.message["content"]
+                                        .as_str()
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| {
+                                            message.message["content"]
+                                                .as_array()
+                                                .into_iter()
+                                                .flatten()
+                                                .filter_map(|block| block["text"].as_str())
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        });
+                                    run.error = Some(
+                                        serde_json::to_value(
+                                            cortexkit_role_llm_runner::run::RunError::new(
+                                                "provider",
+                                                text,
+                                                "api_error",
+                                            ),
+                                        )
+                                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                                    );
+                                    tx.put_run_state(owner, &run)?;
+                                }
+                            }
+                        }
+                    }
+                }
                 // Until the host is captured (a head, or any session since its relaunch),
                 // its plugin sends messages only after a step has captured OpenCode's array,
                 // so its first non-empty batch reports the history the host held. From then
@@ -1078,10 +1114,28 @@ impl Runner {
 /// filling only what the body didn't say: a body that names its provider or model keeps
 /// it, and one that reports any usage keeps all of its usage, so one step's counts never
 /// come from two sources.
-fn fill_step_facts(
+pub(super) fn fill_step_facts(
     entry: &mut super::usage::EntryFacts,
     facts: &crate::bridge::shim_v4::StepFacts,
 ) {
+    let bare = entry.provider.is_empty() && entry.model.is_empty();
+    if entry.finish.is_none() {
+        entry.finish.clone_from(&facts.finish_reason);
+    }
+    if bare
+        && matches!(
+            facts.row_kind,
+            Some(
+                crate::bridge::shim_v4::RowKind::Synthetic
+                    | crate::bridge::shim_v4::RowKind::ApiError
+            )
+        )
+    {
+        entry.assistant = false;
+        entry.step = false;
+        entry.completed_step = false;
+        entry.errored |= facts.row_kind == Some(crate::bridge::shim_v4::RowKind::ApiError);
+    }
     if entry.provider.is_empty() {
         entry.provider.clone_from(&facts.provider);
     }
@@ -1115,6 +1169,7 @@ mod step_facts_tests {
             cache_write_tokens: Some(3),
             output_tokens: Some(4),
             reasoning_tokens: Some(5),
+            ..Default::default()
         }
     }
 
