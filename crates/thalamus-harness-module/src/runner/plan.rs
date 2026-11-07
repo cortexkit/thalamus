@@ -105,6 +105,9 @@ pub struct PlanSpec {
     /// The modules the plan names as readers (llm-runner `app_readers`): with a list,
     /// only they, the owner and the compaction provider read the session.
     pub readers: Option<Vec<String>>,
+    /// The plan's session cache policy (`plan.cache`), taken only where the session's
+    /// host declares `cache_policy`.
+    pub cache: Option<cortexkit_role_llm_runner::cache::Cache>,
 }
 
 /// What a plan admits to: the joined system text, one module-named native-tool
@@ -375,11 +378,24 @@ async fn preset_less_system_text_checked(
 impl PlanSpec {
     /// Decode `plan` and make every check that needs no provider. `compaction_declared`
     /// is whether this runner hosts a compaction provider for the session.
-    /// `groups` are the capability groups this runner declares.
+    /// `groups` are the capability groups this runner declares. A `cache` member is
+    /// refused by name, as on a runner that doesn't declare `cache_policy`.
     pub fn decode(
         plan: &Map<String, Value>,
         compaction_declared: bool,
         groups: &[&str],
+    ) -> Result<Self, Refusal> {
+        Self::decode_with(plan, compaction_declared, groups, false)
+    }
+
+    /// [`Self::decode`], also taking the plan's session cache policy (`plan.cache`) when
+    /// `cache_policy` says the session's host declares the group, checked as the contract
+    /// asks before anything is accepted (`runner::cache_policy`).
+    pub fn decode_with(
+        plan: &Map<String, Value>,
+        compaction_declared: bool,
+        groups: &[&str],
+        cache_policy: bool,
     ) -> Result<Self, Refusal> {
         check_output_refs(&Value::Object(plan.clone()), groups)?;
         const MEMBERS: &[&str] = &[
@@ -400,9 +416,17 @@ impl PlanSpec {
             // uninterpreted, as the contract asks.
             "fork_callers",
         ];
-        if let Some(name) = plan.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
+        if let Some(name) = plan
+            .keys()
+            .find(|k| !MEMBERS.contains(&k.as_str()) && !(cache_policy && k.as_str() == "cache"))
+        {
             return Err(invalid(format!("plan.{name}")));
         }
+        let cache = if cache_policy {
+            super::cache_policy::check_plan(plan)?
+        } else {
+            None
+        };
         super::delivery::validate_senders(plan, groups)?;
         cortexkit_role_llm_runner::app_readers::check_plan(plan, groups).map_err(invalid)?;
         let readers =
@@ -466,6 +490,7 @@ impl PlanSpec {
             interactive,
             step_items,
             readers,
+            cache,
         })
     }
 

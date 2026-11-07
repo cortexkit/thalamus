@@ -82,6 +82,7 @@ fn facts() -> Facts {
         output_reserve: 32_000,
         surface: None,
         fills: Default::default(),
+        detects_cache_expiry: false,
     }
 }
 
@@ -89,6 +90,7 @@ fn facts() -> Facts {
 fn warm(model: &ModelRef) -> Before<'_> {
     Before {
         now_ms: 600_000,
+        cache_expired: false,
         model,
         previous_model: Some(model),
         surface: "s",

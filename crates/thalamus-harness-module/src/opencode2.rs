@@ -81,6 +81,14 @@ pub struct Hosts {
     /// vault method.
     #[serde(default)]
     pub logins: Vec<thalamus_harness_opencode::host::Login>,
+    /// The providers whose auth plugin, as loaded here, reads a session's cache policy
+    /// through the routing handle's `cache()` (llm-runner `cache_policy`). The module
+    /// declares the group for OpenCode 2 sessions only while this names at least one;
+    /// until then a caller's `cache` is refused by name. Empty by default: list a
+    /// provider only once its plugin release reads the policy, since declaring tells
+    /// callers their request reaches a plugin that acts on it.
+    #[serde(default)]
+    pub cache_policy: Vec<String>,
 }
 
 fn empty_object() -> Value {
@@ -191,6 +199,7 @@ pub async fn start(
     host: Arc<Opencode2Host>,
 ) -> Result<Running, crate::Error> {
     let endpoint = endpoint::Endpoint::new(runner.clone(), host.clone());
+    runner.declare_cache_policy(&host.config.hosts.cache_policy);
     let token = endpoint.token().to_owned();
     let listener = endpoint::listen(endpoint.clone()).await?;
     host.set_link(PluginLink {

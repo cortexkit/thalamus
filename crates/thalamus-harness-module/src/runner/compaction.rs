@@ -142,6 +142,9 @@ impl Runner {
             return Err(unavailable("the host doesn't report the model's limits"));
         };
         let output_reserve = output_reserve(context_window, output_limit);
+        // Only a provider whose auth plugin reports its cache touches gives the runner a
+        // clock that can prove the cache expired (`cache_policy`).
+        let detects_cache_expiry = self.lists_cache_provider(&model.provider);
         Ok(Some(Facts {
             provider: item.provider.clone(),
             preset: item.preset.clone(),
@@ -150,6 +153,7 @@ impl Runner {
             output_reserve,
             surface: None,
             fills: Default::default(),
+            detects_cache_expiry,
         }))
     }
 
@@ -1116,6 +1120,8 @@ impl Runner {
         });
         let before = crate::neutral::rides::Before {
             now_ms: now,
+            // Proven only where Setup lists `cache_expired`.
+            cache_expired: facts.detects_cache_expiry && self.cache_expired(session_ref, now),
             model: &facts.model,
             previous_model: last.as_ref().map(|last| &last.model),
             surface,

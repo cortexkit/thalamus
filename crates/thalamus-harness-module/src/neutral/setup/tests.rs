@@ -1,4 +1,5 @@
 use cortexkit_role_compaction::read::Cursor;
+use cortexkit_role_compaction::ride::RideCause;
 use cortexkit_role_compaction::rules::{EditCost, SignedParts};
 use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_compaction::view::AppliedView;
@@ -40,6 +41,7 @@ fn setup_carries_limits_rules_detected_causes_view_and_newest_entry() {
         model: &opus,
         context_window: 1_000_000,
         output_reserve: 32_000,
+        detects_cache_expiry: false,
     };
     let view = AppliedView::new(3, "c");
     let newest = Cursor::new(9, "m9", "d");
@@ -55,4 +57,12 @@ fn setup_carries_limits_rules_detected_causes_view_and_newest_entry() {
         (setup.applied_view, setup.newest, setup.now),
         (Some(view), Some(newest), 42)
     );
+    // A session whose clock can prove its cache expired lists `cache_expired` too.
+    let proving = Session {
+        detects_cache_expiry: true,
+        ..session
+    };
+    let setup = request(&proving, None, None, 42);
+    assert_eq!(setup.detects[0], RideCause::CacheExpired);
+    assert_eq!(setup.detects[1..], DETECTS);
 }

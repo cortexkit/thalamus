@@ -5,13 +5,16 @@
 //!
 //! Routes, each a POST of JSON naming `session_id` (OpenCode's session id):
 //! - `/oc2/surface`: the system text and tools the session's next model request uses,
-//!   with `install: true` when a due plan change is offered (see `confirm`).
+//!   with `install: true` when a due plan change is offered (see `confirm`). A model
+//!   request's answer (`step: true`) also lists its turn notes, plan notes and the cache
+//!   policy its run renders under (`cache`, `runner::cache_policy`).
 //! - `/oc2/surface/confirm`: the plugin applied an offered change (`verified`), or not.
 //! - `/oc2/tools/execute`, `/oc2/tools/wait`, `/oc2/tools/cancel`: one plan tool call,
 //!   run in the module; a call still running after one slice answers `pending`, and the
 //!   plugin asks again with `wait`.
 //! - `/oc2/pre_user`: typed text through the session's pre-user hooks.
-//! - `/oc2/routing`: the account routing chose for the session's active run.
+//! - `/oc2/routing`: the account routing chose for the session's active run, and the
+//!   auth plugin's reports (turn notes and cache touches go to the runner).
 //! - `/oc2/step/rendered`: how long a model request's render took, logged once per
 //!   request.
 use super::Opencode2Host;
@@ -483,6 +486,11 @@ impl Endpoint {
                             "a model step was refused: its plan notes could not be read");
                         return Ok(json!({"managed": true, "refused": "plan_notes_unavailable"}));
                     }
+                    // The cache policy the request's run renders under, which the plugin
+                    // hands to the auth plugin through the routing handle's `cache()`.
+                    self.runner
+                        .answer_cache(reference, provider, &mut surface)
+                        .map_err(|_| "shim_unavailable")?;
                     // Numbered and kept until the plugin reports the request it served from
                     // it, which a fork of this head is then based on.
                     self.host.forks().answered(session, &mut surface);

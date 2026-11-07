@@ -22,8 +22,12 @@ impl Runner {
 
     pub(crate) async fn route_account(&self, session: &str, value: &Value) -> Value {
         // The auth plugin's turn-note reports come through the same accessor, but belong
-        // to the runner (`turn_notes`), whether or not routing is reachable.
-        if value["op"] == "report" && self.take_turn_note_report(session, &value["report"]).await {
+        // to the runner (`turn_notes`), whether or not routing is reachable. So do its
+        // cache reports, which move the session's cache clock (`cache_policy`).
+        if value["op"] == "report"
+            && (self.take_cache_report(session, &value["report"])
+                || self.take_turn_note_report(session, &value["report"]).await)
+        {
             return Value::Null;
         }
         match value["op"].as_str() {

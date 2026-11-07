@@ -93,6 +93,10 @@ pub struct Facts {
     /// host rows the session's entries were mapped from ([`fill`]). Empty, every step's
     /// usage is its fill reading.
     pub fills: StepFills,
+    /// Whether the session's auth plugin reports its prompt cache touches to the runner,
+    /// whose clock can then prove the cache expired: Setup lists `cache_expired` only
+    /// then (`super::rides::detects`).
+    pub detects_cache_expiry: bool,
 }
 
 /// The token counts of a request's system text and tool definitions.
@@ -165,6 +169,7 @@ impl Facts {
             model: &self.model,
             context_window: self.context_window,
             output_reserve: self.output_reserve,
+            detects_cache_expiry: self.detects_cache_expiry,
         }
     }
 }

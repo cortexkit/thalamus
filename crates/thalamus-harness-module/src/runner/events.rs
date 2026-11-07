@@ -1406,6 +1406,8 @@ impl Runner {
                         rich_ui: super::rich_ui::of_frozen(&session.frozen),
                         route_decision_id: send.route_decision_id.clone(),
                         model: send.model.clone(),
+                        // Provisional like the stamp: landing fixes it as the run starts.
+                        cache: super::cache_policy::of_frozen(&session.frozen),
                     });
                     changed_runs.insert(send.run_id.clone());
                 }
@@ -1969,6 +1971,9 @@ impl Runner {
                             // The run's stamp is fixed now, from the plan in effect as it
                             // starts.
                             run.rich_ui = super::rich_ui::of_frozen(&session.frozen);
+                            // So is its cache policy: a refresh accepted since the send
+                            // reaches this run, and none accepted from now on does.
+                            run.cache = super::cache_policy::of_frozen(&session.frozen);
                             changed_runs.insert(run.run_id.clone());
                             events.push(super::rich_ui::run_started(
                                 &run.run_id,
@@ -2615,8 +2620,10 @@ impl Runner {
             "expired"
         };
         let now = self.now();
-        // An ended lifetime has no step running, so no call of it is out.
+        // An ended lifetime has no step running, so no call of it is out, and no request
+        // will touch its prompt cache again.
         self.dispatched_calls.forget(session_ref);
+        self.forget_cache_facts(session_ref);
         // Journaled before anything is erased, so an older copy of the store that still
         // holds this lifetime loses it again when it is opened or placed. A journal record
         // whose erase finds the cleanup started is replayed the same way: as a no-op.

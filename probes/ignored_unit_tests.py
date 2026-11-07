@@ -204,6 +204,11 @@ LOCAL_HOST_BINARY = {
     # through to a ride while the model takes none, and once it does, a note is listed
     # with the same anchor and text on every later request of the session.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request",
+    # The same server with a stand-in auth plugin and the stand-in model's provider listed
+    # for cache_policy: a plan's cache reaches the plugin through cache() on every request
+    # of its run, tool_wait() names a held plan tool call, and the plugin's touches move the
+    # module's cache clock, a warm one counting as no step or spend.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_cache_policy_reaches_the_auth_plugin_and_its_touches_move_the_clock",
     # The same server started with the module's vault relay switched on and a stand-in vault
     # behind it: a stand-in auth plugin reads its share through the accessor the bridge
     # plugin installs, gets the vault's receipt field for field and not_found outside it.

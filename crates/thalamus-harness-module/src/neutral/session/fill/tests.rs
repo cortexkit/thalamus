@@ -152,6 +152,7 @@ fn facts(fills: StepFills) -> Facts {
         output_reserve: 32_000,
         surface: None,
         fills,
+        detects_cache_expiry: false,
     }
 }
 

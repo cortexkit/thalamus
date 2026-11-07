@@ -14,15 +14,18 @@ use cortexkit_role_compaction::setup::ModelRef;
 /// How long a step waits for a ride's answer.
 pub const DEADLINE_MS: u64 = 15_000;
 
-/// The causes our runners can detect, which the session's compaction Setup lists. The
-/// compaction contract has a runner list only causes it detects, and a provider treat any
-/// other cause as unknown, never as "didn't happen". Our runners see every request they
-/// send, its model, its system text and tools and its size, and the routing relay sees
-/// the account an auth plugin asked for. They leave out:
-/// - `cache_expired`: the auth plugin, not the runner, decides how long a prompt cache
-///   lives. anthropic-auth asks for a 1-hour cache and can keep an idle session's cache
-///   warm past that, so no timer the runner keeps says when it's gone. A guess costs the
-///   provider a full rewrite of the history it would otherwise keep cached.
+/// The causes our runners can always detect, which every session's compaction Setup
+/// lists. The compaction contract has a runner list only causes it detects, and a provider
+/// treat any other cause as unknown, never as "didn't happen". Our runners see every
+/// request they send, its model, its system text and tools and its size, and the routing
+/// relay sees the account an auth plugin asked for. They leave out:
+/// - `cache_expired`, except where [`detects`] adds it: the auth plugin, not the runner,
+///   decides how long a prompt cache lives and may keep it warm, so only the plugin's own
+///   reports say when it's gone. Where the plugin reads the session's cache policy and
+///   reports every cache touch, warms included (`runner::cache_policy`, for a provider
+///   the configuration lists), the runner keeps that clock and can prove expiry (RD3).
+///   Anywhere else a guess would cost the provider a full rewrite of the history it
+///   would otherwise keep cached.
 /// - `chain_reset`: the runner can't see an auth plugin restart an OpenAI request chain.
 /// - `tier_change`: the runner doesn't set a service tier.
 pub const DETECTS: [RideCause; 4] = [
@@ -32,10 +35,27 @@ pub const DETECTS: [RideCause; 4] = [
     RideCause::OverLimit,
 ];
 
+/// The causes a session's Setup lists: [`DETECTS`], and `cache_expired` first when
+/// `cache_expiry` says the session's auth plugin reports its cache touches to the runner,
+/// so the runner's clock can prove expiry (RD5).
+pub fn detects(cache_expiry: bool) -> Vec<RideCause> {
+    let mut causes = Vec::with_capacity(DETECTS.len() + 1);
+    if cache_expiry {
+        causes.push(RideCause::CacheExpired);
+    }
+    causes.extend(DETECTS);
+    causes
+}
+
 /// What the runner knows before a step's request.
 #[derive(Clone, Debug)]
 pub struct Before<'a> {
     pub now_ms: u64,
+    /// The runner's own clock proves the provider's prompt cache expired by `now_ms`
+    /// (RD3): it holds a cache touch for the session since it started, the newest one
+    /// states a lifetime, and that lifetime has passed. Never set without such a touch,
+    /// for an `implicit` one, or where Setup doesn't list `cache_expired`.
+    pub cache_expired: bool,
     pub model: &'a ModelRef,
     /// The model of the previous request, `None` before the first. A one-step fallback
     /// to another model is not recorded here (RD6).
@@ -64,6 +84,9 @@ pub struct Ride {
 
 pub fn ride(before: &Before<'_>) -> Option<Ride> {
     let mut causes = Vec::new();
+    if before.cache_expired {
+        causes.push(RideCause::CacheExpired);
+    }
     if before
         .previous_model
         .is_some_and(|previous| !same_model(previous, before.model))

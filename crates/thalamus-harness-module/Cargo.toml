@@ -81,6 +81,10 @@ async-trait = { workspace = true }
 # Validates structured output (llm-runner §9.4) with JSON Schema draft 2020-12. No
 # default features: a schema reference is never fetched over the network or from files.
 jsonschema = { version = "=0.58.6", default-features = false }
+# The IANA time zone database, compiled in, that a session cache policy's `hours.tz` is
+# checked against (llm-runner §9.3.5). Bundled rather than read from the system, so a
+# zone is accepted the same on every platform the module runs on.
+jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }

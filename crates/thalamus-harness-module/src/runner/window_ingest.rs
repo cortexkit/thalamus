@@ -1037,6 +1037,8 @@ fn person_run(
         // whatever model the host has in use.
         route_decision_id: None,
         model: None,
+        // It starts now, under the session's latest accepted cache policy.
+        cache: super::cache_policy::of_frozen(&session.frozen),
     }
 }
 
