@@ -24,6 +24,7 @@ mod delivery;
 pub(crate) mod descriptor;
 mod directives;
 mod dispatched_calls;
+mod event_publish;
 mod events;
 mod head_selection;
 mod history;
