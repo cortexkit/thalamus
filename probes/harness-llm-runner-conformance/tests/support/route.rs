@@ -106,6 +106,11 @@ pub struct Route {
     pub stream: Mutex<TcpStream>,
     pub channel: u16,
     pub epoch: u32,
+    /// The daemon's connection file and the `route.open` request this route was opened
+    /// with, so a call made while another is still waiting for its reply can open a route
+    /// of its own ([`Route::overlapping`]).
+    connection: std::path::PathBuf,
+    open: Value,
 }
 impl Route {
     pub async fn open(path: &Path, request: Value) -> Result<Self, HarnessError> {
@@ -119,6 +124,8 @@ impl Route {
             match reply {
                 Reply::Response(value) => {
                     return Ok(Self {
+                        connection: path.to_path_buf(),
+                        open: request,
                         stream: Mutex::new(stream),
                         channel: value["route_channel"]
                             .as_u64()
@@ -141,18 +148,27 @@ impl Route {
             }
         }
     }
+
+    /// Make the call `body` over a new route opened like this one. One connection carries
+    /// one call at a time, so a call made while another is still waiting for its reply
+    /// (a fork's question held at the model while the case asks something else of the
+    /// fork) would otherwise wait for it, and the held call waits for the case.
+    async fn overlapping(&self, body: Value) -> Result<Reply, RouteFailure> {
+        let route = Route::open(&self.connection, self.open.clone())
+            .await
+            .map_err(|error| failure(format!("{error:?}")))?;
+        let mut stream = route.stream.lock().await;
+        rpc(&mut stream, route.channel, route.epoch, 1000, body).await
+    }
 }
 #[async_trait::async_trait]
 impl RunnerRoute for Route {
     async fn request(&self, method: &str, params: Value) -> Result<Reply, RouteFailure> {
-        let reply = rpc(
-            &mut *self.stream.lock().await,
-            self.channel,
-            self.epoch,
-            1000,
-            json!({"method":method,"params":params}),
-        )
-        .await?;
+        let body = json!({"method":method,"params":params});
+        let reply = match self.stream.try_lock() {
+            Ok(mut stream) => rpc(&mut stream, self.channel, self.epoch, 1000, body).await?,
+            Err(_) => self.overlapping(body).await?,
+        };
         match reply {
             Reply::Response(body) => Ok(Reply::Response(role_answer(method, body)?)),
             refusal => Ok(refusal),

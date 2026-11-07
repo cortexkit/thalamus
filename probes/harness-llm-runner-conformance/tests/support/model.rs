@@ -36,6 +36,30 @@ pub struct State {
     pub system_text_default: BTreeMap<String, SystemTextDefault>,
     /// Model steps the kit holds, by scripted model id ([`ModelHold`]).
     pub model_holds: BTreeMap<String, ModelHold>,
+    /// Every model request's body exactly as it arrived, in arrival order, with its
+    /// scripted model id and the fork it was made for ([`fork_of`]).
+    pub raw: Vec<RawRequest>,
+    /// Per scripted model id, the highest turn index any request was answered from.
+    pub answered: BTreeMap<String, usize>,
+}
+
+/// One model request as it arrived (`raw_model_requests`).
+pub struct RawRequest {
+    pub model: String,
+    pub fork_id: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// The fork a model request was made for, from the OpenCode session that made it: the
+/// module runs fork `fork_<id>` in a child session named `ses_fork<id>`, which OpenCode
+/// names in the request's `x-opencode-session-id` header. `None` for a head's request.
+pub fn fork_of(request: &tiny_http::Request) -> Option<String> {
+    request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv("x-opencode-session-id"))
+        .and_then(|header| header.value.as_str().strip_prefix("ses_fork"))
+        .map(|id| format!("fork_{id}"))
 }
 
 /// The capabilities (`capabilities.provides`) the tools provider declares for itself.
@@ -306,6 +330,19 @@ pub fn select<'a>(script: &'a Script, request: &Value) -> Result<&'a ScriptedTur
         .turns
         .get(index)
         .ok_or_else(|| format!("script exhausted at assistant history index {index}"))
+}
+
+/// The turn index a model request is answered from. A head's request is answered from
+/// its assistant history ([`select`]). A fork's request carries the head's history, not
+/// its own place in the script, so it takes the turn after the last one any request of
+/// the model was answered from: the kit scripts a fork's answers after the head's turns
+/// that came before it, in the order the requests are made.
+pub fn turn_index(state: &State, model: &str, fork: bool, request: &Value) -> Option<usize> {
+    if fork {
+        return Some(state.answered.get(model).map_or(0, |last| last + 1));
+    }
+    let messages = request["messages"].as_array()?;
+    Some(messages.iter().filter(|m| m["role"] == "assistant").count())
 }
 
 pub fn chunks(turn: &ScriptedTurn, cut: bool) -> Vec<Value> {
@@ -626,6 +663,17 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         let mut state = shared.0.lock().unwrap();
         state.requests.push(body.clone());
         let model = body["model"].as_str().unwrap_or("").to_owned();
+        let fork_id = fork_of(&request);
+        let index = turn_index(&state, &model, fork_id.is_some(), &body);
+        if let Some(index) = index {
+            let last = state.answered.entry(model.clone()).or_insert(index);
+            *last = (*last).max(index);
+        }
+        state.raw.push(RawRequest {
+            model: model.clone(),
+            fork_id,
+            body: bytes.clone(),
+        });
         // A held step: the request counts as received at once, and its answer waits
         // for the kit's release (cancellation must reach the runner during the step).
         let mut timed_out = false;
@@ -648,7 +696,18 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             _ if timed_out => Err("held model step timed out without release".into()),
             None => Err(format!("unknown scripted model: {}", body["model"])),
             Some(_) if !body["messages"].is_array() => Err("model request lacks messages".into()),
-            Some(script) => select(script, &body).map(|turn| capped(turn, output_cap(&body))),
+            Some(script) => index
+                .ok_or_else(|| "model request lacks messages".to_owned())
+                .and_then(|index| {
+                    script.turns.get(index).ok_or_else(|| {
+                        format!("script exhausted at assistant history index {index}")
+                    })
+                })
+                .and_then(|turn| match &turn.model_failure {
+                    // A scripted provider failure: a refusal OpenCode doesn't retry.
+                    Some(failure) => Err(failure.message.clone()),
+                    None => Ok(capped(turn, output_cap(&body))),
+                }),
         };
         turn.map(|(turn, cut)| {
             let turn = &turn;

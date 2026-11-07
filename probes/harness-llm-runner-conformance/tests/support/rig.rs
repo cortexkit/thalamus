@@ -401,6 +401,7 @@ impl Subject {
                 json!({"name":format!("Claude script {n}"),"limit":{"context":1048576,"output":32768}}),
             );
         }
+        start_fork_clock(root)?;
         let harness_config = root.join("harness.json");
         json_file(
             &harness_config,
@@ -416,7 +417,7 @@ impl Subject {
                 "conformance-sender-b":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender-b")},
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
                 "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views")}},
-                "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash")}}
+                "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)}}
             }}),
         )?;
         // A restart reuses the root: files the previous daemon and its scope owners
@@ -1316,6 +1317,39 @@ impl LlmRunnerSubject for Subject {
         .await
         .map_err(error)
     }
+    async fn raw_model_requests(
+        &self,
+        session: &str,
+    ) -> Result<Vec<cortexkit_role_llm_runner_conformance::RawModelRequestObservation>, HarnessError>
+    {
+        let model = self.model(session);
+        Ok(self
+            .model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .raw
+            .iter()
+            .filter(|request| request.model == model)
+            .map(|request| {
+                cortexkit_role_llm_runner_conformance::RawModelRequestObservation::new(
+                    request.fork_id.clone(),
+                    request.body.clone(),
+                )
+            })
+            .collect())
+    }
+    async fn advance_fork_clock(
+        &self,
+        session: &str,
+        milliseconds: u64,
+    ) -> Result<(), HarnessError> {
+        advance_fork_clock(
+            &self.captures.lock().unwrap().root_for(session)?,
+            milliseconds,
+        )
+    }
     async fn hold_next_model_step(&self, session: &str) -> Result<(), HarnessError> {
         let model = self.model(session);
         self.model
@@ -1390,6 +1424,38 @@ impl LlmRunnerSubject for Subject {
     async fn pause(&self) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// The file, in an instance's root, holding the time of the module's forks' idle clock in
+/// Unix milliseconds (the module's `THALAMUS_TEST_FORK_CLOCK_FILE`, read on every fork
+/// operation). The clock stands still between advances, so a case can put a fork exactly
+/// at the edge of its idle lifetime.
+const FORK_CLOCK_FILE: &str = "fork-clock";
+
+/// The time the forks' clock of the instance at `root` shows: the file's, or the wall
+/// clock's before the first advance.
+fn fork_clock(root: &Path) -> u64 {
+    std::fs::read_to_string(root.join(FORK_CLOCK_FILE))
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64)
+        })
+}
+
+/// Stop the forks' clock of the instance at `root` at the time it shows, unless it is
+/// stopped already (a restart keeps the root and its clock).
+fn start_fork_clock(root: &Path) -> Result<(), HarnessError> {
+    std::fs::write(root.join(FORK_CLOCK_FILE), fork_clock(root).to_string()).map_err(error)
+}
+
+/// Move the forks' clock of the instance at `root` on by `milliseconds`. Expiry is
+/// decided when a fork is next used, so nothing else has to finish first.
+fn advance_fork_clock(root: &Path, milliseconds: u64) -> Result<(), HarnessError> {
+    let later = fork_clock(root).saturating_add(milliseconds);
+    std::fs::write(root.join(FORK_CLOCK_FILE), later.to_string()).map_err(error)
 }
 
 /// Whether `session` belongs to one of the kit's attachment cases. The kit names each

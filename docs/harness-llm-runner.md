@@ -25,12 +25,13 @@ tests pin them.
 | Member | `thalamus-harness` (OpenCode 2) | `thalamus-pi` (Pi heads) |
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
-| ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.export`, `session.stop_all` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.export`, `session.stop_all` |
-| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `call_identity`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `history_intake`, `call_yield`, `stop_all` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `finish_reason`, `live_events`, `live_ids`, `message_senders`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `notices`, `message_marks`, `head_selection`, `call_yield`, `stop_all` |
+| ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.export`, `session.stop_all`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.export`, `session.stop_all` |
+| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `call_identity`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `history_intake`, `call_yield`, `stop_all`, `fork_answer` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `finish_reason`, `live_events`, `live_ids`, `message_senders`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `notices`, `message_marks`, `head_selection`, `call_yield`, `stop_all` |
 | `delivery_order_modes` | `tool_result`, `turn_system`, `steer`, `idle_start` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 | not declared |
+| `fork_idle_s` | 600 | not declared |
 | `step_hooks` | `["pre_user"]` | `["pre_user"]` |
 | `extensions` | `["harness.host_start"]` | none |
 
@@ -73,7 +74,7 @@ it end to end; anything else is refused when a send or plan asks for it.
 
 A plan has the shape core's `PlanSpec` produces: `tool_items`, `system_text_items`,
 `step_transform_items`, `composition`, `composition_digest`, and optionally
-`compaction_item`. Admitting one:
+`compaction_item` and `fork_callers` (see [Forks](#forks-fork_answer)). Admitting one:
 
 1. checks it without contacting any provider: members, item encoding, duplicate
    providers, canonical composition order, that every listed provider appears in the
@@ -231,6 +232,62 @@ expires at its last activity plus its retention; the removal is journaled outsid
 store and the session's records are erased within five minutes. Reads of an expired
 session are refused `expired`.
 
+## Forks (`fork_answer`)
+
+On OpenCode 2 a fork answers side questions against a head's last served model request,
+without touching the head. Its request reaches the head's prompt cache, so the head's
+part of it costs only a cache read.
+
+- **Callers.** A plan's `fork_callers` lists the principals, in their `reserved:<module
+  id>` form, that may prepare forks on the session; the owner is admitted only when
+  listed, and an absent or empty list admits nobody. Its shape is checked at admission
+  and refresh (`invalid_params {field: "plan.fork_callers"}`). A refresh that drops a
+  principal revokes every fork it prepared, permanently. Pi, which serves no forks,
+  keeps `fork_callers` in the frozen plan verbatim and never interprets it. A fork is
+  bound to its principal: anyone else's ask or end is `unknown_fork`.
+- **The base.** The plugin records a SHA-256 over every head request it hands OpenCode
+  (its system text, messages, tools, model and options, each object's keys in their own
+  order) and reports it after the request goes out; the module keeps the newest per head,
+  in memory. `session.fork_prepare {}` copies it into the fork's own stored record, so a
+  head with no step since the module started is refused `fork_base_unavailable`.
+- **The fork's session.** Prepare creates an empty child session of the head on the shared
+  server, on the base's model. OpenCode gives a child its parent's prompt-cache identity,
+  so its requests reach the head's cache shard. Nothing of the head is copied.
+- **An ask.** `session.fork_ask {fork_id, ask_id, question}` posts the question in the
+  child session. For its model request the plugin rebuilds the head's request from the
+  head's stored rows and the module's answer to that request's step, checks it against
+  the recorded digest, and only then appends the fork's earlier questions and answers and
+  the new question. A rebuild that differs, or a head whose rows are gone (an undo, a
+  prune, a newer compaction marker), is refused `fork_base_unavailable`: a fork never sends
+  near-identical bytes. On a route that marks prompt-cache breakpoints, OpenCode moves the
+  last one onto the fork's newest message; nothing else differs.
+- **Answers.** `{answer, finish, usage}`: `end_turn`, `max_tokens`, `tool_call_refused`
+  (the text before a tool call; no tool runs, and the fork ends) or `model_error` (the
+  question and any partial answer never join the fork). Answers are stored per
+  `(fork_id, ask_id)` and replay unchanged, kept at least an hour after the fork ends or
+  expires; a different question under the same `ask_id` is `ask_id_reuse`. One question is
+  asked at a time (`fork_busy`). A fork expires `fork_idle_s` (600) after its prepare or
+  its last answered question; after that a new question is `unknown_fork`, and an ended
+  fork's is `fork_ended`. An ask in flight at a module restart is stored as
+  `model_error` when the fork is next used.
+- **The head never sees it.** A fork writes nothing of the head's transcript, events,
+  notices, conditions or usage, never reaches its compaction provider, and takes no
+  head lock. Its spend is returned in the ask's `usage` and kept on the fork's own ask
+  record, under the attempt's own run id.
+- **Accounts.** When routing admitted the head's account, each attempt asks routing for
+  that account itself (`requested_account`, `hold_wait_max_s: 0`, a `fork:` conversation
+  key and admission id) when the plugin asks for its model request, before any model
+  call. Another account, credential or tier, or a hold, is refused `fork_account_held`;
+  any other routing refusal `fork_account_blocked`. Every admission is released with
+  `run_finished`.
+- **Billing and cleanup.** A fork's child session is declared to Astrocyte in the billing
+  roots file's shared entry before it is created, as its own item: `session_ref` is the
+  fork's id and `owner_principal` the head's owner. Once the fork takes no more questions
+  (ended, expired or revoked) and has none in flight, the item is marked `done` with
+  `done_at_ms`. The child is deleted only once Astrocyte's `watermark.get` is at or past
+  `done_at_ms` plus 60 s, never before, and then leaves the file. The fork's records go
+  once the child is gone and an hour has passed since the fork finished.
+
 ## Moving a head to Broca (`session.export`)
 
 Core moves a head from this runner to Broca, CortexKit's own model runner: it holds the
@@ -294,4 +351,7 @@ The codes are the contract's. The ones this runner gives most often:
 | `expired` | The session is past its retention. |
 | `session_busy`, `session_not_held` | `session.export` while a run is active, or while something is still on its way to the session. |
 | `context_ceiling` | The session's last model step was refused at the context ceiling and no newer view has arrived. |
+| `unknown_fork`, `fork_ended`, `fork_busy`, `ask_id_reuse` | A fork that isn't the caller's (or expired, or revoked), an ended fork, a question already in flight on the fork, or an `ask_id` reused with another question. |
+| `fork_base_unavailable` | No served request to fork from, or a head request that can no longer be rebuilt exactly. |
+| `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. |
 | `transient` | The host is unavailable or its transport failed; retrying may succeed. |

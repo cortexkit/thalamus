@@ -684,3 +684,146 @@ impl Relay {
         }
     }
 }
+
+/// The account routing admitted for one fork attempt (llm-runner `fork_answer`), and the
+/// routing module that admitted it, which its release goes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForkAdmitted {
+    pub admission_id: String,
+    pub module: String,
+    pub account: Choice,
+    /// Routing's `service_tier_chosen`, absent when it chose the standard tier.
+    pub service_tier: Option<String>,
+}
+
+/// What routing answered a fork attempt's account request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ForkAdmission {
+    /// Routing admitted an account; the caller still compares it with the head's.
+    Admitted(ForkAdmitted),
+    /// Routing refused, with its refusal code.
+    Refused(String),
+    /// Routing was asked but gave no usable answer: why.
+    Unavailable(&'static str),
+    /// No routing module chooses accounts here.
+    NoRouter,
+}
+
+/// A fork's own account request: the head's frozen route and account, under the fork's
+/// own conversation key and admission id (llm-runner `fork_answer.routing_keys`).
+pub(crate) struct ForkAccountRequest<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub conversation_key: &'a str,
+    pub admission_id: &'a str,
+    pub requested: &'a Choice,
+}
+
+impl Relay {
+    /// The account routing admitted last for session `session`, with the provider and
+    /// model it was admitted for: what a fork prepared now pins as the head's account.
+    pub(crate) fn latest_admission(&self, session: &str) -> Option<(Choice, String, String)> {
+        self.latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session)
+            .map(|admitted| {
+                (
+                    admitted.account.clone(),
+                    admitted.provider.clone(),
+                    admitted.model.clone(),
+                )
+            })
+    }
+
+    /// Ask routing for one fork attempt's account (llm-runner `fork_answer.routing_admission`).
+    /// The request names the head's frozen provider and model and asks for the head's
+    /// account (`requested_account`), but routing may answer another: the caller compares
+    /// before any model call. `hold_wait_max_s` is 0, since a fork never waits out a held
+    /// account, and no decision or parent conversation is named. Nothing is kept here: a
+    /// fork's admission is released with [`Relay::fork_release`], never by a head's run.
+    pub(crate) async fn fork_account_for(&self, request: ForkAccountRequest<'_>) -> ForkAdmission {
+        let result = tokio::time::timeout(TIMEOUT, async {
+            let module = self.provider.discover().await.map_err(|why| match why {
+                Undiscovered::NoRouter => AccountForError::NoRouter,
+                Undiscovered::Unavailable => AccountForError::Unavailable,
+            })?;
+            let params = fork_account_params(&request);
+            let answer = self
+                .provider
+                .call(&module, "route.account_for", params)
+                .await
+                .map_err(AccountForError::Refused)?;
+            Ok::<_, AccountForError>((module, answer))
+        })
+        .await;
+        match result {
+            Ok(Ok((module, answer))) => {
+                let account = &answer["account"];
+                match (
+                    account["account_id"].as_str(),
+                    account["credential_id"].as_str(),
+                ) {
+                    (Some(account_id), Some(credential_id)) => {
+                        ForkAdmission::Admitted(ForkAdmitted {
+                            admission_id: request.admission_id.to_owned(),
+                            module,
+                            account: Choice {
+                                account_id: account_id.to_owned(),
+                                credential_id: credential_id.to_owned(),
+                            },
+                            service_tier: answer["service_tier_chosen"].as_str().map(str::to_owned),
+                        })
+                    }
+                    _ => ForkAdmission::Unavailable("malformed"),
+                }
+            }
+            Ok(Err(AccountForError::Refused(error)))
+                if error["code"] == "account_selection_disabled" =>
+            {
+                ForkAdmission::NoRouter
+            }
+            Ok(Err(AccountForError::Refused(error))) => match error["code"].as_str() {
+                Some(code) => ForkAdmission::Refused(code.to_owned()),
+                None => ForkAdmission::Unavailable("unreachable"),
+            },
+            Ok(Err(AccountForError::NoRouter)) => ForkAdmission::NoRouter,
+            Ok(Err(AccountForError::Unavailable)) => ForkAdmission::Unavailable("unreachable"),
+            Err(_) => ForkAdmission::Unavailable("timeout"),
+        }
+    }
+
+    /// Release a fork attempt's admission `admission_id`, which routing module `module`
+    /// made for the fork attempt's run `run_id`: `route.account_observe` `run_finished`,
+    /// as a head run's admissions are released when the run ends.
+    pub(crate) fn fork_release(&self, module: &str, admission_id: &str, run_id: &str) {
+        let admitted = Admitted {
+            id: admission_id.to_owned(),
+            account: Choice {
+                account_id: String::new(),
+                credential_id: String::new(),
+            },
+            run: run_id.to_owned(),
+            provider: String::new(),
+            model: String::new(),
+            module: module.to_owned(),
+            origin: None,
+        };
+        self.observe(&admitted, "end", "run_finished", json!({"run_id": run_id}));
+    }
+}
+
+/// The `route.account_for` parameters of a fork attempt's account request.
+fn fork_account_params(request: &ForkAccountRequest<'_>) -> Value {
+    json!({
+        "provider": request.provider,
+        "model": request.model,
+        "conversation_key": request.conversation_key,
+        "admission_id": request.admission_id,
+        "hold_wait_max_s": 0,
+        "requested_account": {
+            "account_id": request.requested.account_id,
+            "credential_id": request.requested.credential_id,
+        },
+    })
+}

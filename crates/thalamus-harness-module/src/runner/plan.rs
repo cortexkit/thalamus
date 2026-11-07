@@ -395,6 +395,10 @@ impl PlanSpec {
             // The selected model (`head_selection`): checked on a harness that declares
             // the group, and otherwise left uninterpreted, as the contract asks.
             "model",
+            // Who may prepare forks (llm-runner `fork_answer`): its shape is checked at
+            // dispatch on a harness that declares the group, and otherwise left
+            // uninterpreted, as the contract asks.
+            "fork_callers",
         ];
         if let Some(name) = plan.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
             return Err(invalid(format!("plan.{name}")));

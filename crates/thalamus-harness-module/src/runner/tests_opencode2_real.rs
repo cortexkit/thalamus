@@ -8955,3 +8955,887 @@ async fn real_opencode2_tool_result_image_stored_without_a_media_record_gets_one
     );
     rig.running.shutdown().await;
 }
+
+/// One request the stand-in model received: its path, its body's JSON text exactly as the
+/// stand-in recorded it (its members and every object's keys in the order the request
+/// carried them), and its headers by lowercase name.
+struct RawRequest {
+    path: String,
+    body: String,
+    headers: Value,
+}
+
+/// Every request the stand-in model received.
+fn raw_requests(rig: &Rig) -> Vec<RawRequest> {
+    #[derive(serde::Deserialize)]
+    struct Captured {
+        captures: Vec<Capture>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Capture {
+        path: String,
+        body: Box<serde_json::value::RawValue>,
+        #[serde(default)]
+        headers: Value,
+    }
+    let body = std::process::Command::new("curl")
+        .args(["-s", &format!("http://127.0.0.1:{}/", rig.port)])
+        .output()
+        .unwrap()
+        .stdout;
+    serde_json::from_slice::<Captured>(&body)
+        .unwrap()
+        .captures
+        .into_iter()
+        .map(|capture| RawRequest {
+            path: capture.path,
+            body: capture.body.get().to_owned(),
+            headers: capture.headers,
+        })
+        .collect()
+}
+
+/// A JSON object's members in their own order, each as its JSON text.
+struct Members(Vec<(String, Box<serde_json::value::RawValue>)>);
+
+impl<'de> serde::Deserialize<'de> for Members {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Members;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Members, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        deserializer.deserialize_map(Visit)
+    }
+}
+
+/// Whether request body `fork` is request body `head` with messages appended: every
+/// member other than `messages` byte for byte the same, in the same order, and each of the
+/// head's messages byte for byte the same, apart from at most one that differs only by a
+/// prompt-cache breakpoint (`cache_control`), the one OpenCode moves to the newest
+/// messages. Answers the fork's messages after the head's and the position of the head
+/// message that lost its breakpoint, or why it isn't one.
+fn appended_to(head: &str, fork: &str) -> Result<(Vec<Value>, Option<usize>), String> {
+    let head: Members = serde_json::from_str(head).map_err(|e| e.to_string())?;
+    let fork: Members = serde_json::from_str(fork).map_err(|e| e.to_string())?;
+    let names = |members: &Members| {
+        members
+            .0
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>()
+    };
+    if names(&head) != names(&fork) {
+        return Err(format!(
+            "members differ: {:?} / {:?}",
+            names(&head),
+            names(&fork)
+        ));
+    }
+    for ((name, head), (_, fork)) in head.0.iter().zip(&fork.0) {
+        if name != "messages" {
+            if head.get() != fork.get() {
+                return Err(format!(
+                    "member {name} differs:\n{}\n{}",
+                    head.get(),
+                    fork.get()
+                ));
+            }
+            continue;
+        }
+        let head: Vec<Box<serde_json::value::RawValue>> =
+            serde_json::from_str(head.get()).map_err(|e| e.to_string())?;
+        let fork: Vec<Box<serde_json::value::RawValue>> =
+            serde_json::from_str(fork.get()).map_err(|e| e.to_string())?;
+        if fork.len() <= head.len() {
+            return Err(format!(
+                "{} messages after the head's {}",
+                fork.len(),
+                head.len()
+            ));
+        }
+        let mut moved = Vec::new();
+        for (at, (head, fork)) in head.iter().zip(&fork).enumerate() {
+            if head.get() == fork.get() {
+                continue;
+            }
+            let decoded = |raw: &serde_json::value::RawValue| {
+                without_breakpoints(&serde_json::from_str::<Value>(raw.get()).unwrap())
+            };
+            if decoded(head) != decoded(fork) {
+                return Err(format!(
+                    "message {at} differs:\n{}\n{}",
+                    head.get(),
+                    fork.get()
+                ));
+            }
+            moved.push(at);
+        }
+        if moved.len() > 1 {
+            return Err(format!(
+                "messages {moved:?} of the head's lost a breakpoint"
+            ));
+        }
+        let appended = fork[head.len()..]
+            .iter()
+            .map(|raw| serde_json::from_str(raw.get()).unwrap())
+            .collect();
+        return Ok((appended, moved.first().copied()));
+    }
+    Err("no messages".into())
+}
+
+/// The headers that carry a session's prompt-cache identity: OpenCode 2.2.3 takes them
+/// from the session's affinity, which is the parent's for a child session, so a fork's
+/// requests reach the head's cache shard. Only `x-opencode-session-id` and
+/// `x-opencode-parent-session-id` name the child itself.
+const AFFINITY_HEADERS: &[&str] = &["x-session-affinity", "x-session-id", "x-opencode-session"];
+
+/// What a fork must never change about its head: its transcript and its head read, its
+/// usage included.
+async fn head_state(rig: &Rig, binding: &super::Binding) -> (Value, Value) {
+    (
+        rig.call(
+            binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await,
+        rig.call(binding, "session.head", json!({})).await,
+    )
+}
+
+/// A fork's ask through the dispatch, refusals included.
+async fn fork_ask(
+    rig: &Rig,
+    binding: &super::Binding,
+    fork: &str,
+    ask: &str,
+    question: &str,
+) -> Result<Value, super::Refusal> {
+    let body = json!({"method": "session.fork_ask",
+        "params": {"fork_id": fork, "ask_id": ask, "question": question}})
+    .to_string();
+    rig.runner
+        .dispatch(binding, body.as_bytes())
+        .await
+        .map(|text| serde_json::from_str(&text).unwrap())
+}
+
+/// The fork proof on one provider route (llm-runner `fork_answer`): a head runs two
+/// turns, a fork is prepared and asked twice, and each fork request is the head's last
+/// request byte for byte with the fork's messages after it, apart from at most the one
+/// prompt-cache breakpoint OpenCode moves to the newest message. The second ask carries
+/// the first question and its answer. Nothing of the head changes: its transcript, its
+/// head read (usage included) and its event log. After the head's turn is undone, the
+/// next ask is refused `fork_base_unavailable` and reaches no model. `path` is the route
+/// the stand-in records the provider's requests under. On a route that marks prompt-cache
+/// breakpoints (`breakpoints`), the only byte that differs is the breakpoint OpenCode
+/// moves from the head's last message to the fork's newest one, which the provider's
+/// cache allows; on any other route nothing differs.
+async fn fork_proof(
+    rig: &Rig,
+    binding: &super::Binding,
+    model: Value,
+    path: &str,
+    breakpoints: bool,
+) {
+    let mut head_plan = plan(&["aft", "prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    let status = rig
+        .turn(
+            binding,
+            json!({"prompt": "First head turn.", "send_id": "head-1", "model": model, "plan": head_plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let status = rig
+        .turn(
+            binding,
+            json!({"prompt": "Second head turn.", "send_id": "head-2"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let before = head_state(rig, binding).await;
+    let events = rig.runner.store.last_cursor(&reference).unwrap();
+    let requests = |rig: &Rig| -> Vec<RawRequest> {
+        raw_requests(rig)
+            .into_iter()
+            .filter(|request| request.path.ends_with(path))
+            .collect()
+    };
+    let head_request = requests(rig).pop().expect("the head's request");
+    let head = head_request.body.clone();
+    let head_messages = serde_json::from_str::<Value>(&head).unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .len();
+    // The breakpoint a route marks moves from the head's last message to the fork's
+    // newest; nothing else moves.
+    let moved = breakpoints.then_some(head_messages - 1);
+
+    let fork = rig.call(binding, "session.fork_prepare", json!({})).await["fork_id"]
+        .as_str()
+        .expect("a fork id")
+        .to_owned();
+    let first = fork_ask(rig, binding, &fork, "first", "FORK_FIRST private question")
+        .await
+        .unwrap();
+    assert_eq!(first["finish"], "end_turn", "{first}");
+    assert_eq!(first["answer"], "PROBE_DONE", "{first}");
+    assert_eq!(first["usage"]["steps"], 1, "{first}");
+    let sent = requests(rig);
+    let fork_request = sent.last().unwrap();
+    let (appended, lost) = appended_to(&head, &fork_request.body).unwrap_or_else(|why| {
+        panic!("the fork's request isn't the head's last request with its question after it: {why}")
+    });
+    assert_eq!(lost, moved, "the one breakpoint OpenCode moves");
+    // The fork's request reaches the head's prompt-cache shard: the identity headers are
+    // the head's, and the child names the head as its parent.
+    let carried: Vec<&str> = AFFINITY_HEADERS
+        .iter()
+        .copied()
+        .filter(|name| head_request.headers.get(*name).is_some())
+        .collect();
+    assert!(
+        !carried.is_empty(),
+        "no affinity header: {}",
+        head_request.headers
+    );
+    for name in carried {
+        assert_eq!(
+            fork_request.headers[name], head_request.headers[name],
+            "{name}"
+        );
+    }
+    assert_eq!(
+        fork_request.headers["x-opencode-parent-session-id"],
+        native_of(rig, binding).as_str(),
+        "{}",
+        fork_request.headers
+    );
+    assert!(
+        json!(appended)
+            .to_string()
+            .contains("FORK_FIRST private question"),
+        "{appended:?}"
+    );
+
+    let second = fork_ask(rig, binding, &fork, "second", "FORK_SECOND question")
+        .await
+        .unwrap();
+    assert_eq!(second["finish"], "end_turn", "{second}");
+    let sent = requests(rig);
+    let (appended, lost) = appended_to(&head, &sent.last().unwrap().body).unwrap_or_else(|why| {
+        panic!("the second ask's request isn't based on the head's last request: {why}")
+    });
+    assert_eq!(lost, moved, "the one breakpoint OpenCode moves");
+    let appended = json!(appended).to_string();
+    for text in [
+        "FORK_FIRST private question",
+        "PROBE_DONE",
+        "FORK_SECOND question",
+    ] {
+        assert!(appended.contains(text), "{text} missing from {appended}");
+    }
+    // A stored answer replays without a model call.
+    assert_eq!(
+        fork_ask(rig, binding, &fork, "first", "FORK_FIRST private question")
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(requests(rig).len(), sent.len());
+
+    // The head never saw the fork.
+    assert_eq!(
+        head_state(rig, binding).await,
+        before,
+        "the fork changed the head"
+    );
+    assert_eq!(rig.runner.store.last_cursor(&reference).unwrap(), events);
+
+    // A person undoes the head's second turn: the fork's base is gone.
+    let messages = before.0["messages"].as_array().unwrap().clone();
+    let prompts: Vec<&str> = messages
+        .iter()
+        .filter(|entry| entry["message"]["type"] == "user")
+        .filter_map(|entry| entry["message"]["id"].as_str())
+        .collect();
+    let native = native_of(rig, binding);
+    let version = || {
+        rig.runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .history_version
+    };
+    let undone_from = version();
+    server_api(
+        rig,
+        "POST",
+        &format!("/api/session/{native}/revert/stage"),
+        Some(&json!({"messageID": prompts[1]})),
+    );
+    server_api(
+        rig,
+        "POST",
+        &format!("/api/session/{native}/revert/commit"),
+        None,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while version() == undone_from {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the undo never reached the runner"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let count = requests(rig).len();
+    let refused = fork_ask(
+        rig,
+        binding,
+        &fork,
+        "after-undo",
+        "must not reach the model",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "fork_base_unavailable", "{refused:?}");
+    assert_eq!(
+        requests(rig).len(),
+        count,
+        "a refused base reached the model"
+    );
+    assert_eq!(
+        rig.call(binding, "session.fork_end", json!({"fork_id": fork}))
+            .await,
+        json!({"fork_id": fork, "ended": true})
+    );
+}
+
+/// The fork proof on the stand-in's OpenAI-compatible route, whose requests carry no
+/// prompt-cache breakpoints: each fork request is the head's last request byte for byte,
+/// its `prompt_cache_key` included when OpenCode sends one, with the fork's messages after
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_fork_extends_the_heads_last_request_on_the_openai_route() {
+    let rig = Rig::start("real-opencode2-fork-openai").await;
+    let binding = rig.binding("ses_fork_openai");
+    fork_proof(&rig, &binding, model(), "/chat/completions", false).await;
+    rig.running.shutdown().await;
+}
+
+/// The fork proof on the stand-in's Anthropic Messages route, where OpenCode marks
+/// prompt-cache breakpoints on the newest messages: a fork request differs from the head's
+/// last request only by the breakpoint moved onto its own newest message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_fork_extends_the_heads_last_request_on_the_anthropic_route() {
+    let rig = Rig::start_claude("real-opencode2-fork-anthropic").await;
+    let binding = rig.binding("ses_fork_anthropic");
+    fork_proof(
+        &rig,
+        &binding,
+        json!({"provider": "claude", "model": "claude-opus-5-5"}),
+        "/messages",
+        true,
+    )
+    .await;
+    rig.running.shutdown().await;
+}
+
+/// A fork's model never runs a tool: a reply holding a call answers the text before it,
+/// `tool_call_refused`, and ends the fork, with no call reaching the tool's provider. A
+/// model failure answers `model_error`, and its question never joins the fork's branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_fork_refuses_tool_calls_and_answers_model_failures() {
+    let rig = Rig::start("real-opencode2-fork-tools").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let binding = rig.binding("ses_fork_tools");
+    let mut head_plan = plan(&["aft", "prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Head turn.", "send_id": "head-1", "model": model(), "plan": head_plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // The `bash` calls that reached the tool's provider.
+    let bash_calls = |rig: &Rig| {
+        rig.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body["name"] == "bash")
+            .count()
+    };
+    let calls_before = bash_calls(&rig);
+
+    let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let failed = fork_ask(&rig, &binding, &fork, "fail", "FAIL_TURN in the fork")
+        .await
+        .unwrap();
+    assert_eq!(failed["finish"], "model_error", "{failed}");
+    assert_eq!(failed["answer"], "", "{failed}");
+    let next = fork_ask(&rig, &binding, &fork, "next", "A fresh question.")
+        .await
+        .unwrap();
+    assert_eq!(next["finish"], "end_turn", "{next}");
+    let last = rig.captures().last().unwrap()["body"].to_string();
+    assert!(
+        !last.contains("FAIL_TURN"),
+        "a failed question joined the branch: {last}"
+    );
+
+    let tool = fork_ask(&rig, &binding, &fork, "tool", "EACH_TOOL please")
+        .await
+        .unwrap();
+    assert_eq!(tool["finish"], "tool_call_refused", "{tool}");
+    assert_eq!(tool["answer"], "", "{tool}");
+    assert_eq!(bash_calls(&rig), calls_before, "a fork's tool call ran");
+    let ended = fork_ask(&rig, &binding, &fork, "after", "Anything else?")
+        .await
+        .unwrap_err();
+    assert_eq!(ended.code, "fork_ended", "{ended:?}");
+    // Its stored answer still replays.
+    assert_eq!(
+        fork_ask(&rig, &binding, &fork, "tool", "EACH_TOOL please")
+            .await
+            .unwrap(),
+        tool
+    );
+    rig.running.shutdown().await;
+}
+
+/// A fork of a head past a compaction marker. OpenCode builds the head's requests only
+/// from the marker on, and the plugin rebuilds the rows the view keeps below it in front
+/// of them; a fork rebuilds both from the head's stored rows. Its request is still the
+/// head's last request byte for byte with the question after it, which holds only if the
+/// rebuilt rows keep OpenCode's own key order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-fork-marker", Some(mc.clone())).await;
+    let binding = rig.binding("ses_forkmarker");
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    managed["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    for (index, (prompt, send)) in [
+        ("First turn.", json!({"model": model(), "plan": managed})),
+        ("TOOL_TURN in the second turn.", json!({})),
+        ("Third turn.", json!({})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut send = send;
+        send["prompt"] = json!(prompt);
+        send["send_id"] = json!(format!("fork-marker-{index}"));
+        let status = rig.turn(&binding, send).await;
+        assert_eq!(status["state"], "completed", "{prompt}: {status}");
+    }
+
+    // The compaction provider cuts the first turn and puts a summary at the start.
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let provider_call = |method: &'static str, params: Value| {
+        let runner = rig.runner.clone();
+        let provider = provider.clone();
+        async move {
+            let body = json!({"method": method, "params": params}).to_string();
+            let text = runner
+                .dispatch(&provider, body.as_bytes())
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+    };
+    let page = provider_call(
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await;
+    let through = page["entries"]
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["ordinal"] == 2))
+        .and_then(|entry| entry["mid"].as_str())
+        .unwrap_or_else(|| panic!("no second entry: {page}"))
+        .to_owned();
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec!["SUMMARY_MARKER of the first turn.".into()],
+                    ),
+                },
+            ),
+            Edit::new(1, EditOp::Cut { through }),
+        ],
+    );
+    let accepted = provider_call("session.apply_view", json!({"view": view})).await;
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+
+    // The fourth turn renders from the view, and the marker is written after it.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Fourth turn.", "send_id": "fork-marker-4"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let host = rig.runner.host_for(&session).unwrap().clone();
+    let handle = session.host.clone().unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !host
+        .transcript(&session.key, &handle.id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|row| row["type"] == "compaction" && row["status"] == "completed")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no compaction marker was written"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    // The fifth turn's request is built from the marker on.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Fifth turn.", "send_id": "fork-marker-5"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = || {
+        raw_requests(&rig)
+            .into_iter()
+            .filter(|request| request.path.ends_with("/chat/completions"))
+            .collect::<Vec<_>>()
+    };
+    let head = requests().pop().expect("the head's request").body;
+    assert!(
+        head.contains("SUMMARY_MARKER"),
+        "the head's request isn't the view's: {head}"
+    );
+
+    let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+        .as_str()
+        .expect("a fork id")
+        .to_owned();
+    let answer = fork_ask(&rig, &binding, &fork, "first", "FORK_PAST_MARKER question")
+        .await
+        .unwrap_or_else(|refusal| panic!("the fork past a marker was refused: {refusal:?}"));
+    assert_eq!(answer["finish"], "end_turn", "{answer}");
+    let (appended, lost) = appended_to(&head, &requests().pop().unwrap().body).unwrap_or_else(
+        |why| panic!("the fork's request isn't the head's last request with its question after it: {why}"),
+    );
+    assert_eq!(lost, None, "this route marks no breakpoints");
+    assert!(
+        json!(appended)
+            .to_string()
+            .contains("FORK_PAST_MARKER question"),
+        "{appended:?}"
+    );
+    rig.running.shutdown().await;
+}
+
+/// A fork's child session is billed like any session on the shared server. It is declared
+/// to Astrocyte, as its own item of the shared store's entry under the fork's id and the
+/// head's owner, before its first model request. Once the fork has ended its item is
+/// done, and the child stays on the server, an hour later on the forks' clock too, until
+/// Astrocyte's read watermark is at least that time plus the grace period; then it is
+/// deleted, its item leaves the file, and the fork's records go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_fork_children_are_billed_before_they_go() {
+    let rig = Rig::start("real-opencode2-fork-billing").await;
+    let astrocyte = Arc::new(Astrocyte {
+        response: std::sync::Mutex::new(Ok(json!({"watermark_ms": null}))),
+    });
+    rig.runner
+        .enable_billing(&rig.root, Some(astrocyte.clone()))
+        .unwrap();
+    let binding = rig.binding("ses_fork_billing");
+    let mut head_plan = plan(&["aft", "prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Head turn.", "send_id": "head-1", "model": model(), "plan": head_plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+        .as_str()
+        .expect("a fork id")
+        .to_owned();
+    let child = format!("ses_fork{}", fork.trim_start_matches("fork_"));
+    // The fork's item in the billing roots file, if it is listed.
+    let item = || -> Option<Value> {
+        let roots: Value = serde_json::from_slice(
+            &std::fs::read(rig.root.join("opencode-sessions/roots.json")).unwrap(),
+        )
+        .unwrap();
+        roots["roots"]
+            .as_array()?
+            .iter()
+            .filter_map(|entry| entry["sessions"].as_array())
+            .flatten()
+            .find(|item| item["session_ref"] == fork.as_str())
+            .cloned()
+    };
+    let child_requests = || {
+        raw_requests(&rig)
+            .iter()
+            .filter(|request| request.headers["x-opencode-session-id"] == child.as_str())
+            .count()
+    };
+    assert_eq!(child_requests(), 0, "prepare made a model request");
+    assert_eq!(
+        item(),
+        Some(json!({"session": child, "session_ref": fork,
+            "owner_principal": "prefrontal-core", "state": "active", "done_at_ms": null})),
+        "the fork's child isn't declared before its first model request"
+    );
+    let answer = fork_ask(&rig, &binding, &fork, "first", "A billed question.")
+        .await
+        .unwrap();
+    assert_eq!(answer["finish"], "end_turn", "{answer}");
+    assert_eq!(child_requests(), 1);
+    assert_eq!(
+        rig.call(&binding, "session.fork_end", json!({"fork_id": fork}))
+            .await,
+        json!({"fork_id": fork, "ended": true})
+    );
+
+    let held = |rig: &Rig| {
+        server_api(rig, "GET", &format!("/api/session/{child}"), None)["data"]["id"]
+            == child.as_str()
+    };
+    rig.runner.sweep().await;
+    let done = item().expect("the ended fork's child is still declared");
+    assert_eq!(done["state"], "done", "{done}");
+    let done_at = done["done_at_ms"].as_u64().expect("done_at_ms");
+    assert!(held(&rig), "deleted before Astrocyte read it");
+
+    // An hour on, when the fork's own records may go, its child still waits for Astrocyte.
+    let forks = rig
+        .runner
+        .hosts
+        .get(crate::opencode2::HARNESS)
+        .and_then(|host| host.opencode2())
+        .unwrap()
+        .forks()
+        .clone();
+    forks.set_test_now_ms(forks.now_ms() + 3_600_000 + 1);
+    rig.runner.sweep().await;
+    assert!(
+        held(&rig),
+        "deleted on the fork's own timer, before Astrocyte read it"
+    );
+    assert!(item().is_some(), "an undeleted child left the roots file");
+
+    // A watermark short of the grace period still keeps it.
+    *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms": done_at + 59_999}));
+    rig.runner.billing_watermark_forget().await;
+    rig.runner.sweep().await;
+    assert!(held(&rig), "deleted inside the grace period");
+
+    *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms": done_at + 60_000}));
+    rig.runner.billing_watermark_forget().await;
+    rig.runner.sweep().await;
+    assert!(!held(&rig), "the fork's child outlived Astrocyte's read");
+    assert_eq!(item(), None, "a deleted child is still declared");
+    let gone = fork_ask(&rig, &binding, &fork, "first", "A billed question.")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        gone.code, "unknown_fork",
+        "the fork's records outlived its child"
+    );
+    rig.running.shutdown().await;
+}
+
+/// A finished fork's child that someone deleted behind the runner's back is gone, which
+/// is all deleting it was for: its item leaves the billing roots file and the fork's
+/// records go, with no attempt repeated. A child whose delete keeps failing is tried
+/// again only after a growing wait, never on every pass of the watcher.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_gone_or_undeletable_fork_child_is_settled() {
+    let rig = Rig::start("real-opencode2-fork-delete").await;
+    let astrocyte = Arc::new(Astrocyte {
+        response: std::sync::Mutex::new(Ok(json!({"watermark_ms": u64::MAX / 2}))),
+    });
+    rig.runner
+        .enable_billing(&rig.root, Some(astrocyte.clone()))
+        .unwrap();
+    let binding = rig.binding("ses_fork_delete");
+    let mut head_plan = plan(&["aft", "prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Head turn.", "send_id": "head-1", "model": model(), "plan": head_plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // Only this test's own sweeps run the fork retention pass, so it counts attempts.
+    rig._watcher.abort();
+    let forks = rig
+        .runner
+        .hosts
+        .get(crate::opencode2::HARNESS)
+        .and_then(|host| host.opencode2())
+        .unwrap()
+        .forks()
+        .clone();
+    let start = forks.now_ms();
+    forks.set_test_now_ms(start);
+    let declared = |fork: &str| -> bool {
+        let roots: Value = serde_json::from_slice(
+            &std::fs::read(rig.root.join("opencode-sessions/roots.json")).unwrap(),
+        )
+        .unwrap();
+        roots["roots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["sessions"].as_array())
+            .flatten()
+            .any(|item| item["session_ref"] == fork)
+    };
+    let held = |child: &str| {
+        server_api(&rig, "GET", &format!("/api/session/{child}"), None)["data"]["id"] == child
+    };
+    let ended_fork = || async {
+        let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+            .as_str()
+            .expect("a fork id")
+            .to_owned();
+        assert_eq!(
+            rig.call(&binding, "session.fork_end", json!({"fork_id": fork}))
+                .await["ended"],
+            true
+        );
+        let child = format!("ses_fork{}", fork.trim_start_matches("fork_"));
+        (fork, child)
+    };
+
+    // Deleted behind the runner's back: the next pass settles it, once.
+    let (gone, gone_child) = ended_fork().await;
+    assert!(held(&gone_child));
+    server_api(&rig, "DELETE", &format!("/api/session/{gone_child}"), None);
+    assert!(!held(&gone_child));
+    rig.runner.sweep().await;
+    assert!(!declared(&gone), "a gone child is still declared");
+    let attempts = forks.test_delete_attempts();
+    rig.runner.sweep().await;
+    assert_eq!(
+        forks.test_delete_attempts(),
+        attempts,
+        "a settled child was tried again"
+    );
+    // An hour after the fork finished, its records go.
+    forks.set_test_now_ms(start + 3_600_001);
+    rig.runner.sweep().await;
+    let replay = fork_ask(&rig, &binding, &gone, "after", "Anything?")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        replay.code, "unknown_fork",
+        "the gone child's fork records stayed"
+    );
+
+    // A delete that keeps failing waits 2 s, then 4 s, between attempts.
+    forks.set_test_delete_failure(Some("injected"));
+    let (failing, failing_child) = ended_fork().await;
+    let now = start + 3_600_010;
+    forks.set_test_now_ms(now);
+    rig.runner.sweep().await;
+    let first = forks.test_delete_attempts();
+    assert_eq!(first, attempts + 1, "the finished child wasn't tried");
+    for (at, expected, why) in [
+        (now, first, "tried again on the next pass"),
+        (
+            now + 1_999,
+            first,
+            "tried again before its first wait was over",
+        ),
+        (
+            now + 2_000,
+            first + 1,
+            "not tried once its first wait was over",
+        ),
+        (
+            now + 5_999,
+            first + 1,
+            "tried again before its doubled wait was over",
+        ),
+        (
+            now + 6_000,
+            first + 2,
+            "not tried once its doubled wait was over",
+        ),
+    ] {
+        forks.set_test_now_ms(at);
+        rig.runner.sweep().await;
+        rig.runner.sweep().await;
+        assert_eq!(forks.test_delete_attempts(), expected, "{why}");
+    }
+    assert!(
+        held(&failing_child) && declared(&failing),
+        "a failed delete lost the child"
+    );
+
+    // Once deleting works again, the next attempt after the wait deletes it.
+    forks.set_test_delete_failure(None);
+    forks.set_test_now_ms(now + 6_000 + 8_000);
+    rig.runner.sweep().await;
+    assert!(!held(&failing_child), "the child outlived a working delete");
+    assert!(!declared(&failing), "a deleted child is still declared");
+    rig.running.shutdown().await;
+}

@@ -149,6 +149,11 @@ pub enum ExportError {
 pub struct ModelsUnknown;
 #[async_trait]
 pub trait Host: Send + Sync {
+    /// The shared OpenCode 2 server's host, which serves fork answers for its sessions
+    /// (`runner::fork`); `None` from every other host.
+    fn opencode2(&self) -> Option<&crate::opencode2::Opencode2Host> {
+        None
+    }
     /// How this host takes a steer for its running turn.
     fn steer_handoff(&self) -> SteerHandoff {
         SteerHandoff::Staged

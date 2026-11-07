@@ -1,0 +1,785 @@
+//! The fork operations themselves, and what the plugin's calls for a fork's child session
+//! are answered with.
+use super::*;
+
+impl Runner {
+    /// `session.fork_prepare {}`: fix the base at the head's newest served request, create
+    /// the fork's child session and answer its id.
+    pub(super) async fn fork_prepare(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let _: fork_answer::ForkPrepareRequest = strict(params, &[])?;
+        let not_admitted = || Refusal::not_owner(None);
+        let principal = principal(binding).ok_or_else(not_admitted)?;
+        let session_ref = binding.session_ref()?;
+        // Admission reads the newest accepted plan's `fork_callers`; the session's owner is
+        // admitted only when listed.
+        let callers = self
+            .store
+            .read(&session_ref, |tx| tx.fork_callers())?
+            .unwrap_or_default();
+        if !callers.contains(&principal) {
+            tracing::info!(target: "runner", session = %session_ref, caller = %principal,
+                "fork prepare refused: the caller isn't among the plan's fork callers");
+            return Err(not_admitted());
+        }
+        let host = self.fork_host().ok_or_else(unsupported)?;
+        let forks = host.forks();
+        let session = self
+            .session(&session_ref)?
+            .ok_or_else(|| base_unavailable("the session has no served request"))?;
+        let head = session
+            .host
+            .as_ref()
+            .map(|handle| handle.id.0.clone())
+            .ok_or_else(|| base_unavailable("the session has no served request"))?;
+        let base = forks
+            .served_request(&head)
+            .ok_or_else(|| base_unavailable("the session has no served request"))?;
+        let provider = base.model["providerID"].as_str().unwrap_or_default();
+        let model = base.model["id"].as_str().unwrap_or_default();
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        // The head's account is the one routing admitted last for the head. Admitted for
+        // another route than the base's, it isn't the account the base was served on.
+        let account = match relay.and_then(|relay| relay.latest_admission(&session_ref)) {
+            Some((choice, admitted_provider, admitted_model))
+                if admitted_provider == provider && admitted_model == model =>
+            {
+                Some(FrozenAccount {
+                    account_id: choice.account_id,
+                    credential_id: choice.credential_id,
+                    provider: provider.to_owned(),
+                    model: model.to_owned(),
+                    head_key: session_ref.clone(),
+                })
+            }
+            Some(_) => {
+                return Err(base_unavailable(
+                    "the head's account for its served request's route isn't known",
+                ))
+            }
+            None => None,
+        };
+        // The child session is declared to Astrocyte under the head's owner.
+        let owner_principal =
+            crate::runner::billing::owner_principal(&session).map_err(|_| unsupported())?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let fork_id = format!("fork_{id}");
+        let child = format!("ses_fork{id}");
+        let now = forks.now_ms();
+        let record = ForkRecord {
+            fork_id: fork_id.clone(),
+            session_ref: session_ref.clone(),
+            principal,
+            head,
+            child: child.clone(),
+            base: (*base).clone(),
+            account,
+            prepared_at_ms: now,
+            active_at_ms: now,
+            ended_at_ms: None,
+            revoked: false,
+            branch: Vec::new(),
+            owner_principal,
+            finished_at_ms: None,
+            child_deleted: false,
+        };
+        // Astrocyte reads the shared server's store only for the sessions the billing
+        // roots file declares, so the child is declared, through its fork's record, before
+        // it exists: every model call it makes is billed. A child that couldn't be created
+        // has its record and declaration dropped again; no question was ever posted to it,
+        // so it holds no spend.
+        let forget = || {
+            let _ = self
+                .store
+                .write(&session_ref, |tx| tx.remove_fork(&fork_id));
+            let _ = self.publish_billing(None);
+        };
+        self.store
+            .write(&session_ref, |tx| tx.put_fork(&fork_id, &child, &record))?;
+        if let Err(error) = self.publish_billing(None) {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "a fork's session couldn't be declared for billing; no fork is prepared");
+            forget();
+            return Err(Refusal::transient(
+                "the fork's session couldn't be declared for billing",
+            ));
+        }
+        if let Err(error) = host
+            .create_fork_child(&session.key, &record.head, &child, base.model.clone())
+            .await
+        {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "a fork's session couldn't be created on the OpenCode 2 server");
+            forget();
+            return Err(Refusal::transient("the fork's session couldn't be created"));
+        }
+        tracing::info!(target: "runner", session = %session_ref, fork = %fork_id, %child,
+            "a fork was prepared");
+        Ok(serde_json::to_value(ForkPrepareReply::new(fork_id)).expect("a reply is JSON"))
+    }
+
+    /// The fork `fork_id` on the route's session, when `binding`'s caller prepared it and
+    /// it isn't revoked. Any other fork is unknown to this caller.
+    fn fork_of_caller(&self, binding: &Binding, fork_id: &str) -> Result<ForkRecord, Refusal> {
+        let principal = principal(binding).ok_or_else(unknown_fork)?;
+        let session_ref = binding.session_ref()?;
+        self.store
+            .read(&session_ref, |tx| tx.fork::<ForkRecord>(fork_id))?
+            .filter(|fork| {
+                fork.session_ref == session_ref && fork.principal == principal && !fork.revoked
+            })
+            .ok_or_else(unknown_fork)
+    }
+
+    /// `session.fork_ask {fork_id, ask_id, question}`, decided in the contract's order: the
+    /// caller and revocation, a stored answer, a question in flight, expiry and end, then
+    /// a new attempt, whose base and account are checked when its model request is asked
+    /// for.
+    pub(super) async fn fork_ask(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let request: ForkAskRequest = strict(params, &["fork_id", "ask_id", "question"])?;
+        request.check().map_err(Refusal::invalid)?;
+        let host = self.fork_host().ok_or_else(unknown_fork)?;
+        let forks = host.forks();
+        let fork = self.fork_of_caller(binding, &request.fork_id)?;
+        self.fork_recover(host, &fork).await?;
+        let stored: Option<AskRecord> = self.store.read(&fork.session_ref, |tx| {
+            tx.fork_ask(&fork.fork_id, &request.ask_id)
+        })?;
+        if let Some(answer) = stored.as_ref().and_then(|ask| ask.answer.as_ref()) {
+            if stored
+                .as_ref()
+                .is_some_and(|ask| ask.question != request.question)
+            {
+                return Err(Refusal::new(
+                    errors::ASK_ID_REUSE,
+                    "this ask id was used for another question",
+                    None,
+                ));
+            }
+            return Ok(serde_json::to_value(answer).expect("an answer is JSON"));
+        }
+        let Some(mut claim) = forks.claim(&fork.fork_id) else {
+            return Err(Refusal::new(
+                errors::FORK_BUSY,
+                "another question is in flight on this fork",
+                None,
+            ));
+        };
+        // Read again under the claim: an ask that finished meanwhile moved the fork's
+        // idle clock and branch, or ended it.
+        let fork = self.fork_of_caller(binding, &request.fork_id)?;
+        let now = forks.now_ms();
+        if now >= fork.expires_at() {
+            return Err(unknown_fork());
+        }
+        if fork.ended_at_ms.is_some() {
+            return Err(Refusal::new(errors::FORK_ENDED, "the fork has ended", None));
+        }
+        let attempt = stored.as_ref().map_or(0, |ask| ask.attempts) + 1;
+        let run_id = format!("fork_run_{}", uuid::Uuid::new_v4().simple());
+        let question_mid = crate::opencode2::message_id();
+        let in_flight = AskRecord {
+            question: request.question.clone(),
+            attempts: attempt,
+            answer: None,
+            run_id: None,
+            flight: Some(FlightRecord {
+                attempt,
+                run_id: run_id.clone(),
+                question_mid: question_mid.clone(),
+                admission: None,
+            }),
+        };
+        self.store.write(&fork.session_ref, |tx| {
+            tx.put_fork_ask(&fork.fork_id, &request.ask_id, &in_flight)
+        })?;
+        let step = json!({
+            "head": fork.head,
+            "digest": fork.base.digest,
+            "parts": fork.base.parts,
+            "newest": fork.base.newest,
+            "marker": fork.base.marker,
+            "surface": fork.base.surface,
+            "branch": fork.branch,
+            "question": question_mid,
+        });
+        let tools = json!({
+            "managed": true,
+            "system_text": fork.base.surface["system_text"],
+            "tools": fork.base.surface["tools"],
+        });
+        let flight = Arc::new(Flight::new(
+            fork.fork_id.clone(),
+            request.ask_id.clone(),
+            attempt,
+            run_id.clone(),
+            fork.session_ref.clone(),
+            fork.child.clone(),
+            step,
+            fork.account.clone(),
+            tools,
+        ));
+        claim.fly(flight.clone());
+        let outcome = self
+            .fork_turn(host, &fork, &flight, &question_mid, &request.question)
+            .await;
+        if let Some(admitted) = flight.take_admission() {
+            self.fork_release(&admitted.module, &admitted.admission_id, &run_id);
+        }
+        let now = forks.now_ms();
+        let decided = match outcome {
+            // A refusal is never stored; only the attempt it took is counted.
+            Err(refusal) => {
+                let refused = AskRecord {
+                    flight: None,
+                    ..in_flight
+                };
+                self.store.write(&fork.session_ref, |tx| {
+                    tx.put_fork_ask(&fork.fork_id, &request.ask_id, &refused)
+                })?;
+                tracing::info!(target: "runner", fork = %fork.fork_id, ask = %request.ask_id,
+                    attempt, code = %refusal.code, "a fork's question was refused");
+                return Err(refusal);
+            }
+            Ok(decided) => decided,
+        };
+        let answered = AskRecord {
+            question: request.question.clone(),
+            attempts: attempt,
+            answer: Some(decided.reply.clone()),
+            run_id: Some(run_id.clone()),
+            flight: None,
+        };
+        let revoked = self.store.write(&fork.session_ref, |tx| {
+            tx.put_fork_ask(&fork.fork_id, &request.ask_id, &answered)?;
+            let Some(mut current) = tx.fork::<ForkRecord>(&fork.fork_id)? else {
+                return Ok(true);
+            };
+            current.branch.extend(decided.kept.iter().cloned());
+            current.active_at_ms = now;
+            if decided.ends && current.ended_at_ms.is_none() {
+                current.ended_at_ms = Some(now);
+            }
+            tx.put_fork(&current.fork_id, &current.child, &current)?;
+            Ok(current.revoked)
+        })?;
+        drop(claim);
+        tracing::info!(target: "runner", fork = %fork.fork_id, ask = %request.ask_id, attempt,
+            run = %run_id, finish = %decided.reply.finish.as_str(),
+            input_tokens = ?decided.reply.usage.input_tokens,
+            cached_input_tokens = ?decided.reply.usage.cached_input_tokens,
+            "a fork's question was answered");
+        // A principal dropped while its question was in flight: the answer is stored, but
+        // this call is told the fork is gone.
+        if revoked {
+            return Err(unknown_fork());
+        }
+        Ok(serde_json::to_value(&decided.reply).expect("an answer is JSON"))
+    }
+
+    /// Post the question in the fork's session and wait for its turn to end, answering
+    /// what it came to, or the refusal of its model request.
+    async fn fork_turn(
+        &self,
+        host: &crate::opencode2::Opencode2Host,
+        fork: &ForkRecord,
+        flight: &Flight,
+        question_mid: &str,
+        question: &str,
+    ) -> Result<Decided, Refusal> {
+        let client = host
+            .fork_client()
+            .await
+            .map_err(|_| Refusal::transient("the OpenCode 2 server is unavailable"))?;
+        let body = json!({
+            "id": question_mid,
+            "text": question,
+            // The plugin passes a prompt marked as the runner's own straight on, without
+            // the session's pre-user hooks: a fork's question is not the person's typing.
+            "metadata": {crate::runner::store::entry_codec::opencode2::DELIVERY_KEY: {"fork_id": fork.fork_id}},
+            "delivery": "queue",
+        });
+        if let Err(error) = client.prompt(&fork.child, body).await {
+            tracing::warn!(target: "runner", fork = %fork.fork_id, %error,
+                "a fork's question had no answer from the OpenCode 2 server");
+        }
+        let started = tokio::time::Instant::now();
+        let mut seen_active = false;
+        loop {
+            tokio::time::sleep(ASK_POLL).await;
+            let elapsed = started.elapsed();
+            if elapsed > ASK_LIMIT {
+                tracing::warn!(target: "runner", fork = %fork.fork_id,
+                    "a fork's question took too long; its turn is stopped");
+                let _ = client.interrupt(&fork.child).await;
+                let rows = fork_rows_after(&client, &fork.child, question_mid)
+                    .await
+                    .unwrap_or_default();
+                let mut decided = decide(question_mid, &[]);
+                decided.reply.usage = decide(question_mid, &rows).reply.usage;
+                return Ok(decided);
+            }
+            match client.active(&fork.child).await {
+                Ok(true) => {
+                    seen_active = true;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(_) => continue,
+            }
+            let refused = flight.refusal();
+            if let Some(refusal) = &refused {
+                if REFUSALS.contains(&refusal.code.as_str()) {
+                    return Err(refusal.clone());
+                }
+                tracing::warn!(target: "runner", fork = %fork.fork_id, code = %refusal.code,
+                    "the plugin couldn't make a fork's model request; the question fails");
+            }
+            let Ok(rows) = fork_rows_after(&client, &fork.child, question_mid).await else {
+                continue;
+            };
+            let settled = rows
+                .iter()
+                .rfind(|row| row["type"] == "assistant")
+                .is_some_and(|row| {
+                    row["time"]["completed"].is_number()
+                        || row.get("error").is_some_and(|e| !e.is_null())
+                });
+            if settled || seen_active || refused.is_some() || elapsed > START_LIMIT {
+                return Ok(decide(question_mid, &rows));
+            }
+        }
+    }
+
+    /// `session.fork_end {fork_id}`: end the fork. A question in flight finishes and its
+    /// answer is stored.
+    pub(super) async fn fork_end(
+        &self,
+        binding: &Binding,
+        params: &Value,
+    ) -> Result<Value, Refusal> {
+        let request: fork_answer::ForkEndRequest = strict(params, &["fork_id"])?;
+        let host = self.fork_host().ok_or_else(unknown_fork)?;
+        let fork = self.fork_of_caller(binding, &request.fork_id)?;
+        self.fork_recover(host, &fork).await?;
+        let now = host.forks().now_ms();
+        self.store.write(&fork.session_ref, |tx| {
+            if let Some(mut current) = tx.fork::<ForkRecord>(&fork.fork_id)? {
+                if current.ended_at_ms.is_none() {
+                    current.ended_at_ms = Some(now);
+                    tx.put_fork(&current.fork_id, &current.child, &current)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(serde_json::to_value(ForkEndReply::new(request.fork_id)).expect("a reply is JSON"))
+    }
+
+    /// Store an ask of `fork` that was in flight when the module stopped: no question is
+    /// in flight on the fork in this process, so such an attempt can never finish. It is
+    /// answered `model_error` with the usage its turn's stored steps report, its
+    /// admission is released, and the fork is free again.
+    async fn fork_recover(
+        &self,
+        host: &crate::opencode2::Opencode2Host,
+        fork: &ForkRecord,
+    ) -> Result<(), Refusal> {
+        if host.forks().busy(&fork.fork_id) {
+            return Ok(());
+        }
+        let asks: Vec<(String, AskRecord)> = self
+            .store
+            .read(&fork.session_ref, |tx| tx.fork_asks(&fork.fork_id))?;
+        for (ask_id, ask) in asks {
+            let Some(flight) = ask.flight.clone() else {
+                continue;
+            };
+            let client = host.fork_client().await.ok();
+            let rows = match &client {
+                Some(client) => {
+                    // A turn the server still runs is stopped: its answer could never be
+                    // stored.
+                    let _ = client.interrupt(&fork.child).await;
+                    fork_rows_after(client, &fork.child, &flight.question_mid)
+                        .await
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
+            let mut reply = decide(&flight.question_mid, &[]).reply;
+            reply.usage = decide(&flight.question_mid, &rows).reply.usage;
+            if let Some((admission, module)) = &flight.admission {
+                self.fork_release(module, admission, &flight.run_id);
+            }
+            let recovered = AskRecord {
+                question: ask.question.clone(),
+                attempts: ask.attempts,
+                answer: Some(reply),
+                run_id: Some(flight.run_id.clone()),
+                flight: None,
+            };
+            let now = host.forks().now_ms();
+            self.store.write(&fork.session_ref, |tx| {
+                tx.put_fork_ask(&fork.fork_id, &ask_id, &recovered)?;
+                if let Some(mut current) = tx.fork::<ForkRecord>(&fork.fork_id)? {
+                    current.active_at_ms = current.active_at_ms.max(now);
+                    tx.put_fork(&current.fork_id, &current.child, &current)?;
+                }
+                Ok(())
+            })?;
+            tracing::info!(target: "runner", fork = %fork.fork_id, ask = %ask_id,
+                "a fork's question in flight at restart was stored as model_error");
+        }
+        Ok(())
+    }
+
+    /// The watcher's pass over every fork (`Runner::sweep`). A fork that takes no more
+    /// questions (ended, expired or revoked) and has none in flight is marked finished,
+    /// which declares its child session done to Astrocyte. The child is deleted only once
+    /// Astrocyte's read watermark covers that ([`Runner::billing_permits_fork_delete`]),
+    /// never on a timer of its own: its rows hold the fork's model calls, which are
+    /// billed. The fork's records go once the child is gone and its answers have been
+    /// kept an hour.
+    pub(crate) async fn fork_retention(&self) {
+        let Some(host) = self.fork_host() else {
+            return;
+        };
+        let forks = host.forks();
+        let Ok(records) = self.store.read("", |tx| tx.all_forks::<ForkRecord>()) else {
+            return;
+        };
+        for mut fork in records {
+            if forks.busy(&fork.fork_id) {
+                continue;
+            }
+            if fork.finished_at_ms.is_none() {
+                let now = forks.now_ms();
+                if !fork.revoked && fork.finished_at(now).is_none() {
+                    continue;
+                }
+                // A question in flight at a restart is settled first, its turn stopped,
+                // and it may move the fork's idle clock on.
+                if self.fork_recover(host, &fork).await.is_err() {
+                    continue;
+                }
+                let Ok(Some(current)) = self
+                    .store
+                    .read(&fork.session_ref, |tx| tx.fork::<ForkRecord>(&fork.fork_id))
+                else {
+                    continue;
+                };
+                fork = current;
+                if !fork.revoked && fork.finished_at(now).is_none() {
+                    continue;
+                }
+                fork.finished_at_ms = Some(now);
+                if self
+                    .store
+                    .write(&fork.session_ref, |tx| {
+                        tx.put_fork(&fork.fork_id, &fork.child, &fork)
+                    })
+                    .is_err()
+                {
+                    continue;
+                }
+            }
+            if !fork.child_deleted {
+                // After a failed delete the child waits out its backoff.
+                let now = forks.now_ms();
+                if !forks.delete_due(&fork.fork_id, now) {
+                    continue;
+                }
+                if !matches!(
+                    self.billing_permits_fork_delete(&fork.fork_id).await,
+                    Ok(true)
+                ) {
+                    continue;
+                }
+                // A server that isn't running isn't started for this; the child waits.
+                let Some(client) = host.running_client().await else {
+                    continue;
+                };
+                match delete_child(forks, &client, &fork.child).await {
+                    Ok(()) => {
+                        if let Some(failures) = forks.delete_done(&fork.fork_id) {
+                            tracing::info!(target: "runner", fork = %fork.fork_id, failures,
+                                "a finished fork's session was deleted after failed attempts");
+                        }
+                    }
+                    Err(reason) => {
+                        // Logged once per reason: the pass runs every second, the backoff
+                        // decides when the next attempt is.
+                        if forks.delete_failed(&fork.fork_id, now, &reason) {
+                            tracing::warn!(target: "runner", fork = %fork.fork_id,
+                                child = %fork.child, %reason,
+                                "a finished fork's session couldn't be deleted; it is tried \
+                                 again, waiting twice as long each time, up to five minutes");
+                        }
+                        continue;
+                    }
+                }
+                fork.child_deleted = true;
+                if self
+                    .store
+                    .write(&fork.session_ref, |tx| {
+                        tx.put_fork(&fork.fork_id, &fork.child, &fork)
+                    })
+                    .is_err()
+                {
+                    continue;
+                }
+                let _ = self.publish_billing(None);
+                tracing::info!(target: "runner", fork = %fork.fork_id, child = %fork.child,
+                    "a finished fork's session was deleted after Astrocyte read it");
+            }
+            let finished = fork.finished_at_ms.unwrap_or_default();
+            if forks.now_ms().saturating_sub(finished) >= ANSWERS_KEPT_MS {
+                let _ = self
+                    .store
+                    .write(&fork.session_ref, |tx| tx.remove_fork(&fork.fork_id));
+            }
+        }
+    }
+
+    /// Release a fork attempt's routing admission.
+    fn fork_release(&self, module: &str, admission_id: &str, run_id: &str) {
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(relay) = relay {
+            relay.fork_release(module, admission_id, run_id);
+        }
+    }
+
+    /// Answer the plugin's model-request step for a fork's child session: the fork's own
+    /// routing admission for the head's account first, then what the plugin rebuilds the
+    /// head's request from. A second request in one ask is refused: it is OpenCode
+    /// carrying on after a tool call, which a fork never runs.
+    pub(crate) async fn fork_step(&self, flight: &Flight) -> Value {
+        if flight.step() > 1 {
+            return json!({"managed": true, "refused": STEP_LIMIT});
+        }
+        if let Err(refusal) = self.fork_admit(flight).await {
+            let code = refusal.code.clone();
+            flight.refuse(refusal);
+            return json!({"managed": true, "refused": code});
+        }
+        let mut answer = flight.tools.clone();
+        answer["fork"] = flight.step.clone();
+        answer
+    }
+
+    /// The fork attempt's own routing admission (llm-runner `fork_answer.routing_admission`
+    /// and `fork_answer.account_pin`): routing must answer the head's frozen account,
+    /// credential and standard tier, or the attempt is refused before any model call. A
+    /// head whose account routing didn't choose has nothing to pin.
+    async fn fork_admit(&self, flight: &Flight) -> Result<(), Refusal> {
+        let Some(account) = &flight.account else {
+            return Ok(());
+        };
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(relay) = relay else {
+            return Ok(());
+        };
+        let conversation_key = keys::conversation_key(&flight.fork_id, &account.head_key);
+        let admission_id = keys::admission_id(&flight.fork_id, &flight.ask_id, flight.attempt);
+        let requested = crate::routing::Choice {
+            account_id: account.account_id.clone(),
+            credential_id: account.credential_id.clone(),
+        };
+        let answer = relay
+            .fork_account_for(crate::routing::ForkAccountRequest {
+                provider: &account.provider,
+                model: &account.model,
+                conversation_key: &conversation_key,
+                admission_id: &admission_id,
+                requested: &requested,
+            })
+            .await;
+        match answer {
+            crate::routing::ForkAdmission::Admitted(admitted) => {
+                // OpenCode 2 heads take only the standard tier, which routing names by
+                // leaving its choice out.
+                let mismatch = if admitted.account.account_id != account.account_id {
+                    Some("account")
+                } else if admitted.account.credential_id != account.credential_id {
+                    Some("credential")
+                } else if admitted
+                    .service_tier
+                    .as_deref()
+                    .is_some_and(|tier| tier != "standard")
+                {
+                    Some("service_tier")
+                } else {
+                    None
+                };
+                if let Some(mismatch) = mismatch {
+                    relay.fork_release(&admitted.module, &admitted.admission_id, &flight.run_id);
+                    return Err(held(None, Some(mismatch)));
+                }
+                // Kept with the ask, so a restart releases it.
+                let noted = (admitted.admission_id.clone(), admitted.module.clone());
+                let written = self.store.write(&flight.session_ref, |tx| {
+                    if let Some(mut ask) =
+                        tx.fork_ask::<AskRecord>(&flight.fork_id, &flight.ask_id)?
+                    {
+                        if let Some(record) = ask.flight.as_mut() {
+                            record.admission = Some(noted.clone());
+                        }
+                        tx.put_fork_ask(&flight.fork_id, &flight.ask_id, &ask)?;
+                    }
+                    Ok(())
+                });
+                if written.is_err() {
+                    relay.fork_release(&admitted.module, &admitted.admission_id, &flight.run_id);
+                    return Err(held(None, None));
+                }
+                flight.admit(admitted);
+                Ok(())
+            }
+            crate::routing::ForkAdmission::Refused(code) if HELD_CODES.contains(&code.as_str()) => {
+                Err(held(Some(&code), None))
+            }
+            crate::routing::ForkAdmission::Refused(code) => Err(blocked(&code)),
+            crate::routing::ForkAdmission::Unavailable(_) => Err(held(None, None)),
+            crate::routing::ForkAdmission::NoRouter => Ok(()),
+        }
+    }
+
+    /// Refuse a plan whose `fork_callers` isn't a list of distinct non-empty principals,
+    /// before anything is written (llm-runner `fork_answer.callers_validation`). A runner
+    /// whose harness doesn't declare the group leaves the member as it is.
+    pub(in crate::runner) fn fork_check_plan(
+        &self,
+        binding: &Binding,
+        plan: &Value,
+    ) -> Result<(), Refusal> {
+        let Some(plan) = plan.as_object() else {
+            return Ok(());
+        };
+        fork_answer::check_plan(plan, groups_for_harness(self.mode, binding.harness()))
+            .map_err(Refusal::invalid)
+    }
+
+    /// A send, host start or adoption carrying `plan` was accepted: the plan a session was
+    /// admitted with names its first fork callers. A later one changes them only through
+    /// a refresh, so callers already recorded stay.
+    pub(in crate::runner) fn fork_admitted(&self, binding: &Binding, plan: &Value) {
+        if !declares_group(binding.harness(), groups::FORK_ANSWER) {
+            return;
+        }
+        let Some(callers) = plan
+            .as_object()
+            .and_then(|plan| fork_answer::plan_callers(plan).ok())
+        else {
+            return;
+        };
+        let Ok(session_ref) = binding.session_ref() else {
+            return;
+        };
+        let written = self.store.write(&session_ref, |tx| {
+            if tx.fork_callers()?.is_none() {
+                tx.put_fork_callers(&callers)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = written {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "a plan's fork callers couldn't be recorded");
+        }
+    }
+
+    /// An accepted refresh's `plan` names the fork callers from now on. A principal it
+    /// drops loses every fork it prepared on the session, permanently: adding it back
+    /// later revives none (llm-runner `fork_answer.revocation`).
+    pub(in crate::runner) fn fork_refreshed(&self, binding: &Binding, plan: &Value) {
+        if !declares_group(binding.harness(), groups::FORK_ANSWER) {
+            return;
+        }
+        let Some(callers) = plan
+            .as_object()
+            .and_then(|plan| fork_answer::plan_callers(plan).ok())
+        else {
+            return;
+        };
+        let Ok(session_ref) = binding.session_ref() else {
+            return;
+        };
+        let written = self.store.write(&session_ref, |tx| {
+            tx.put_fork_callers(&callers)?;
+            for mut fork in tx.session_forks::<ForkRecord>()? {
+                if !fork.revoked && !callers.contains(&fork.principal) {
+                    fork.revoked = true;
+                    tx.put_fork(&fork.fork_id, &fork.child, &fork)?;
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = written {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "a refresh's fork callers couldn't be recorded");
+        }
+    }
+
+    /// Whether OpenCode session `native` is a fork's child session, by the stored forks.
+    pub(crate) fn fork_child(&self, native: &str) -> bool {
+        self.store
+            .read("", |tx| tx.fork_of_child(native))
+            .ok()
+            .flatten()
+            .is_some()
+    }
+}
+
+/// Delete fork child session `child` from the server. A child the server no longer holds
+/// (someone deleted it behind the runner's back) is gone already, which is all deleting
+/// it was for: the client answers the server's 404 as a successful delete. The error is
+/// the reason the delete failed.
+async fn delete_child(
+    _forks: &super::state::Forks,
+    client: &thalamus_harness_opencode::v2::Client,
+    child: &str,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(reason) = _forks.test_delete_attempt() {
+        return Err(reason);
+    }
+    client
+        .remove(child)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The rows the fork's child session `child` stored after its question `question_mid`,
+/// oldest first.
+async fn fork_rows_after(
+    client: &thalamus_harness_opencode::v2::Client,
+    child: &str,
+    question_mid: &str,
+) -> Result<Vec<Value>, thalamus_harness_opencode::http::ClientError> {
+    let (mut rows, _) = client.messages(child, "desc", None, 50).await?;
+    let at = rows.iter().position(|row| row["id"] == question_mid);
+    rows.truncate(at.unwrap_or(rows.len()));
+    rows.reverse();
+    Ok(rows)
+}

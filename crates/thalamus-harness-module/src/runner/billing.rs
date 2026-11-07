@@ -94,6 +94,21 @@ impl Document {
     }
 }
 
+/// A fork's child session on the shared OpenCode 2 server (`runner::fork`), as the roots
+/// file declares it: an item of its own under the fork's id, so its spend is never the
+/// head's, owned by the head's owner, and done once the fork has finished. The item is
+/// listed from before the child session exists until the session is deleted.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ForkItem {
+    /// The child session's OpenCode id.
+    pub(crate) child: String,
+    pub(crate) fork_id: String,
+    /// The head's owner, as the bare module id the roots file records.
+    pub(crate) owner_principal: String,
+    /// The fork takes no more questions and has none in flight.
+    pub(crate) finished: bool,
+}
+
 /// Where the shared OpenCode 2 server keeps its store, under the module root.
 const SHARED_STORE: &str = "opencode2-server/data/opencode";
 
@@ -146,6 +161,7 @@ impl Billing {
     pub(crate) fn publish(
         &self,
         sessions: Vec<(String, SessionRecord)>,
+        forks: Vec<ForkItem>,
         done: Option<&str>,
         clock: &dyn Fn() -> u64,
     ) -> Result<Option<u64>, Error> {
@@ -283,6 +299,29 @@ impl Billing {
                 return Err("duplicate OpenCode billing folder".into());
             }
         }
+        // A fork's child is done once the fork has finished; `done` naming a fork only
+        // asks when it was first published done.
+        for fork in forks {
+            let timestamp = document
+                .shared_sessions()
+                .find(|item| item.session_ref == fork.fork_id)
+                .and_then(|item| item.done_at_ms);
+            if done == Some(fork.fork_id.as_str()) {
+                done_at = timestamp;
+            }
+            shared.push(SharedSession {
+                session: fork.child,
+                session_ref: fork.fork_id,
+                owner_principal: fork.owner_principal,
+                state: if timestamp.is_some() || fork.finished {
+                    "done"
+                } else {
+                    "active"
+                }
+                .into(),
+                done_at_ms: timestamp,
+            });
+        }
         let mut entries: Vec<Entry> = roots.into_values().map(Entry::Folder).collect();
         // The shared store is declared while it holds a session of ours and exists.
         // It is resolved like a folder, so a symlink can't point the entry elsewhere.
@@ -413,7 +452,7 @@ impl Billing {
 }
 
 /// The module that started `session`, as the bare module id the roots file records.
-fn owner_principal(session: &SessionRecord) -> Result<String, Error> {
+pub(super) fn owner_principal(session: &SessionRecord) -> Result<String, Error> {
     match &session.owner.principal {
         Principal::Reserved { module_id } => Ok(module_id.clone()),
         Principal::Direct => Ok(crate::MODULE_ID.to_owned()),
@@ -445,6 +484,23 @@ impl Runner {
                 .publish_billing(&billing, done, self.clock.as_ref()),
             None => Ok(None),
         }
+    }
+
+    /// Whether fork `fork_id`'s child session may be deleted: the fork has finished, its
+    /// item was published done, and Astrocyte's read watermark is at least that time plus
+    /// the grace period. A child never declared done (billing isn't configured, or the
+    /// shared store isn't there) is kept: its rows may hold calls Astrocyte never read.
+    pub(super) async fn billing_permits_fork_delete(&self, fork_id: &str) -> Result<bool, Error> {
+        let done_at = self.publish_billing(Some(fork_id))?;
+        let billing = self
+            .billing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        Ok(match (billing, done_at) {
+            (Some(billing), Some(done_at)) => billing.permits(done_at, self.now()).await,
+            _ => false,
+        })
     }
 
     /// Drop the cached watermark answer, so the next erasure check asks Astrocyte again

@@ -556,6 +556,9 @@ pub struct Opencode2Host {
     /// the run's turn ended ([`Host::turn_ending`]). Kept by the driver from the rows its
     /// passes read ([`driver::turn_ends`]); memory only, the newest few per session.
     failed_turns: Mutex<HashMap<String, Vec<FailedTurn>>>,
+    /// Fork answers on this server's sessions: each head's newest served request and each
+    /// question a fork is asking now (`runner::fork`).
+    forks: Arc<crate::runner::fork::Forks>,
 }
 
 /// The most failed turns [`Opencode2Host::failed_turns`] keeps per session. Only the turn
@@ -877,6 +880,7 @@ impl Opencode2Host {
             inputs: Mutex::new(BTreeMap::new()),
             runner: OnceLock::new(),
             failed_turns: Mutex::new(HashMap::new()),
+            forks: Arc::default(),
         }
     }
 
@@ -1481,6 +1485,39 @@ impl Opencode2Host {
             .map(|server| server.client.clone())
     }
 
+    /// Fork answers on this server's sessions.
+    pub(crate) fn forks(&self) -> &Arc<crate::runner::fork::Forks> {
+        &self.forks
+    }
+
+    /// The server's client for a fork's work, starting the server if it isn't up.
+    pub(crate) async fn fork_client(&self) -> Result<Arc<Client>, Value> {
+        self.client().await
+    }
+
+    /// Create fork session `child` as an empty child of head session `head` (attached as
+    /// host key `key`), in the head's folder and on `model`, the model the head's served
+    /// request went to (`{providerID, id, variant?}`). The server gives a child its
+    /// parent's prompt-cache identity, and every session on this server runs under its
+    /// one default agent, as the head does.
+    pub(crate) async fn create_fork_child(
+        &self,
+        key: &str,
+        head: &str,
+        child: &str,
+        model: Value,
+    ) -> Result<(), String> {
+        let directory = self
+            .directory(key, &SessionId(head.to_owned()))
+            .ok_or_else(|| "the head isn't attached".to_owned())?;
+        let client = self.client().await.map_err(|error| error.to_string())?;
+        client
+            .create_child_session(child, &directory, head, model)
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
     /// Stop the server, for module shutdown. The watcher starts no other.
     pub async fn shutdown(&self) {
         let mut server = self.server.lock().await;
@@ -1614,6 +1651,10 @@ pub(crate) fn land(ledger: &SharedLedger, id: &str, message: &str) -> Result<(),
 
 #[async_trait]
 impl Host for Opencode2Host {
+    fn opencode2(&self) -> Option<&Opencode2Host> {
+        Some(self)
+    }
+
     /// OpenCode 2 holds a steer in its inbox and adds it at the next step boundary, so a
     /// steer is posted like any delivery, marked `delivery: steer`.
     fn steer_handoff(&self) -> SteerHandoff {

@@ -247,6 +247,22 @@ LOCAL_HOST_BINARY = {
     # (no media_ref, no media index row) gets its record from the media backfill after a
     # module restart, and its session's history version rises once.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_image_stored_without_a_media_record_gets_one",
+    # The same server: a fork's request in an empty child session of a head is the head's
+    # last request byte for byte with the fork's messages after it (on the Anthropic route
+    # one prompt-cache breakpoint moves to the fork's newest message), sent with the
+    # head's prompt-cache identity headers (x-session-affinity and the session-id headers
+    # OpenCode derives from the parent session), so it reaches the head's cache; the head
+    # never sees it, and an undo makes its base unavailable. A
+    # fork's tool call is refused and ends it, and a model failure answers model_error.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_openai_route",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_the_heads_last_request_on_the_anthropic_route",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_refuses_tool_calls_and_answers_model_failures",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_extends_a_request_built_past_a_marker",
+    # The same server with a stand-in Astrocyte: a fork's child session is declared in the
+    # billing roots file before its first model request, and deleted only once Astrocyte's
+    # read watermark is past its done time plus the grace period.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_children_are_billed_before_they_go",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_gone_or_undeletable_fork_child_is_settled",
     # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.318, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module
     # starts each session's headless Claude Code with a private HOME and config folder and
