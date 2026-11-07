@@ -28,10 +28,15 @@ pub(crate) const TOMBSTONE_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// The condition under which the ledger keeps a stored late result however old it is
 /// (`Ledger::keep_late_results_while`): it belongs to a call whose record still waits for
-/// its outcome, under the key the provider was last sent.
+/// its outcome, under the key the provider was last sent, or to a call handed back on the
+/// person's steer whose result is still owed to the session as a notice
+/// (`handed_back_calls`).
 pub(crate) const LATE_KEPT_WHILE: &str = "EXISTS(SELECT 1 FROM harness_runner_tool_call c \
      WHERE c.provider=harness_late_result.provider AND c.provider_key=harness_late_result.call_key \
-     AND c.state IN ('dispatched','held'))";
+     AND c.state IN ('dispatched','held')) \
+     OR EXISTS(SELECT 1 FROM harness_runner_yielded_call y \
+     WHERE y.provider=harness_late_result.provider AND y.provider_key=harness_late_result.call_key \
+     AND y.noticed_at IS NULL)";
 
 /// Where a recorded call stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

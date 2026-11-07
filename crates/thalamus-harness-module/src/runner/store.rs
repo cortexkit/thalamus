@@ -29,6 +29,7 @@ pub(crate) mod display_rules;
 #[allow(dead_code)]
 pub(crate) mod entries;
 pub(crate) mod entry_codec;
+pub(crate) mod handed_back_calls;
 pub(crate) mod harness_content;
 pub(crate) mod media;
 pub(crate) mod media_backfill;
@@ -41,6 +42,7 @@ pub(crate) mod records;
 pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>);
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
+pub(crate) mod stop_all_replies;
 pub(crate) mod tool_call_records;
 pub(crate) mod transcript;
 pub(crate) mod truncate;
@@ -992,6 +994,8 @@ impl Store {
         media_backfill::enable(&store)?;
         session_parts::enable(&store)?;
         tool_call_records::enable(&store)?;
+        handed_back_calls::enable(&store)?;
+        stop_all_replies::enable(&store)?;
         let opened = Self {
             db: store,
             content,

@@ -743,6 +743,18 @@ impl Runner {
                 .await
             }
             Some(session) => {
+                // The person's own steer asks the session's waiting calls to hand back
+                // (`call_yield`). That goes out only once the send is stored, on a task of
+                // its own: the reply never waits on a provider, and no provider is called
+                // under the session's lock.
+                let hand_back = delivery::person_steer(
+                    binding,
+                    &session.senders,
+                    &object,
+                    super::groups_for_harness(self.mode, binding.harness()),
+                )
+                .then(|| session.host.as_ref().map(|host| host.id.0.clone()))
+                .flatten();
                 let reply = self
                     .follow(
                         binding,
@@ -758,6 +770,9 @@ impl Runner {
                         &mut _guard,
                     )
                     .await?;
+                if let (Some(host_session), Some(provider)) = (hand_back, self.plan_provider()) {
+                    crate::native_tools::hand_back(&provider, &host_session);
+                }
                 self.await_steer_row(&session_ref, &send_id, &mut _guard, send_gate, reply)
                     .await
             }

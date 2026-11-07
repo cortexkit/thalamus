@@ -669,19 +669,19 @@ use std::time::{Duration, Instant};
 /// (probes/pi/mock_provider.py). The test holds Pi's RPC pipe as the hosted-heads
 /// supervisor does for a Pi it starts, and gives Pi a launch token the same way.
 /// `PI_BIN` names the `pi` binary (Pi 1.5.0, the only release a head attaches from).
-struct RealPi {
+pub(crate) struct RealPi {
     child: tokio::process::Child,
     mock: std::process::Child,
     /// Pi's RPC pipe, through which the module reads Pi's run state and stops turns.
-    rpc: Arc<crate::pi_hosted::rpc::PiRpc>,
+    pub(crate) rpc: Arc<crate::pi_hosted::rpc::PiRpc>,
     /// Every record Pi writes, as the pipe reads it.
-    rx: mpsc::Receiver<Value>,
+    pub(crate) rx: mpsc::Receiver<Value>,
     /// Pi's events read so far, in order.
-    events: Vec<Value>,
+    pub(crate) events: Vec<Value>,
     /// The stand-in model service's port.
-    port: u16,
+    pub(crate) port: u16,
     /// Pi's own session id.
-    session: String,
+    pub(crate) session: String,
     /// Pi's home, agent and session folders.
     root: tempfile::TempDir,
     _listener: Listener,
@@ -754,7 +754,7 @@ fn wait(
 
 /// Starts the stand-in model service and a real Pi with this repository's extension,
 /// and waits until the extension has attached Pi's session to `f`'s endpoint.
-async fn start_real_pi(f: &Fixture) -> RealPi {
+pub(crate) async fn start_real_pi(f: &Fixture) -> RealPi {
     start_real_pi_with(f, &[]).await
 }
 

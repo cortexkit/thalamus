@@ -1,0 +1,122 @@
+//! Calls handed back on the person's steer (llm-runner `call_yield`), kept with each call
+//! so that its late result is still recognized, and sent to the session as a notice,
+//! after a restart. Its own namespace, so a build without it still opens the store and
+//! never reads it.
+use super::*;
+use crate::native_tools::HandedBack;
+
+pub(crate) const NAMESPACE: &str = "runner_yielded_calls";
+pub(crate) const VERSION: u32 = 1;
+pub(crate) const MIGRATIONS: &[cortexkit_store::Migration] = &[cortexkit_store::Migration {
+    version: VERSION,
+    statements: "CREATE TABLE harness_runner_yielded_call (session_ref TEXT NOT NULL, call_key TEXT NOT NULL CHECK(length(call_key)>0), provider TEXT NOT NULL, provider_key TEXT NOT NULL CHECK(length(provider_key)>0), carrier TEXT NOT NULL, tool TEXT NOT NULL, scope TEXT NOT NULL, yielded_at INTEGER NOT NULL, noticed_at INTEGER, PRIMARY KEY(session_ref,call_key)) WITHOUT ROWID;
+CREATE INDEX harness_runner_yielded_call_waiting ON harness_runner_yielded_call(provider,provider_key) WHERE noticed_at IS NULL;",
+}];
+
+pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
+    if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
+        return Err("runner yielded call schema ahead".into());
+    }
+    Ok(())
+}
+
+// The ledger keeps a stored late result however old it is while it belongs to a
+// handed-back call whose notice hasn't been dealt with: the module may be down when the
+// result comes, and the notice is sent once it starts again. That condition is part of
+// `tool_call_records::LATE_KEPT_WHILE`.
+
+/// A handed-back call whose notice hasn't been dealt with yet.
+#[derive(Clone, Debug)]
+pub(crate) struct WaitingNotice {
+    pub session_ref: String,
+    /// The host's key for the call.
+    pub call_key: String,
+    pub call: HandedBack,
+}
+
+fn waiting_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WaitingNotice> {
+    let scope: String = row.get(6)?;
+    Ok(WaitingNotice {
+        session_ref: row.get(0)?,
+        call_key: row.get(1)?,
+        call: HandedBack {
+            call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(3)?,
+            ),
+            provider: row.get(2)?,
+            tool: row.get(5)?,
+            scope: serde_json::from_str(&scope).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+            })?,
+        },
+    })
+}
+
+impl Tx<'_> {
+    /// Record that call `key`, still waiting as sent the `dispatches`-th time by
+    /// `incarnation`, was handed back as `call`, and record `outcome` (its interim result)
+    /// as its outcome, in one transaction: the call's answer and the fact that its late
+    /// result is still owed to the session are never apart. Unlike
+    /// [`Tx::settle_tool_call`], the call's stored late results stay: they are the notice's
+    /// content. Answers whether it was recorded here; when it wasn't, the record had
+    /// already moved on and says what the call's answer is.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn settle_yielded_call(
+        &self,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+        call: &HandedBack,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        let changed = self.tx.execute(
+            "UPDATE harness_runner_tool_call SET state='done', outcome=?5, args=NULL, changed_at=?6 \
+             WHERE session_ref=?1 AND call_key=?2 AND state='dispatched' AND incarnation=?3 AND dispatches=?4",
+            params![self.session_ref, key, incarnation, dispatches as i64, outcome.to_string(), now as i64],
+        )? == 1;
+        if changed {
+            self.tx.execute(
+                "INSERT OR REPLACE INTO harness_runner_yielded_call(session_ref,call_key,provider,provider_key,carrier,tool,scope,yielded_at,noticed_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL)",
+                params![
+                    self.session_ref,
+                    key,
+                    call.provider,
+                    call.call.call_key,
+                    call.call.carrier,
+                    call.tool,
+                    serde_json::to_string(&call.scope).expect("a scope is JSON"),
+                    now as i64,
+                ],
+            )?;
+        }
+        Ok(changed)
+    }
+
+    /// The handed-back call `key`'s notice was stored, or can never be: its late result is
+    /// no longer owed to the session.
+    pub(crate) fn yielded_call_noticed(&self, key: &str, now: u64) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "UPDATE harness_runner_yielded_call SET noticed_at=?3 \
+             WHERE session_ref=?1 AND call_key=?2 AND noticed_at IS NULL",
+            params![self.session_ref, key, now as i64],
+        )?;
+        Ok(())
+    }
+}
+
+impl Store {
+    /// Every handed-back call whose notice hasn't been dealt with, in every session.
+    pub(crate) fn waiting_notices(&self) -> Result<Vec<WaitingNotice>, Error> {
+        Ok(self.db.with_read(|connection| {
+            let mut query = connection.prepare(
+                "SELECT session_ref,call_key,provider,provider_key,carrier,tool,scope \
+                 FROM harness_runner_yielded_call WHERE noticed_at IS NULL ORDER BY session_ref, call_key",
+            )?;
+            let rows = query.query_map([], waiting_from_row)?.collect();
+            rows
+        })?)
+    }
+}

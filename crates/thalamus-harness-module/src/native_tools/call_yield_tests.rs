@@ -1,0 +1,466 @@
+//! Handing a waiting call back on the person's steer, and the notice its later result
+//! becomes ([`super::call_yield`]).
+use super::*;
+use cortexkit_role_tool_provider::late_results::{Cursor, LateEntry, LateResultsReply};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// How a stand-in provider answers a `tool.yield`.
+#[derive(Clone, Copy, PartialEq)]
+enum Answer {
+    /// `accepted`, then the call's final frame: a held reply marked `yielded`.
+    Accepted,
+    /// `not_yieldable`: the call keeps waiting until the test releases it.
+    NotYieldable,
+}
+
+/// A provider serving one tool, `work`, that can hand back (`call.yield/v1`, answers in
+/// `tool-result/v1`, `late_results` declared). A call of it waits until it is handed back
+/// or released; `tool.yield` is answered as `answer` says; the late-results feed serves
+/// `late`. Every request reaching it is kept in `requests`.
+struct Yielding {
+    answer: Answer,
+    /// Whether its manifest declares `call-yield/v1` (it serves `tool.yield`).
+    serves_yield: bool,
+    /// Whether `work` carries the `call.yield/v1` tag.
+    tagged: bool,
+    requests: std::sync::Mutex<Vec<Value>>,
+    late: std::sync::Mutex<Vec<LateEntry>>,
+    /// Ends a waiting call: `true` hands it back, `false` gives its ordinary result.
+    end: tokio::sync::watch::Sender<Option<bool>>,
+    called: tokio::sync::Notify,
+}
+
+impl Yielding {
+    fn new(answer: Answer) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            serves_yield: true,
+            tagged: true,
+            requests: Default::default(),
+            late: Default::default(),
+            end: tokio::sync::watch::channel(None).0,
+            called: Default::default(),
+        })
+    }
+
+    fn named(&self, name: &str) -> Vec<Value> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|body| body["name"] == name)
+            .cloned()
+            .collect()
+    }
+
+    fn catalog(&self) -> Value {
+        let tags: Vec<&str> = if self.tagged {
+            vec!["prefrontal:work.wait/v1", "call.yield/v1"]
+        } else {
+            vec!["prefrontal:work.wait/v1"]
+        };
+        json!({"generation": "fake-core", "catalog_digest": "fake-core",
+            "capabilities": {"late_results": true},
+            "tools": [{"name": "work", "description": "wait on a worker", "semantics": 1,
+                "schema_digest": "b".repeat(64), "capabilities": tags,
+                "result_format": "tool-result/v1",
+                "input_schema": {"type": "object", "properties": {}},
+                "reply": {"max_ms": 600_000}}]})
+    }
+
+    /// A terminal late result for call `key`, in the harness module's custody under the
+    /// test scope, as core would publish it once the handed-back work finished.
+    fn finish(&self, key: &str, text: &str) {
+        let mut late = self.late.lock().unwrap();
+        let event = format!("event-{}", late.len() + 1);
+        late.push(
+            LateEntry::new(
+                "result",
+                "reserved:prefrontal-core",
+                "agent-scope",
+                9,
+                format!("reserved:{}", crate::MODULE_ID),
+                key,
+                event,
+                100,
+            )
+            .with_result(json!({"content": [{"type": "text", "text": text}]})),
+        );
+    }
+}
+
+struct YieldingRoute(Arc<Yielding>);
+
+#[async_trait]
+impl Route for YieldingRoute {
+    async fn request(&self, body: Value, _: Duration) -> Result<Value, Outcome> {
+        let provider = &self.0;
+        provider.requests.lock().unwrap().push(body.clone());
+        match body["name"].as_str() {
+            Some("tool.catalog") => Ok(provider.catalog()),
+            Some("work") => {
+                provider.called.notify_one();
+                let mut end = provider.end.subscribe();
+                let handed_back = *end.wait_for(Option::is_some).await.unwrap();
+                Ok(if handed_back == Some(true) {
+                    json!({"content": [{"type": "text", "text": "Still waiting on the worker."}],
+                        "held": {"reason": "running", "yielded": true}})
+                } else {
+                    json!({"content": [{"type": "text", "text": "The worker finished."}]})
+                })
+            }
+            Some("tool.yield") => Ok(match provider.answer {
+                Answer::Accepted => {
+                    provider.end.send_replace(Some(true));
+                    json!({"answer": "accepted"})
+                }
+                Answer::NotYieldable => json!({"answer": "not_yieldable"}),
+            }),
+            Some("late_results") => {
+                let late = provider.late.lock().unwrap();
+                let since = body["arguments"]["since"]["seq"].as_u64().unwrap_or(0) as usize;
+                Ok(json!(LateResultsReply {
+                    entries: late.iter().skip(since).cloned().collect(),
+                    cursor: Cursor {
+                        provider_incarnation: "first".into(),
+                        seq: late.len() as u64,
+                    },
+                    more: false,
+                }))
+            }
+            Some("late_results.ack") => Ok(json!({})),
+            _ => Ok(json!({"answer": "unknown_call"})),
+        }
+    }
+    async fn close(&self) {}
+}
+
+struct YieldingProvider(Arc<Yielding>);
+
+#[async_trait]
+impl Provider for YieldingProvider {
+    async fn modules(&self) -> Result<Vec<String>, Outcome> {
+        Ok(vec!["prefrontal-core".into()])
+    }
+    async fn modules_providing(&self, capability: &str) -> Result<Vec<String>, Outcome> {
+        Ok(
+            if capability == cortexkit_role_tool_provider::CALL_YIELD_V1 && self.0.serves_yield {
+                vec!["prefrontal-core".into()]
+            } else {
+                Vec::new()
+            },
+        )
+    }
+    async fn open(
+        &self,
+        _: &str,
+        _: Option<&subc_protocol::BindIdentity>,
+        _: Option<&crate::management::SessionScope>,
+    ) -> Result<OpenedRoute, Outcome> {
+        Ok(OpenedRoute {
+            route: Arc::new(YieldingRoute(self.0.clone())),
+            pushes: mpsc::channel(1).1,
+        })
+    }
+}
+
+/// A call's record, as the durable call path keeps it, reduced to what this test reads.
+#[derive(Default)]
+struct Log {
+    held: AtomicBool,
+    yielded: std::sync::Mutex<Option<(HandedBack, Outcome)>>,
+    noticed: Arc<AtomicBool>,
+}
+
+impl CallLog for Log {
+    fn held(&self) {
+        self.held.store(true, Ordering::SeqCst);
+    }
+    fn late(&self, _: &Outcome) {}
+    fn withdrawal(&self, _: &Value) {}
+    fn yielded(&self, call: &HandedBack, outcome: &Outcome) -> Option<NoticeDone> {
+        *self.yielded.lock().unwrap() = Some((call.clone(), outcome.clone()));
+        let noticed = self.noticed.clone();
+        Some(Box::new(move || noticed.store(true, Ordering::SeqCst)))
+    }
+}
+
+#[derive(Default)]
+struct Notices(std::sync::Mutex<Vec<(String, ProviderNotice)>>);
+
+#[async_trait]
+impl NoticeSender for Notices {
+    async fn send(&self, module_id: &str, notice: &ProviderNotice) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .push((module_id.to_owned(), notice.clone()));
+        true
+    }
+}
+
+struct Rig {
+    _root: tempfile::TempDir,
+    ledger: SharedLedger,
+    yielding: Arc<Yielding>,
+    provider: Arc<dyn Provider>,
+    lane: Arc<Lane>,
+    log: Arc<Log>,
+    notices: Arc<Notices>,
+    session: SessionHandle,
+}
+
+async fn rig(yielding: Arc<Yielding>) -> Rig {
+    let (root, ledger) = tests::freeze_ledger();
+    let provider: Arc<dyn Provider> = Arc::new(YieldingProvider(yielding.clone()));
+    let selections =
+        vec![serde_json::from_value(json!({"module_id": "prefrontal-core", "allow": "all"})).unwrap()];
+    let lane = Lane::freeze_carried_by(
+        crate::MODULE_ID,
+        provider.clone(),
+        ledger.clone(),
+        tests::scope(),
+        &selections,
+        None,
+    )
+    .await
+    .unwrap();
+    // Each rig's session has an id of its own: tests run in parallel in one process.
+    let session = SessionHandle {
+        id: SessionId(uuid::Uuid::new_v4().to_string()),
+        native_id: NativeSessionId("ses_native".into()),
+        host: HostHandle {
+            id: HostId("opencode2".into()),
+            harness: HarnessIdentity::Opencode2,
+        },
+    };
+    Rig {
+        _root: root,
+        ledger,
+        yielding,
+        provider,
+        lane,
+        log: Arc::default(),
+        notices: Arc::default(),
+        session,
+    }
+}
+
+impl Rig {
+    /// Start a recorded call of `work` keyed `key`, and wait until it reaches the provider.
+    async fn start(&self, key: &'static str) -> tokio::task::JoinHandle<Outcome> {
+        let (lane, log, notices, session) = (
+            self.lane.clone(),
+            self.log.clone(),
+            self.notices.clone(),
+            self.session.clone(),
+        );
+        let call = tokio::spawn(async move {
+            lane.execute_identified(
+                NoticeTarget::Runner(notices),
+                session,
+                "work",
+                CallIdentity {
+                    tool_call_id: "call_1",
+                    call_key: key,
+                    record: None,
+                    log: Some(log.as_ref()),
+                },
+                json!({}),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), self.yielding.called.notified())
+            .await
+            .expect("the call never reached its provider");
+        call
+    }
+
+    async fn hand_back(&self) {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            hand_back(&self.provider, &self.session.id.0),
+        )
+        .await
+        .expect("the hand-back never finished")
+        .unwrap();
+    }
+}
+
+/// The person's steer asks the waiting call's provider to hand it back. The provider's
+/// held reply marked `yielded` ends the call at once on its interim content, never as a
+/// held call, and is recorded with the call. The call's later result reaches the session
+/// as a notice from the provider naming the call, and its stored entries go once the
+/// notice was taken. A second steer asks nothing more.
+#[tokio::test]
+async fn a_handed_back_call_ends_on_its_interim_content_and_its_result_comes_as_a_notice() {
+    let rig = rig(Yielding::new(Answer::Accepted)).await;
+    let call = rig.start("msg_1/call_1").await;
+    rig.hand_back().await;
+    assert_eq!(
+        rig.yielding.named("tool.yield"),
+        vec![json!({"name": "tool.yield",
+            "arguments": {"call_key": "msg_1/call_1", "reason": "person_message"}})]
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the handed-back call didn't end")
+        .unwrap();
+    let interim = Outcome::Completed {
+        result: json!({"content": [{"type": "text", "text": "Still waiting on the worker."}]}),
+    };
+    assert_eq!(outcome, interim, "the call ends on the held reply's content, without `held`");
+    assert!(rig.lane.held_calls().is_empty(), "a handed-back call is never a held call");
+    assert!(!rig.log.held.load(Ordering::SeqCst));
+    let (recorded, recorded_outcome) = rig.log.yielded.lock().unwrap().clone().unwrap();
+    assert_eq!(recorded.call.carrier, crate::MODULE_ID);
+    assert_eq!(recorded.call.call_key, "msg_1/call_1");
+    assert_eq!(recorded.provider, "prefrontal-core");
+    assert_eq!(recorded.tool, "work");
+    assert_eq!(recorded_outcome, interim, "the outcome is recorded with the identity");
+
+    rig.hand_back().await;
+    assert_eq!(rig.yielding.named("tool.yield").len(), 1, "a call is asked once");
+
+    rig.yielding.finish("msg_1/call_1", "The worker finished: 3 files changed.");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !rig.log.noticed.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the late result never reached the session");
+    let notices = rig.notices.0.lock().unwrap().clone();
+    assert_eq!(notices.len(), 1);
+    let (sender, notice) = &notices[0];
+    assert_eq!(sender, "prefrontal-core", "the notice is the provider's");
+    assert_eq!(notice.send_id, "call_yield:msg_1/call_1");
+    assert!(notice.wakes);
+    assert_eq!(
+        notice.text,
+        call_yield::notice_text(
+            "work",
+            "msg_1/call_1",
+            &Outcome::Completed {
+                result: json!({"content": [{"type": "text",
+                    "text": "The worker finished: 3 files changed."}]})
+            }
+        )
+    );
+    assert!(notice.text.contains("msg_1/call_1"));
+    assert!(
+        rig.ledger
+            .lock()
+            .unwrap()
+            .late_entries("prefrontal-core", "msg_1/call_1")
+            .unwrap()
+            .is_empty(),
+        "the notice took the stored entries"
+    );
+}
+
+/// A provider that won't hand the call back leaves it waiting under its ordinary limits:
+/// it ends with its real result, nothing is recorded as handed back, and a later steer
+/// doesn't ask again.
+#[tokio::test]
+async fn a_call_its_provider_wont_hand_back_keeps_waiting_and_is_asked_once() {
+    let rig = rig(Yielding::new(Answer::NotYieldable)).await;
+    let call = rig.start("msg_1/call_1").await;
+    rig.hand_back().await;
+    rig.hand_back().await;
+    assert_eq!(rig.yielding.named("tool.yield").len(), 1);
+    assert!(!call.is_finished(), "the call stopped waiting");
+    rig.yielding.end.send_replace(Some(false));
+    let outcome = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Completed {
+            result: json!({"content": [{"type": "text", "text": "The worker finished."}]})
+        }
+    );
+    assert!(rig.log.yielded.lock().unwrap().is_none());
+}
+
+/// Nothing is asked of a provider whose manifest doesn't say it serves `tool.yield`, nor
+/// of a call of a tool without the `call.yield/v1` tag.
+#[tokio::test]
+async fn only_a_tagged_tool_of_a_provider_serving_yields_is_asked() {
+    for (serves_yield, tagged) in [(false, true), (true, false)] {
+        let yielding = Arc::new(Yielding {
+            serves_yield,
+            tagged,
+            ..Arc::into_inner(Yielding::new(Answer::Accepted)).unwrap()
+        });
+        let rig = rig(yielding).await;
+        let call = rig.start("msg_1/call_1").await;
+        rig.hand_back().await;
+        assert!(
+            rig.yielding.named("tool.yield").is_empty(),
+            "serves_yield {serves_yield}, tagged {tagged}"
+        );
+        rig.yielding.end.send_replace(Some(false));
+        tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// A held reply marked `yielded` that answers no yield of this runner's is an ordinary
+/// held reply: the call is held, and waits for its late result.
+#[tokio::test]
+async fn a_yielded_reply_nobody_asked_for_holds_the_call() {
+    let rig = rig(Yielding::new(Answer::Accepted)).await;
+    let call = rig.start("msg_1/call_1").await;
+    rig.yielding.end.send_replace(Some(true));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rig.lane.held_calls().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the call was not held");
+    assert!(rig.log.held.load(Ordering::SeqCst));
+    assert!(rig.log.yielded.lock().unwrap().is_none());
+    rig.yielding.finish("msg_1/call_1", "done");
+    let outcome = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Completed {
+            result: json!({"content": [{"type": "text", "text": "done"}]})
+        }
+    );
+}
+
+/// The notice's exact bytes, which the model reads: it names the call and says the work
+/// went on, so the model doesn't start the same work again.
+#[test]
+fn the_notice_text_is_pinned() {
+    let finished = Outcome::Completed {
+        result: json!({"content": [{"type": "text", "text": "line one"},
+            {"type": "image", "data": "..."}, {"type": "text", "text": "line two"}]}),
+    };
+    assert_eq!(
+        call_yield::notice_text("work", "msg_1/call_1", &finished),
+        "<system-reminder>\n[HANDED-BACK CALL FINISHED]\nThe `work` call msg_1/call_1 was handed \
+         back early so the person's message could go in. It kept running, and has now \
+         finished; this is its result:\n\nline one\n[image content omitted]\nline two\n\
+         </system-reminder>"
+    );
+    let failed = Outcome::Completed {
+        result: json!({"content": [{"type": "text", "text": "The call never ran."}],
+            "isError": true}),
+    };
+    assert_eq!(
+        call_yield::notice_text("room_wait", "e1/call_2", &failed),
+        "<system-reminder>\n[HANDED-BACK CALL FINISHED]\nThe `room_wait` call e1/call_2 was \
+         handed back early so the person's message could go in. It kept running, and has now \
+         ended with an error:\n\nThe call never ran.\n</system-reminder>"
+    );
+}

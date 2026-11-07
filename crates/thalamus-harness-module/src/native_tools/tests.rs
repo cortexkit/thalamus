@@ -263,11 +263,12 @@ fn scoped_route_open_preserves_core_selector_and_host_identity() {
         .unwrap()
         .contains_key("attributes"));
     assert_eq!(body["consumer_identity"]["module_id"], crate::MODULE_ID);
-    // The bind declares the renamed result format and held replies, so a
-    // provider may answer in `tool-result/v1` and hold calls on this route.
+    // The bind declares the renamed result format, held replies and hand-backs, so a
+    // provider may answer in `tool-result/v1`, hold calls on this route, and answer a
+    // call it was asked to hand back with a held reply marked `yielded`.
     assert_eq!(
         body["consumer_capabilities"],
-        json!(["tool-result/v1", "held-reply/v1"])
+        json!(["tool-result/v1", "held-reply/v1", "call-yield/v1"])
     );
 }
 

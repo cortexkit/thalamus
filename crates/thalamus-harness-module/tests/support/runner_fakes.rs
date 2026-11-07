@@ -74,6 +74,26 @@ pub struct FakeProvider {
     /// How many more catalog reads of the execution modes fail, as an unreachable daemon
     /// would make them.
     pub execution_modes_failing: std::sync::atomic::AtomicUsize,
+    /// Modules whose manifest declares `call-yield/v1`: they serve `tool.yield`.
+    pub call_yield: Mutex<BTreeSet<String>>,
+    /// Modules whose manifest declares `stop-session/v1`: they serve `tool.stop_session`.
+    pub stop_session: Mutex<BTreeSet<String>>,
+    /// Modules whose catalog declares the `late_results` session capability.
+    pub late_results: Mutex<BTreeSet<String>>,
+    /// Per module and tool, the final frame a call of it waiting on `tool_gate` gets once
+    /// a `tool.yield` hands it back, such as a held reply marked `yielded`. A tool without
+    /// one keeps waiting on the gate.
+    pub yield_replies: Mutex<BTreeMap<(String, String), Value>>,
+    /// Per module, how it answers `tool.yield`; `accepted` when absent. An accepted yield
+    /// hands the call back.
+    pub yield_answers: Mutex<BTreeMap<String, Value>>,
+    /// The keys of the calls handed back, and what wakes a call waiting to be.
+    pub handed_back: Mutex<BTreeSet<String>>,
+    pub handed_back_wake: tokio::sync::Notify,
+    /// Per module, its answer to `tool.stop_session`; `{"items": []}` when absent.
+    pub stop_replies: Mutex<BTreeMap<String, Value>>,
+    /// Modules that never answer `tool.stop_session`.
+    pub stop_hangs: Mutex<BTreeSet<String>>,
 }
 
 impl FakeProvider {
@@ -113,6 +133,19 @@ impl FakeProvider {
                 .unwrap_or_default(),
         );
         tools
+    }
+
+    /// Wait until the call keyed `key` was handed back by an accepted `tool.yield`.
+    async fn until_handed_back(&self, key: &str) {
+        loop {
+            let woken = self.handed_back_wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if self.handed_back.lock().unwrap().contains(key) {
+                return;
+            }
+            woken.await;
+        }
     }
 }
 
@@ -200,6 +233,40 @@ impl Route for FakeRoute {
             return Ok(json!({"entries":page,
                 "cursor":{"provider_incarnation":"fake","seq":next},"more":next<entries.len()}));
         }
+        if body["name"] == "tool.yield" {
+            let answer = self
+                .provider
+                .yield_answers
+                .lock()
+                .unwrap()
+                .get(&self.module)
+                .cloned()
+                .unwrap_or_else(|| json!({"answer": "accepted"}));
+            if answer["answer"] == "accepted" {
+                if let Some(key) = arguments["call_key"].as_str() {
+                    self.provider
+                        .handed_back
+                        .lock()
+                        .unwrap()
+                        .insert(key.to_owned());
+                    self.provider.handed_back_wake.notify_waiters();
+                }
+            }
+            return Ok(answer);
+        }
+        if body["name"] == "tool.stop_session" {
+            if self.provider.stop_hangs.lock().unwrap().contains(&self.module) {
+                std::future::pending::<()>().await;
+            }
+            return Ok(self
+                .provider
+                .stop_replies
+                .lock()
+                .unwrap()
+                .get(&self.module)
+                .cloned()
+                .unwrap_or_else(|| json!({"items": []})));
+        }
         if let Some(reply) = body["name"].as_str().and_then(|name| {
             self.provider
                 .tool_replies
@@ -208,9 +275,29 @@ impl Route for FakeRoute {
                 .get(&(self.module.clone(), name.to_owned()))
                 .cloned()
         }) {
+            let handed_back = body["name"].as_str().and_then(|name| {
+                self.provider
+                    .yield_replies
+                    .lock()
+                    .unwrap()
+                    .get(&(self.module.clone(), name.to_owned()))
+                    .cloned()
+            });
             let gate = self.provider.tool_gate.lock().unwrap().clone();
             if let Some(gate) = gate {
-                let _permit = gate.acquire().await.unwrap();
+                match handed_back {
+                    // A call that can be handed back ends on whichever comes first.
+                    Some(held) => {
+                        let key = body["call_key"].as_str().unwrap_or_default().to_owned();
+                        tokio::select! {
+                            permit = gate.acquire() => drop(permit),
+                            _ = self.provider.until_handed_back(&key) => return Ok(held),
+                        }
+                    }
+                    None => {
+                        let _permit = gate.acquire().await.unwrap();
+                    }
+                }
             }
             return Ok(reply);
         }
@@ -236,6 +323,9 @@ impl Route for FakeRoute {
             .unwrap_or_default();
         let mut answer = json!({"generation": "fake",
             "catalog_digest": format!("catalog-{}{salt}", self.module)});
+        if self.provider.late_results.lock().unwrap().contains(&self.module) {
+            answer["capabilities"] = json!({"late_results": true});
+        }
         if let Some(commands) = self.provider.commands.lock().unwrap().get(&self.module) {
             answer["user_commands"] = commands.clone();
         }
@@ -327,6 +417,14 @@ impl Provider for ProviderHandle {
             .iter()
             .cloned()
             .collect())
+    }
+    async fn modules_providing(&self, capability: &str) -> Result<Vec<String>, Outcome> {
+        let declared = match capability {
+            cortexkit_role_tool_provider::CALL_YIELD_V1 => &self.0.call_yield,
+            cortexkit_role_tool_provider::STOP_SESSION_V1 => &self.0.stop_session,
+            _ => return Ok(Vec::new()),
+        };
+        Ok(declared.lock().unwrap().iter().cloned().collect())
     }
     async fn execution_modes(
         &self,

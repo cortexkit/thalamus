@@ -1,0 +1,303 @@
+//! Handing a waiting call back when the person writes (llm-runner `call_yield`,
+//! tool-provider `call-yield/v1`), and the notice its later result becomes.
+//!
+//! A long tool call (a `work` wait, a consult, a room wait) would otherwise keep the
+//! person's message out of the turn until the call ends. While a call that can hand back
+//! waits on its provider, it is listed here under its session. When the person's own steer
+//! arrives, the runner asks each listed call's provider to hand it back (`tool.yield`). A
+//! provider that accepts answers the call within five seconds, usually with a held reply
+//! marked `yielded`: the call then ends at once on that reply's interim content, and the
+//! work carries on at the provider. Its real result comes later on the provider's
+//! late-results feed and reaches the session as a notice from the provider naming the call.
+use super::*;
+use cortexkit_role_llm_runner::call_yield::YieldedCall;
+use cortexkit_role_tool_provider::{
+    call_yield::{YieldAnswer, YieldArguments, PERSON_MESSAGE},
+    ops::TOOL_YIELD,
+    CALL_YIELD_DEADLINE_MS, CALL_YIELD_TOOL_TAG, CALL_YIELD_V1,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A call that may be handed back, while its request waits on its provider.
+struct Waiting {
+    module_id: String,
+    call_key: String,
+    route: Arc<dyn Route>,
+    /// Set when a yield is sent for the call. A second steer never asks again, and only a
+    /// call that was asked may end on a held reply marked `yielded`.
+    asked: AtomicBool,
+}
+
+/// Listed calls by runner and session, each by call key. A process may run several
+/// runners (tests do), each with its own provider, so the provider's address is part of
+/// the key, as a feed's ledger is for [`late_feed`].
+type Registry = HashMap<(usize, String), HashMap<String, Arc<Waiting>>>;
+
+fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    static CALLS: std::sync::OnceLock<std::sync::Mutex<Registry>> = std::sync::OnceLock::new();
+    CALLS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+fn provider_key(provider: &Arc<dyn Provider>) -> usize {
+    Arc::as_ptr(provider) as *const () as usize
+}
+
+/// A call's place in the list, for as long as its request waits. Dropping it takes the
+/// call off the list.
+pub(super) struct Listed {
+    key: (usize, String),
+    call: Arc<Waiting>,
+}
+
+impl Listed {
+    /// Whether a yield was sent for the call.
+    pub(super) fn asked(&self) -> bool {
+        self.call.asked.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        let mut registry = registry();
+        if let Some(calls) = registry.get_mut(&self.key) {
+            if calls
+                .get(&self.call.call_key)
+                .is_some_and(|listed| Arc::ptr_eq(listed, &self.call))
+            {
+                calls.remove(&self.call.call_key);
+            }
+            if calls.is_empty() {
+                registry.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// List call `call_key` of session `session`, sent to `module_id` on `route`, until the
+/// returned place is dropped.
+pub(super) fn list(
+    provider: &Arc<dyn Provider>,
+    session: &str,
+    module_id: &str,
+    call_key: &str,
+    route: Arc<dyn Route>,
+) -> Listed {
+    let key = (provider_key(provider), session.to_owned());
+    let call = Arc::new(Waiting {
+        module_id: module_id.to_owned(),
+        call_key: call_key.to_owned(),
+        route,
+        asked: AtomicBool::new(false),
+    });
+    registry()
+        .entry(key.clone())
+        .or_default()
+        .insert(call_key.to_owned(), call.clone());
+    Listed { key, call }
+}
+
+/// Whether a call of `tool` can be handed back, by what was frozen with the session's
+/// catalog: the tool carries the `call.yield/v1` tag, answers in `tool-result/v1` (so
+/// its provider may hold it), and its provider settles calls later (`late_results`). The
+/// provider's manifest is checked when a hand-back is asked for ([`hand_back`]).
+pub(super) fn can_hand_back(tool: &CatalogTool, late_results: bool) -> bool {
+    late_results
+        && tool.result_format == Some(ResultFormat::ToolResultV1)
+        && tool.capabilities.iter().any(|tag| tag == CALL_YIELD_TOOL_TAG)
+}
+
+/// Whether a provider's reply is the held reply that answers a yield: `held: {reason:
+/// "running", yielded: true}`.
+pub(super) fn is_yielded_reply(reply: &Value) -> bool {
+    reply["held"]["yielded"] == true && reply["held"]["reason"] == "running"
+}
+
+/// A yielded held reply as the call's result: its interim content, without the `held`
+/// marker, which says only that the work goes on at the provider. A relay may wrap the
+/// reply's body in `result`; the shape is kept as it came.
+pub(super) fn interim(reply: &Value) -> Value {
+    let mut result = reply.clone();
+    let wrapped = result.get("result").is_some_and(Value::is_object);
+    let body = if wrapped {
+        &mut result["result"]
+    } else {
+        &mut result
+    };
+    if let Some(object) = body.as_object_mut() {
+        object.remove("held");
+    }
+    result
+}
+
+/// Ask the provider of every call of session `session` still waiting, and not asked
+/// before, to hand it back now because the person wrote (`tool.yield`, reason
+/// `person_message`). The asks go out in parallel on a task of their own, so nothing waits
+/// on them: each provider has five seconds to answer. A call whose provider accepts ends
+/// on its own request once the provider answers it; one refused, unknown or unanswered
+/// keeps waiting under its ordinary limits, and is never cancelled or sent again here.
+/// `provider` is the runner's tool provider, which the session's calls were sent through.
+/// The returned task ends once every ask was answered or gave up.
+pub(crate) fn hand_back(provider: &Arc<dyn Provider>, session: &str) -> tokio::task::JoinHandle<()> {
+    let calls: Vec<Arc<Waiting>> = registry()
+        .get(&(provider_key(provider), session.to_owned()))
+        .into_iter()
+        .flat_map(|calls| calls.values())
+        .filter(|call| !call.asked.swap(true, Ordering::AcqRel))
+        .cloned()
+        .collect();
+    let provider = provider.clone();
+    let session = session.to_owned();
+    tokio::spawn(async move {
+        if calls.is_empty() {
+            return;
+        }
+        // Only a provider whose manifest says it serves `tool.yield` is asked. A daemon
+        // that can't say now leaves every call waiting, as a refused yield would.
+        let serving = match provider.modules_providing(CALL_YIELD_V1).await {
+            Ok(serving) => serving,
+            Err(outcome) => {
+                tracing::warn!(target: "native_tools", session, ?outcome,
+                    "no call was handed back: the daemon's catalog could not be read");
+                return;
+            }
+        };
+        let asks = calls
+            .into_iter()
+            .filter(|call| serving.contains(&call.module_id))
+            .map(|call| {
+                let session = session.clone();
+                async move {
+                    let answer = ask(&call).await;
+                    tracing::info!(target: "native_tools", session, module_id = %call.module_id,
+                        call_key = %call.call_key, ?answer, "a waiting call was asked to hand back");
+                }
+            });
+        futures_util::future::join_all(asks).await;
+    })
+}
+
+/// Send one call's yield and read the answer, within the five seconds a provider has to
+/// answer it. `None` when it gave no answer this side can read.
+async fn ask(call: &Waiting) -> Option<YieldAnswer> {
+    let budget = Duration::from_millis(CALL_YIELD_DEADLINE_MS);
+    let body = json!({"name": TOOL_YIELD,
+        "arguments": YieldArguments::new(&call.call_key, PERSON_MESSAGE)});
+    let answer = tokio::time::timeout(budget, call.route.request(body, budget))
+        .await
+        .ok()?
+        .ok()?;
+    // The answer is the reply's body; a relay may wrap it in `result`.
+    let answer = match answer.get("answer") {
+        Some(_) => answer,
+        None => answer.get("result").cloned().unwrap_or(answer),
+    };
+    serde_json::from_value(answer).ok()
+}
+
+/// A call handed back on the person's steer, with what its late result needs to reach
+/// the session as a notice. Stored with the call ([`CallLog::yielded`]), so the result is
+/// still recognized after a restart.
+#[derive(Clone, Debug)]
+pub(crate) struct HandedBack {
+    /// The carrier and the key the provider holds the call under.
+    pub call: YieldedCall,
+    /// The provider module serving the call, which the notice is sent as.
+    pub provider: String,
+    pub tool: String,
+    /// The session's scope the call was sent under: its late result must name it.
+    pub scope: crate::management::SessionScope,
+}
+
+/// Marks a handed-back call's notice as dealt with in the call's record, once the notice
+/// was stored or can never be.
+pub(crate) type NoticeDone = Box<dyn FnOnce() + Send>;
+
+/// Wait on the provider's late-results feed for handed-back call `call`'s terminal entry,
+/// lending `source` to the feed meanwhile, and send it to the session through `target` as
+/// a notice from the provider naming the call. Once the runner took the notice (stored it,
+/// or held it already), the stored entries go. Answers whether the notice was taken; a
+/// notice the runner refuses (the session ended, or its plan doesn't name the provider
+/// as a sender) never will be, and its entries are left to the ledger's ordinary pruning.
+pub(crate) async fn deliver_late_notice(
+    ledger: SharedLedger,
+    call: HandedBack,
+    source: Arc<dyn LateSource>,
+    target: NoticeTarget,
+) -> bool {
+    let key = call.call.call_key.clone();
+    let waiter = late_waiter(&ledger, &call.provider, &key, source);
+    let result = loop {
+        if let Some(result) =
+            stored_late_result(&ledger, &call.provider, &key, &call.scope, &call.call.carrier)
+        {
+            break result;
+        }
+        waiter.woken().await;
+    };
+    drop(waiter);
+    let outcome = bounded_late(Outcome::Completed { result });
+    let notice = ProviderNotice {
+        send_id: format!("call_yield:{key}"),
+        text: notice_text(&call.tool, &key, &outcome),
+        wakes: true,
+        keys: Vec::new(),
+    };
+    let sent = target.send(&call.provider, &notice).await;
+    if sent {
+        if let Ok(mut ledger) = ledger.lock() {
+            let _ = ledger.forget_late(&call.provider, &key);
+        }
+    } else {
+        tracing::warn!(target: "native_tools", provider = %call.provider, call_key = %key,
+            "a handed-back call's result was not sent: the runner refused its notice");
+    }
+    sent
+}
+
+/// The notice text a handed-back call's late result reaches the model with. It names the
+/// call and says the work went on, so the model doesn't start the same work again.
+pub(crate) fn notice_text(tool: &str, call_key: &str, outcome: &Outcome) -> String {
+    let (failed, body) = match outcome {
+        Outcome::Completed { result } => {
+            let body = result.get("result").unwrap_or(result);
+            (body["isError"] == true, content_text(body))
+        }
+        Outcome::ProviderError { message, .. } => (true, message.clone()),
+        other => (
+            true,
+            serde_json::to_string(other).unwrap_or_else(|_| "The call failed.".to_owned()),
+        ),
+    };
+    let ending = if failed {
+        "has now ended with an error:"
+    } else {
+        "has now finished; this is its result:"
+    };
+    format!(
+        "<system-reminder>\n[HANDED-BACK CALL FINISHED]\nThe `{tool}` call {call_key} was handed \
+         back early so the person's message could go in. It kept running, and {ending}\n\n\
+         {body}\n</system-reminder>"
+    )
+}
+
+/// A result's content as text: its text parts joined by newlines, each other part named
+/// by its type. A body with no content list is shown as its JSON.
+fn content_text(body: &Value) -> String {
+    match body["content"].as_array() {
+        Some(parts) => parts
+            .iter()
+            .map(|part| match part["text"].as_str() {
+                Some(text) if part["type"] == "text" => text.to_owned(),
+                _ => format!(
+                    "[{} content omitted]",
+                    part["type"].as_str().unwrap_or("unknown")
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => body.to_string(),
+    }
+}

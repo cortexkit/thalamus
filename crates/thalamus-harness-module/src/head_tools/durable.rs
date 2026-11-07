@@ -12,8 +12,8 @@
 use super::*;
 use crate::management::SessionScope;
 use crate::native_tools::{
-    bounded_late, late_waiter, read_late_once, stored_late_result, CallLog, LateSource,
-    RouteSource, RELAY_MARGIN_MS,
+    bounded_late, deliver_late_notice, late_waiter, read_late_once, stored_late_result, CallLog,
+    HandedBack, LateSource, NoticeDone, RouteSource, RELAY_MARGIN_MS,
 };
 use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
 use sha2::{Digest, Sha256};
@@ -233,6 +233,39 @@ impl CallLog for RecordLog {
             tracing::warn!(target: "head_tools", key = %self.key, %error, "a held call's late result was not recorded");
         }
     }
+
+    fn yielded(&self, call: &HandedBack, outcome: &Outcome) -> Option<NoticeDone> {
+        match self.runner.settle_yielded_call(
+            &self.reference,
+            &self.key,
+            &self.incarnation,
+            self.dispatches,
+            &outcome_json(outcome),
+            call,
+        ) {
+            Ok(true) => Some(noticed(
+                self.runner.clone(),
+                self.reference.clone(),
+                self.key.clone(),
+            )),
+            // The record moved on (the call was stopped meanwhile, say): it answers
+            // what it says, and the late result is owed to no record.
+            Ok(false) => None,
+            Err(error) => {
+                tracing::warn!(target: "head_tools", key = %self.key, %error, "a handed-back call was not recorded");
+                None
+            }
+        }
+    }
+}
+
+/// What marks handed-back call `key`'s notice dealt with in its record.
+fn noticed(runner: Arc<Runner>, reference: String, key: String) -> NoticeDone {
+    Box::new(move || {
+        if let Err(error) = runner.yielded_call_noticed(&reference, &key) {
+            tracing::warn!(target: "head_tools", %key, %error, "a handed-back call's notice was not marked sent");
+        }
+    })
 }
 
 /// One sending of a keyed call to its provider.
@@ -990,6 +1023,43 @@ impl HeadTools {
             } else {
                 self.attach(&reference, &record);
             }
+        }
+        self.resume_notices();
+    }
+
+    /// Wait again for the late result of every call an earlier run of the module handed
+    /// back on the person's steer whose notice wasn't sent, and send it as that notice.
+    /// This only reads the provider's late-results feed: no call is sent again.
+    fn resume_notices(&self) {
+        let waiting = match self.runner.waiting_notices() {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                tracing::warn!(target: "head_tools", %error, "handed-back calls were not read");
+                return;
+            }
+        };
+        for waiting in waiting {
+            // A session that can no longer be reached is tried again at the next start;
+            // a retired one's rows go with its other rows.
+            let Some(source) = late_source(
+                &self.runner,
+                &waiting.session_ref,
+                &waiting.call.provider,
+                &waiting.call.scope,
+            ) else {
+                continue;
+            };
+            let target = self.notice_target(&waiting.session_ref);
+            let done = noticed(
+                self.runner.clone(),
+                waiting.session_ref.clone(),
+                waiting.call_key.clone(),
+            );
+            let ledger = self.ledger.clone();
+            tokio::spawn(async move {
+                deliver_late_notice(ledger, waiting.call, source, target).await;
+                done();
+            });
         }
     }
 }

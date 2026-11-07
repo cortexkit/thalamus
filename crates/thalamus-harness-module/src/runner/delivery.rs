@@ -291,10 +291,41 @@ pub(super) fn validate_senders(
     // member by its indexed name instead of admitting the plan and dropping it, and does
     // so before the senders are decoded, since decoding would accept it unread.
     cortexkit_role_llm_runner::attribution::check_plan(plan, groups).map_err(Refusal::invalid)?;
+    // A sender's `person` mark says it carries the person's own messages, whose steer
+    // hands back the session's waiting calls. It belongs to `call_yield`: a runner without
+    // that group refuses the member by its indexed name, even `false`, before decoding.
+    cortexkit_role_llm_runner::call_yield::check_plan(plan, groups).map_err(Refusal::invalid)?;
     // A plan may name senders only on a runner that declares `delivery_order`.
     order::check_plan(plan, groups).map_err(Refusal::invalid)?;
     // Before the ordinary check, so a refusal names the particular `succeeds` member.
     cortexkit_role_llm_runner::sender_succession::check_plan(plan, groups)
         .map_err(Refusal::invalid)?;
     order::plan_senders(plan).map_err(Refusal::invalid)
+}
+
+/// Whether the send in `object`, from the caller `binding` attests, is the person's own
+/// steer (llm-runner `call_yield`): the runner declares `call_yield` (`groups`), the
+/// sender is one the session's plan (`senders`) marks `person`, the send carries neither
+/// the `notice` mark nor words spoken for an agent, and it steers first (legacy
+/// `"steer"`, or a list starting with it). Only such a send asks the session's waiting
+/// calls to hand back; a peer's message, a notice or a queued message never does.
+pub(super) fn person_steer(
+    binding: &Binding,
+    senders: &[PlanSender],
+    object: &Map<String, Value>,
+    groups: &[&str],
+) -> bool {
+    if !groups.contains(&cortexkit_role_llm_runner::capabilities::CALL_YIELD) {
+        return false;
+    }
+    let Ok(sender) = sender(binding) else {
+        return false;
+    };
+    cortexkit_role_llm_runner::call_yield::is_person_steer(
+        senders,
+        &sender,
+        object.get("delivery").unwrap_or(&Value::Null),
+        object.get("notice") == Some(&Value::Bool(true)),
+        object.get("speaks_for").is_some_and(|marks| !marks.is_null()),
+    )
 }
