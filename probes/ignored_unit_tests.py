@@ -96,6 +96,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_whose_attach_is_refused_is_stopped",
+    # The same Pi, Node and python3: a held plan tool call's late result is taken up by a
+    # module restarted in-process, and the provider runs the call once.
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_held_tool_call_survives_a_module_restart",
     # THALAMUS_OPENCODE2_BIN (2.2.3) and python3 (loopback model): the module starts the
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.
@@ -125,6 +128,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_pages_larger_than_one_reply",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_completes_with_its_late_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_outlives_five_minutes",
+    # The same server: a held plan tool call's late result is taken up by a module
+    # restarted in-process, and the provider runs the call once.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_survives_a_module_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_on_an_idle_session_cost_a_few_messages",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_replay_reads_tool_calls_by_page",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_step_ends_its_run_without_a_model_call",

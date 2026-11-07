@@ -1215,34 +1215,64 @@ async fn http(
     .expect("live HTTP request deadline")
 }
 
-/// A private 2.x bridge stand-in until the shipped `server.mjs` exists: the `{id, setup}`
-/// shape with the bridge's plugin id, reading its launch settings through the shipped
-/// transport.mjs and admitting each session before its first model step.
+/// A minimal bridge plugin for the loopback rig: the `{id, setup}` shape OpenCode 2 loads
+/// from a directory's `server.mjs`, with the bridge's plugin id. It reads its launch
+/// settings as the host passes them (the rig's URL and OpenCode's version in the
+/// environment, the bearer token through the inherited pipe the host names, which it
+/// drains and closes so no tool the model runs can inherit it) and admits each session
+/// with the rig when the server creates it, and again before a model step if that
+/// admission hasn't happened. OpenCode may set the plugin up more than once in one
+/// process, so the settings and admissions are shared through a global.
 fn v2_test_bridge(root: &Path) -> PathBuf {
-    let transport = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../opencode-plugin/thalamus/transport.mjs");
-    let transport = file_uri(&fs::canonicalize(transport).unwrap()).unwrap();
     let directory = root.join("bridge");
     fs::create_dir_all(&directory).unwrap();
     fs::write(
         directory.join("server.mjs"),
         format!(
             r#"import {{ randomUUID }} from "node:crypto";
-import {{ PLUGIN_VERSION, PROTOCOL_VERSION, exchange, settingsFromEnv }} from "{transport}";
+import {{ closeSync, readSync }} from "node:fs";
+function settingsFromEnv(env) {{
+  const fd = Number(env.THALAMUS_BRIDGE_TOKEN_FD);
+  const chunks = [];
+  const buffer = Buffer.alloc(513);
+  try {{
+    for (let count; (count = readSync(fd, buffer, 0, buffer.length, null)) > 0;) {{
+      chunks.push(Buffer.from(buffer.subarray(0, count)));
+    }}
+  }} finally {{
+    try {{ closeSync(fd); }} catch {{}}
+  }}
+  return {{ origin: new URL(env.THALAMUS_BRIDGE_URL).origin,
+    token: Buffer.concat(chunks).toString("latin1"), version: env.THALAMUS_OPENCODE_VERSION }};
+}}
+const shared = (globalThis[Symbol.for("thalamus.test.bridge")] ??=
+  {{ settings: settingsFromEnv(process.env), admitted: new Set() }});
+async function admit(sessionID) {{
+  if (shared.admitted.has(sessionID)) return;
+  const {{ settings }} = shared;
+  const response = await fetch(settings.origin + "/bridge/v2/admit", {{
+    method: "POST", signal: AbortSignal.timeout(5000),
+    headers: {{ Authorization: `Bearer ${{settings.token}}`, "Content-Type": "application/json" }},
+    body: JSON.stringify({{ protocol_version: 2, request_id: randomUUID(), session_id: sessionID,
+      plugin_version: "0.1.0", opencode_version: settings.version, capabilities: {{}} }}),
+  }});
+  const reply = response.status === 200 ? await response.json() : {{}};
+  if (reply.decision !== "allow") throw new Error("THALAMUS_ADMISSION_REFUSED");
+  shared.admitted.add(sessionID);
+}}
 export default {{
   id: "{V2_BRIDGE_PLUGIN_ID}",
   async setup(ctx) {{
-    const settings = settingsFromEnv(process.env);
-    const admitted = new Set();
-    await ctx.session.hook("context", async (event) => {{
-      if (admitted.has(event.sessionID)) return;
-      const reply = await exchange(settings, "/bridge/v2/admit", {{
-        protocol_version: PROTOCOL_VERSION, request_id: randomUUID(), session_id: event.sessionID,
-        plugin_version: PLUGIN_VERSION, opencode_version: settings.version, capabilities: {{}},
-      }}, performance.now() + 5000);
-      if (reply.decision !== "allow") throw new Error("THALAMUS_ADMISSION_REFUSED");
-      admitted.add(event.sessionID);
-    }});
+    await ctx.session.hook("context", (event) => admit(event.sessionID));
+    if (ctx.event?.subscribe) {{
+      void (async () => {{
+        for await (const event of ctx.event.subscribe()) {{
+          if (event?.type === "session.created" && event?.data?.sessionID) {{
+            await admit(event.data.sessionID).catch(() => {{}});
+          }}
+        }}
+      }})().catch(() => {{}});
+    }}
   }},
 }};
 "#
@@ -1381,15 +1411,6 @@ async fn real_opencode2_bridge_token_stays_out_of_tool_shell() {
     token_stays_out_of_tool_shell(live_binary("THALAMUS_OPENCODE2_BIN")).await;
 }
 
-/// The shipped plugin directory, which carries both entries: OpenCode 2 resolves `server.mjs`
-/// (a `{id, setup}` object) before the OpenCode 1 entry `index.mjs`.
-fn shipped_bridge() -> PathBuf {
-    fs::canonicalize(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../opencode-plugin/thalamus"),
-    )
-    .unwrap()
-}
-
 #[tokio::test]
 #[ignore = "requires THALAMUS_OPENCODE2_BIN (private 2.0.26); local live proof with the loopback rig"]
 async fn real_opencode2_private_host() {
@@ -1399,8 +1420,8 @@ async fn real_opencode2_private_host() {
     config.executable = live_binary("THALAMUS_OPENCODE2_BIN");
     let token = random_token();
     let rig = Rig::start("shell", &token);
-    let shipped = shipped_bridge();
-    let mut host = start_managed(config, rig.launch(shipped.clone(), &token))
+    let bridge = fs::canonicalize(v2_test_bridge(fixture.scratch.path())).unwrap();
+    let mut host = start_managed(config, rig.launch(bridge.clone(), &token))
         .await
         .unwrap();
     assert_eq!(host.version(), "2.0.26");
@@ -1410,7 +1431,7 @@ async fn real_opencode2_private_host() {
     assert_ne!(record.port, 9999);
 
     // OpenCode's own plugin listing, read independently of the host's readiness check: the
-    // one plugin loaded from the shipped directory is the bridge, active, from `server.mjs`.
+    // one plugin loaded from the bridge directory is the bridge, active, from `server.mjs`.
     let password = host.endpoint().password.clone();
     let (status, body) = http(record.port, Some(&password), "GET", "/api/plugin", None).await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
@@ -1423,21 +1444,21 @@ async fn real_opencode2_private_host() {
             plugin["source"]["path"]
                 .as_str()
                 .and_then(|path| fs::canonicalize(path).ok())
-                .is_some_and(|path| path.starts_with(&shipped))
+                .is_some_and(|path| path.starts_with(&bridge))
         })
         .collect();
-    eprintln!("SHIPPED_BRIDGE {ours:?}");
+    eprintln!("BRIDGE_PLUGIN {ours:?}");
     assert_eq!(
         ours.len(),
         1,
-        "one plugin from the shipped directory: {listing}"
+        "one plugin from the bridge directory: {listing}"
     );
     assert_eq!(ours[0]["id"], V2_BRIDGE_PLUGIN_ID);
     assert_eq!(ours[0]["state"]["status"], "active");
     assert_eq!(
         Path::new(ours[0]["source"]["path"].as_str().unwrap()).file_name(),
         Some("server.mjs".as_ref()),
-        "OpenCode 2 must load the 2.x entry, not the 1.x index.mjs"
+        "OpenCode 2 loads a directory plugin's server.mjs"
     );
 
     let wrong = ServerEndpoint {
@@ -1452,7 +1473,7 @@ async fn real_opencode2_private_host() {
     let (status, body) = http(record.port, None, "GET", "/global/health", None).await;
     assert_eq!(status, 200);
     assert!(serde_json::from_slice::<serde_json::Value>(&body).is_err());
-    // A ready server is not session admission: the shipped bridge must authenticate
+    // A ready server is not session admission: the bridge must authenticate
     // the session's creation with the module before the session can be used.
     let (status, body) = http(
         record.port,

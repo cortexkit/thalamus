@@ -23,7 +23,9 @@ TOKEN = sys.stdin.readline().strip()
 model_requests = []
 bridge_calls = []
 
-PROBE = ('env; printf "FD_READ:"; cat <&"${THALAMUS_BRIDGE_TOKEN_FD:-9}" 2>&1; printf ":FD_END";'
+# The tool tries to read the token pipe through /dev/fd, not `<&N`: dash, /bin/sh on Linux,
+# takes only single-digit descriptors in a redirection, and the host's pipe is often above 9.
+PROBE = ('env; printf "FD_READ:"; cat "/dev/fd/${THALAMUS_BRIDGE_TOKEN_FD:-9}" 2>&1; printf ":FD_END";'
          ' printf "FD_STAT:"; ls -l "/dev/fd/${THALAMUS_BRIDGE_TOKEN_FD:-9}" 2>&1; printf ":STAT_END"')
 SLEEP = "sleep 61.25; printf SLEPT"
 
