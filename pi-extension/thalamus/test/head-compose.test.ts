@@ -166,6 +166,30 @@ test("a delivery the module withdrew never reaches Pi", async (t) => {
   assert.deepEqual(pi.module.calls.landed, []);
 });
 
+// A template send is stored as Pi's own extension message, a `custom_message` entry that
+// holds no message object: its lifecycle is named by that entry, and later runs stream.
+test("a template send's lifecycle is named by its stored entry, and the next run still streams", async (t) => {
+  const pi = await managedPi(t);
+  pi.module.offer({ seq: 1, pushes: [{ kind: "deliver", id: "t1",
+    request: { delivery_id: "t1", class: "queue", text: "NOTE 3", template: "note" } }] });
+  await until(() => pi.module.calls.landed.length === 1, "the template send's landing");
+  await pi.idle();
+  pi.start("hello");
+  await pi.idle();
+  const controls = () => pi.module.calls.events.filter((frame) => frame.kind === "control")
+    .map((frame) => `${frame.event.type} ${frame.event.mid}`);
+  await until(() => controls().length >= 8, "both runs' controls").catch((error) => {
+    throw new Error(`${error.message}; got ${JSON.stringify(controls())}, errors ${pi.errors.map(String)}`);
+  });
+  assert.equal(pi.manager.getEntry("entry-1")?.type, "custom_message");
+  assert.deepEqual(controls(), ["message_started entry-1", "message_finished entry-1",
+    "message_started entry-2", "message_finished entry-2",
+    "message_started entry-3", "message_finished entry-3",
+    "message_started entry-4", "message_finished entry-4"]);
+  assert.deepEqual(pi.module.calls.landed, [{ id: "t1", entry_id: "entry-1" }]);
+  assert.deepEqual(pi.errors, []);
+});
+
 test("the plan's tools run in the module and its system text replaces Pi's prompt", async (t) => {
   const opened = { system_text: "You are WERNI.", tools: [
     { name: "read", module_id: "aft", description: "Read a file", input_schema: { type: "object", properties: { path: { type: "string" } } } },

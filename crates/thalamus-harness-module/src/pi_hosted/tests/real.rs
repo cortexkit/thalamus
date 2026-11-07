@@ -186,15 +186,18 @@ struct Rig {
     probe: PathBuf,
 }
 
-/// The models the stand-in model service serves, as Pi's `models.json` lists them.
+/// The models the stand-in model service serves, as Pi's `models.json` lists them:
+/// `probe-think` alone reasons, so it runs the thinking levels a model without reasoning
+/// can't.
 fn probe_models(port: u16) -> Value {
-    let model = |id: &str| {
+    let model = |id: &str, reasoning: bool| {
         json!({"id": id, "name": id, "contextWindow": 32768, "maxTokens": 1024,
-            "input": ["text"], "reasoning": false})
+            "input": ["text"], "reasoning": reasoning})
     };
     json!({"providers": {"probe": {
         "baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions",
-        "apiKey": "probe-key", "models": [model("probe"), model("probe-alt")],
+        "apiKey": "probe-key",
+        "models": [model("probe", false), model("probe-alt", false), model("probe-think", true)],
     }}})
 }
 
@@ -407,6 +410,14 @@ impl Rig {
             .filter(|capture| capture["body"]["messages"].to_string().contains(text))
             .map(|capture| capture["body"]["model"].clone())
             .collect()
+    }
+
+    /// The RPC pipe of the Pi the head's session is bound to now, as the module holds it.
+    fn pipe(&self, runner: &crate::runner::Runner) -> std::sync::Arc<crate::pi_hosted::rpc::PiRpc> {
+        let key = runner.session(&self.reference()).unwrap().unwrap().key;
+        open_tests::host(&self.f)
+            .rpc_of(&key)
+            .expect("the head's session is bound to its Pi")
     }
 }
 
@@ -979,5 +990,233 @@ async fn real_hosted_pi_head_whose_attach_is_refused_is_stopped() {
         calls,
         "a Pi whose attach was refused called the model"
     );
+    hosted.shutdown().await;
+}
+
+/// A turn Pi ends aborted without the module's stop, as the extension aborts a turn
+/// whose model step it refuses, keeps Pi's queue, and a steer still in it held every
+/// later delivery back: the extension hands Pi nothing while one waits to be stored.
+/// Once Pi settles, the module clears the queue: the steer is recorded as not
+/// delivered, never reaches the model, and the next send completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_clears_a_steer_an_abort_left_in_pis_queue() {
+    use thalamus_harness::ledger::{NotSentReason, ReceiptState};
+    let rig = rig().await;
+    open_tests::name_senders(&rig.f);
+    let hosted = rig.start().await;
+    let (runner, host) = (open_tests::runner(&rig.f), open_tests::host(&rig.f));
+    let core = rig.core();
+    rig.adopt(&runner, true).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "aborted", "prompt": "ABORTED_TURN STALL_TURN"}),
+    )
+    .await;
+    rig.requested("ABORTED_TURN").await;
+    open_tests::call_as(
+        &runner,
+        &core,
+        "session.send",
+        json!({"send_id": "left-steer", "prompt": "LEFT_STEER", "delivery": "steer"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the steer was refused: {refusal:?}"));
+    let steer = || {
+        host.ledger()
+            .lock()
+            .unwrap()
+            .session_receipts(&thalamus_harness::contract::SessionId(rig.session.clone()))
+            .unwrap()
+            .into_iter()
+            .find(|receipt| receipt.request.text.contains("LEFT_STEER"))
+    };
+    until("the steer to be handed to Pi", 20, &rig.stderr, || {
+        steer().is_some_and(|receipt| receipt.state == ReceiptState::HandedToHost)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // The turn is aborted past the module, as the extension aborts one.
+    rig.pipe(&runner)
+        .call(
+            json!({"type": "abort"}),
+            crate::pi_hosted::rpc::ABORT_DEADLINE,
+        )
+        .await
+        .unwrap();
+    until(
+        "the steer to be cleared from Pi's queue",
+        20,
+        &rig.stderr,
+        || {
+            steer().is_some_and(|receipt| {
+                receipt.state
+                    == ReceiptState::NotSent {
+                        reason: NotSentReason::WithdrawnByInterrupt,
+                    }
+            })
+        },
+    )
+    .await;
+    ended(&runner, &core, &turn["run_id"], 30).await;
+    // The head takes sends again, and the steer never reaches the model.
+    let next = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "after-abort", "prompt": "AFTER_ABORT"}),
+    )
+    .await;
+    let status = open_tests::run_end(&runner, &core, &next["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(
+        rig.models_asked_for("LEFT_STEER").is_empty(),
+        "the cleared steer reached the model"
+    );
+    hosted.shutdown().await;
+}
+
+/// A template send is stored as Pi's own extension message, an entry that holds no
+/// message object. The live stream names its lifecycle by that entry and carries on:
+/// the template's run and a later run reach readers live, words and all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_streams_live_after_a_template_send() {
+    let rig = rig().await;
+    open_tests::name_senders(&rig.f);
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    let notifier = open_tests::head_binding(&rig.session, "notifier");
+    rig.adopt(&runner, true).await;
+    let mut live = runner
+        .subscribe(&core, &json!({}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let digest =
+        cortexkit_role_llm_runner::delivery_order::template_digest(&open_tests::note_template());
+    let note = json!({"send_id": "note-1", "delivery": ["idle_start"],
+        "template": {"id": "note", "digest": digest, "slots": {"n": 3}}});
+    let started = open_tests::went_out(&runner, &notifier, &note).await;
+    let status = open_tests::run_end(&runner, &core, &started["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "after-note", "prompt": "AFTER_NOTE SLOW_TURN"}),
+    )
+    .await;
+    let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // Both runs' messages finish live: the template's message and its reply, then the
+    // later prompt and its reply.
+    let mut events: Vec<Value> = Vec::new();
+    let finished = |events: &[Value]| {
+        events
+            .iter()
+            .filter(|event| event["type"] == "message_finished" && event["mid"].is_string())
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while finished(&events) < 4 && Instant::now() < deadline {
+        events.extend(
+            runner
+                .poll(&mut live)
+                .unwrap()
+                .into_iter()
+                .map(|frame| frame["event"].clone()),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        finished(&events) >= 4,
+        "the live stream stopped: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| event["type"] == "text_delta"),
+        "no live words: {events:?}"
+    );
+    hosted.shutdown().await;
+}
+
+/// Pi starts again at the thinking level its session last ran at. After a run at a
+/// variant and a restart, a run naming no variant runs at the level a fresh session
+/// starts the model at: Pi's own default, since the head's settings name none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart() {
+    let rig = rig().await;
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "thinking", "prompt": "THINKING_HARD",
+            "model": {"provider": "probe", "model": "probe-think", "variant": "high"}}),
+    )
+    .await;
+    let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let level = rig.pipe(&runner).get_state().await.unwrap()["thinkingLevel"].clone();
+    assert_eq!(level, "high");
+
+    let first = running_pid(&rig.data).unwrap();
+    kill_hard(first);
+    until("the head's Pi to start again", 30, &rig.stderr, || {
+        running_pid(&rig.data).is_some_and(|pid| pid != first)
+    })
+    .await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "plain", "prompt": "PLAIN_THINKING",
+            "model": {"provider": "probe", "model": "probe-think"}}),
+    )
+    .await;
+    let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let level = rig.pipe(&runner).get_state().await.unwrap()["thinkingLevel"].clone();
+    assert_eq!(level, "medium", "the run ran at the earlier run's level");
+    hosted.shutdown().await;
+}
+
+/// Pi takes any thinking level and quietly runs the nearest one the model supports
+/// (`off` on a model without reasoning). A run naming a variant its model can't run
+/// ends refused, naming both levels, before its prompt reaches the model; the next run
+/// goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_refuses_a_variant_its_model_cant_run() {
+    let rig = rig().await;
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "clamped", "prompt": "CLAMPED_VARIANT",
+            "model": {"provider": "probe", "model": "probe", "variant": "high"}}),
+    )
+    .await;
+    let status = open_tests::run_end(&runner, &core, &turn["run_id"]).await;
+    assert_ne!(status["state"], "completed", "{status}");
+    let said = status.to_string();
+    assert!(said.contains("off") && said.contains("high"), "{status}");
+    assert!(
+        rig.models_asked_for("CLAMPED_VARIANT").is_empty(),
+        "the refused run reached the model"
+    );
+    let next = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "next", "prompt": "AFTER_CLAMPED"}),
+    )
+    .await;
+    let status = open_tests::run_end(&runner, &core, &next["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
     hosted.shutdown().await;
 }

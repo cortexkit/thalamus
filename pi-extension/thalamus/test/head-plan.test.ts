@@ -82,6 +82,21 @@ test("newer_entries_are_numbered_after_the_plan", () => {
   assert.equal(messages[3].content[0].text, `${S}4${S} [image]`);
 });
 
+// Two steps whose calls share an id, as a model may reuse one: each call's result is the
+// one Pi stored after that call, wherever the plan or the newer rows render it.
+test("a_reused_call_id_renders_each_call_with_its_own_result", () => {
+  const call = (id: string, text: string) => row(id, { role: "assistant", content: [{ type: "toolCall", id: "call_0", name: "read", arguments: { text } }] });
+  const answer = (id: string, text: string) => row(id, { role: "toolResult", toolCallId: "call_0", content: [{ type: "text", text }] });
+  const reused = [call("a0", "first"), answer("r0", "first result"), call("a1", "second"), answer("r1", "second result")];
+  const results = ({ messages, sources }: Rendered) => messages.flatMap((message, index) =>
+    message.role === "toolResult" ? [`${sources[index]}: ${message.content[0].text}`] : []);
+  const planned: HostPlan = { items: [entry("a0", [keep("call_0", null)]), entry("a1", [keep("call_0", null)])], drop: {}, through: "r1", last_tag: 0 };
+  assert.deepEqual(results(renderWithPlan(reused, planned, options)), ["r0: first result", "r1: second result"]);
+  // The second step newer than the plan's cut, numbered locally.
+  const newer: HostPlan = { items: [entry("a0", [keep("call_0", null)])], drop: {}, through: "r0", last_tag: 0 };
+  assert.deepEqual(results(renderWithPlan(reused, newer, options)), ["r0: first result", `r1: ${S}1${S} second result`]);
+});
+
 test("a_plan_naming_what_the_rows_lack_is_refused", () => {
   assert.throws(() => renderWithPlan(rows(), { items: [entry("gone", [])], drop: {}, through: "u1", last_tag: 0 }, options),
     { code: "plan_stale" });

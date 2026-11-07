@@ -15,8 +15,11 @@ import type { PreUserAnswer } from "../wire.ts";
 import type { HeadSession } from "./bootstrap.ts";
 
 // How long a typed message may wait for its hooks before it goes on as typed. The
-// module bounds each hook by its own budget; this bounds the whole exchange.
-export const PRE_USER_DEADLINE_MS = 3_000;
+// module lets one hook take up to 5 s (its per-hook cap) and bounds the whole exchange
+// by the deadline it is given, which may be 10 s at most: this gives it all of that, so a
+// hook still within its cap is never cut off. A module test keeps it above the per-hook
+// cap with room for the module's own work.
+export const PRE_USER_DEADLINE_MS = 10_000;
 
 export function registerPreUser(pi: ExtensionAPI, { session, onError = () => {} }: {
   session: (id: string | undefined) => Pick<HeadSession, "connection"> | undefined;

@@ -25,12 +25,21 @@ import type { TurnNote, WindowState } from "../wire.ts";
 // stores a message as it finishes, so its entry is at or near the leaf by then.
 const IDENTIFY_DEPTH = 8;
 
+// A message is named by the entry Pi stored it under. Pi keeps a stored message object
+// itself in its `message` entry. An extension's own message (a template send) is stored
+// as a `custom_message` entry instead, which holds no message but keeps the message's
+// type and the very content it was given (Pi 1.5.0 `appendCustomMessageEntry`). That
+// content is a template send's text, which compares by value, so the stream never gives
+// one entry to two messages (events.ts `bind`).
 function identifyStored(message: AgentMessage, ctx: ExtensionContext) {
   const manager = ctx?.sessionManager;
   if (!manager?.getLeafEntry) return undefined;
+  const custom = message.role === "custom" ? message as AgentMessage & { customType?: unknown; content?: unknown } : undefined;
   let entry = manager.getLeafEntry();
   for (let depth = 0; entry && depth < IDENTIFY_DEPTH; depth += 1) {
     if (entry.type === "message" && entry.message === message) return entry.id;
+    if (custom && entry.type === "custom_message" && entry.customType === custom.customType
+      && entry.content === custom.content) return entry.id;
     entry = manager.getEntry(entry.parentId!);
   }
   return undefined;
@@ -149,10 +158,10 @@ export function registerManagedHead(pi: ExtensionAPI, {
   }
 
   // Live lifecycle and text for the module's subscribers. A message is named by the
-  // entry Pi stored it under: Pi keeps the very message object in that entry, so the
-  // newest few entries are searched for it by identity, never by its text. Registered
-  // ahead of the deliveries, so at a turn's end its messages are named and their
-  // events queued before the window hands the turn's entries over.
+  // entry Pi stored it under (`identifyStored`): the newest few entries are searched for
+  // the very message object, or for an extension message's type and content, never by
+  // a user's text. Registered ahead of the deliveries, so at a turn's end its messages
+  // are named and their events queued before the window hands the turn's entries over.
   const live = registerEvents(pi, { head: managed, create: ({ connection }) => createEvents({
     post: (payload) => connection.events(payload), identify: identifyStored,
   }) });

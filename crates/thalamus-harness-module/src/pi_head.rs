@@ -6,7 +6,7 @@
 use crate::{
     bridge::shim_v4::WatchState,
     management::{OpenModel, SharedLedger},
-    pi_hosted::rpc::{PiRpc, RpcError, THINKING_LEVELS},
+    pi_hosted::rpc::{Level, PiRpc, RpcError, THINKING_LEVELS},
     runner::{
         host::{Host, HostState, Launch, Launched, ModelsUnknown},
         store::{Store, Tx},
@@ -23,8 +23,8 @@ use std::{
 };
 use thalamus_harness::{
     contract::{
-        DeliverError, DeliveryId, HarnessIdentity, HostHandle, HostId, InterruptError, MessageId,
-        NativeSessionId, SessionHandle, SessionId,
+        DeliverError, DeliveryClass, DeliveryId, HarnessIdentity, HostHandle, HostId,
+        InterruptError, MessageId, NativeSessionId, SessionHandle, SessionId,
     },
     ledger::{
         DeliveryRequest, HostDeliveryMetadata, LedgerError, LedgerRefusal, NotSentReason, Receipt,
@@ -149,16 +149,42 @@ struct Attached {
     cwd: String,
     /// The RPC pipe of the Pi this session runs in, and its launch token, once bound.
     rpc: Option<(String, Arc<PiRpc>)>,
-    /// Each delivery handed to Pi and not yet landed, with [`PiRpc::stored`] when it was
-    /// handed. A stop that leaves that count where it was means Pi never stored the
-    /// delivery: it was still in Pi's queue, which the stop cleared.
-    handed: BTreeMap<String, u64>,
+    /// Each delivery handed to the bound Pi and not yet landed.
+    handed: BTreeMap<String, Handed>,
+    /// Taken by whatever clears the bound Pi's queue after an aborted turn (a stop the
+    /// module made, or [`PiHeadHost::after_abort`]), holding how many of that Pi's aborted
+    /// turns ([`PiRpc::aborts`]) were dealt with, so each is dealt with once.
+    stops: Arc<tokio::sync::Mutex<u64>>,
     /// Run-starting deliveries waiting for Pi to take their run's model, oldest first:
     /// each waits until those before it went out, so runs start in the order sent.
     switching: Vec<String>,
     /// Pi's error for each delivery whose model Pi refused, by the message id recorded on
     /// its receipt ([`PI_REFUSED_ENCODING`]).
     refused: BTreeMap<String, Value>,
+}
+
+/// A delivery handed to Pi and not yet landed.
+#[derive(Clone, Debug)]
+struct Handed {
+    /// [`PiRpc::stored`] when it was handed. A stop that leaves that count where it was
+    /// means Pi never stored the delivery: it was still in Pi's queue, which the stop
+    /// cleared. The extension hands Pi no delivery while another waits to be stored, so
+    /// at most one is ever in Pi's hands unstored.
+    at: u64,
+    /// [`PiRpc::aborts`] when it was handed: one handed once an aborted turn was seen went
+    /// to an idle Pi, never into the queue that turn left behind.
+    aborts: u64,
+    /// For a steer, which alone can wait in Pi's queue, how Pi's queue holds it.
+    steer: Option<Queued>,
+}
+
+/// How a steer waits in Pi's queue.
+#[derive(Clone, Debug)]
+enum Queued {
+    /// As this user text, which Pi lists when a clear removes it.
+    Text(String),
+    /// As Pi's own extension message (a template send), which Pi never lists.
+    Template,
 }
 
 impl Attached {
@@ -337,6 +363,7 @@ impl PiHeadHost {
                 cwd: String::new(),
                 rpc: None,
                 handed: BTreeMap::new(),
+                stops: Arc::default(),
                 switching: Vec::new(),
                 refused: BTreeMap::new(),
             },
@@ -365,10 +392,11 @@ impl PiHeadHost {
     }
 
     /// The Pi started with `token` is stopping or gone: its session's state is unknown
-    /// until a Pi attaches it again.
+    /// until a Pi attaches it again, and what was handed to it and never landed has an
+    /// unknown outcome ([`Self::abandon_handed`]).
     pub fn release_pi(&self, token: &str) {
         self.hosted.lock().unwrap().remove(token);
-        let released: Vec<String> = {
+        let released: Vec<(String, BTreeMap<String, Handed>)> = {
             let mut attached = self.attached.lock().unwrap();
             attached
                 .values_mut()
@@ -380,12 +408,42 @@ impl PiHeadHost {
                 })
                 .map(|current| {
                     current.rpc = None;
-                    current.reference.clone()
+                    current.stops = Arc::default();
+                    (
+                        current.reference.clone(),
+                        std::mem::take(&mut current.handed),
+                    )
                 })
                 .collect()
         };
-        for reference in released {
+        for (reference, handed) in released {
+            self.abandon_handed(&reference, handed);
             self.state_changed(&reference);
+        }
+    }
+
+    /// Deliveries handed to a Pi that is gone or replaced, and never landed: the Pi next
+    /// bound never heard of them, so no landing for one can come, and whether the old
+    /// one stored it before it went can't be told. Each is recorded with an unknown
+    /// outcome, so the runner settles its run and no longer waits for its message.
+    fn abandon_handed(&self, reference: &str, handed: BTreeMap<String, Handed>) {
+        if handed.is_empty() {
+            return;
+        }
+        let mut ledger = self.ledger.lock().unwrap();
+        for id in handed.keys() {
+            match ledger.transition(
+                &DeliveryId(id.clone()),
+                ReceiptState::OutcomeUnknown,
+                crate::now(),
+            ) {
+                Ok(_) => {
+                    tracing::info!(target: "pi_head", session = %reference, delivery = %id, "a delivery handed to a Pi that is gone never landed; its outcome is unknown")
+                }
+                Err(error) => {
+                    tracing::warn!(target: "pi_head", session = %reference, delivery = %id, %error, "a delivery handed to a Pi that is gone could not be recorded with an unknown outcome")
+                }
+            }
         }
     }
 
@@ -434,9 +492,10 @@ impl PiHeadHost {
 
     /// Tie the attached session `key` to the Pi started with `token`: its run state now
     /// comes from that Pi's RPC pipe, starting with `get_state`, and its supervisor
-    /// learns it attached.
+    /// learns it attached. Each turn that Pi ends aborted has its queue looked at
+    /// ([`Self::after_abort`]).
     pub(crate) fn bind_launch(
-        &self,
+        self: &Arc<Self>,
         token: &str,
         key: &str,
         session: &SessionId,
@@ -447,7 +506,7 @@ impl PiHeadHost {
             let pi = hosted.get(token).ok_or("pi_head_not_hosted")?;
             (pi.rpc.clone(), pi.attach.clone())
         };
-        let reference = {
+        let (reference, abandoned) = {
             let mut attached = self.attached.lock().unwrap();
             let current = attached
                 .get_mut(key)
@@ -457,19 +516,37 @@ impl PiHeadHost {
                 .rpc
                 .as_ref()
                 .is_some_and(|(bound, _)| bound == token);
+            let mut abandoned = BTreeMap::new();
             if !same {
                 // What was handed to another Pi can't be judged by this one's counts.
-                current.handed.clear();
+                abandoned = std::mem::take(&mut current.handed);
+                current.stops = Arc::default();
             }
             current.rpc = Some((token.to_owned(), rpc.clone()));
             current.cwd = cwd.to_owned();
-            current.reference.clone()
+            (current.reference.clone(), abandoned)
         };
+        self.abandon_handed(&reference, abandoned);
         let listener = self.listener.read().unwrap().clone();
         let changed = reference.clone();
+        let (host, pipe, bound) = (Arc::downgrade(self), Arc::downgrade(&rpc), key.to_owned());
+        let seen = std::sync::atomic::AtomicU64::new(rpc.aborts());
         rpc.on_change(Arc::new(move || {
             if let Some(listener) = &listener {
                 listener(&changed);
+            }
+            // Runs on the task reading Pi's stdout, so what an aborted turn needs, which
+            // waits on Pi, runs on its own task.
+            let Some(pipe) = pipe.upgrade() else {
+                return;
+            };
+            let aborts = pipe.aborts();
+            if seen.swap(aborts, std::sync::atomic::Ordering::SeqCst) == aborts {
+                return;
+            }
+            if let Some(host) = host.upgrade() {
+                let key = bound.clone();
+                tokio::spawn(async move { host.after_abort(&key, &pipe).await });
             }
         }));
         attach.send_replace(AttachState::Attached);
@@ -589,11 +666,16 @@ impl PiHeadHost {
         };
         // How many messages Pi had stored before it got this one: a stop that leaves
         // the count here means this one never left Pi's queue.
-        let stored = current.rpc.as_ref().map(|(_, rpc)| rpc.stored());
+        let stored = current
+            .rpc
+            .as_ref()
+            .map(|(_, rpc)| (rpc.stored(), rpc.aborts()));
         let ledger = self.ledger.lock().unwrap();
         let reference = current.reference.clone();
         // `None`: the push had already left the row before this claim.
         let mut found: Option<Claim> = None;
+        // How a steer handed now would wait in Pi's queue.
+        let mut queued: Option<Queued> = None;
         let notification = self.db.with_conn_fenced(|tx| {
             let transport = Tx::detached(tx, &reference);
             let (_, mut state) = transport.transport()?;
@@ -602,7 +684,12 @@ impl PiHeadHost {
                 return Ok(None);
             };
             let notification = match pushes.remove(index) {
-                Push::Deliver { id, .. } => {
+                Push::Deliver { id, request } => {
+                    queued =
+                        (request.class == DeliveryClass::Steer).then(|| match request.template {
+                            Some(_) => Queued::Template,
+                            None => Queued::Text(request.text.clone()),
+                        });
                     // A push still in the row can outlive its receipt's acceptance, for
                     // example when its hold expired. Only an accepted receipt is handed.
                     match receipt_state(tx, &id)? {
@@ -646,8 +733,15 @@ impl PiHeadHost {
             },
         };
         drop(ledger);
-        if let (Some(stored), Some(_)) = (stored, &notification) {
-            current.handed.insert(id.to_owned(), stored);
+        if let (Some((at, aborts)), Some(_)) = (stored, &notification) {
+            current.handed.insert(
+                id.to_owned(),
+                Handed {
+                    at,
+                    aborts,
+                    steer: queued,
+                },
+            );
         }
         drop(attached);
         if let Some(notification) = notification {
@@ -745,7 +839,7 @@ impl PiHeadHost {
             let cleared: Vec<String> = current
                 .handed
                 .iter()
-                .filter(|(id, handed_at)| before.contains(*id) && **handed_at == stored)
+                .filter(|(id, handed)| before.contains(*id) && handed.at == stored)
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in &cleared {
@@ -753,11 +847,17 @@ impl PiHeadHost {
             }
             (cleared, current.reference.clone())
         };
+        self.withdraw_cleared(&reference, &cleared);
+    }
+
+    /// Records each of `cleared`, deliveries handed to Pi that a clear removed from Pi's
+    /// queue, as not delivered, and names them to the extension.
+    fn withdraw_cleared(&self, reference: &str, cleared: &[String]) {
         if cleared.is_empty() {
             return;
         }
         let mut ledger = self.ledger.lock().unwrap();
-        for id in &cleared {
+        for id in cleared {
             let withdrawn = ledger.transition(
                 &DeliveryId(id.clone()),
                 ReceiptState::NotSent {
@@ -777,7 +877,7 @@ impl PiHeadHost {
         drop(ledger);
         // The extension still holds each one as handed and not yet stored, and hands Pi
         // nothing more until it is stored, so the watch row names the cleared ones.
-        let named = self.store.write(&reference, |tx| {
+        let named = self.store.write(reference, |tx| {
             let (_, mut state) = tx.transport()?;
             let mut named: Vec<Value> = state[CLEARED].as_array().cloned().unwrap_or_default();
             named.extend(cleared.iter().map(|id| json!(id)));
@@ -790,8 +890,119 @@ impl PiHeadHost {
         if let Err(error) = named {
             tracing::warn!(target: "pi_head", session = %reference, %error, "the deliveries a stop cleared could not be named to the extension");
         }
-        self.offer(&reference);
-        self.state_changed(&reference);
+        self.offer(reference);
+        self.state_changed(reference);
+    }
+
+    /// The lock taken by whatever clears the queue of `rpc`, the Pi session `key` is
+    /// bound to, after an aborted turn; `None` once the session is bound to no Pi or
+    /// another.
+    fn stops_of(&self, key: &str, rpc: &Arc<PiRpc>) -> Option<Arc<tokio::sync::Mutex<u64>>> {
+        self.attached
+            .lock()
+            .unwrap()
+            .get(key)
+            .filter(|current| current.rpc().is_some_and(|bound| Arc::ptr_eq(&bound, rpc)))
+            .map(|current| current.stops.clone())
+    }
+
+    /// Pi ended a turn aborted, an abort the module may not have made: the extension
+    /// aborts a turn whose model step it refuses. Pi keeps its queue through an abort, so
+    /// a steer handed for that turn and still queued would run only with some later run,
+    /// and the extension hands Pi nothing more while it waits for that steer to be stored.
+    /// So the queue is looked at ([`Self::clear_after_abort`]), once for each aborted
+    /// turn: a stop the module made does it itself.
+    async fn after_abort(&self, key: &str, rpc: &Arc<PiRpc>) {
+        let Some(stops) = self.stops_of(key, rpc) else {
+            return;
+        };
+        let mut handled = stops.lock().await;
+        let aborts = rpc.aborts();
+        if aborts <= *handled {
+            return;
+        }
+        *handled = aborts;
+        self.clear_after_abort(key, rpc, aborts).await;
+    }
+
+    /// After Pi's `aborts`th aborted turn: clears Pi's queue when a steer handed for that
+    /// turn may still wait in it, and records each one the clear removed as not
+    /// delivered, naming it to the extension.
+    ///
+    /// Only a steer Pi never stored can wait in Pi's queue, and only one handed before
+    /// that aborted turn was seen: one handed later went to an idle Pi, which runs or
+    /// stores it at once. A user steer must be among the texts Pi lists as removed: one
+    /// Pi doesn't list hadn't reached the queue yet (its input hooks were still running),
+    /// and it starts a run of its own. A template steer Pi queues as its own message,
+    /// which it never lists; one it gets while idle it stores at once, so one Pi never
+    /// stored was in the queue.
+    async fn clear_after_abort(&self, key: &str, rpc: &Arc<PiRpc>, aborts: u64) {
+        let waiting = |handed: &Handed, stored: u64| {
+            handed.steer.is_some() && handed.at == stored && handed.aborts < aborts
+        };
+        let candidates = self.stops_of(key, rpc).is_some()
+            && self
+                .attached
+                .lock()
+                .unwrap()
+                .get(key)
+                .is_some_and(|current| {
+                    let stored = rpc.stored();
+                    current
+                        .handed
+                        .values()
+                        .any(|handed| waiting(handed, stored))
+                });
+        if !candidates {
+            return;
+        }
+        let mut listed = match rpc.clear_queue().await {
+            Ok(listed) => listed,
+            Err(error) => {
+                tracing::warn!(target: "pi_head", %error, "Pi's queue could not be cleared after an aborted turn");
+                return;
+            }
+        };
+        let stored = rpc.stored();
+        let (cleared, reference) = {
+            let mut attached = self.attached.lock().unwrap();
+            let Some(current) = attached
+                .get_mut(key)
+                .filter(|current| current.rpc().is_some_and(|bound| Arc::ptr_eq(&bound, rpc)))
+            else {
+                return;
+            };
+            let cleared: Vec<String> = current
+                .handed
+                .iter()
+                .filter(|(_, handed)| waiting(handed, stored))
+                .filter(|(_, handed)| match (&handed.steer, &mut listed) {
+                    (Some(Queued::Template), _) => true,
+                    // Pi's answer was too long to read: it listed a long message, and
+                    // the steer waiting is the one the extension handed.
+                    (Some(Queued::Text(_)), None) => true,
+                    (Some(Queued::Text(text)), Some(listed)) => {
+                        match listed.iter().position(|removed| removed == text) {
+                            Some(index) => {
+                                listed.remove(index);
+                                true
+                            }
+                            None => false,
+                        }
+                    }
+                    (None, _) => false,
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &cleared {
+                current.handed.remove(id);
+            }
+            (cleared, current.reference.clone())
+        };
+        if !cleared.is_empty() {
+            tracing::info!(target: "pi_head", session = %reference, cleared = cleared.len(), "Pi's queue was cleared after an aborted turn");
+        }
+        self.withdraw_cleared(&reference, &cleared);
     }
 
     /// Whether Pi can take another model now: idle, with no delivery waiting for the
@@ -808,7 +1019,7 @@ impl PiHeadHost {
             .lock()
             .unwrap()
             .get(key)
-            .is_some_and(|current| current.handed.values().any(|at| *at == stored))
+            .is_some_and(|current| current.handed.values().any(|handed| handed.at == stored))
         {
             return Ok(false);
         }
@@ -823,9 +1034,12 @@ impl PiHeadHost {
     }
 
     /// Before a run-starting delivery goes out, have Pi run the model its run was
-    /// started under: `set_model` when Pi runs another model, or to bring back Pi's own
-    /// thinking level after a run that named one, then `set_thinking_level` for a run
-    /// whose variant names a level. Deliveries switch in the order they arrive.
+    /// started under, at its variant's thinking level, or for a run with no variant at
+    /// the level a fresh session would start the model at ([`PiRpc::reset_level`]): Pi
+    /// starts at whatever level its session last ran, and a model switch keeps the
+    /// level, so the module sets the level whenever Pi isn't known to run it. A variant Pi
+    /// would run at another level, because the model doesn't support it, refuses the run
+    /// before its delivery reaches Pi. Deliveries switch in the order they arrive.
     async fn run_model(
         &self,
         key: &str,
@@ -864,7 +1078,13 @@ impl PiHeadHost {
         }
         let level = model.variant.as_deref();
         let switch = rpc.model() != Some((model.provider.clone(), model.model.clone()));
-        if switch || rpc.level().as_deref() != level {
+        let ready = !switch
+            && match (level, rpc.level()) {
+                (None, Level::Default) => true,
+                (Some(wanted), Level::Set(running)) => running == wanted,
+                _ => false,
+            };
+        if !ready {
             if let Some(level) = level.filter(|level| !THINKING_LEVELS.contains(level)) {
                 let error = format!(
                     "{level} isn't one of Pi's thinking levels ({})",
@@ -875,13 +1095,29 @@ impl PiHeadHost {
             if !self.quiet(key, reference, &rpc)? {
                 return Ok(ModelStep::Wait);
             }
-            let mut applied = Ok(());
-            if switch || level.is_none() {
-                applied = rpc.set_model(&model.provider, &model.model).await;
-            }
-            if let (Ok(()), Some(level)) = (&applied, level) {
-                applied = rpc.set_thinking_level(level).await;
-            }
+            let applied = match level {
+                None => rpc.reset_level(&model.provider, &model.model, switch).await,
+                Some(level) => {
+                    let mut applied = Ok(());
+                    if switch {
+                        applied = rpc.set_model(&model.provider, &model.model).await;
+                    }
+                    match applied {
+                        Ok(()) => match rpc.set_thinking_level(level).await {
+                            Ok(Some(running)) if running != level => {
+                                let error = format!(
+                                    "Pi runs {}/{} at thinking level {running}, not {level}: the model doesn't support {level}",
+                                    model.provider, model.model
+                                );
+                                return self.refuse_model(key, reference, request, error);
+                            }
+                            Ok(_) => Ok(()),
+                            Err(error) => Err(error),
+                        },
+                        Err(error) => Err(error),
+                    }
+                }
+            };
             match applied {
                 Ok(()) => {
                     tracing::info!(target: "pi_head", session = %reference, provider = %model.provider, model = %model.model, variant = ?model.variant, "Pi runs the model of the run its next delivery starts")
@@ -1106,12 +1342,19 @@ impl Host for PiHeadHost {
     /// Only a delivery handed to Pi by the time Pi answered the clear can have been in
     /// the queue it cleared, so those are noted then. The answer to `abort` can come well
     /// after Pi settled, and a delivery handed to the idle Pi in between is one Pi runs:
-    /// it is left handed, so its run ends from what Pi stores.
+    /// it is left handed, so its run ends from what Pi stores. A steer handed after the
+    /// clear while the turn was still stopping waits in Pi's queue through the abort, so
+    /// the queue is looked at again once Pi settled ([`Self::clear_after_abort`]).
     async fn interrupt(&self, key: &str, session: &SessionId) -> Result<(), InterruptError> {
         let (reference, rpc) = self
             .bound(key, session)
             .ok_or(InterruptError::SessionGone)?;
         let rpc = rpc.ok_or(InterruptError::TransportUnavailable)?;
+        // The turn this aborts is dealt with here, not again by `after_abort`.
+        let stops = self
+            .stops_of(key, &rpc)
+            .ok_or(InterruptError::TransportUnavailable)?;
+        let mut handled = stops.lock().await;
         let before = match rpc.stop_turn(|| self.handed_now(key)).await {
             Ok(before) => before,
             Err(error) => {
@@ -1120,6 +1363,8 @@ impl Host for PiHeadHost {
             }
         };
         self.record_cleared(key, &rpc, &before);
+        *handled = rpc.aborts();
+        self.clear_after_abort(key, &rpc, *handled).await;
         Ok(())
     }
 
