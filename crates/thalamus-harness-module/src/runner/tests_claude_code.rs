@@ -425,8 +425,8 @@ impl Rig {
         }
     }
 
-    /// Index `messages` under the numbers given, as a build before this one left them
-    /// behind when a move to a new line removed their entries.
+    /// Index `messages` under the numbers given, as a lifetime index keeps the numbers of
+    /// entries a move to a new line removed when nothing forgets them.
     fn left_behind(&self, messages: &[(&Value, u64)]) {
         self._f
             .store
@@ -538,13 +538,13 @@ async fn a_message_resent_after_a_dropped_turn_is_stored_on_the_new_line() {
     );
 }
 
-/// A session a build before this one left with a history line missing a message the
-/// journal holds: a dropped turn left the message's number behind in the lifetime index,
-/// so the message was never stored on the line again, and every turn since rewrote the
-/// line from that message on, storing only the messages the index had never seen. Its
-/// next pass rewrites the line once, which forgets every number left behind (one of a
-/// message the journal no longer names among them), and stores every message the journal
-/// holds. The turn after that only extends the line.
+/// A session whose history line is missing a message the journal holds: a dropped turn
+/// left the message's number behind in the lifetime index, so intake that takes any
+/// indexed message for a stored one never stored it on the line again, and every turn
+/// since rewrote the line from that message on, storing only the messages the index had
+/// never seen. Its next pass rewrites the line once, which forgets every number left
+/// behind (one of a message the journal no longer names among them), and stores every
+/// message the journal holds. The turn after that only extends the line.
 #[tokio::test]
 async fn a_line_missing_a_resent_message_is_rebuilt_whole_at_the_next_pass() {
     let rig = Rig::new("").await;
@@ -553,7 +553,7 @@ async fn a_line_missing_a_resent_message_is_rebuilt_whole_at_the_next_pass() {
     let (answer, prompt) = (says("assistant", "An answer."), says("user", "And then?"));
     let (newest, next) = (says("assistant", "Another."), says("user", "Last one."));
     let gone = says("user", "first try");
-    // The line as the broken build left it: the first message, then only the newest turn.
+    // The line as it was left: the first message, then only the newest turn.
     rig.append(&[
         blob(&first),
         blob(&newest),
@@ -578,7 +578,7 @@ async fn a_line_missing_a_resent_message_is_rebuilt_whole_at_the_next_pass() {
         ),
     ]);
     rig.catch_up().await;
-    rig.holds_the_journal("the pass after the fix").await;
+    rig.holds_the_journal("the next pass").await;
     assert_eq!(rig.runner.stored_mids(&rig.reference()).unwrap().len(), 6);
     assert_eq!(rig.history_version().await, version + 1, "one rewrite");
     let gone = crate::claude_code::journal::message_hash(&gone);
@@ -620,7 +620,7 @@ async fn a_message_whose_number_a_line_left_behind_is_stored_when_the_line_reach
         request("r1", Some("r0"), 1, &[&reminder, &answer]),
     ]);
     rig.catch_up().await;
-    rig.holds_the_journal("the pass after the fix").await;
+    rig.holds_the_journal("the next pass").await;
     assert_eq!(rig.runner.stored_mids(&rig.reference()).unwrap().len(), 3);
     assert_eq!(rig.history_version().await, version, "no rewrite");
 }

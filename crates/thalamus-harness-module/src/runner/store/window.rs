@@ -168,13 +168,13 @@ impl Tx<'_> {
     /// After the session moved to `lineage` by copying the entries that survived a host's
     /// rewrite, forget every number the lifetime index holds for a message the line
     /// doesn't hold: the removed entries' numbers, as cutting a line in place forgets them
-    /// (`Tx::truncate_line`), and any number an earlier move left behind (a build before
-    /// this one kept them all). A host that sends one of those messages again then has it
-    /// stored as new, and intake treats it as new throughout: its run, its events and its
-    /// calls. Numbers below the line's retained window stay, since a compaction cut removed
-    /// those entries from the window, not from the history. The work is one lookup per
-    /// index row the session holds from the window's first number on, which a copy (it
-    /// writes every surviving entry again) already exceeds.
+    /// (`Tx::truncate_line`), and any number an earlier move left behind. A host that sends
+    /// one of those messages again then has it stored as new, and intake treats it as new
+    /// throughout: its run, its events and its calls. Numbers below the line's retained
+    /// window stay, since a compaction cut removed those entries from the window, not from
+    /// the history. The work is one lookup per index row the session holds from the
+    /// window's first number on: one per entry the copy wrote again, plus one per message
+    /// the line no longer holds.
     pub(crate) fn forget_numbers_off_line(&self, lineage: &str) -> rusqlite::Result<()> {
         let first = self.window_first(lineage)?;
         self.tx.execute(
