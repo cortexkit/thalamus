@@ -82,10 +82,9 @@ test("extension walk cost at 1k and 150k entries", { skip: process.env.THALAMUS_
     const current = fake<HostPlan>({ through, items: [] });
     await measure("rows of a plan cut 700 entries back", manager, () => `${activeRows(manager, current).length} rows`);
 
-    // A head the module holds up to its newest entry, attaching after Pi started.
-    const mids = Array.from({ length: size }, (_, n) => id(n));
-    const acknowledged = { lineage: "line", first_ordinal: 0, acked: { mid: id(size - 1), ordinal: size - 1 },
-      ordinals: [{ from: 0, mids }] };
+    // A head the module holds up to its newest entry, attaching after Pi started. The
+    // module's open answer names its newest entry, never every entry it holds.
+    const acknowledged = { lineage: "line", first_ordinal: 1, acked: { mid: id(size - 1), ordinal: size } };
     const before = heap();
     const recovered = windowOf(acknowledged);
     await measure("first handoff of a head already acknowledged", manager, async () => {
