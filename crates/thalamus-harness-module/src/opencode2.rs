@@ -1020,8 +1020,9 @@ impl Opencode2Host {
                 rows.extend(finished(fresh));
                 Held::new(rows, false)
             }
-            // `after` isn't in the session's list (it went after the check by id, or the
-            // list hides it): what was read is the whole session.
+            // The anchor is missing from the session's list though the check by id found
+            // it: it was removed after that check, or the list leaves it out. What was read
+            // is the whole session.
             (Some(_), None) => {
                 fresh.reverse();
                 Held::new(finished(fresh), true)

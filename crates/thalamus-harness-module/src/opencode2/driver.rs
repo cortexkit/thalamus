@@ -246,8 +246,10 @@ impl Driver {
             match client.session_log(&native, after).await {
                 Ok(log) => {
                     if let Some(synced) = log.synced {
-                        // A copy read from here on holds every change up to `synced`,
-                        // and the stream brings the ones after it.
+                        // The log was read through `synced`, and the event stream brings
+                        // every change after it: a transcript read from now on is
+                        // current through `synced`, so a later reconnect reads the log
+                        // from there.
                         let mut seqs = self.seqs.lock().unwrap();
                         let seen = seqs.entry(native.clone()).or_default();
                         *seen = (*seen).max(synced);
@@ -1743,6 +1745,14 @@ mod live {
             assert_eq!(replies.keys().collect::<Vec<_>>(), ["msg_3"]);
         }
 
+        /// What `queue` holds, failing rather than waiting when it holds nothing.
+        async fn taken(queue: &Queue) -> (Vec<Value>, bool) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), queue.take())
+                .await
+                .expect("nothing was queued")
+                .unwrap()
+        }
+
         /// Where the event stream dropped and connected again, the reply being written
         /// streams nothing more: a content item it started while the stream was down
         /// would put its later fragments under the wrong part. Readers are told words are
@@ -1774,7 +1784,7 @@ mod live {
             // so its next text is item 2.
             push("session.text.started", at("msg_a", 1));
             push("session.text.delta", delta("msg_a", 1, "lo"));
-            let (events, dropped) = queue.take().await.unwrap();
+            let (events, dropped) = taken(&queue).await;
             assert!(!dropped);
             let (frames, lost) = batch(&mut replies, &events);
             assert!(lost, "readers weren't told words are missing");
@@ -1788,7 +1798,7 @@ mod live {
             );
             push("session.text.started", at("msg_b", 0));
             push("session.text.delta", delta("msg_b", 0, "next"));
-            let (events, _) = queue.take().await.unwrap();
+            let (events, _) = taken(&queue).await;
             let (frames, lost) = batch(&mut replies, &events);
             assert!(!lost);
             assert_eq!(
@@ -1796,7 +1806,7 @@ mod live {
                 [json!({"type": "text_delta", "mid": "msg_b", "part": "0", "delta": "next"})]
             );
             queue.reconnected();
-            let (events, _) = queue.take().await.unwrap();
+            let (events, _) = taken(&queue).await;
             assert_eq!(batch(&mut HashMap::new(), &events), (Vec::new(), false));
         }
     }
@@ -2180,7 +2190,10 @@ mod tests {
         .unwrap();
         driver.connected(&client).await;
         for queue in queues {
-            let (events, _) = queue.take().await.unwrap();
+            let (events, _) = tokio::time::timeout(std::time::Duration::from_secs(5), queue.take())
+                .await
+                .expect("the reconnect queued nothing")
+                .unwrap();
             let mut replies = HashMap::from([("msg_a".to_owned(), live::Reply::default())]);
             let (frames, lost) = live::batch(&mut replies, &events);
             assert!(frames.is_empty() && lost, "{events:?}");
