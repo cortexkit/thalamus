@@ -815,7 +815,8 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
 /// Which run endings back the run's account off, and until when, for the run errors both
 /// hosts write: Claude Code's from the status on its `result` and the wait its gateway
 /// saw, OpenCode 2's from its error type. Only a transient provider failure does, and a
-/// rate limit never does: routing hears of a 429 as `account_limit_exhausted` instead.
+/// rate limit never does here: routing hears of a 429 as `account_limit_exhausted`, or,
+/// when it never did, from [`RunEnd::rate_limit_until`].
 #[test]
 fn only_a_transient_failure_that_is_no_rate_limit_backs_off() {
     let ended = |state: &str, error: Value| RunEnd {
@@ -868,6 +869,70 @@ fn only_a_transient_failure_that_is_no_rate_limit_backs_off() {
     };
     assert_eq!(untimed.backoff_until(), None);
     assert_eq!(RunEnd::default().backoff_until(), None);
+}
+
+/// Which run endings count as a rate limit the account backs off for when routing never
+/// heard of it as `account_limit_exhausted`, and until when: exactly the transient failures
+/// [`RunEnd::backoff_until`] leaves out, timed the same way, from the error's structured
+/// status, type and retry wait alone.
+#[test]
+fn a_rate_limit_ending_a_run_is_timed_like_any_transient_failure() {
+    let ended = |state: &str, error: Value| RunEnd {
+        state: state.into(),
+        error: Some(error),
+        ended_at_ms: Some(10_000),
+    };
+    for (error, until) in [
+        // Claude Code's 429 with the wait its gateway saw, and OpenCode 2's rate-limit
+        // type with no status and no wait.
+        (
+            json!({"class": "transient", "message": "m", "provider_code": "rate_limit",
+                "status": 429, "retry_after_secs": 30.0}),
+            Some(40_000),
+        ),
+        (
+            json!({"class": "transient", "message": "m", "provider_code": "provider.rate-limit"}),
+            Some(15_000),
+        ),
+        // Transient failures that are no rate limit, and a 429-sounding message.
+        (
+            json!({"class": "transient", "message": "m", "provider_code": "overloaded",
+                "status": 529}),
+            None,
+        ),
+        (
+            json!({"class": "transient", "message": "429 rate limited",
+                "provider_code": "provider.transport"}),
+            None,
+        ),
+        // Not transient.
+        (
+            json!({"class": "permanent", "message": "m", "provider_code": "x", "status": 429}),
+            None,
+        ),
+    ] {
+        assert_eq!(
+            ended("error", error.clone()).rate_limit_until(),
+            until,
+            "{error}"
+        );
+        if until.is_some() {
+            assert_eq!(
+                ended("error", error.clone()).backoff_until(),
+                None,
+                "{error}"
+            );
+        }
+    }
+    let limited = json!({"class": "transient", "message": "m", "provider_code": "rate_limit",
+        "status": 429});
+    assert_eq!(ended("cancelled", limited.clone()).rate_limit_until(), None);
+    let untimed = RunEnd {
+        ended_at_ms: None,
+        ..ended("error", limited)
+    };
+    assert_eq!(untimed.rate_limit_until(), None);
+    assert_eq!(RunEnd::default().rate_limit_until(), None);
 }
 
 /// Which run endings count as the provider refusing the run's credential, for the run

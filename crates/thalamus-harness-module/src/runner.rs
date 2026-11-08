@@ -383,6 +383,13 @@ pub const GROUPS_PI: &[&str] = &[
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
+    // Every account routing admits for a run here is one the runner asked for itself
+    // (`route.account_for`, through the relay Pi's auth plugin calls), and the runner
+    // tells routing what blocks it (`crate::routing::Relay`): `account_limit_exhausted`
+    // from the auth plugin's limit report, `transient_backoff` when a run ends on a
+    // transient failure or on a rate limit no limit report covered, and
+    // `credential_refused` for a refused API key.
+    groups::ADMISSION_REPORTS,
 ];
 /// The delivery list modes Pi heads take (runner contract `delivery_order_modes`).
 const PI_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
@@ -545,6 +552,13 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // rebuilds the head's request, checks it against the digest recorded when it was
     // served, and appends the fork's questions (`runner::fork`).
     groups::FORK_ANSWER,
+    // Every account routing admits for a run here is one the runner asked for itself
+    // (`route.account_for`, through the relay OpenCode 2's auth plugin calls), and the
+    // runner tells routing what blocks it (`crate::routing::Relay`):
+    // `account_limit_exhausted` from the auth plugin's limit report, `transient_backoff`
+    // when a run ends on a transient failure or on a rate limit no limit report covered,
+    // and `credential_refused` for a refused API key.
+    groups::ADMISSION_REPORTS,
 ];
 pub const OPS_OPENCODE2: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -618,6 +632,12 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::TRANSCRIPT_READS,
     groups::HOST_HISTORY,
     groups::HISTORY_DISPLAY,
+    // The gateway asks routing for each model request's account through the runner's
+    // relay (`route.account_for`), and routing hears what blocks it from the runner: the
+    // gateway's `account_limit_exhausted` for every 429, and `transient_backoff` when a
+    // run ends on a transient failure (`crate::routing::Relay`). The gateway signs in only
+    // with subscriptions, which never send `credential_refused`.
+    groups::ADMISSION_REPORTS,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,

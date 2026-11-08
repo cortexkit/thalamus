@@ -1,7 +1,8 @@
 //! What routing hears when a run of an admission the runner holds ends: a run that ended
-//! on a transient provider failure backs its account off (`transient_backoff`), and one
-//! whose API key the provider refused blocks that key (`credential_refused`), before the
-//! admission is released, end to end from the host's failed reply to the relay.
+//! on a transient provider failure backs its account off (`transient_backoff`), as does
+//! one that ended on a rate limit routing never heard of as `account_limit_exhausted`,
+//! and one whose API key the provider refused blocks that key (`credential_refused`),
+//! before the admission is released, end to end from the host's failed reply to the relay.
 use super::*;
 use crate::routing::tests::Fake;
 use crate::routing::Relay;
@@ -189,6 +190,57 @@ async fn a_rate_limit_is_reported_as_account_limit_exhausted_only() {
         ["account_limit_exhausted", "run_finished"],
         "{o:?}"
     );
+}
+
+/// A rate limit routing never heard of as `account_limit_exhausted`, as when the host's
+/// auth plugin reports none for it, backs the admitted account off once, until the
+/// provider's wait is over, ahead of the admission's release. Otherwise the run would end
+/// telling routing nothing, and routing would keep admitting the account.
+#[tokio::test]
+async fn a_rate_limit_no_report_covered_backs_the_account_off_once() {
+    let (f, _binding, session, fake) = started_as("apikey").await;
+    fail(
+        &f,
+        &session,
+        json!({"type": "provider.rate-limit", "message": "slow down", "status": 429,
+            "retryAfterMs": 30_000}),
+    )
+    .await;
+    let o = observed(&fake, 2).await;
+    assert_eq!(kinds(&o), ["transient_backoff", "run_finished"], "{o:?}");
+    let admission = o[0]["admission_id"].as_str().unwrap();
+    assert_eq!(o[1]["admission_id"], admission);
+    assert_eq!(
+        o[0],
+        json!({"kind": "transient_backoff", "admission_id": admission,
+            "event_id": format!("{admission}:end:transient_backoff"),
+            "retry_at_ms": FAILED_AT + 30_000})
+    );
+}
+
+/// An `exhausted` report the relay drops (it names no usage window routing knows) never
+/// reached routing, so it covers nothing: on a subscription sign-in too, the run that then
+/// ends on OpenCode 2's rate-limit type, here with no status and no wait, backs the
+/// account off for routing's default of 5 seconds.
+#[tokio::test]
+async fn a_dropped_limit_report_leaves_the_rate_limit_to_back_the_account_off() {
+    let (f, _binding, session, fake) = started_as("oauth").await;
+    f.runner
+        .route_account(
+            &session,
+            &json!({"op": "report", "sequence": 1, "report": {"account_id": "a",
+                "credential_id": "c", "outcome": "exhausted"}}),
+        )
+        .await;
+    fail(
+        &f,
+        &session,
+        json!({"type": "provider.rate-limit", "message": "slow down"}),
+    )
+    .await;
+    let o = observed(&fake, 2).await;
+    assert_eq!(kinds(&o), ["transient_backoff", "run_finished"], "{o:?}");
+    assert_eq!(o[0]["retry_at_ms"], FAILED_AT + 5_000);
 }
 
 /// A run routing admitted nothing for, such as one whose host chose its own account,

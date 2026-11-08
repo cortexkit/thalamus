@@ -342,6 +342,8 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::APP_READERS,
         groups::STEER,
         groups::QUEUE,
+        // The gateway's admissions are the runner's own, and it reports what blocks them.
+        groups::ADMISSION_REPORTS,
     ] {
         assert!(decoded.declares(group), "{group}");
     }

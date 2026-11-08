@@ -759,7 +759,11 @@ async fn a_notes_live_event_names_its_form_as_its_fact_does_and_a_rides_leaves_i
     };
     let note = event("note-1");
     assert_eq!(fact("note-1")["delivered_as"], "turn_system");
-    assert_eq!(note["delivered_as"], fact("note-1")["delivered_as"], "{note}");
+    assert_eq!(
+        note["delivered_as"],
+        fact("note-1")["delivered_as"],
+        "{note}"
+    );
     let decoded = cortexkit_role_llm_runner::live::LiveEvent::decode_strict(&note).unwrap();
     let cortexkit_role_llm_runner::live::LiveEvent::NoticeDelivered(decoded) = decoded else {
         panic!("not a notice event: {note}");

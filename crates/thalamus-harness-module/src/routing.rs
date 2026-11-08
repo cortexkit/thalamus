@@ -165,20 +165,46 @@ impl RunEnd {
     /// clock right after that attempt came back, which is close enough for a wait
     /// measured in seconds.
     fn backoff_until(&self) -> Option<u64> {
+        let error = self.transient()?;
+        // A rate limit is routing's `account_limit_exhausted`, which the gateway sends for
+        // every 429 and the auth plugins send as their `exhausted` reports. Reporting the
+        // same refusal again as a backoff would tell routing of one event twice. One no
+        // limit report covered is backed off at the release instead
+        // ([`Self::rate_limit_until`]).
+        if rate_limited(&error) {
+            return None;
+        }
+        self.wait_over(&error)
+    }
+
+    /// [`Self::backoff_until`] for a run that ended on the provider's rate limit (an HTTP
+    /// 429, or OpenCode 2's own rate-limit type when it kept no status): until when the
+    /// account should stay off new admissions if routing never heard of that limit as
+    /// `account_limit_exhausted`. An auth plugin reports a 429 only when it names a usage
+    /// window routing knows, so a plain rate limit, such as an API key's per-minute one,
+    /// would otherwise end the run telling routing nothing. Read from the same structured
+    /// members as any transient failure, never the message.
+    fn rate_limit_until(&self) -> Option<u64> {
+        let error = self.transient()?;
+        if !rate_limited(&error) {
+            return None;
+        }
+        self.wait_over(&error)
+    }
+
+    /// The run's error, when the run ended on a transient provider failure.
+    fn transient(&self) -> Option<cortexkit_role_llm_runner::run::RunError> {
         if self.state != "error" {
             return None;
         }
         let error: cortexkit_role_llm_runner::run::RunError =
             serde_json::from_value(self.error.clone()?).ok()?;
-        if error.class != "transient" {
-            return None;
-        }
-        // A rate limit is routing's `account_limit_exhausted`, which the gateway sends for
-        // every 429 and the auth plugins send as their `exhausted` reports. Reporting the
-        // same refusal again as a backoff would tell routing of one event twice.
-        if error.status == Some(429) || error.provider_code == "provider.rate-limit" {
-            return None;
-        }
+        (error.class == "transient").then_some(error)
+    }
+
+    /// When the provider's wait after `error` is over: the wait it named, else routing's
+    /// default, counted from the run's end.
+    fn wait_over(&self, error: &cortexkit_role_llm_runner::run::RunError) -> Option<u64> {
         let wait_ms = error
             .retry_after_secs
             .filter(|secs| secs.is_finite() && *secs >= 0.0)
@@ -207,6 +233,12 @@ impl RunEnd {
         error.class == "auth_required"
             && (matches!(error.status, Some(401 | 403)) || error.provider_code == "provider.auth")
     }
+}
+
+/// Whether a run error is the provider's rate limit: an HTTP 429, or OpenCode 2's own
+/// rate-limit type, which it sets even when it keeps no status.
+fn rate_limited(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
+    error.status == Some(429) || error.provider_code == "provider.rate-limit"
 }
 
 #[derive(Clone)]
@@ -286,6 +318,12 @@ pub(crate) struct Relay {
     counters: Arc<Counters>,
     // Retain keys after run end so late replies cannot log the same run again.
     no_choice_logged: Mutex<BTreeSet<(String, String)>>,
+    /// The held admissions routing has been told of as `account_limit_exhausted`, by
+    /// admission id, until their run releases them. A run ending on a rate limit routing
+    /// never heard of this way backs its last admission's account off instead (see
+    /// [`RunEnd::rate_limit_until`]); one it did hear of gets nothing more, so routing
+    /// never counts the same 429 twice.
+    limited: Mutex<BTreeSet<String>>,
 }
 
 impl Relay {
@@ -346,6 +384,7 @@ impl Relay {
             reports,
             counters,
             no_choice_logged: Mutex::new(BTreeSet::new()),
+            limited: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -583,7 +622,14 @@ impl Relay {
         fields["admission_id"] = json!(admission.id);
         fields["event_id"] = json!(format!("{}:{sequence}:{kind}", admission.id));
         match self.reports.try_send((admission.module.clone(), fields)) {
-            Ok(()) => {}
+            Ok(()) => {
+                if kind == "account_limit_exhausted" {
+                    self.limited
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(admission.id.clone());
+                }
+            }
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 counters.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "routing", "account observation queue full; observation dropped");
@@ -764,7 +810,9 @@ impl Relay {
     /// `run` ended as `end` says, its terminal record committed. Routing first hears why
     /// on the run's most recent admission, the one its final attempt went out on. A run
     /// that ended on a transient provider failure sends `transient_backoff`, so no runner
-    /// is admitted to that account until the provider's wait is over. A run whose API
+    /// is admitted to that account until the provider's wait is over. So does a run that
+    /// ended on a rate limit routing hasn't heard of as `account_limit_exhausted` for that
+    /// admission. A run whose API
     /// key the provider refused sends `credential_refused`, so routing stops handing that
     /// key out to anyone. Then the run's admissions are released as
     /// [`Relay::run_finished`] does. A run routing admitted nothing for, such as one
@@ -781,7 +829,24 @@ impl Relay {
         // Sent ahead of the release, through the same queue: routing reads the ending
         // while the admission is still held.
         if let (Some(last), Some(end)) = (released.last(), end) {
+            let limit_reported = self
+                .limited
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&last.id);
             if let Some(retry_at_ms) = end.backoff_until() {
+                self.observe(
+                    last,
+                    "end",
+                    "transient_backoff",
+                    json!({"retry_at_ms": retry_at_ms}),
+                );
+            } else if let Some(retry_at_ms) = end.rate_limit_until().filter(|_| !limit_reported) {
+                // The host's auth plugin didn't report this 429 (it names no usage window
+                // routing knows, or the plugin reports none), so routing would otherwise
+                // keep admitting the account. Logged to show which provider's plugin left
+                // its rate limits unreported.
+                tracing::info!(target: "routing", session_ref = session, run_id = run, provider = %last.provider, "a rate limit routing never heard of as account_limit_exhausted backs the account off instead");
                 self.observe(
                     last,
                     "end",
@@ -807,6 +872,10 @@ impl Relay {
         }
         for admission in released {
             self.observe(&admission, "end", "run_finished", json!({"run_id":run}));
+            self.limited
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&admission.id);
         }
     }
 }
