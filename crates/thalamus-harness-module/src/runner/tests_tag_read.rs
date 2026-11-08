@@ -1,0 +1,413 @@
+//! llm-runner `tag_read`: `session.read {tag, call_key}` answers the entry a part number
+//! named in the model request that made a call, as an opted-in read serves it, with the
+//! stored part's position. The number's meaning is the one it had when that request was
+//! rendered: a later request giving it to another part doesn't change it, and a number
+//! the request didn't show, or one never given, is `unknown_tag`. A call key that isn't
+//! one of the session's own calls on this runner, including a call an undo removed, is
+//! `unknown_call`. Only the session's owner on its own plain route may ask.
+//!
+//! These tests drive a session on the OpenCode 2 stand-in host and record what the
+//! runner records when a request is rendered (each part's number and the request's
+//! shown numbers) and when a call reaches it (the call's record), at chosen times.
+use super::stand_in::{binding_as, fixture, owner, Fixture};
+use super::*;
+use crate::neutral::store::CompactionStore;
+use crate::neutral::views::{Rendered, Shown};
+use store::tool_call_records::{CallState, ToolCallRecord};
+
+/// The number the tests give the person's message's text.
+const TAG: u64 = 7;
+
+/// A session whose first send carried the app's `client_message_id`, and the user
+/// message that send wrote, as an opted-in read serves it.
+struct Seeded {
+    f: Fixture,
+    reference: String,
+    person: Value,
+}
+
+impl Seeded {
+    fn mid(&self) -> &str {
+        self.person["mid"].as_str().unwrap()
+    }
+
+    fn numbers(&self) -> CompactionStore {
+        CompactionStore::open(self.f.store.clone()).unwrap()
+    }
+
+    /// A request rendered at `at`, showing the part numbers `kept` and every number
+    /// above `beyond`, as the runner records it when it renders the request.
+    fn rendered(&self, at: u64, kept: Vec<u64>, beyond: u64) {
+        let numbers = self.numbers();
+        let mut stored = numbers.load(&self.reference).unwrap();
+        stored.requests.push(Rendered {
+            at_ms: at,
+            view: None,
+            shown: Some(Shown::new(kept, beyond)),
+            estimate: None,
+        });
+        numbers.put(&self.reference, &stored).unwrap();
+    }
+
+    /// Number `number` given to part `part` of message `mid` by a request rendered at `at`.
+    fn numbered(&self, at: u64, number: u64, mid: &str, part: &str) {
+        self.numbers()
+            .record_numbers(&self.reference, at, &[(number, mid.into(), part.into())])
+            .unwrap();
+    }
+
+    /// The call keyed `key` reached the runner at `at`.
+    fn called(&self, key: &str, at: u64) {
+        let call = key.rsplit('/').next().unwrap();
+        let record = ToolCallRecord {
+            call_key: key.into(),
+            tool_call_id: call.into(),
+            incarnation: "incarnation".into(),
+            provider: "prefrontal-core".into(),
+            tool: "peer_send".into(),
+            schema_pin: "pin".into(),
+            args_digest: "digest".into(),
+            args: None,
+            execution_mode: None,
+            scope: "{}".into(),
+            deadline_at: at + 60_000,
+            state: CallState::Dispatched,
+            outcome: None,
+            provider_key: key.into(),
+            dispatches: 1,
+            withdrawal: None,
+        };
+        self.f
+            .runner
+            .store
+            .write(&self.reference, |tx| tx.record_tool_call(&record, at))
+            .unwrap();
+    }
+
+    async fn tag_read(&self, binding: &Binding, tag: u64, key: &str) -> Result<Value, Refusal> {
+        self.f
+            .call(
+                binding,
+                "session.read",
+                json!({"tag": tag, "call_key": key}),
+            )
+            .await
+    }
+}
+
+/// The opted-in read of the session's entries.
+async fn facts(f: &Fixture) -> Vec<Value> {
+    f.call(
+        &owner(),
+        "session.read",
+        json!({"from_ordinal": 1, "include_display_facts": true}),
+    )
+    .await
+    .unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// A session whose owner sent the person's words with the app's id for them, and the
+/// model's answer.
+async fn seeded() -> Seeded {
+    let f = fixture();
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt": "the person's words", "send_id": "person",
+            "client_message_id": "app-message-7",
+            "model": {"provider": "anthropic", "model": "claude-opus-5"}}),
+    )
+    .await
+    .unwrap();
+    f.host.answer(&f.host.only(), "noted");
+    let person = facts(&f)
+        .await
+        .into_iter()
+        .find(|entry| entry["role"] == "user")
+        .expect("the person's message is stored");
+    assert_eq!(person["client_message_id"], "app-message-7", "{person}");
+    Seeded {
+        reference: owner().session_ref().unwrap(),
+        f,
+        person,
+    }
+}
+
+fn code(refusal: Result<Value, Refusal>) -> String {
+    refusal.expect_err("the tag read was answered").code
+}
+
+/// A call made while the person's message was shown under a number resolves that
+/// number to the message, as an opted-in read serves it with its display facts
+/// (`client_message_id`, `sender`), and the stored position of the numbered part: the
+/// citing call is still out and its own message isn't stored yet, the normal case.
+#[tokio::test]
+async fn a_calls_tag_resolves_to_the_message_its_request_showed() {
+    let s = seeded().await;
+    s.numbered(1_000, TAG, s.mid(), "text");
+    s.rendered(1_000, vec![TAG], TAG);
+    s.called("msg_citing/call_1", 1_500);
+    let answer = s
+        .tag_read(&owner(), TAG, "msg_citing/call_1")
+        .await
+        .unwrap();
+    assert_eq!(answer["entry"], s.person, "{answer}");
+    assert_eq!(answer["entry"]["client_message_id"], "app-message-7");
+    assert_eq!(answer["entry"]["sender"], "prefrontal-core");
+    // A user row's stored parts are its skills, its text, then its files: the text of a
+    // row with neither is the first.
+    assert_eq!(answer["part"], 0, "{answer}");
+    let decoded: cortexkit_role_llm_runner::read::TagReadAnswer =
+        serde_json::from_value(answer).unwrap();
+    assert_eq!(decoded.entry.mid, s.mid());
+}
+
+/// The meaning is the one the number had when the call's request was rendered: a later
+/// request that gives the number to another part (as after an undo of a later message)
+/// leaves an earlier call's answer as it was, and a number first shown after the call
+/// is unknown to it, before and after it is given out again.
+#[tokio::test]
+async fn a_later_numbering_never_changes_an_earlier_calls_answer() {
+    let s = seeded().await;
+    let reply = facts(&s.f)
+        .await
+        .into_iter()
+        .find(|entry| entry["role"] == "assistant")
+        .unwrap();
+    let reply_mid = reply["mid"].as_str().unwrap().to_owned();
+    s.numbered(1_000, TAG, s.mid(), "text");
+    s.rendered(1_000, vec![TAG], TAG);
+    // The call is in the stored reply, which the next request numbered.
+    let key = format!("{reply_mid}/call_1");
+    s.called(&key, 1_500);
+    s.numbered(2_000, TAG + 1, &reply_mid, "0");
+    s.rendered(2_000, vec![TAG, TAG + 1], TAG + 1);
+    // A number the call's request never showed, given to a message after the call.
+    s.numbered(2_500, TAG + 2, "msg_later", "text");
+    assert_eq!(
+        code(s.tag_read(&owner(), TAG + 2, &key).await),
+        errors::UNKNOWN_TAG
+    );
+    // The later message is undone and its number given to another part.
+    s.numbered(3_000, TAG + 2, "msg_replacement", "text");
+    s.rendered(3_000, vec![TAG, TAG + 1, TAG + 2], TAG + 2);
+    assert_eq!(
+        code(s.tag_read(&owner(), TAG + 2, &key).await),
+        errors::UNKNOWN_TAG
+    );
+    // The call made before the undo still names the person's message under its number,
+    // even when a later request gave that number to another part.
+    s.numbered(3_500, TAG, "msg_reused", "text");
+    let answer = s.tag_read(&owner(), TAG, &key).await.unwrap();
+    assert_eq!(answer["entry"], s.person, "{answer}");
+}
+
+/// A call an undo removed is no longer one of the session's calls: once its message was
+/// numbered and is gone from the session's history, its key is `unknown_call`, even for
+/// a number its request showed.
+#[tokio::test]
+async fn a_call_an_undo_removed_is_unknown() {
+    let s = seeded().await;
+    s.numbered(1_000, TAG, s.mid(), "text");
+    s.rendered(1_000, vec![TAG], TAG);
+    s.called("msg_undone/call_1", 1_500);
+    // The call's reply was numbered by the next request, then undone: it is not in
+    // the session's history.
+    s.numbered(2_000, TAG + 1, "msg_undone", "0");
+    assert_eq!(
+        code(s.tag_read(&owner(), TAG, "msg_undone/call_1").await),
+        errors::UNKNOWN_CALL
+    );
+}
+
+/// A message a call's request showed, then cut from later requests by a compaction view,
+/// still resolves for that call: numbers are kept through cuts. A call made after the
+/// cut, whose request didn't show the number, gets `unknown_tag` for it.
+#[tokio::test]
+async fn a_tag_from_before_a_cut_resolves_for_the_call_that_saw_it() {
+    let s = seeded().await;
+    s.numbered(1_000, TAG, s.mid(), "text");
+    s.rendered(1_000, vec![TAG], TAG);
+    s.called("msg_before/call_1", 1_500);
+    // Later requests cut the person's message: they show only numbers above it.
+    s.rendered(2_000, Vec::new(), TAG + 10);
+    s.called("msg_after/call_2", 2_500);
+    let answer = s
+        .tag_read(&owner(), TAG, "msg_before/call_1")
+        .await
+        .unwrap();
+    assert_eq!(answer["entry"], s.person, "{answer}");
+    assert_eq!(
+        code(s.tag_read(&owner(), TAG, "msg_after/call_2").await),
+        errors::UNKNOWN_TAG
+    );
+}
+
+/// `unknown_call` for a key no call of the session has (another session's, or none),
+/// and `unknown_tag` for a number this runner never gave a part.
+#[tokio::test]
+async fn unknown_calls_and_numbers_are_refused_by_name() {
+    let s = seeded().await;
+    s.numbered(1_000, TAG, s.mid(), "text");
+    s.called("msg_citing/call_1", 1_500);
+    for key in ["msg_other/call_9", "call_1", "/call_1", "msg_citing/"] {
+        assert_eq!(
+            code(s.tag_read(&owner(), TAG, key).await),
+            errors::UNKNOWN_CALL,
+            "{key}"
+        );
+    }
+    // Another session's call, recorded under that session.
+    s.f.runner
+        .store
+        .write("another-session", |tx| {
+            tx.record_tool_call(
+                &ToolCallRecord {
+                    call_key: "msg_foreign/call_1".into(),
+                    tool_call_id: "call_1".into(),
+                    incarnation: "incarnation".into(),
+                    provider: "prefrontal-core".into(),
+                    tool: "peer_send".into(),
+                    schema_pin: "pin".into(),
+                    args_digest: "digest".into(),
+                    args: None,
+                    execution_mode: None,
+                    scope: "{}".into(),
+                    deadline_at: 1,
+                    state: CallState::Dispatched,
+                    outcome: None,
+                    provider_key: "msg_foreign/call_1".into(),
+                    dispatches: 1,
+                    withdrawal: None,
+                },
+                1_500,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        code(s.tag_read(&owner(), TAG, "msg_foreign/call_1").await),
+        errors::UNKNOWN_CALL
+    );
+    for tag in [0, TAG + 1, u64::MAX] {
+        assert_eq!(
+            code(s.tag_read(&owner(), tag, "msg_citing/call_1").await),
+            errors::UNKNOWN_TAG,
+            "{tag}"
+        );
+    }
+}
+
+/// Only the session's owner on its own plain route reads a tag: the owner's principal on
+/// a route a flow or run carries, a reader the plan lists and the module's own app
+/// reader are refused `scope_owner_mismatch`, though each may read the session's pages.
+/// The plan here lists the owner's module as a reader too, so its flow- and run-carried
+/// routes are admitted to the session's pages and only the tag read's own route check
+/// refuses them.
+#[tokio::test]
+async fn only_the_owner_on_a_plain_route_reads_a_tag() {
+    let s = seeded().await;
+    s.numbered(1_000, TAG, s.mid(), "text");
+    s.called("msg_citing/call_1", 1_500);
+    s.f.runner
+        .store
+        .write(&s.reference, |tx| {
+            let mut session: SessionRecord = tx.session()?.unwrap();
+            session.readers = Some(vec![
+                "aft".into(),
+                crate::MODULE_ID.into(),
+                "prefrontal-core".into(),
+            ]);
+            tx.put_session(&session, s.f.runner.now())
+        })
+        .unwrap();
+    let mut carried = Vec::new();
+    for (flow_id, run_id) in [(Some("flow-1"), None), (None, Some("run-1"))] {
+        let mut binding = owner();
+        let attributes = &mut binding.stamp.as_mut().unwrap().attributes;
+        attributes.flow_id = flow_id.map(str::to_owned);
+        attributes.run_id = run_id.map(str::to_owned);
+        carried.push(binding);
+    }
+    let reader = binding_as("aft");
+    let app_reader = binding_as(crate::MODULE_ID);
+    for binding in carried.iter().chain([&reader, &app_reader]) {
+        s.f.call(binding, "session.read", json!({"from_ordinal": 1}))
+            .await
+            .expect("a listed reader reads the session's pages");
+    }
+    for binding in carried.iter().chain([&reader, &app_reader]) {
+        assert_eq!(
+            code(s.tag_read(binding, TAG, "msg_citing/call_1").await),
+            errors::SCOPE_OWNER_MISMATCH,
+            "{:?}",
+            binding.principal
+        );
+    }
+    s.tag_read(&owner(), TAG, "msg_citing/call_1")
+        .await
+        .expect("the owner on its plain route reads the tag");
+}
+
+/// The selector takes exactly `tag` and `call_key`: any other member, paging and
+/// formatting included, is refused naming it, and a missing or malformed member names
+/// itself. A runner without the group refuses the selector naming `tag`.
+#[tokio::test]
+async fn the_selector_is_strict_and_needs_the_group() {
+    let s = seeded().await;
+    for (params, field) in [
+        (json!({"tag": 7}), "call_key"),
+        (json!({"call_key": "k"}), "tag"),
+        (json!({"tag": -1, "call_key": "k"}), "tag"),
+        (json!({"tag": "7", "call_key": "k"}), "tag"),
+        (json!({"tag": 7, "call_key": null}), "call_key"),
+        (
+            json!({"tag": 7, "call_key": "k", "from_ordinal": 1}),
+            "from_ordinal",
+        ),
+        (
+            json!({"tag": 7, "call_key": "k", "include_display_facts": true}),
+            "include_display_facts",
+        ),
+        (
+            json!({"tag": 7, "call_key": "k", "session": "other"}),
+            "session",
+        ),
+    ] {
+        let refused =
+            s.f.call(&owner(), "session.read", params.clone())
+                .await
+                .unwrap_err();
+        assert_eq!(refused.code, errors::INVALID_PARAMS, "{params}");
+        assert_eq!(refused.detail.unwrap()["field"], field, "{params}");
+    }
+    let mut undeclared = owner();
+    undeclared.identity.harness = crate::claude_code::HARNESS.into();
+    let refused =
+        s.f.runner
+            .tag_read(&undeclared, &json!({"tag": 7, "call_key": "k"}))
+            .await
+            .unwrap_err();
+    assert_eq!(refused.detail.unwrap()["field"], "tag");
+}
+
+/// Both hosts that number parts declare the group, with the groups it requires, and the
+/// contract's own description check accepts them.
+#[test]
+fn opencode2_and_pi_declare_tag_read_and_notice_keep() {
+    for describe in [describe_opencode2(), describe_pi()] {
+        cortexkit_role_llm_runner::describe::check_describe(&describe).unwrap();
+        let capabilities: Vec<String> =
+            serde_json::from_value(describe["capabilities"].clone()).unwrap();
+        for group in [
+            groups::TAG_READ,
+            groups::NOTICE_KEEP,
+            groups::CLIENT_MESSAGE_ID,
+        ] {
+            assert!(capabilities.iter().any(|c| c == group), "lacks {group}");
+        }
+    }
+    assert!(!GROUPS_CLAUDE_CODE.contains(&groups::TAG_READ));
+}

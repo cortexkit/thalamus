@@ -659,6 +659,14 @@ impl Compaction {
             .map_err(|error| error.to_string())
     }
 
+    /// When a request first numbered any part of message `mid`
+    /// ([`super::store::CompactionStore::first_numbered_at`]).
+    pub fn first_numbered_at(&self, session_ref: &str, mid: &str) -> Result<Option<u64>, String> {
+        self.store
+            .first_numbered_at(session_ref, mid)
+            .map_err(|error| error.to_string())
+    }
+
     /// The marker the host was asked for and hasn't written yet: what its compaction
     /// stores when it runs.
     pub fn awaited_marker(&self, session_ref: &str) -> Result<Option<Marker>, String> {

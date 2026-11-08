@@ -73,6 +73,9 @@ const ACCEPTED_FIELDS: &[&str] = &[
     // The scope owner's urgent hand-back, refused by `delivery::prepare` unless the runner
     // declares `notice_yield` and the sender and delivery qualify.
     "yield",
+    // A notice's keep mark, refused by `message_marks` unless the runner declares
+    // `notice_keep`.
+    "keep",
 ];
 /// Members frozen at admission that a later send must repeat exactly or omit.
 const FROZEN_FIELDS: &[&str] = &[
@@ -148,19 +151,30 @@ fn unkeyed(binding: &Binding, session: Option<&SessionRecord>) -> Refusal {
 /// The send's display marks (llm-runner `message_marks`): whose words it carries
 /// (`speaks_for`) or that it is the module's own automatic message (`notice`). Both are
 /// refused, naming the member, unless the session's runner declares the group, and
-/// `speaks_for` only from the owner of the route's scope. The sender and the scope owner
-/// are the ones the daemon attested on the route, never a request field. Nothing is
-/// written here, so a refusal leaves no trace.
+/// `speaks_for` only from the owner of the route's scope. A notice's `keep` mark
+/// (llm-runner `notice_keep`: the notice carries the person's own words, so compaction
+/// never drops it on its own) is admitted only on a runner declaring that group, only
+/// beside `notice: true`, only from the owner of the route's scope, and never on a send
+/// whose delivery list names `tool_result`: a ride belongs to a tool part, and keeping it
+/// would pin that tool's output too. The sender and the scope owner are the ones the
+/// daemon attested on the route, never a request field. Nothing is written here, so a
+/// refusal leaves no trace.
 pub(super) fn message_marks(
     binding: &Binding,
     groups: &[&str],
     object: &Map<String, Value>,
 ) -> Result<cortexkit_role_llm_runner::message_marks::MessageMarks, Refusal> {
     let mut request = cortexkit_role_llm_runner::send::SendRequest::new("", "");
-    for name in ["speaks_for", "notice"] {
+    for name in ["speaks_for", "notice", "keep"] {
         if let Some(value) = object.get(name) {
             request.runner_params.insert(name.to_owned(), value.clone());
         }
+    }
+    // Only whether the list names `tool_result` matters to the keep check. A list that
+    // doesn't decode is left out here: the send's own decoding refuses it naming
+    // `delivery`, as it refuses the legacy string `"tool_result"`, which is no mode.
+    if let Some(modes) = object.get("delivery").filter(|value| value.is_array()) {
+        request.delivery_order = serde_json::from_value(modes.clone()).ok();
     }
     fn module(principal: &Principal) -> Option<&str> {
         match principal {
@@ -173,9 +187,13 @@ pub(super) fn message_marks(
         .stamp
         .as_ref()
         .and_then(|stamp| module(&stamp.owner));
-    request
+    let mut marks = request
         .message_marks(groups.contains(&groups::MESSAGE_MARKS), scope_owner, sender)
-        .map_err(Refusal::invalid)
+        .map_err(Refusal::invalid)?;
+    marks.keep = request
+        .check_notice_keep(groups.contains(&groups::NOTICE_KEEP), scope_owner, sender)
+        .map_err(Refusal::invalid)?;
+    Ok(marks)
 }
 
 /// A delivery's deadline is not part of a send's identity (llm-runner 0.7.42): a retry
@@ -198,13 +216,27 @@ fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>
     Ok(fields)
 }
 
-/// The first member, by name, whose digest differs between two sends.
+/// The first member, by name, whose digest differs between two sends. A `notice` or
+/// `keep` mark that is `false` is the same send as one without it (llm-runner
+/// `message_marks`, `notice_keep`), so a retry that flips between the two replays.
+/// Records hold such a mark's digest as it was sent, so it is set aside here, on both
+/// sides, never left out of what is stored: a record kept before this rule still
+/// matches its exact retry.
 fn reused_field(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Option<String> {
+    let unset = composition_digest(&Value::Bool(false)).ok();
+    let member = |fields: &BTreeMap<String, String>, name: &str| -> Option<String> {
+        fields
+            .get(name)
+            .filter(|digest| {
+                !(matches!(name, "notice" | "keep") && Some(*digest) == unset.as_ref())
+            })
+            .cloned()
+    };
     // Records stored before deadlines left the comparison still hold one.
     old.keys()
         .chain(new.keys())
         .filter(|k| k.as_str() != DEADLINE_FIELD)
-        .filter(|k| old.get(*k) != new.get(*k))
+        .filter(|k| member(old, k) != member(new, k))
         .min()
         .cloned()
 }

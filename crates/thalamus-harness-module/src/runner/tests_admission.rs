@@ -166,3 +166,365 @@ async fn every_run_cancel_logs_the_run_it_named_and_the_answer() {
         ]
     );
 }
+
+/// llm-runner `notice_keep`: the scope owner may mark its notice as carrying the person's
+/// own words (`keep`). The mark is refused, naming `keep`, without `notice: true`, from
+/// anyone but the owner of the route's scope, and on a runner that doesn't declare the
+/// group (even `false`); a kept notice whose delivery list names `tool_result` is refused
+/// naming `delivery`, since a ride belongs to the tool's part. Every refusal comes before
+/// anything is written.
+mod notice_keep {
+    use super::*;
+    use crate::runner::stand_in::binding_as;
+
+    fn marked(prompt: &str, send_id: &str, marks: Value) -> Value {
+        let mut sent = send(prompt, send_id);
+        sent.as_object_mut()
+            .unwrap()
+            .extend(marks.as_object().unwrap().clone());
+        sent
+    }
+
+    /// The session, its sends and its events: everything a refused send could write.
+    fn written(f: &Fixture) -> (Value, Vec<Value>, usize) {
+        let reference = owner().session_ref().unwrap();
+        let (session, sends) = f
+            .runner
+            .store
+            .read(&reference, |tx| {
+                Ok((tx.session::<Value>()?.unwrap(), tx.sends()?))
+            })
+            .unwrap();
+        let events = f
+            .runner
+            .store
+            .events_after(&reference, None, 100_000)
+            .unwrap();
+        (session, sends, events.len())
+    }
+
+    /// The user entry a send wrote: as a default read, an opted-in read and raw history
+    /// serve it, and its display row.
+    async fn served(f: &Fixture, prompt: &str) -> [Value; 4] {
+        let find = |page: Value, body: &dyn Fn(&Value) -> bool| {
+            page["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| body(entry))
+                .cloned()
+                .unwrap_or_else(|| panic!("no entry for {prompt}: {page}"))
+        };
+        let sent = |entry: &Value| entry["message"]["text"] == prompt;
+        let caller = owner();
+        let read = |params: Value| f.call(&caller, "session.read", params);
+        let history = |params: Value| f.call(&caller, "session.history", params);
+        [
+            find(read(json!({"from_ordinal": 1})).await.unwrap(), &sent),
+            find(
+                read(json!({"from_ordinal": 1, "include_display_facts": true}))
+                    .await
+                    .unwrap(),
+                &sent,
+            ),
+            find(history(json!({"limit": 50})).await.unwrap(), &sent),
+            find(
+                history(json!({"limit": 50, "form": "display"}))
+                    .await
+                    .unwrap(),
+                &|entry: &Value| entry["row"]["text"] == prompt,
+            )["row"]
+                .clone(),
+        ]
+    }
+
+    /// The owner's kept notice is stored with its marks and served beside `notice` on an
+    /// opted-in read, raw history and its display row, never on a default read; the
+    /// message itself is the same as an unkept notice's.
+    #[tokio::test]
+    async fn the_owners_kept_notice_is_served_kept() {
+        let f = fixture();
+        f.call(
+            &owner(),
+            "session.send",
+            marked(
+                "the person's words",
+                "kept",
+                json!({"notice": true, "keep": true}),
+            ),
+        )
+        .await
+        .unwrap();
+        f.host.answer(&f.host.only(), "done");
+        let [default, facts, history, row] = served(&f, "the person's words").await;
+        assert!(default.get("keep").is_none() && default.get("notice").is_none());
+        for surface in [&facts, &history, &row] {
+            assert_eq!(surface["notice"], true, "{surface}");
+            assert_eq!(surface["keep"], true, "{surface}");
+        }
+        let sends: Vec<Value> = f
+            .runner
+            .store
+            .read(&owner().session_ref().unwrap(), |tx| tx.sends())
+            .unwrap();
+        assert_eq!(sends[0]["marks"], json!({"notice": true, "keep": true}));
+    }
+
+    /// `keep: false` is the same as no mark: admitted without `notice` and from anyone,
+    /// stored nowhere and served nowhere.
+    #[tokio::test]
+    async fn a_false_keep_is_no_mark() {
+        let f = fixture();
+        f.call(
+            &owner(),
+            "session.send",
+            marked("ordinary", "plain", json!({"keep": false})),
+        )
+        .await
+        .unwrap();
+        f.host.answer(&f.host.only(), "done");
+        for surface in served(&f, "ordinary").await {
+            assert!(surface.get("keep").is_none(), "{surface}");
+            assert!(surface.get("notice").is_none(), "{surface}");
+        }
+        let sends: Vec<Value> = f
+            .runner
+            .store
+            .read(&owner().session_ref().unwrap(), |tx| tx.sends())
+            .unwrap();
+        assert!(
+            sends.iter().all(|send| send.get("marks").is_none()),
+            "{sends:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_keep_the_owner_may_not_give_is_refused_before_any_write() {
+        let f = fixture();
+        f.call(&owner(), "session.send", send("first", "first"))
+            .await
+            .unwrap();
+        f.host.answer(&f.host.only(), "done");
+        let reference = owner().session_ref().unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut session: SessionRecord = tx.session()?.unwrap();
+                session.senders =
+                    serde_json::from_value(json!([{"module":"aft","idle_start":true}])).unwrap();
+                tx.put_session(&session, f.runner.now())
+            })
+            .unwrap();
+        f.call(&owner(), "session.head", json!({})).await.unwrap();
+        let before = written(&f);
+        for (binding, marks, field) in [
+            // Keep needs a notice: absent, or false.
+            (owner(), json!({"keep": true}), "keep"),
+            (owner(), json!({"notice": false, "keep": true}), "keep"),
+            // Only the owner of the route's scope keeps a notice, whatever the plan grants.
+            (
+                binding_as("aft"),
+                json!({"notice": true, "keep": true, "delivery": ["idle_start"]}),
+                "keep",
+            ),
+            // ...and that is checked before the delivery list.
+            (
+                binding_as("aft"),
+                json!({"notice": true, "keep": true, "delivery": ["tool_result"]}),
+                "keep",
+            ),
+            // A kept notice never rides a tool result.
+            (
+                owner(),
+                json!({"notice": true, "keep": true, "delivery": ["steer", "tool_result"]}),
+                "delivery",
+            ),
+            (
+                owner(),
+                json!({"notice": true, "keep": true, "delivery": ["tool_result"]}),
+                "delivery",
+            ),
+            (
+                owner(),
+                json!({"notice": true, "keep": true, "delivery": "tool_result"}),
+                "delivery",
+            ),
+            (owner(), json!({"notice": true, "keep": "yes"}), "keep"),
+        ] {
+            let refused = f
+                .call(
+                    &binding,
+                    "session.send",
+                    marked("words", "refused", marks.clone()),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, errors::INVALID_PARAMS, "{marks}");
+            assert_eq!(refused.detail.unwrap()["field"], field, "{marks}");
+        }
+        assert_eq!(written(&f), before);
+    }
+
+    /// A runner that doesn't declare `notice_keep` refuses any `keep`, even `false`.
+    #[test]
+    fn a_runner_without_the_group_refuses_any_keep() {
+        let groups: Vec<&str> = GROUPS_OPENCODE2
+            .iter()
+            .copied()
+            .filter(|group| *group != groups::NOTICE_KEEP)
+            .collect();
+        for marks in [
+            json!({"keep": false}),
+            json!({"notice": true, "keep": true}),
+        ] {
+            let refused =
+                super::super::send::message_marks(&owner(), &groups, marks.as_object().unwrap())
+                    .unwrap_err();
+            assert_eq!(refused.detail.unwrap()["field"], "keep", "{marks}");
+        }
+        let kept = super::super::send::message_marks(
+            &owner(),
+            GROUPS_OPENCODE2,
+            json!({"notice": true, "keep": true}).as_object().unwrap(),
+        )
+        .unwrap();
+        assert!(kept.notice && kept.keep);
+    }
+
+    /// The compaction entry of the owner's kept notice carries `NoticeOrigin.keep`, which
+    /// enters its digest. An owner's notice it didn't keep maps exactly as before the
+    /// mark existed: with no origin, under the same digest; a module's notice keeps its
+    /// origin and digest unchanged too.
+    #[tokio::test]
+    async fn a_kept_notice_reaches_compaction_and_nothing_else_moves() {
+        use cortexkit_role_compaction::read::NoticeOrigin;
+        let f = fixture();
+        for (prompt, send_id, marks) in [
+            ("kept words", "kept", json!({"notice": true, "keep": true})),
+            ("plain notice", "plain", json!({"notice": true})),
+        ] {
+            f.call(&owner(), "session.send", marked(prompt, send_id, marks))
+                .await
+                .unwrap();
+            f.host.answer(&f.host.only(), "done");
+        }
+        let reference = owner().session_ref().unwrap();
+        let session = f.runner.session(&reference).unwrap().unwrap();
+        let entries = f
+            .call(&owner(), "session.read", json!({"from_ordinal": 1}))
+            .await
+            .unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let row = |text: &str| {
+            entries
+                .iter()
+                .find(|entry| entry["message"]["text"] == text)
+                .unwrap()["message"]
+                .clone()
+        };
+        let (kept, plain) = (row("kept words"), row("plain notice"));
+        let known = f
+            .runner
+            .compaction_known(&reference, &session, &[kept.clone(), plain.clone()])
+            .await
+            .unwrap();
+        let mid = |row: &Value| row["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            known.notices.get(&mid(&kept)),
+            Some(&NoticeOrigin::new("prefrontal-core").with_keep(true))
+        );
+        assert_eq!(known.notices.get(&mid(&plain)), None, "{:?}", known.notices);
+        let mapped = |row: &Value, known: &crate::neutral::Known| {
+            crate::neutral::opencode2::entries(std::slice::from_ref(row), 1, known).unwrap()[0]
+                .clone()
+        };
+        let before = crate::neutral::Known::default();
+        // The plain notice maps as it did before `keep` existed.
+        assert_eq!(mapped(&plain, &known), mapped(&plain, &before));
+        // The kept one's digest takes the mark in; the same origin unkept serializes
+        // without it, as every origin stored before the mark did.
+        let kept_entry = mapped(&kept, &known);
+        let mut unkept = crate::neutral::Known::default();
+        unkept
+            .notices
+            .insert(mid(&kept), NoticeOrigin::new("prefrontal-core"));
+        let unkept_entry = mapped(&kept, &unkept);
+        assert!(kept_entry.notice.as_ref().unwrap().keep);
+        assert_ne!(kept_entry.digest, unkept_entry.digest);
+        assert!(serde_json::to_value(unkept_entry.notice.as_ref().unwrap())
+            .unwrap()
+            .get("keep")
+            .is_none());
+    }
+}
+
+/// A send's retry identity under its `send_id` takes in its marks, with a false `notice`
+/// or `keep` the same as none: a retry that flips between the two replays the first
+/// answer, one that drops a true mark is refused `send_id_reuse` naming the mark, and
+/// one with identical marks replays.
+mod mark_retries {
+    use super::*;
+
+    fn with(send_id: &str, marks: Value) -> Value {
+        let mut sent = send("marked words", send_id);
+        sent.as_object_mut()
+            .unwrap()
+            .extend(marks.as_object().unwrap().clone());
+        sent
+    }
+
+    #[tokio::test]
+    async fn a_notice_re_sent_without_its_notice_is_refused_naming_notice() {
+        let f = fixture();
+        f.call(&owner(), "session.send", with("n", json!({"notice": true})))
+            .await
+            .unwrap();
+        let refused = f
+            .call(&owner(), "session.send", with("n", json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, errors::SEND_ID_REUSE, "{refused:?}");
+        assert_eq!(refused.detail.unwrap()["field"], "notice");
+    }
+
+    #[tokio::test]
+    async fn a_false_mark_and_no_mark_are_the_same_send() {
+        for (first, retry) in [
+            (json!({"notice": false}), json!({})),
+            (json!({}), json!({"notice": false})),
+            (json!({"keep": false}), json!({})),
+            (
+                json!({"notice": true}),
+                json!({"notice": true, "keep": false}),
+            ),
+        ] {
+            let f = fixture();
+            let answer = f
+                .call(&owner(), "session.send", with("f", first.clone()))
+                .await
+                .unwrap();
+            let again = f
+                .call(&owner(), "session.send", with("f", retry.clone()))
+                .await
+                .unwrap_or_else(|refusal| panic!("{first} then {retry}: {refusal:?}"));
+            assert_eq!(again["run_id"], answer["run_id"], "{first} then {retry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_marks_replay() {
+        let f = fixture();
+        let marks = json!({"notice": true, "keep": true});
+        let answer = f
+            .call(&owner(), "session.send", with("same", marks.clone()))
+            .await
+            .unwrap();
+        let again = f
+            .call(&owner(), "session.send", with("same", marks))
+            .await
+            .unwrap();
+        assert_eq!(again["run_id"], answer["run_id"]);
+    }
+}

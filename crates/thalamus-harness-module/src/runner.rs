@@ -57,6 +57,7 @@ mod step_transform;
 pub(crate) mod steps;
 mod stop_all;
 pub(crate) mod store;
+mod tag_read;
 pub use store::session_parts::Shared;
 #[cfg(test)]
 pub(crate) mod stand_in;
@@ -93,6 +94,8 @@ mod tests_pi_history;
 mod tests_pi_identity;
 #[cfg(test)]
 mod tests_pi_step_cost;
+#[cfg(test)]
+mod tests_tag_read;
 #[cfg(test)]
 mod tests_turn_notes;
 mod tool_calls;
@@ -296,6 +299,10 @@ pub const GROUPS_PI: &[&str] = &[
     groups::APP_READERS,
     groups::SENDER_SUCCESSION,
     groups::READ_DISPLAY_FACTS,
+    // A send's `client_message_id` (the app's own id for the message it writes) is kept
+    // with the send's record and served beside the message's sender, from the same
+    // per-message send facts as on OpenCode 2; nothing of it reaches Pi's journal.
+    groups::CLIENT_MESSAGE_ID,
     // Pi records each step's `stopReason`; an ended run reports it normalized through
     // the contract's `pi-ai` source.
     groups::FINISH_REASON,
@@ -348,6 +355,14 @@ pub const GROUPS_PI: &[&str] = &[
     // A send may say whose words it carries (`speaks_for`) or that it is the module's own
     // automatic message (`notice`); the marks are kept with the send's record.
     groups::MESSAGE_MARKS,
+    // The scope owner may mark its notice as carrying the person's own words (`keep`),
+    // kept with the send's marks and served beside `notice`, and on the compaction entry,
+    // so a compaction provider never drops it on its own.
+    groups::NOTICE_KEEP,
+    // `session.read {tag, call_key}` answers the message a part number named in the
+    // model request that made one of the session's calls, from the numbers each request
+    // showed and the call's own record (`runner::tag_read`).
+    groups::TAG_READ,
     // A send may name its run's model, and a plan's `model` selects the model of later
     // runs; until one does, the selection is the model Pi reported at attach. Before a
     // run's first prompt goes out, the module has Pi switch to the run's model over RPC
@@ -496,6 +511,14 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // A send may say whose words it carries (`speaks_for`) or that it is the module's own
     // automatic message (`notice`); the marks are kept with the send's record.
     groups::MESSAGE_MARKS,
+    // The scope owner may mark its notice as carrying the person's own words (`keep`),
+    // kept with the send's marks and served beside `notice`, and on the compaction entry,
+    // so a compaction provider never drops it on its own.
+    groups::NOTICE_KEEP,
+    // `session.read {tag, call_key}` answers the message a part number named in the
+    // model request that made one of the session's calls, from the numbers each request
+    // showed and the call's own record (`runner::tag_read`).
+    groups::TAG_READ,
     // While a moved head's first history intake runs (the first adoption's report of the
     // history its host already held), `session.head` carries `history_intake: "running"`:
     // reads serve the stored prefix, and a send is accepted at once but its run starts

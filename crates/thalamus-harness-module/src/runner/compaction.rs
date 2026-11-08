@@ -1596,20 +1596,24 @@ fn step_fills(harness: &str, rows: &[Row]) -> StepFills {
     }
 }
 
-/// The notice origin of each delivered message, from `(message id, sender, template)`
-/// of the sends that delivered them: every send but the session owner's own plain
-/// prompts, which are the session's turns.
+/// The notice origin of each delivered message, from `(message id, sender, template,
+/// keep)` of the sends that delivered them: every send but the session owner's own plain
+/// prompts, which are the session's turns. The one exception is an owner's send it
+/// marked `keep` (llm-runner `notice_keep`): a notice carrying the person's own words,
+/// which a compaction provider must never drop on its own, so it gets an origin with
+/// `keep`. Any other owner send keeps no origin, as before the mark existed, so no entry
+/// mapped before it changes its digest.
 fn notice_origins(
     owner: Option<&str>,
     delivered: Vec<super::store::DeliveredMessage>,
 ) -> HashMap<String, cortexkit_role_compaction::read::NoticeOrigin> {
     let mut notices = HashMap::new();
-    for (mid, sender, template) in delivered {
+    for (mid, sender, template, keep) in delivered {
         let Some(sender) = sender else { continue };
-        if template.is_none() && owner == Some(sender.as_str()) {
+        if template.is_none() && owner == Some(sender.as_str()) && !keep {
             continue;
         }
-        let mut origin = cortexkit_role_compaction::read::NoticeOrigin::new(sender);
+        let mut origin = cortexkit_role_compaction::read::NoticeOrigin::new(sender).with_keep(keep);
         if let Some(template) = template {
             origin = origin.with_template(template);
         }
@@ -1649,24 +1653,44 @@ mod notice_tests {
     #[test]
     fn only_sends_other_than_the_owners_prompts_are_notices() {
         let delivered = vec![
-            ("turn".to_owned(), Some("prefrontal-core".to_owned()), None),
+            (
+                "turn".to_owned(),
+                Some("prefrontal-core".to_owned()),
+                None,
+                false,
+            ),
             (
                 "owner_template".to_owned(),
                 Some("prefrontal-core".to_owned()),
                 Some("wake".to_owned()),
+                false,
             ),
             (
                 "reminder".to_owned(),
                 Some("magic-context".to_owned()),
                 None,
+                false,
             ),
-            ("unknown".to_owned(), None, None),
+            ("unknown".to_owned(), None, None, false),
+            // The owner's notice it kept: the person's own words, which a provider must
+            // never drop on its own.
+            (
+                "kept".to_owned(),
+                Some("prefrontal-core".to_owned()),
+                None,
+                true,
+            ),
         ];
         let notices = super::notice_origins(Some("prefrontal-core"), delivered);
-        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(notices.len(), 3, "{notices:?}");
         assert_eq!(notices["owner_template"].template.as_deref(), Some("wake"));
         assert_eq!(notices["reminder"].sender, "magic-context");
         assert_eq!(notices["reminder"].template, None);
+        assert!(!notices["reminder"].keep && !notices["owner_template"].keep);
+        assert_eq!(
+            notices["kept"],
+            cortexkit_role_compaction::read::NoticeOrigin::new("prefrontal-core").with_keep(true)
+        );
     }
 }
 

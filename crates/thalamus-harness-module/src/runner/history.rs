@@ -487,6 +487,7 @@ impl Runner {
             row.client_message_id = facts.client_message_id;
             row.speaks_for = facts.marks.speaks_for;
             row.notice = facts.marks.notice;
+            row.keep = facts.marks.keep;
         }
         if super::declares_group(&session.harness, groups::NOTICES) {
             row.notices = self.notices_on(reference, session, entry.ordinal, &entry.message)?;

@@ -10807,3 +10807,214 @@ async fn real_opencode2_a_gone_or_undeletable_fork_child_is_settled() {
     assert!(!declared(&failing), "a deleted child is still declared");
     rig.running.shutdown().await;
 }
+
+/// llm-runner `tag_read` on a real OpenCode 2.2.3 server, under a compaction provider. A
+/// person's message, sent by the plan's `person: true` sender with the app's
+/// `client_message_id`, is shown to the model under a number; a later turn's plan tool
+/// call cites it, and `session.read {tag, call_key}` answers that message exactly as an
+/// opted-in read serves it, with that sender and the same `client_message_id`. After the
+/// provider cuts the message out of later requests, the same citation still resolves,
+/// and a call made after the cut, whose request no longer showed the number, is refused
+/// `unknown_tag`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-tag-read", Some(mc.clone())).await;
+    let binding = rig.binding("ses_tagreadperson1");
+    let reference = binding.session_ref().unwrap();
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    managed["senders"] = json!([{"module": "occipital", "idle_start": true, "person": true}]);
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "tag-1", "model": model(),
+                "plan": managed}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    // The person's words arrive from their app through its module, as on a phone.
+    let mut phone = binding.clone();
+    phone.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "occipital".into(),
+    });
+    let run_id = loop {
+        let reply = rig
+            .call(
+                &phone,
+                "session.send",
+                json!({"prompt": "PERSON_WORDS to cite.", "send_id": "person-1",
+                    "client_message_id": "app-person-1", "delivery": ["idle_start"]}),
+            )
+            .await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let person_turn = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(person_turn["state"], "completed", "{person_turn}");
+    let citing = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TOOL_TURN cite the person.", "send_id": "tag-3"}),
+        )
+        .await;
+    assert_eq!(citing["state"], "completed", "{citing}");
+
+    let facts = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let entries = facts["messages"].as_array().unwrap().clone();
+    let person = entries
+        .iter()
+        .find(|entry| {
+            entry["role"] == "user" && entry["message"].to_string().contains("PERSON_WORDS")
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no person entry: {facts}"));
+    let person_mid = person["mid"].as_str().unwrap().to_owned();
+    let tag: u64 = rig
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT number FROM runner_part_number WHERE session_ref=?1 AND mid=?2 AND part='text'",
+                rusqlite::params![reference, person_mid],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap() as u64;
+    // The citing turn's request showed the person's words under that number.
+    let shown = rig
+        .captures()
+        .into_iter()
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("TOOL_TURN cite the person.")
+        })
+        .expect("the citing turn's request");
+    assert!(
+        shown["body"]["messages"]
+            .to_string()
+            .contains(&format!("\u{a7}{tag}\u{a7}")),
+        "the request didn't show number {tag}: {shown}"
+    );
+    let keys = |rig: &Rig| -> Vec<String> {
+        rig.store
+            .with_read(|conn| {
+                conn.prepare(
+                    "SELECT call_key FROM harness_runner_tool_call WHERE session_ref=?1 ORDER BY changed_at",
+                )?
+                .query_map([&reference], |row| row.get(0))?
+                .collect()
+            })
+            .unwrap()
+    };
+    let cited_by = keys(&rig);
+    assert_eq!(cited_by.len(), 1, "{cited_by:?}");
+    let answer = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"tag": tag, "call_key": cited_by[0]}),
+        )
+        .await;
+    assert_eq!(answer["entry"], person, "{answer}");
+    assert_eq!(answer["entry"]["client_message_id"], "app-person-1");
+    assert_eq!(answer["entry"]["sender"], "occipital");
+    assert_eq!(answer["part"], 0, "{answer}");
+
+    // The provider cuts through the reply to the person's message, so later requests no
+    // longer carry it. The stand-in model makes a call in a `TOOL_TURN` only in a
+    // session's first turn with one; `EACH_TOOL` asks for one in any turn.
+    let person_ordinal = person["ordinal"].as_u64().unwrap();
+    let through = entries
+        .iter()
+        .find(|entry| entry["ordinal"].as_u64() == Some(person_ordinal + 1))
+        .unwrap_or_else(|| panic!("no reply after the person's message: {facts}"))["mid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec!["SUMMARY_MARKER of what came before.".into()],
+                    ),
+                },
+            ),
+            Edit::new(1, EditOp::Cut { through }),
+        ],
+    );
+    let accepted = rig
+        .call(&provider, "session.apply_view", json!({"view": view}))
+        .await;
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+    let after = rig
+        .turn(
+            &binding,
+            json!({"prompt": "EACH_TOOL after the cut.", "send_id": "tag-4"}),
+        )
+        .await;
+    assert_eq!(after["state"], "completed", "{after}");
+    let cut_request = rig
+        .captures()
+        .into_iter()
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("EACH_TOOL after the cut.")
+        })
+        .expect("the turn after the cut");
+    let carried = cut_request["body"]["messages"].to_string();
+    assert!(
+        carried.contains("SUMMARY_MARKER") && !carried.contains("PERSON_WORDS"),
+        "the cut didn't take the person's message out: {carried}"
+    );
+    // The citation made before the cut resolves as it did.
+    let again = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"tag": tag, "call_key": cited_by[0]}),
+        )
+        .await;
+    assert_eq!(again, answer);
+    // The call made after it never saw the number.
+    let after_cut = keys(&rig)
+        .into_iter()
+        .find(|key| *key != cited_by[0])
+        .expect("the call after the cut is recorded");
+    let body = json!({"method": "session.read",
+        "params": {"tag": tag, "call_key": after_cut}})
+    .to_string();
+    let refused = rig
+        .runner
+        .dispatch(&binding, body.as_bytes())
+        .await
+        .expect_err("a number the call's request never showed was answered");
+    assert_eq!(refused.code, "unknown_tag", "{refused:?}");
+    rig.running.shutdown().await;
+}

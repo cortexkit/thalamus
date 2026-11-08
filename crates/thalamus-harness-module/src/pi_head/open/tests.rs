@@ -14,6 +14,22 @@ struct Source {
     senders: AtomicBool,
     /// Whether the plan subscribes Magic Context's `pre_user` hook (see `with_pre_user`).
     pre_user: AtomicBool,
+    /// Whether the plan also names `occipital`, the person's own sender (see
+    /// `with_person_sender`).
+    person: AtomicBool,
+}
+
+/// `plan` with `occipital` named as the person's own sender (llm-runner `call_yield`'s
+/// `person`), which may start a run, as the phone's module is.
+fn with_person_sender(mut plan: Value) -> Value {
+    use cortexkit_role_llm_runner::delivery_order::PlanSender;
+    plan["senders"]
+        .as_array_mut()
+        .expect("the plan names senders")
+        .push(json!(PlanSender::new("occipital")
+            .with_idle_start()
+            .with_person()));
+    plan
 }
 
 /// `plan` with Magic Context's `pre_user` hook subscribed, prepending and appending.
@@ -71,6 +87,9 @@ impl HeadPlanSource for Source {
         );
         if self.pre_user.load(Ordering::SeqCst) {
             plan = with_pre_user(plan);
+        }
+        if self.person.load(Ordering::SeqCst) {
+            plan = with_person_sender(plan);
         }
         Ok(HeadPlan {
             plan: plan.as_object().unwrap().clone(),
@@ -137,6 +156,7 @@ fn fixture_in(
         render_tags: AtomicBool::new(false),
         senders: AtomicBool::new(false),
         pre_user: AtomicBool::new(false),
+        person: AtomicBool::new(false),
     });
     let health = Arc::new(crate::health::Health::default());
     let endpoint = Endpoint::new(
@@ -5967,4 +5987,134 @@ async fn a_pi_entry_is_indexed_without_its_body_and_read_back_from_the_journal()
             panic!("session.read refused an earlier build's row: {refusal:?}")
         });
     assert!(page.to_string().contains("\"done\""), "{page}");
+}
+
+/// llm-runner `tag_read` on a real Pi head under a compaction provider: a person's
+/// message, sent by the plan's `person: true` sender with the app's `client_message_id`,
+/// is shown to the model under a number; core's next turn makes a plan tool call, and
+/// `session.read {tag, call_key}` answers that message exactly as an opted-in read
+/// serves it, with that sender and the same `client_message_id`, and the position of the
+/// numbered part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_tag_read_answers_a_person_message() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let f = fixture();
+    f.source.senders.store(true, Ordering::SeqCst);
+    f.source.person.store(true, Ordering::SeqCst);
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let mut pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let phone = head_binding(&session, "occipital");
+    let reference = core.session_ref().unwrap();
+    let plan = with_person_sender(head_plan(true, false, true));
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    core_turn(&runner, &core, &mut pi, "first", "FIRST_TURN").await;
+    // The person's words arrive from their app through its module, as on a phone. Pi's
+    // settling of that turn is waited for, so the next turn's own settling is the one
+    // `core_turn` sees.
+    let mark = pi.events.len();
+    let sent = went_out(
+        &runner,
+        &phone,
+        &json!({"send_id": "person-1", "prompt": "PERSON_WORDS",
+            "client_message_id": "app-person-1", "delivery": ["idle_start"]}),
+    )
+    .await;
+    let status = run_end(&runner, &core, &sent["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    {
+        let RealPi { rx, events, .. } = &mut pi;
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "PERSON_WORDS",
+            mark,
+        );
+    }
+    core_turn(&runner, &core, &mut pi, "tool", "TOOL_TURN cite").await;
+
+    let facts = call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 100, "include_display_facts": true}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.read refused: {refusal:?}"));
+    let person = facts["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["role"] == "user" && entry["message"].to_string().contains("PERSON_WORDS")
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no person entry: {facts}"));
+    let person_mid = person["mid"].as_str().unwrap().to_owned();
+    let tag: u64 = f
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT number FROM runner_part_number WHERE session_ref=?1 AND mid=?2 ORDER BY number LIMIT 1",
+                rusqlite::params![reference, person_mid],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap() as u64;
+    let requests = captures(port);
+    let citing = requests
+        .iter()
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("TOOL_TURN cite")
+        })
+        .unwrap_or_else(|| panic!("no request carried the citing turn: {requests:?}"));
+    assert!(
+        citing["body"]["messages"]
+            .to_string()
+            .contains(&format!("\u{a7}{tag}\u{a7}")),
+        "the request didn't show number {tag}: {citing}"
+    );
+    let call_key: String = f
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT call_key FROM harness_runner_tool_call WHERE session_ref=?1",
+                [&reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    let answer = call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"tag": tag, "call_key": call_key}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the tag read was refused: {refusal:?}"));
+    assert_eq!(answer["entry"], person, "{answer}");
+    assert_eq!(answer["entry"]["client_message_id"], "app-person-1");
+    assert_eq!(answer["entry"]["sender"], "occipital");
+    assert_eq!(answer["part"], 0, "{answer}");
 }

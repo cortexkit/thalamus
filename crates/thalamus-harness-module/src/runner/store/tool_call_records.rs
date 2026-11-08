@@ -173,6 +173,22 @@ impl Tx<'_> {
             .map(|found| found.map(|(_, record)| record))
     }
 
+    /// When the session's record of call `key` last changed, in milliseconds since the
+    /// epoch, or `None` when no record was written. A record is written when the call
+    /// reaches the runner and changes as the call settles, so for a call still out (or
+    /// settled in the step that made it) this is no earlier than the model request that
+    /// made the call.
+    pub(crate) fn tool_call_changed_at(&self, key: &str) -> rusqlite::Result<Option<u64>> {
+        self.tx
+            .query_row(
+                "SELECT changed_at FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2",
+                params![self.session_ref, key],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map(|found| found.map(|at| u64::try_from(at).unwrap_or(0)))
+    }
+
     /// Record a call about to be sent to its provider, unless its key is already
     /// recorded. Whether it was recorded here decides whether it is sent: a key recorded
     /// first by another request is answered from that record instead.
