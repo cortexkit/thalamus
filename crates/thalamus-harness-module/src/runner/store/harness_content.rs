@@ -42,19 +42,6 @@ impl ContentLocator {
             Self::ClaudeCode { .. } => crate::claude_code::HARNESS,
         }
     }
-
-    /// Whether the harness has stored a message by the time it reports it. OpenCode
-    /// writes a message's rows before its plugin sees it finished. Pi writes nothing to
-    /// a new session's journal until the session's first assistant message, so a
-    /// message it reports may not be on disk yet: the runner keeps such a body until
-    /// the journal holds the same message. A Claude Code message is handed to the runner
-    /// only once the session file's journal holds it.
-    pub(crate) fn stored_before_report(&self) -> bool {
-        match self {
-            Self::Opencode { .. } | Self::Opencode2 { .. } | Self::ClaudeCode { .. } => true,
-            Self::Pi { .. } => false,
-        }
-    }
 }
 
 /// Reads one session's messages from its harness's store.
@@ -238,14 +225,30 @@ pub(crate) fn served_if_unchanged(
     digest: &str,
 ) -> Result<Option<Value>, String> {
     let served = served_message(profile, cleans_replies, host)?;
-    if super::transcript::digest(&served) == digest {
+    if is_digest_of(&served, digest) {
         return Ok(Some(served));
     }
-    if cleans_replies && super::transcript::digest(&served_message(profile, false, host)?) == digest
-    {
+    if cleans_replies && is_digest_of(&served_message(profile, false, host)?, digest) {
         return Ok(Some(served));
     }
     Ok(None)
+}
+
+/// The digest an entry is stored under: the contract's content digest of its served
+/// form, the one its codec takes at intake (`DecodedEntry::content_digest`).
+pub(crate) fn entry_digest(served: &Value) -> String {
+    cortexkit_role_llm_runner::content_digest::content_digest(served)
+}
+
+/// Whether `digest`, an entry's stored digest, is the digest of `served`. Earlier builds
+/// stored some rows (a message served without stripped members, a reply moved to its
+/// cleaned form's digest) under the SHA-256 of the runner's own JSON printing ([`super::transcript::digest`]) instead
+/// of [`entry_digest`]. The two agree except on numbers the printings write differently:
+/// the content digest writes 6.8e-6 as `0.0000068`, as JavaScript does. Checking one rule
+/// against a row stored under the other refused or kept such a message for good, so a
+/// row stored under either is recognised.
+pub(crate) fn is_digest_of(served: &Value, digest: &str) -> bool {
+    entry_digest(served) == digest || super::transcript::digest(served) == digest
 }
 
 /// Whether `message` carries a member `profile`'s strip list leaves out.
@@ -977,7 +980,6 @@ mod tests {
             file,
             session: "pi-1".into(),
         };
-        assert!(!locator.stored_before_report());
         let reader = ContentSources::default().reader("ref", &locator).unwrap();
         assert_eq!(reader.profile(), "pi");
         let found = reader.messages(&["u", "a", "absent"]).unwrap();

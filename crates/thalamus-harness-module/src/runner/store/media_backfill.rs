@@ -362,7 +362,7 @@ impl Tx<'_> {
                         super::harness_content::served_message(codec.profile(), clean, body)
                             .ok()
                             .filter(|served| {
-                                super::transcript::digest(served) == entry.entry_digest
+                                super::harness_content::is_digest_of(served, &entry.entry_digest)
                             })
                     })
                 }),
