@@ -164,6 +164,27 @@ fn system_text_of(text: &str, tools: &Value) -> Value {
     json!({"text":text,"item_digest":digest,"preflight_digest":digest,"tool_names":names})
 }
 
+/// Write a module's daemon-attested identity (its id and launch nonce) to `path`, owner
+/// only, for the test process to open routes in that module's name.
+fn write_identity(
+    path: &std::path::Path,
+    id: &str,
+    nonce: Value,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(
+        serde_json::to_string(&json!({"module_id":id,"launch_nonce":nonce}))?.as_bytes(),
+    )?;
+    Ok(())
+}
+
 /// The module the owner's scope admits as a carrier to the harness, beside the owner
 /// itself (the adapter's `scoped_session_start_stamps` names it).
 const SCOPE_CARRIER: &str = "conformance-sender";
@@ -252,9 +273,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // The owner's scope also admits one other module as a carrier to the harness, so
         // a case can open a non-owner's route under the owner's plain scope (the adapter's
         // `scoped_session_start_stamps`). The daemon stamps that route with the carrier as
-        // its principal and the owner's scope.
+        // its principal and the owner's scope. The compaction provider is admitted to the
+        // harness too, as a session's compaction provider calls back the runner under the
+        // session's scope (`compaction-runner/v1`, such as `session.entries`).
         if id == "conformance-owner" {
             carriers.push(json!({"principal":{"kind":"reserved","module_id":SCOPE_CARRIER},"targets":["thalamus-harness"]}));
+            carriers.push(json!({"principal":{"kind":"reserved","module_id":"conformance-compaction"},"targets":["thalamus-harness"]}));
         }
         let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":"conformance","scope_epoch":1,"kind":"head","workdir":workdir,"carriers":carriers}]});
         write_frame(
@@ -269,6 +293,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             )?,
         )
         .await?;
+    }
+    // The compaction provider publishes its daemon-attested identity as the scope owners
+    // do, so the adapter can make the provider's `compaction-runner/v1` reads in its name.
+    if id == "conformance-compaction" {
+        if let Ok(path) = std::env::var("CONFORMANCE_IDENTITY") {
+            write_identity(&PathBuf::from(path), &id, json!(nonce.value()))?;
+        }
     }
     let (mut reader, writer) = stream.into_split();
     let writer = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
@@ -286,18 +317,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             if response["results"][0]["outcome"] != "created" {
                 return Err(format!("scope sync failed: {response}").into());
             }
-            let path = PathBuf::from(std::env::var("CONFORMANCE_IDENTITY")?);
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)?;
-            file.write_all(
-                serde_json::to_string(&json!({"module_id":id,"launch_nonce":nonce.value()}))?
-                    .as_bytes(),
+            write_identity(
+                &PathBuf::from(std::env::var("CONFORMANCE_IDENTITY")?),
+                &id,
+                json!(nonce.value()),
             )?;
             continue;
         }

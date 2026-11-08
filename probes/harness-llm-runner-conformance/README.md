@@ -1,7 +1,7 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` (`tests/live.rs`) runs the published
-`cortexkit-role-llm-runner-conformance = 0.17.29` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.17.30` kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
 on a stock OpenCode **2.2.3** server. It is an opt-in, Linux-only test (`#[ignore]`d,
 and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
@@ -9,7 +9,7 @@ that the module and its private daemon start.
 
 This is a separate workspace with its own lockfile, so the kit and its fixtures never
 enter the production dependency graph. It pins the same runner contract as the
-production workspace (`cortexkit-role-llm-runner = 0.8.25`) and consumes
+production workspace (`cortexkit-role-llm-runner = 0.8.26`) and consumes
 `thalamus-harness-module` by path with its test-only `test-support` and
 `runner-crash-hooks` features. The `ck-thalamus-harness` it runs is built from the
 module's own `src/main.rs`, not a stand-in wire server.
@@ -51,6 +51,25 @@ case names. It answers the `system_text` item of the case's plan, an item that n
 provider but no preset, so the module must forward it unchanged or refuse it when the
 provider doesn't declare a system-text default, and it reports each catalog request; the case's durable-state observation is the session's rows in the module's
 store.
+
+For the call-yield and notice-yield cases `conformance-tools` is a provider that can hand
+a held call back. Their sessions' plans tag `conformance_echo` `call.yield/v1` and name
+the provider as a sender, so the runner may send its notices. The provider declares
+`call-yield/v1` through a `catalog.update`, keeps every `tool.yield` and `tool.withdraw`
+it receives, and answers a yield `accepted`. The held call then ends on a held reply
+marked `yielded`. A blocked fixture withholds both until the case releases it. Stored
+sends and notices are read from the module's store and OpenCode 2's messages
+(`tests/support/call_yield.rs`). Each yield answer and each send first seen in the store
+gets a position in one observation log.
+
+The owner's scope also admits `conformance-sender` as a carrier to the harness, so a case
+can open a non-owner's route under the owner's plain scope. The output-reference plans
+name `conformance-compaction` as their compaction provider. It answers Setup `ready`,
+acknowledges notices and brings no view, so those sessions' requests show part
+numbers. A part's number is read from the captured model requests (the plugin's `§N§ `
+prefix, `tests/support/shown.rs`). A part no request has shown yet, such as a run's
+final reply, takes its number from `session.entries`, read over a route the daemon
+attests as `conformance-compaction`, as the session's compaction provider would read it.
 
 ## Capabilities and crash cuts
 
@@ -123,8 +142,8 @@ OpenCode or daemon:
 
 ## Status
 
-No result against OpenCode 2.2.3 and kit 0.17.29 is recorded here; run the kit before
-quoting a verdict.
+No full-suite result against OpenCode 2.2.3 and kit 0.17.30 is recorded here; run the
+kit before quoting a verdict.
 
 The workspace's own checks:
 

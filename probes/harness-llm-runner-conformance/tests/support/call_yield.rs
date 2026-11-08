@@ -72,7 +72,13 @@ pub fn install(shared: &Shared, session: &str, root: PathBuf, arguments: &Value,
 /// Let a fixture's withheld yield answer and handed-back reply go; a call that was never
 /// asked to hand back then ends on its scripted result.
 pub fn release(shared: &Shared, arguments: &Value) {
-    if let Some(fixture) = shared.0.lock().unwrap().call_yields.get_mut(&arguments.to_string()) {
+    if let Some(fixture) = shared
+        .0
+        .lock()
+        .unwrap()
+        .call_yields
+        .get_mut(&arguments.to_string())
+    {
         fixture.released = true;
     }
     shared.1.notify_all();
@@ -109,10 +115,21 @@ fn by_call_key<'a>(state: &'a mut State, request: &Value) -> Option<&'a mut Fixt
         .find(|fixture| fixture.call_key.as_deref() == Some(key))
 }
 
-/// Give a log position to each send the store holds for `session` that has none yet.
+/// The send id a sender gave a send the module's store keeps under `stored`. The module
+/// stores a named sender's send under the JSON list `[sender, send id]`, so two senders'
+/// ids never collide; the owner's sends keep their own id.
+fn sent_id(stored: String) -> String {
+    serde_json::from_str::<Vec<String>>(&stored)
+        .ok()
+        .and_then(|ids| ids.last().cloned())
+        .unwrap_or(stored)
+}
+
+/// Give a log position to each send the store holds for `session` that has none yet,
+/// under the send id its sender gave it ([`sent_id`]).
 pub fn observe_store(state: &mut State, root: &Path, session: &str) -> Result<(), String> {
-    for (send_id, _) in crate::native::sends(root, session).map_err(|e| e.message)? {
-        let id = (session.to_owned(), send_id);
+    for (stored, _) in crate::native::sends(root, session).map_err(|e| e.message)? {
+        let id = (session.to_owned(), sent_id(stored));
         if !state.observed.stored.contains_key(&id) {
             let position = state.observed.next();
             state.observed.stored.insert(id, position);
@@ -138,9 +155,8 @@ pub fn answer(shared: &Shared, request: &Value) -> Value {
     );
     shared.1.notify_all();
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    let released = |state: &mut State| {
-        by_call_key(state, request).is_some_and(|fixture| fixture.released)
-    };
+    let released =
+        |state: &mut State| by_call_key(state, request).is_some_and(|fixture| fixture.released);
     while blocked && !released(&mut state) && std::time::Instant::now() < deadline {
         state = shared
             .1
@@ -177,7 +193,13 @@ mod tests {
         let shared: Shared = Arc::default();
         let arguments = json!({"marker": "yield"});
         let root = tempfile::tempdir().unwrap();
-        install(&shared, "cf-call_yield_x-1", root.path().into(), &arguments, true);
+        install(
+            &shared,
+            "cf-call_yield_x-1",
+            root.path().into(),
+            &arguments,
+            true,
+        );
         let key = arguments.to_string();
         received(
             &mut shared.0.lock().unwrap(),
@@ -209,11 +231,26 @@ mod tests {
     }
 
     #[test]
+    fn a_named_senders_send_is_found_by_the_id_it_sent() {
+        assert_eq!(
+            sent_id(r#"["conformance-sender","send-7"]"#.to_owned()),
+            "send-7"
+        );
+        assert_eq!(sent_id("send-8".to_owned()), "send-8");
+    }
+
+    #[test]
     fn a_released_call_never_asked_ends_on_its_result_and_strangers_are_unknown() {
         let shared: Shared = Arc::default();
         let arguments = json!({"marker": "never-asked"});
         let root = tempfile::tempdir().unwrap();
-        install(&shared, "cf-call_yield_y-1", root.path().into(), &arguments, false);
+        install(
+            &shared,
+            "cf-call_yield_y-1",
+            root.path().into(),
+            &arguments,
+            false,
+        );
         release(&shared, &arguments);
         assert_eq!(
             ending(&shared.0.lock().unwrap(), &arguments.to_string()),

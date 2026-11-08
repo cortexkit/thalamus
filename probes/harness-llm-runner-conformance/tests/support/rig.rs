@@ -2,6 +2,8 @@ pub use super::crash::private_dir;
 use super::{crash, model, native, route};
 #[path = "captures.rs"]
 mod capture;
+#[path = "shown.rs"]
+mod shown;
 use cortexkit_role_harness::{
     Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, ScopeStamp, Trigger,
 };
@@ -94,9 +96,10 @@ fn yielding_plan(plan: &mut Value) {
     plan["tool_items"][0]["params"]["call_yield"] = json!(true);
     plan["composition"]["providers"][0]["tools"][0]["capabilities"] =
         json!([cortexkit_role_tool_provider::CALL_YIELD_TOOL_TAG]);
-    plan["composition_digest"] = json!(
-        cortexkit_role_tool_provider::catalog::composition_digest(&plan["composition"]).unwrap()
-    );
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
 }
 
 /// Name the tools provider among `plan`'s senders, as a deployment's plan names a
@@ -171,6 +174,61 @@ async fn wait_file(path: &Path) -> Result<(), HarnessError> {
             path.display()
         ))
     })
+}
+
+/// Run `future` to its end on a thread and runtime of its own, for a synchronous kit hook
+/// the kit calls from async code. `None` if that thread panicked.
+fn blocking<T: Send + 'static>(
+    future: impl std::future::Future<Output = Result<T, HarnessError>> + Send + 'static,
+) -> Option<Result<T, HarnessError>> {
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(error)?
+            .block_on(future)
+    })
+    .join()
+    .ok()
+}
+
+/// The tag number the runner gives each part of message `mid` of kit session `session`,
+/// by part id, read the way the session's compaction provider reads it: a
+/// `session.entries` request (compaction-runner v1) on a route the daemon attests as that
+/// provider, under the session's scope. The runner numbers a part when it stores its
+/// message, before any request shows it.
+async fn compaction_part_tags(
+    root: &Path,
+    session: &str,
+    mid: &str,
+) -> Result<Vec<(String, Option<u64>)>, HarnessError> {
+    let identity = root.join(format!("{COMPACTION_PROVIDER}.json"));
+    wait_file(&identity).await?;
+    let consumer: Value =
+        serde_json::from_slice(&std::fs::read(&identity).map_err(error)?).map_err(error)?;
+    let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},
+        "identity":{"project_root":root.join("project"),"harness":"opencode2","session":native::bound_name(session)},
+        "consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":"conformance-owner"},"ref":"conformance","scope_epoch":1},
+        "role_versions":{"compaction-runner":"v1"}});
+    let route = route::Route::open(&root.join("runtime/subc-connection.json"), request).await?;
+    let mut stream = route.stream.lock().await;
+    let read = json!({"method":"session.entries",
+        "params":{"select":{"by":"mids","mids":[mid]},"detail":"compact"}});
+    let page = match route::rpc(&mut stream, route.channel, route.epoch, 1, read)
+        .await
+        .map_err(|failure| error(failure.message))?
+    {
+        cortexkit_role_llm_runner_conformance::Reply::Response(page) => page,
+        refusal => return Err(error(format!("session.entries: {refusal:?}"))),
+    };
+    Ok(page["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["mid"] == mid)
+        .flat_map(|entry| entry["parts"].as_array().into_iter().flatten())
+        .filter_map(|part| Some((part["id"].as_str()?.to_owned(), part["tag"].as_u64())))
+        .collect())
 }
 
 pub struct Instance {
@@ -499,7 +557,7 @@ impl Subject {
                 "conformance-sender":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender")},
                 "conformance-sender-b":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender-b")},
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
-                "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views")}},
+                "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views"),"CONFORMANCE_IDENTITY":root.join(format!("{COMPACTION_PROVIDER}.json"))}},
                 "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)}}
             }}),
         )?;
@@ -509,6 +567,7 @@ impl Subject {
             .into_iter()
             .map(String::from)
             .chain(SCOPE_OWNERS.iter().map(|id| format!("{id}.json")))
+            .chain([format!("{COMPACTION_PROVIDER}.json")])
         {
             match std::fs::remove_file(root.join(stale)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(error(e)),
@@ -1341,8 +1400,8 @@ impl LlmRunnerSubject for Subject {
         Some(structured_result(texts))
     }
     /// The runner keys an OpenCode 2 message's parts as its digest rows name them: an
-    /// assistant row's `content` items by position, a user row's attached files as
-    /// `file:<i>`.
+    /// assistant row's `content` items by position, a user row's own text as `text` and its
+    /// attached files as `file:<i>`.
     fn read_parts(&self, message: &Value) -> Vec<(String, Value)> {
         if message["type"] == "assistant" {
             return message["content"]
@@ -1353,13 +1412,91 @@ impl LlmRunnerSubject for Subject {
                 .map(|(index, part)| (index.to_string(), part.clone()))
                 .collect();
         }
-        message["files"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(|(index, file)| (format!("file:{index}"), file.clone()))
+        let text = message["text"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(|text| ("text".to_owned(), json!(text)));
+        text.into_iter()
+            .chain(
+                message["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(index, file)| (format!("file:{index}"), file.clone())),
+            )
             .collect()
+    }
+    /// The part's model-visible number. A number a model request showed is read from the
+    /// requests as the scripted model received them and attributed to the part OpenCode 2
+    /// stores ([`shown::number`]). A part no request has shown yet, such as a run's final
+    /// reply, has the number the runner gave it when it stored the message, which the next
+    /// request shows; it is read the way the session's compaction provider learns it
+    /// ([`compaction_part_tags`]).
+    fn shown_part_number(&self, session: &str, mid: &str, part: &str) -> Option<u64> {
+        let root = self.captures.lock().unwrap().root_for(session).ok()?;
+        let model = self.model(session);
+        let requests: Vec<Value> = self
+            .model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|request| request["model"] == model.as_str())
+            .cloned()
+            .collect();
+        let stored = blocking({
+            let (root, name) = (root.clone(), session.to_owned());
+            async move { native::stored_messages(&root, &name).await }
+        })?
+        .ok()?;
+        let message = stored.iter().find(|message| message["id"] == mid);
+        if let Some(number) = message.and_then(|message| shown::number(&requests, message, part)) {
+            return Some(number);
+        }
+        if message.is_some_and(|message| shown::unshown(&requests, message)) {
+            let tags = blocking({
+                let (root, name, mid) = (root, session.to_owned(), mid.to_owned());
+                async move { compaction_part_tags(&root, &name, &mid).await }
+            })?;
+            match tags {
+                Ok(tags) => {
+                    return tags
+                        .into_iter()
+                        .find(|(id, _)| id == part)
+                        .and_then(|(_, tag)| tag)
+                }
+                Err(error) => eprintln!("KIT_COMPACTION_ENTRIES_UNREAD {}", error.message),
+            }
+        }
+        // What the latest request showed, so a part the attribution missed can be told
+        // from one that was never numbered.
+        let latest: Vec<_> = requests
+            .last()
+            .map(shown::shown)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|shown| {
+                let text: String = shown.text.chars().take(48).collect();
+                json!([shown.number, shown.call, text])
+            })
+            .collect();
+        eprintln!(
+            "KIT_SHOWN_PART_UNSEEN {}",
+            json!({"session": session, "mid": mid, "part": part,
+                "stored": message.map(|message| {
+                    let item = if message["type"] == "assistant" {
+                        message["content"][part.parse::<usize>().unwrap_or(usize::MAX)].to_string()
+                    } else {
+                        message["text"].to_string()
+                    };
+                    item.chars().take(600).collect::<String>()
+                }),
+                "requests": requests.len(), "latest": latest})
+        );
+        None
     }
     async fn install_script(&self, session: &str, script: Script) -> Result<(), HarnessError> {
         progress("SESSION_SCRIPT", session);

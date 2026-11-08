@@ -124,8 +124,8 @@ pub fn import_call(
         stamp: None,
         role_versions: None,
     };
-    let conn = Connection::open(root.join("data/cortexkit/thalamus-harness/store.db"))
-        .map_err(error)?;
+    let conn =
+        Connection::open(root.join("data/cortexkit/thalamus-harness/store.db")).map_err(error)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))
         .map_err(error)?;
     let imported = json!([{"carrier": carrier, "keys": {own: key}}]);
@@ -527,6 +527,13 @@ async fn observe_revert_with_budget<R: RunnerRoute + ?Sized>(
     );
 }
 
+/// Every message OpenCode 2 stores for kit session `name`, oldest first, read from the
+/// shared server.
+pub async fn stored_messages(root: &Path, name: &str) -> Result<Vec<Value>, HarnessError> {
+    let (client, native) = host(root, name)?;
+    messages(&client, &native).await
+}
+
 /// The module store's reference for kit session `name`.
 fn session_reference(name: &str) -> Result<String, HarnessError> {
     let binding = thalamus_harness_module::runner::Binding {
@@ -560,7 +567,9 @@ pub fn sends(root: &Path, name: &str) -> Result<Vec<(String, Value)>, HarnessErr
         return Ok(Vec::new());
     }
     let mut statement = conn
-        .prepare("SELECT send_id, record FROM harness_runner_send WHERE session_ref=?1 ORDER BY seq")
+        .prepare(
+            "SELECT send_id, record FROM harness_runner_send WHERE session_ref=?1 ORDER BY seq",
+        )
         .map_err(error)?;
     let rows: Vec<(String, String)> = statement
         .query_map([&reference], |row| Ok((row.get(0)?, row.get(1)?)))
