@@ -501,6 +501,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-usage-steps"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66c2a58d1c36a942238f166d1311280cf01d80ce1f29dae3bfa71c674ec0c8ba"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2317,6 +2328,7 @@ dependencies = [
  "cortexkit-store",
  "cortexkit-store-types",
  "cortexkit-tokens",
+ "cortexkit-usage-steps",
  "futures-util",
  "http-body-util",
  "hyper",
