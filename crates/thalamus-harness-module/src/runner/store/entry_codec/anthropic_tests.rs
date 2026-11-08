@@ -76,3 +76,33 @@ fn a_description_covers_every_part_and_the_inline_image() {
         .unwrap();
     assert_eq!(parts.len(), 1);
 }
+
+/// The runner keeps a message's body itself only when it holds a photo or a file with its
+/// bytes inline, among its blocks or in a tool result's: those bytes are then readable once
+/// Claude Code's session file is gone. A file named by URL, and a message of text, tool
+/// calls or text results, leave the body to the session file.
+#[test]
+fn only_a_body_holding_inline_media_is_kept() {
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}});
+    let document = json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}});
+    let by_url =
+        json!({"type": "image", "source": {"type": "url", "url": "https://example.com/cat.png"}});
+    for kept in [
+        json!({"role": "user", "content": [{"type": "text", "text": "look"}, image]}),
+        json!({"role": "user", "content": [document]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1",
+            "content": [{"type": "text", "text": "shot"}, image]}]}),
+    ] {
+        assert!(Anthropic.keeps_body(&kept), "{kept}");
+    }
+    for left in [
+        json!({"role": "user", "content": "plain"}),
+        json!({"role": "user", "content": [by_url]}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "Calling."},
+            {"type": "tool_use", "id": "toolu_1", "name": "echo", "input": {}}]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1",
+            "content": "echo: hi"}]}),
+    ] {
+        assert!(!Anthropic.keeps_body(&left), "{left}");
+    }
+}

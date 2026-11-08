@@ -35,6 +35,14 @@ pub(crate) trait EntryCodec: Sync {
     fn finish_source(&self) -> Option<&'static str> {
         None
     }
+    /// Whether the runner keeps this message's body in its own store even once the
+    /// harness's store holds it, so what a read takes from the body stays readable after
+    /// the harness's copy is gone. False for every harness but Claude Code, whose session
+    /// file may be deleted while the session's history is still read (see the Anthropic
+    /// codec).
+    fn keeps_body(&self, _value: &Value) -> bool {
+        false
+    }
     /// The tool call `call` names in this stored message: its tool name, its arguments
     /// and its stable call key where the harness has one. `None` when the message holds
     /// no such call.

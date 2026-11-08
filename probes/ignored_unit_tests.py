@@ -398,6 +398,15 @@ LOCAL_HOST_BINARY = {
     # run's end settles its record, publishes nothing, and is what reads list.
     "thalamus-harness-module runner::tests_claude_code_real::stop_all::real_claude_code_stop_all_stops_a_long_mutating_call_and_ends_the_turn_once",
     "thalamus-harness-module runner::tests_claude_code_real::stop_all::real_claude_code_a_result_after_stop_alls_run_end_settles_the_record_and_publishes_nothing",
+    # Photos and files on Claude Code: a send's uploads reach the model as stdin image
+    # and document blocks with their bytes (an unsupported type refused before sending),
+    # a send of files alone lands where Claude Code first sent it, media bytes are read
+    # from the runner's store after a restart and without the session file, and a steered
+    # photo reaches the running turn.
+    "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_sends_photos_and_a_document_as_stdin_blocks_with_their_bytes",
+    "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_lands_a_send_of_files_alone",
+    "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_serves_media_from_the_store_after_restart_and_without_the_session_file",
+    "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_takes_a_steered_photo_into_the_running_turn",
     # Sends delivered with a tool result: a ride and a turn note after their result, a
     # note on a model with no note form taking its list's next mode (and a system-text
     # change applied at the run's start there), and notes riding their results after a

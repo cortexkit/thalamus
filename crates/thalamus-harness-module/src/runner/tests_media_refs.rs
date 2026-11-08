@@ -394,18 +394,16 @@ async fn media_refs_serve_an_image_without_a_media_record_as_descriptors_do() {
     );
 }
 
-/// Only OpenCode 2 declares `media_refs`. Every other runner refuses the mode by name
-/// before any read work, on `session.read` and on raw `session.history`; OpenCode 2
+/// OpenCode 2 and Claude Code declare `media_refs`. Every other runner refuses the mode by
+/// name before any read work, on `session.read` and on raw `session.history`; OpenCode 2
 /// takes it.
 #[tokio::test]
 async fn media_refs_is_refused_by_name_where_the_group_is_not_declared() {
     use cortexkit_role_llm_runner::capabilities as groups;
     assert!(GROUPS_OPENCODE2.contains(&groups::MEDIA_REFS));
-    for (name, declared) in [
-        ("the fallback list", GROUPS),
-        ("Pi", GROUPS_PI),
-        ("Claude Code", GROUPS_CLAUDE_CODE),
-    ] {
+    assert!(GROUPS_CLAUDE_CODE.contains(&groups::MEDIA_REFS));
+    super::super::read::check_media_refs(Some(MediaMode::MediaRefs), GROUPS_CLAUDE_CODE).unwrap();
+    for (name, declared) in [("the fallback list", GROUPS), ("Pi", GROUPS_PI)] {
         assert!(!declared.contains(&groups::MEDIA_REFS), "{name}");
         let refusal =
             super::super::read::check_media_refs(Some(MediaMode::MediaRefs), declared).unwrap_err();
@@ -421,9 +419,10 @@ async fn media_refs_is_refused_by_name_where_the_group_is_not_declared() {
     f.call(&owner(), "session.send", send("input", "start"))
         .await
         .unwrap();
-    let mut claude = owner();
-    claude.identity.harness = crate::claude_code::HARNESS.into();
-    for binding in [claude] {
+    // A session on the fallback list (an OpenCode 1 session) is refused at dispatch.
+    let mut fallback = owner();
+    fallback.identity.harness = "opencode".into();
+    for binding in [fallback] {
         for method in ["session.read", "session.history"] {
             let refusal = f
                 .call(&binding, method, json!({"media": "media_refs"}))

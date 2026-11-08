@@ -229,7 +229,7 @@ fn a_prompt_lands_in_the_first_request_that_carried_it() {
     let dir = tempfile::tempdir().unwrap();
     let journal = whole(&dir, SESSION);
     let wire = wire();
-    let landing = |at: usize, text: &str| journal.landing(PROMPTS[at], text).unwrap();
+    let landing = |at: usize, text: &str| journal.landing(PROMPTS[at], text, &[]).unwrap();
     assert_eq!(
         landing(0, "[[script:tt-echo]] call echo please"),
         Some(message_hash(&wire[0][0]))
@@ -251,7 +251,59 @@ fn a_prompt_lands_in_the_first_request_that_carried_it() {
         landing(4, "[[script:plain]] after resume"),
         Some(message_hash(&wire[5][11]))
     );
-    assert_eq!(journal.landing("not-a-delivery", "x").unwrap(), None);
+    assert_eq!(journal.landing("not-a-delivery", "x", &[]).unwrap(), None);
+}
+
+/// A prompt of files alone, with no text, lands on the first new message of the first
+/// request after its row that holds a block of each of its files' types: here the user
+/// message Claude Code makes of the prompt's row and the note it adds after an image. A
+/// message holding fewer blocks of a type, or none, is not it, and a prompt with neither
+/// text nor files is never found.
+#[test]
+fn a_prompt_of_files_alone_lands_in_the_first_message_carrying_them() {
+    let image = json!({"type": "image", "source": {"type": "base64",
+        "media_type": "image/png", "data": "iVBORw0KGgo="}});
+    let note = json!({"type": "text", "text": "[Image: source: /tmp/images/1.png]"});
+    let first = json!({"role": "user", "content": "first"});
+    let answer = json!({"role": "assistant", "content": [{"type": "text", "text": "Done."}]});
+    let photo = json!({"role": "user", "content": [image, note]});
+    let row = |uuid: &str, content: Value, meta: bool| {
+        let mut row = json!({"type": "user", "uuid": uuid,
+            "message": {"role": "user", "content": content}});
+        if meta {
+            row["isMeta"] = json!(true);
+        }
+        row.to_string()
+    };
+    let text = [
+        row("p0", json!("first"), false),
+        blob(&first),
+        request("r0", None, 0, &[&first]),
+        blob(&answer),
+        row("m1", json!([image]), false),
+        row("m1-note", json!([note]), true),
+        blob(&photo),
+        request("r1", Some("r0"), 1, &[&answer, &photo]),
+    ]
+    .join("\n")
+        + "\n";
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(&dir, &text);
+    assert_eq!(
+        journal.landing("m1", "", &["image"]).unwrap(),
+        Some(message_hash(&photo))
+    );
+    assert_eq!(
+        journal.landing("m1", "", &["image", "image"]).unwrap(),
+        None
+    );
+    assert_eq!(journal.landing("m1", "", &["document"]).unwrap(), None);
+    assert_eq!(journal.landing("m1", "", &[]).unwrap(), None);
+    // A prompt with text is still found by its text.
+    assert_eq!(
+        journal.landing("p0", "first", &[]).unwrap(),
+        Some(message_hash(&first))
+    );
 }
 
 /// A journal line for a blob holding `message`.

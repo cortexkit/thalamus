@@ -360,6 +360,16 @@ fn message_text(message: &Value) -> String {
     }
 }
 
+/// Whether `message`'s own blocks (not those inside a tool result) hold a block of each
+/// type in `media`, as many of each type as `media` names.
+fn carries_media(message: &Value, media: &[&str]) -> bool {
+    let blocks = as_blocks(&message["content"]);
+    media.iter().all(|kind| {
+        let wanted = media.iter().filter(|other| *other == kind).count();
+        blocks.iter().filter(|block| block["type"] == *kind).count() >= wanted
+    })
+}
+
 /// The form a message is served in: the message as Claude Code sends it when it isn't
 /// the request's last message. That is, without cache markers (llm-runner's
 /// `anthropic-messages` strip rule), a user or system message holding exactly one plain
@@ -1047,10 +1057,20 @@ impl Journal {
         Ok(out)
     }
 
-    /// The entry the prompt delivered under `uuid` with `text` landed in: the message of
-    /// the first request journalled after the prompt's row that carries the text, newest
-    /// first. `None` while no request has carried it yet.
-    pub fn landing(&self, uuid: &str, text: &str) -> Result<Option<String>, JournalError> {
+    /// The entry the prompt delivered under `uuid` landed in: the message of the first
+    /// request journalled after the prompt's row that carries it. `None` while no request
+    /// has carried it yet. A prompt with text is found by its text, newest message first.
+    /// A prompt with no text (a send of files alone) is found by its files: the first new
+    /// message of that request that is a user message whose own blocks hold one block of
+    /// each type in `media`, the block types (`image`, `document`) of the files the prompt
+    /// carried. The blocks are matched by type, not bytes: Claude Code shrinks an image
+    /// larger than it sends before the request carries it.
+    pub fn landing(
+        &self,
+        uuid: &str,
+        text: &str,
+        media: &[&str],
+    ) -> Result<Option<String>, JournalError> {
         let Some(&line) = self.deliveries.get(uuid) else {
             return Ok(None);
         };
@@ -1060,9 +1080,21 @@ impl Journal {
         let path = self.path_of(index)?;
         let first_new = self.requests[index].keep.min(path.len());
         let mut file = self.open()?;
+        if text.is_empty() {
+            if media.is_empty() {
+                return Ok(None);
+            }
+            for at in first_new..path.len() {
+                let message = self.read_message(&mut file, &path[at])?;
+                if message["role"] == "user" && carries_media(&message, media) {
+                    return Ok(Some(mid_at(&path, at)));
+                }
+            }
+            return Ok(None);
+        }
         for at in (first_new..path.len()).rev() {
             let message = self.read_message(&mut file, &path[at])?;
-            if !text.is_empty() && message_text(&message).contains(text) {
+            if message_text(&message).contains(text) {
                 return Ok(Some(mid_at(&path, at)));
             }
         }

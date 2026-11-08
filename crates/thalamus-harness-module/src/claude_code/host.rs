@@ -1878,7 +1878,21 @@ impl ClaudeCodeHost {
             .collect();
         for receipt in receipts {
             let id = &receipt.request.delivery_id;
-            let Some(mid) = journal.landing(&delivery_uuid(id), &receipt.request.text)? else {
+            // A send of files alone has no text to be found by: it is found by the block
+            // types of its files.
+            let media: Vec<&str> = if receipt.request.text.is_empty() {
+                let runner = self.runner().ok_or("the runner isn't attached")?;
+                runner
+                    .delivery_upload_types(&id.0)?
+                    .iter()
+                    .map(String::as_str)
+                    .filter_map(stream::media_kind)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let Some(mid) = journal.landing(&delivery_uuid(id), &receipt.request.text, &media)?
+            else {
                 continue;
             };
             self.ledger
@@ -1895,6 +1909,31 @@ impl ClaudeCodeHost {
                 )?;
         }
         Ok(())
+    }
+
+    /// The image and document blocks of the files the send behind delivery `id` attached,
+    /// in the send's order ([`stream::media_block`]), read from the runner's store. A file
+    /// of a type Claude Code isn't sent is refused when its send is accepted
+    /// ([`ClaudeCodeHost::model_input`]); one accepted before Claude Code sessions checked
+    /// file types is left out, and the log names its type.
+    fn media_blocks(&self, session: &Session, id: &DeliveryId) -> Result<Vec<Value>, DeliverError> {
+        let Some(runner) = self.runner() else {
+            return Ok(Vec::new());
+        };
+        let files = runner.delivery_uploads(&id.0).map_err(|error| {
+            tracing::warn!(target: "claude_code", session = %session.reference, delivery = %id.0, %error, "a delivery's files couldn't be read; it waits");
+            DeliverError::TransportUnavailable
+        })?;
+        Ok(files
+            .iter()
+            .filter_map(|(mime, bytes)| {
+                let block = stream::media_block(mime, bytes);
+                if block.is_none() {
+                    tracing::warn!(target: "claude_code", session = %session.reference, delivery = %id.0, %mime, "a file of a type Claude Code isn't sent is left out of its delivery");
+                }
+                block
+            })
+            .collect())
     }
 
     /// Hand `fresh`, the journal's entries the runner doesn't hold, to the runner. With
@@ -3256,6 +3295,32 @@ impl Host for ClaudeCodeHost {
         EFFORTS.contains(&variant)
     }
 
+    /// What a Claude Code session's model takes beside text: the image and document types
+    /// its prompts carry ([`stream::IMAGE_TYPES`], [`stream::DOCUMENT_TYPES`]), which
+    /// every Anthropic model Claude Code runs takes. The runner refuses a send attaching
+    /// any other type by name before anything is sent. A model of another provider, which
+    /// no Claude Code session runs, is unknown.
+    async fn model_input(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        model: &crate::management::OpenModel,
+    ) -> Result<cortexkit_role_llm_runner::read::HeadInput, crate::Error> {
+        if model.provider != PROVIDER {
+            return Ok(cortexkit_role_llm_runner::read::HeadInput::new("unknown"));
+        }
+        let mime_types: Vec<&str> = stream::IMAGE_TYPES
+            .iter()
+            .chain(stream::DOCUMENT_TYPES)
+            .copied()
+            .collect();
+        Ok(serde_json::from_value(json!({
+            "attachments": "yes",
+            "modalities": ["text", "image", "pdf"],
+            "mime_types": mime_types,
+        }))?)
+    }
+
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
         if let Some(found) = self.matching(key, session) {
             found.mark(|_| {});
@@ -3320,7 +3385,7 @@ impl Host for ClaudeCodeHost {
         // `result` came, a request that carried the prompt is in the file.
         let mut journal = found.journal.lock().await;
         journal.refresh().ok()?;
-        match journal.landing(&uuid, text) {
+        match journal.landing(&uuid, text, &[]) {
             Ok(None) => Some(ending),
             Ok(Some(_)) | Err(_) => None,
         }
@@ -3452,6 +3517,10 @@ impl Host for ClaudeCodeHost {
             }
         };
         let id = request.delivery_id.clone();
+        // The files the send attached go after its text as image and document blocks,
+        // read before the delivery is handed over, so a read that fails hands nothing
+        // over and the runner offers the delivery again.
+        let media = self.media_blocks(&session, &id)?;
         let receipt = {
             let mut ledger = self
                 .ledger
@@ -3483,7 +3552,7 @@ impl Host for ClaudeCodeHost {
         }
         Self::select(&session, &request, &uuid);
         if let Err(error) = self
-            .write(&session, &stream::prompt_line(&uuid, &request.text))
+            .write(&session, &stream::prompt_line(&uuid, &request.text, &media))
             .await
         {
             tracing::warn!(target: "claude_code", session = %session.reference, delivery = %id.0, %error, "a delivery's write failed; it ends with the process");

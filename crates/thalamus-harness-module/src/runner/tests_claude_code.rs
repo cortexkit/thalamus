@@ -11,6 +11,7 @@ use thalamus_harness::contract::SessionId;
 mod kit;
 mod limits;
 mod live;
+mod media;
 mod notices;
 mod stop_all;
 mod tool_calls;
@@ -392,8 +393,9 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
 /// typed live events, and the sender of a module's send on its stored user message. It
 /// declares the owner's plan changes (`session_change`) with plan notes, and their ops,
 /// and the run limits the module holds itself (`max_steps`, `max_output_tokens`,
-/// `no_tools`) with `system_text_default`, and stopping everything a session runs
-/// (`stop_all`) with its op.
+/// `no_tools`) with `system_text_default`, stopping everything a session runs
+/// (`stop_all`) with its op, and photos and files: uploads on sends, sends of files
+/// alone and media references on reads, with the upload ops and `session.media_read`.
 #[test]
 fn the_claude_code_describe_declares_what_a_head_needs() {
     use cortexkit_role_llm_runner::capabilities as groups;
@@ -436,6 +438,9 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::NO_TOOLS,
         groups::SYSTEM_TEXT_DEFAULT,
         groups::STOP_ALL,
+        groups::ATTACHMENTS,
+        groups::MEDIA_ONLY_SEND,
+        groups::MEDIA_REFS,
     ] {
         assert!(decoded.declares(group), "{group}");
     }
@@ -460,6 +465,11 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         ops::SESSION_REFRESH_POLICY,
         ops::SESSION_FLUSH_PREFIX,
         ops::SESSION_STOP_ALL,
+        ops::SESSION_UPLOAD_BEGIN,
+        ops::SESSION_UPLOAD_APPEND,
+        ops::SESSION_UPLOAD_STATUS,
+        ops::SESSION_UPLOAD_COMMIT,
+        ops::SESSION_MEDIA_READ,
     ] {
         assert!(OPS_CLAUDE_CODE.contains(&op), "{op}");
     }

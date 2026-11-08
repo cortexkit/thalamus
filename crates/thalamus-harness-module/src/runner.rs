@@ -677,6 +677,18 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // stored, every tool provider of the plan is asked to stop what it runs for this
     // session (`runner::stop_all`). Other sessions of the module, of any harness, go on.
     groups::STOP_ALL,
+    // A send's uploads go into its stdin prompt after its text, each as an image or
+    // document block holding the upload's bytes (`claude_code::stream::media_block`); a
+    // type outside those blocks is refused by name when the send is accepted. A send may
+    // carry uploads and no prompt; the first message of the request that carries its
+    // files is where it landed (`claude_code::journal`). Reads serve a message's media as
+    // Claude Code stored it: a marker in its place on a default read, the `media_ref` of
+    // the record made when the message was stored on a `media_refs` read. The runner keeps
+    // the body of every message holding media in its own store, so `session.media_read`
+    // serves the bytes after a restart and once Claude Code's session file is gone.
+    groups::ATTACHMENTS,
+    groups::MEDIA_ONLY_SEND,
+    groups::MEDIA_REFS,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -700,6 +712,11 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::SESSION_REFRESH_POLICY,
     ops::SESSION_FLUSH_PREFIX,
     ops::SESSION_STOP_ALL,
+    ops::SESSION_UPLOAD_BEGIN,
+    ops::SESSION_UPLOAD_APPEND,
+    ops::SESSION_UPLOAD_STATUS,
+    ops::SESSION_UPLOAD_COMMIT,
+    ops::SESSION_MEDIA_READ,
 ];
 /// The delivery modes Claude Code sessions take, as OpenCode 2's: a prompt that starts a
 /// turn, a steer into the running one, and a send carried by the next tool result a model

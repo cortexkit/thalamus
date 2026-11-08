@@ -14,18 +14,64 @@ use serde_json::{json, Value};
 
 pub mod prompt_text;
 
-/// The stdin line delivering `text` as a prompt under `uuid`. The text goes as
+/// The stdin line delivering `text` as a prompt under `uuid`, with `media`, the blocks of
+/// the files its send attached ([`media_block`]), after it. The text goes as
 /// [`prompt_text::to_claude_code`] writes it, so Claude Code never takes a person's text
-/// for one of its own commands.
-pub fn prompt_line(uuid: &str, text: &str) -> String {
+/// for one of its own commands. A prompt with no files goes as a string, as it always
+/// did; one with files goes as a block list: its text as the first block (left out when
+/// the send has none), then each file's block in the order the send named them.
+pub fn prompt_line(uuid: &str, text: &str, media: &[Value]) -> String {
+    let content = if media.is_empty() {
+        json!(prompt_text::to_claude_code(text))
+    } else {
+        let text = (!text.is_empty())
+            .then(|| json!({"type": "text", "text": prompt_text::to_claude_code(text)}));
+        Value::Array(text.into_iter().chain(media.iter().cloned()).collect())
+    };
     json!({
         "type": "user",
-        "message": {"role": "user", "content": prompt_text::to_claude_code(text)},
+        "message": {"role": "user", "content": content},
         "parent_tool_use_id": null,
         "session_id": "",
         "uuid": uuid,
     })
     .to_string()
+}
+
+/// The image types a prompt carries to Claude Code as `image` blocks. Claude Code 2.1.318
+/// passes these on as sent when they are no larger than 2000 pixels a side (it shrinks a
+/// larger one), and the models it runs take them.
+pub const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp"];
+
+/// The file types a prompt carries to Claude Code as `document` blocks.
+pub const DOCUMENT_TYPES: &[&str] = &["application/pdf"];
+
+/// The Messages API block type a file of type `mime` goes to Claude Code in: `image` for
+/// [`IMAGE_TYPES`], `document` for [`DOCUMENT_TYPES`]. `None` for any other type: Claude
+/// Code passes a block it doesn't know on unchecked and the provider refuses the request,
+/// so such a file is refused before it is sent.
+pub fn media_kind(mime: &str) -> Option<&'static str> {
+    if IMAGE_TYPES.contains(&mime) {
+        Some("image")
+    } else if DOCUMENT_TYPES.contains(&mime) {
+        Some("document")
+    } else {
+        None
+    }
+}
+
+/// The block a file of type `mime` goes to Claude Code in ([`media_kind`]), its bytes
+/// inline as base64. `None` for a type Claude Code isn't sent.
+pub fn media_block(mime: &str, bytes: &[u8]) -> Option<Value> {
+    use base64::Engine;
+    Some(json!({
+        "type": media_kind(mime)?,
+        "source": {
+            "type": "base64",
+            "media_type": mime,
+            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+        },
+    }))
 }
 
 /// The stdin line asking Claude Code to stop its running turn.
@@ -178,7 +224,7 @@ mod tests {
 
     #[test]
     fn a_prompt_line_carries_its_uuid_and_text() {
-        let line: Value = serde_json::from_str(&prompt_line("u-1", "hi \"there\"")).unwrap();
+        let line: Value = serde_json::from_str(&prompt_line("u-1", "hi \"there\"", &[])).unwrap();
         assert_eq!(line["type"], "user");
         assert_eq!(line["uuid"], "u-1");
         assert_eq!(
@@ -187,10 +233,57 @@ mod tests {
         );
         // A text Claude Code would take for one of its commands goes with the mark in
         // front.
-        let line: Value = serde_json::from_str(&prompt_line("u-2", "/clear")).unwrap();
+        let line: Value = serde_json::from_str(&prompt_line("u-2", "/clear", &[])).unwrap();
         assert_eq!(line["message"]["content"], "\u{E000}/clear");
         let line: Value = serde_json::from_str(&interrupt_line("int-1")).unwrap();
         assert_eq!(line["request"]["subtype"], "interrupt");
+    }
+
+    /// A prompt with files goes as its text block, marked as a string prompt would be, then
+    /// one block per file in the send's order, each file's bytes as base64; a prompt with
+    /// files and no text is the files' blocks alone. Only the image and document types
+    /// Claude Code carries have a block.
+    #[test]
+    fn a_prompt_with_files_carries_a_block_per_file_after_its_text() {
+        let png = media_block("image/png", b"png bytes").unwrap();
+        assert_eq!(
+            png,
+            json!({"type": "image", "source": {"type": "base64",
+                "media_type": "image/png", "data": "cG5nIGJ5dGVz"}})
+        );
+        let pdf = media_block("application/pdf", b"%PDF").unwrap();
+        assert_eq!(
+            pdf,
+            json!({"type": "document", "source": {"type": "base64",
+                "media_type": "application/pdf", "data": "JVBERg=="}})
+        );
+        for mime in ["image/jpeg", "image/webp"] {
+            assert_eq!(media_block(mime, b"x").unwrap()["type"], "image", "{mime}");
+        }
+        for mime in [
+            "image/gif",
+            "image/bmp",
+            "audio/wav",
+            "application/zip",
+            "text/plain",
+        ] {
+            assert_eq!(media_block(mime, b"x"), None, "{mime}");
+        }
+        let line: Value = serde_json::from_str(&prompt_line(
+            "u-3",
+            "/look at these",
+            &[png.clone(), pdf.clone()],
+        ))
+        .unwrap();
+        assert_eq!(line["uuid"], "u-3");
+        assert_eq!(
+            line["message"],
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "\u{E000}/look at these"}, png, pdf]})
+        );
+        let line: Value =
+            serde_json::from_str(&prompt_line("u-4", "", std::slice::from_ref(&png))).unwrap();
+        assert_eq!(line["message"]["content"], json!([png]));
     }
 
     /// The `result` events 2.1.318 printed in the host's captures: a finished turn and an

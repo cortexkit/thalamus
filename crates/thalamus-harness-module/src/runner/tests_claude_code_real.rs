@@ -23,6 +23,7 @@ use subc_protocol::BindIdentity;
 mod groups;
 mod limits;
 mod live;
+mod media;
 mod notices;
 mod rendering;
 mod selection;
