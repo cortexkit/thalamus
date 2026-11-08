@@ -131,6 +131,7 @@ impl Fixture {
             state_dir: scratch.path().join("launch"),
             inventory_dir: scratch.path().join("inventory"),
             plugins: Vec::new(),
+            vault_accessor: None,
             env: Default::default(),
             auth: Default::default(),
             logins: Vec::new(),
@@ -1833,6 +1834,7 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
         state_dir: state_dir.clone(),
         inventory_dir: scratch.path().join("inventory"),
         plugins: vec![plugin.clone()],
+        vault_accessor: None,
         env: [("AUTH_ENROLLMENT".to_owned(), "/enrolled.json".to_owned())].into(),
         auth: Default::default(),
         logins: vec![Login {
@@ -1885,4 +1887,121 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
         );
         assert!(!state_dir.join("login-output.txt").exists());
     }
+}
+
+/// A host whose auth plugins reach the vault through the module's relay has a vault
+/// accessor plugin: each login loads it first, then the auth plugins. A host without one
+/// writes the login configuration it always has, byte for byte.
+#[test]
+fn a_login_loads_the_vault_accessor_before_the_auth_plugins() {
+    let root = crate::test_scratch_dir("opencode-login-accessor");
+    fs::create_dir_all(&root).unwrap();
+    let scratch = Scratch(root);
+    let auth = scratch.path().join("auth-plugin");
+    let accessor = scratch.path().join("bridge/vault-accessor");
+    fs::create_dir_all(&auth).unwrap();
+    fs::create_dir_all(&accessor).unwrap();
+    let seen = scratch.path().join("seen");
+    let executable = scratch.path().join("opencode");
+    fs::write(
+        &executable,
+        format!("#!/bin/sh\ncat \"$OPENCODE_CONFIG\" > {}\n", seen.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let uri = |path: &Path| file_uri(&fs::canonicalize(path).unwrap()).unwrap();
+    let loaded = |vault_accessor: Option<PathBuf>, folder: &str| {
+        let state_dir = scratch.path().join(folder);
+        for name in ["home", "config", "data", "state", "cache", "tmp"] {
+            fs::create_dir_all(state_dir.join(name)).unwrap();
+        }
+        let config = HostConfig {
+            executable: executable.clone(),
+            state_dir: state_dir.clone(),
+            inventory_dir: scratch.path().join("inventory"),
+            plugins: vec![auth.clone()],
+            vault_accessor,
+            env: Default::default(),
+            auth: Default::default(),
+            logins: vec![Login {
+                provider: "google".into(),
+                method: "antigravity-vault".into(),
+            }],
+        };
+        assert!(login(&executable, &state_dir, &config).unwrap().is_empty());
+        fs::read_to_string(&seen).unwrap()
+    };
+    assert_eq!(
+        loaded(Some(accessor.clone()), "relayed"),
+        format!(r#"{{"plugin":["{}","{}"]}}"#, uri(&accessor), uri(&auth)),
+        "the accessor loads before the auth plugins"
+    );
+    assert_eq!(
+        loaded(None, "direct"),
+        format!(r#"{{"plugin":["{}"]}}"#, uri(&auth)),
+        "without a vault accessor the login loads the auth plugins alone, as before"
+    );
+}
+
+/// The server loads the vault accessor plugin first, before the auth plugins and the
+/// bridge. Without one, its configuration lists the same plugins as before, byte for byte.
+#[test]
+fn the_server_loads_the_vault_accessor_first_and_lists_nothing_new_without_one() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let bridge = fixture.bridge();
+    let auth = fixture.scratch.path().join("auth-plugin");
+    fs::create_dir_all(&auth).unwrap();
+    let accessor = bridge.plugin.join("vault-accessor");
+    fs::create_dir_all(&accessor).unwrap();
+    let uri = |path: &Path| file_uri(&fs::canonicalize(path).unwrap()).unwrap();
+    let mut config = fixture.config.clone();
+    config.plugins = vec![auth.clone()];
+    let written = |config: &HostConfig| {
+        serde_json::to_string(&server_settings(config, Some(&bridge)).unwrap())
+    };
+    assert_eq!(
+        written(&config).unwrap(),
+        format!(
+            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"plugin":["{}","{}"]}}"#,
+            uri(&auth),
+            uri(&bridge.plugin)
+        ),
+        "without a vault accessor the server's configuration is the one written before"
+    );
+    config.vault_accessor = Some(accessor.clone());
+    assert_eq!(
+        written(&config).unwrap(),
+        format!(
+            r#"{{"$schema":"https://opencode.ai/config.json","enabled_providers":[],"plugin":["{}","{}","{}"]}}"#,
+            uri(&accessor),
+            uri(&auth),
+            uri(&bridge.plugin)
+        ),
+        "the accessor loads first, and the bridge still last"
+    );
+}
+
+/// The vault accessor plugin's folder sits inside the bridge's, and OpenCode lists it as a
+/// plugin of its own loaded from there. The launch still finds the one bridge plugin and
+/// admits the server, and writes the accessor first in the server's plugin list.
+#[tokio::test]
+async fn a_server_whose_vault_accessor_sits_in_the_bridge_folder_is_admitted() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let bridge = fixture.bridge();
+    let accessor = bridge.plugin.join("vault-accessor");
+    fs::create_dir_all(&accessor).unwrap();
+    // The fake server lists each configured folder's `server.mjs` as the plugin's entry.
+    fs::write(accessor.join("server.mjs"), "export default {};").unwrap();
+    let mut config = fixture.config.clone();
+    config.vault_accessor = Some(accessor.clone());
+    let mut host = start_managed(config, bridge.clone()).await.unwrap();
+    let state_dir = host.record().unwrap().state_dir.clone();
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(state_dir.join("opencode.json")).unwrap()).unwrap();
+    let uri = |path: &Path| file_uri(&fs::canonicalize(path).unwrap()).unwrap();
+    assert_eq!(
+        settings["plugin"],
+        serde_json::json!([uri(&accessor), uri(&bridge.plugin)])
+    );
+    host.shutdown().await.unwrap();
 }
