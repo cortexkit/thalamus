@@ -9223,6 +9223,185 @@ async fn real_opencode2_a_start_adopts_the_held_server_and_starts_none_while_it_
     );
 }
 
+/// A stop that ends the hosts ends the shared server through its holder: the holder takes
+/// the stop fenced at this instance's generation, its keeper stops the server by its own
+/// pid with its ladder, writing a report of the server's direct children first, and the
+/// holder and keeper exit on their own. No signal reaches the module, the holder or any
+/// other group: the holder exits normally, and the module (this test) runs on. The
+/// server's inventory record names the holder as its owner while it runs, so a start that
+/// finds this module gone never reports a held server as an orphan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_stop_ends_only_the_server_through_its_holder() {
+    let rig = Rig::start("real-opencode2-held-stop").await;
+    let binding = rig.binding("ses_held_stop");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let dir = crate::holder::holders_dir(&rig.root);
+    let record = crate::holder::record::read_record(&crate::holder::record::record_path(
+        &dir,
+        crate::opencode2::held::HOST_ID,
+    ))
+    .unwrap()
+    .unwrap();
+    let host = record.host.clone().unwrap().identity;
+    // The inventory record every build reads names the holder as the server's owner.
+    let inventory = rig.root.join("hosts");
+    let records: Vec<thalamus_harness_opencode::host::HostRecord> = std::fs::read_dir(&inventory)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .map(|entry| serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap())
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].owner, record.holder.identity);
+    assert_eq!(records[0].process, host);
+    assert_eq!(
+        records[0].arguments,
+        thalamus_harness_opencode::host::served_arguments(records[0].port)
+    );
+    let sweep = thalamus_harness_opencode::host::sweep(inventory.clone())
+        .await
+        .unwrap();
+    assert!(
+        sweep.orphans.is_empty() && sweep.refused.is_empty(),
+        "{sweep:?}"
+    );
+
+    rig.running.shutdown().await;
+    for (role, identity) in [
+        ("server", Some(&host)),
+        ("holder", Some(&record.holder.identity)),
+        (
+            "keeper",
+            record.keeper.as_ref().map(|keeper| &keeper.identity),
+        ),
+    ] {
+        let identity = identity.unwrap();
+        assert!(
+            thalamus_harness::process_identity::proven_gone(identity),
+            "the {role} outlived the stop"
+        );
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let exit = loop {
+        let found = crate::opencode2::HOLDER_EXITS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(pid, _)| *pid == record.holder.identity.pid)
+            .map(|(_, status)| *status);
+        if let Some(found) = found {
+            break found;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the holder wasn't reaped"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(exit.success(), "the holder was signalled: {exit:?}");
+    let after = crate::holder::record::read_record(&crate::holder::record::record_path(
+        &dir,
+        crate::opencode2::held::HOST_ID,
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        after.exit_reason,
+        Some(crate::holder::record::ExitReason::Stopped)
+    );
+    let report: Value = serde_json::from_slice(
+        &std::fs::read(crate::holder::record::stop_report_path(
+            &dir,
+            crate::opencode2::held::HOST_ID,
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        report.to_string().contains(&host.pid.to_string()),
+        "the stop report doesn't name the server: {report}"
+    );
+    assert!(
+        std::fs::read_dir(&inventory)
+            .unwrap()
+            .flatten()
+            .all(|entry| entry.path().extension().is_none_or(|ext| ext != "json")),
+        "the server's inventory record outlived it"
+    );
+}
+
+/// A launch on a state tree whose server still runs is refused, however the start got
+/// there: here the server's holder record is lost while the server runs, so the next
+/// start finds no holder to adopt, and only the inventory record the holder wrote stops
+/// it from starting a second server on the same database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_launch_on_a_held_state_tree_is_refused() {
+    let mut rig = Rig::start("real-opencode2-held-tree").await;
+    let pid = rig.running.server_pid().await.expect("a running server");
+    let path = crate::holder::record::record_path(
+        &crate::holder::holders_dir(&rig.root),
+        crate::opencode2::held::HOST_ID,
+    );
+    let record = crate::holder::record::read_record(&path).unwrap().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let reached = rig.restart_keeping_hosts(None).await;
+    assert!(
+        reached.as_ref().is_err_and(|refusal| refusal["message"]
+            .as_str()
+            .is_some_and(|message| { message.contains("still inventoried") })),
+        "a launch on the held state tree wasn't refused: {reached:?}"
+    );
+    assert_eq!(rig.running.server_pid().await, None);
+    assert!(!thalamus_harness::process_identity::proven_gone(
+        &record.host.as_ref().unwrap().identity
+    ));
+    // Nothing else runs on the tree: no second holder record, no second server.
+    assert!(
+        crate::holder::record::read_record(&path).unwrap().is_none(),
+        "a second holder started"
+    );
+    // This rig's servers: the server's working folder is inside its state tree.
+    let servers = std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            std::fs::read_link(entry.path().join("exe"))
+                .is_ok_and(|exe| exe == rig.config.executable)
+                && std::fs::read_link(entry.path().join("cwd"))
+                    .is_ok_and(|cwd| cwd.starts_with(&rig.root))
+        })
+        .count();
+    assert_eq!(servers, 1, "a second server runs");
+    // Stop the first one through its holder, as the lost record's next start can't.
+    let credentials =
+        crate::holder::client::Credentials::of(&crate::holder::holders_dir(&rig.root), &record)
+            .unwrap();
+    let attached = crate::holder::client::hello(&credentials, "test-cleanup", rig.generation + 1)
+        .await
+        .unwrap();
+    let mut attached = attached;
+    attached.stop("test_cleanup").await.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !thalamus_harness::process_identity::proven_gone(&record.host.as_ref().unwrap().identity)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the server didn't stop"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let _ = pid;
+}
+
 /// A stand-in Astrocyte answering `watermark.get` with whatever `response` holds, wrapped
 /// in `result` as Astrocyte's management surface sends it.
 struct Astrocyte {

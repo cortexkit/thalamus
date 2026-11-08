@@ -895,6 +895,11 @@ fn writing(row: &Value) -> bool {
     row["type"] == "assistant" && !row["time"]["completed"].is_number()
 }
 
+/// For tests: how each holder this process launched exited, by its pid.
+#[cfg(test)]
+pub(crate) static HOLDER_EXITS: Mutex<Vec<(u32, std::process::ExitStatus)>> =
+    Mutex::new(Vec::new());
+
 /// For tests of what a read costs: by OpenCode's session id, how many requests to the
 /// server reads of each session's window made, and how many messages they took.
 #[cfg(test)]
@@ -1708,7 +1713,11 @@ impl Opencode2Host {
         let _ = std::thread::Builder::new()
             .name("opencode2-holder-reaper".into())
             .spawn(move || {
-                let _ = child.wait();
+                let _status = child.wait();
+                #[cfg(test)]
+                if let Ok(status) = _status {
+                    HOLDER_EXITS.lock().unwrap().push((child.id(), status));
+                }
             });
         // The holder records its server before letting it run.
         let deadline = tokio::time::Instant::now() + launcher::STARTUP_BUDGET;
