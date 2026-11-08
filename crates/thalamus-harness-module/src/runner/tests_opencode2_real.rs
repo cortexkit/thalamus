@@ -4107,6 +4107,21 @@ async fn real_opencode2_held_tool_call_survives_a_module_restart() {
     rig.running.stop_serving();
     rig.restart().await;
 
+    // The plugin's request for the call failed as the old server stopped, and OpenCode
+    // stored the call as failed in its reply. The new start takes that reply in before
+    // the provider settles the call: a read brings the host's changes in first, as every
+    // operation on the session does. A host-stored result ends a call's record once the
+    // call is done (`call_records::results_stored`), so with the two the other way round
+    // the record went from done to a tombstone before this test could see it done. Which
+    // came first was left to timing in this in-process restart, where the first start's
+    // runner keeps running beside the new one.
+    rig.call(&binding, "session.read", json!({"from_ordinal": 1}))
+        .await;
+    let reply = call_key.split('/').next().unwrap().to_owned();
+    assert!(
+        rig.runner.stored_mids(&reference).unwrap().contains(&reply),
+        "the read didn't take the call's reply in"
+    );
     // The provider settles the call after the restart, for the scope it was sent under.
     let owner = match &scope.owner {
         subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
