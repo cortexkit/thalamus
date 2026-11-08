@@ -373,13 +373,12 @@ pub struct Subject {
     cleared_routes: Option<tempfile::TempDir>,
 }
 
-/// Whether this run opts into the kit's cleared-ride cases: its environment sets the
-/// module's test switch (`TEST_TURN_SYSTEM_CLEARED_ENV`) to `1`. The module then lists
-/// and lands `turn_system_cleared`, and the rig loads the cleared-note auth stand-in.
-/// Off by default, as the shipped module is.
+/// Whether this run opts into the kit's cleared-ride cases: its environment sets
+/// `KIT_CLEARED_RIDES` to `1`. The module declares `turn_system_cleared` as it ships; the
+/// opt-in only loads the cleared-note auth stand-in into the server, so ordinary runs
+/// leave it out and report those cases N/A.
 fn cleared_rides_opted_in() -> bool {
-    std::env::var_os(thalamus_harness_module::runner::TEST_TURN_SYSTEM_CLEARED_ENV)
-        .is_some_and(|value| value == "1")
+    std::env::var_os("KIT_CLEARED_RIDES").is_some_and(|value| value == "1")
 }
 
 /// The OpenCode provider that reaches the loopback model over the Anthropic Messages
@@ -637,9 +636,6 @@ impl Subject {
         json_file(&harness_config, &json!({ "opencode2": opencode2 }))?;
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
         let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
-        if self.cleared_routes.is_some() {
-            harness_env[thalamus_harness_module::runner::TEST_TURN_SYSTEM_CLEARED_ENV] = json!("1");
-        }
         // The daemon starts modules with only the environment its config names, so a
         // run that needs the harness module's finer log levels (say `debug` while a
         // case is investigated) names them in `KIT_MODULE_CK_LOG`, which the module
@@ -982,9 +978,9 @@ impl LlmRunnerSubject for Subject {
     fn runner_id(&self) -> &str {
         thalamus_harness_module::MODULE_ID
     }
-    /// The run opted into the cleared-ride cases: the module runs with its
-    /// `turn_system_cleared` switch on, and the cleared-note auth stand-in confirms the
-    /// routes the kit asks for.
+    /// The run opted into the cleared-ride cases: the module declares
+    /// `turn_system_cleared`, and the cleared-note auth stand-in confirms the routes the
+    /// kit asks for.
     fn turn_system_cleared_supported(&self) -> bool {
         cleared_rides_opted_in()
     }

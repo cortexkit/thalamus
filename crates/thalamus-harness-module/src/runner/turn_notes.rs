@@ -1,9 +1,9 @@
 //! Turn notes: the turn-scoped system reminder a send can go out as (llm-runner
 //! `delivery_order`) on a host whose plugin renders each model request itself and asks
 //! the module first (OpenCode 2, Pi), and whose Anthropic auth plugin writes the provider
-//! request. Its delivery list mode is `turn_system` while `TURN_SYSTEM_CLEARED` is off,
-//! and `turn_system_cleared`, the contract's name for it since llm-runner 0.8.29, once
-//! it is on; the note itself is the same either way.
+//! request. Its delivery list mode is `turn_system_cleared`, the contract's name for it
+//! since llm-runner 0.8.29, while `TURN_SYSTEM_CLEARED` is on, as it ships, and
+//! `turn_system` while it is off; the note itself is the same either way.
 //!
 //! A note is a send's text that goes out as a turn-scoped system message placed right
 //! after the tool results a model request carries; the provider clears it at the next
@@ -126,9 +126,9 @@ pub(crate) fn is_note(send: &SendRecord) -> bool {
     note_mode(send).is_some()
 }
 
-/// The mode a note landed as, recorded once when it landed: `turn_system`, the name
-/// OpenCode 2 and Pi give their notes while `TURN_SYSTEM_CLEARED` is off, or
-/// `turn_system_cleared` once it is on. `None` for a send that isn't a note. Both are the
+/// The mode a note landed as, recorded once when it landed: `turn_system_cleared`, the
+/// name OpenCode 2 and Pi give their notes while `TURN_SYSTEM_CLEARED` is on, or
+/// `turn_system` while it is off. `None` for a send that isn't a note. Both are the
 /// same cleared system message, placed the same way; only the name a reader is served
 /// differs, and a note keeps the name it landed under.
 pub(crate) fn note_mode(send: &SendRecord) -> Option<Mode> {

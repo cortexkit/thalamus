@@ -1,6 +1,6 @@
 // A stand-in for the Anthropic auth plugin's turn-note pass, loaded into the conformance
 // rig's OpenCode 2 server only when the run opts into the kit's cleared-ride cases
-// (THALAMUS_TEST_TURN_SYSTEM_CLEARED=1). On every primary model request it does what the
+// (KIT_CLEARED_RIDES=1). On every primary model request it does what the
 // auth plugin does with the routing accessor the thalamus plugin installs:
 //
 // - reports whether the request's model takes turn notes, once per session and model and

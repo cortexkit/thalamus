@@ -73,19 +73,21 @@ attests as `conformance-compaction`, as the session's compaction provider would 
 
 ## Cleared-ride cases
 
-The kit's seven `cleared_ride_*` cases are opt-in, and the shipped module doesn't take
-`turn_system_cleared` (its `TURN_SYSTEM_CLEARED` switch is off), so they report N/A in an
-ordinary run. A run whose environment sets `THALAMUS_TEST_TURN_SYSTEM_CLEARED=1` opts in:
-the module, a test build, runs with the switch on, and the rig loads a stand-in for the
-Anthropic auth plugin's turn-note pass (`tests/support/cleared-auth`) into the server. The
-stand-in reports each scripted model's route as the kit configured it, and places each
-note the module lists after its call's result as a system message carrying
+The module declares `turn_system_cleared` for OpenCode 2 sessions as it ships
+(`TURN_SYSTEM_CLEARED` is on). The kit's seven `cleared_ride_*` cases also need a route
+confirmed to clear a note at the next user message. In production the Anthropic auth
+plugin confirms it; in the rig only a stand-in does, and an ordinary run doesn't load
+it, so the cases report N/A there. A run whose environment sets `KIT_CLEARED_RIDES=1`
+opts in: the rig loads a stand-in for the Anthropic auth plugin's turn-note pass
+(`tests/support/cleared-auth`) into the server. The opt-in passes nothing to the module.
+The stand-in reports each scripted model's route as the kit configured it, and places
+each note the module lists after its call's result as a system message carrying
 `clear_at: "next_user_message"`, which the loopback model observes as cleared system text.
 A route switch moves the session to its model's text-only twin through a
 `session.refresh` that names the new model and applies at once.
 
 ```sh
-THALAMUS_TEST_TURN_SYSTEM_CLEARED=1 KIT_CASES=cleared_ride_confirmed_route,cleared_ride_route_switch_omits \
+KIT_CLEARED_RIDES=1 KIT_CASES=cleared_ride_confirmed_route,cleared_ride_route_switch_omits \
   probes/harness-llm-runner-conformance/filtered-kit.sh
 ```
 

@@ -1740,7 +1740,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
     }
     assert_eq!(
         value["delivery_order_modes"],
-        json!(["tool_result", "turn_system", "steer", "idle_start"])
+        json!(["tool_result", "turn_system_cleared", "steer", "idle_start"])
     );
     assert_eq!(value["extensions"], json!([super::HOST_START_EXTENSION]));
 }
@@ -5825,7 +5825,7 @@ async fn real_opencode2_records_the_pages_apps_read() {
     // The owner is granted only the delivery modes OpenCode 2 sessions take.
     assert_eq!(
         head["sender"]["modes"],
-        json!(["tool_result", "turn_system", "steer", "idle_start"]),
+        json!(["tool_result", "turn_system_cleared", "steer", "idle_start"]),
         "{head}"
     );
 
@@ -9844,8 +9844,8 @@ async fn a_step_needs_a_pass_unless_its_newest_message_is_stored_and_no_rewrite_
 /// shared server (`tests/fixtures/turn-notes-auth-opencode2`): it reports whether the
 /// request's model takes notes and places each note `turn_notes()` lists as a system
 /// message right after its call's result. While the stand-in reports the model
-/// unsupported, a template reminder listing `turn_system` first rides its tool result
-/// instead. Once it reports the model supported, the next one lands as a note on the
+/// unsupported, a template reminder listing `turn_system_cleared` first rides its tool
+/// result instead. Once it reports the model supported, the next one lands as a note on the
 /// call whose result that request sends first, and every later request of the session
 /// lists it with the same anchor and text and carries it at the same place, never
 /// appended to the result. A plain-prompt reminder with the same list still rides, and the
@@ -9884,7 +9884,7 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
         module_id: "magic-context".into(),
     });
     let note = |n: u64| {
-        json!({"send_id": format!("note-{n}"), "delivery": ["turn_system", "tool_result"],
+        json!({"send_id": format!("note-{n}"), "delivery": ["turn_system_cleared", "tool_result"],
             "template": {"id": "note", "digest": digest, "slots": {"n": n}}})
     };
     let bash_calls = || {
@@ -9969,7 +9969,7 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
     assert!(accepted.get("code").is_none(), "{accepted}");
     // Free text never takes system authority: the same list falls through to a ride.
     let plain = json!({"prompt": "PLAIN_REMINDER", "send_id": "plain-1",
-        "delivery": ["turn_system", "tool_result"]});
+        "delivery": ["turn_system_cleared", "tool_result"]});
     let accepted = rig.call(&mc, "session.send", plain).await;
     assert!(accepted.get("code").is_none(), "{accepted}");
     gate.add_permits(1);
@@ -9987,9 +9987,9 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
         )
         .await;
     assert_eq!(third["state"], "completed", "{third}");
-    // The reminder rendered from a plan template went out as a turn note (turn_system); the
-    // one sent as plain prompt text can't take system authority, so it rode its tool result
-    // (tool_result).
+    // The reminder rendered from a plan template went out as a turn note
+    // (turn_system_cleared); the one sent as plain prompt text can't take system authority,
+    // so it rode its tool result (tool_result).
     let sends: Vec<super::SendRecord> = rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
     let how: Vec<(String, String)> = sends
         .iter()
@@ -9997,7 +9997,7 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
         .collect();
     for (id, expected) in [
         ("note-1", "tool_result"),
-        ("note-2", "turn_system"),
+        ("note-2", "turn_system_cleared"),
         ("plain-1", "tool_result"),
     ] {
         assert!(
@@ -10078,10 +10078,12 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
         .collect();
     assert_eq!(notices.len(), 1, "{facts}");
     assert_eq!(notices[0]["call_key"], call_key.as_str(), "{facts}");
-    assert_eq!(notices[0]["delivered_as"], "turn_system", "{facts}");
+    assert_eq!(notices[0]["delivered_as"], "turn_system_cleared", "{facts}");
     assert_eq!(notices[0]["text"], "NOTE 2", "{facts}");
     assert!(
-        !facts.to_string().contains("\"mode\":\"turn_system\""),
+        !facts
+            .to_string()
+            .contains("\"mode\":\"turn_system_cleared\""),
         "the note became a message of its own: {facts}"
     );
     rig.running.shutdown().await;

@@ -710,7 +710,8 @@ impl RunMeta {
 /// The attested caller's grant on its next send (the `head_sender` group): every mode
 /// with interruption for the owner, the plan's grant for a sender the plan names, and
 /// none for anyone else. Only modes the session's runner takes are granted (`declared`,
-/// its `delivery_order_modes`).
+/// its `delivery_order_modes`), so the turn-note mode granted is the one it declares:
+/// `turn_system_cleared` or `turn_system` (`TURN_SYSTEM_CLEARED`).
 fn head_sender(
     binding: &Binding,
     session: &SessionRecord,
@@ -718,12 +719,18 @@ fn head_sender(
 ) -> Option<cortexkit_role_llm_runner::read::HeadSender> {
     use cortexkit_role_llm_runner::read::HeadSender;
     let modes = |idle_start: bool| {
-        ["tool_result", "turn_system", "steer", "idle_start"]
-            .into_iter()
-            .filter(|mode| idle_start || *mode != "idle_start")
-            .filter(|mode| declared.iter().any(|declared| declared == mode))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+        [
+            "tool_result",
+            "turn_system",
+            "turn_system_cleared",
+            "steer",
+            "idle_start",
+        ]
+        .into_iter()
+        .filter(|mode| idle_start || *mode != "idle_start")
+        .filter(|mode| declared.iter().any(|declared| declared == mode))
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
     };
     if session.owner.admits(binding) {
         return Some(HeadSender::for_owner(modes(true)));
