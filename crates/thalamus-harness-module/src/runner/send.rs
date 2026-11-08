@@ -2724,3 +2724,40 @@ mod unkeyed_tests {
         assert_eq!(traces(&f, &reference).0, before.0 + 1);
     }
 }
+
+/// The llm-runner contract's own retry cases for message marks (`message-marks-retry.json`):
+/// a resend under an accepted send's `send_id` whose marks differ is refused naming the
+/// differing mark, with `speaks_for` compared as a whole object and a false `notice` or
+/// `keep` the same as none. Each case's two sends are otherwise identical, so the member
+/// this runner's retry identity names is the one the contract names.
+#[cfg(test)]
+mod mark_retry_vectors {
+    use super::*;
+
+    #[test]
+    fn retry_identity_names_the_mark_the_contracts_cases_name() {
+        let file: Value = serde_json::from_str(
+            cortexkit_role_llm_runner::vectors::file("message-marks-retry.json")
+                .expect("the contract publishes its mark retry cases"),
+        )
+        .unwrap();
+        let cases = file["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        let digests = |marks: &Value| {
+            let mut object = json!({"send_id": "same", "prompt": "the same words"})
+                .as_object()
+                .unwrap()
+                .clone();
+            object.extend(marks.as_object().unwrap().clone());
+            field_digests(&object).unwrap()
+        };
+        for case in cases {
+            assert_eq!(
+                reused_field(&digests(&case["accepted"]), &digests(&case["resent"])).as_deref(),
+                case["field"].as_str(),
+                "{}",
+                case["name"]
+            );
+        }
+    }
+}

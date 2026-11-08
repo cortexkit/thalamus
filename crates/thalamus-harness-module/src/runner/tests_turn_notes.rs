@@ -696,3 +696,83 @@ async fn a_note_is_a_notice_on_the_result_entry_of_its_call() {
     );
     assert!(entry("e1").get("notices").is_none());
 }
+
+/// A note's live `notice_delivered` event says how it went out as its read fact does
+/// (`delivered_as: "turn_system"`), so a reader following the session can tell a note,
+/// which clears after the next user message, from an ordinary notice without waiting
+/// for a read. A ride landed by the same request is announced without the member, which
+/// means `tool_result`, though its read fact spells that out.
+#[tokio::test]
+async fn a_notes_live_event_names_its_form_as_its_fact_does_and_a_rides_leaves_it_out() {
+    let rig = Rig::new().await;
+    rig.supported(MODEL, true).await;
+    rig.wait(
+        "note-1",
+        &["turn_system", "tool_result"],
+        true,
+        "First note.",
+    );
+    rig.wait("ride-1", &["tool_result"], false, "A ride.");
+    let answer = rig.request(Some(MODEL)).await;
+    assert_eq!(rides(&answer), ["ride-1"], "{answer}");
+    let facts = rig
+        .call(
+            "session.read",
+            json!({"from_ordinal": 1, "include_display_facts": true}),
+        )
+        .await;
+    let notices = facts["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == "e2")
+        .unwrap_or_else(|| panic!("no e2: {facts}"))["notices"]
+        .clone();
+    let fact = |send_id: &str| {
+        notices
+            .as_array()
+            .unwrap_or_else(|| panic!("no notices on e2: {facts}"))
+            .iter()
+            .find(|fact| fact["send_id"] == send_id)
+            .unwrap_or_else(|| panic!("no fact for {send_id}: {notices}"))
+            .clone()
+    };
+    let mut live = rig
+        .runner
+        .subscribe(&rig.binding, &json!({"from": "start"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let events: Vec<Value> = rig
+        .runner
+        .poll(&mut live)
+        .unwrap()
+        .into_iter()
+        .map(|frame| frame["event"].clone())
+        .filter(|event| event["type"] == "notice_delivered")
+        .collect();
+    let event = |send_id: &str| {
+        events
+            .iter()
+            .find(|event| event["send_id"] == send_id)
+            .unwrap_or_else(|| panic!("no live event for {send_id}: {events:?}"))
+            .clone()
+    };
+    let note = event("note-1");
+    assert_eq!(fact("note-1")["delivered_as"], "turn_system");
+    assert_eq!(note["delivered_as"], fact("note-1")["delivered_as"], "{note}");
+    let decoded = cortexkit_role_llm_runner::live::LiveEvent::decode_strict(&note).unwrap();
+    let cortexkit_role_llm_runner::live::LiveEvent::NoticeDelivered(decoded) = decoded else {
+        panic!("not a notice event: {note}");
+    };
+    assert_eq!(decoded.delivered_as.as_deref(), Some("turn_system"));
+    let ride = event("ride-1");
+    assert_eq!(fact("ride-1")["delivered_as"], "tool_result");
+    assert!(ride.get("delivered_as").is_none(), "{ride}");
+    // Everything else the two say about each send agrees too.
+    for (send_id, live) in [("note-1", note), ("ride-1", ride)] {
+        let fact = fact(send_id);
+        for member in ["part", "call_key", "sender", "text"] {
+            assert_eq!(live[member], fact[member], "{send_id} {member}");
+        }
+    }
+}

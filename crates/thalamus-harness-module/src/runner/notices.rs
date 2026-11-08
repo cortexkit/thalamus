@@ -121,6 +121,14 @@ pub(super) fn delivered_event(fact: &NoticeFact, mid: &str) -> Value {
     if let Some(carrier) = &fact.call_carrier {
         event = event.with_call_carrier(carrier);
     }
+    // The event says how the send went out exactly where its read fact says something
+    // other than a ride's `tool_result` (a turn note's `turn_system`), so a live reader
+    // can tell a note that clears after the next user message from an ordinary notice
+    // without waiting for a read. A ride's event leaves the member out, which means
+    // `tool_result`.
+    if fact.delivered_as != cortexkit_role_llm_runner::delivery_order::modes::TOOL_RESULT {
+        event = event.with_delivered_as(&fact.delivered_as);
+    }
     let mut event = serde_json::to_value(event).expect("a notice event is JSON");
     event["type"] = json!(cortexkit_role_llm_runner::live::event_types::NOTICE_DELIVERED);
     json!({ "event": event })
@@ -334,6 +342,8 @@ mod tests {
         );
         assert_eq!(delivered.text, "status\nline");
         assert_eq!(delivered.speaks_for.unwrap().agent_id, "agent-a");
+        // A ride's event leaves its form out, which means `tool_result`.
+        assert_eq!(delivered.delivered_as, None, "{event}");
     }
 
     /// A send record's key holds the sender and the sender's own key; readers are served
