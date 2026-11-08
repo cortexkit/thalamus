@@ -354,6 +354,18 @@ LOCAL_HOST_BINARY = {
     # never as one of Claude Code's own commands: the host marks it, the gateway and the
     # session-file reader take the mark off.
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_takes_a_slash_send_as_plain_user_text",
+    # The send-side groups a Claude Code session serves from the shared runner, each
+    # against the conformance kit's cases: marks and client message ids, wake directives,
+    # the rich UI stamp, user commands, sender succession, a granted interrupt, the
+    # shutdown reason, and retract before and after the hand-over to Claude Code.
+    "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_serves_a_sends_marks_and_client_id_on_the_message_it_landed_as",
+    "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_reports_the_wake_directive_its_final_reply_ends_with",
+    "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_serves_the_plans_rich_ui_stamp_on_its_runs_replies",
+    "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_relays_user_commands_to_their_provider_and_never_to_claude_code",
+    "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_a_successor_sender_retries_and_reads_its_predecessors_send",
+    "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_a_granted_interrupt_cancels_the_running_turn_for_its_message",
+    "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_a_run_a_module_shutdown_cut_records_why",
+    "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_retract_withdraws_only_a_send_not_yet_handed_over",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",
