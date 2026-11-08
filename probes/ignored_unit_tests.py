@@ -384,6 +384,13 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_holds_a_request_without_its_plan_text",
     "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_renders_the_first_run_after_the_deploy_as_before",
     "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_resumes_with_its_first_launchs_system_text",
+    # Sends delivered with a tool result: a ride and a turn note after their result, a
+    # note on a model with no note form taking its list's next mode (and a system-text
+    # change applied at the run's start there), and notes riding their results after a
+    # switch to such a model.
+    "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_a_ride_and_a_turn_note_reach_the_model_with_their_result",
+    "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_on_a_model_without_a_note_form_a_note_rides_and_a_change_applies_at_run_start",
+    "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_after_a_switch_to_a_model_without_a_note_form_notes_ride_their_results",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",
