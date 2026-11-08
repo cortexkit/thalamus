@@ -1,0 +1,150 @@
+//! What a stop does to this module's hosts and runs, decided from the daemon's drain
+//! notice.
+//!
+//! Before every stop the daemon sends `module.draining {reason, deadline_ms}` on the
+//! control connection. subc-client-rs hands that notice to `ModuleHandler::on_draining`,
+//! but this module serves its control connection with its own frame loop
+//! ([`crate::wire::serve_with_runner`]), which never runs the SDK's handler. So the loop
+//! decodes the notice with [`decode`], which maps the reason with the SDK's own
+//! [`RouteCloseReason::from_wire`], and hands it to [`Drain::on_draining`], which takes
+//! the same arguments as `ModuleHandler::on_draining`.
+//!
+//! When the control connection ends, the notice and the module's `carry_containment`
+//! setting ([`crate::config::carry_containment`]) pick one of two stop rows ([`row`]):
+//! - [`Row::KeepHosts`]: a `restart` while the setting says the daemon carries this
+//!   module's containment across a restart. The held hosts (the OpenCode 2 server and the
+//!   hosted Pi heads) and their runs are left alone. Claude Code never survives a restart,
+//!   so its sessions' active runs are sealed and each `claude` is stopped.
+//! - [`Row::StopHosts`]: every other reason, a reason this build doesn't know, or no
+//!   notice at all (the control link closed while the module lives). Pi heads are closed
+//!   to new runs and dispatch, every active run is sealed, and only then are the hosts
+//!   stopped.
+//!
+//! Either row must finish by [`stop_deadline`]: the notice's deadline when one came, and
+//! otherwise [`STOP_BOUND`] from the end of the connection.
+
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use subc_client_rs::RouteCloseReason;
+use tokio::time::Instant;
+
+/// How long a stop may take to seal its runs and stop its hosts when the daemon sent no
+/// drain notice, so gave no deadline: the control link closed while the module lives.
+pub(crate) const STOP_BOUND: Duration = Duration::from_secs(25);
+
+/// The `op` of the daemon's drain notice, as `subc_protocol::session::ModuleControlCommand`
+/// spells it.
+const DRAINING_OP: &str = "module.draining";
+
+/// One drain notice, in the form `ModuleHandler::on_draining` receives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Notice {
+    pub reason: RouteCloseReason,
+    /// The wall-clock time by which the module must be done. It is a "no later than":
+    /// the daemon stops the module at its own deadline whatever this module does.
+    pub deadline: SystemTime,
+}
+
+/// The drain notice in a channel-0 push body, or `None` when the push is something else
+/// (`route.closing`, `route.closed`) or a drain notice missing its reason or deadline.
+///
+/// A reason this build has no name for is kept as [`RouteCloseReason::Unknown`], with
+/// its deadline, rather than dropped: `subc_protocol`'s own reason type has no catch-all,
+/// so decoding through it would lose the notice and its deadline together.
+pub(crate) fn decode(body: &[u8]) -> Option<Notice> {
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if body.get("op")?.as_str()? != DRAINING_OP {
+        return None;
+    }
+    Some(Notice {
+        reason: RouteCloseReason::from_wire(body.get("reason")?.as_str()?),
+        deadline: deadline_of(body.get("deadline_ms")?.as_u64()?),
+    })
+}
+
+/// `deadline_ms`, absolute Unix milliseconds, as a wall-clock time. A value this
+/// platform's clock can't hold becomes "now": the deadline is a "no later than", so the
+/// earliest reading is the safe one. subc-client-rs converts it the same way before
+/// calling `on_draining`.
+fn deadline_of(deadline_ms: u64) -> SystemTime {
+    UNIX_EPOCH
+        .checked_add(Duration::from_millis(deadline_ms))
+        .unwrap_or_else(SystemTime::now)
+}
+
+/// Which stop a live module makes as its control connection ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Row {
+    /// The daemon keeps this module's containment for the next instance. Only Claude
+    /// Code's runs are sealed and its `claude` processes stopped; this module seals no
+    /// other session's runs and stops no other host.
+    KeepHosts,
+    /// Today's seal-and-stop: close the Pi heads to new runs and dispatch, seal every
+    /// active run `interrupted`/`runner_shutdown`, then stop every host.
+    StopHosts,
+}
+
+/// The stop row for the drain notice's `reason` (`None` when no notice came), given
+/// whether this module's configuration says the daemon carries its containment across a
+/// restart.
+///
+/// Only a `restart` with that setting on keeps the hosts. A `restart` alone is a hint,
+/// not proof: the daemon also sends it for a shutdown inside a declared shutdown window,
+/// and it carries the containment only when the operator configured it to. Every other
+/// reason ends the hosts, and so does a reason this build doesn't know. Terminal is the
+/// safe reading of an unknown reason: it ends the turns in flight, but it never leaves
+/// hosts running for a module that isn't coming back.
+pub(crate) fn row(reason: Option<&RouteCloseReason>, carry_containment: bool) -> Row {
+    match reason {
+        Some(RouteCloseReason::Restart) if carry_containment => Row::KeepHosts,
+        _ => Row::StopHosts,
+    }
+}
+
+/// When a stop must be done, on the monotonic clock: the drain notice's deadline when one
+/// came, and otherwise [`STOP_BOUND`] after `now`. A notice whose deadline has already
+/// passed leaves no time at all, since the daemon stops the module at that deadline
+/// anyway. `wall_now` is the wall-clock reading taken with `now`.
+pub(crate) fn stop_deadline(
+    notice: Option<&Notice>,
+    now: Instant,
+    wall_now: SystemTime,
+) -> Instant {
+    match notice {
+        Some(notice) => {
+            now + notice
+                .deadline
+                .duration_since(wall_now)
+                .unwrap_or(Duration::ZERO)
+        }
+        None => now + STOP_BOUND,
+    }
+}
+
+/// The drain notice this connection received, if any.
+#[derive(Debug, Default)]
+pub(crate) struct Drain {
+    notice: Mutex<Option<Notice>>,
+}
+
+impl Drain {
+    /// The daemon has started draining this module, for `reason`, to be done by
+    /// `deadline`: this module's counterpart of `ModuleHandler::on_draining`. It only
+    /// records the notice; the stop itself runs once the control connection ends. A later
+    /// notice replaces an earlier one, since it is the daemon's latest word on this stop.
+    pub(crate) async fn on_draining(&self, reason: RouteCloseReason, deadline: SystemTime) {
+        tracing::info!(target: "lifecycle", ?reason, "the daemon is draining this module");
+        *self.notice.lock().unwrap_or_else(|p| p.into_inner()) = Some(Notice { reason, deadline });
+    }
+
+    /// The latest drain notice, or `None` when the daemon sent none.
+    pub(crate) fn notice(&self) -> Option<Notice> {
+        self.notice
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests;

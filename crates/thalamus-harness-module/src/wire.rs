@@ -417,6 +417,8 @@ pub(crate) fn open_runner(
 /// dropping the listener stops it taking attaches and removes its discovery file.
 struct Pi {
     hosted: crate::pi_hosted::Hosted,
+    /// Kept to close the heads' routes at a stop, before the runner seals its runs.
+    endpoint: Arc<crate::pi_head::open::Endpoint>,
     _listener: crate::pi_head::open::Listener,
 }
 
@@ -444,7 +446,7 @@ async fn start_pi(
         Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
     );
     let discovery = crate::pi_head::open::discovery_path(root);
-    let listener = crate::pi_head::open::listen(endpoint, discovery.clone()).await?;
+    let listener = crate::pi_head::open::listen(endpoint.clone(), discovery.clone()).await?;
     // Heads listed with `pi-head add` start once the endpoint they attach to listens,
     // and stop before it goes away.
     let hosted = crate::pi_hosted::start(
@@ -456,6 +458,7 @@ async fn start_pi(
     );
     Ok(Pi {
         hosted,
+        endpoint,
         _listener: listener,
     })
 }
@@ -500,6 +503,9 @@ async fn run_inner(
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
+    // Read from the configuration once the store has opened. A start whose store didn't
+    // open runs no host, so it has nothing for the setting to keep.
+    let mut carry_containment = false;
     let (ledger, runner, events, opencode2, claude_code, pi, _vault_relay) = match boot {
         Ok((store, ledger, root)) => {
             let high_water = ledger
@@ -529,6 +535,9 @@ async fn run_inner(
             // wrote one is absent from every backup. The write is best effort, so its
             // failure is reported on health and the module keeps serving.
             health.engram_catalog(crate::engram_catalog::write_at_start_in(&root));
+            // Whether the daemon keeps this module's containment, and its held hosts, across
+            // a restart: it decides what the stop does on a drain `restart` (`crate::drain`).
+            carry_containment = crate::config::carry_containment(&root)?;
             // The Claude Code host (when configured) is registered with the runner here;
             // its gateway address and MCP server are wired in where those start, below.
             let OpenedRunner {
@@ -632,30 +641,54 @@ async fn run_inner(
         }
         Ok::<_, Error>(())
     });
+    let drain = crate::drain::Drain::default();
     let result = tokio::select! {
-        result = serve_with_runner(&mut reader, &tx, health.clone(), events, runner.clone()) => result,
+        result = serve_with_drain(&mut reader, &tx, health.clone(), events, runner.clone(), &drain) => result,
         result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
     };
-    let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    // The drain notice, when the daemon sent one, and the carried-containment setting
+    // decide whether this stop keeps the held hosts; either way it ends by the notice's
+    // deadline, or `STOP_BOUND` from here when no notice came.
+    let notice = drain.notice();
+    let row = crate::drain::row(
+        notice.as_ref().map(|notice| &notice.reason),
+        carry_containment,
+    );
+    let stop_deadline = crate::drain::stop_deadline(
+        notice.as_ref(),
+        tokio::time::Instant::now(),
+        std::time::SystemTime::now(),
+    );
+    tracing::info!(target: "lifecycle", ?row, reason = ?notice.as_ref().map(|notice| &notice.reason),
+        "the control connection ended; stopping");
     if let Some(watcher) = watcher {
         watcher.abort();
     }
-    let stop_opencode2 = async {
-        if let Some(opencode2) = &opencode2 {
-            opencode2.shutdown().await;
-        }
-        if let Some(claude_code) = &claude_code {
-            claude_code.host.shutdown().await;
-        }
-    };
-    // The Pi heads this module started stop first, and their endpoint closes with them,
-    // so no head attaches or sends while the runner seals its runs.
-    let stop = async {
-        if let Some(pi) = pi {
-            pi.hosted.shutdown().await;
-        }
-        shutdown_with_hosts(runner.as_deref(), stop_opencode2).await;
-    };
+    // The Pi heads' endpoint is closed before the runner seals, through its own handle,
+    // since the heads themselves stop with the other held hosts after the seal.
+    let pi_endpoint = pi.as_ref().map(|pi| pi.endpoint.clone());
+    let stop = stop_for(
+        row,
+        runner.as_deref(),
+        move || {
+            if let Some(endpoint) = pi_endpoint {
+                endpoint.close();
+            }
+        },
+        async {
+            if let Some(pi) = pi {
+                pi.hosted.shutdown().await;
+            }
+            if let Some(opencode2) = &opencode2 {
+                opencode2.shutdown().await;
+            }
+        },
+        async {
+            if let Some(claude_code) = &claude_code {
+                claude_code.host.shutdown().await;
+            }
+        },
+    );
     if tokio::time::timeout_at(stop_deadline, stop).await.is_err() {
         tracing::warn!(target: "runner", reason = "host_shutdown_budget_exhausted", "shutdown sealing or host teardown exhausted the stop budget");
     }
@@ -713,6 +746,44 @@ async fn start_claude_code(
         _tools: tools,
         _gateway: gateway,
     })
+}
+
+/// What a live module does to its runs and hosts as it stops, for `row` (`crate::drain`).
+/// `close_pi` closes the Pi heads' routes, `stop_held` stops the hosts the daemon can
+/// carry to the next instance (the hosted Pi heads and the OpenCode 2 server), and
+/// `stop_claude_code` stops every `claude`.
+pub(crate) async fn stop_for(
+    row: crate::drain::Row,
+    runner: Option<&crate::runner::Runner>,
+    close_pi: impl FnOnce(),
+    stop_held: impl std::future::Future<Output = ()>,
+    stop_claude_code: impl std::future::Future<Output = ()>,
+) {
+    match row {
+        // The daemon keeps this module's containment for the next instance, so the module
+        // neither seals the held hosts' runs nor stops those hosts. Claude Code never
+        // survives a restart: its sessions' active runs are sealed, and only then is each
+        // `claude` stopped.
+        crate::drain::Row::KeepHosts => {
+            if let Some(runner) = runner {
+                if let Err(error) = runner.shutdown_harness(crate::claude_code::HARNESS).await {
+                    tracing::warn!(%error, "runner shutdown did not close every Claude Code run");
+                }
+            }
+            stop_claude_code.await;
+        }
+        // The Pi heads are closed to new runs and dispatch first, so a head that sends
+        // while the runner seals starts nothing. Then every active run is sealed, and only
+        // then is each host stopped.
+        crate::drain::Row::StopHosts => {
+            close_pi();
+            shutdown_with_hosts(runner, async {
+                stop_held.await;
+                stop_claude_code.await;
+            })
+            .await;
+        }
+    }
 }
 
 pub(crate) async fn shutdown_with_hosts(
@@ -780,6 +851,20 @@ pub async fn serve_with_runner<R: AsyncRead + Unpin>(
     events: Option<Arc<crate::session_events::Publisher>>,
     runner: Option<Arc<crate::runner::Runner>>,
 ) -> Result<(), Error> {
+    let drain = crate::drain::Drain::default();
+    serve_with_drain(reader, tx, health, events, runner, &drain).await
+}
+
+/// [`serve_with_runner`], recording each drain notice the daemon sends in `drain`, for
+/// the stop that follows once the connection ends.
+pub(crate) async fn serve_with_drain<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    health: Arc<Health>,
+    events: Option<Arc<crate::session_events::Publisher>>,
+    runner: Option<Arc<crate::runner::Runner>>,
+    drain: &crate::drain::Drain,
+) -> Result<(), Error> {
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     if let Some(runner) = &runner {
         health.runner(runner);
@@ -811,6 +896,12 @@ pub async fn serve_with_runner<R: AsyncRead + Unpin>(
                     end_subscriptions(&mut subscriptions, key);
                 }
                 FrameType::Push if frame.header.channel == 0 => {
+                    // The daemon is about to stop this module; what the stop does to the
+                    // hosts and runs is decided from this notice once the connection ends.
+                    if let Some(notice) = crate::drain::decode(&frame.body) {
+                        drain.on_draining(notice.reason, notice.deadline).await;
+                        continue;
+                    }
                     if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {
                         if matches!(body["op"].as_str(), Some("route.closing" | "route.closed")) {
                             let channels: Vec<u16> = body["channels"]

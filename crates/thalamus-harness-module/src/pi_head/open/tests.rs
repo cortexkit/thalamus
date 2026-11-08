@@ -387,6 +387,50 @@ async fn boot_token_cannot_call_non_open_route() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// At a stop the module closes the endpoint before the runner seals its runs: from then
+/// on no head can attach, start a run, take a delivery, render a model request or call a
+/// tool, and a refused attach leaves no session behind. A caller without a valid token is
+/// still told so first.
+#[tokio::test]
+async fn a_closed_endpoint_refuses_every_route_before_its_handler() {
+    let f = fixture();
+    let token = open(&f, "pi-one").await["session_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.endpoint.close();
+    let (status, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, payload("pi-two"))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply, json!({"error": "module_stopping"}));
+    assert!(f
+        .endpoint
+        .runner
+        .session(&reference("pi-two"))
+        .unwrap()
+        .is_none());
+    for path in [
+        shim_v4::PRE_USER,
+        shim_v4::PI_PUSH_CLAIM,
+        shim_v4::PI_SURFACE,
+        shim_v4::PI_STEP,
+        shim_v4::PI_STEP_REFUSED,
+        shim_v4::PI_TOOLS_EXECUTE,
+        shim_v4::EVENTS,
+    ] {
+        let (status, reply) = f.endpoint.exchange(&token, path, payload("pi-one")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(reply, json!({"error": "module_stopping"}), "{path}");
+    }
+    let (status, _) = f
+        .endpoint
+        .exchange("not-a-token", shim_v4::PI_STEP, payload("pi-one"))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn two_sessions_have_distinct_session_scoped_credentials() {
     let f = fixture();

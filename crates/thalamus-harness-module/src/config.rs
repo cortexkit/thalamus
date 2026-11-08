@@ -156,9 +156,70 @@ impl VaultRelayConfig {
     }
 }
 
+/// The top-level `carry_containment` setting of thalamus-harness's configuration file:
+/// whether the daemon carries this module's containment, and the hosts in it, across a
+/// restart. It mirrors the operator's `carry_containment` for this module in
+/// `subc.jsonc`, which the module can't read, and the operator sets both together. A
+/// missing file, a missing setting and `null` leave it off, and anything but a boolean is
+/// refused by name.
+///
+/// It is read once, at start. With it on, a drain `restart` leaves the held hosts and
+/// their runs for the next instance; with it off every stop ends them
+/// ([`crate::drain::row`]). Off is the safe value when unsure: a stop then ends the turns
+/// in flight, but never leaves hosts running that the daemon doesn't carry.
+pub fn carry_containment(root: &Path) -> Result<bool, crate::Error> {
+    carry_containment_in(&config_path(root))
+}
+
+fn carry_containment_in(path: &Path) -> Result<bool, crate::Error> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("module config {}: {error}", path.display()).into()),
+    };
+    let file: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("module config {}: {error}", path.display()))?;
+    match file.get("carry_containment") {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(on)) => Ok(*on),
+        Some(other) => Err(format!(
+            "module config {}: carry_containment must be true or false, not {other}",
+            path.display()
+        )
+        .into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carry_containment_is_off_unless_the_configuration_turns_it_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let read = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            carry_containment_in(&path).map_err(|error| error.to_string())
+        };
+        assert!(!carry_containment_in(&dir.path().join("absent.json")).unwrap());
+        assert_eq!(read("{}"), Ok(false));
+        assert_eq!(read(r#"{"carry_containment": null}"#), Ok(false));
+        assert_eq!(read(r#"{"carry_containment": false}"#), Ok(false));
+        assert_eq!(
+            read(r#"{"opencode2": {}, "carry_containment": true}"#),
+            Ok(true)
+        );
+        for text in [
+            r#"{"carry_containment": "true"}"#,
+            r#"{"carry_containment": 1}"#,
+            r#"{"carry_containment": {}}"#,
+        ] {
+            let refused = read(text).unwrap_err();
+            assert!(refused.contains("carry_containment"), "{text}: {refused}");
+        }
+        assert!(read("not json").is_err());
+    }
 
     #[test]
     fn the_vault_relay_is_off_unless_the_configuration_turns_it_on() {

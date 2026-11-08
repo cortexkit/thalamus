@@ -70,6 +70,8 @@ pub struct Endpoint {
     /// Each attached session's plan tools, which Pi calls through `/pi/tools/execute`.
     tools: Arc<crate::head_tools::HeadTools>,
     liveness: Arc<dyn Liveness>,
+    /// Set by [`Endpoint::close`] when the module stops: every route is refused from then on.
+    closed: std::sync::atomic::AtomicBool,
 }
 impl Endpoint {
     pub fn new(
@@ -106,7 +108,17 @@ impl Endpoint {
             sessions: Mutex::new(BTreeMap::new()),
             tools,
             liveness,
+            closed: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Refuse every later request, at a stop, before the runner seals its runs. A head
+    /// then can't attach, start a run, take a pushed delivery, render a model request or
+    /// dispatch a tool call, nor end a run some other way, while its runs are sealed
+    /// `interrupted`/`runner_shutdown`; it is stopped once the seal is done. A request
+    /// already inside the endpoint finishes as it would have.
+    pub fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The extension's report on installing an offered plan change. A verified install
@@ -151,6 +163,14 @@ impl Endpoint {
         };
         if !authorized {
             return (StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
+        }
+        // Refused before any handler runs, as "module unavailable" rather than as a route's
+        // own refusal, so the request reaches nothing in the runner.
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":"module_stopping"}),
+            );
         }
         if value["protocol_version"] != 4
             || value["request_id"]

@@ -58,6 +58,17 @@ Any other field in the section is refused by name. The server runs with a privat
 configuration and temporary folder, with project configuration and external skills
 switched off and every built-in tool removed.
 
+The top-level `carry_containment` (`true` or `false`, off when missing) mirrors the
+operator's `carry_containment` for this module in `subc.jsonc`, and is set together
+with it. It is read at start. Before every stop the daemon sends a drain notice naming
+its reason. With the setting on, a `restart` leaves the OpenCode 2 server, the hosted Pi
+heads and their sessions' runs as they are: the module neither seals those runs nor
+stops those hosts. Only Claude Code's active runs end `interrupted`/`runner_shutdown`,
+and each `claude` is stopped. Every other reason, an
+unknown one, and a control connection that closes with no notice, end every active run
+`interrupted`/`runner_shutdown` and then stop every host, by the notice's deadline or
+within 25 seconds when there was none.
+
 ### 2.2 Data folder
 
 The store's folder, which the daemon's storage descriptor names; by default

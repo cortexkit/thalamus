@@ -26,6 +26,7 @@ pub mod claude_code;
 pub mod cli;
 pub mod compaction;
 pub mod config;
+pub(crate) mod drain;
 pub mod engram_catalog;
 pub mod gateway_client;
 pub(crate) mod head_tools;

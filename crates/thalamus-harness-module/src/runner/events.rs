@@ -293,12 +293,29 @@ impl Runner {
     /// delivery ledger keeps that prompt queued across the restart, and the run starts
     /// when it lands, or ends when the host gives the prompt up.
     pub(crate) async fn shutdown(&self) -> Result<(), Error> {
-        let sealing = self.seal_shutdown_runs();
+        let sealing = self.seal_shutdown_runs(None);
         tokio::time::timeout(SHUTDOWN_SEAL_BUDGET, sealing).await?
     }
 
-    async fn seal_shutdown_runs(&self) -> Result<(), Error> {
+    /// [`Runner::shutdown`] for the sessions of one harness only, at a stop that keeps
+    /// every other host: Claude Code's runs end `interrupted`/`runner_shutdown` while the
+    /// sessions of the hosts the daemon carries to the next instance are left open.
+    pub(crate) async fn shutdown_harness(&self, harness: &str) -> Result<(), Error> {
+        let sealing = self.seal_shutdown_runs(Some(harness));
+        tokio::time::timeout(SHUTDOWN_SEAL_BUDGET, sealing).await?
+    }
+
+    /// Seal the active runs of every session, or with `only`, of that harness's sessions.
+    async fn seal_shutdown_runs(&self, only: Option<&str>) -> Result<(), Error> {
         for session_ref in self.store.session_refs()? {
+            if let Some(harness) = only {
+                let record = self
+                    .store
+                    .snapshot(&session_ref, |tx| tx.session::<SessionRecord>())?;
+                if record.is_none_or(|record| record.harness != harness) {
+                    continue;
+                }
+            }
             let mut _guard = Some(self.lock(&session_ref).await);
             self.observe_locked(&session_ref, &mut _guard).await;
             let now = self.now();

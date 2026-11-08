@@ -250,3 +250,104 @@ async fn a_closed_route_ends_its_subscriptions() {
     drop(daemon);
     let _ = control.await;
 }
+
+/// A stop that keeps every host but Claude Code seals only Claude Code's sessions: an
+/// active run of another harness stays active through that seal, and the same seal named
+/// for its own harness ends it `interrupted`/`runner_shutdown`, with its `run_ended`.
+#[tokio::test]
+async fn a_harness_seal_ends_only_that_harness_runs() {
+    let f = fixture();
+    let sent = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    f.observe(&key).await;
+    let run = |f: &Fixture| {
+        let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
+        let run = runs
+            .into_iter()
+            .find(|run| run.run_id == sent["run_id"])
+            .unwrap();
+        (run.state, run.reason)
+    };
+    assert_eq!(run(&f), ("active".to_owned(), None));
+    f.runner
+        .shutdown_harness(crate::claude_code::HARNESS)
+        .await
+        .unwrap();
+    assert_eq!(run(&f), ("active".to_owned(), None));
+    f.runner
+        .shutdown_harness(crate::opencode2::HARNESS)
+        .await
+        .unwrap();
+    assert_eq!(
+        run(&f),
+        ("interrupted".to_owned(), Some(RUNNER_SHUTDOWN.to_owned()))
+    );
+    let ended = f
+        .runner
+        .store
+        .events_after(&key, None, 1000)
+        .unwrap()
+        .into_iter()
+        .any(|(_, event)| {
+            event["event"] == "run_ended"
+                && event["run_id"] == sent["run_id"]
+                && event["reason"] == RUNNER_SHUTDOWN
+        });
+    assert!(ended, "no run_ended for the sealed run");
+}
+
+/// The stop a live module makes, by row. Keeping the hosts seals no held session's run
+/// and stops no held host; only Claude Code is stopped. A terminal stop closes the Pi
+/// heads first, while the run is still active, then seals it, and stops the held hosts
+/// and Claude Code only once it is sealed.
+#[tokio::test]
+async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
+    use crate::drain::Row;
+    let f = fixture();
+    let sent = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    f.observe(&key).await;
+    let state = || {
+        let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
+        runs.into_iter()
+            .find(|run| run.run_id == sent["run_id"])
+            .unwrap()
+            .state
+    };
+    assert_eq!(state(), "active");
+    let steps = std::sync::Mutex::new(Vec::<String>::new());
+    let step = |name: &str| steps.lock().unwrap().push(format!("{name}:{}", state()));
+    crate::wire::stop_for(
+        Row::KeepHosts,
+        Some(&f.runner),
+        || step("close_pi"),
+        async { step("stop_held") },
+        async { step("stop_claude_code") },
+    )
+    .await;
+    assert_eq!(*steps.lock().unwrap(), ["stop_claude_code:active"]);
+    assert_eq!(state(), "active");
+    steps.lock().unwrap().clear();
+    crate::wire::stop_for(
+        Row::StopHosts,
+        Some(&f.runner),
+        || step("close_pi"),
+        async { step("stop_held") },
+        async { step("stop_claude_code") },
+    )
+    .await;
+    assert_eq!(
+        *steps.lock().unwrap(),
+        [
+            "close_pi:active",
+            "stop_held:interrupted",
+            "stop_claude_code:interrupted"
+        ]
+    );
+}
