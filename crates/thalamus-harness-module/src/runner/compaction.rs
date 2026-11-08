@@ -20,7 +20,7 @@ use super::*;
 use crate::neutral::session::fill::StepFills;
 use crate::neutral::session::mapped::PartSizes;
 use crate::neutral::session::timing::span;
-use crate::neutral::session::{Facts, StepPlan, SurfaceCounts};
+use crate::neutral::session::{Facts, MarkerWrite, StepPlan, SurfaceCounts};
 use crate::neutral::views::WindowBase;
 use crate::runner::store::harness_content::Row;
 
@@ -889,8 +889,12 @@ impl Runner {
     }
 
     /// The text and checkpoint of the compaction marker the session's host is writing:
-    /// the one the runner asked for. `None` when it asked for none, so the host
-    /// writes no compaction of its own.
+    /// the one the runner asked for, while the applied view still cuts where it stands.
+    /// `None` when it asked for none, so the host writes no compaction of its own, and
+    /// when the view that marker was asked for was dropped or replaced by one cutting
+    /// elsewhere since then: a marker there would number the session from a cut no view
+    /// keeps. That marker is forgotten, and the notice sent at once asks for one at the
+    /// cut applied now, if any.
     pub(crate) fn compaction_marker(&self, session_ref: &str) -> Result<Option<Value>, Refusal> {
         let Some(session) = self.session(session_ref)? else {
             return Ok(None);
@@ -898,12 +902,35 @@ impl Runner {
         let Some(compaction) = self.compaction() else {
             return Ok(None);
         };
-        let Some(marker) = compaction
+        let marker = match compaction
             .sessions
-            .awaited_marker(session_ref)
+            .marker_to_write(session_ref)
             .map_err(unavailable)?
-        else {
-            return Ok(None);
+        {
+            MarkerWrite::None => return Ok(None),
+            MarkerWrite::Write(marker) => marker,
+            MarkerWrite::Stale(marker) => {
+                tracing::warn!(target: "runner", session = %session_ref, marker = %marker.id,
+                    version = marker.version, through = %marker.through,
+                    "refused the host's compaction: the view its marker was asked for no longer cuts there");
+                if let Some(runner) = self.self_ref.upgrade() {
+                    let session_ref = session_ref.to_owned();
+                    tokio::spawn(async move {
+                        if let Some(compaction) = runner.compaction() {
+                            if let Err(error) = compaction
+                                .sessions
+                                .forget_marker(&session_ref, &marker.id)
+                                .await
+                            {
+                                tracing::warn!(target: "runner", session = %session_ref, %error,
+                                    "a refused compaction marker was not forgotten; asked again later");
+                            }
+                        }
+                        runner.compaction_wrote(&session_ref);
+                    });
+                }
+                return Ok(None);
+            }
         };
         Ok(Some(json!({
             "id": marker.id,
@@ -1148,6 +1175,7 @@ impl Runner {
             account_changed: false,
             request_tokens,
             usable_tokens: facts.context_window.saturating_sub(facts.output_reserve),
+            replanned: false,
         };
         let mut step = compaction
             .sessions
@@ -1178,6 +1206,10 @@ impl Runner {
             let facts = Facts {
                 fills: step_fills(&session.harness, &rows),
                 ..facts.clone()
+            };
+            let before = crate::neutral::rides::Before {
+                replanned: true,
+                ..before.clone()
             };
             step = compaction
                 .sessions

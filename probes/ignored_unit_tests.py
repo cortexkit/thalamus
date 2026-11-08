@@ -223,6 +223,10 @@ LOCAL_HOST_BINARY = {
     # whose ride brought no view, end `compaction_unavailable` with no model request.
     "thalamus-harness-module runner::tests_opencode2_real::compaction_moved::real_opencode2_a_moved_head_whose_view_was_dropped_sends_the_model_nothing",
     "thalamus-harness-module runner::tests_opencode2_real::compaction_moved::real_opencode2_a_request_over_the_window_a_ride_brought_no_view_for_sends_nothing",
+    # A moved head refuses views that cut before its move's cut, and OpenCode writes no
+    # marker at the cut of a view dropped after the marker was asked for.
+    "thalamus-harness-module runner::tests_opencode2_real::compaction_moved::real_opencode2_a_moved_head_refuses_views_that_cut_before_its_move",
+    "thalamus-harness-module runner::tests_opencode2_real::compaction_moved::real_opencode2_a_marker_whose_view_was_dropped_before_opencode_wrote_it_is_not_written",
     # A turn OpenCode itself fails after a model step, with a send queued behind it, ends
     # `error` with OpenCode's message within seconds, and the queued run completes; so
     # does a person's turn on a head, which has no send behind it.

@@ -745,3 +745,98 @@ fn a_moved_window_keeps_the_whole_transcripts_numbers_and_marker_checkpoint() {
         "a later cut's checkpoint is the same either way"
     );
 }
+
+/// Rule MV7: a session moved here from another host takes only views that cut through
+/// its move's own cut or a later entry. A view with no cut, or with a cut before the
+/// move's, is refused as `CUT_BEFORE_MOVE_REFUSAL` builds it, whether handed over or
+/// checked at the step boundary, and the view in force stays applied. Over a window after
+/// the move's cut, an earlier cut is checked over the whole transcript. A session that
+/// didn't move takes a view with no cut.
+#[test]
+fn a_moved_session_refuses_a_view_that_cuts_before_its_move_and_keeps_its_own() {
+    let entries = entries();
+    let rules = rules(SignedParts::None);
+    let cut = |version: u64, through: &str| {
+        Edit::new(
+            version,
+            EditOp::Cut {
+                through: through.into(),
+            },
+        )
+    };
+    let mut views = Views::default();
+    views
+        .install_moved(
+            View::seal(1, vec![cut(1, "a1")]),
+            40,
+            &entries,
+            None,
+            &rules,
+        )
+        .unwrap();
+    let moved = views.moved.clone().unwrap();
+    let in_force = views.clone();
+
+    let no_cut = View::seal(2, vec![drop(2, "u2", "text")]);
+    let earlier = View::seal(2, vec![cut(2, "u1")]);
+    for view in [&no_cut, &earlier] {
+        assert_eq!(
+            views.accept(view.clone(), &entries, None, &rules),
+            Err(Fit::Refused(super::CUT_BEFORE_MOVE_REFUSAL(view, &moved))),
+            "{view:?}"
+        );
+        assert_eq!(views, in_force, "a refused view changed the views");
+    }
+    assert_eq!(
+        super::CUT_BEFORE_MOVE_REFUSAL(&no_cut, &moved),
+        ViewRefusal::UnsupportedEdit { index: 1 }
+    );
+    assert_eq!(
+        super::CUT_BEFORE_MOVE_REFUSAL(&earlier, &moved),
+        ViewRefusal::UnsupportedEdit { index: 0 }
+    );
+    assert_eq!(
+        views.accept_unchecked_from(Some("magic-context"), no_cut.clone()),
+        Err(super::CUT_BEFORE_MOVE_REFUSAL(&no_cut, &moved))
+    );
+
+    // A view whose cut couldn't be placed when it arrived is refused at the boundary.
+    views
+        .accept_unchecked_from(Some("magic-context"), earlier.clone())
+        .unwrap();
+    assert_eq!(
+        views.at_step_boundary(&entries, None, &rules),
+        Some((2, super::CUT_BEFORE_MOVE_REFUSAL(&earlier, &moved)))
+    );
+    assert_eq!(views.applied, in_force.applied, "the view in force stays");
+    assert_eq!(views.pending, None);
+
+    // Over the window after the move's cut, an earlier cut is outside it.
+    let base = super::WindowBase {
+        through: "a1".into(),
+        ordinal: entries[1].ordinal,
+        checkpoint: 40,
+    };
+    assert_eq!(
+        views.accept(earlier.clone(), &entries[2..], Some(&base), &rules),
+        Err(Fit::Outside("u1".into()))
+    );
+
+    // Through the move's cut, carried unchanged, then moved on to a later entry: both
+    // apply.
+    for (version, edit) in [(3, cut(1, "a1")), (4, cut(4, "u2"))] {
+        views
+            .accept(View::seal(version, vec![edit]), &entries, None, &rules)
+            .unwrap();
+        assert_eq!(views.at_step_boundary(&entries, None, &rules), None);
+        assert_eq!(
+            views.applied.as_ref().map(|view| view.version),
+            Some(version)
+        );
+    }
+
+    let mut unmoved = Views::default();
+    unmoved
+        .accept(no_cut.clone(), &entries, None, &rules)
+        .expect("a session that didn't move takes a view with no cut");
+}

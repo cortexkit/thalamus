@@ -99,6 +99,7 @@ fn warm(model: &ModelRef) -> Before<'_> {
         account_changed: false,
         request_tokens: 1_000,
         usable_tokens: 168_000,
+        replanned: false,
     }
 }
 
@@ -1309,7 +1310,8 @@ async fn a_moved_sessions_step_whose_view_was_dropped_is_withheld() {
         "the provider wasn't told the view was dropped: {notice}"
     );
 
-    hand_over(&compaction, dropping(3, "u1"), &entries()).await;
+    // A moved session's view cuts through its move's cut or later (MV7).
+    hand_over(&compaction, cutting(3, "a1"), &entries()).await;
     assert_eq!(
         step_over(&compaction, &provider, &warm(&model), &entries()).await,
         Some(3)
@@ -1418,4 +1420,205 @@ async fn a_request_still_over_the_window_after_a_ride_without_a_view_is_withheld
         assert_eq!(plan.view_version, Some(2));
         assert_eq!(plan.estimate < 168_000, under, "{}", plan.estimate);
     }
+}
+
+/// A view that cuts through message `through`.
+fn cutting(version: u64, through: &str) -> View {
+    View::seal(
+        version,
+        vec![Edit::new(
+            version,
+            EditOp::Cut {
+                through: through.into(),
+            },
+        )],
+    )
+}
+
+/// Session `s1`'s stored views after a move whose cut goes through `a1`, with the move's
+/// view applied.
+fn moved_through_a1(compaction: &Compaction) {
+    store_views(
+        compaction,
+        crate::neutral::views::Views {
+            applied: Some(cutting(1, "a1")),
+            moved: Some(crate::neutral::views::Moved {
+                through: "a1".into(),
+                checkpoint: 100,
+            }),
+            ..Default::default()
+        },
+    );
+}
+
+/// Rule MV7 through the session: on a moved session a ride's view with no cut, or with a
+/// cut before the move's, is refused, the step renders with the view in force, and the
+/// next notice tells the provider why; `session.apply_view` answers the refusal itself.
+/// The refusal is the one `CUT_BEFORE_MOVE_REFUSAL` builds.
+#[tokio::test]
+async fn a_moved_session_refuses_a_ride_view_or_a_handed_view_that_cuts_before_its_move() {
+    let model = opus();
+    let mut riding = warm(&model);
+    riding.previous_surface = Some("older");
+    let moved = crate::neutral::views::Moved {
+        through: "a1".into(),
+        checkpoint: 100,
+    };
+    for build in [dropping as fn(u64, &str) -> View, cutting] {
+        let view = build(2, "u1");
+        let (_dir, compaction) = compaction();
+        moved_through_a1(&compaction);
+        let provider = Provider::default()
+            .answer("compaction.setup", vec![json!({"answer": "ready"})])
+            .answer("compaction.notice", vec![json!({"answer": "received"})])
+            .answer(
+                "compaction.ride",
+                vec![json!({"answer": "view", "view": view.clone()})],
+            );
+        let refusal = serde_json::to_value(crate::neutral::views::CUT_BEFORE_MOVE_REFUSAL(
+            &view, &moved,
+        ))
+        .unwrap();
+        assert_eq!(
+            step_over(&compaction, &provider, &riding, &entries()).await,
+            Some(1),
+            "the view in force stays: {view:?}"
+        );
+        let notice = notice_of(&compaction, &provider, &entries()).await;
+        let events = notice["events"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "view_refused" && event["refusal"] == refusal),
+            "{notice}"
+        );
+
+        let next = build(3, "u1");
+        let answer = compaction
+            .serve(
+                "s1",
+                &facts(),
+                "magic-context",
+                "session.apply_view",
+                json!({"view": next}),
+                &entries(),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let refusal = serde_json::to_value(crate::neutral::views::CUT_BEFORE_MOVE_REFUSAL(
+            &next, &moved,
+        ))
+        .unwrap();
+        assert_eq!(
+            answer,
+            json!({"answer": "refused", "refusal": refusal}),
+            "{view:?}"
+        );
+    }
+}
+
+/// A marker is written only at a cut a view in force still has. The host's compaction may
+/// run long after the marker was asked for; when the view that marker was asked for has
+/// been dropped since, the marker is stale, the host writes none, and once forgotten the
+/// next notice asks for a marker at the cut applied by then, under a new id.
+#[tokio::test]
+async fn a_marker_whose_view_was_dropped_is_not_written_and_is_asked_for_again() {
+    use super::MarkerWrite;
+    let (_dir, compaction) = compaction();
+    let entries = entries();
+    assert_eq!(compaction.marker_to_write("s1").unwrap(), MarkerWrite::None);
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            applied: Some(cutting(1, "a1")),
+            ..Default::default()
+        },
+    );
+    let asked = compaction
+        .marker_due("s1", &[], &entries, None, 1_000, || "first".into())
+        .await
+        .unwrap()
+        .expect("a marker is due at the applied cut");
+    assert_eq!(
+        compaction.marker_to_write("s1").unwrap(),
+        MarkerWrite::Write(asked.clone())
+    );
+
+    // The view is dropped before the host runs its compaction.
+    let mut stored = compaction.load("s1").unwrap();
+    stored.views.take_applied();
+    compaction.save("s1", &mut stored).unwrap();
+    assert_eq!(
+        compaction.marker_to_write("s1").unwrap(),
+        MarkerWrite::Stale(asked.clone())
+    );
+    compaction.forget_marker("s1", "first").await.unwrap();
+    assert_eq!(compaction.marker_to_write("s1").unwrap(), MarkerWrite::None);
+
+    // The provider's next view cuts again: a new marker is asked for at once.
+    hand_over(&compaction, cutting(2, "a1"), &entries).await;
+    let mut stored = compaction.load("s1").unwrap();
+    stored
+        .views
+        .at_step_boundary(&entries, None, &facts().rules());
+    compaction.save("s1", &mut stored).unwrap();
+    let again = compaction
+        .marker_due("s1", &[], &entries, None, 2_000, || "second".into())
+        .await
+        .unwrap()
+        .expect("a marker is asked for again");
+    assert_eq!((again.id.as_str(), again.version), ("second", 2));
+}
+
+/// No marker is asked for, or moved, to a cut before a moved session's own: such a cut
+/// has no checkpoint the numbers after the move's cut follow. A view cutting there can
+/// only be in force from a build before rule MV7.
+#[tokio::test]
+async fn no_marker_is_asked_for_at_a_cut_before_a_moved_sessions_own() {
+    let (_dir, compaction) = compaction();
+    let entries = entries();
+    let moved = crate::neutral::views::Moved {
+        through: "a1".into(),
+        checkpoint: 100,
+    };
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            applied: Some(cutting(2, "u1")),
+            moved: Some(moved.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        compaction
+            .marker_due("s1", &[], &entries, None, 1_000, || "early".into())
+            .await
+            .unwrap(),
+        None
+    );
+    // A marker awaited at the move's cut isn't moved to the earlier cut either.
+    let awaited = crate::neutral::views::Marker {
+        version: 1,
+        through: "a1".into(),
+        id: "at-move".into(),
+        checkpoint: 100,
+        asked_at_ms: 1_000,
+        written: false,
+    };
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            applied: Some(cutting(2, "u1")),
+            moved: Some(moved),
+            marker: Some(awaited.clone()),
+            ..Default::default()
+        },
+    );
+    compaction
+        .marker_due("s1", &[], &entries, None, 2_000, || "early".into())
+        .await
+        .unwrap();
+    assert_eq!(compaction.awaited_marker("s1").unwrap(), Some(awaited));
 }
