@@ -793,8 +793,13 @@ impl Runner {
             return Ok(false);
         };
         // A host that installs its surface itself takes a pending change at its next
-        // run's start (`run_start_surface`), never here.
-        if session.change.pending.is_some() && self.host_for(&session)?.reinstalls_in_place() {
+        // run's start (`run_start_surface`), never here, unless it takes a due change
+        // between runs (`Host::applies_between_runs`).
+        let between_runs = self.host_for(&session)?.applies_between_runs();
+        if session.change.pending.is_some()
+            && self.host_for(&session)?.reinstalls_in_place()
+            && !between_runs
+        {
             return Ok(false);
         }
         let due = match &session.change.pending {
@@ -847,7 +852,9 @@ impl Runner {
             })?;
             return Ok(true);
         };
-        if pending.tools_changed {
+        // A host that takes changes between runs is not restarted: it puts the new tools
+        // on its process before the next prompt reaches it.
+        if pending.tools_changed && !between_runs {
             match self.restart_with(session_ref, &mut session, &pending).await {
                 Ok(registrations) => {
                     session.registrations = registrations;

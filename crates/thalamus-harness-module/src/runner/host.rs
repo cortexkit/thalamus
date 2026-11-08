@@ -172,6 +172,16 @@ pub trait Host: Send + Sync {
     fn reinstalls_in_place(&self) -> bool {
         false
     }
+    /// Whether a plan change that is due is put in effect between runs, at the idle
+    /// boundary or before the send that starts the next run, rather than offered at that
+    /// run's start (`run_start_surface`). Only for a host that `reinstalls_in_place`: the
+    /// runner commits the change there without restarting the host, and the host takes
+    /// the new tools itself before the next prompt reaches its process. Its first model
+    /// request of a run may still apply a change whose point that request reaches, when
+    /// the change leaves the tools alone.
+    fn applies_between_runs(&self) -> bool {
+        false
+    }
     /// Whether an interrupting send's prompt must reach this host after the interrupt,
     /// not before. A host that wakes its session when a prompt is posted, and whose
     /// interrupt takes every wake recorded before it as part of the turn it stops

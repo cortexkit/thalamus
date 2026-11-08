@@ -385,7 +385,8 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
 /// the send-side groups the shared runner serves (retract, sender succession, client
 /// message ids, message marks, wake directives, the rich UI stamp, interrupt and its
 /// reason, user commands) with their ops, and the live groups: `session.subscribe` with
-/// typed live events, and the sender of a module's send on its stored user message.
+/// typed live events, and the sender of a module's send on its stored user message. It
+/// declares the owner's plan changes (`session_change`) with plan notes, and their ops.
 #[test]
 fn the_claude_code_describe_declares_what_a_head_needs() {
     use cortexkit_role_llm_runner::capabilities as groups;
@@ -419,6 +420,8 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::STREAMING,
         groups::LIVE_EVENTS,
         groups::MESSAGE_SENDERS,
+        groups::SESSION_CHANGE,
+        groups::PLAN_NOTES,
     ] {
         assert!(decoded.declares(group), "{group}");
     }
@@ -434,6 +437,9 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         ops::SESSION_USER_COMMAND,
         ops::SESSION_USER_COMMAND_STATUS,
         ops::SESSION_SUBSCRIBE,
+        ops::SESSION_REFRESH,
+        ops::SESSION_REFRESH_POLICY,
+        ops::SESSION_FLUSH_PREFIX,
     ] {
         assert!(OPS_CLAUDE_CODE.contains(&op), "{op}");
     }

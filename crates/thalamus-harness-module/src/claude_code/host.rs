@@ -298,6 +298,20 @@ struct Session {
     /// Where the gateway's live frames of the session's responses go: the task passing
     /// them on to the runner ([`forward_live`]), started with the first frame.
     live: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::gateway::LiveFrame>>>,
+    /// The plan the running process was launched with, once one was.
+    launched: Mutex<Option<LaunchedPlan>>,
+}
+
+/// What one launch of a session's process was given of its plan.
+#[derive(Clone, Debug)]
+struct LaunchedPlan {
+    /// What the launch wrote to `--system-prompt-file`. Each of the process's main-thread
+    /// requests carries it as one `system` block, the block the gateway renders the plan's
+    /// system text into.
+    system: String,
+    /// The tool definitions the launch was made for: the MCP server lists them while the
+    /// plan they belong to is in effect, and Claude Code lists them only when it starts.
+    tools: Value,
 }
 
 impl Session {
@@ -694,7 +708,16 @@ impl ClaudeCodeHost {
             return Ok(state.generation);
         }
         if let Some(live) = session.running() {
-            return Ok(live.generation);
+            if !self.needs_new_tools(session) {
+                return Ok(live.generation);
+            }
+            // Claude Code lists its tools only when it starts, so a plan change that
+            // changed them, applied between runs, reaches it by a relaunch: the process
+            // stops and starts again with `--resume`, on the plan now in effect, before
+            // the next prompt is written.
+            tracing::info!(target: "claude_code", session = %session.reference,
+                "the plan's tools changed between runs; Claude Code is started again on them");
+            Self::stop_process(session).await;
         }
         let gateway = self
             .gateway
@@ -779,6 +802,10 @@ impl ClaudeCodeHost {
             .launch_secret
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(secret);
+        *session.launched.lock().unwrap_or_else(|p| p.into_inner()) = Some(LaunchedPlan {
+            system: spec.system.clone(),
+            tools: surface["tools"].clone(),
+        });
         let started = match self.declare_then_start(session, &owner, || process::start(&spec)) {
             Ok(started) => started,
             Err(error) => {
@@ -789,6 +816,149 @@ impl ClaudeCodeHost {
         let generation = install(session, started, tools.server.clone());
         tracing::info!(target: "claude_code", session = %session.reference, id = %session.id, resume = spec.resume, generation, "started Claude Code");
         Ok(generation)
+    }
+
+    /// Whether `session`'s running process, with no turn running, was launched on other
+    /// tools than the plan in effect offers: a plan change applied between runs changed
+    /// them ([`Host::applies_between_runs`]).
+    fn needs_new_tools(&self, session: &Session) -> bool {
+        if session.state.lock().unwrap_or_else(|p| p.into_inner()).busy {
+            return false;
+        }
+        let Some(launched) = session
+            .launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return false;
+        };
+        let Some(runner) = self.runner() else {
+            return false;
+        };
+        runner
+            .surface_on_record(&session.reference)
+            .is_ok_and(|surface| surface["tools"] != launched.tools)
+    }
+
+    /// Stop `found`'s running turn with Claude Code's interrupt, and the turn's tool
+    /// calls with it.
+    async fn interrupt_session(&self, found: &Arc<Session>) -> Result<(), InterruptError> {
+        let running = {
+            let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.alive && state.busy
+        };
+        let interrupted = if running {
+            let request = format!("interrupt-{}", uuid::Uuid::new_v4());
+            tracing::info!(target: "claude_code", session = %found.reference, %request, "interrupting the running turn");
+            match self.write(found, &stream::interrupt_line(&request)).await {
+                // A process that stopped reading its input is stopped instead, which ends
+                // its turn as interrupted all the same.
+                Ok(()) | Err(WriteError::Stuck) => Ok(()),
+                Err(_) => Err(InterruptError::TransportUnavailable),
+            }
+        } else {
+            tracing::info!(target: "claude_code", session = %found.reference, "no turn runs; nothing to interrupt");
+            Ok(())
+        };
+        // The run's tool calls stop with it. Each runs in the module apart from the MCP
+        // request that asked for it, so Claude Code dropping that request stops none.
+        self.stop_calls(found).await;
+        interrupted
+    }
+
+    /// The hosted session the runner names `session_ref`.
+    fn by_reference(&self, session_ref: &str) -> Option<Arc<Session>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|session| session.reference == session_ref)
+            .cloned()
+    }
+
+    /// A request ending with a turn's prompt, entry id `prompt`, may be its run's first:
+    /// the point where a waiting plan change meets its reconcile point, or else is told to
+    /// the model as a plan note (`runner::plan_notes`). The prompt is landed first, so the
+    /// runner knows the run and the message it starts with. Then, on the run's first
+    /// request only:
+    /// - the request's route (and, on a model with no note form, a system-text change)
+    ///   or its first message, changed since the session's previous request, can make a
+    ///   waiting change due. A due change that leaves the tools alone applies here, so this
+    ///   request already carries its system text; one that changes the tools can't, since
+    ///   Claude Code built this request's tools when it started, so the run goes ahead on
+    ///   the plan in effect and the change applies before the next run's prompt
+    ///   ([`Host::applies_between_runs`]);
+    /// - a change that keeps waiting is told in a plan note after the run's starting
+    ///   message.
+    async fn run_start_plan(
+        &self,
+        runner: &Runner,
+        session: &Arc<Session>,
+        request: &super::gateway::MainRequest<'_>,
+        launched: &LaunchedPlan,
+        prompt: &str,
+    ) -> Result<(), crate::runner::Refusal> {
+        use crate::runner::plan_notes::{note_form, First, Protocol};
+        let reference = &session.reference;
+        if !self.await_run_start(runner, session, prompt).await {
+            tracing::warn!(target: "claude_code", session = %reference,
+                "a run's prompt didn't land in time; its first request waits on no plan change");
+            return Ok(());
+        }
+        if !runner.run_first_request(reference)? {
+            return Ok(());
+        }
+        let route = format!("{PROVIDER}/{}", request.model);
+        let form = note_form(Protocol::AnthropicMessages, request.model);
+        runner
+            .run_start_reconcile(reference, Some(&route), form)
+            .await?;
+        let first = First::Transcript {
+            mid: super::gateway::first_entry(request.sent),
+        };
+        let mut offered = runner.run_start_surface(reference).await?;
+        if offered["install"] != true && runner.reconcile_on_first_change(reference, &first).await?
+        {
+            offered = runner.run_start_surface(reference).await?;
+        }
+        if offered["install"] == true {
+            let generation = offered["generation"].as_u64().unwrap_or_default();
+            if offered["tools"] == launched.tools {
+                runner
+                    .confirm_surface(reference, generation, true, "")
+                    .await?;
+            } else {
+                tracing::info!(target: "claude_code", session = %reference, generation,
+                    "a due plan change changes the tools; this run goes ahead on the plan in effect, and the change applies before the next run");
+            }
+        } else {
+            runner
+                .deliver_plan_note(reference, Some(&route), form)
+                .await?;
+        }
+        runner.record_request_first(reference, first).await
+    }
+
+    /// Bring the runner up to date with `session`'s file until its newest active run is
+    /// the one whose prompt landed as entry `prompt`, for at most [`JOURNAL_WAIT`]:
+    /// Claude Code journals a request just after sending it, and the pass that reads it
+    /// lands the prompt the request carries. Answers whether that run is the newest active.
+    async fn await_run_start(&self, runner: &Runner, session: &Arc<Session>, prompt: &str) -> bool {
+        let deadline = Instant::now() + JOURNAL_WAIT;
+        loop {
+            if runner.active_run_start(&session.reference).as_deref() == Some(prompt) {
+                return true;
+            }
+            if Instant::now() >= deadline || session.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.sync(session).await;
+            if runner.active_run_start(&session.reference).as_deref() == Some(prompt) {
+                return true;
+            }
+            tokio::time::sleep(KEY_POLL).await;
+        }
     }
 
     /// Stop `session`'s process: close its input, which ends a headless Claude Code, then
@@ -1510,6 +1680,19 @@ static FOLLOW_PASSES: Mutex<std::collections::BTreeMap<uuid::Uuid, u64>> =
 pub(crate) static INDEX_READS: Mutex<std::collections::BTreeMap<uuid::Uuid, u64>> =
     Mutex::new(std::collections::BTreeMap::new());
 
+/// For tests: sessions, by reference, whose model requests the gateway sends as Claude
+/// Code wrote them (apart from tool names), as builds before the gateway rendered each
+/// request from the plan did, so a test can hold the requests such a build sent.
+#[cfg(test)]
+pub(crate) static AS_WRITTEN: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// For tests: the system text the gateway takes a session's launch to have written to
+/// `--system-prompt-file`, by session reference, in place of what it did write.
+#[cfg(test)]
+pub(crate) static LAUNCH_TEXTS: Mutex<std::collections::BTreeMap<String, String>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
 /// For tests: sessions whose follower keys every entry by its content hash
 /// ([`super::journal::EntryRef::hash_mid`]), by session reference, as builds before
 /// provider message ids did, so a test can hold the history such a build stored.
@@ -1786,6 +1969,103 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
+    /// Each main-thread request is rendered from the plan last applied
+    /// ([`super::gateway::Rendering`]): the plan's system text in place of the text this
+    /// launch was given, and the plan notes the runner lists. A run's first request is
+    /// where a waiting plan change meets its reconcile point or is told as a plan note
+    /// ([`Self::run_start_plan`]).
+    async fn render_plan(
+        &self,
+        session_ref: &str,
+        request: &super::gateway::MainRequest<'_>,
+    ) -> super::gateway::RenderPlan {
+        use super::gateway::{Note, RenderPlan, Rendering};
+        #[cfg(test)]
+        if AS_WRITTEN
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(session_ref)
+        {
+            return RenderPlan::AsWritten;
+        }
+        let unavailable = |why: &str| RenderPlan::Unavailable(why.to_owned());
+        let Some(session) = self.by_reference(session_ref) else {
+            return unavailable("the session is no longer hosted");
+        };
+        let Some(runner) = self.runner() else {
+            return unavailable("the runner isn't attached");
+        };
+        let Some(launched) = session
+            .launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return unavailable("no launch of the session's process is known");
+        };
+        if let Some(prompt) = super::gateway::turn_prompt(request.sent) {
+            if let Err(refusal) = self
+                .run_start_plan(&runner, &session, request, &launched, &prompt)
+                .await
+            {
+                return unavailable(&refusal.message);
+            }
+        }
+        let surface = match runner.surface_in_effect(session_ref).await {
+            Ok(surface) => surface,
+            Err(refusal) => return unavailable(&refusal.message),
+        };
+        let notes = match runner.listed_plan_notes(session_ref) {
+            Ok(notes) => notes,
+            Err(refusal) => return unavailable(&refusal.message),
+        };
+        #[cfg(test)]
+        let launched = LaunchedPlan {
+            system: LAUNCH_TEXTS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(session_ref)
+                .cloned()
+                .unwrap_or(launched.system),
+            ..launched
+        };
+        RenderPlan::Render(Rendering {
+            launch_system: launched.system,
+            system: surface["system_text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            notes: notes
+                .into_iter()
+                .map(|note| Note {
+                    after: note.after,
+                    texts: note.texts,
+                })
+                .collect(),
+        })
+    }
+
+    /// A request that can't be rendered was held: the run it belongs to ends with
+    /// `reason`, and its turn is stopped, so Claude Code drops the request.
+    async fn held(&self, session_ref: &str, reason: &str) {
+        let Some(session) = self.by_reference(session_ref) else {
+            return;
+        };
+        if let Some(runner) = self.runner() {
+            runner.refuse_step(session_ref, reason);
+        }
+        if let Err(error) = self.interrupt_session(&session).await {
+            tracing::warn!(target: "claude_code", session = %session_ref, ?error,
+                "the turn of a held request couldn't be stopped");
+        }
+    }
+
+    async fn notes_missing(&self, session_ref: &str, after: &[String]) {
+        if let Some(runner) = self.runner() {
+            runner.plan_notes_lost(session_ref, after).await;
+        }
+    }
+
     fn provider_answered(&self, session_ref: &str, status: u16, retry_after_secs: Option<f64>) {
         let session = self
             .sessions
@@ -1961,11 +2241,18 @@ impl Host for ClaudeCodeHost {
     }
 
     /// The plan's tools are served by the module's own MCP server, from the definitions
-    /// the runner freezes for the session at admission (no second fetch), and its system
-    /// text and tools reach Claude Code when the session's process starts. Mid-session
-    /// plan changes are not served yet: Claude Code sessions don't declare the runner's
-    /// plan-change capabilities.
+    /// the runner freezes for the session, and its system text reaches Claude Code when
+    /// the session's process starts. The gateway renders each model request from the plan
+    /// last applied, so a change to the system text alone needs no restart.
     fn reinstalls_in_place(&self) -> bool {
+        true
+    }
+
+    /// A due plan change applies between runs. Claude Code lists its tools only when it
+    /// starts, so a change to them is taken by starting it again, with `--resume`, before
+    /// the next prompt ([`ClaudeCodeHost::ensure_running`]); a change to the system text
+    /// alone reaches the next request through the gateway.
+    fn applies_between_runs(&self) -> bool {
         true
     }
 
@@ -2109,6 +2396,7 @@ impl Host for ClaudeCodeHost {
             closed: AtomicBool::new(false),
             tool_uses: Mutex::default(),
             live: Mutex::default(),
+            launched: Mutex::default(),
         });
         let replaced = self
             .sessions
@@ -2214,27 +2502,7 @@ impl Host for ClaudeCodeHost {
         let found = self
             .matching(key, session)
             .ok_or(InterruptError::SessionGone)?;
-        let running = {
-            let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.alive && state.busy
-        };
-        let interrupted = if running {
-            let request = format!("interrupt-{}", uuid::Uuid::new_v4());
-            tracing::info!(target: "claude_code", session = %found.reference, %request, "interrupting the running turn");
-            match self.write(&found, &stream::interrupt_line(&request)).await {
-                // A process that stopped reading its input is stopped instead, which ends
-                // its turn as interrupted all the same.
-                Ok(()) | Err(WriteError::Stuck) => Ok(()),
-                Err(_) => Err(InterruptError::TransportUnavailable),
-            }
-        } else {
-            tracing::info!(target: "claude_code", session = %found.reference, "no turn runs; nothing to interrupt");
-            Ok(())
-        };
-        // The run's tool calls stop with it. Each runs in the module apart from the MCP
-        // request that asked for it, so Claude Code dropping that request stops none.
-        self.stop_calls(&found).await;
-        interrupted
+        self.interrupt_session(&found).await
     }
 
     async fn message(

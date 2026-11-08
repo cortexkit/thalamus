@@ -119,6 +119,7 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         closed: AtomicBool::new(false),
         tool_uses: Mutex::default(),
         live: Mutex::default(),
+        launched: Mutex::default(),
     });
     host.sessions
         .lock()
@@ -756,6 +757,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         closed: AtomicBool::new(false),
         tool_uses: Mutex::default(),
         live: Mutex::default(),
+        launched: Mutex::default(),
     });
     host.sessions
         .lock()

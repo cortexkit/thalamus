@@ -77,7 +77,7 @@ impl Rig {
     /// start does: Claude Code's model requests reach the stand-in as the gateway forwards
     /// them. Its vault is the gateway tests' stand-in, and routing has no say, so every
     /// request goes out on the vault's first subscription. Call it before the first send.
-    async fn through_gateway(&self) -> crate::claude_code::gateway::Gateway {
+    pub(super) async fn through_gateway(&self) -> crate::claude_code::gateway::Gateway {
         use crate::claude_code::gateway::{self, tests as stand_in};
         let gateway = gateway::Gateway::start(gateway::GatewayConfig {
             upstream: gateway::Upstream::plain_http(&format!("127.0.0.1:{}", self.port)).unwrap(),

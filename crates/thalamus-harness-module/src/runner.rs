@@ -559,8 +559,8 @@ const OPENCODE2_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer
 /// for one of its own commands goes in marked and reaches the model and every reader as
 /// sent (`claude_code::stream::prompt_text`). The host reports each turn's end from
 /// Claude Code's `result` event, and reads serve the messages of Claude Code's own model
-/// requests from its session file. Compaction, notices, rides and the plan-change groups
-/// aren't served yet, so they aren't declared.
+/// requests from its session file. Compaction, notices and rides aren't served yet, so
+/// they aren't declared.
 ///
 /// A head starts as OpenCode 2's does: `harness.host_start` applies the plan and
 /// registers the session with no process and no turn, `session.adopt` makes its first
@@ -634,6 +634,17 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // the host lands each delivery before handing its message to the runner, so the row
     // is readable with its sender when `message_started` arrives.
     groups::MESSAGE_SENDERS,
+    // The owner's plan changes. The module's gateway renders every model request from the
+    // plan last applied: the plan's system text in the one `system` block holding the
+    // text Claude Code was launched with, and each plan note after its run's starting
+    // message, joined to Claude Code's own control message when one stands there
+    // (`claude_code::gateway::render`). A change waits for its reconcile point, told
+    // meanwhile in plan notes; a due change applies between runs, and one that changes the
+    // tools starts Claude Code again with `--resume` before the next prompt, since it lists
+    // its tools only when it starts. A tool the waiting change removes is refused at the
+    // module's per-call gate from acceptance on.
+    groups::SESSION_CHANGE,
+    groups::PLAN_NOTES,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -653,6 +664,9 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::SESSION_USER_COMMAND,
     ops::SESSION_USER_COMMAND_STATUS,
     ops::SESSION_SUBSCRIBE,
+    ops::SESSION_REFRESH,
+    ops::SESSION_REFRESH_POLICY,
+    ops::SESSION_FLUSH_PREFIX,
 ];
 /// The delivery modes Claude Code sessions take: a prompt that starts a turn, and a steer
 /// into the running one. Claude Code has no way to carry a send with a tool result.

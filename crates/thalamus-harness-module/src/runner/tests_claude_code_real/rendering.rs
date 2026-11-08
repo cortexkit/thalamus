@@ -239,8 +239,490 @@ async fn real_claude_code_records_where_its_control_message_stands() {
     for (index, request) in requests.iter().enumerate().skip(1) {
         let (system, _) = control_messages(request);
         assert!(
-            system.iter().any(|(at, message)| *at == 1 && *message == first[0].1),
+            system
+                .iter()
+                .any(|(at, message)| *at == 1 && *message == first[0].1),
             "request {index} keeps the first run's control message: {record:?}"
         );
+    }
+}
+
+/// The owner's note the model reads about a changed system text.
+const SYSTEM_NOTE: &str = "The plan's system text changed: keep answers short.";
+
+/// The system text a changed plan's provider answers.
+const CHANGED_TEXT: &str = "Changed Claude Code system";
+
+/// [`plan`] offering the tools `tools` of the provider, with another identity (its
+/// system-text item's params differ), so a refresh to it is a new plan.
+fn changed_plan(tools: &[&str]) -> Value {
+    let mut plan = plan();
+    plan["system_text_items"][0]["params"]["role"] = json!("changed");
+    plan["composition"]["providers"] = json!([{
+        "provider": "prefrontal-core",
+        "tools": tools.iter().map(|name| json!({"name": name, "capabilities": ["prefrontal-core:knowhow.read/v1"]})).collect::<Vec<_>>(),
+    }]);
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    plan
+}
+
+/// Where the messages holding `text` stand in `request`.
+fn holding(request: &Value, text: &str) -> Vec<usize> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.to_string().contains(text))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The names of the tools a request offers.
+fn tool_names(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The requests the stand-in received that carry `text`, in arrival order.
+fn carrying(rig: &Rig, text: &str) -> Vec<Value> {
+    rig.requests()
+        .into_iter()
+        .filter(|request| request.to_string().contains(text))
+        .collect()
+}
+
+/// First test of the rendering, its plan-note half: a plan note on a run whose first
+/// request carries Claude Code's control message (the run's `turn.step` hook set another
+/// effort, so 2.1.318 puts one right after the run's prompt) joins that message: the
+/// request holds one system message after the prompt, with the control message's
+/// `output_config` and the note's text, it passes the gateway's provider rules and
+/// reaches the model, and the run's tool-result step keeps that message as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_joins_a_plan_note_to_its_control_message() {
+    let hook = r#"
+    let turns = 0;
+    on("turn.start", async ($, e, next) => {
+      if (e.agentId === undefined) turns += 1;
+      return next(e);
+    });
+    on("turn.step", async function* ($, e, next) {
+      if (e.agentId === undefined && turns === 2) return yield* next({ ...e, effort: "high" });
+      return yield* next(e);
+    });
+    "#;
+    let rig = Rig::start_with_hook("real-claude-code-note-joins-control", Some(hook)).await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-note-control");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] first run", "send_id": "first",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    rig.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), CHANGED_TEXT.into());
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": changed_plan(&["echo"]), "policy": "notes_until_rebuild",
+                "generation": 1, "system_note": SYSTEM_NOTE}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] second run", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let second = carrying(&rig, "second run");
+    assert_eq!(
+        second.len(),
+        2,
+        "the second run's two steps reached the model"
+    );
+    let prompt = holding(&second[0], "second run")[0];
+    let joined = second[0]["messages"][prompt + 1].clone();
+    eprintln!("the message after the second run's prompt: {joined}");
+    assert_eq!(
+        joined,
+        json!({"role": "system", "content": [{"type": "text", "text": SYSTEM_NOTE}],
+            "output_config": {"effort": "high"}}),
+        "the note joins the control message: {}",
+        second[0]
+    );
+    assert_eq!(holding(&second[0], SYSTEM_NOTE), [prompt + 1]);
+    // The tool-result step keeps the joined message where it stood, as it was.
+    assert_eq!(second[1]["messages"][prompt + 1], joined, "{}", second[1]);
+    assert_eq!(holding(&second[1], SYSTEM_NOTE), [prompt + 1]);
+    for request in &second {
+        assert!(
+            system_texts(request).iter().any(|text| text == SYSTEM),
+            "the system text stays until the reconcile point: {request}"
+        );
+        assert!(!request.to_string().contains(CHANGED_TEXT), "{request}");
+    }
+}
+
+/// A plan change to both the system text and the tools waits for its reconcile point:
+/// the next run's requests keep the system text and tools byte for byte, with the
+/// owner's note after the run's prompt; a module restart with the tools change still
+/// waiting keeps the tools (and the system text) as they were, and the request after it
+/// rebuilds, up to the note, exactly the bytes sent before the restart, with the note
+/// told once. A flush is the reconcile point: the next run's first request carries the
+/// new system text and the new tools together, and no note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_applies_system_text_and_tools_together_at_the_reconcile_point() {
+    let mut rig = Rig::start("real-claude-code-reconcile-point").await;
+    let mut gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-reconcile");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] first run", "send_id": "first",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let first = carrying(&rig, "first run").pop().unwrap();
+    assert_eq!(tool_names(&first), ["echo"]);
+
+    rig.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), CHANGED_TEXT.into());
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": changed_plan(&["echo", "shout"]), "policy": "notes_until_rebuild",
+                "generation": 1, "system_note": SYSTEM_NOTE}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    assert_eq!(reply["applies_from_next_run"], false, "{reply}");
+
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] second run", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let second = carrying(&rig, "second run");
+    assert_eq!(second.len(), 2, "{second:?}");
+    for request in &second {
+        assert_eq!(
+            request["system"], first["system"],
+            "the system text changed"
+        );
+        assert_eq!(request["tools"], first["tools"], "the tools changed");
+        let prompt = holding(request, "second run")[0];
+        assert_eq!(holding(request, SYSTEM_NOTE), [prompt + 1], "{request}");
+        assert!(!request.to_string().contains(CHANGED_TEXT), "{request}");
+    }
+    let before_restart = second[1].clone();
+    let note_at = holding(&before_restart, SYSTEM_NOTE)[0];
+
+    // A deploy with the tools change still waiting.
+    rig.restart().await;
+    gateway = {
+        drop(gateway);
+        rig.through_gateway().await
+    };
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] third run", "send_id": "third"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let third = carrying(&rig, "third run");
+    assert_eq!(third.len(), 2, "{third:?}");
+    for request in &third {
+        assert_eq!(
+            request["system"], first["system"],
+            "after the restart: system"
+        );
+        assert_eq!(request["tools"], first["tools"], "after the restart: tools");
+        assert_eq!(
+            request["messages"].as_array().unwrap()[..=note_at],
+            before_restart["messages"].as_array().unwrap()[..=note_at],
+            "the request after the restart differs up to the note: {request}"
+        );
+        assert_eq!(holding(request, SYSTEM_NOTE), [note_at], "{request}");
+    }
+
+    // The flush is the reconcile point.
+    rig.call(
+        &binding,
+        "session.flush_prefix",
+        json!({"send_id": "flush"}),
+    )
+    .await;
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] fourth run", "send_id": "fourth"}),
+        )
+        .await;
+    let reference = binding.session_ref().unwrap();
+    let held: Vec<Vec<String>> = crate::claude_code::gateway::HELD
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(session, _)| *session == reference)
+        .map(|(_, body)| system_texts(&serde_json::from_slice(body).unwrap()))
+        .collect();
+    assert_eq!(
+        status["state"],
+        "completed",
+        "{status}; held requests' system blocks: {held:?}; the launch wrote {:?}",
+        launch_system_text(&rig, &reference)
+    );
+    let fourth = carrying(&rig, "fourth run");
+    assert!(!fourth.is_empty());
+    for request in &fourth {
+        assert!(
+            system_texts(request)
+                .iter()
+                .any(|text| text == CHANGED_TEXT),
+            "the new system text: {request}"
+        );
+        assert!(
+            !system_texts(request).iter().any(|text| text == SYSTEM),
+            "{request}"
+        );
+        assert_eq!(tool_names(request), ["echo", "shout"], "the new tools");
+        assert!(holding(request, SYSTEM_NOTE).is_empty(), "{request}");
+    }
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    assert!(baseline["baseline"].get("pending").is_none(), "{baseline}");
+    drop(gateway);
+}
+
+/// A model request with no `system` block equal to the text the session's launch wrote
+/// (here the gateway is told the launch wrote another text) is held: nothing reaches the
+/// model, the host stops the turn, and the run ends `error` naming the missing plan text.
+/// Its send is not delivered again, and a subscriber sees the run's end once, last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_holds_a_request_without_its_plan_text() {
+    let rig = Rig::start("real-claude-code-held").await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-held");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "get ready", "send_id": "ready", "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let sent_before = rig.requests().len();
+    crate::claude_code::host::LAUNCH_TEXTS
+        .lock()
+        .unwrap()
+        .insert(reference.clone(), "A text this launch never wrote".into());
+    let mut watch = super::live::Watch::live(&rig, &binding).await;
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] held run", "send_id": "held"}),
+        )
+        .await;
+    watch.until_ended(&rig, &run).await;
+    let status = rig
+        .call(&binding, "run.status", json!({"run_id": run}))
+        .await;
+    crate::claude_code::host::LAUNCH_TEXTS
+        .lock()
+        .unwrap()
+        .remove(&reference);
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(
+        status["error"]["reason"],
+        crate::claude_code::gateway::PLAN_TEXT_MISSING,
+        "{status}"
+    );
+    assert_eq!(
+        rig.requests().len(),
+        sent_before,
+        "a held request reached the model"
+    );
+    // Nothing delivers the send again: no other run starts for it, and nothing more
+    // reaches the model.
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    watch.until_ended(&rig, &run).await;
+    assert_eq!(rig.requests().len(), sent_before);
+    watch.each_once_and_ended_last(&run);
+}
+
+/// Deploying the rendering over a session whose requests a build before it sent as
+/// Claude Code wrote them: the first run after the deploy, on the same model and effort,
+/// sends every request byte for byte as that build would have (`system`, `tools` and
+/// `messages` alike).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_renders_the_first_run_after_the_deploy_as_before() {
+    let mut rig = Rig::start("real-claude-code-deploy-rendering").await;
+    let mut gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-deploy-rendering");
+    let reference = binding.session_ref().unwrap();
+    crate::claude_code::host::AS_WRITTEN
+        .lock()
+        .unwrap()
+        .insert(reference.clone());
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] before the deploy", "send_id": "before",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    crate::claude_code::host::AS_WRITTEN
+        .lock()
+        .unwrap()
+        .remove(&reference);
+    let forwarded = || -> Vec<(Vec<u8>, Vec<u8>)> {
+        crate::claude_code::gateway::FORWARDED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(session, _, _)| *session == reference)
+            .map(|(_, written, sent)| (written.clone(), sent.clone()))
+            .collect()
+    };
+    let before = forwarded().len();
+    assert_eq!(
+        before, 2,
+        "the build before the deploy sent the run's two steps"
+    );
+
+    rig.restart().await;
+    gateway = {
+        drop(gateway);
+        rig.through_gateway().await
+    };
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] after the deploy", "send_id": "after"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let after = forwarded();
+    assert_eq!(
+        after.len(),
+        before + 2,
+        "the run's two steps after the deploy"
+    );
+    for (written, sent) in &after[before..] {
+        assert_eq!(
+            String::from_utf8_lossy(sent),
+            String::from_utf8_lossy(written),
+            "a request after the deploy differs from the build before it"
+        );
+    }
+    drop(gateway);
+}
+
+/// A record, not a check: what system text 2.1.318 sends after a `--resume` relaunch
+/// whose `--system-prompt-file` holds another text than the session's earlier launches
+/// wrote, and where the session file keeps the earlier text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_records_the_system_text_a_resume_sends() {
+    let mut rig = Rig::start("real-claude-code-resume-system").await;
+    let binding = rig.binding("cc-resume-system");
+    let reference = binding.session_ref().unwrap();
+    let texts = ["Text A of the first launch", "Text B", "Text C"];
+    rig.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), texts[0].into());
+    let mut seen = Vec::new();
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "turn 0", "send_id": "t0", "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    seen.push((
+        "fresh",
+        launch_system_text(&rig, &reference),
+        rig.requests().last().map(system_texts),
+    ));
+    for (index, text) in texts.iter().enumerate().skip(1) {
+        rig.provider
+            .texts
+            .lock()
+            .unwrap()
+            .insert("prefrontal-core".into(), (*text).into());
+        let mut changed = plan();
+        changed["system_text_items"][0]["params"]["role"] = json!(format!("role-{index}"));
+        let reply = rig
+            .call(
+                &binding,
+                "session.refresh",
+                json!({"plan": changed, "policy": "immediately", "generation": index}),
+            )
+            .await;
+        assert_eq!(reply["accepted_generation"], index, "{reply}");
+        for round in 0..2 {
+            rig.restart().await;
+            let status = rig
+                .turn(
+                    &binding,
+                    json!({"prompt": format!("turn {index}.{round}"), "send_id": format!("t{index}-{round}")}),
+                )
+                .await;
+            assert_eq!(status["state"], "completed", "{status}");
+            seen.push((
+                "after --resume",
+                launch_system_text(&rig, &reference),
+                rig.requests().last().map(system_texts),
+            ));
+        }
+    }
+    for (when, launched, sent) in &seen {
+        eprintln!("{when}: launch file {launched:?}; sent {sent:?}");
+    }
+    let folder = session_folder(&rig, &reference);
+    let file = std::fs::read_dir(folder.join("config/projects"))
+        .unwrap()
+        .flatten()
+        .flat_map(|dir| std::fs::read_dir(dir.path()).unwrap().flatten())
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .unwrap();
+    for line in std::fs::read_to_string(file).unwrap().lines() {
+        if texts.iter().any(|text| line.contains(text)) {
+            let value: Value = serde_json::from_str(line).unwrap_or_default();
+            let shown: String = line.chars().take(400).collect();
+            eprintln!("session file line type {:?}: {shown}", value["type"]);
+        }
     }
 }

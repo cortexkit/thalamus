@@ -75,13 +75,13 @@ fn answer(
 }
 
 /// A subscription and the typed event of every frame it sent.
-struct Watch {
+pub(super) struct Watch {
     subscription: super::super::Subscription,
     seen: Vec<Value>,
 }
 
 impl Watch {
-    async fn live(rig: &Rig, binding: &super::super::Binding) -> Self {
+    pub(super) async fn live(rig: &Rig, binding: &super::super::Binding) -> Self {
         Self {
             subscription: rig.runner.subscribe(binding, &json!({})).await.unwrap(),
             seen: Vec::new(),
@@ -99,7 +99,7 @@ impl Watch {
 
     /// Follow the subscription until it sent `run`'s end, then a moment more, so anything
     /// sent after that end would be seen too.
-    async fn until_ended(&mut self, rig: &Rig, run: &Value) {
+    pub(super) async fn until_ended(&mut self, rig: &Rig, run: &Value) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
         while !self.ended(run) {
             self.take(rig).await;
@@ -152,7 +152,7 @@ impl Watch {
     }
 
     /// Nothing is told twice, and `run`'s end is the last control.
-    fn each_once_and_ended_last(&self, run: &Value) {
+    pub(super) fn each_once_and_ended_last(&self, run: &Value) {
         let controls = self.controls();
         let mut told = std::collections::BTreeSet::new();
         for event in &controls {

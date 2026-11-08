@@ -8,8 +8,10 @@
 //! 2. serves only the session's main-thread model requests, refusing Claude Code's side
 //!    requests with an error it doesn't retry (`request.rs`);
 //! 3. shows the model the plan's tool names instead of Claude Code's MCP names, changing
-//!    only those bytes (`request.rs`), and checks the result meets the provider's rules
-//!    (`outbound.rs`);
+//!    only those bytes (`request.rs`), renders the plan's system text and plan notes into
+//!    it from the plan last applied (`render.rs`), and checks the result meets the
+//!    provider's rules (`outbound.rs`). A request that can't be rendered is held, never
+//!    forwarded, and the module stops its turn;
 //! 4. sends it with a Claude subscription routing chose, read from the vault, never with
 //!    Claude Code's key or the launch secret (`credential.rs`, `forward.rs`);
 //! 5. streams the response back with tool calls renamed to Claude Code's names, reading
@@ -20,6 +22,7 @@
 mod credential;
 mod forward;
 mod outbound;
+mod render;
 mod request;
 mod scan;
 mod stream;
@@ -28,6 +31,7 @@ pub(crate) mod tests;
 
 pub use credential::Vault;
 pub use forward::Upstream;
+pub use render::{first_entry, turn_prompt, Note, Rendering, PLAN_TEXT_MISSING};
 pub use stream::{LiveFrame, ResponseOutcome, Usage};
 
 use crate::routing::{Admission, RateLimited};
@@ -55,6 +59,26 @@ pub const SESSION_HEADER: &str = "x-claude-code-session-id";
 
 /// The most connections served at once, as a guard against a runaway local client.
 const MAX_CONNECTIONS: usize = 256;
+
+/// How long a request that can't be rendered is held unanswered while the module stops
+/// its turn. Claude Code drops the request when its turn is interrupted, so the answer
+/// given after this, a refusal it doesn't retry, reaches it only if the stop failed.
+pub const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One forwarded request, for tests: its session, its body as Claude Code wrote it apart
+/// from tool names (what a gateway that renders nothing sends), and the body sent.
+#[cfg(test)]
+pub(crate) type Forwarded = (String, Vec<u8>, Vec<u8>);
+
+/// Every request a test's gateways forwarded ([`Forwarded`]).
+#[cfg(test)]
+pub(crate) static FORWARDED: std::sync::Mutex<Vec<Forwarded>> = std::sync::Mutex::new(Vec::new());
+
+/// Every request a test's gateways held, by session: its body as Claude Code wrote it
+/// apart from tool names.
+#[cfg(test)]
+pub(crate) static HELD: std::sync::Mutex<Vec<(String, Vec<u8>)>> =
+    std::sync::Mutex::new(Vec::new());
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -114,14 +138,21 @@ pub struct MainRequest<'a> {
     pub model: &'a str,
     /// The body that would be sent, plan tools already renamed.
     pub body: &'a [u8],
+    /// The request as Claude Code sent it.
+    pub sent: &'a Value,
 }
 
-/// How the session wants one request's messages rendered. Every request is sent as
-/// Claude Code wrote it for now (apart from tool names); the module's per-request
-/// render of its compaction view will be another plan here.
+/// How the session wants one request rendered.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RenderPlan {
+    /// Sent as Claude Code wrote it, apart from tool names.
     AsWritten,
+    /// Rendered from the plan last applied: its system text in the block holding the
+    /// text Claude Code was launched with, and its plan notes (`render.rs`).
+    Render(Rendering),
+    /// The session's plan can't be read now; the reason says why. The request is refused
+    /// with an error Claude Code retries after its backoff.
+    Unavailable(String),
 }
 
 /// What the gateway asks the module about the sessions it serves.
@@ -171,6 +202,16 @@ pub trait GatewaySessions: Send + Sync {
     async fn render_plan(&self, _session_ref: &str, _request: &MainRequest<'_>) -> RenderPlan {
         RenderPlan::AsWritten
     }
+
+    /// A main-thread request of the session was held, never forwarded, because it can't
+    /// be rendered from the session's plan; `reason` is a code ([`PLAN_TEXT_MISSING`]).
+    /// The module stops the session's running turn, which ends with that reason. The
+    /// request is answered only after [`HELD_FOR`], once Claude Code has dropped it.
+    async fn held(&self, _session_ref: &str, _reason: &str) {}
+
+    /// The request left out the plan notes placed after these messages (by entry id):
+    /// it doesn't carry those messages.
+    async fn notes_missing(&self, _session_ref: &str, _after: &[String]) {}
 
     /// How a forwarded request's response ended, once it has (or Claude Code stopped
     /// reading it).
@@ -337,17 +378,50 @@ async fn serve(
         .and_then(Value::as_str)
         .ok_or_else(|| Refusal::invalid("the request names no model"))?;
     let request = request::to_model_names(&body).map_err(|error| Refusal::invalid(&error))?;
-    let RenderPlan::AsWritten = state
+    let plan = state
         .sessions
         .render_plan(
             &hosted.session_ref,
             &MainRequest {
                 model,
                 body: &request.body,
+                sent: &value,
             },
         )
         .await;
-    outbound::check(&request.body).map_err(|error| Refusal::invalid(&error))?;
+    // Kept only for the tests' record of what each request would have been sent as.
+    #[cfg(test)]
+    let written = request.body.clone();
+    let sent = match plan {
+        RenderPlan::AsWritten => request.body,
+        RenderPlan::Render(rendering) => match render::render(&request.body, &value, &rendering) {
+            Ok(rendered) => {
+                if !rendered.missing.is_empty() {
+                    state
+                        .sessions
+                        .notes_missing(&hosted.session_ref, &rendered.missing)
+                        .await;
+                }
+                rendered.body
+            }
+            Err(render::Unrendered::PlanText(why)) => {
+                #[cfg(test)]
+                HELD.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((hosted.session_ref.clone(), request.body.clone()));
+                return Err(hold(state, hosted, &why).await);
+            }
+            Err(render::Unrendered::Malformed(why)) => return Err(Refusal::invalid(&why)),
+        },
+        RenderPlan::Unavailable(why) => return Err(Refusal::plan_unavailable(&why)),
+    };
+    outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
+    #[cfg(test)]
+    FORWARDED.lock().unwrap_or_else(|p| p.into_inner()).push((
+        hosted.session_ref.clone(),
+        written,
+        sent.clone(),
+    ));
 
     let mut chosen =
         credential::choose(&*state.sessions, &state.vault, &hosted.session_ref, model).await?;
@@ -355,7 +429,7 @@ async fn serve(
         .uri
         .path_and_query()
         .map_or("/v1/messages", |path| path.as_str());
-    let outbound = Bytes::from(request.body);
+    let outbound = Bytes::from(sent);
     let mut renewed = false;
     let response = loop {
         let headers = forward::upstream_headers(&parts.headers, &chosen.lease.token)?;
@@ -442,6 +516,20 @@ async fn serve(
     *answer.status_mut() = status;
     *answer.headers_mut() = headers;
     Ok(answer)
+}
+
+/// Hold a request that can't be rendered from the session's plan (`why` says how): it is
+/// never forwarded, the module stops the session's running turn, and the request is
+/// answered with a refusal Claude Code doesn't retry only after [`HELD_FOR`].
+async fn hold(state: &State, hosted: &HostedSession, why: &str) -> Refusal {
+    tracing::warn!(target: "claude_code", session = %hosted.session_ref, reason = %why,
+        "a request was held, never forwarded: it can't be rendered from the session's plan; its turn is stopped");
+    state
+        .sessions
+        .held(&hosted.session_ref, render::PLAN_TEXT_MISSING)
+        .await;
+    tokio::time::sleep(HELD_FOR).await;
+    Refusal::not_served(&format!("the request was held: {why}"))
 }
 
 /// The request's one log line, once the provider has answered: the session, the account
@@ -546,6 +634,17 @@ impl Refusal {
 
     /// The vault couldn't be reached; Claude Code may try again after its backoff.
     fn vault_unavailable(message: &str) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            message,
+            true,
+        )
+    }
+
+    /// The session's plan couldn't be read to render the request; Claude Code may try
+    /// again after its backoff.
+    fn plan_unavailable(message: &str) -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded_error",
