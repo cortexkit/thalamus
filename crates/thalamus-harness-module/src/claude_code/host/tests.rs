@@ -212,6 +212,72 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
     );
 }
 
+/// A prompt whose turn ended with no model request carrying it is answered for with that
+/// turn's ending: 2.1.318 ends a turn so when it runs the line as one of its own commands.
+/// Nothing is answered while the prompt's turn runs or the session is busy, for a prompt
+/// a request carried (the follower lands that one), or for a prompt with no text.
+#[tokio::test]
+async fn a_prompt_whose_turn_ended_unsent_is_answered_with_its_ending() {
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let handle = session.handle();
+    let sent = DeliveryId("llmr:sent".into());
+    let unsent = DeliveryId("llmr:unsent".into());
+    // The capture's first prompt, written under the sent delivery's uuid, and the model
+    // request that carried it.
+    let capture = include_str!("../fixtures/session-2.1.318.jsonl").replace(
+        "4e715c07-a686-4be5-9a7e-570ed31c75ff",
+        &delivery_uuid(&sent),
+    );
+    std::fs::write(dir.path().join("s.jsonl"), capture).unwrap();
+    let sent_text = "[[script:tt-echo]] call echo please";
+    let ended_unsent = |delivery: DeliveryId, text: &'static str| {
+        let host = host.clone();
+        let handle = handle.clone();
+        async move { host.ended_unsent("key", &handle, &delivery, text).await }
+    };
+    {
+        let mut state = session.state.lock().unwrap();
+        state.alive = true;
+        state.register(delivery_uuid(&sent), 1);
+        state.register(delivery_uuid(&unsent), 1);
+    }
+    for id in [&sent, &unsent] {
+        apply(
+            &mut session.state.lock().unwrap(),
+            1,
+            Event::Prompt {
+                uuid: delivery_uuid(id),
+                progress: Progress::Started,
+            },
+        );
+    }
+    session.state.lock().unwrap().busy = true;
+    assert_eq!(
+        ended_unsent(unsent.clone(), "/clear").await,
+        None,
+        "running"
+    );
+    apply(
+        &mut session.state.lock().unwrap(),
+        1,
+        Event::TurnEnded(TurnEnding::Completed),
+    );
+    assert_eq!(
+        ended_unsent(unsent.clone(), "/clear").await,
+        Some(TurnEnding::Completed)
+    );
+    assert_eq!(ended_unsent(sent.clone(), sent_text).await, None, "carried");
+    assert_eq!(ended_unsent(unsent.clone(), "").await, None, "no text");
+    session.state.lock().unwrap().busy = true;
+    assert_eq!(ended_unsent(unsent.clone(), "/clear").await, None, "busy");
+    assert_eq!(
+        host.ended_unsent("key", &SessionId("other".into()), &unsent, "/clear")
+            .await,
+        None
+    );
+}
+
 #[tokio::test]
 async fn an_unregistered_session_asks_for_a_relaunch_and_a_process_needs_its_wiring() {
     let (dir, host) = host();

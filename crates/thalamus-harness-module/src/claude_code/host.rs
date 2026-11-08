@@ -1639,6 +1639,41 @@ impl Host for ClaudeCodeHost {
             .map(|(_, ending)| ending.clone())
     }
 
+    /// A prompt whose turn ended with no model request carrying it: Claude Code reported
+    /// the turn's `result`, and the session file holds no request after the prompt's row
+    /// that carries its text. 2.1.318 ends a turn that way when it runs the line as one of
+    /// its own commands (`/clear`, `/cost`): it writes no user row, or only the command's
+    /// own rows, and asks the model nothing. A prompt with no text can't be looked for, so
+    /// it is never answered for.
+    async fn ended_unsent(
+        &self,
+        key: &str,
+        session: &SessionId,
+        delivery: &DeliveryId,
+        text: &str,
+    ) -> Option<TurnEnding> {
+        if text.is_empty() {
+            return None;
+        }
+        let found = self.matching(key, session)?;
+        let uuid = delivery_uuid(delivery);
+        let ending = {
+            let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.busy {
+                return None;
+            }
+            state.prompts.get(&uuid)?.ending.as_ref()?.1.clone()
+        };
+        // Claude Code writes a request to the file before it sends it, so once the turn's
+        // `result` came, a request that carried the prompt is in the file.
+        let mut journal = found.journal.lock().await;
+        journal.refresh().ok()?;
+        match journal.landing(&uuid, text) {
+            Ok(None) => Some(ending),
+            Ok(Some(_)) | Err(_) => None,
+        }
+    }
+
     /// Register the session; its process starts with its first delivery, so a head
     /// started with `harness.host_start` stays idle, with no process, until its first
     /// send. A session the host never ran is checked against the pinned Claude Code

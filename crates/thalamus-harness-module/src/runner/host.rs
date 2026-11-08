@@ -311,6 +311,21 @@ pub trait Host: Send + Sync {
     ) -> Option<Value> {
         None
     }
+    /// How the host's own turn ended for a prompt handed over as `delivery` (whose text is
+    /// `text`) that no model request carried: the turn took the prompt and ended without
+    /// asking the model, as Claude Code does with a line it runs as one of its own commands.
+    /// `None` while the prompt waits or its turn runs, once a model request carried it, and
+    /// from a host that can't tell. A run whose prompt this answers for never starts, so it
+    /// ends then, instead of waiting as `pending` with later sends queued behind it.
+    async fn ended_unsent(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _delivery: &DeliveryId,
+        _text: &str,
+    ) -> Option<TurnEnding> {
+        None
+    }
     /// Make sure a prompt handed over as `message` and never stored can't run later. A host
     /// that holds handed prompts until it runs them (OpenCode 2 parks them in the session's
     /// inbox) withdraws it here. `Ok` once nothing of it is left to run; an error when the

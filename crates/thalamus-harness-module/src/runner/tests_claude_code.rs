@@ -711,6 +711,9 @@ struct ReportingHost {
     /// While set, the host says it refused each prompt it was handed, with this error,
     /// once it is idle (`Host::refused_delivery`).
     refusal: std::sync::Mutex<Option<Value>>,
+    /// While set, the host says the turn that took each handed prompt ended this way
+    /// without a model request carrying it (`Host::ended_unsent`).
+    unsent: std::sync::Mutex<Option<host::TurnEnding>>,
 }
 
 impl ReportingHost {
@@ -727,6 +730,7 @@ impl ReportingHost {
             asked_how: std::sync::Mutex::new(Vec::new()),
             accept_only: std::sync::atomic::AtomicBool::new(false),
             refusal: std::sync::Mutex::new(None),
+            unsent: std::sync::Mutex::new(None),
         }
     }
 
@@ -907,6 +911,15 @@ impl host::Host for ReportingHost {
     ) -> Option<Value> {
         self.refusal.lock().unwrap().clone()
     }
+    async fn ended_unsent(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _delivery: &thalamus_harness::contract::DeliveryId,
+        _text: &str,
+    ) -> Option<host::TurnEnding> {
+        self.unsent.lock().unwrap().clone()
+    }
     async fn stop(&self, _key: &str, _session: &SessionId) -> Result<(), crate::Error> {
         Ok(())
     }
@@ -1037,6 +1050,110 @@ async fn a_run_ends_as_the_host_reports_its_turn_ended() {
         asked.last().is_some_and(|deliveries| deliveries.len() == 1),
         "the host was asked about the run's delivery: {asked:?}"
     );
+}
+
+/// A run whose prompt the host's own turn took and ended without asking the model (as
+/// Claude Code does with a line it runs as one of its commands) never starts: once the
+/// idle host says so, it ends instead of waiting as `pending` forever with later sends
+/// queued behind it. A turn the host says completed ends the run `error` with
+/// `prompt_not_sent` (no model step ran, so it can't be `completed`); one the host stopped
+/// ends `interrupted` with its reason. The next send starts its own run.
+#[tokio::test]
+async fn a_run_whose_prompt_the_hosts_turn_ended_unsent_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let reporting = Arc::new(ReportingHost::new(ledger.clone()));
+    let runner = Runner::with_hosts(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger.clone(),
+        BTreeMap::from([(
+            crate::claude_code::HARNESS.into(),
+            reporting.clone() as Arc<dyn host::Host>,
+        )]),
+        None,
+    )
+    .unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut binding = stand_in::owner();
+    binding.identity =
+        subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, "unsent-session");
+    binding.set_folder(&project);
+    let reference = binding.session_ref().unwrap();
+    let call = |method: &'static str, params: Value| {
+        let runner = runner.clone();
+        let binding = binding.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            let reply = runner
+                .dispatch(&binding, &body)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method}: {refusal:?}"));
+            serde_json::from_str::<Value>(&reply).unwrap()
+        }
+    };
+    let send = |prompt: &'static str, send_id: &'static str| {
+        call(
+            "session.send",
+            json!({"prompt": prompt, "send_id": send_id,
+                "model": {"provider": "anthropic", "model": "claude-haiku-5-5"}}),
+        )
+    };
+    let run_of = |send_id: &'static str| {
+        let call = call.clone();
+        async move {
+            call("session.send_status", json!({"send_id": send_id})).await["run_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    send("/clear", "s-1").await;
+    let first = run_of("s-1").await;
+    assert_eq!(reporting.handed.lock().unwrap().len(), 1, "handed over");
+    for _ in 0..3 {
+        runner.observe(&reference).await;
+    }
+    assert_eq!(
+        reported_run_state(&runner, &reference, &first).as_deref(),
+        Some("pending"),
+        "the host said nothing yet"
+    );
+    *reporting.unsent.lock().unwrap() = Some(host::TurnEnding::Completed);
+    runner.observe(&reference).await;
+    let status = call("run.status", json!({"run_id": first})).await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(
+        status["error"]["provider_code"],
+        super::events::PROMPT_NOT_SENT,
+        "{status}"
+    );
+    assert_eq!(status["error"]["class"], "permanent", "{status}");
+    let result = call("run.result", json!({"run_id": first})).await;
+    assert_eq!(result["state"], "error", "{result}");
+    // The next send isn't held behind the ended run: it is handed over as its own run.
+    *reporting.unsent.lock().unwrap() = None;
+    send("/compact", "s-2").await;
+    let second = run_of("s-2").await;
+    assert_ne!(second, first);
+    for _ in 0..100 {
+        runner.observe(&reference).await;
+        if reporting.handed.lock().unwrap().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        reporting.handed.lock().unwrap().len(),
+        2,
+        "the next send ran"
+    );
+    *reporting.unsent.lock().unwrap() = Some(host::TurnEnding::Interrupted);
+    runner.observe(&reference).await;
+    let status = call("run.status", json!({"run_id": second})).await;
+    assert_eq!(status["state"], "interrupted", "{status}");
+    assert!(status["reason"].is_string(), "{status}");
 }
 
 /// Land the `index`th delivery `reporting` was handed as host message `mid`, store that

@@ -32,6 +32,37 @@ fn interrupted_reason(recovering: bool, state: host::HostState, fallback: &str) 
     }
 }
 
+/// The error code of a run whose prompt the host's own turn took and ended without asking
+/// the model ([`unsent_ending`]).
+pub(super) const PROMPT_NOT_SENT: &str = "prompt_not_sent";
+
+/// The state, and the error, a run ends with when the host's turn took its prompt and
+/// ended as `ending` without a model request carrying it (`Host::ended_unsent`). No model
+/// step ran, so a turn the host says completed gave no answer: the run ends `error`, of
+/// class `permanent` since the same prompt would end the same way again, rather than
+/// `completed` with no final message. A turn that failed ends with its error, and one that
+/// was stopped ends `interrupted`, as a started run's turn would.
+fn unsent_ending(
+    ending: host::TurnEnding,
+) -> (
+    &'static str,
+    Option<cortexkit_role_llm_runner::run::RunError>,
+) {
+    use cortexkit_role_llm_runner::run::{states, RunError};
+    match ending {
+        host::TurnEnding::Completed => (
+            states::ERROR,
+            Some(RunError::new(
+                "permanent",
+                "the host ended the turn without sending the prompt to the model",
+                PROMPT_NOT_SENT,
+            )),
+        ),
+        host::TurnEnding::Failed(error) => (states::ERROR, Some(*error)),
+        host::TurnEnding::Interrupted => (states::INTERRUPTED, None),
+    }
+}
+
 /// Put the end of every run that was already running ahead of the first event about a run
 /// this pass started. One pass can see a held prompt land and the previous turn end; it
 /// handles delivery receipts first, so without this the next run's `delivered` and
@@ -2106,6 +2137,10 @@ impl Runner {
         // storing it), never starts: it ends now with the host's error instead of waiting
         // as `pending` with later sends queued behind it.
         let mut refused_runs = BTreeMap::new();
+        // A run whose prompt the idle host's own turn took and ended without asking the
+        // model (`Host::ended_unsent`: Claude Code runs a line it takes for one of its
+        // commands that way), by how that turn ended.
+        let mut unsent_runs = BTreeMap::new();
         if state == host::HostState::Idle {
             for run in runs
                 .iter()
@@ -2114,17 +2149,40 @@ impl Runner {
                 let Some(send) = sends.iter().find(|send| send.send_id == run.send_id) else {
                     continue;
                 };
-                let receipt = self
+                let delivery = DeliveryId(send.delivery_id.clone());
+                let Some(receipt) = self
                     .receipts
-                    .record(&DeliveryId(send.delivery_id.clone()))?;
-                let Some((message, since)) = receipt
+                    .record(&delivery)?
                     .filter(|receipt| receipt.state == ReceiptState::HandedToHost)
-                    .and_then(|receipt| {
-                        Some((receipt.host_metadata?.message_id.0, receipt.updated_at.0))
-                    })
                 else {
                     continue;
                 };
+                let Some(message) = receipt
+                    .host_metadata
+                    .as_ref()
+                    .map(|ids| ids.message_id.0.clone())
+                else {
+                    // A prompt the host names no message for until a model request carries
+                    // it: the host may still say its turn ended without one.
+                    let ended = self
+                        .session_io_host(
+                            session_ref,
+                            guard,
+                            self.host_for(&session)?.ended_unsent(
+                                &session.key,
+                                &host.id,
+                                &delivery,
+                                &receipt.request.text,
+                            ),
+                        )
+                        .await?;
+                    if let Some(ending) = ended {
+                        tracing::warn!(target: "runner", session = %session.session, run = %run.run_id, ?ending, "the host's turn ended without sending the run's prompt to the model; the run ends");
+                        unsent_runs.insert(run.run_id.clone(), ending);
+                    }
+                    continue;
+                };
+                let since = receipt.updated_at.0;
                 let refused = self
                     .session_io_host(
                         session_ref,
@@ -2149,6 +2207,32 @@ impl Runner {
             };
             run.state = "error".to_owned();
             run.error = Some(serde_json::to_value(error).expect("run error is JSON"));
+            run.ended_at = Some(now);
+            changed_runs.insert(run.run_id.clone());
+            session.last_activity = now;
+            events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+        }
+        for run in runs.iter_mut() {
+            let Some(ending) = unsent_runs.remove(&run.run_id) else {
+                continue;
+            };
+            let (terminal, error) = unsent_ending(ending);
+            // A run its caller cancelled ends `cancelled`, as one whose turn started does.
+            run.state = if run.cancel_requested {
+                cortexkit_role_llm_runner::run::states::CANCELLED.to_owned()
+            } else {
+                terminal.to_owned()
+            };
+            run.error = error
+                .filter(|_| !run.cancel_requested)
+                .map(|error| serde_json::to_value(error).expect("run error is JSON"));
+            if run.state == cortexkit_role_llm_runner::run::states::INTERRUPTED {
+                run.reason = Some(interrupted_reason(
+                    recovering,
+                    state,
+                    session.ended_reason.as_deref().unwrap_or(HOST_EXITED),
+                ));
+            }
             run.ended_at = Some(now);
             changed_runs.insert(run.run_id.clone());
             session.last_activity = now;
