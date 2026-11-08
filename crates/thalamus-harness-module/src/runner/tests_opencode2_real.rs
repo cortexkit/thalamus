@@ -1134,6 +1134,213 @@ async fn real_opencode2_session_renders_its_compaction_view() {
     rig.running.shutdown().await;
 }
 
+/// On a real OpenCode 2.2.3 server, the prompt-size reading a notice carries names the
+/// view its model request was rendered with: 0 for a request rendered with none, else the
+/// view applied at it. A newer view, applied at a request whose reply isn't in yet,
+/// doesn't change that: a notice built while that request is in flight still reports the
+/// previous reply's reading and names the older view it was measured under. A provider
+/// that took the reading as measured under the newer view would build another one for
+/// nothing, and the next request would rewrite the prompt cache a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_reading_names_the_view_its_request_rendered_with() {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-prompt-view", Some(mc.clone())).await;
+    let binding = rig.binding("ses_promptview");
+    let reference = binding.session_ref().unwrap();
+    let mut managed = plan(&["prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    // The provider's own route, which reads the session and hands views over.
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let call = |method: &'static str, params: Value| {
+        let runner = rig.runner.clone();
+        let provider = provider.clone();
+        async move {
+            let body = json!({"method": method, "params": params}).to_string();
+            let answer = runner
+                .dispatch(&provider, body.as_bytes())
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+            serde_json::from_str::<Value>(&answer).unwrap()
+        }
+    };
+    // A view that only puts a summary first, so it cuts nothing and asks for no marker.
+    let hand_over = |version: u64| {
+        let view = View::seal(
+            version,
+            vec![Edit::new(
+                version,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec![format!("SUMMARY_{version} of what came before.")],
+                    ),
+                },
+            )],
+        );
+        let accepted = call("session.apply_view", json!({"view": view}));
+        async move {
+            let accepted = accepted.await;
+            assert_eq!(accepted["answer"], "accepted", "{accepted}");
+        }
+    };
+    // The session's newest entry as the provider reads it.
+    let newest_entry = || {
+        let page = call(
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        );
+        async move {
+            let page = page.await;
+            page["entries"]
+                .as_array()
+                .and_then(|entries| entries.last())
+                .cloned()
+                .unwrap_or_else(|| panic!("{page}"))
+        }
+    };
+
+    // A request rendered with no view applied.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "prompt-view-1",
+                "model": model(), "plan": managed}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let first = newest_entry().await;
+    assert_eq!(first["role"], "assistant", "{first}");
+    let notice = notice_where(&rig.runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == first["ordinal"]
+    })
+    .await;
+    assert!(
+        notice["conditions"]["last_prompt_tokens"].as_u64() > Some(0),
+        "{notice}"
+    );
+    assert_eq!(notice["conditions"]["last_prompt_view"], 0, "{notice}");
+
+    // A request rendered with view 1.
+    hand_over(1).await;
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Second turn.", "send_id": "prompt-view-2"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let second = newest_entry().await;
+    assert_eq!(second["role"], "assistant", "{second}");
+    let measured = notice_where(&rig.runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == second["ordinal"]
+    })
+    .await;
+    assert_eq!(measured["applied_view"]["version"], 1, "{measured}");
+    assert_eq!(measured["conditions"]["last_prompt_view"], 1, "{measured}");
+
+    // View 2 applies at the next request, which the stand-in model holds for half a
+    // minute: its reply isn't in while the notice below is built.
+    hand_over(2).await;
+    let send = json!({"prompt": "STALL_TURN third turn.", "send_id": "prompt-view-3"});
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let run_id = loop {
+        let reply = rig.call(&binding, "session.send", send.clone()).await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no run started: {reply}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    while !rig
+        .captures()
+        .iter()
+        .any(|request| request["body"].to_string().contains("STALL_TURN"))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the third request never reached the model"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let applied = call("session.applied_view", json!({})).await;
+    assert_eq!(applied["view"]["version"], 2, "{applied}");
+    let stale = notice_where(&rig.runner, &mc, &reference, &|params| {
+        params["applied_view"]["version"] == 2
+    })
+    .await;
+    let prompt = newest_entry().await;
+    assert_eq!(
+        (prompt["role"].as_str(), &stale["newest"]["ordinal"]),
+        (Some("user"), &prompt["ordinal"]),
+        "the held request's reply is in: {prompt} {stale}"
+    );
+    assert_eq!(
+        stale["conditions"]["last_prompt_tokens"], measured["conditions"]["last_prompt_tokens"],
+        "{stale}"
+    );
+    assert_eq!(
+        stale["conditions"]["last_prompt_view"], 1,
+        "the reading was taken on the request rendered with view 1: {stale}"
+    );
+
+    // Once the held request's reply is in, its reading names view 2.
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let third = newest_entry().await;
+    assert_eq!(third["role"], "assistant", "{third}");
+    let current = notice_where(&rig.runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == third["ordinal"]
+    })
+    .await;
+    assert_eq!(current["conditions"]["last_prompt_view"], 2, "{current}");
+    rig.running.shutdown().await;
+}
+
+/// Ask the runner for a notice of session `reference` until one that `mc`, the session's
+/// compaction provider, received passes `wanted`; answers its params. A notice the
+/// session's own writes started may be in flight meanwhile.
+async fn notice_where(
+    runner: &Runner,
+    mc: &super::test_providers::Mc,
+    reference: &str,
+    wanted: &dyn Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        runner.compaction_notify(reference).await.unwrap();
+        if let Some(notice) = mc
+            .calls_to("compaction.notice")
+            .into_iter()
+            .rev()
+            .map(|call| call["params"].clone())
+            .find(|params| wanted(params))
+        {
+            return notice;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no such notice: {:?}",
+            mc.calls_to("compaction.notice")
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 /// A step that thinks before it answers, its thinking billed only inside its output
 /// tokens as Anthropic reports it (`THINK_USAGE`), so OpenCode 2 stores `reasoning: 0`.
 /// The provider's page carries the step's reasoning estimate, the output less its counted

@@ -528,7 +528,7 @@ async fn a_notice_in_flight_when_the_process_stopped_goes_again_with_its_events(
         let _ = stored.outbox.next(
             &entries(),
             None,
-            super::Facts::conditions(&facts(), &entries(), None),
+            super::Facts::conditions(&facts(), &entries(), None, &Default::default()),
             None,
         );
         assert!(stored.outbox.in_flight);
@@ -571,7 +571,7 @@ async fn a_notice_left_in_flight_is_released_even_when_nothing_is_saved_first() 
         let _ = stored.outbox.next(
             &entries(),
             None,
-            super::Facts::conditions(&facts(), &entries(), None),
+            super::Facts::conditions(&facts(), &entries(), None, &Default::default()),
             None,
         );
         assert!(stored.outbox.in_flight);
@@ -910,7 +910,9 @@ fn a_moved_session_reports_no_prompt_size_from_before_its_move() {
     let mut before_move = vec![question("u0"), reply("old", 635_507)];
     let mut entries = opencode2::entries(&before_move, 1, &Known::default()).unwrap();
     number(0, &mut entries);
-    let conditions = serde_json::to_value(facts().conditions(&entries, Some(&moved))).unwrap();
+    let conditions =
+        serde_json::to_value(facts().conditions(&entries, Some(&moved), &Default::default()))
+            .unwrap();
     assert!(
         conditions.get("last_prompt_tokens").is_none(),
         "{conditions}"
@@ -918,7 +920,9 @@ fn a_moved_session_reports_no_prompt_size_from_before_its_move() {
     before_move.extend([question("u1"), reply("new", 1_000)]);
     let mut entries = opencode2::entries(&before_move, 1, &Known::default()).unwrap();
     number(0, &mut entries);
-    let conditions = serde_json::to_value(facts().conditions(&entries, Some(&moved))).unwrap();
+    let conditions =
+        serde_json::to_value(facts().conditions(&entries, Some(&moved), &Default::default()))
+            .unwrap();
     assert_eq!(conditions["last_prompt_tokens"], 1_000, "{conditions}");
 }
 
@@ -968,4 +972,245 @@ fn a_request_is_sized_from_the_providers_measure_plus_the_change_since() {
         2_500,
         "nothing measured"
     );
+}
+
+/// A question, then `replies` replies, the `n`th measured at a prompt of `1_000 * n`
+/// tokens, as OpenCode 2 stores them: the session's transcript after each of its steps
+/// has replied.
+fn measured(replies: u64) -> Vec<Entry> {
+    let mut messages =
+        vec![json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "hello"})];
+    for n in 1..=replies {
+        messages.push(json!({"id": format!("a{n}"), "type": "assistant",
+            "time": {"created": 1 + n},
+            "tokens": {"input": 1_000 * n, "output": 5, "cache": {"read": 0, "write": 0}},
+            "content": [{"type": "text", "text": format!("reply {n}")}]}));
+    }
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    entries
+}
+
+/// A view that puts a summary first and keeps everything else.
+fn summarised(version: u64) -> View {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{InsertAt, InsertedMessage};
+    View::seal(
+        version,
+        vec![Edit::new(
+            version,
+            EditOp::Insert {
+                at: InsertAt::Start,
+                message: InsertedMessage::new("head", Role::User, vec!["summary".into()]),
+            },
+        )],
+    )
+}
+
+/// Hand `view` over to `compaction` as the session's provider does; the next step
+/// applies it.
+async fn hand_over(compaction: &Compaction, view: View, entries: &[Entry]) {
+    let answer = compaction
+        .serve(
+            "s1",
+            &facts(),
+            "magic-context",
+            "session.apply_view",
+            json!({"view": view}),
+            entries,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer["answer"], "accepted", "{answer}");
+}
+
+/// The newest call to `method` `provider` received.
+fn newest(provider: &Provider, method: &str) -> Value {
+    provider
+        .calls(method)
+        .pop()
+        .unwrap_or_else(|| panic!("no {method} call"))
+}
+
+/// A step of session `s1` over `entries`; answers the version of the view it renders
+/// with.
+async fn step_over(
+    compaction: &Compaction,
+    provider: &Provider,
+    before: &Before<'_>,
+    entries: &[Entry],
+) -> Option<u64> {
+    compaction
+        .before_step("s1", &facts(), provider, before, entries, None)
+        .await
+        .unwrap()
+        .view_version
+}
+
+/// Session `s1`'s transcript is now `entries`: the notice that sends.
+async fn notice_of(compaction: &Compaction, provider: &Provider, entries: &[Entry]) -> Value {
+    compaction
+        .wrote("s1", &facts(), provider, entries, None, 600_100)
+        .await
+        .unwrap();
+    newest(provider, "compaction.notice")
+}
+
+/// A prompt-size reading names the view its request was rendered with: 0 for a request
+/// rendered with none, and the older view for a reply whose request went out before the
+/// provider's newest view applied. That is what Magic Context saw: it applied a view, a
+/// notice then reported a reading taken on the request before it, and, taking that
+/// reading as current, it built another view for nothing. The ride before a step reads
+/// the same way.
+#[tokio::test]
+async fn a_reading_names_the_view_its_request_was_rendered_with() {
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.notice", vec![json!({"answer": "received"})])
+        .answer("compaction.ride", vec![json!({"answer": "nothing"})]);
+    let model = opus();
+    let warm = warm(&model);
+
+    // A step rendered with no view applied; its reply is measured.
+    assert_eq!(
+        step_over(&compaction, &provider, &warm, &measured(0)).await,
+        None
+    );
+    let after = notice_of(&compaction, &provider, &measured(1)).await;
+    assert_eq!(after["conditions"]["last_prompt_tokens"], 1_000, "{after}");
+    assert_eq!(after["conditions"]["last_prompt_view"], 0, "{after}");
+
+    // A step rendered with view 5; its reply is stored, then view 6 is handed over and
+    // the next step renders with it, its own reply not yet in.
+    hand_over(&compaction, summarised(5), &measured(1)).await;
+    assert_eq!(
+        step_over(&compaction, &provider, &warm, &measured(1)).await,
+        Some(5)
+    );
+    hand_over(&compaction, summarised(6), &measured(2)).await;
+    let mut over = warm.clone();
+    over.request_tokens = 170_000;
+    assert_eq!(
+        step_over(&compaction, &provider, &over, &measured(2)).await,
+        Some(6)
+    );
+    let ride = newest(&provider, "compaction.ride");
+    assert_eq!(ride["applied_view"]["version"], 6, "{ride}");
+    assert_eq!(ride["conditions"]["last_prompt_tokens"], 2_000, "{ride}");
+    assert_eq!(
+        ride["conditions"]["last_prompt_view"], 5,
+        "the ride's reading came from the request rendered with view 5: {ride}"
+    );
+    let stale = notice_of(&compaction, &provider, &measured(2)).await;
+    assert_eq!(stale["applied_view"]["version"], 6, "{stale}");
+    assert_eq!(stale["conditions"]["last_prompt_tokens"], 2_000, "{stale}");
+    assert_eq!(
+        stale["conditions"]["last_prompt_view"], 5,
+        "the notice's reading came from the request rendered with view 5: {stale}"
+    );
+
+    // The reply to the step rendered with view 6.
+    let current = notice_of(&compaction, &provider, &measured(3)).await;
+    assert_eq!(
+        current["conditions"]["last_prompt_tokens"], 3_000,
+        "{current}"
+    );
+    assert_eq!(current["conditions"]["last_prompt_view"], 6, "{current}");
+}
+
+/// A runner that started after a reply's request was rendered can't tell which view that
+/// request was rendered with: its reading names none, neither the view applied now nor
+/// the absence of one.
+#[tokio::test]
+async fn a_reading_from_before_a_restart_names_no_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.notice", vec![json!({"answer": "received"})]);
+    let model = opus();
+    let first = Compaction::new(CompactionStore::open(store.clone()).unwrap());
+    step_over(&first, &provider, &warm(&model), &measured(0)).await;
+    hand_over(&first, summarised(1), &measured(0)).await;
+    assert_eq!(
+        step_over(&first, &provider, &warm(&model), &measured(0)).await,
+        Some(1)
+    );
+    drop(first);
+
+    let restarted = Compaction::new(CompactionStore::open(store).unwrap());
+    let notice = notice_of(&restarted, &provider, &measured(1)).await;
+    assert_eq!(notice["applied_view"]["version"], 1, "{notice}");
+    assert_eq!(
+        notice["conditions"]["last_prompt_tokens"], 1_000,
+        "{notice}"
+    );
+    assert!(
+        notice["conditions"].get("last_prompt_view").is_none(),
+        "a reading whose request this runner never rendered names a view: {notice}"
+    );
+}
+
+/// The notices the runner builds from a reading and the step that rendered its request
+/// are the compaction contract's own samples: `notice-last-prompt-view-request.json` and
+/// `notice-last-prompt-no-view-request.json` from cortexkit-role-compaction 0.3.1's
+/// `test-vectors/compaction-v2/`, copied unchanged into `vectors/` (their checksums are
+/// checked below).
+#[test]
+fn prompt_view_notices_match_the_contracts_samples() {
+    use cortexkit_role_compaction::notice::NoticeRequest;
+    use cortexkit_role_compaction::view::AppliedView;
+    use cortexkit_role_compaction::{ops, wire};
+    let facts = Facts {
+        model: ModelRef::new("example-provider", "example-model").with_variant("standard"),
+        context_window: 32_768,
+        output_reserve: 4_096,
+        ..facts()
+    };
+    let messages = [
+        json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "hello"}),
+        json!({"id": "a1", "type": "assistant", "time": {"created": 2},
+               "tokens": {"input": 1_024, "output": 5, "cache": {"read": 0, "write": 0}},
+               "content": [{"type": "text", "text": "hi"}]}),
+    ];
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    let samples = [
+        (
+            include_str!("vectors/notice-last-prompt-view-request.json"),
+            "4a85e1662391811f9b378a040732b5ecf8b12256afbbbc26f2e2f59bcd33b005",
+            Some(7),
+        ),
+        (
+            include_str!("vectors/notice-last-prompt-no-view-request.json"),
+            "966ca256988f4befdac6c596b4d56192dcea903dfb2a205424a84f69582c745b",
+            None,
+        ),
+    ];
+    for (sample, checksum, view) in samples {
+        use sha2::Digest;
+        let digest: String = sha2::Sha256::digest(sample.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(digest, checksum, "the copied sample was changed");
+        let steps = super::prompt_view::RenderedSteps::default();
+        // The question was the newest message when the step answered.
+        steps.record("s1", entries[0].ordinal, view);
+        let conditions = facts.notice_conditions(&entries, None, &steps.of("s1"));
+        let notice = match view {
+            Some(version) => NoticeRequest::new(3, conditions).with_applied_view(AppliedView::new(
+                version,
+                "149314d963cdc8e13e724d10c2c98d225153d93b568003de01ba8430a6882bf7",
+            )),
+            None => NoticeRequest::new(4, conditions),
+        };
+        let encoded: Value =
+            serde_json::from_slice(&wire::encode(ops::COMPACTION_NOTICE, &notice)).unwrap();
+        let expected: Value = serde_json::from_str(sample).unwrap();
+        assert_eq!(encoded, expected);
+    }
 }

@@ -46,6 +46,7 @@ use super::views::{checkpoint_through, cut_through, Fit, InstallRefusal, Moved, 
 
 pub mod fill;
 pub mod mapped;
+pub mod prompt_view;
 pub mod timing;
 use fill::StepFills;
 use timing::span;
@@ -134,10 +135,21 @@ impl Facts {
     /// ([`StepFills::reading`]), not its billed usage, which can sum more than one run of
     /// its request. It is how the provider measures how full the window is.
     ///
+    /// `last_prompt_view` names the view the request behind that reading was rendered
+    /// with, as `steps`, the session's latest step answers, record it
+    /// ([`prompt_view::Recent::view_of`]), so the provider can tell a reading taken before
+    /// its newest view from one taken under it. It is left out when no recorded step
+    /// answered that request (a restart since): the view applied now may be a later one.
+    ///
     /// A session moved here (`moved`) counts only replies after its move: a reply from
     /// before it measured a request another host sent, over history the provider's
     /// first view has since cut, so until one arrives it sends no measurement.
-    fn conditions(&self, entries: &[Entry], moved: Option<&Moved>) -> Conditions {
+    fn conditions(
+        &self,
+        entries: &[Entry],
+        moved: Option<&Moved>,
+        steps: &prompt_view::Recent,
+    ) -> Conditions {
         let conditions = Conditions::new(
             self.model.clone(),
             self.context_window,
@@ -147,8 +159,16 @@ impl Facts {
         let own = moved
             .and_then(|moved| entries.iter().position(|entry| entry.mid == moved.through))
             .map_or(entries, |at| &entries[at + 1..]);
-        match own.iter().rev().find_map(|entry| self.fills.reading(entry)) {
-            Some(tokens) => conditions.with_last_prompt_tokens(tokens),
+        let reading = own
+            .iter()
+            .rev()
+            .find_map(|entry| Some((entry.ordinal, self.fills.reading(entry)?)));
+        let Some((ordinal, tokens)) = reading else {
+            return conditions;
+        };
+        let conditions = conditions.with_last_prompt_tokens(tokens);
+        match steps.view_of(ordinal) {
+            Some(view) => conditions.with_last_prompt_view(view),
             None => conditions,
         }
     }
@@ -156,8 +176,13 @@ impl Facts {
     /// A notice's conditions: [`Self::conditions`] and, when known, the newest request's
     /// system-text and tool-definition counts, marked inexact because the host renders
     /// them. Rides never carry these.
-    fn notice_conditions(&self, entries: &[Entry], moved: Option<&Moved>) -> Conditions {
-        let conditions = self.conditions(entries, moved);
+    fn notice_conditions(
+        &self,
+        entries: &[Entry],
+        moved: Option<&Moved>,
+        steps: &prompt_view::Recent,
+    ) -> Conditions {
+        let conditions = self.conditions(entries, moved, steps);
         match self.surface {
             Some(counts) => conditions
                 .with_system_tokens(SurfaceTokens::new(counts.system, false))
@@ -215,6 +240,9 @@ pub struct Compaction {
     mapped: mapped::MappedWindows,
     /// The token counts pages and notices carry, kept so each entry is counted once.
     counts: super::counts::Cache,
+    /// The view each session's latest step answers rendered with, which names the view
+    /// behind the prompt size a notice or ride reports ([`prompt_view`]).
+    steps: prompt_view::RenderedSteps,
     /// Set by tests that compare requests built from kept entries with requests built
     /// afresh, on the runner that builds them afresh: the view library's plan is then
     /// also run again rather than taken from the estimate.
@@ -232,6 +260,7 @@ impl Compaction {
             set_up: Mutex::new(HashSet::new()),
             mapped: mapped::MappedWindows::default(),
             counts: super::counts::Cache::default(),
+            steps: prompt_view::RenderedSteps::default(),
             #[cfg(test)]
             fresh: std::sync::atomic::AtomicBool::new(false),
         }
@@ -318,6 +347,7 @@ impl Compaction {
     /// `served`, the newest version its record served.
     pub fn erase(&self, session_ref: &str, served: u64) -> Result<(), String> {
         self.mapped.forget(session_ref);
+        self.steps.forget(session_ref);
         self.store.erase(session_ref).map_err(|e| e.to_string())?;
         self.store
             .raise_history_floor(session_ref, served.saturating_add(1))
@@ -755,7 +785,11 @@ impl Compaction {
                     return Ok(());
                 }
                 let applied = stored.views.applied_name();
-                let conditions = facts.notice_conditions(entries, stored.views.moved.as_ref());
+                let conditions = facts.notice_conditions(
+                    entries,
+                    stored.views.moved.as_ref(),
+                    &self.steps.of(session_ref),
+                );
                 let counting = self.counts.counting(&facts.model);
                 let Some(notice) =
                     stored
@@ -908,7 +942,7 @@ impl Compaction {
                 let mut request = RideRequest::new(
                     ride.causes.clone(),
                     ride.deadline_ms,
-                    facts.conditions(entries, moved.as_ref()),
+                    facts.conditions(entries, moved.as_ref(), &self.steps.of(session_ref)),
                 );
                 if let Some(applied) = applied.clone() {
                     request = request.with_applied_view(applied);
@@ -1040,6 +1074,17 @@ impl Compaction {
         let saving = span("step_state");
         self.save(session_ref, &mut stored)?;
         drop(saving);
+        // Only a managed session's request goes out. Its reply is stored after the newest
+        // message stored now, and the prompt size it reports names the view it renders
+        // with.
+        if managed {
+            let after = entries
+                .last()
+                .map(|entry| entry.ordinal)
+                .or_else(|| window.map(|base| base.ordinal))
+                .unwrap_or(0);
+            self.steps.record(session_ref, after, view_version);
+        }
         Ok(StepPlan {
             plan,
             view_version,

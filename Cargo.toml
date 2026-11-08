@@ -98,7 +98,7 @@ cortexkit-claustrum-client = "=0.8.0"
 # The mode-3 compaction contract (Magic Context's spec 1, revision 5): its wire types and
 # the view library runners render with. Pinned to Magic Context's settled code until SUBC
 # publishes both to crates.io.
-cortexkit-role-compaction = "=0.3.0"
+cortexkit-role-compaction = "=0.3.1"
 cortexkit-tokens = "=0.1.0"
 cortexkit-compaction-view = "=0.2.0"
 
