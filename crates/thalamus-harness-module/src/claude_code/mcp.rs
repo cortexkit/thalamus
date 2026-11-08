@@ -27,6 +27,11 @@
 //! that asked for it: a stream that closes under it (a dropped connection, or a process
 //! that exited and is started again with `--resume`) leaves it running, and a repeat of
 //! its key is answered from its record ([`PlanTools::key`]).
+//!
+//! A session's tools can change while its process runs: the server says it serves a list
+//! that changes (`listChanged`), keeps open the event stream Claude Code asks for with a
+//! `GET` once connected, and tells it there that the list changed
+//! ([`Server::list_changed`]); Claude Code 2.1.318 then asks for the list again.
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -68,6 +73,10 @@ const PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 /// shows the model a preview, unless the tool lists a larger limit. Plan tools bound their
 /// own results in the lane, so the server lists a limit no result reaches.
 const RESULT_CHARS: u64 = 1_000_000_000;
+
+/// How long Claude Code is given to ask for a session's tools again once told they
+/// changed. Claude Code 2.1.318 asks within 50 ms, and no more than once a second.
+pub const RELIST_WAIT: Duration = Duration::from_secs(3);
 
 /// The longest upload a request may carry, and how long it may take to arrive.
 const UPLOAD_LIMIT: usize = 4 * 1024 * 1024;
@@ -164,6 +173,12 @@ struct Admitted {
     /// The calls running for the session, by their JSON-RPC request id (as JSON text),
     /// each with the way to stop it.
     calls: Mutex<HashMap<String, (u64, tokio::sync::oneshot::Sender<()>)>>,
+    /// The event stream Claude Code opened with a `GET` for the server's own messages,
+    /// while it is open: the newest one, if it opened more than one.
+    events: Mutex<Option<tokio::sync::mpsc::Sender<Bytes>>>,
+    /// How many times the session's tool list was served, so a change's sender can tell
+    /// that Claude Code asked for it again ([`Server::list_changed`]).
+    listed: tokio::sync::watch::Sender<u64>,
 }
 
 impl Admitted {
@@ -217,6 +232,8 @@ impl Server {
             token: token.clone(),
             tools,
             calls: Mutex::default(),
+            events: Mutex::default(),
+            listed: tokio::sync::watch::Sender::new(0),
         });
         let replaced = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
@@ -260,6 +277,43 @@ impl Server {
         for old in released {
             old.stop_all();
         }
+    }
+
+    /// Tell the process `session` (Claude Code's session id) runs that its tools changed,
+    /// on the event stream it keeps open, and wait up to `wait` for it to ask for them
+    /// again. Answers whether it did; not when no stream is open, which Claude Code opens
+    /// only once connected, or when it didn't ask in time.
+    pub async fn list_changed(&self, session: &str, wait: Duration) -> bool {
+        let admitted = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|admitted| admitted.session == session)
+            .cloned();
+        let Some(admitted) = admitted else {
+            return false;
+        };
+        let events = admitted
+            .events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .filter(|events| !events.is_closed());
+        let Some(events) = events else {
+            return false;
+        };
+        // Watched from before the notification goes out, so a list served at once counts.
+        let mut listed = admitted.listed.subscribe();
+        let before = *listed.borrow_and_update();
+        let notification =
+            event(&json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+        tokio::time::timeout(wait, async {
+            events.send(notification).await.is_ok()
+                && listed.wait_for(|count| *count > before).await.is_ok()
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Take `session`'s admissions out of those served.
@@ -310,6 +364,44 @@ impl Admitted {
         for stop in stops {
             let _ = stop.send(());
         }
+    }
+
+    /// The event stream Claude Code opens with a `GET` for the server's own messages: it
+    /// carries the notification that the session's tools changed. It replaces any stream
+    /// the session opened before, and stays open until Claude Code closes it, carrying a
+    /// comment every [`keepalive`] so an idle stream isn't taken for a dead one.
+    fn event_stream(&self) -> Response<Body> {
+        let (frames, stream) = tokio::sync::mpsc::channel::<Bytes>(8);
+        *self.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(frames.clone());
+        tokio::spawn(async move {
+            let _ = frames.send(Bytes::from_static(b": open\n\n")).await;
+            loop {
+                tokio::time::sleep(keepalive()).await;
+                // A stream Claude Code closed takes nothing more, and its task ends.
+                if frames
+                    .send(Bytes::from_static(b": open\n\n"))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let body = StreamBody::new(futures_util::stream::unfold(
+            stream,
+            |mut stream| async move {
+                stream
+                    .recv()
+                    .await
+                    .map(|bytes| (Ok::<_, Infallible>(Frame::data(bytes)), stream))
+            },
+        ));
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+            .body(BodyExt::boxed(body))
+            .expect("an event stream response")
     }
 }
 
@@ -378,12 +470,15 @@ impl Server {
             // Not an answer an MCP client would take as a request to sign in.
             return Ok(status(StatusCode::FORBIDDEN));
         };
+        if parts.method == Method::GET {
+            return Ok(admitted.event_stream());
+        }
         if parts.method != Method::POST {
-            // No stream of the server's own (GET) and no session to end (DELETE).
+            // No session to end (DELETE): the server keeps none.
             let mut response = status(StatusCode::METHOD_NOT_ALLOWED);
             response.headers_mut().insert(
                 hyper::header::ALLOW,
-                hyper::header::HeaderValue::from_static("POST"),
+                hyper::header::HeaderValue::from_static("GET, POST"),
             );
             return Ok(response);
         }
@@ -423,13 +518,14 @@ fn initialize(params: &Value) -> Value {
         .unwrap_or(PROTOCOL_VERSIONS[0]);
     json!({
         "protocolVersion": version,
-        "capabilities": {"tools": {"listChanged": false}},
+        // The session's tools can change while its process runs (`Server::list_changed`).
+        "capabilities": {"tools": {"listChanged": true}},
         "serverInfo": {"name": super::tool_names::SERVER, "version": env!("CARGO_PKG_VERSION")},
     })
 }
 
 /// A plan tool as MCP lists it: the plan's name, description and schema.
-fn listed(tool: &Value) -> Option<Value> {
+pub(super) fn listed(tool: &Value) -> Option<Value> {
     let name = tool["name"].as_str().filter(|name| !name.is_empty())?;
     let schema = tool
         .get("input_schema")
@@ -507,7 +603,9 @@ impl Admitted {
             "tools/list" => match self.tools.list().await {
                 Ok(tools) => {
                     let tools: Vec<Value> = tools.iter().filter_map(listed).collect();
-                    json_response(&rpc_result(&id, json!({"tools": tools})))
+                    let answer = json_response(&rpc_result(&id, json!({"tools": tools})));
+                    self.listed.send_modify(|count| *count += 1);
+                    answer
                 }
                 Err(reason) => {
                     tracing::warn!(target: "claude_code", session = %self.session, %reason,

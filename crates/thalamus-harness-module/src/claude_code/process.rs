@@ -45,7 +45,8 @@ pub struct Spec {
     /// The MCP configuration naming the module's MCP server. It carries the session's
     /// token, so it too goes in a private file ([`mcp_config_file`]).
     pub mcp_config: Value,
-    /// The names Claude Code knows the plan's tools by, which it may call unasked.
+    /// The `--allowedTools` rules: the tools Claude Code may call unasked. The host allows
+    /// every tool of the module's MCP server ([`super::tool_names::SERVER_RULE`]).
     pub allowed_tools: Vec<String>,
     /// The mod Claude Code loads (`--plugin-dir`), when there is one.
     pub plugin: Option<PathBuf>,

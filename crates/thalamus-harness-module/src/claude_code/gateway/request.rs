@@ -30,7 +30,7 @@ pub(super) const MAIN_LOOP_BETA: &str = "claude-code-20250219";
 
 /// The stub tool Claude Code offers to keep deferred tool loading on. It is never meant
 /// to be called, and the plan doesn't offer it, so the model doesn't see it.
-pub(super) const PLACEHOLDER_TOOL: &str = "DeferredToolPlaceholder";
+pub(crate) const PLACEHOLDER_TOOL: &str = "DeferredToolPlaceholder";
 
 /// Why a request is not one the gateway serves.
 pub(super) type NotServed = &'static str;

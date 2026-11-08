@@ -2293,6 +2293,10 @@ impl Runner {
                 host_endings.insert(run.run_id.clone(), ending);
             }
         }
+        // Runs this pass ends because the host stopped them at their start for want of the
+        // plan's tools, whose sends go to the host again as new runs (`redeliver_aborted`).
+        let redelivers = self.host_for(&session)?.redelivers_aborted_start();
+        let mut redeliver = Vec::new();
         for run in runs
             .iter_mut()
             .filter(|r| r.lineage == session.lineage && r.state == "active")
@@ -2472,6 +2476,9 @@ impl Runner {
                 (Some(_), Some(reason)) => {
                     let class =
                         cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
+                    if redelivers && !run.cancel_requested {
+                        redeliver.push((run.run_id.clone(), run.send_id.clone()));
+                    }
                     Some((
                         "error".to_owned(),
                         Some(cortexkit_role_llm_runner::run::RunError::new(
@@ -2560,6 +2567,74 @@ impl Runner {
                 events.push(json!({"event":"delivered","send_id":send.send_id,"as":"unknown"}));
             }
         }
+        // A run its host stopped at the start, before any model request reached the
+        // provider, because its process didn't offer the plan's tools: its send goes to the
+        // host again as a new run, which the host starts on a process that offers them.
+        // The stopped run's rows stay as stored.
+        let mut moved_uploads = Vec::new();
+        for (aborted, send_id) in redeliver {
+            let index = match sends.iter().position(|send| send.send_id == send_id) {
+                Some(index) => index,
+                None => {
+                    let Some(send) = self
+                        .store
+                        .read(session_ref, |tx| tx.send::<SendRecord>(&send_id))?
+                    else {
+                        continue;
+                    };
+                    sends.push(send);
+                    sends.len() - 1
+                }
+            };
+            let send = &mut sends[index];
+            if send.state != SendState::Accepted || send.lineage != session.lineage {
+                continue;
+            }
+            let Some(prompt) = self
+                .receipts
+                .record(&DeliveryId(send.delivery_id.clone()))?
+                .map(|receipt| receipt.request.text)
+            else {
+                continue;
+            };
+            let earlier = super::send::redeliver_aborted(send, session_ref, prompt);
+            moved_uploads.push((earlier, send.delivery_id.clone()));
+            runs.push(RunRecord {
+                held_calls: Vec::new(),
+                tag_rendered: session.render_tags,
+                directives: send.directives.clone().unwrap_or_default(),
+                run_id: send.run_id.clone(),
+                lineage: session.lineage.clone(),
+                send_id: send.send_id.clone(),
+                state: "pending".into(),
+                reason: None,
+                error: None,
+                end_detail: None,
+                context_ceiling: None,
+                calls: vec![],
+                call_cursors: BTreeMap::new(),
+                calls_lineage_changed: false,
+                start_message: None,
+                steers: vec![],
+                cancel_requested: false,
+                started_at: None,
+                ended_at: None,
+                structured_output: None,
+                // Provisional, as for a send's run: landing fixes them from the plan in
+                // effect as the run starts.
+                rich_ui: super::rich_ui::of_frozen(&session.frozen),
+                route_decision_id: send.route_decision_id.clone(),
+                model: send.model.clone(),
+                cache: super::cache_policy::of_frozen(&session.frozen),
+            });
+            changed_runs.insert(send.run_id.clone());
+            if !changed_sends.contains(&index) {
+                changed_sends.push(index);
+            }
+            tracing::info!(target: "runner", session = session_ref, run = %aborted, send = %send.send_id,
+                next = %send.run_id, "a run stopped at its start is delivered again as a new run");
+            events.push(json!({"event": "send_requeued", "send_id": send.send_id, "run_id": aborted}));
+        }
         ends_before_starts(&mut events);
         #[cfg(feature = "runner-crash-hooks")]
         let terminal_written = events.iter().any(|e| e["event"] == "run_ended");
@@ -2579,6 +2654,9 @@ impl Runner {
                 tx.put_session(&session, now)?;
                 for index in &changed_sends {
                     tx.put_send(&sends[*index].send_id, &sends[*index])?;
+                }
+                for (from, to) in &moved_uploads {
+                    tx.copy_send_uploads(from, to)?;
                 }
                 for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
                     tx.put_run_state(&run.run_id, run)?;

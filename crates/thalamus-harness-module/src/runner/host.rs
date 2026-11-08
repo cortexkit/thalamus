@@ -175,11 +175,24 @@ pub trait Host: Send + Sync {
     /// Whether a plan change that is due is put in effect between runs, at the idle
     /// boundary or before the send that starts the next run, rather than offered at that
     /// run's start (`run_start_surface`). Only for a host that `reinstalls_in_place`: the
-    /// runner commits the change there without restarting the host, and the host takes
-    /// the new tools itself before the next prompt reaches its process. Its first model
-    /// request of a run may still apply a change whose point that request reaches, when
-    /// the change leaves the tools alone.
+    /// runner does not restart such a host. A change that leaves the tools alone is
+    /// committed there; one that changes them is handed to the host first
+    /// ([`Host::install_tools`]), and goes in effect once the next run's first model
+    /// request shows the host's process took the new tools (`confirm_surface`).
     fn applies_between_runs(&self) -> bool {
+        false
+    }
+    /// Put a due plan change's tools on the session's running process, between runs, for
+    /// a host that `applies_between_runs`. `offer` is the surface the change offers
+    /// (`run_start_surface`, with `install` and `required`). Answers why the tools
+    /// couldn't be put on it; the host then keeps the plan in effect's tools.
+    async fn install_tools(&self, _key: &str, _offer: &Value) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether a run this host stopped at its start, because its process didn't offer the
+    /// tools of the plan being applied (`relaunch_abort`), has its send delivered again as
+    /// a new run once it ends: the host then started its process again on the right tools.
+    fn redelivers_aborted_start(&self) -> bool {
         false
     }
     /// Whether an interrupting send's prompt must reach this host after the interrupt,

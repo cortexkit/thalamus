@@ -52,6 +52,11 @@ pub trait CallKeys: Send + Sync {
     /// Whether Claude Code's session file holds the result of the call `key` names; an
     /// error when the file can't be read.
     async fn result_stored(&self, key: &str) -> Result<bool, ()>;
+    /// The tools the session's host has its process list in place of the plan in
+    /// effect's, while it puts a plan change's tools on that process; `None` otherwise.
+    fn listing(&self) -> Option<Vec<Value>> {
+        None
+    }
 }
 
 /// The module's tool lane for the Claude Code sessions one server serves.
@@ -111,6 +116,20 @@ impl ModuleLane {
         plan: &str,
         keys: Arc<dyn CallKeys>,
     ) -> Arc<dyn PlanTools> {
+        self.register_plan(session, plan);
+        Arc::new(SessionLane {
+            lane: self.clone(),
+            reference: reference.to_owned(),
+            session: session.to_owned(),
+            host,
+            keys,
+        })
+    }
+
+    /// Claude Code's `session` now lists the tools `plan` identifies: a lane frozen on
+    /// other tools is forgotten, so its next call runs on the plan's tools as the record
+    /// then holds them.
+    pub fn register_plan(&self, session: &str, plan: &str) {
         let previous = self
             .plans
             .lock()
@@ -119,13 +138,6 @@ impl ModuleLane {
         if previous.as_deref() != Some(plan) {
             self.plan_changed(session);
         }
-        Arc::new(SessionLane {
-            lane: self.clone(),
-            reference: reference.to_owned(),
-            session: session.to_owned(),
-            host,
-            keys,
-        })
     }
 
     /// The session's plan changed and the change is in effect: its next call runs on the
@@ -222,6 +234,10 @@ struct SessionLane {
 #[async_trait::async_trait]
 impl PlanTools for SessionLane {
     async fn list(&self) -> Result<Vec<Value>, &'static str> {
+        // The tools the host has the process list while it puts a change on it.
+        if let Some(listing) = self.keys.listing() {
+            return Ok(listing);
+        }
         // The plan's tools in effect: a change applies only once it is in effect, which
         // the host confirms between runs.
         let surface = self

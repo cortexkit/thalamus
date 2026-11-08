@@ -238,6 +238,39 @@ pub(super) fn requeue_ordered_steer(send: &mut SendRecord, session_ref: &str) {
     send.delivery_id = format!("{stem}:r{}:start", order.requeued);
 }
 
+/// Make `send`, whose run its host stopped at the start before any model request reached
+/// the provider (`Host::redelivers_aborted_start`), the start of a new run: it gets a new
+/// run id and a fresh delivery id, so the host takes it as a prompt of its own, and its
+/// delivery status starts over, following the new delivery's landing. Answers the delivery
+/// id it had, whose uploads go with it. `prompt` is its text, which the earlier delivery's
+/// receipt holds.
+pub(super) fn redeliver_aborted(send: &mut SendRecord, session_ref: &str, prompt: String) -> String {
+    let earlier = send.delivery_id.clone();
+    let stem = earlier
+        .strip_suffix(":join")
+        .or_else(|| earlier.strip_suffix(":start"))
+        .unwrap_or(&earlier);
+    let (stem, attempt) = stem
+        .rsplit_once(":r")
+        .and_then(|(stem, count)| Some((stem, count.parse::<u32>().ok()? + 1)))
+        .unwrap_or((stem, 1));
+    send.delivery_id = format!("{stem}:r{attempt}:start");
+    send.run_id = format!(
+        "run_{}",
+        short(&format!(
+            "{session_ref}:{}:{}:r{attempt}",
+            send.lineage, send.send_id
+        ))
+    );
+    send.delivered = None;
+    send.prompt = Some(prompt);
+    // It starts the new run, whatever joined the old one.
+    if send.delivery == "steer" {
+        send.delivery = "queue".into();
+    }
+    earlier
+}
+
 /// A stable UUID for a launch, so a retried launch replays the manager's open record.
 fn launch_id(session_ref: &str, lineage_no: u64, launch: u64) -> uuid::Uuid {
     let digest = Sha256::digest(format!("{session_ref}:{lineage_no}:{launch}"));
@@ -1640,14 +1673,17 @@ impl Runner {
         // on the old definitions, so this send's run ends `error` with
         // `host_relaunch_failed`, and the change stays pending for the next boundary.
         // A host that installs changes itself retries a failed one at the run's own start,
-        // so the send is delivered and that handshake decides.
+        // so the send is delivered and that handshake decides; one that installs them
+        // between runs (`Host::applies_between_runs`) tried just now, before this send.
         //
         // A send to a session whose host could not be relaunched at all also ends its run
         // `error` with `host_relaunch_failed`: the wake above tried the relaunch again,
         // and the session stays for a later send to retry.
         let relaunch_failed = if let Some(reason) = &session.relaunch_failure {
             Some(reason.clone())
-        } else if self.host_for(&session)?.reinstalls_in_place() {
+        } else if self.host_for(&session)?.reinstalls_in_place()
+            && !self.host_for(&session)?.applies_between_runs()
+        {
             None
         } else {
             super::session_change::required_relaunch_failure(&session, self.now())

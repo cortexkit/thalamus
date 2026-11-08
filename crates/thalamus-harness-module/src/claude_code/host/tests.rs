@@ -120,6 +120,7 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         tool_uses: Mutex::default(),
         live: Mutex::default(),
         launched: Mutex::default(),
+        installing: Mutex::default(),
     });
     host.sessions
         .lock()
@@ -758,6 +759,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         tool_uses: Mutex::default(),
         live: Mutex::default(),
         launched: Mutex::default(),
+        installing: Mutex::default(),
     });
     host.sessions
         .lock()

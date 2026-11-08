@@ -36,6 +36,7 @@ pub use render::{
     ResultSend, PLAN_TEXT_MISSING,
 };
 pub use stream::{LiveFrame, ResponseOutcome, Usage};
+pub(crate) use request::PLACEHOLDER_TOOL;
 
 use crate::routing::{Admission, RateLimited};
 use async_trait::async_trait;
@@ -159,7 +160,15 @@ pub enum RenderPlan {
     /// The text Claude Code sends for the session's plan can't be told; the reason says
     /// why. The request is held like one without its plan-text block.
     Held(String),
+    /// The run's first request doesn't offer the tools the session's process must offer
+    /// (`why` says how): it is held like one without its plan-text block, and its run
+    /// ends with [`TOOLS_MISMATCH`]'s handling, which the module already recorded.
+    HeldForTools(String),
 }
+
+/// The reason code a request held for its tools is reported with
+/// ([`GatewaySessions::held`]).
+pub const TOOLS_MISMATCH: &str = "tools_mismatch";
 
 /// What the gateway asks the module about the sessions it serves.
 #[async_trait]
@@ -210,9 +219,9 @@ pub trait GatewaySessions: Send + Sync {
     }
 
     /// A main-thread request of the session was held, never forwarded, because it can't
-    /// be rendered from the session's plan; `reason` is a code ([`PLAN_TEXT_MISSING`]).
-    /// The module stops the session's running turn, which ends with that reason. The
-    /// request is answered only after [`HELD_FOR`], once Claude Code has dropped it.
+    /// be rendered from the session's plan; `reason` is a code ([`PLAN_TEXT_MISSING`],
+    /// [`TOOLS_MISMATCH`]). The module stops the session's running turn. The request is
+    /// answered only after [`HELD_FOR`], once Claude Code has dropped it.
     async fn held(&self, _session_ref: &str, _reason: &str) {}
 
     /// The request left out the plan notes placed after these messages (by entry id):
@@ -420,7 +429,7 @@ async fn serve(
                 HELD.lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .push((hosted.session_ref.clone(), request.body.clone()));
-                return Err(hold(state, hosted, &why).await);
+                return Err(hold(state, hosted, render::PLAN_TEXT_MISSING, &why).await);
             }
             Err(render::Unrendered::Malformed(why)) => return Err(Refusal::invalid(&why)),
         },
@@ -430,7 +439,14 @@ async fn serve(
             HELD.lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .push((hosted.session_ref.clone(), request.body.clone()));
-            return Err(hold(state, hosted, &why).await);
+            return Err(hold(state, hosted, render::PLAN_TEXT_MISSING, &why).await);
+        }
+        RenderPlan::HeldForTools(why) => {
+            #[cfg(test)]
+            HELD.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((hosted.session_ref.clone(), request.body.clone()));
+            return Err(hold(state, hosted, TOOLS_MISMATCH, &why).await);
         }
     };
     outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
@@ -536,16 +552,14 @@ async fn serve(
     Ok(answer)
 }
 
-/// Hold a request that can't be rendered from the session's plan (`why` says how): it is
-/// never forwarded, the module stops the session's running turn, and the request is
-/// answered with a refusal Claude Code doesn't retry only after [`HELD_FOR`].
-async fn hold(state: &State, hosted: &HostedSession, why: &str) -> Refusal {
+/// Hold a request that can't be rendered from the session's plan (`why` says how, and
+/// `reason` is its code): it is never forwarded, the module stops the session's running
+/// turn, and the request is answered with a refusal Claude Code doesn't retry only after
+/// [`HELD_FOR`].
+async fn hold(state: &State, hosted: &HostedSession, reason: &str, why: &str) -> Refusal {
     tracing::warn!(target: "claude_code", session = %hosted.session_ref, reason = %why,
         "a request was held, never forwarded: it can't be rendered from the session's plan; its turn is stopped");
-    state
-        .sessions
-        .held(&hosted.session_ref, render::PLAN_TEXT_MISSING)
-        .await;
+    state.sessions.held(&hosted.session_ref, reason).await;
     tokio::time::sleep(HELD_FOR).await;
     Refusal::not_served(&format!("the request was held: {why}"))
 }
