@@ -50,6 +50,58 @@ fn structured_result(texts: &[String]) -> Value {
     })
 }
 
+/// The top-level parts of an OpenCode 2 message as the runner keys them, in message
+/// order, one for every native unit the runner contract counts for the row (its
+/// OpenCode 2 parts section): an assistant row's `content` items by position; a user
+/// row's skills that carry text as `skill:<i>`, then its own text as `text` unless it is
+/// empty, then its attached files as `file:<i>`; one `text` part for a synthetic,
+/// system, skill, location-switched or foreground shell row; none for a model switch, a
+/// background shell or a row OpenCode never sends. A descriptors read may serve a long
+/// text as a `text_ref`, which is still the part. The value of a location-switched or
+/// shell row's part is the text the contract has the model see, since the row holds it
+/// in no single member.
+fn opencode2_parts(message: &Value) -> Vec<(String, Value)> {
+    let text = |value: Value| vec![("text".to_owned(), value)];
+    match message["type"].as_str() {
+        Some("assistant") => message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, part)| (index.to_string(), part.clone()))
+            .collect(),
+        Some("user") => {
+            let skills = message["skills"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, skill)| skill.get("text").is_some_and(|text| !text.is_null()))
+                .map(|(index, skill)| (format!("skill:{index}"), skill.clone()));
+            let own = message
+                .get("text")
+                .filter(|text| !text.is_null() && text.as_str() != Some(""))
+                .map(|text| ("text".to_owned(), text.clone()));
+            let files = message["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(index, file)| (format!("file:{index}"), file.clone()));
+            skills.chain(own).chain(files).collect()
+        }
+        Some("synthetic" | "system" | "skill") => text(message["text"].clone()),
+        Some("shell") if message["metadata"]["background"] == true => Vec::new(),
+        Some("location-switched" | "shell") => text(
+            cortexkit_role_llm_runner::serializer_profile::opencode_v2_projected_content(message)
+                .ok()
+                .and_then(|units| units.as_array()?.first().cloned())
+                .unwrap_or(Value::Null),
+        ),
+        _ => Vec::new(),
+    }
+}
+
 /// The supervised modules that authenticate management routes: the session owner, a
 /// stranger the runner must refuse, and two sender modules. The kit's cases name the
 /// senders in the plans they send, and its sender, reader and succession cases need
@@ -1399,33 +1451,10 @@ impl LlmRunnerSubject for Subject {
     fn multipart_tool_result(&self, texts: &[String]) -> Option<Value> {
         Some(structured_result(texts))
     }
-    /// The runner keys an OpenCode 2 message's parts as its digest rows name them: an
-    /// assistant row's `content` items by position, a user row's own text as `text` and its
-    /// attached files as `file:<i>`.
+    /// The runner keys an OpenCode 2 message's parts as its digest rows name them
+    /// ([`opencode2_parts`]).
     fn read_parts(&self, message: &Value) -> Vec<(String, Value)> {
-        if message["type"] == "assistant" {
-            return message["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .enumerate()
-                .map(|(index, part)| (index.to_string(), part.clone()))
-                .collect();
-        }
-        let text = message["text"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .map(|text| ("text".to_owned(), json!(text)));
-        text.into_iter()
-            .chain(
-                message["files"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .enumerate()
-                    .map(|(index, file)| (format!("file:{index}"), file.clone())),
-            )
-            .collect()
+        opencode2_parts(message)
     }
     /// The part's model-visible number. A number a model request showed is read from the
     /// requests as the scripted model received them and attributed to the part OpenCode 2
@@ -1935,6 +1964,72 @@ fn media_fixtures_are_mcp_results_the_provider_answers_verbatim() {
     let multi = structured_result(&texts);
     assert_eq!(multi[MCP_RESULT]["structuredContent"], json!(["a", "b"]));
     assert_eq!(multi[MCP_RESULT]["content"], json!([]));
+}
+
+/// The adapter names one part for every unit the contract counts in each OpenCode 2 row
+/// kind, keyed as the runner keys it, whether a long text is served inline or as a
+/// `text_ref`.
+#[test]
+fn opencode2_parts_are_the_units_the_contract_counts_for_every_row_kind() {
+    let text_ref = json!({"type": "text_ref", "sha256": "0".repeat(64), "byte_size": 300_000,
+        "head": "x"});
+    let file = json!({"mime": "text/plain", "name": "a.txt", "uri": "file:///a.txt"});
+    let rows = [
+        (
+            json!({"type": "user", "text": "Read this.", "files": [file],
+                "skills": [{"name": "review", "text": "Review it."}, {"name": "bare"}]}),
+            vec!["skill:0", "text", "file:0"],
+        ),
+        (
+            json!({"type": "user", "text": text_ref, "skills": [{"name": "r", "text": text_ref}]}),
+            vec!["skill:0", "text"],
+        ),
+        (json!({"type": "user", "text": "", "files": [file]}), vec!["file:0"]),
+        (json!({"type": "synthetic", "text": "A notice."}), vec!["text"]),
+        (json!({"type": "synthetic", "text": text_ref}), vec!["text"]),
+        (
+            json!({"type": "system", "text": "<context key=\"k\">\nRules.\n</context>",
+                "metadata": {"notice": "instructions"}}),
+            vec!["text"],
+        ),
+        (json!({"type": "skill", "skill": "s", "name": "s", "text": ""}), vec!["text"]),
+        (
+            json!({"type": "location-switched", "location": {"directory": "/work"}}),
+            vec!["text"],
+        ),
+        (
+            json!({"type": "shell", "command": "echo hi", "output": {"output": "hi\n"}}),
+            vec!["text"],
+        ),
+        (
+            json!({"type": "shell", "command": "echo hi", "metadata": {"background": true}}),
+            vec![],
+        ),
+        (json!({"type": "model-switched", "model": {"id": "m"}}), vec![]),
+        (
+            json!({"type": "assistant", "content": [{"type": "reasoning", "text": "hm"},
+                {"type": "text", "text": ""}]}),
+            vec!["0", "1"],
+        ),
+    ];
+    for (row, keys) in rows {
+        let parts = opencode2_parts(&row);
+        let named: Vec<&str> = parts.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(named, keys, "{row}");
+        assert_eq!(
+            cortexkit_role_llm_runner::serializer_profile::top_level_part_count(
+                "opencode-v2",
+                &row
+            ),
+            Ok(parts.len()),
+            "{row}"
+        );
+    }
+    let shell = json!({"type": "shell", "command": "echo hi", "output": {"output": "hi\n"}});
+    assert_eq!(
+        opencode2_parts(&shell)[0].1["text"],
+        "The following shell command was executed by the user:\n\nCommand:\necho hi\n\nOutput:\nhi\n"
+    );
 }
 
 #[test]
