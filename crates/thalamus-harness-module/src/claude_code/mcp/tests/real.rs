@@ -643,7 +643,14 @@ async fn real_claude_code_marks_a_refused_calls_result_row() {
     let rows = session_rows(&run, &session);
     let mut names = HashMap::new();
     let mut results = HashMap::new();
-    for row in &rows {
+    // The conversation rows alone: a request journal line (`api-request-blob`) holds a
+    // message as it was sent, with none of a row's members. 2.1.318 writes such lines for
+    // the results' message, after its row, once the mod registers the hooks that set each
+    // run's model and effort.
+    for row in rows
+        .iter()
+        .filter(|row| matches!(row["type"].as_str(), Some("user" | "assistant")))
+    {
         for block in row["message"]["content"].as_array().into_iter().flatten() {
             match block["type"].as_str() {
                 Some("tool_use") => {

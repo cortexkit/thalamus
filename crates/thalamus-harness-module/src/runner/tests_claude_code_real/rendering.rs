@@ -172,41 +172,31 @@ fn control_messages(request: &Value) -> (Vec<(usize, Value)>, Value) {
 
 /// First test of the rendering, recording where 2.1.318 places its per-turn
 /// `role: system` control message (`{"role":"system","content":[],"output_config":{..}}`)
-/// on a session's first run, on its tool-result steps, and on later runs, when the
-/// `turn.step` hook sets an effort on a later run's first step and on its tool-result
-/// step. A plan note joins that message where it stands right after a run's starting
-/// user message, so the note's position is checked against what this records.
+/// on a session's first run, on its tool-result steps, and on later runs, when a later
+/// run selects another effort (`head_selection`), which the mod's `turn.step` hook sets
+/// on each of that run's steps. A plan note joins that message where it stands right after
+/// a run's starting user message, so the note's position is checked against what this
+/// records.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_records_where_its_control_message_stands() {
-    // The hook sets effort `high` on the second run's first step and `low` on its
-    // tool-result step; the third run is left alone.
-    let hook = r#"
-    let turns = 0;
-    on("turn.start", async ($, e, next) => {
-      if (e.agentId === undefined) turns += 1;
-      return next(e);
-    });
-    let steps = 0;
-    let turnOf = 0;
-    on("turn.step", async function* ($, e, next) {
-      if (e.agentId !== undefined) return yield* next(e);
-      if (turnOf !== turns) { turnOf = turns; steps = 0; }
-      const step = steps;
-      steps += 1;
-      if (turns === 2 && step === 0) return yield* next({ ...e, effort: "high" });
-      if (turns === 2 && step === 1) return yield* next({ ...e, effort: "low" });
-      return yield* next(e);
-    });
-    "#;
-    let rig = Rig::start_with_hook("real-claude-code-control-message", Some(hook)).await;
+    // The second run is at effort `high`; the third names none.
+    let rig = Rig::start("real-claude-code-control-message").await;
     let binding = rig.binding("cc-control");
-    for (index, prompt) in ["first run", "second run", "third run"].iter().enumerate() {
+    let high = json!({"provider": "anthropic", "model": "claude-haiku-5-5", "variant": "high"});
+    for (index, (prompt, model)) in [
+        ("first run", model()),
+        ("second run", high),
+        ("third run", model()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let status = rig
             .turn(
                 &binding,
                 json!({"prompt": format!("[[script:cc-echo]] {prompt}"), "send_id": format!("control-{index}"),
-                    "model": model(), "plan": plan()}),
+                    "model": model, "plan": plan()}),
             )
             .await;
         assert_eq!(status["state"], "completed", "{prompt}: {status}");
@@ -302,26 +292,16 @@ pub(super) fn carrying(rig: &Rig, text: &str) -> Vec<Value> {
 }
 
 /// First test of the rendering, for plan notes: a plan note on a run whose first
-/// request carries Claude Code's control message (the run's `turn.step` hook set another
-/// effort, so 2.1.318 puts one right after the run's prompt) joins that message: the
-/// request holds one system message after the prompt, with the control message's
-/// `output_config` and the note's text, it passes the gateway's provider rules and
-/// reaches the model, and the run's tool-result step keeps that message as it was.
+/// request carries Claude Code's control message (the run selects another effort, which
+/// the mod's `turn.step` hook sets, so 2.1.318 puts one right after the run's prompt)
+/// joins that message: the request holds one system message after the prompt, with the
+/// control message's `output_config` and the note's text, it passes the gateway's provider
+/// rules and reaches the model, and the run's tool-result step keeps that message as it
+/// was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_joins_a_plan_note_to_its_control_message() {
-    let hook = r#"
-    let turns = 0;
-    on("turn.start", async ($, e, next) => {
-      if (e.agentId === undefined) turns += 1;
-      return next(e);
-    });
-    on("turn.step", async function* ($, e, next) {
-      if (e.agentId === undefined && turns === 2) return yield* next({ ...e, effort: "high" });
-      return yield* next(e);
-    });
-    "#;
-    let rig = Rig::start_with_hook("real-claude-code-note-joins-control", Some(hook)).await;
+    let rig = Rig::start("real-claude-code-note-joins-control").await;
     let _gateway = rig.through_gateway().await;
     let binding = rig.binding("cc-note-control");
     let status = rig
@@ -349,7 +329,8 @@ async fn real_claude_code_joins_a_plan_note_to_its_control_message() {
     let status = rig
         .turn(
             &binding,
-            json!({"prompt": "[[script:cc-echo]] second run", "send_id": "second"}),
+            json!({"prompt": "[[script:cc-echo]] second run", "send_id": "second",
+                "model": {"provider": "anthropic", "model": "claude-haiku-5-5", "variant": "high"}}),
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");

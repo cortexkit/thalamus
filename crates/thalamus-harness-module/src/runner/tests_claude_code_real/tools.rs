@@ -420,20 +420,9 @@ async fn real_claude_code_checks_a_runs_first_request_against_the_tools_change()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_goes_ahead_on_a_route_change_with_a_tools_change_pending() {
-    // The second run alone goes to another model, so its first request reaches the
+    // The second run alone selects another model, so its first request reaches the
     // reconcile point by its route.
-    let hook = r#"
-    let turns = 0;
-    on("turn.start", async ($, e, next) => {
-      if (e.agentId === undefined) turns += 1;
-      return next(e);
-    });
-    on("turn.step", async function* ($, e, next) {
-      return yield* next(e.agentId === undefined && turns === 2
-        ? { ...e, model: "claude-opus-4-5" } : e);
-    });
-    "#;
-    let rig = rig("real-claude-code-tool-route-change", Some(hook)).await;
+    let rig = rig("real-claude-code-tool-route-change", None).await;
     let _gateway = rig.through_gateway().await;
     let binding = rig.binding("cc-tool-route-change");
     let status = rig
@@ -450,7 +439,8 @@ async fn real_claude_code_goes_ahead_on_a_route_change_with_a_tools_change_pendi
     let status = rig
         .turn(
             &binding,
-            json!({"prompt": "[[script:cc-echo]] second run", "send_id": "second"}),
+            json!({"prompt": "[[script:cc-echo]] second run", "send_id": "second",
+                "model": {"provider": "anthropic", "model": "claude-opus-4-5"}}),
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");

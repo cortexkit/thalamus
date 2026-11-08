@@ -425,6 +425,7 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::SESSION_CHANGE,
         groups::PLAN_NOTES,
         groups::NOTICES,
+        groups::HEAD_SELECTION,
     ] {
         assert!(decoded.declares(group), "{group}");
     }
@@ -806,6 +807,16 @@ impl host::Host for ReportingHost {
     }
     fn redelivers_aborted_start(&self) -> bool {
         self.redelivers.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// The harness this host stands for takes a run's model (`head_selection`), so the
+    /// model a send names is one it can select, as Claude Code's host answers for a full
+    /// model id.
+    async fn model_route(
+        &self,
+        _model: &crate::management::OpenModel,
+        _directory: &str,
+    ) -> Result<Option<String>, host::ModelsUnknown> {
+        Ok(Some("anthropic.messages".into()))
     }
     fn turn_endings_local(&self) -> bool {
         self.local.load(std::sync::atomic::Ordering::SeqCst)

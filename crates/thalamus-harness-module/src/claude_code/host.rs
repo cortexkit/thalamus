@@ -37,8 +37,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use thalamus_harness::{
     contract::{
-        DeliverError, DeliveryId, HarnessIdentity, HostHandle, HostId, InterruptError, MessageId,
-        NativeSessionId, SessionHandle, SessionId,
+        DeliverError, DeliveryClass, DeliveryId, HarnessIdentity, HostHandle, HostId,
+        InterruptError, MessageId, NativeSessionId, SessionHandle, SessionId,
     },
     ledger::{DeliveryRequest, HostDeliveryMetadata, Receipt, ReceiptState},
     read_surface::{ReadError, Usage},
@@ -380,6 +380,88 @@ struct Session {
     /// next run's first model request shows whether the process took them
     /// ([`ClaudeCodeHost::install_tools`]).
     installing: Mutex<Option<Installing>>,
+    /// The model and effort of the session's newest run, once a prompt went out since the
+    /// host took the session ([`ClaudeCodeHost::select`]).
+    selection: Mutex<Option<RunSelection>>,
+}
+
+/// Claude Code 2.1.318's named effort levels: its `turn.step` hook refuses any other, a
+/// number included.
+const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// The wire API every model of a Claude Code session is driven with.
+const ROUTE: &str = "anthropic.messages";
+
+/// Whether `id` names an Anthropic model by its full id (`claude-opus-4-5`), not by one
+/// of Claude Code's aliases (`sonnet`, `opus[1m]`, `best`): Claude Code resolves an alias
+/// to an id of its own choosing, which the gateway couldn't check a request against.
+fn full_model_id(id: &str) -> bool {
+    id.strip_prefix("claude-").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
+    })
+}
+
+/// The model and effort a session's newest run runs under, and the prompts that may start
+/// its turns: the prompt that started the run and the steers that joined it, by the uuid
+/// each went to stdin under. The host writes it to the session's run selection file
+/// before each of those prompts goes out ([`process::write_run_selection`]). The mod's
+/// `turn.step` hook sets that model, and that effort when the run names one, on every
+/// model request of a turn one of those prompts started, and leaves any other turn's
+/// requests alone. The gateway holds a main-thread request that doesn't carry them
+/// ([`selection_mismatch`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunSelection {
+    prompts: Vec<String>,
+    /// The full model id: the one the run asked for, else the one the session's process
+    /// was launched with (`--model`).
+    model: String,
+    /// The effort level the run named, one of [`EFFORTS`]. `None` leaves each request at
+    /// the effort Claude Code renders, which is then not checked.
+    effort: Option<String>,
+}
+
+impl RunSelection {
+    /// The run selection file's content, as the mod reads it.
+    fn file(&self) -> Value {
+        let mut file = json!({"prompts": self.prompts, "model": self.model});
+        if let Some(effort) = &self.effort {
+            file["effort"] = json!(effort);
+        }
+        file
+    }
+}
+
+/// Why a main-thread request to `model`, as Claude Code `sent` it, doesn't carry what its
+/// run selected: the reason code it is held with, and what differs. The model is compared
+/// as the full id, and the effort (`output_config.effort`) only when the run names one.
+fn selection_mismatch(
+    selection: &RunSelection,
+    model: &str,
+    sent: &Value,
+) -> Option<(&'static str, String)> {
+    if model != selection.model {
+        return Some((
+            super::gateway::MODEL_MISMATCH,
+            format!(
+                "the request goes to the model {model}, and its run to {}",
+                selection.model
+            ),
+        ));
+    }
+    let effort = selection.effort.as_deref()?;
+    let sent = sent["output_config"]["effort"].as_str();
+    (sent != Some(effort)).then(|| {
+        (
+            super::gateway::EFFORT_MISMATCH,
+            format!(
+                "the request's effort is {}, and its run's {effort}",
+                sent.unwrap_or("absent")
+            ),
+        )
+    })
 }
 
 /// A plan change's tools, put on a session's process between runs.
@@ -1872,6 +1954,53 @@ impl ClaudeCodeHost {
         }
     }
 
+    /// Record the model and effort of the turn the prompt `uuid`, delivered as `request`,
+    /// may start, and write them to the session's run selection file before the prompt
+    /// goes to stdin ([`RunSelection`]). A prompt that starts a run takes that run's model
+    /// (the one the runner asked for, else the launch's) and the effort it named. A steer
+    /// joins its run's selection: Claude Code folds it into the running turn, or, when
+    /// that turn has already ended, starts a turn of the run with it. A file that can't be
+    /// written leaves the hook without the run's values, so its requests go out on Claude
+    /// Code's own, and the gateway holds any that differ from the selection recorded here.
+    fn select(session: &Session, request: &DeliveryRequest, uuid: &str) {
+        let selection = {
+            let mut current = session.selection.lock().unwrap_or_else(|p| p.into_inner());
+            if request.class == DeliveryClass::Steer {
+                if let Some(selection) = current.as_mut() {
+                    selection.prompts.push(uuid.to_owned());
+                }
+            } else {
+                *current = Some(RunSelection {
+                    prompts: vec![uuid.to_owned()],
+                    model: request
+                        .model
+                        .as_ref()
+                        .map_or_else(|| session.model.clone(), |model| model.model.clone()),
+                    effort: request
+                        .model
+                        .as_ref()
+                        .and_then(|model| model.variant.clone()),
+                });
+            }
+            current.clone()
+        };
+        let Some(selection) = selection else {
+            return;
+        };
+        #[cfg(test)]
+        if UNWRITTEN_SELECTIONS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&session.reference)
+        {
+            return;
+        }
+        if let Err(error) = process::write_run_selection(&session.folder, &selection.file()) {
+            tracing::warn!(target: "claude_code", session = %session.reference, %error,
+                "the run's model and effort couldn't be written for the mod; requests that don't carry them are held");
+        }
+    }
+
     /// Write `line` to `session`'s running process. A write that doesn't finish within
     /// [`WRITE_GRACE`], waiting for an earlier write included, belongs to a process that
     /// stopped reading its input: that process is stopped, since a half-written line
@@ -2146,6 +2275,13 @@ pub(crate) static FAILED_RELAUNCHES: Mutex<std::collections::BTreeSet<String>> =
 /// it had. A process started afterwards is answered the change's.
 #[cfg(test)]
 pub(crate) static STALE_LISTS: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// For tests: sessions, by reference, whose run selection file the host leaves as it is
+/// when a prompt goes out, as if writing it failed, so the mod's hook can't read the run's
+/// selection. The host still records the selection the gateway checks requests against.
+#[cfg(test)]
+pub(crate) static UNWRITTEN_SELECTIONS: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 
 #[cfg(test)]
@@ -2483,6 +2619,19 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         let Some(session) = self.by_reference(session_ref) else {
             return unavailable("the session is no longer hosted");
         };
+        // A request must go to the model, and at the effort, its run selected: the mod's
+        // hook sets them, and falls back to Claude Code's own when it can't read them.
+        let selection = session
+            .selection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some((reason, why)) = selection
+            .as_ref()
+            .and_then(|selection| selection_mismatch(selection, request.model, request.sent))
+        {
+            return RenderPlan::HeldForSelection { reason, why };
+        }
         let Some(runner) = self.runner() else {
             return unavailable("the runner isn't attached");
         };
@@ -2939,6 +3088,23 @@ impl Host for ClaudeCodeHost {
         provider == PROVIDER
     }
 
+    /// A run's model (`head_selection`) reaches Claude Code through the mod's `turn.step`
+    /// hook, which hands Claude Code the id the run names, so an Anthropic model is
+    /// selectable by its full id alone ([`full_model_id`]), never by an alias.
+    async fn model_route(
+        &self,
+        model: &crate::management::OpenModel,
+        _directory: &str,
+    ) -> Result<Option<String>, crate::runner::host::ModelsUnknown> {
+        Ok((model.provider == PROVIDER && full_model_id(&model.id)).then(|| ROUTE.to_owned()))
+    }
+
+    /// A selection's variant is the run's effort level, which must be one Claude Code
+    /// names ([`EFFORTS`]).
+    fn selects_variant(&self, _model: &crate::management::OpenModel, variant: &str) -> bool {
+        EFFORTS.contains(&variant)
+    }
+
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
         if let Some(found) = self.matching(key, session) {
             found.mark(|_| {});
@@ -3070,6 +3236,7 @@ impl Host for ClaudeCodeHost {
             live: Mutex::default(),
             launched: Mutex::default(),
             installing: Mutex::default(),
+            selection: Mutex::default(),
         });
         let replaced = self
             .sessions
@@ -3162,6 +3329,7 @@ impl Host for ClaudeCodeHost {
                 let _ = pause.go.acquire().await;
             }
         }
+        Self::select(&session, &request, &uuid);
         if let Err(error) = self
             .write(&session, &stream::prompt_line(&uuid, &request.text))
             .await

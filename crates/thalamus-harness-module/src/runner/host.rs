@@ -383,6 +383,12 @@ pub trait Host: Send + Sync {
     ) -> Result<Option<String>, ModelsUnknown> {
         Ok(None)
     }
+    /// Whether this host can run `model` in `variant`, for a model [`Host::model_route`]
+    /// can select: asked before a selection naming a variant is accepted, which is refused
+    /// otherwise. Every variant by default.
+    fn selects_variant(&self, _model: &OpenModel, _variant: &str) -> bool {
+        true
+    }
     /// The model the host has in use for the session now, when it keeps one on the
     /// session and can say; `None` otherwise. Read without changing anything.
     async fn current_model(

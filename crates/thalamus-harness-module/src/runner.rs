@@ -650,6 +650,14 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // result, and renders it into every request from that record
     // (`claude_code::gateway::render`); Claude Code's session file never holds it.
     groups::NOTICES,
+    // A send may name its run's model by its full id, with an effort level Claude Code
+    // names as its variant, and a plan's `model` selects the model of later runs. Before a
+    // run's prompt goes to stdin, the module writes the run's model and effort where the
+    // mod's `turn.step` hook reads them, and the hook sets them on each of the run's model
+    // requests, with no relaunch. The gateway holds a request that doesn't carry them, and
+    // its run ends `error` (`claude_code::host`). Only the standard tier is taken: no
+    // `service_tier`.
+    groups::HEAD_SELECTION,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,

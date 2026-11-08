@@ -422,26 +422,15 @@ fn system_texts(request: &Value) -> Vec<String> {
 
 /// A turn note that went out as a system message on a model that takes one
 /// (`claude-haiku-5-5`) rides its result instead once the session's requests go to a
-/// model that doesn't (`claude-opus-4-5`, which the `turn.step` hook switches the next
-/// run to): every request of that run carries the note appended to the result, with the
-/// shared helper's bytes, and no system message holding it, and each reached the stand-in
-/// past the gateway's provider rules. The note's record is unchanged: readers are served
-/// it as before.
+/// model that doesn't (`claude-opus-4-5`, which a plan change selects: the mod's
+/// `turn.step` hook sets it from the next run's start, with no relaunch): every request of
+/// that run carries the note appended to the result, with the shared helper's bytes, and
+/// no system message holding it, and each reached the stand-in past the gateway's
+/// provider rules. The note's record is unchanged: readers are served it as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_after_a_switch_to_a_model_without_a_note_form_notes_ride_their_results() {
-    let hook = r#"
-    let turns = 0;
-    on("turn.start", async ($, e, next) => {
-      if (e.agentId === undefined) turns += 1;
-      return next(e);
-    });
-    on("turn.step", async function* ($, e, next) {
-      return yield* next(e.agentId === undefined && turns >= 2
-        ? { ...e, model: "claude-opus-4-5" } : e);
-    });
-    "#;
-    let rig = Rig::start_with_hook("real-claude-code-note-switch", Some(hook)).await;
+    let rig = Rig::start("real-claude-code-note-switch").await;
     let _gateway = rig.through_gateway().await;
     let gate = hold_echo(&rig);
     let binding = rig.binding("cc-note-switch");
@@ -450,7 +439,7 @@ async fn real_claude_code_after_a_switch_to_a_model_without_a_note_form_notes_ri
         .start_run(
             &binding,
             json!({"prompt": "[[script:cc-echo]] call echo before the switch", "send_id": "turn-1",
-                "model": model(), "plan": named}),
+                "model": model(), "plan": named.clone()}),
         )
         .await;
     echo_started(&rig, 1).await;
@@ -470,6 +459,18 @@ async fn real_claude_code_after_a_switch_to_a_model_without_a_note_form_notes_ri
     );
     let served = notices(&rig, &binding).await;
 
+    // The plan selects the model with no note form; nothing else about it changes.
+    let mut switched = named;
+    switched["model"] = json!({"provider": "anthropic", "model": "claude-opus-4-5"});
+    let starts = rig.host.process_starts(&binding.session_ref().unwrap());
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": switched, "policy": "notes_until_rebuild", "generation": 1}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
     let status = rig
         .turn(
             &binding,
@@ -477,11 +478,19 @@ async fn real_claude_code_after_a_switch_to_a_model_without_a_note_form_notes_ri
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(
+        rig.host.process_starts(&binding.session_ref().unwrap()),
+        starts,
+        "the model changed with no relaunch"
+    );
     let after: Vec<Value> = sending_the_result(&rig)
         .into_iter()
         .filter(|request| request["model"] == "claude-opus-4-5")
         .collect();
-    assert!(!after.is_empty(), "the hook did not switch the model");
+    assert!(
+        !after.is_empty(),
+        "the plan's model did not reach the requests"
+    );
     for request in &after {
         let (at, result) = result_of(request, &call);
         assert_eq!(

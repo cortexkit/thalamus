@@ -121,6 +121,7 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         live: Mutex::default(),
         launched: Mutex::default(),
         installing: Mutex::default(),
+        selection: Mutex::default(),
     });
     host.sessions
         .lock()
@@ -760,6 +761,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         live: Mutex::default(),
         launched: Mutex::default(),
         installing: Mutex::default(),
+        selection: Mutex::default(),
     });
     host.sessions
         .lock()
@@ -1087,4 +1089,200 @@ async fn an_unheld_tool_use_id_is_looked_for_until_the_journal_wait_ends() {
     let started = Instant::now();
     assert_eq!(keys.key("toolu_never").await, Err(Unkeyed::NotFound));
     assert!(started.elapsed() >= JOURNAL_WAIT, "{:?}", started.elapsed());
+}
+
+/// A delivery of `id` in `class`, starting a run on `model` when it names one.
+fn delivered(
+    id: &str,
+    class: DeliveryClass,
+    model: Option<(&str, Option<&str>)>,
+) -> DeliveryRequest {
+    DeliveryRequest {
+        delivery_id: DeliveryId(id.into()),
+        session: SessionId("s".into()),
+        class,
+        origin: thalamus_harness::contract::DeliveryOrigin::Person,
+        text: "a prompt".into(),
+        template: None,
+        caller: thalamus_harness::ledger::DeliveryCaller::Core,
+        hold_limit: None,
+        model: model.map(|(model, variant)| thalamus_harness::ledger::RunModel {
+            provider: "anthropic".into(),
+            model: model.into(),
+            variant: variant.map(str::to_owned),
+        }),
+    }
+}
+
+/// The session's run selection file, as the mod reads it.
+fn selection_file(session: &Session) -> Value {
+    serde_json::from_str(
+        &std::fs::read_to_string(process::run_selection_file(&session.folder)).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Each prompt that starts a run writes the run's model (its own, else the launch's) and
+/// the effort it named, for the prompt's uuid alone; a steer joins its run's prompts, with
+/// the run's model and effort.
+#[test]
+fn a_runs_model_and_effort_are_written_for_its_prompts() {
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    std::fs::create_dir_all(&session.folder).unwrap();
+    // A steer with no run selected writes nothing.
+    ClaudeCodeHost::select(&session, &delivered("s0", DeliveryClass::Steer, None), "u0");
+    assert!(!process::run_selection_file(&session.folder).exists());
+    ClaudeCodeHost::select(
+        &session,
+        &delivered(
+            "s1",
+            DeliveryClass::Queue,
+            Some(("claude-opus-4-5", Some("high"))),
+        ),
+        "u1",
+    );
+    assert_eq!(
+        selection_file(&session),
+        json!({"prompts": ["u1"], "model": "claude-opus-4-5", "effort": "high"})
+    );
+    ClaudeCodeHost::select(&session, &delivered("s2", DeliveryClass::Steer, None), "u2");
+    assert_eq!(
+        selection_file(&session),
+        json!({"prompts": ["u1", "u2"], "model": "claude-opus-4-5", "effort": "high"})
+    );
+    // A run naming no model runs on the launch's, at the effort Claude Code renders.
+    ClaudeCodeHost::select(&session, &delivered("s3", DeliveryClass::Queue, None), "u3");
+    assert_eq!(
+        selection_file(&session),
+        json!({"prompts": ["u3"], "model": "claude-haiku-5-5"})
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(process::run_selection_file(&session.folder))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(
+        session.selection.lock().unwrap().clone(),
+        Some(RunSelection {
+            prompts: vec!["u3".into()],
+            model: "claude-haiku-5-5".into(),
+            effort: None,
+        })
+    );
+}
+
+/// A request goes out only on its run's full model id, and at its effort when the run
+/// names one; a run naming none takes whatever effort Claude Code renders.
+#[test]
+fn a_request_must_carry_its_runs_model_and_named_effort() {
+    let selection = |effort: Option<&str>| RunSelection {
+        prompts: vec!["u1".into()],
+        model: "claude-opus-4-5".into(),
+        effort: effort.map(str::to_owned),
+    };
+    let sent =
+        |effort: Value| json!({"model": "claude-opus-4-5", "output_config": {"effort": effort}});
+    assert_eq!(
+        selection_mismatch(
+            &selection(Some("high")),
+            "claude-opus-4-5",
+            &sent(json!("high"))
+        ),
+        None
+    );
+    assert_eq!(
+        selection_mismatch(&selection(None), "claude-opus-4-5", &sent(json!("medium"))),
+        None
+    );
+    assert_eq!(
+        selection_mismatch(&selection(None), "claude-opus-4-5", &json!({})),
+        None
+    );
+    for (model, sent, reason) in [
+        (
+            "claude-haiku-5-5",
+            sent(json!("high")),
+            super::super::gateway::MODEL_MISMATCH,
+        ),
+        (
+            "opus",
+            sent(json!("high")),
+            super::super::gateway::MODEL_MISMATCH,
+        ),
+        (
+            "claude-opus-4-5",
+            sent(json!("medium")),
+            super::super::gateway::EFFORT_MISMATCH,
+        ),
+        (
+            "claude-opus-4-5",
+            json!({"output_config": null}),
+            super::super::gateway::EFFORT_MISMATCH,
+        ),
+    ] {
+        let (code, why) = selection_mismatch(&selection(Some("high")), model, &sent).unwrap();
+        assert_eq!(code, reason, "{model} {sent}");
+        assert!(!why.is_empty());
+    }
+}
+
+/// A model is selectable by its full Anthropic id alone, never by one of Claude Code's
+/// aliases, and an effort only at a level Claude Code names.
+#[tokio::test]
+async fn a_selection_names_a_full_model_id_and_a_named_effort() {
+    let (_dir, host) = host();
+    let anthropic = |id: &str| crate::management::OpenModel {
+        provider: "anthropic".into(),
+        id: id.into(),
+    };
+    for id in [
+        "claude-haiku-5-5",
+        "claude-opus-4-5",
+        "claude-opus-4-5-20251101",
+        "claude-3.7-sonnet",
+    ] {
+        assert_eq!(
+            host.model_route(&anthropic(id), "/work").await.unwrap(),
+            Some("anthropic.messages".into()),
+            "{id}"
+        );
+    }
+    for id in [
+        "sonnet",
+        "opus",
+        "best",
+        "opusplan",
+        "sonnet[1m]",
+        "claude-",
+        "Claude-Opus-4-5",
+        "",
+    ] {
+        assert_eq!(
+            host.model_route(&anthropic(id), "/work").await.unwrap(),
+            None,
+            "{id}"
+        );
+    }
+    let openai = crate::management::OpenModel {
+        provider: "openai".into(),
+        id: "claude-opus-4-5".into(),
+    };
+    assert_eq!(host.model_route(&openai, "/work").await.unwrap(), None);
+    for effort in EFFORTS {
+        assert!(
+            host.selects_variant(&anthropic("claude-opus-4-5"), effort),
+            "{effort}"
+        );
+    }
+    for effort in ["4000", "", "HIGH", "turbo", "default"] {
+        assert!(
+            !host.selects_variant(&anthropic("claude-opus-4-5"), effort),
+            "{effort}"
+        );
+    }
 }

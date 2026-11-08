@@ -1140,6 +1140,9 @@ impl Runner {
                 {
                     return Err(super::head_selection::send_model_refusal());
                 }
+                if let Some(variant) = variant.as_deref() {
+                    super::head_selection::check_variant(&**selected_host, named, variant)?;
+                }
             } else if let Some(planned) = &plan_model {
                 model = Some(OpenModel {
                     provider: planned.provider.clone(),

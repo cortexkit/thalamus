@@ -24,6 +24,7 @@ mod groups;
 mod live;
 mod notices;
 mod rendering;
+mod selection;
 mod tools;
 
 struct Kill(std::process::Child);
@@ -1347,22 +1348,13 @@ async fn real_claude_code_reports_each_steps_model_and_usage() {
 }
 
 /// A model switch can remove earlier thinking blocks. Identity must come from a row
-/// or a tool-use id, never from the earlier assistant's position in the request.
+/// or a tool-use id, never from the earlier assistant's position in the request. The
+/// second run selects another model for itself (`head_selection`), which the mod's
+/// `turn.step` hook sets on its requests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_model_switch_records_rewritten_rows_and_blobs() {
-    let hook = r#"
-    let turns = 0;
-    on("turn.start", async ($, e, next) => {
-      if (e.agentId === undefined) turns += 1;
-      return next(e);
-    });
-    on("turn.step", async function* ($, e, next) {
-      return yield* next(e.agentId === undefined && turns >= 2
-        ? { ...e, model: "claude-opus-4-5" } : e);
-    });
-    "#;
-    let rig = Rig::start_with_hook("real-claude-code-model-rewrite", Some(hook)).await;
+    let rig = Rig::start("real-claude-code-model-rewrite").await;
     let binding = rig.binding("cc-model-rewrite");
     let first = rig.turn(&binding, json!({"prompt":"[[script:one-tool]] first thinking answer", "send_id":"first", "model":model(), "plan":plan()})).await;
     assert_eq!(first["state"], "completed", "{first}");
@@ -1384,7 +1376,8 @@ async fn real_claude_code_model_switch_records_rewritten_rows_and_blobs() {
     let second = rig
         .turn(
             &binding,
-            json!({"prompt":"[[script:cc-echo]] after model switch", "send_id":"second"}),
+            json!({"prompt":"[[script:cc-echo]] after model switch", "send_id":"second",
+                "model": {"provider": "anthropic", "model": "claude-opus-4-5"}}),
         )
         .await;
     assert_eq!(second["state"], "completed", "{second}");
@@ -1392,7 +1385,7 @@ async fn real_claude_code_model_switch_records_rewritten_rows_and_blobs() {
         rig.requests()
             .iter()
             .any(|request| request["model"] == "claude-opus-4-5"),
-        "the hook did not change the model"
+        "the run's model did not reach the requests"
     );
     let after: Vec<Value> = std::fs::read_to_string(&file)
         .unwrap()
@@ -1494,17 +1487,13 @@ async fn read_when_answered(rig: &Rig, binding: &super::Binding, text: &str) -> 
     }
 }
 
+/// A model switch drops a text-only answer's thinking: the answer keeps its provider id,
+/// once. The second run selects another model for itself (`head_selection`), which the
+/// mod's `turn.step` hook sets on its requests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_text_only_thinking_rewrite_keeps_provider_identity_once() {
-    let hook = r#"
-    let turns = 0;
-    on("turn.start", async ($, e, next) => { if (e.agentId === undefined) turns += 1; return next(e); });
-    on("turn.step", async function* ($, e, next) {
-      return yield* next(e.agentId === undefined && turns >= 2 ? { ...e, model: "claude-opus-4-5" } : e);
-    });
-    "#;
-    let rig = Rig::start_with_hook("real-claude-code-text-rewrite", Some(hook)).await;
+    let rig = Rig::start("real-claude-code-text-rewrite").await;
     let routed = rig.route_through_gateway().await;
     let mut second = text_reply("answer after switch");
     second.body = String::from_utf8(second.body)
@@ -1529,7 +1518,11 @@ async fn real_claude_code_text_only_thinking_rewrite_keeps_provider_identity_onc
     assert!(old["message"].to_string().contains("thinking"));
     let version = rig.call(&binding, "session.head", json!({})).await["history_version"].clone();
     let second = rig
-        .turn(&binding, json!({"prompt":"switch now","send_id":"second"}))
+        .turn(
+            &binding,
+            json!({"prompt":"switch now","send_id":"second",
+                "model": {"provider": "anthropic", "model": "claude-opus-4-5"}}),
+        )
         .await;
     assert_eq!(second["state"], "completed", "{second}");
     let after = read_when_answered(&rig, &binding, "answer after switch").await;
