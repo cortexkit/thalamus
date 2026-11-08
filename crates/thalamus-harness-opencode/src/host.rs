@@ -80,6 +80,14 @@ pub struct HostConfig {
     /// person's auth plugins, so the bridge's hooks see what they add. They supply
     /// credentials, never tools: a host's tools still come only from its plan.
     pub plugins: Vec<PathBuf>,
+    /// The plugin folder that only installs the vault accessor
+    /// (`globalThis[Symbol.for("cortexkit.vault")]`) from the relay settings in `env`. It
+    /// is set while the host's auth plugins reach the vault through the module's vault
+    /// relay. It loads before `plugins` in every login and in the server, so an auth plugin
+    /// that reaches the vault while it loads finds the accessor there. Logins don't load the
+    /// bridge, which installs the accessor too. The folder registers no hooks, so loading it
+    /// first doesn't change the order the other plugins' hooks run in.
+    pub vault_accessor: Option<PathBuf>,
     /// Variables set in the host's environment after the private roots, for those
     /// plugins, such as an auth plugin's connection and enrollment files.
     pub env: std::collections::BTreeMap<String, String>,
@@ -459,6 +467,11 @@ async fn start_managed_mode(
     let probed = probe_version(&config, deadline).await?;
     validate_bridge(&bridge)?;
     let plugin = fs::canonicalize(&bridge.plugin)?;
+    let accessor = config
+        .vault_accessor
+        .as_ref()
+        .map(fs::canonicalize)
+        .transpose()?;
     let spawned = tokio::task::spawn_blocking(move || {
         prepare_spawn_mode(
             config,
@@ -474,7 +487,11 @@ async fn start_managed_mode(
         .map_err(|_| HostError::StartupTimeout)?
         .map_err(|e| HostError::Worker(e.to_string()))??;
     let mut handle = admit(handle, deadline).await?;
-    if let Err(error) = handle.endpoint.bridge_active(&plugin, deadline).await {
+    if let Err(error) = handle
+        .endpoint
+        .bridge_active(&plugin, accessor.as_deref(), deadline)
+        .await
+    {
         let log_path = handle
             .log_path()
             .expect("a spawned host has a private log path");
@@ -699,12 +716,14 @@ impl ServerEndpoint {
 
     /// Polls `GET /api/plugin` until the one plugin loaded from `bridge_dir` is the bridge
     /// and `active`, refusing at once on any other state and at `deadline` if it never
-    /// appears. OpenCode 2 answers `/api/info` about a second before the configured plugin is
-    /// listed, and a turn sent in that window runs without the bridge, so a single check that
-    /// finds the plugin absent must never count as ready.
+    /// appears. The vault accessor plugin, in its own folder `accessor` inside the bridge's,
+    /// is not counted. OpenCode 2 answers `/api/info` about a second before the configured
+    /// plugin is listed, and a turn sent in that window runs without the bridge, so a single
+    /// check that finds the plugin absent must never count as ready.
     async fn bridge_active(
         &self,
         bridge_dir: &Path,
+        accessor: Option<&Path>,
         deadline: tokio::time::Instant,
     ) -> Result<(), HostError> {
         #[derive(Deserialize)]
@@ -750,7 +769,10 @@ impl ServerEndpoint {
                         .as_ref()
                         .and_then(|source| source.path.as_ref())
                         .and_then(|path| fs::canonicalize(path).ok())
-                        .is_some_and(|path| path.starts_with(bridge_dir))
+                        .is_some_and(|path| {
+                            path.starts_with(bridge_dir)
+                                && !accessor.is_some_and(|accessor| path.starts_with(accessor))
+                        })
                 })
                 .collect();
             match ours.as_slice() {
@@ -842,8 +864,9 @@ const LOGINS_DONE: &str = "logins-done.json";
 
 /// Run the `config.logins` that haven't succeeded in this host's folder yet, with
 /// OpenCode's `auth login` under the host's private roots. The command loads only the
-/// host's own plugins, so the login method comes from the auth plugin and nothing else;
-/// each login must exit 0 within [`LOGIN_DEADLINE`], and is recorded once it has.
+/// host's own plugins ([`host_plugin_entries`]: the vault accessor, when the host has one,
+/// then the auth plugins), so the login method comes from the auth plugin and nothing
+/// else; each login must exit 0 within [`LOGIN_DEADLINE`], and is recorded once it has.
 ///
 /// Answers the logins that failed. One provider's login failing (its vault account
 /// gone, its enrollment not approved yet) leaves only that provider unusable, so it
@@ -874,11 +897,7 @@ fn login(
         return Ok(Vec::new());
     }
     let mut failed = Vec::new();
-    let plugins = config
-        .plugins
-        .iter()
-        .map(|plugin| Ok(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?)))
-        .collect::<Result<Vec<_>, HostError>>()?;
+    let plugins = host_plugin_entries(config)?;
     let login_config = state_dir.join("login-opencode.json");
     // Files these logins write are new each time: one an interrupted start left behind
     // is removed first, since they are created only if absent.
@@ -968,6 +987,17 @@ fn login(
     }
     fs::remove_file(&login_config)?;
     Ok(failed)
+}
+
+/// The `plugin` entries for the host's own plugins, in the order OpenCode loads them: the
+/// vault accessor first, when the host has one, then `config.plugins`.
+fn host_plugin_entries(config: &HostConfig) -> Result<Vec<serde_json::Value>, HostError> {
+    config
+        .vault_accessor
+        .iter()
+        .chain(&config.plugins)
+        .map(|plugin| Ok(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?)))
+        .collect()
 }
 
 /// The end of what a login printed, as one line for the log: its last 600 bytes of
@@ -1084,6 +1114,24 @@ fn launch_settings(bridge: Option<&BridgeLaunch>) -> Result<serde_json::Value, H
             .map(|id| format!("-{id}"))
             .collect();
         settings["plugins"] = serde_json::json!(removals);
+    }
+    Ok(settings)
+}
+
+/// The server's configuration file, without its instructions: [`launch_settings`], with the
+/// host's own plugins ([`host_plugin_entries`]) loaded before the bridge.
+fn server_settings(
+    config: &HostConfig,
+    bridge: Option<&BridgeLaunch>,
+) -> Result<serde_json::Value, HostError> {
+    let mut settings = launch_settings(bridge)?;
+    if let Some(list) = settings["plugin"].as_array_mut() {
+        // OpenCode runs each hook in plugin order. The bridge freezes the system text
+        // a model step sends, so it must run after every plugin that adds to it (an
+        // auth plugin's system prompt, say), or the step it composed is not the one sent.
+        // The vault accessor goes first: it registers no hook, so the hooks' order
+        // stays the same.
+        list.splice(0..0, host_plugin_entries(config)?);
     }
     Ok(settings)
 }
@@ -1219,18 +1267,7 @@ fn prepare_spawn_mode(
         private_dir(&state_dir.join("tmp"))?;
         let config_path = state_dir.join("opencode.json");
         let mut file = private_file(&config_path)?;
-        let mut settings = launch_settings(bridge.as_ref())?;
-        if let Some(list) = settings["plugin"].as_array_mut() {
-            // OpenCode runs each hook in plugin order. The bridge freezes the system text
-            // a model step sends, so it must run after every plugin that adds to it (an
-            // auth plugin's system prompt, say), or the step it composed is not the one sent.
-            let host_plugins = config
-                .plugins
-                .iter()
-                .map(|plugin| Ok(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?)))
-                .collect::<Result<Vec<_>, HostError>>()?;
-            list.splice(0..0, host_plugins);
-        }
+        let mut settings = server_settings(&config, bridge.as_ref())?;
         if !config.auth.is_empty() {
             let path = state_dir.join("data/opencode/auth.json");
             if !path.exists() {

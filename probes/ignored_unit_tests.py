@@ -260,6 +260,15 @@ LOCAL_HOST_BINARY = {
     # behind it: a stand-in auth plugin reads its share through the accessor the bridge
     # plugin installs, gets the vault's receipt field for field and not_found outside it.
     "thalamus-harness-module vault_relay::real_tests::real_opencode2_auth_plugin_reads_its_share_through_the_vault_relay",
+    # With the relay on, the vault accessor plugin loads first: in the logins the module runs
+    # before the server starts (a stand-in login method lists its share through it and is
+    # recorded done), and in the server, where a stand-in auth plugin finds the accessor while
+    # it loads and the Thalamus plugin installs no second one.
+    "thalamus-harness-module vault_relay::real_tests::real_opencode2_a_login_reaches_the_vault_through_the_accessor_plugin",
+    "thalamus-harness-module vault_relay::real_tests::real_opencode2_auth_plugins_find_the_vault_accessor_while_they_load",
+    # The same turns on a relayed server with and without the vault accessor plugin send the
+    # stand-in model the same requests: path, headers and body.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_the_vault_accessor_plugin_changes_no_model_request",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_marks_are_served_and_refused_before_any_write",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",

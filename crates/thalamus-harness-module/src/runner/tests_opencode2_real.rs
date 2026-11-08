@@ -32,8 +32,18 @@ pub(super) struct Rig {
     // The scripted compaction provider, attached again after a restart as a module start
     // would find the real one.
     mc: Option<Arc<super::test_providers::Mc>>,
+    vault: Option<RigVault>,
     _model: Kill,
     _watcher: tokio::task::JoinHandle<()>,
+}
+
+/// The module's vault relay a rig's server reaches the vault through, with a stand-in vault
+/// behind it.
+struct RigVault {
+    relay: crate::vault_relay::Relay,
+    /// Whether the server loads the vault accessor plugin, as the module's servers do while
+    /// the relay is on. Without it the server lists its plugins as before there was one.
+    accessor: bool,
 }
 
 /// The stand-in model: an OpenAI-compatible server on loopback that answers each turn
@@ -146,7 +156,7 @@ impl Rig {
         mc: Option<Arc<super::test_providers::Mc>>,
         hosts: crate::opencode2::Hosts,
     ) -> Self {
-        Self::start_full(label, mc, hosts, false).await
+        Self::start_full(label, mc, hosts, false, None).await
     }
 
     /// A rig whose server also offers the stand-in as an Anthropic Messages provider,
@@ -156,14 +166,24 @@ impl Rig {
     /// model id served over the same Anthropic Messages stand-in, which can call any tool
     /// by name: OpenCode 2.2.3 decides from a model's id alone whether it is a GPT model.
     async fn start_claude(label: &str) -> Self {
-        Self::start_full(label, None, Default::default(), true).await
+        Self::start_full(label, None, Default::default(), true, None).await
     }
 
+    /// A rig whose server reaches the vault through the module's vault relay, with a
+    /// stand-in vault behind it, and loads the vault accessor plugin only when `accessor`
+    /// says.
+    async fn start_relayed(label: &str, accessor: bool) -> Self {
+        Self::start_full(label, None, Default::default(), false, Some(accessor)).await
+    }
+
+    /// `vault`: whether the server reaches the vault through the relay, and if so whether
+    /// it loads the vault accessor plugin.
     async fn start_full(
         label: &str,
         mc: Option<Arc<super::test_providers::Mc>>,
         hosts: crate::opencode2::Hosts,
         claude: bool,
+        vault: Option<bool>,
     ) -> Self {
         // The module's warnings, such as a failed read of the session, print with the
         // test output; `THALAMUS_TEST_LOG_LEVEL` (for example `info`) prints more.
@@ -228,6 +248,14 @@ impl Rig {
             .unwrap()
             .insert("prefrontal-core".into(), "Frozen OpenCode 2 system".into());
         let pushes = Arc::new(Pushes::default());
+        let vault = vault.map(|accessor| RigVault {
+            relay: crate::vault_relay::Relay::start(
+                &root,
+                crate::vault_relay::stand_in::StandIn::new(),
+            )
+            .expect("the vault relay started"),
+            accessor,
+        });
         let (runner, running, watcher) = Self::open(
             &store,
             &ledger,
@@ -236,6 +264,7 @@ impl Rig {
             &provider,
             &pushes,
             mc.as_ref(),
+            vault.as_ref(),
         )
         .await;
         Self {
@@ -249,6 +278,7 @@ impl Rig {
             ledger,
             config,
             mc,
+            vault,
             _model: model,
             _watcher: watcher,
         }
@@ -256,6 +286,7 @@ impl Rig {
 
     /// A runner, its OpenCode 2 host and the shared server over `store`, as a module
     /// start brings them up.
+    #[allow(clippy::too_many_arguments)]
     async fn open(
         store: &Arc<cortexkit_store::SqliteStore>,
         ledger: &crate::management::SharedLedger,
@@ -264,6 +295,7 @@ impl Rig {
         provider: &Arc<FakeProvider>,
         pushes: &Arc<Pushes>,
         mc: Option<&Arc<super::test_providers::Mc>>,
+        vault: Option<&RigVault>,
     ) -> (
         Arc<Runner>,
         crate::opencode2::Running,
@@ -274,6 +306,12 @@ impl Rig {
             config.clone(),
             root,
         ));
+        if let Some(vault) = vault {
+            host.set_vault_relay(crate::vault_relay::HostVault::Relay(vault.relay.launch()));
+            if !vault.accessor {
+                host.leave_out_vault_accessor();
+            }
+        }
         let runner = Runner::with_hosts(
             store.clone(),
             crate::high_water::test_handle(store),
@@ -315,6 +353,7 @@ impl Rig {
             &self.provider,
             &self.pushes,
             self.mc.as_ref(),
+            self.vault.as_ref(),
         )
         .await;
         runner.background_recovery().await;
@@ -420,6 +459,32 @@ impl Rig {
                     .map(|message| message.get().to_owned())
                     .collect()
             })
+            .collect()
+    }
+
+    /// Every request the stand-in model received, as it arrived: its path, its headers, and
+    /// its body as JSON text with every object's keys in the order the request carried them.
+    fn raw_captures(&self) -> Vec<(String, std::collections::BTreeMap<String, String>, String)> {
+        #[derive(serde::Deserialize)]
+        struct Captured {
+            captures: Vec<Capture>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Capture {
+            path: String,
+            headers: std::collections::BTreeMap<String, String>,
+            body: Box<serde_json::value::RawValue>,
+        }
+        let body = std::process::Command::new("curl")
+            .args(["-s", &format!("http://127.0.0.1:{}/", self.port)])
+            .output()
+            .unwrap()
+            .stdout;
+        serde_json::from_slice::<Captured>(&body)
+            .unwrap()
+            .captures
+            .into_iter()
+            .map(|capture| (capture.path, capture.headers, capture.body.get().to_owned()))
             .collect()
     }
 }
@@ -2805,6 +2870,7 @@ async fn real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text()
         Some(mc),
         Default::default(),
         true,
+        None,
     )
     .await;
     for (session, model) in [
@@ -8812,6 +8878,7 @@ async fn real_opencode2_a_stopped_module_starts_no_server_for_a_late_operation()
         &rig.provider,
         &rig.pushes,
         rig.mc.as_ref(),
+        rig.vault.as_ref(),
     )
     .await;
     assert!(!late, "the stopped module handed out a server");
@@ -11743,4 +11810,82 @@ async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
         .expect_err("a number the call's request never showed was answered");
     assert_eq!(refused.code, "unknown_tag", "{refused:?}");
     rig.running.shutdown().await;
+}
+
+/// A server reaching the vault through the module's relay loads the vault accessor plugin
+/// first, before the auth plugins and the Thalamus plugin. That plugin registers no hook,
+/// so it can't change a model request: the same turns, on a server with it and on one
+/// listing its plugins as before, send the stand-in model the same requests, path, headers
+/// and body (as JSON with its keys in order) alike. Only the headers no plugin sets and no
+/// two servers share are left out: the stand-in's own address (`host`), the trace ids
+/// OpenCode makes afresh for every request (`b3`, `traceparent`), and the project id
+/// (`x-opencode-project`), which OpenCode derives from the server's own session folder, a
+/// new folder for each server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_the_vault_accessor_plugin_changes_no_model_request() {
+    let mut sent = Vec::new();
+    for accessor in [false, true] {
+        let rig = Rig::start_relayed(if accessor { "vb-on" } else { "vb-off" }, accessor).await;
+        rig.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+        );
+        // OpenCode lists the plugins it loaded: the accessor plugin is there, active, only
+        // on the server that should load it.
+        let listed: Vec<Value> = server_api(&rig, "GET", "/api/plugin", None)["data"]
+            .as_array()
+            .cloned()
+            .expect("OpenCode lists its plugins")
+            .into_iter()
+            .filter(|plugin| plugin["id"] == "thalamus-vault-accessor")
+            .collect();
+        if accessor {
+            assert_eq!(listed.len(), 1, "{listed:?}");
+            assert_eq!(listed[0]["state"]["status"], "active", "{listed:?}");
+        } else {
+            assert!(listed.is_empty(), "{listed:?}");
+        }
+        let binding = rig.binding("ses_vaultbytes");
+        for (send_id, prompt) in [
+            ("bytes-1", "Say hello."),
+            ("bytes-2", "TOOL_TURN, then answer."),
+        ] {
+            let status = rig
+                .turn(
+                    &binding,
+                    json!({"prompt": prompt, "send_id": send_id, "model": model(),
+                        "plan": plan(&["aft", "prefrontal-core"])}),
+                )
+                .await;
+            assert_eq!(status["state"], "completed", "{status}");
+        }
+        sent.push(
+            rig.raw_captures()
+                .into_iter()
+                .map(|(path, mut headers, body)| {
+                    for own in ["host", "b3", "traceparent", "x-opencode-project"] {
+                        assert!(
+                            headers.remove(own).is_some(),
+                            "no {own} header: {headers:?}"
+                        );
+                    }
+                    (path, headers, body)
+                })
+                .collect::<Vec<_>>(),
+        );
+        rig.running.shutdown().await;
+    }
+    assert!(
+        sent[0].len() >= 3,
+        "the turns made fewer model requests than they should: {:?}",
+        sent[0]
+    );
+    assert_eq!(sent[0].len(), sent[1].len());
+    for (at, (before, with)) in sent[0].iter().zip(&sent[1]).enumerate() {
+        assert_eq!(
+            before, with,
+            "request {at} differs with the vault accessor plugin loaded"
+        );
+    }
 }
