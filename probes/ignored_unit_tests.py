@@ -393,6 +393,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_completes_a_run_that_answers_within_its_step_limit",
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_caps_each_request_at_the_sessions_output_cap",
     "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_offers_a_no_tools_session_no_tool",
+    # Stopping everything a Claude Code session runs: a long mutating call stopped by its
+    # key and the turn's end told once and last; a held call's result that comes after the
+    # run's end settles its record, publishes nothing, and is what reads list.
+    "thalamus-harness-module runner::tests_claude_code_real::stop_all::real_claude_code_stop_all_stops_a_long_mutating_call_and_ends_the_turn_once",
+    "thalamus-harness-module runner::tests_claude_code_real::stop_all::real_claude_code_a_result_after_stop_alls_run_end_settles_the_record_and_publishes_nothing",
     # Sends delivered with a tool result: a ride and a turn note after their result, a
     # note on a model with no note form taking its list's next mode (and a system-text
     # change applied at the run's start there), and notes riding their results after a

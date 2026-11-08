@@ -12,6 +12,7 @@ mod kit;
 mod limits;
 mod live;
 mod notices;
+mod stop_all;
 mod tool_calls;
 mod tools;
 
@@ -391,7 +392,8 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
 /// typed live events, and the sender of a module's send on its stored user message. It
 /// declares the owner's plan changes (`session_change`) with plan notes, and their ops,
 /// and the run limits the module holds itself (`max_steps`, `max_output_tokens`,
-/// `no_tools`) with `system_text_default`.
+/// `no_tools`) with `system_text_default`, and stopping everything a session runs
+/// (`stop_all`) with its op.
 #[test]
 fn the_claude_code_describe_declares_what_a_head_needs() {
     use cortexkit_role_llm_runner::capabilities as groups;
@@ -433,6 +435,7 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::MAX_OUTPUT_TOKENS,
         groups::NO_TOOLS,
         groups::SYSTEM_TEXT_DEFAULT,
+        groups::STOP_ALL,
     ] {
         assert!(decoded.declares(group), "{group}");
     }
@@ -456,6 +459,7 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         ops::SESSION_REFRESH,
         ops::SESSION_REFRESH_POLICY,
         ops::SESSION_FLUSH_PREFIX,
+        ops::SESSION_STOP_ALL,
     ] {
         assert!(OPS_CLAUDE_CODE.contains(&op), "{op}");
     }
@@ -760,6 +764,15 @@ struct ReportingHost {
     /// While set, a run the host stopped at its start for want of the plan's tools has its
     /// send delivered again (`Host::redelivers_aborted_start`), as Claude Code's host does.
     redelivers: std::sync::atomic::AtomicBool,
+    /// How many times the runner asked the host to stop the running turn.
+    interrupts: std::sync::atomic::AtomicUsize,
+    /// While set, the host says the turn ended interrupted as soon as it is asked to stop
+    /// it, as Claude Code's `result` follows its interrupt.
+    ends_on_interrupt: std::sync::atomic::AtomicBool,
+    /// While set, the host installs a plan's tools itself, as Claude Code's host does
+    /// (`Host::reinstalls_in_place`), so a session started on a plan has its tools from
+    /// admission's fetch.
+    in_place: std::sync::atomic::AtomicBool,
 }
 
 impl ReportingHost {
@@ -778,6 +791,9 @@ impl ReportingHost {
             refusal: std::sync::Mutex::new(None),
             unsent: std::sync::Mutex::new(None),
             redelivers: std::sync::atomic::AtomicBool::new(false),
+            interrupts: std::sync::atomic::AtomicUsize::new(0),
+            ends_on_interrupt: std::sync::atomic::AtomicBool::new(false),
+            in_place: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -814,6 +830,9 @@ impl host::Host for ReportingHost {
     }
     fn redelivers_aborted_start(&self) -> bool {
         self.redelivers.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn reinstalls_in_place(&self) -> bool {
+        self.in_place.load(std::sync::atomic::Ordering::SeqCst)
     }
     /// The harness this host stands for takes a run's model (`head_selection`), so the
     /// model a send names is one it can select, as Claude Code's host answers for a full
@@ -919,6 +938,14 @@ impl host::Host for ReportingHost {
         _key: &str,
         _session: &SessionId,
     ) -> Result<(), thalamus_harness::contract::InterruptError> {
+        self.interrupts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .ends_on_interrupt
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            *self.ended.lock().unwrap() = Some(host::TurnEnding::Interrupted);
+        }
         Ok(())
     }
     async fn message(
@@ -2413,6 +2440,94 @@ async fn a_stored_result_tombstones_only_a_record_that_agrees_with_it() {
         "the call's own outcome is kept"
     );
     assert_eq!(state("toolu_lost"), Some((CallState::Unknown, None)));
+}
+
+/// A call stopped while its provider held it keeps its record beside the error result
+/// Claude Code stored when it stopped waiting, though both tell of a call that didn't
+/// succeed: the record holds the provider's answer to the withdrawal, here the call's
+/// late result (it ran after all), and the stored result only what the model was told.
+/// `run.tool_calls` keeps listing the record's answer, and history the stored result.
+#[tokio::test]
+async fn a_withdrawn_calls_record_is_kept_beside_the_result_claude_code_stored() {
+    use store::tool_call_records::{CallState, ToolCallRecord};
+    let user = says("user", "deploy, then stop");
+    let call = json!({"type":"tool_use","id":"toolu_held","name":"echo","input":{}});
+    let answer = json!({"role":"assistant","content":[call]});
+    let stopped = "[Request interrupted by user for tool use]";
+    let result = json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"toolu_held","content":stopped,"is_error":true}]});
+    let text = [
+        json!({"type":"user","message":user}).to_string(),
+        request("held-1", None, 0, &[&user]),
+        facts_row("msg_held", json!([call]), 1, "tool_use", 10, 2),
+        json!({"type":"user","timestamp":"2026-01-01T00:00:02.000Z","message":result}).to_string(),
+        request("held-2", Some("held-1"), 1, &[&answer, &result]),
+    ]
+    .join("\n")
+        + "\n";
+    let rig = Rig::new(&text).await;
+    own_turn(&rig, &user, "held-run");
+    let reference = rig.reference();
+    let key = "msg_held/toolu_held";
+    let record = ToolCallRecord {
+        call_key: key.into(),
+        tool_call_id: "toolu_held".into(),
+        incarnation: "earlier".into(),
+        provider: "aft".into(),
+        tool: "echo".into(),
+        schema_pin: "pin".into(),
+        args_digest: "digest".into(),
+        args: None,
+        execution_mode: None,
+        scope: "{}".into(),
+        deadline_at: 1,
+        state: CallState::Dispatched,
+        outcome: None,
+        provider_key: key.into(),
+        dispatches: 1,
+        withdrawal: None,
+    };
+    assert!(rig.runner.record_tool_call(&reference, &record).unwrap());
+    assert!(rig
+        .runner
+        .tool_call_held(&reference, key, "earlier", 1)
+        .unwrap());
+    let late = json!({"content": [{"type": "text", "text": "deployed after the stop"}]});
+    let ran = json!({"answer": "completed", "result_retained": true, "result": late});
+    assert!(rig
+        .runner
+        .record_withdrawal(&reference, key, "earlier", 1, &ran)
+        .unwrap());
+    let completed = json!({"outcome": "completed", "result": late});
+    assert!(rig
+        .runner
+        .settle_tool_call(&reference, key, "earlier", 1, &completed)
+        .unwrap());
+    rig.catch_up().await;
+    let record = rig
+        .runner
+        .tool_call_record(&reference, key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (record.state, record.outcome, record.withdrawal),
+        (CallState::Done, Some(completed), Some(ran.clone())),
+        "the record was put away"
+    );
+    let page = rig
+        .call("run.tool_calls", json!({"run_id": "held-run"}))
+        .await;
+    let calls = page["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1, "{page}");
+    assert_eq!(calls[0]["call_key"], key, "{page}");
+    assert_eq!(calls[0]["outcome"], "failed", "{page}");
+    assert_eq!(calls[0]["result_bytes"], ran.to_string().len(), "{page}");
+    let history = rig.call("session.history", json!({"limit": 50})).await;
+    assert!(history.to_string().contains(stopped), "{history}");
+    assert!(
+        !history.to_string().contains("deployed after the stop"),
+        "{history}"
+    );
 }
 
 /// A cancel of the session's run, or an interrupting send, reaches the session's open

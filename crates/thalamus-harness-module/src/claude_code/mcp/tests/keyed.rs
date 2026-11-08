@@ -462,6 +462,93 @@ async fn stopping_the_sessions_calls_stops_a_running_call_in_its_lane() {
     assert_eq!(hosted.runs("bash"), 1);
 }
 
+/// A call its provider holds (waiting on a person's approval, say) when the session's turn
+/// is stopped, as `session.stop_all` stops it, is withdrawn from its provider. Claude Code
+/// stops waiting for the call, and the provider answers the withdrawal only afterwards:
+/// the call ran after all, and its result settles the call's record. A repeat of the
+/// call's key is answered from the record, that result, and the call never runs again.
+#[tokio::test]
+async fn a_held_call_stopped_then_settled_late_is_answered_from_its_record() {
+    let hosted = hosted("claude-session-1").await;
+    hosted.bash_answers(json!({"held": {"reason": "awaiting_consent"}}));
+    hosted
+        .provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    let ran = json!({"answer": "completed", "result_retained": true,
+        "result": text("DEPLOYED AFTER THE STOP")});
+    hosted
+        .provider
+        .tool_replies
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "tool.withdraw".into()), ran.clone());
+    let served = serve().await;
+    let keys = Arc::new(Keys::default());
+    let token = served
+        .server
+        .admit(&hosted.session, hosted.tools(&hosted.lane, &keys));
+    let key = "msg_test/toolu_held";
+    let first = tokio::spawn(answer_of(
+        served.listener.url.clone(),
+        token.clone(),
+        1,
+        bash_call("toolu_held", "deploy"),
+    ));
+    eventually("the provider holds the call", || {
+        hosted
+            .record(key)
+            .is_some_and(|record| record.state == CallState::Held)
+    })
+    .await;
+    // The provider answers the withdrawal only once the test lets it.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *hosted.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let withdrawals = || {
+        hosted
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body["name"] == "tool.withdraw")
+            .count()
+    };
+    hosted.lane.stop_calls(&hosted.reference).await;
+    eventually("the call was withdrawn", || withdrawals() == 1).await;
+    // Claude Code stops waiting for the call and writes its own result for it.
+    first.abort();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(hosted.record(key).unwrap().state, CallState::Held);
+    gate.add_permits(1);
+    eventually("the provider's late answer settled the call", || {
+        hosted
+            .record(key)
+            .is_some_and(|record| record.state == CallState::Done)
+    })
+    .await;
+    let record = hosted.record(key).unwrap();
+    assert_eq!(record.withdrawal, Some(ran));
+    assert_eq!(
+        record.outcome,
+        Some(json!({"outcome": "completed", "result": text("DEPLOYED AFTER THE STOP")}))
+    );
+    assert_eq!(
+        answer_of(
+            served.listener.url.clone(),
+            token,
+            2,
+            bash_call("toolu_held", "deploy")
+        )
+        .await,
+        text("DEPLOYED AFTER THE STOP")
+    );
+    assert_eq!(hosted.runs("bash"), 1);
+    assert_eq!(withdrawals(), 1);
+}
+
 /// After a module restart, a cancel that reaches a call its provider holds for an earlier
 /// run of the module doesn't claim the call stopped: nothing here can reach it. Its record
 /// says it may have run, which a repeat of its key is answered, and the result its

@@ -1777,6 +1777,9 @@ impl ClaudeCodeHost {
     /// its stored result tells keeps its outcome: say Claude Code stopped waiting for the
     /// call and stored an error, and the call then succeeded. The record says what the
     /// call did, and the stored result only what the model was told, so the record stays.
+    /// So does the record of a call stopped while its provider held it: it keeps the
+    /// provider's answer to the withdrawal, which may be the call's late result, while
+    /// Claude Code's stored result only says it stopped waiting.
     async fn results_stored(
         &self,
         runner: &Runner,
@@ -1801,7 +1804,8 @@ impl ClaudeCodeHost {
             .into_iter()
             .filter(|(key, stored)| {
                 matches!(runner.tool_call_record(&session.reference, key),
-                    Ok(Some(record)) if recorded_result(&record) == Some(*stored))
+                    Ok(Some(record)) if record.withdrawal.is_none()
+                        && recorded_result(&record) == Some(*stored))
             })
             .map(|(key, _)| key)
             .collect();

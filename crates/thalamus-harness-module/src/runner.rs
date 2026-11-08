@@ -671,6 +671,12 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::MAX_OUTPUT_TOKENS,
     groups::NO_TOOLS,
     groups::SYSTEM_TEXT_DEFAULT,
+    // `session.stop_all` ends the running turn as an immediate Stop does: Claude Code's
+    // interrupt, which also stops each of the run's calls still out in the module's tool
+    // lane by its key (`claude_code::mcp::ModuleLane::stop_calls`). Once the turn's end is
+    // stored, every tool provider of the plan is asked to stop what it runs for this
+    // session (`runner::stop_all`). Other sessions of the module, of any harness, go on.
+    groups::STOP_ALL,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -693,6 +699,7 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::SESSION_REFRESH,
     ops::SESSION_REFRESH_POLICY,
     ops::SESSION_FLUSH_PREFIX,
+    ops::SESSION_STOP_ALL,
 ];
 /// The delivery modes Claude Code sessions take, as OpenCode 2's: a prompt that starts a
 /// turn, a steer into the running one, and a send carried by the next tool result a model

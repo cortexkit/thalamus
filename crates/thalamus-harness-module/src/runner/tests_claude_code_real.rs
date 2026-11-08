@@ -26,6 +26,7 @@ mod live;
 mod notices;
 mod rendering;
 mod selection;
+mod stop_all;
 mod tools;
 
 struct Kill(std::process::Child);
