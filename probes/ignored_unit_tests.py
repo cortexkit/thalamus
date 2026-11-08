@@ -63,12 +63,18 @@ LOCAL_HOST_BINARY = {
     # and sent prompts through the pre_user hook.
     "thalamus-harness-module pi_head::open::tests::a_plan_named_sender_delivers_ordered_and_template_sends",
     "thalamus-harness-module pi_head::open::tests::a_plan_named_sender_stops_a_running_pi_turn",
+    # The same on a Pi head: each module-sent message names its send's own key.
+    "thalamus-harness-module pi_head::open::tests::real_pi_module_messages_name_their_send_ids",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_plan_change_at_the_next_run",
     # The same Pi: a deferred plan change keeps the old surface on the same model and
     # applies at the run after the person switches Pi to another model.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_deferred_plan_change_when_the_model_changes",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_renders_its_compaction_view_and_writes_a_marker",
+    # The same Pi: a head adopted without a compaction provider gains one by a plan
+    # change; the next run's first request asks the module again, Setup reaches the new
+    # provider for the history already there, and the provider's view renders after.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_refresh_adds_a_compaction_provider",
     # The same Pi: a step whose thinking is billed only inside its output tokens reads on
     # the provider's page with a reasoning estimate (the output less its counted reply),
     # and the page and every notice carrying token counts name the tokenizer that counted
@@ -82,6 +88,10 @@ LOCAL_HOST_BINARY = {
     # The same Pi: each tool call is served with its key and the times Pi stored its reply
     # and its result, and a ride is a notice on the result entry that carried it.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_serves_call_keys_times_and_ride_notices",
+    # The same Pi: a live attach while a call runs first replays the running step's
+    # controls (the reply's start and the call's start) before the display snapshot, and
+    # a live attach with the run over replays nothing.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_live_attach_mid_call_replays_the_steps_controls",
     # The same Pi, beside a stand-in for the Anthropic auth plugin: a template reminder
     # listing turn_system first rides its tool result while the model takes no turn notes,
     # then lands as a note listed with the same anchor and text on every later request.
@@ -90,8 +100,14 @@ LOCAL_HOST_BINARY = {
     # null for a required string) never reaches the provider and the model reads why; a
     # valid call reaches it exactly as the model wrote it.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_runs_plan_tools_only_on_the_arguments_the_model_wrote",
+    # The same Pi, after `tests/pi_move/run.sh` ran the base build's first half into
+    # PI_MOVE_IN: `move-sessions` copies a head from `thalamus-pi` into this module, the
+    # head reattaches, its reads, compaction view and checkpoint are unchanged, the call
+    # before the move keeps its key and names `thalamus-pi` as its carrier, and a call
+    # after it has this module's key.
+    "thalamus-harness-module pi_head::open::tests::moved::real_pi_head_moved_from_thalamus_pi_keeps_its_history_view_and_calls",
     # PI_BIN (Pi 1.5.0), Node on PATH, python3 (loopback model) and a clean
-    # build (the extension folder is named by its commit): thalamus-pi starts a listed head's
+    # build (the extension folder is named by its commit): the module starts a listed head's
     # Pi headless, the head attaches and completes a runner send, a killed Pi is started and
     # attached again, and `pi-head remove` stops it with no Pi left.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_runs_restarts_and_stops",
@@ -138,6 +154,9 @@ LOCAL_HOST_BINARY = {
     # starts after the whole history and completes.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_adopt_answers_while_a_long_history_is_taken_in",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_plan_change_applies_at_the_next_run",
+    # A session started without a compaction provider gains one by a plan change: the
+    # next run sends Setup to it for the history already there, and its view renders after.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refresh_adds_a_compaction_provider",
     # The same server, with the stand-in also answering Anthropic Messages under Claude ids:
     # a plan change waiting as a note keeps each request's system text and tools byte for
     # byte, across runs and a module restart, until a flush applies it; on a provider route
@@ -180,6 +199,13 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_turn_opencode_failed_ends_its_run_with_the_error",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_persons_turn_opencode_failed_ends_its_run_with_the_error",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_subscription_carries_typed_run_message_and_tool_events",
+    # The same server: a running tool call's start reaches a subscriber while the call
+    # runs, before its finish, and a replay from the start taken mid-call carries it.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs",
+    # The same server: a live attach while a call runs first replays the running step's
+    # controls (its reply's start and the call's start) before the display snapshot, and
+    # a live attach with the run over replays nothing.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_live_attach_mid_call_replays_the_steps_controls",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_survives_a_module_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_honours_run_limits",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_send_rides_the_next_tool_result",
@@ -216,6 +242,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_marks_are_served_and_refused_before_any_write",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",
+    # Each module-sent message names its send's own key beside its sender on opted-in
+    # reads and raw history, and an unkeyed send from a plan-named sender is refused.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_module_messages_name_their_send_ids",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back",
     # A stored photo reads back with media: "media_refs" as the descriptors media_ref, on
     # session.read and raw session.history, and its bytes by that ref's digest.

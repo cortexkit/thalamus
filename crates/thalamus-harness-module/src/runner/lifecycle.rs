@@ -52,13 +52,13 @@ impl Runner {
         source: &dyn plan::HeadPlanSource,
         request: &crate::pi_head::OpenRequest,
     ) -> Result<(String, Value), Refusal> {
-        if self.mode != crate::config::ModuleMode::PiHeads {
+        if !self.hosts.contains_key(crate::pi_head::HARNESS) {
             return Err(Refusal::invalid("harness"));
         }
         let reference =
             cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-                runner: "thalamus-pi",
-                harness: "pi",
+                runner: crate::MODULE_ID,
+                harness: crate::pi_head::HARNESS,
                 session: &request.session_id,
             });
         let _gate = self.send_gate(&reference).await;
@@ -97,7 +97,7 @@ impl Runner {
                     let spec = plan::PlanSpec::decode(
                         &selected.plan,
                         self.implements_compaction_for("pi"),
-                        super::groups_for(self.mode),
+                        super::GROUPS_PI,
                     )?;
                     let provider = self.plans.clone().ok_or_else(|| {
                         Refusal::new(
@@ -125,10 +125,7 @@ impl Runner {
                 let key = format!("runner:{reference}:{lineage_no}");
                 // Core's plan names the modules that may send to and read this head, as it
                 // does for a session a send creates.
-                let senders = super::delivery::validate_senders(
-                    &selected.plan,
-                    super::groups_for(self.mode),
-                )?;
+                let senders = super::delivery::validate_senders(&selected.plan, super::GROUPS_PI)?;
                 let mut frozen = Map::new();
                 frozen.insert("plan".into(), Value::Object(selected.plan));
                 frozen.insert(
@@ -149,7 +146,7 @@ impl Runner {
                     history_version: self.history_floor(&reference),
                     owner: Owner {
                         principal: Principal::Reserved {
-                            module_id: "thalamus-pi".into(),
+                            module_id: crate::MODULE_ID.into(),
                         },
                         scope_owner: Some(selected.scope.owner.clone()),
                     },
@@ -215,6 +212,7 @@ impl Runner {
                         ..Default::default()
                     }),
                     step_items: spec.step_items.clone(),
+                    imported_calls: Vec::new(),
                 };
                 self.store.write(&reference, |tx| {
                     tx.activate_setup_lifetime(&record.lineage)?;

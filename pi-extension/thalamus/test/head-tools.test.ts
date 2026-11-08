@@ -229,17 +229,20 @@ const reply = (id: string, parentId: string | null, calls: string[]) => fake<Ses
 const answer = (id: string, parentId: string, call: string) => fake<SessionEntry>({ type: "message", id, parentId,
   message: { role: "toolResult", toolCallId: call, content: [] } });
 
-test("a_call_is_keyed_by_the_reply_holding_it_even_when_a_later_step_reuses_its_id", () => {
-  // The model used `call_0` in two steps; each step's call is keyed by its own reply.
+test("a_call_is_keyed_by_its_session_and_the_reply_holding_it_even_when_a_later_step_reuses_its_id", () => {
+  // The model used `call_0` in two steps; each step's call is keyed by its own reply, and
+  // every key names the session, since an entry id is unique only within its session.
   const entries = [reply("r1", null, ["call_0"]), answer("t1", "r1", "call_0"),
     reply("r2", "t1", ["call_0", "call_1"])];
-  assert.equal(callKey(journal(entries), "call_0"), "r2/call_0");
+  assert.equal(callKey(journal(entries), "ses-1", "call_0"), "ses-1/r2/call_0");
   // A sibling's result already stored doesn't hide the reply.
   entries.push(answer("t2", "r2", "call_0"), fake<SessionEntry>({ type: "model_change", id: "m", parentId: "t2" }));
-  assert.equal(callKey(journal(entries), "call_1"), "r2/call_1");
+  assert.equal(callKey(journal(entries), "ses-1", "call_1"), "ses-1/r2/call_1");
   // The newest reply doesn't hold this call: no key rather than another reply's.
-  assert.equal(callKey(journal(entries), "call_9"), undefined);
-  assert.equal(callKey(undefined, "call_0"), undefined);
+  assert.equal(callKey(journal(entries), "ses-1", "call_9"), undefined);
+  assert.equal(callKey(undefined, "ses-1", "call_0"), undefined);
+  // Without the session's id there is no key that is unique across sessions.
+  assert.equal(callKey(journal(entries), undefined, "call_0"), undefined);
 });
 
 test("a_keyed_call_names_its_key_on_every_request_for_it", async () => {
@@ -249,6 +252,6 @@ test("a_keyed_call_names_its_key_on_every_request_for_it", async () => {
   await r.definitions.get("read").execute("c1", {}, undefined, undefined, r.ctx);
   for (const [, request] of r.connection.toolCalls) {
     assert.equal(request.call_id, "c1");
-    assert.equal(request.call_key, "r1/c1");
+    assert.equal(request.call_key, "s/r1/c1");
   }
 });

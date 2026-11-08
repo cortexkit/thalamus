@@ -248,14 +248,13 @@ async fn the_compaction_provider_hears_of_the_history_once_it_is_all_in() {
         reference: OnceLock::new(),
         gate,
     });
-    let runner = Runner::with_mode_and_clock(
+    let runner = Runner::with_hosts_and_clock(
         store.clone(),
         crate::high_water::test_handle(&store),
         ledger,
         BTreeMap::from([("pi".into(), host.clone() as Arc<dyn host::Host>)]),
         None,
         Arc::new(|| 1_000_000),
-        crate::config::ModuleMode::PiHeads,
     )
     .unwrap();
     runner
@@ -270,7 +269,7 @@ async fn the_compaction_provider_hears_of_the_history_once_it_is_all_in() {
     // A step makes the provider manage the session (its Setup), so a write's notice would
     // go to it.
     let step = runner
-        .compaction_step(&reference, "surface", Some(("system", "[]")), Some(1))
+        .compaction_step(&reference, "surface", Some(("system", "[]")), Some(1), None)
         .await
         .unwrap()
         .expect("the plan names a compaction provider");
@@ -381,14 +380,13 @@ async fn pi_adopt_during_a_long_journal_handover() {
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("pi.db"));
     let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone()).unwrap());
-    let runner = Runner::with_mode_and_clock(
+    let runner = Runner::with_hosts_and_clock(
         store.clone(),
         crate::high_water::test_handle(&store),
         ledger,
         BTreeMap::from([("pi".into(), host.clone() as Arc<dyn host::Host>)]),
         None,
         Arc::new(|| 1_000_000),
-        crate::config::ModuleMode::PiHeads,
     )
     .unwrap();
     runner
@@ -963,11 +961,20 @@ async fn an_ordinary_sessions_reads_still_wait_for_the_hosts_report() {
         }
     });
     tokio::time::sleep(HELD_FOR).await;
+    // The report's first batch comes in on its own schedule, which a loaded machine
+    // slows: wait for it, and check the reads are still waiting once it has.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while rig.held().len() < HISTORY + BATCH {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the report's first batch came in");
+    assert_eq!(rig.held().len(), HISTORY + BATCH);
     assert!(
         !head.is_finished() && !read.is_finished(),
         "a read answered before the host's report"
     );
-    assert_eq!(rig.held().len(), HISTORY + BATCH);
     rig.host.gate.send_replace(true);
     let head = tokio::time::timeout(Duration::from_secs(30), head)
         .await

@@ -23,6 +23,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "live_events",
         "live_ids",
         "message_senders",
+        "send_ids",
         "steer",
         "run_cancel",
         "run_cancel_by_interrupt",
@@ -86,7 +87,7 @@ async fn pi_runner_registers_only_the_refusing_head_host() {
     assert_eq!(
         reference,
         cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-            runner: "thalamus-pi",
+            runner: "thalamus-harness",
             harness: "pi",
             session: &binding.identity.session,
         })

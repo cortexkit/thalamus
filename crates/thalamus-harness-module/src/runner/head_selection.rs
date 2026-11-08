@@ -113,7 +113,7 @@ impl HeadSelection {
 impl super::Runner {
     /// Whether sessions on `harness` take a selected model (`head_selection`).
     pub(super) fn declares_head_selection(&self, harness: &str) -> bool {
-        super::delivery_describe(self.mode, harness)
+        super::delivery_describe(harness)
             .declares(cortexkit_role_llm_runner::capabilities::HEAD_SELECTION)
     }
 
@@ -129,7 +129,7 @@ impl super::Runner {
         harness: &str,
         directory: &str,
     ) -> Result<Option<PlanModel>, Refusal> {
-        let describe = super::delivery_describe(self.mode, harness);
+        let describe = super::delivery_describe(harness);
         let route = match named(plan) {
             Some((provider, id)) => {
                 let host = self.host_for_harness(harness)?;

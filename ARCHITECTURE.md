@@ -17,18 +17,21 @@ calls and compaction state.
 
 `STRUCTURE.md` maps the folders and says where new code goes.
 
-One binary, `ck-thalamus-harness` (crate `thalamus-harness-module`), runs as two
-modules under the subconscious daemon (`ck-subc`). The command line chooses the
-module, never the environment:
+One binary, `ck-thalamus-harness` (crate `thalamus-harness-module`), runs as one
+module, `thalamus-harness`, under the subconscious daemon (`ck-subc`), started as
+`ck-thalamus-harness --subc <connection file>`. It hosts every harness, each session
+served by the host its harness names:
 
-| Module | Started as | Hosts |
+| Harness | Hosts | Started when |
 |---|---|---|
-| `thalamus-harness` | `ck-thalamus-harness --subc <connection file>` | OpenCode 2 sessions, all on one shared OpenCode 2 server that the module starts, and Claude Code sessions when its configuration has a `claude_code` section. |
-| `thalamus-pi` | `ck-thalamus-harness --pi-heads --subc <connection file>` | Pi heads: Pi sessions that `thalamus-pi` runs headless, each listed with `ck-thalamus-harness pi-head add`. |
+| `opencode2` | OpenCode 2 sessions, all on one shared OpenCode 2 server that the module starts. | The configuration has an `opencode2` section. |
+| `pi` | Pi heads: Pi sessions the module runs headless, each listed with `ck-thalamus-harness pi-head add`. | The configuration has a `pi` section. |
+| `claude-code` | Claude Code sessions (below). | The configuration has a `claude_code` section. |
 
-Each module has its own daemon identity, data folder
-(`<data home>/cortexkit/<module id>/`), store and logs. They share code, not
-processes or stores.
+The module has one daemon identity, data folder
+(`<data home>/cortexkit/thalamus-harness/`), store and logs, shared by every host. What
+it declares to a session (its `role.describe`, ops and capability groups) follows the
+session's harness.
 
 ## Parts
 
@@ -59,11 +62,11 @@ Paths are under `crates/thalamus-harness-module/` unless they name another folde
   through the tool providers that serve them.
 - **Delivery ledger** (`thalamus-harness::ledger`): a receipt for every message handed
   to a host. See the [delivery receipt contract](docs/delivery-receipt-contract.md).
-- **Store**: one SQLite file per module. See the [data model](docs/data-model.md).
+- **Store**: one SQLite file. See the [data model](docs/data-model.md).
 
-## What a module offers and uses
+## What the module offers and uses
 
-Both modules:
+The module:
 
 - serve the `llm-runner/v1` ops on session-bound management routes. The ops and
   capability groups differ by host; see [the llm-runner surface](docs/harness-llm-runner.md);
@@ -76,7 +79,7 @@ Both modules:
 - call tool providers (`tool-provider/v1`) for the plan's catalogs and tool calls, and
   step-transform providers for `pre_user` hooks.
 
-`thalamus-pi` also asks Prefrontal core for a head's plan when the head attaches
+For a Pi head, it also asks Prefrontal core for the head's plan when the head attaches
 (`runner_head.attach`). Flags, configuration and health are in the
 [module surface](docs/module-surface.md).
 
@@ -126,10 +129,10 @@ question. Tools are refused, and nothing is written to the head.
 
 A Pi head runs the same runner with a different host:
 
-- **Start.** `ck-thalamus-harness pi-head add` lists a head. `thalamus-pi` starts each
+- **Start.** `ck-thalamus-harness pi-head add` lists a head. The module starts each
   listed head headless, as `pi --mode rpc` on its session file with the Thalamus
   extension loaded, and starts it again when it exits.
-- **Attach.** The extension reads the discovery file `thalamus-pi` publishes (its
+- **Attach.** The extension reads the discovery file the module publishes (its
   loopback address and a token) and opens the session (`POST /pi/open`) with Pi's
   session file, folder, version and model. The module asks core for the head's plan,
   admits and freezes it, and answers a session-scoped token.
@@ -173,32 +176,42 @@ A Pi head runs the same runner with a different host:
 Magic Context is the compaction provider a plan names in its `compaction_item`. For
 each such session the runner:
 
-- sends **Setup** when it starts serving the session: the model and its limits, the
-  route's rules, the newest entry and the applied view, with no content;
+- sends **Setup** when it starts serving the session, including when a plan change
+  gives a session already under way its provider: the model and its limits, the
+  route's rules, the newest entry and the applied view, with no content. A Pi session's
+  Setup also names `child_harness: "opencode2"`: Pi's host can't create sessions, so
+  the provider's child sessions (its summarizers) run on OpenCode 2, which the module
+  hosts beside it;
 - sends a **notice** after each durable change to the transcript, one at a time;
 - asks the provider for a new view before a model request that would rewrite the
   prompt cache anyway or would not fit the model's window (a **ride**), and waits up to
   a deadline for it;
 - checks each **view** the provider hands over (`session.apply_view`) with the same view
-  library the provider uses (`cortexkit-compaction-view`), and applies it at the next
-  step boundary. A new view that no longer fits by then is dropped, and the applied one
-  is kept. An applied view that stops fitting (a revert removed what it names) is
-  dropped too, and the step renders without it. Either way the provider is told
-  (`view_refused`);
-- renders every model request from the applied view;
+  library the provider uses (`cortexkit-compaction-view`, its view-aware `plan_view`),
+  and applies it at the next step boundary. A new view that no longer fits by then is
+  dropped, and the applied one is kept. An applied view that stops fitting (a revert
+  removed what it names) is dropped too, and the step renders without it. Either way the
+  provider is told (`view_refused`). `session.applied_view` reads the applied view back
+  with `applied_by`, the module that handed it over;
+- renders every model request from the applied view. A view that says
+  `new_signed: "strip"` may leave out signed reasoning its edits invalidate in replies
+  newer than its `built_through` message (a reply that landed mid tool loop after the
+  provider built it); every other view renders from its edits alone;
 - has the host write its own compaction **marker** where an applied view cuts history:
   OpenCode 2 through its compact operation, with the plugin's `compaction` hook taking
   the summary from the module, and Pi through a `compaction` entry the extension
   appends. The hosts' own compaction is switched off.
 
 Contract entries are mapped from the host's messages whenever they are needed, never
-stored. A turn whose plan names a compaction provider that manages no view of the
-session ends `compaction_unavailable` before any model call: the host's whole history is
-never sent unmanaged.
+stored. A turn whose plan names a compaction provider that doesn't manage the session
+(its Setup was refused or went unanswered, and no view is applied) ends
+`compaction_unavailable` before any model call: the host's whole history is never sent
+unmanaged. Once Setup answers `ready`, a session with no view yet renders its history
+unreduced until the provider's first view applies.
 
 ## Storage and rollback
 
-Each module keeps its state in one SQLite store whose path the daemon gives in its
+The module keeps its state in one SQLite store whose path the daemon gives in its
 `HELLO_ACK`, opened through `cortexkit-store` under the daemon's single-writer lease.
 The store holds many independent migration chains; `--migration-chains` prints them,
 and a test requires a fresh start to record exactly those. Migrations only go forward,

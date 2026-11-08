@@ -282,13 +282,13 @@ async fn a_planless_sessions_request_comes_from_its_creating_send() {
     );
 }
 
-/// When nothing carries a request, the run renders under the runner's defaults: its
-/// answer says `keep_warm: off` and leaves the lifetime to the provider, so a plugin
-/// never warms a session nobody asked it to. A request leaving `keep_warm` out is
-/// answered with it stated as `off`. A request to a provider the configuration doesn't
-/// list answers `null`, leaving that plugin its own settings.
+/// When nothing carries a request, the answer is `null`, so the auth plugin keeps its own
+/// settings: a session core created before it sent requests keeps the warming it had. A
+/// request leaving `keep_warm` out is answered with it stated as `off`, the contract's
+/// reading of an omitted mode. A request to a provider the configuration doesn't list
+/// answers `null` too.
 #[tokio::test]
-async fn without_a_request_a_run_answers_keep_warm_off() {
+async fn without_a_request_a_run_answers_null() {
     let f = declared();
     let accepted = f
         .call(&owner(), "session.send", send("hello", "plain"))
@@ -296,7 +296,7 @@ async fn without_a_request_a_run_answers_keep_warm_off() {
         .unwrap();
     f.observe(&session_ref()).await;
     assert_eq!(run(&f, &accepted["run_id"]).cache, None);
-    assert_eq!(answered(&f, LISTED), json!({"keep_warm": "off"}));
+    assert_eq!(answered(&f, LISTED), Value::Null);
     assert_eq!(answered(&f, "openai"), Value::Null);
 
     let f = declared();
@@ -360,7 +360,7 @@ async fn a_refresh_reaches_the_next_run_and_never_the_one_in_progress() {
     assert_eq!(next.state, "active", "{next:?}");
     assert_eq!(serde_json::to_value(next.cache).unwrap(), second);
     assert_eq!(answered(&f, LISTED), second);
-    // A refresh to a plan without one leaves the next run on the defaults.
+    // A refresh to a plan without one leaves the next run to the plugin's own settings.
     let refreshed = f
         .call(
             &owner(),
@@ -379,7 +379,7 @@ async fn a_refresh_reaches_the_next_run_and_never_the_one_in_progress() {
         .unwrap();
     f.observe(&reference).await;
     assert_eq!(run(&f, &third["run_id"]).cache, None);
-    assert_eq!(answered(&f, LISTED), json!({"keep_warm": "off"}));
+    assert_eq!(answered(&f, LISTED), Value::Null);
 }
 
 /// A refresh's `plan.cache` is checked like an admission's, before it is accepted.
@@ -653,6 +653,54 @@ async fn an_unlisted_providers_session_never_detects_cache_expiry() {
         rig.step(&system, &tools).await;
         assert_eq!(rides(&rig), Vec::<Value>::new(), "{listed:?}");
     }
+}
+
+/// A prompt cache belongs to one model, so a touch dates only the cache of the model that
+/// served the session when it arrived. After the serving model changes, the clock proves
+/// nothing until a touch on the model now serving (compaction contract RD3).
+#[tokio::test]
+async fn a_touch_on_another_model_proves_no_expiry() {
+    let f = declared();
+    let reference = session_ref();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    f.observe(&reference).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&reference).await;
+    let now = f.runner.now();
+    report(
+        &f,
+        json!({"kind": "cache_touch", "at": 300, "ttl_ms": 1_000, "source": "response"}),
+    )
+    .await;
+    assert!(
+        f.runner.cache_expired(&reference, now),
+        "the touch's lifetime passed"
+    );
+    // Another model now serves the session.
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    session.head_selection.current = Some(crate::runner::head_selection::Choice {
+        provider: "anthropic".into(),
+        model: "another-model".into(),
+        variant: None,
+        at_ms: now,
+    });
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, now))
+        .unwrap();
+    assert!(
+        !f.runner.cache_expired(&reference, now),
+        "a touch on the earlier model dated the new model's cache"
+    );
+    // A touch on the model now serving dates its cache again.
+    report(
+        &f,
+        json!({"kind": "cache_touch", "at": 400, "ttl_ms": 1_000, "source": "response"}),
+    )
+    .await;
+    assert!(f.runner.cache_expired(&reference, now));
 }
 
 /// A session that expires drops its cache facts, so the map holds only sessions that may

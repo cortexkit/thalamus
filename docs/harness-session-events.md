@@ -1,8 +1,8 @@
 # Harness session events (v1)
 
 The harness module (`ck-thalamus-harness`) publishes four kinds of event about each agent
-session it runs: as module `thalamus-harness` for its OpenCode 2 runner, and as module
-`thalamus-pi` for Pi heads. Each event is a past-tense fact about one session:
+session it runs, OpenCode 2 sessions and Pi heads alike, as module `thalamus-harness`.
+Each event is a past-tense fact about one session:
 a turn started, a turn ended, the session went idle, the host process went away. The intent is
 that CortexKit modules and flows follow sessions through these events instead of watching
 harness hosts themselves.
@@ -23,7 +23,6 @@ Claude Code are not publication sources in this implementation.
 
 ```
 ck.{acct}.event.thalamus-harness.{event}.v1
-ck.{acct}.event.thalamus-pi.{event}.v1
 ```
 
 - `{event}` is one of `turn_started`, `turn_ended`, `idle`, `host_exited`.
@@ -46,7 +45,6 @@ The subject names the event kind; the payload does not repeat it.
 
 ```
 ck.{acct}.live.thalamus-harness.{turn_started|turn_ended}.v1
-ck.{acct}.live.thalamus-pi.{turn_started|turn_ended}.v1
 ```
 
 A hint is a plain NATS message that no stream keeps, for a listener that follows turns
@@ -212,8 +210,7 @@ definite report or a reconciled value, never a guess.
 (llm-runner 0.7.0 and later) from three inputs:
 
 - `runner`: always `thalamus-harness`, exactly as the daemon records it (never the
-  `reserved:thalamus-harness` display form), including for the events `thalamus-pi`
-  publishes;
+  `reserved:thalamus-harness` display form);
 - `harness`: the harness wire name, `opencode`, `opencode2`, `pi`, `claude-code` or `codex`;
 - `session`: the host's native session id (for OpenCode, its `ses_…` id).
 
@@ -253,8 +250,8 @@ move.
 
 The live publisher takes `cortexkit-bus-naming =0.2.0` and `cortexkit-bus-nats =0.3.0` from
 crates.io. Subjects come from `AccountNames::event_subject`, using the publishing module's
-id, `thalamus-harness` or `thalamus-pi`. Both modules' manifests declare all four v1
-session events, with the `session_ref` and `agent` headers.
+id, `thalamus-harness`. Its manifest declares all four v1 session events, with the
+`session_ref` and `agent` headers.
 The account is taken only from `ckbus.credential`, never from config, an environment variable
 or a session. When opening the route to ckbus's management surface, the supervised module
 presents its module id and launch nonce so the daemon can attest who is requesting credentials.

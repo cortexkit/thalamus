@@ -39,8 +39,13 @@ fn landing(mid: &str, call_key: &str, text: &str) -> Value {
 /// The rows for `sends` on line `line`, every send's message written as `m-<send id>`
 /// and every message held but `gone`.
 fn rows(harness: &str, sends: &[SendRecord], gone: &str) -> Vec<Value> {
+    let keys = super::super::call_identity::CallKeys::native("ses");
     side_rows(
-        harness,
+        |landing| {
+            super::super::notices::served_call(&keys, &|_| Ok(None), harness, landing)
+                .unwrap()
+                .key
+        },
         "line",
         sends,
         |send| Some(format!("m-{}", super::super::notices::wire_send_id(send))),
@@ -112,7 +117,7 @@ fn an_export_name_is_unique_and_safe_on_every_file_system() {
     let second = export_name(crate::opencode2::HARNESS, "ses_a/b:c");
     assert_ne!(first, second);
     assert!(first.starts_with("thalamus-harness-ses_a_b_c-"), "{first}");
-    assert!(export_name("pi", "0190-pi").starts_with("thalamus-pi-0190-pi-"));
+    assert!(export_name("pi", "0190-pi").starts_with("thalamus-harness-0190-pi-"));
 }
 
 #[test]
@@ -200,7 +205,11 @@ fn a_ride_is_listed_by_its_call_with_the_text_it_carried() {
         .as_mut()
         .unwrap()
         .call_key = "call-1".into();
-    assert_eq!(rows("pi", &[pi], "")[0]["call_key"], "m-assistant/call-1");
+    // A Pi ride names the call by the key this module gives it, which names the session.
+    assert_eq!(
+        rows("pi", &[pi], "")[0]["call_key"],
+        "ses/m-assistant/call-1"
+    );
 }
 
 /// A turn note shows only until the next user message, and an export is taken while the
@@ -237,7 +246,7 @@ fn rows_name_only_what_the_history_still_holds() {
         send_record(json!({"send_id": "[\"prefrontal-core\",\"kept\"]"})),
     ];
     let listed = side_rows(
-        crate::opencode2::HARNESS,
+        |landing| landing.call_key.clone(),
         "line",
         &sends,
         |send| Some(format!("m-{}", super::super::notices::wire_send_id(send))),

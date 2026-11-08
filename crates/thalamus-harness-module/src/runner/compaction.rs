@@ -144,7 +144,7 @@ impl Runner {
         let output_reserve = output_reserve(context_window, output_limit);
         // Only a provider whose auth plugin reports its cache touches gives the runner a
         // clock that can prove the cache expired (`cache_policy`).
-        let detects_cache_expiry = self.lists_cache_provider(&model.provider);
+        let detects_cache_expiry = self.lists_cache_provider(&session.harness, &model.provider);
         Ok(Some(Facts {
             provider: item.provider.clone(),
             preset: item.preset.clone(),
@@ -154,6 +154,7 @@ impl Runner {
             surface: None,
             fills: Default::default(),
             detects_cache_expiry,
+            child_harness: child_harness(&session.harness).map(str::to_owned),
         }))
     }
 
@@ -1057,19 +1058,34 @@ impl Runner {
     ///
     /// `rendered_at_ms` is when the host renders the request, by the host's own clock:
     /// its reply is stamped later, so the reply is attributed to this request's view.
+    ///
+    /// `offered` names the pending plan change a run's first request is offered for
+    /// install, on a host that confirms the install only after it has rendered that
+    /// request (OpenCode 2's plugin). The change is in effect for the whole run, so a
+    /// compaction item it adds already manages this request, and Setup goes to that
+    /// provider now rather than one request into the run. `None` everywhere else.
     pub(crate) async fn compaction_step(
         &self,
         session_ref: &str,
         surface: &str,
         surface_text: Option<(&str, &str)>,
         rendered_at_ms: Option<u64>,
+        offered: Option<u64>,
     ) -> Result<Option<StepPlan>, Refusal> {
         let _total = span("total");
         let loading = span("session");
-        let session = self
+        let mut session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
         drop(loading);
+        if session.compaction.is_none() {
+            session.compaction = session
+                .change
+                .pending
+                .as_ref()
+                .filter(|pending| Some(pending.generation) == offered)
+                .and_then(|pending| pending.compaction_added.as_deref().cloned());
+        }
         let facts = {
             let _span = span("facts");
             self.compaction_facts(&session).await?
@@ -1438,6 +1454,7 @@ impl Runner {
             .serve(
                 &session_ref,
                 &facts,
+                &caller,
                 method,
                 params.clone(),
                 &entries,
@@ -1473,6 +1490,7 @@ impl Runner {
                         .serve(
                             &session_ref,
                             &facts,
+                            &caller,
                             method,
                             params.clone(),
                             &read.entries,
@@ -1514,7 +1532,15 @@ impl Runner {
             "a compaction call read the whole transcript: the window couldn't answer it");
         let answer = compaction
             .sessions
-            .serve(&session_ref, &facts, method, params, &entries, None)
+            .serve(
+                &session_ref,
+                &facts,
+                &caller,
+                method,
+                params,
+                &entries,
+                None,
+            )
             .await
             .map_err(wire)?
             .ok_or_else(|| unavailable("the whole transcript didn't answer the call"))?;
@@ -1546,6 +1572,17 @@ fn transcript_unreadable(unreadable: crate::neutral::Unreadable) -> Refusal {
         ),
         Some(json!({"mid": unreadable.message})),
     )
+}
+
+/// The harness a session on `harness` names in Setup for the sessions its provider creates
+/// for its work, such as summarizer children (`child_harness`, W5.1), or `None` to leave
+/// them on the session's own harness. The runner names one only when the session's own
+/// host can't create sessions, and the provider never guesses it from host names. Pi's
+/// host here runs only the sessions a Pi process attaches, so it can't start one for a
+/// provider; this module also hosts OpenCode 2, whose host can, so a Pi session's children
+/// run there. OpenCode 2 sessions create their own.
+fn child_harness(harness: &str) -> Option<&'static str> {
+    (harness == crate::pi_head::HARNESS).then_some(crate::opencode2::HARNESS)
 }
 
 /// The fill of each step among `rows`, a session's host rows on `harness`, whose usage
@@ -1644,6 +1681,8 @@ mod reuse_tests;
 pub(super) mod rig;
 #[cfg(test)]
 mod undo_tests;
+#[cfg(test)]
+mod wire_tests;
 
 /// A Setup a step's request asked for sends, once answered `ready`, the notice it leaves
 /// owed, with no further write needed.
@@ -1812,7 +1851,7 @@ mod setup_notice_tests {
             let (runner, key) = (runner.clone(), key.clone());
             async move {
                 runner
-                    .compaction_step(&key, "surface", Some(("system", "[]")), Some(10_000))
+                    .compaction_step(&key, "surface", Some(("system", "[]")), Some(10_000), None)
                     .await
                     .map(|plan| plan.is_some())
             }

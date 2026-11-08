@@ -217,13 +217,13 @@ async fn rig() -> Rig {
     let f = open_tests::fixture();
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
-    let discovery = root.join("run/thalamus-pi-heads.json");
+    let discovery = root.join("run/pi-heads.json");
     let listener = listen(f.endpoint.clone(), discovery.clone()).await.unwrap();
     let mock = Mock::start(&repo);
     let node = node_dir();
 
     // The head's agent folder as a head needs it, plus the stand-in model.
-    let data = root.join("thalamus-pi");
+    let data = root.join("thalamus-harness");
     let agent = agent_folder(&data, "demo");
     std::fs::create_dir_all(&agent).unwrap();
     std::fs::write(
@@ -299,7 +299,7 @@ export default function anthropicAuthStandIn() {
         ])),
         0
     );
-    let stderr = data.join("heads/demo/pi.stderr");
+    let stderr = data.join("pi-heads/demo/pi.stderr");
     let probe = root.join("auth-probe");
     Rig {
         f,
@@ -363,7 +363,7 @@ impl Rig {
 
     fn reference(&self) -> String {
         cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-            runner: "thalamus-pi",
+            runner: "thalamus-harness",
             harness: "pi",
             session: &self.session,
         })
@@ -828,10 +828,7 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
         &scope.scope_ref,
         scope.epoch,
         // The custodian is the module this process runs as, which carried the call.
-        format!(
-            "reserved:{}",
-            crate::config::ModuleMode::running().module_id()
-        ),
+        format!("reserved:{}", crate::MODULE_ID),
         &call_key,
         "consented-after-restart",
         1_780_000_000_000,

@@ -348,9 +348,10 @@ fn by_mid<'a>(page: &'a Value, mid: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {mid}: {page}"))
 }
 
-/// Each Pi call is served with its key, `<reply entry id>/<call id>`, and its two times:
-/// when Pi stored the reply making it, and when it stored the call's result. Both come
-/// from Pi's own journal, so history Pi kept before the runner hosted it has them too.
+/// Each Pi call is served with its key, `<Pi session id>/<reply entry id>/<call id>`, and
+/// its two times: when Pi stored the reply making it, and when it stored the call's
+/// result. Both come from Pi's own journal, so history Pi kept before the runner hosted it
+/// has them too.
 #[tokio::test]
 async fn pi_calls_carry_their_key_and_the_times_pi_stored_them() {
     let rig = tool_step().await;
@@ -367,9 +368,9 @@ async fn pi_calls_carry_their_key_and_the_times_pi_stored_them() {
         reply["tool_times"],
         json!([
             {"tool_call_id": "call_0", "started_at": 1_793_440_801_250_u64,
-                "finished_at": 1_793_440_803_500_u64, "call_key": "e1/call_0"},
+                "finished_at": 1_793_440_803_500_u64, "call_key": "s1/e1/call_0"},
             {"tool_call_id": "call_1", "started_at": 1_793_440_801_250_u64,
-                "finished_at": 1_793_440_807_000_u64, "call_key": "e1/call_1"},
+                "finished_at": 1_793_440_807_000_u64, "call_key": "s1/e1/call_1"},
         ])
     );
     let keys: Vec<&Value> = reply["tool_calls"]
@@ -378,7 +379,7 @@ async fn pi_calls_carry_their_key_and_the_times_pi_stored_them() {
         .iter()
         .map(|call| &call["call_key"])
         .collect();
-    assert_eq!(keys, [&json!("e1/call_0"), &json!("e1/call_1")]);
+    assert_eq!(keys, [&json!("s1/e1/call_0"), &json!("s1/e1/call_1")]);
     let display = rig
         .history(json!({"from_ordinal": 1, "limit": 10, "form": "display"}))
         .await
@@ -393,8 +394,8 @@ async fn pi_calls_carry_their_key_and_the_times_pi_stored_them() {
     assert_eq!(
         calls,
         [
-            json!(["e1/call_0", 1_793_440_801_250_u64, 1_793_440_803_500_u64]),
-            json!(["e1/call_1", 1_793_440_801_250_u64, 1_793_440_807_000_u64]),
+            json!(["s1/e1/call_0", 1_793_440_801_250_u64, 1_793_440_803_500_u64]),
+            json!(["s1/e1/call_1", 1_793_440_801_250_u64, 1_793_440_807_000_u64]),
         ]
     );
     let after = rig.call("session.head", json!({})).await.unwrap();
@@ -407,7 +408,7 @@ async fn pi_calls_carry_their_key_and_the_times_pi_stored_them() {
 #[tokio::test]
 async fn a_pi_ride_is_a_notice_on_the_result_entry_that_carried_it() {
     let rig = tool_step().await;
-    let fact = json!([{"part": 0, "call_key": "e1/call_1", "send_id": "ride-1",
+    let fact = json!([{"part": 0, "call_key": "s1/e1/call_1", "send_id": "ride-1",
         "sender": "notifier", "text": "reminder", "delivered_as": "tool_result",
         "speaks_for": {"agent_id": "agent-a"}}]);
     let facts = rig
@@ -436,4 +437,107 @@ async fn a_pi_ride_is_a_notice_on_the_result_entry_that_carried_it() {
         .unwrap()
         .iter()
         .all(|entry| entry.get("notices").is_none()));
+}
+
+/// Records on the session that the runner it moved from held its entries up to `through`
+/// (what `move-sessions` records), as `thalamus-pi`.
+fn imported_through(rig: &Rig, through: &str) {
+    let reference = rig.binding.session_ref().unwrap();
+    rig.runner
+        .store
+        .write(&reference, |tx| {
+            let (ordinal, written_at) =
+                super::call_identity::index_of(tx)(through)?.expect("the entry is indexed");
+            let mut session = tx
+                .session::<SessionRecord>()?
+                .expect("the session is recorded");
+            session.imported_calls = vec![super::call_identity::ImportedCalls {
+                carrier: "thalamus-pi".into(),
+                through: Some(super::call_identity::Through {
+                    mid: through.into(),
+                    ordinal,
+                    written_at,
+                }),
+                keys: Default::default(),
+            }];
+            tx.put_session(&session, 1)
+        })
+        .unwrap();
+}
+
+/// The served key and carrier of each of reply e1's calls, from the read facts and the
+/// display rows, and of the notice on e3 that rode the call's result.
+async fn served_keys(rig: &Rig) -> Vec<Value> {
+    let facts = rig
+        .call(
+            "session.read",
+            json!({"from_ordinal": 1, "include_display_facts": true}),
+        )
+        .await
+        .unwrap();
+    let display = rig
+        .history(json!({"from_ordinal": 1, "limit": 10, "form": "display"}))
+        .await
+        .unwrap();
+    let keyed = |value: &Value| json!([value["call_key"], value["call_carrier"]]);
+    let reply = by_mid(&facts, "e1");
+    let mut served: Vec<Value> = reply["tool_times"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(reply["tool_calls"].as_array().unwrap())
+        .map(keyed)
+        .collect();
+    served.extend(
+        by_mid(&display, "e1")["row"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["type"] == "tool_call")
+            .map(keyed),
+    );
+    served.push(keyed(&by_mid(&facts, "e3")["notices"][0]));
+    served.push(keyed(&by_mid(&display, "e3")["row"]["notices"][0]));
+    served
+}
+
+/// A call in an entry the session's previous runner held before it moved here keeps the
+/// key that runner gave it, `<reply entry id>/<call id>`, and names that runner as its
+/// carrier wherever its key is served (llm-runner `call_identity.imported_call_carrier`).
+/// A call in an entry stored after the move has this module's key and no carrier.
+#[tokio::test]
+async fn a_moved_sessions_calls_keep_their_old_keys_and_name_their_carrier() {
+    let rig = tool_step().await;
+    let carried = |key: &str| json!([key, "thalamus-pi"]);
+    let own = |key: &str| json!([key, null]);
+    // The old runner held the entries up to e1, the reply making both calls.
+    imported_through(&rig, "e1");
+    assert_eq!(
+        served_keys(&rig).await,
+        [
+            carried("e1/call_0"),
+            carried("e1/call_1"),
+            carried("e1/call_0"),
+            carried("e1/call_1"),
+            carried("e1/call_0"),
+            carried("e1/call_1"),
+            carried("e1/call_1"),
+            carried("e1/call_1"),
+        ]
+    );
+    // The old runner held only e0: e1 was stored here, so its calls are this module's.
+    imported_through(&rig, "e0");
+    assert_eq!(
+        served_keys(&rig).await,
+        [
+            own("s1/e1/call_0"),
+            own("s1/e1/call_1"),
+            own("s1/e1/call_0"),
+            own("s1/e1/call_1"),
+            own("s1/e1/call_0"),
+            own("s1/e1/call_1"),
+            own("s1/e1/call_1"),
+            own("s1/e1/call_1"),
+        ]
+    );
 }

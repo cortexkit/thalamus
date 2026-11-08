@@ -105,6 +105,15 @@ fn progress(event: &str, detail: &str) {
     }
 }
 
+/// The session's `session.head` reply.
+async fn session_head(route: &route::Route) -> Result<Value, HarnessError> {
+    match route.request("session.head", json!({})).await {
+        Ok(cortexkit_role_llm_runner_conformance::Reply::Response(head)) => Ok(head),
+        Ok(other) => Err(error(format!("session.head refused: {other:?}"))),
+        Err(failure) => Err(error(failure.message)),
+    }
+}
+
 async fn wait_file(path: &Path) -> Result<(), HarnessError> {
     tokio::time::timeout(Duration::from_secs(60), async {
         while !path.exists() {
@@ -1086,6 +1095,66 @@ impl LlmRunnerSubject for Subject {
         arguments: &Value,
     ) -> Result<(String, u32, String, String), HarnessError> {
         native::notices_stored_output(&handle.root, session, arguments).await
+    }
+    /// The seeded call is one the session's history holds from before it moved here: the
+    /// model makes it in one more turn, and the session's record then marks the call as
+    /// one the previous runner ran: `call_key` is the key that runner gave it, and
+    /// `call_carrier` names that runner, as `move-sessions` marks the calls of a session
+    /// it copies in. The turn runs the call through the runner like any other, which the
+    /// kit can't tell from a call another runner ran: what it checks is how the call is
+    /// served after the mark.
+    async fn seed_imported_tool_call(
+        &self,
+        handle: &Instance,
+        session: &str,
+        call: &cortexkit_role_llm_runner_conformance::ScriptedToolCall,
+        call_carrier: &str,
+        call_key: &str,
+    ) -> Result<bool, HarnessError> {
+        let route = self.bound(handle, session, &self.owner_stamp()).await?;
+        let last_run = |head: &Value| head["last_run_state"]["run_id"].as_str().map(str::to_owned);
+        let before = last_run(&session_head(&route).await?);
+        model::append(
+            &self.model.shared,
+            session,
+            vec![
+                ScriptedTurn::new(vec![ScriptedPart::ToolCall(call.clone())]),
+                ScriptedTurn::new(vec![ScriptedPart::Text(format!(
+                    "imported {}",
+                    call.tool_call_id
+                ))]),
+            ],
+        );
+        let sent = route
+            .request(
+                "session.send",
+                json!({"send_id": format!("seed-imported-{}", call.tool_call_id),
+                    "prompt": format!("seed imported call {}", call.tool_call_id)}),
+            )
+            .await
+            .map_err(|failure| error(failure.message))?;
+        if let cortexkit_role_llm_runner_conformance::Reply::Error(body) = sent {
+            return Err(error(format!("session.send refused: {body:?}")));
+        }
+        // The turn's run ends once the call and the closing text are stored.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let head = session_head(&route).await?;
+            if last_run(&head).is_some_and(|run| Some(&run) != before.as_ref())
+                && head["last_run_state"]["state"] != "active"
+                && head["last_run_state"]["state"] != "paused"
+            {
+                break;
+            }
+            if tokio::time::Instant::now() > deadline {
+                return Err(error("the seeding turn never finished"));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (_, _, own, _) =
+            native::notices_stored_output(&handle.root, session, &call.arguments).await?;
+        native::import_call(&handle.root, session, &own, call_carrier, call_key)?;
+        Ok(true)
     }
     async fn seed_session_history(
         &self,

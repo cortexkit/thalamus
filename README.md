@@ -3,8 +3,8 @@
 Thalamus runs agent sessions inside coding harnesses that CortexKit does not own,
 OpenCode 2 and Pi, and serves them to CortexKit as an llm-runner, with Magic Context
 managing their context through the compaction contract. One binary,
-`ck-thalamus-harness`, runs under the subconscious daemon as two modules:
-`thalamus-harness` for OpenCode 2 sessions and `thalamus-pi` for Pi heads.
+`ck-thalamus-harness`, runs under the subconscious daemon as one module,
+`thalamus-harness`, which hosts OpenCode 2 sessions, Pi heads and Claude Code sessions.
 
 ## Build and test
 
@@ -28,8 +28,8 @@ node --test opencode2-plugin/thalamus/test/*.test.ts
 node --test claude-code-plugin/thalamus/test/*.test.mjs
 ```
 
-The daemon starts the binary with `--subc <connection file>` (and `--pi-heads` for
-`thalamus-pi`); it is not run by hand except for its offline commands. The
+The daemon starts the binary with `--subc <connection file>`; it is not run by hand
+except for its offline commands. The
 integration tests that start a real daemon need a `cortexkit/subconscious` checkout
 at the commit in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`:
 

@@ -17,6 +17,84 @@ fn cursor_expired() -> Refusal {
     )
 }
 
+/// The position just before `cursor`, so that a subscription after it reads `cursor`'s
+/// event first. An event's position is its write's `wal_seq` and its index within that
+/// write, so the one before a write's first event is past every index of the write
+/// before it.
+fn just_before(cursor: &Cursor) -> Cursor {
+    Cursor {
+        epoch: cursor.epoch.clone(),
+        wal_seq: if cursor.sub_index == 0 {
+            cursor.wal_seq.saturating_sub(1)
+        } else {
+            cursor.wal_seq
+        },
+        sub_index: if cursor.sub_index == 0 {
+            i64::MAX as u64
+        } else {
+            cursor.sub_index - 1
+        },
+        session: cursor.session.clone(),
+    }
+}
+
+/// Where the step a run is in the middle of began in the event log, as
+/// `(wal_seq, sub_index)`: the first control of the reply being written now. `None`
+/// between steps, and while the step has sent no control yet.
+///
+/// A reply is in flight from its first control until it is stored with every call it
+/// started finished. On OpenCode 2 a reply reaches the store only once finished, so an
+/// announced reply is in flight while unstored. Pi runs a reply's calls before the
+/// runner stores the reply, and holds the reply's start back until then, so a Pi reply
+/// is in flight while any of its calls runs, and its first control may be a call's
+/// start. A reply whose calls belong to a run no longer active is left from an earlier
+/// run, not a step of this one.
+fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
+    let active: Vec<String> = tx
+        .live_runs::<RunRecord>()?
+        .into_iter()
+        .filter(|run| run.state == "active")
+        .map(|run| run.run_id)
+        .collect();
+    if active.is_empty() {
+        return Ok(None);
+    }
+    let (_, state) = tx.transport()?;
+    let Some(controls) = state["canonical_controls"].as_object() else {
+        return Ok(None);
+    };
+    let mut newest = None;
+    for (mid, recorded) in controls {
+        if recorded["started"] != true {
+            continue;
+        }
+        // A start held back for the message's stored row hasn't gone out yet.
+        let announced = !recorded["held"].is_object();
+        let started: Vec<(&String, &Value)> = recorded["tools"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, tool)| tool["started"] == true)
+            .collect();
+        if started.iter().any(|(_, tool)| {
+            tool["run_id"]
+                .as_str()
+                .is_some_and(|run| !active.iter().any(|active| active == run))
+        }) {
+            continue;
+        }
+        let running = started.iter().any(|(_, tool)| tool["finished"] != true);
+        let writing = announced && tx.message_assignment(mid)?.is_none();
+        if !running && !writing {
+            continue;
+        }
+        let calls: Vec<String> = started.iter().map(|(call, _)| (*call).clone()).collect();
+        // Of two replies in flight, the newer one's start is where this step began.
+        newest = newest.max(tx.controls_start(mid, announced, &calls)?);
+    }
+    Ok(newest)
+}
+
 /// One open subscription, its durable position, and its change signal.
 #[derive(Debug)]
 pub struct Subscription {
@@ -111,26 +189,31 @@ impl Runner {
             None => (String::new(), 0),
         };
         let first = self.store.lineage_cursor(&session_ref, &lineage)?;
-        let before_first = first.as_ref().map(|first| Cursor {
-            epoch: first.epoch.clone(),
-            wal_seq: if first.sub_index == 0 {
-                first.wal_seq.saturating_sub(1)
-            } else {
-                first.wal_seq
-            },
-            sub_index: if first.sub_index == 0 {
-                i64::MAX as u64
-            } else {
-                first.sub_index - 1
-            },
-            session: first.session.clone(),
-        });
+        let before_first = first.as_ref().map(just_before);
         // Register before reading the position so an intervening commit still wakes us.
         let changes = self.store.changes(&session_ref);
+        // Read before the head, so the head is at or past every control of the step.
+        let step = if matches!(from, SubscribeFrom::Live) {
+            self.store.snapshot(&session_ref, step_in_flight)?
+        } else {
+            None
+        };
         let last = self.store.last_cursor(&session_ref)?;
         let after = match (from, resume) {
             (SubscribeFrom::Start, _) => before_first,
-            (SubscribeFrom::Live, _) => last.clone(),
+            // A live attach made while a step is in flight first replays that step's
+            // controls, up to the head (runner contract §7, attach replay): a reader that
+            // opens a session mid-step learns of the reply being written and of the calls
+            // already running, which no later event repeats until each call finishes.
+            (SubscribeFrom::Live, _) => match step {
+                Some((wal_seq, sub_index)) => Some(just_before(&Cursor {
+                    epoch: self.store.epoch(),
+                    wal_seq,
+                    sub_index,
+                    session: Some(Cursor::session_of(&session_ref)),
+                })),
+                None => last.clone(),
+            },
             (SubscribeFrom::After(_), Some(mut cursor)) => {
                 // A well-formed cursor the runner no longer holds: one issued for another
                 // session, from before a restore of its store (the epoch changes on
@@ -161,7 +244,12 @@ impl Runner {
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         let state = states.entry(session_ref.clone()).or_default();
         let display = state.sender.subscribe();
-        let attach = state.replay(live_ids);
+        let mut attach = state.replay(live_ids);
+        // The step in flight as it stands follows its replayed controls, opened by a
+        // reset even when it has no live words yet (a reply whose calls are running, say).
+        if step.is_some() && attach.is_empty() {
+            attach.push(json!({"type":"display_reset"}));
+        }
         let attach_order = state.order;
         Ok(Subscription {
             session_ref,
@@ -254,6 +342,12 @@ impl Runner {
             tx.session::<SessionGlance>()
         })?;
         let session_harness = session.as_ref().map(|session| session.harness.clone());
+        let keys = session.as_ref().map_or_else(Default::default, |session| {
+            super::call_identity::CallKeys::new(
+                session.session.clone(),
+                session.imported_calls.clone(),
+            )
+        });
         // A subscription opened before the session was written follows its first
         // lineage; any later change of lineage invalidates it as usual.
         if let Some(session) = session.as_ref() {
@@ -281,6 +375,7 @@ impl Runner {
         Ok(Ok(EventPage {
             events,
             harness: session_harness.unwrap_or_default(),
+            keys,
         }))
     }
 
@@ -293,7 +388,11 @@ impl Runner {
         page: EventPage,
         tools: ToolSources,
     ) -> Result<Vec<Value>, Error> {
-        let EventPage { events, harness } = page;
+        let EventPage {
+            events,
+            harness,
+            keys,
+        } = page;
         let mut result = Vec::new();
         let replaying = subscription.replay_through.as_ref().is_some_and(|through| {
             subscription
@@ -361,15 +460,41 @@ impl Runner {
                         event["event"]["call_key"] = json!(key);
                     }
                 }
-                if let Some(key) = event["event"]["call_key"].as_str() {
-                    let call = event["event"]["tool_call_id"].as_str().unwrap_or_default();
-                    let pin = self.store.snapshot(&subscription.session_ref, |tx| {
-                        if harness == "pi" {
-                            super::call_identity::pi_dispatch(tx, key, call)
-                        } else {
-                            tx.call_dispatch(key)
+                let pi = harness == crate::pi_head::HARNESS;
+                let mid = event["event"]["mid"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let call = event["event"]["tool_call_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let own = event["event"]["call_key"].as_str().map(str::to_owned);
+                // The key the call is served under, replays included: a call a moved
+                // session imported keeps its old runner's key and names that runner.
+                let served = self.store.snapshot(&subscription.session_ref, |tx| {
+                    let index = super::call_identity::index_of(tx);
+                    let keyed = if pi && !call.is_empty() {
+                        Some(keys.pi_named(&index, &mid, &call)?)
+                    } else {
+                        own.map(|own| keys.derived(&index, &mid, own)).transpose()?
+                    };
+                    let Some(keyed) = keyed else {
+                        return Ok(None);
+                    };
+                    let pin = super::call_identity::dispatch_of(tx, &keyed, &call, pi)?;
+                    Ok(Some((keyed, pin)))
+                })?;
+                if let Some((keyed, pin)) = served {
+                    event["event"]["call_key"] = json!(keyed.key);
+                    match keyed.carrier {
+                        Some(carrier) => event["event"]["call_carrier"] = json!(carrier),
+                        None => {
+                            if let Some(event) = event["event"].as_object_mut() {
+                                event.remove("call_carrier");
+                            }
                         }
-                    })?;
+                    }
                     if let Some((_, pin)) = pin {
                         event["event"]["schema_pin"] = json!(pin);
                     }
@@ -877,7 +1002,8 @@ fn message_control(tx: &mut store::Tx<'_>, event: Value) {
 /// of its tool calls starts and finishes with the times OpenCode 2 recorded on the call
 /// (`ran` and `completed`), and the message finishes with its id, its ordinal once
 /// assigned and its role (runner contract `live_events`). A call OpenCode 2 left neither completed nor failed was cut off, so it
-/// finishes `interrupted`.
+/// finishes `interrupted`. A call whose start went out while it ran (`record_canonical`)
+/// doesn't start again, and one a run's end already finished doesn't finish again.
 pub(super) fn record_stored_opencode2(
     tx: &mut store::Tx<'_>,
     message: &Value,
@@ -902,7 +1028,10 @@ pub(super) fn record_stored_opencode2(
     if live.is_some() {
         tx.put_transport(&state)?;
     }
-    if live.is_none_or(|recorded| recorded["started"] != true) {
+    if live
+        .as_ref()
+        .is_none_or(|recorded| recorded["started"] != true)
+    {
         message_control(tx, json!({"type":"message_started","mid":mid}));
     }
     for item in message["content"]
@@ -914,15 +1043,21 @@ pub(super) fn record_stored_opencode2(
         let Some(call) = item["id"].as_str() else {
             continue;
         };
+        let recorded = live.as_ref().map(|recorded| &recorded["tools"][call]);
         let key = super::call_identity::opencode2_key(message, item);
-        let mut started = json!({"type":"tool_started","mid":mid,"tool_call_id":call});
-        if let Some(at) = item["time"]["ran"].as_u64() {
-            started["started_at"] = json!(at);
+        if recorded.is_none_or(|recorded| recorded["started"] != true) {
+            let mut started = json!({"type":"tool_started","mid":mid,"tool_call_id":call});
+            if let Some(at) = item["time"]["ran"].as_u64() {
+                started["started_at"] = json!(at);
+            }
+            if let Some(key) = &key {
+                started["call_key"] = json!(key);
+            }
+            message_control(tx, started);
         }
-        if let Some(key) = &key {
-            started["call_key"] = json!(key);
+        if recorded.is_some_and(|recorded| recorded["finished"] == true) {
+            continue;
         }
-        message_control(tx, started);
         let outcome = match item["state"]["status"].as_str() {
             Some("completed") => "ok",
             Some("error") => "error",
@@ -969,6 +1104,12 @@ struct SessionGlance {
     expired_at: Option<u64>,
     #[serde(default)]
     harness: String,
+    /// The host session id and the imported calls, which a tool event's key is served
+    /// by (`call_identity::CallKeys`).
+    #[serde(default)]
+    session: String,
+    #[serde(default)]
+    imported_calls: Vec<super::call_identity::ImportedCalls>,
 }
 
 /// One tool event's call name, input and call key ([`tool_sources`]). `None` for a call
@@ -997,6 +1138,7 @@ fn wanted_tools(events: &[(Cursor, Value)]) -> Vec<(&str, &str)> {
 struct EventPage {
     events: Vec<(Cursor, Value)>,
     harness: String,
+    keys: super::call_identity::CallKeys,
 }
 
 /// The first half of reading the calls of the tool events in `events` ([`tool_sources`]),
@@ -1061,14 +1203,18 @@ fn tool_sources(
 }
 
 /// Record one canonical control frame (`{kind: "control", event}`) from a host extension
-/// that reports its own message and tool lifecycle, as Pi's does: the same controls
-/// `record_message` derives from OpenCode's native messages. Each control goes out once
-/// per message and call, however often the extension replays it after a reconnect. The
-/// extension's own run frames are dropped, since the runner starts and ends runs.
+/// that reports its own message and tool lifecycle, as Pi's does, or from OpenCode 2's
+/// driver, which reports a reply's start and each of its calls' start while the reply is
+/// written: the same controls `record_message` derives from OpenCode's native messages.
+/// Each control goes out once per message and call, however often the extension replays
+/// it after a reconnect. The extension's own run frames are dropped, since the runner
+/// starts and ends runs.
 ///
 /// This lifecycle is kept in `canonical_controls`, apart from `live_controls`, because
 /// an entry there never holds the session off a run boundary: the stored entries, not
-/// these hints, decide when a run is over. A run's end clears it.
+/// these hints, decide when a run is over. A run's end clears it, except an OpenCode 2
+/// message one of whose calls started here: that entry stays until the message is
+/// stored.
 ///
 /// Each control is written with `order`, its place among the live text frames, so a
 /// subscription merges the two lanes in the order the extension sent them.
@@ -1153,10 +1299,31 @@ fn record_canonical(
             let Some(call) = event["tool_call_id"].as_str() else {
                 return Ok(());
             };
-            // A Pi call reported running has been handed to execution, so it has its
-            // key: the assistant entry holding it and its call id
-            // (`call_identity::pi_key`). The schema pin is added when the event is served.
-            let call_key = (harness == "pi" && !call.is_empty()).then(|| format!("{mid}/{call}"));
+            // A call reported running has been handed to execution, so it has its key.
+            // On Pi: the session, the assistant entry holding it and its call id
+            // (`call_identity::CallKeys::pi`). On OpenCode 2: the message holding it and its
+            // call id (`call_identity::opencode2_key`). Two more facts are added when the
+            // event is served, because they come from the call's dispatch record:
+            // `schema_pin`, the digest of the tool definition the call was dispatched
+            // against, and, only on a call a moved session imported, `call_carrier`, naming
+            // the runner whose key the call keeps.
+            let opencode2 = harness == crate::opencode2::HARNESS;
+            let call_key = if call.is_empty() {
+                None
+            } else if harness == crate::pi_head::HARNESS {
+                let session = tx
+                    .session::<SessionRecord>()?
+                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                let keys = super::call_identity::CallKeys::of(&session);
+                Some(
+                    keys.pi_named(&super::call_identity::index_of(tx), mid, call)?
+                        .key,
+                )
+            } else if opencode2 {
+                Some(format!("{mid}/{call}"))
+            } else {
+                None
+            };
             let position = recorded["tools"].as_object().map_or(0, |tools| tools.len()) as u32;
             let tool = &mut recorded["tools"][call];
             if !tool.is_object() {
@@ -1170,16 +1337,19 @@ fn record_canonical(
                     .into_iter()
                     .rev()
                     .find(|run| run.state == "active");
+                let mut kept = false;
                 if let (Some(owner), Some(name)) = (owner, event["name"].as_str()) {
                     let input = event["arguments"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())
                         .unwrap_or_else(|| event["arguments"].clone());
+                    // Only the lineage is decoded: a session's record holds its whole plan,
+                    // hundreds of kilobytes for a session with many tools.
                     let session = tx
-                        .session::<SessionRecord>()?
+                        .session::<SessionGlance>()?
                         .ok_or(rusqlite::Error::InvalidQuery)?;
                     let ordinal = tx.entry_catalog(&session.lineage)?.end;
-                    let source = cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
+                    let mut source = cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
                         call,
                         name,
                         input,
@@ -1187,16 +1357,40 @@ fn record_canonical(
                         ordinal,
                     )
                     .with_position(position);
+                    if opencode2 {
+                        source.call_key = call_key.clone();
+                    }
                     tx.put_live_call(&owner.run_id, mid, &source)?;
                     tool["run_id"] = json!(owner.run_id);
+                    kept = true;
                 }
+                if opencode2 {
+                    // A subscriber serving a call's start reads its name and arguments
+                    // from the unfinished-call table until the message is stored, and
+                    // ends its stream with a gap when it finds none there. An OpenCode 2
+                    // call that couldn't be kept there (no run is active) starts once
+                    // its message is stored instead, as every OpenCode 2 call once did.
+                    if !kept {
+                        return Ok(());
+                    }
+                    // A run's end forgets the lifecycles it leaves open, but this one
+                    // stays until the message is stored (`record_stored_opencode2`), so
+                    // storing it neither starts nor finishes the call a second time.
+                    recorded["until_stored"] = json!(true);
+                }
+                let tool = &mut recorded["tools"][call];
                 let mut started = json!({"type":"tool_started","mid":mid,"tool_call_id":call});
                 if let Some(key) = &call_key {
                     started["call_key"] = json!(key);
                 }
+                // OpenCode 2's driver sends the time OpenCode recorded the call as run.
+                if let Some(at) = event["started_at"].as_u64() {
+                    started["started_at"] = json!(at);
+                }
                 control(tx, started);
                 tool["started"] = json!(true);
             }
+            let tool = &mut recorded["tools"][call];
             if kind == "tool_finished" && tool["finished"] != true {
                 let outcome = event["outcome"]
                     .as_str()
@@ -1892,12 +2086,15 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
         release_held(tx, &mut state, &mid)?;
         changed = true;
     }
+    // An OpenCode 2 message one of whose calls started while it ran stays too: storing it
+    // reads which of its calls already started and finished (`record_stored_opencode2`).
     if let Some(controls) = state
         .get_mut("canonical_controls")
         .and_then(Value::as_object_mut)
     {
         let before = controls.len();
-        controls.retain(|_, recorded| recorded["held"].is_object());
+        controls
+            .retain(|_, recorded| recorded["held"].is_object() || recorded["until_stored"] == true);
         changed |= controls.len() != before;
         if controls.is_empty() {
             state
@@ -2014,6 +2211,265 @@ mod display_state_tests {
     fn part(source: &str, seq: u64, text: &str) -> Value {
         json!({"type":"message.part.updated","_source":{"id":source,"seq":seq},
             "properties":{"part":{"messageID":"m","id":"p","type":"text","text":text}}})
+    }
+
+    /// OpenCode 2 stores a reply only once its calls return, so its driver sends a call's
+    /// start while the call runs. That start carries the call's name, arguments, key and
+    /// run time, and the call starts and finishes once however its reply's storing and its
+    /// run's end fall: storing the reply doesn't start it again, and a run that ended
+    /// first (stopped, or cut off by a restart) already finished it.
+    #[tokio::test]
+    async fn an_opencode2_call_started_while_it_ran_starts_and_finishes_once() {
+        for run_ends_first in [false, true] {
+            let f = super::super::stand_in::fixture();
+            let owner = super::super::stand_in::owner();
+            f.call(
+                &owner,
+                "session.send",
+                json!({"prompt":"hello","send_id":"live",
+                "model":{"provider":"anthropic","model":"claude-opus-5"}}),
+            )
+            .await
+            .unwrap();
+            let reference = owner.session_ref().unwrap();
+            // The prompt lands and its run starts.
+            f.observe(&reference).await;
+            let mut follow = f
+                .runner
+                .subscribe(&owner, &json!({"from": "live"}))
+                .await
+                .unwrap();
+            let control = |event: Value| json!({"kind":"control","role":"assistant","event":event});
+            // What the driver sends as the reply starts and as OpenCode runs its call.
+            let batch = vec![
+                control(json!({"type":"message_started","mid":"m_reply","unless_stored":true})),
+                control(
+                    json!({"type":"tool_started","mid":"m_reply","tool_call_id":"call_1",
+                    "name":"read","arguments":{"filePath":"/x"},"started_at":1234,
+                    "unless_stored":true}),
+                ),
+            ];
+            f.runner
+                .events(
+                    &reference,
+                    crate::bridge::shim_v4::EventBatch { batch, gap: false },
+                )
+                .await
+                .unwrap();
+            let mut events: Vec<Value> = f
+                .runner
+                .poll(&mut follow)
+                .unwrap()
+                .into_iter()
+                .map(|frame| frame["event"].clone())
+                .collect();
+            let started = events
+                .iter()
+                .find(|event| event["type"] == "tool_started")
+                .unwrap_or_else(|| panic!("the call didn't start while it ran: {events:?}"));
+            assert_eq!(started["name"], "read", "{started}");
+            assert_eq!(started["arguments"], r#"{"filePath":"/x"}"#, "{started}");
+            assert_eq!(started["call_key"], "m_reply/call_1", "{started}");
+            assert_eq!(started["started_at"], 1234, "{started}");
+            if run_ends_first {
+                let run = f
+                    .runner
+                    .store
+                    .snapshot(&reference, |tx| tx.live_runs::<RunRecord>())
+                    .unwrap()
+                    .into_iter()
+                    .rev()
+                    .find(|run| run.state == "active")
+                    .expect("the send's run is active")
+                    .run_id;
+                f.runner
+                    .store
+                    .write(&reference, |tx| {
+                        record_run_end(tx, &[json!({"run_id": run, "state": "cancelled"})])
+                    })
+                    .unwrap();
+            }
+            f.host.push(json!({"id":"m_reply","type":"assistant",
+                "time":{"created":1230,"completed":1240},"finish":"stop","content":[
+                    {"type":"tool","id":"call_1","name":"read",
+                        "time":{"created":1231,"ran":1234,"completed":1239},
+                        "state":{"status":"completed","input":{"filePath":"/x"},
+                            "content":[{"type":"text","text":"ok"}]}},
+                    {"type":"text","text":"done"}]}));
+            f.observe(&reference).await;
+            events.extend(
+                f.runner
+                    .poll(&mut follow)
+                    .unwrap()
+                    .into_iter()
+                    .map(|frame| frame["event"].clone()),
+            );
+            let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+            let count = |kind: &str| {
+                events
+                    .iter()
+                    .filter(|e| {
+                        e["type"] == kind
+                            && e["mid"] == "m_reply"
+                            && (e["tool_call_id"] == "call_1" || kind.starts_with("message"))
+                    })
+                    .count()
+            };
+            assert_eq!(count("message_finished"), 1, "not stored: {kinds:?}");
+            assert_eq!(count("message_started"), 1, "{kinds:?}");
+            assert_eq!(count("tool_started"), 1, "{kinds:?}");
+            assert_eq!(count("tool_finished"), 1, "{kinds:?}");
+            let finished = events
+                .iter()
+                .find(|event| event["type"] == "tool_finished")
+                .unwrap();
+            if run_ends_first {
+                assert_eq!(finished["outcome"], "cancelled", "{finished}");
+            } else {
+                assert_eq!(finished["outcome"], "ok", "{finished}");
+                assert_eq!(finished["finished_at"], 1239, "{finished}");
+            }
+            assert_eq!(finished["call_key"], "m_reply/call_1", "{finished}");
+        }
+    }
+
+    /// A reader that attaches `"live"` while a reply's call runs first gets the reply's
+    /// start and the call's start, with the call's name, arguments and key, then the
+    /// live display opened by a reset (runner contract §7, attach replay). Without them
+    /// it would show nothing running until the call finished. A live attach with no
+    /// reply in flight, before the reply starts or after it is stored, replays nothing.
+    #[tokio::test]
+    async fn a_live_attach_mid_step_replays_the_steps_controls_first() {
+        let f = super::super::stand_in::fixture();
+        let owner = super::super::stand_in::owner();
+        f.call(
+            &owner,
+            "session.send",
+            json!({"prompt":"hello","send_id":"live",
+            "model":{"provider":"anthropic","model":"claude-opus-5"}}),
+        )
+        .await
+        .unwrap();
+        let reference = owner.session_ref().unwrap();
+        // The prompt lands and its run starts; no reply is being written yet.
+        f.observe(&reference).await;
+        let frames = |subscription: &mut Subscription| -> Vec<Value> {
+            f.runner
+                .poll(subscription)
+                .unwrap()
+                .into_iter()
+                .map(|frame| json!([frame["kind"], frame["event"]]))
+                .collect()
+        };
+        let controls = |frames: &[Value]| -> Vec<Value> {
+            frames
+                .iter()
+                .filter(|frame| frame[0] == kinds::CONTROL)
+                .map(|frame| frame[1].clone())
+                .collect()
+        };
+        let mut before = f
+            .runner
+            .subscribe(&owner, &json!({"from": "live"}))
+            .await
+            .unwrap();
+        let early = frames(&mut before);
+        assert_eq!(controls(&early), Vec::<Value>::new(), "{early:?}");
+        let control = |event: Value| json!({"kind":"control","role":"assistant","event":event});
+        let batch = vec![
+            control(json!({"type":"message_started","mid":"m_reply","unless_stored":true})),
+            control(
+                json!({"type":"tool_started","mid":"m_reply","tool_call_id":"call_1",
+                "name":"read","arguments":{"filePath":"/x"},"started_at":1234,
+                "unless_stored":true}),
+            ),
+        ];
+        f.runner
+            .events(
+                &reference,
+                crate::bridge::shim_v4::EventBatch { batch, gap: false },
+            )
+            .await
+            .unwrap();
+        // The reader that followed from before the reply gets each start once.
+        let followed = frames(&mut before);
+        let kinds_of = |events: &[Value]| -> Vec<String> {
+            events
+                .iter()
+                .map(|event| event["type"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            kinds_of(&controls(&followed)),
+            ["message_started", "tool_started"],
+            "{followed:?}"
+        );
+
+        let mut mid_step = f
+            .runner
+            .subscribe(&owner, &json!({"from": "live"}))
+            .await
+            .unwrap();
+        let attached = frames(&mut mid_step);
+        let first_display = attached
+            .iter()
+            .position(|frame| frame[0] == kinds::DISPLAY)
+            .unwrap_or_else(|| panic!("no display snapshot after the replay: {attached:?}"));
+        assert_eq!(
+            attached[first_display][1],
+            json!({"type":"display_reset"}),
+            "{attached:?}"
+        );
+        let replayed = controls(&attached[..first_display]);
+        assert_eq!(
+            kinds_of(&replayed),
+            ["message_started", "tool_started"],
+            "the step's controls come first: {attached:?}"
+        );
+        assert_eq!(replayed[0]["mid"], "m_reply", "{replayed:?}");
+        assert_eq!(replayed[1]["tool_call_id"], "call_1", "{replayed:?}");
+        assert_eq!(replayed[1]["name"], "read", "{replayed:?}");
+        assert_eq!(
+            replayed[1]["arguments"], r#"{"filePath":"/x"}"#,
+            "{replayed:?}"
+        );
+        assert_eq!(replayed[1]["call_key"], "m_reply/call_1", "{replayed:?}");
+        assert_eq!(
+            controls(&attached[first_display..]),
+            Vec::<Value>::new(),
+            "{attached:?}"
+        );
+
+        // The reply is stored once its call returns: the call finishes, and nothing
+        // starts it again.
+        f.host.push(json!({"id":"m_reply","type":"assistant",
+            "time":{"created":1230,"completed":1240},"finish":"stop","content":[
+                {"type":"tool","id":"call_1","name":"read",
+                    "time":{"created":1231,"ran":1234,"completed":1239},
+                    "state":{"status":"completed","input":{"filePath":"/x"},
+                        "content":[{"type":"text","text":"ok"}]}},
+                {"type":"text","text":"done"}]}));
+        f.observe(&reference).await;
+        let mut seen = controls(&attached);
+        seen.extend(controls(&frames(&mut mid_step)));
+        let count = |kind: &str| {
+            seen.iter()
+                .filter(|event| event["type"] == kind && event["mid"] == "m_reply")
+                .count()
+        };
+        assert_eq!(count("message_started"), 1, "{seen:?}");
+        assert_eq!(count("tool_started"), 1, "{seen:?}");
+        assert_eq!(count("tool_finished"), 1, "{seen:?}");
+        assert_eq!(count("message_finished"), 1, "{seen:?}");
+
+        // With the reply stored, no reply is in flight: a live attach replays nothing.
+        let mut after = f
+            .runner
+            .subscribe(&owner, &json!({"from": "live"}))
+            .await
+            .unwrap();
+        let late = frames(&mut after);
+        assert_eq!(controls(&late), Vec::<Value>::new(), "{late:?}");
     }
 
     /// A source change resets the live display only when the old source left something

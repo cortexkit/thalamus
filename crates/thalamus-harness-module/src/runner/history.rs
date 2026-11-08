@@ -163,10 +163,7 @@ impl Runner {
             ],
         )?;
         request.mode().map_err(Refusal::invalid)?;
-        super::read::check_media_refs(
-            request.media,
-            super::groups_for_harness(self.mode, binding.harness()),
-        )?;
+        super::read::check_media_refs(request.media, super::groups_for_harness(binding.harness()))?;
         let reference = binding.session_ref()?;
         for attempt in 0..=HISTORY_RETRIES {
             // The lock is held while the session is woken and the page's bounds are read;
@@ -505,11 +502,12 @@ impl Runner {
                     .and_then(|run| run.rich_ui);
             }
         }
+        let keys = super::call_identity::CallKeys::of(session);
         // Call keys, schema pins (the tool definition each call ran under) and output
         // references, for OpenCode 2 rows.
         if profile == crate::compaction::OPENCODE2_SERIALIZER_PROFILE {
             self.store.snapshot(reference, |tx| {
-                super::call_identity::display(tx, &entry.message, &mut row)?;
+                super::call_identity::display(tx, &keys, &entry.message, &mut row)?;
                 // An OpenCode 2 reply that names no reference shows its derived empty set.
                 super::output_refs::display(tx, &entry.mid, Some(&entry.message), &mut row)
             })?;
@@ -518,7 +516,7 @@ impl Runner {
         // times, which are the times Pi stored the reply and each call's result entry.
         if profile == crate::compaction::PI_SERIALIZER_PROFILE && role == "assistant" {
             self.store.snapshot(reference, |tx| {
-                super::call_identity::display(tx, &entry.message, &mut row)
+                super::call_identity::display(tx, &keys, &entry.message, &mut row)
             })?;
             let made = super::read::pi_entry_time(&entry.message);
             let answers = self.pi_answer_times(
@@ -1205,5 +1203,93 @@ mod tests {
             "{parts}"
         );
         assert_eq!(parts[0]["call_key"], "msg_a/ws_1", "{parts}");
+    }
+
+    /// A message a module's send wrote names, beside its sender, the `send_id` that send
+    /// carried (llm-runner `send_ids`): on a read with display facts and on its raw history
+    /// entry, for the owner's send and a plan-named sender's alike. The key is the
+    /// sender's own, never the record's sender-qualified key. A default read serves
+    /// neither fact, the message's bytes are the same either way, and the model's replies
+    /// carry no send id.
+    #[tokio::test]
+    async fn a_sent_message_names_its_sends_own_key_beside_its_sender() {
+        let f = fixture();
+        f.call(
+            &owner(),
+            "session.send",
+            json!({"prompt": "from core", "send_id": "core-1",
+                "model": {"provider": "anthropic", "model": "claude-opus-5"}}),
+        )
+        .await
+        .unwrap();
+        f.host.answer(&f.host.only(), "done");
+        let reference = owner().session_ref().unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut session: SessionRecord = tx.session()?.unwrap();
+                session.senders =
+                    serde_json::from_value(json!([{"module": "aft", "idle_start": true}])).unwrap();
+                tx.put_session(&session, f.runner.now())
+            })
+            .unwrap();
+        f.observe(&reference).await;
+        f.call(
+            &crate::runner::stand_in::binding_as("aft"),
+            "session.send",
+            json!({"prompt": "from aft", "send_id": "wake-7", "delivery": ["idle_start"]}),
+        )
+        .await
+        .unwrap();
+        f.host.answer(&f.host.only(), "seen");
+        f.observe(&reference).await;
+
+        let facts = f
+            .call(
+                &owner(),
+                "session.read",
+                json!({"from_ordinal": 1, "include_display_facts": true}),
+            )
+            .await
+            .unwrap();
+        let plain = f
+            .call(&owner(), "session.read", json!({"from_ordinal": 1}))
+            .await
+            .unwrap();
+        let raw = history(&f, json!({"limit": 50})).await.unwrap();
+        let entry = |page: &Value, prompt: &str| {
+            page["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["message"]["text"] == prompt)
+                .cloned()
+                .unwrap_or_else(|| panic!("no entry holds {prompt}: {page}"))
+        };
+        for (prompt, sender, key) in [
+            ("from core", "prefrontal-core", "core-1"),
+            ("from aft", "aft", "wake-7"),
+        ] {
+            for (surface, served) in [
+                ("read", entry(&facts, prompt)),
+                ("history", entry(&raw, prompt)),
+            ] {
+                assert_eq!(served["sender"], sender, "{surface}: {served}");
+                assert_eq!(served["send_id"], key, "{surface}: {served}");
+            }
+            let default = entry(&plain, prompt);
+            assert!(default.get("send_id").is_none(), "{default}");
+            assert!(default.get("sender").is_none(), "{default}");
+            assert_eq!(entry(&facts, prompt)["message"], default["message"]);
+            assert_eq!(entry(&raw, prompt)["message"], default["message"]);
+        }
+        for page in [&facts, &raw] {
+            for served in page["messages"].as_array().unwrap() {
+                if served["role"] != "user" {
+                    assert!(served.get("send_id").is_none(), "{served}");
+                }
+            }
+        }
+        assert_eq!(facts["history_version"], plain["history_version"]);
     }
 }

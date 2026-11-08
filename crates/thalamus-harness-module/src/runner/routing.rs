@@ -2,6 +2,10 @@ use super::*;
 use crate::routing::Admission;
 use thalamus_harness::ledger::ReceiptState;
 
+#[cfg(test)]
+#[path = "tests_routing.rs"]
+mod tests_routing;
+
 impl Runner {
     pub(crate) fn routing_relay_snapshot(&self) -> Option<Value> {
         self.store

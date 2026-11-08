@@ -91,8 +91,7 @@ impl Notice {
         self.subject_for(account, module)?;
         Ok(format!("ck.{account}.live.{module}.{}.v1", self.event_name))
     }
-    /// The subject `module` publishes this notice on: the harness module, or
-    /// `thalamus-pi` for Pi heads.
+    /// The subject `module` publishes this notice on: the module hosting the session.
     pub fn subject_for(&self, account: &str, module: &str) -> Result<String, Error> {
         if self.event_name == STEP_FINISHED {
             AccountNames::derive(account)?;

@@ -4,6 +4,13 @@ use super::{decode, encode, params, OptionalExtension, Tx};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
+/// How many of a session's newest events [`Tx::controls_start`] looks through. The
+/// message it looks for is the one a run is writing now, whose controls are a few per
+/// call, so they lie far nearer the head than this. The bound keeps a live attach from
+/// reading a long session's whole log when the start isn't there (one older than the
+/// events kept, say).
+const STEP_START_SCAN: i64 = 10_000;
+
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
     Send = 0,
@@ -12,10 +19,14 @@ pub(super) enum Kind {
 }
 
 /// What the runner keeps beside a user message from the send that wrote it, never inside
-/// the message: who sent it, the caller's own id for it and its display marks.
+/// the message: who sent it, the caller's own key for that send, the caller's own id for
+/// the message and its display marks.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SendFacts {
     pub sender: Option<String>,
+    /// The `send_id` the sender gave the send (llm-runner `send_ids`), the same value a
+    /// notice of that send names.
+    pub send_id: Option<String>,
     pub client_message_id: Option<String>,
     pub marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
 }
@@ -112,7 +123,8 @@ pub(super) fn view_encoded(bytes: usize) {
 /// found from that delivery, as [`DELIVERED_MESSAGE`] is. Driven from the sends instead,
 /// it reads every send of the session for each message.
 pub(crate) const MESSAGE_SEND_FACTS: &str = "SELECT COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
-     json_extract(s.record,'$.client_message_id'), json_extract(s.record,'$.marks') \
+     json_extract(s.record,'$.client_message_id'), json_extract(s.record,'$.marks'), \
+     json_extract(s.record,'$.send_id') \
      FROM harness_delivery d INDEXED BY harness_delivery_message \
      CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
@@ -197,12 +209,20 @@ impl Tx<'_> {
         written(Kind::Run);
         // Release the run's account admissions only after the terminal state commits.
         // Collecting here covers completion, cancellation, history lineage changes
-        // and host shutdown, regardless of which runner path ends the run.
-        if value["state"]
+        // and host shutdown, regardless of which runner path ends the run. How it ended
+        // goes along, so routing can hear of a transient provider failure first.
+        if let Some(state) = value["state"]
             .as_str()
-            .is_some_and(|state| !matches!(state, "pending" | "active"))
+            .filter(|state| !matches!(*state, "pending" | "active"))
         {
-            self.finished_runs.borrow_mut().insert(id.to_owned());
+            self.finished_runs.borrow_mut().insert(
+                id.to_owned(),
+                crate::routing::RunEnd {
+                    state: state.to_owned(),
+                    error: value.get("error").filter(|e| !e.is_null()).cloned(),
+                    ended_at_ms: value["ended_at"].as_u64(),
+                },
+            );
         }
         Ok(())
     }
@@ -385,6 +405,58 @@ impl Tx<'_> {
         call: &str,
     ) -> rusqlite::Result<Option<cortexkit_role_llm_runner::tool_calls::RunToolCall>> {
         self.tx.query_row("SELECT record FROM harness_runner_live_call WHERE session_ref=?1 AND native_mid=?2 AND tool_call_id=?3 LIMIT 1", params![self.session_ref,mid,call], |row| row.get::<_,String>(0)).optional()?.map(|raw| parse(&raw,Kind::Call)).transpose()
+    }
+
+    /// Where the controls of message `mid` begin in the session's event log, as
+    /// `(wal_seq, sub_index)`: the earliest of its newest `message_started`, when
+    /// `announced` (its start went out), and the newest `tool_started` of each call in
+    /// `calls`. A call's start is looked for too because a host can report a call running
+    /// before the runner has stored, and so announced, the message holding it: Pi runs a
+    /// reply's calls before the runner takes the reply in, so their starts come first.
+    ///
+    /// `None` when the controls looked for aren't among the session's newest
+    /// [`STEP_START_SCAN`] events: an announced message's start, or for a message not
+    /// announced yet, any call's.
+    pub(crate) fn controls_start(
+        &self,
+        mid: &str,
+        announced: bool,
+        calls: &[String],
+    ) -> rusqlite::Result<Option<(u64, u64)>> {
+        let mut query = self.tx.prepare(
+            "SELECT wal_seq, sub_index, json_extract(event,'$.event.type'), json_extract(event,'$.event.tool_call_id') \
+             FROM (SELECT wal_seq, sub_index, event FROM harness_runner_event WHERE session_ref=?1 \
+                   ORDER BY wal_seq DESC, sub_index DESC LIMIT ?3) \
+             WHERE json_valid(event) AND json_extract(event,'$.event.mid')=?2 \
+               AND json_extract(event,'$.event.type') IN ('message_started','tool_started') \
+             ORDER BY wal_seq DESC, sub_index DESC",
+        )?;
+        let mut rows = query.query(params![self.session_ref, mid, STEP_START_SCAN])?;
+        let mut wanted: Vec<&String> = calls.iter().collect();
+        // A message not announced has no start to look for.
+        let mut message = !announced;
+        let mut start = None;
+        // Newest first, so every control taken is older than the one before it.
+        while let Some(row) = rows.next()? {
+            let kind: Option<String> = row.get(2)?;
+            let call: Option<String> = row.get(3)?;
+            let take = match kind.as_deref() {
+                Some("message_started") => !std::mem::replace(&mut message, true),
+                Some("tool_started") => {
+                    let before = wanted.len();
+                    wanted.retain(|wanted| Some(wanted.as_str()) != call.as_deref());
+                    wanted.len() != before
+                }
+                _ => false,
+            };
+            if take {
+                start = Some((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64));
+            }
+            if message && wanted.is_empty() {
+                break;
+            }
+        }
+        Ok(start.filter(|_| message))
     }
 
     pub(crate) fn pending_call_mids(&self) -> rusqlite::Result<Vec<String>> {
@@ -732,20 +804,32 @@ impl Tx<'_> {
         )
     }
     /// The facts kept beside user message `mid` from the send that wrote it: its sender,
-    /// its `client_message_id` and its display marks.
+    /// the sender's key for that send, its `client_message_id` and its display marks.
     pub(crate) fn message_send_facts(&self, mid: &str) -> rusqlite::Result<SendFacts> {
         // A steer may join another principal's run. Join the exact native receipt,
         // not the run owner, and keep this metadata outside the stored message.
-        let found: Option<(Option<String>, Option<String>, Option<String>)> = self
+        type Row = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let found: Option<Row> = self
             .tx
             .query_row(MESSAGE_SEND_FACTS, params![self.session_ref, mid], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })
             .optional()?;
-        let Some((sender, client_message_id, marks)) = found else {
+        let Some((sender, client_message_id, marks, record_key)) = found else {
             return Ok(SendFacts::default());
         };
         Ok(SendFacts {
+            // The record's key names the sender too; readers get the caller's own key,
+            // exactly as the send's notices name it, and only beside a sender: a record
+            // from before senders were kept holds an owner's key with no one to name.
+            send_id: record_key
+                .filter(|_| sender.is_some())
+                .map(|key| crate::runner::notices::caller_send_id(&key)),
             sender,
             client_message_id,
             marks: marks

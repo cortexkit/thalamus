@@ -6,6 +6,14 @@ use cortexkit_compaction_view::render::PlanItem;
 use cortexkit_compaction_view::PLAN_VERSION;
 
 use super::host_plan;
+
+/// Rules under which no signed part binds, as a model that signs nothing has.
+fn unbound() -> cortexkit_role_compaction::rules::ProviderRules {
+    cortexkit_role_compaction::rules::ProviderRules::new(
+        cortexkit_role_compaction::rules::SignedParts::None,
+        cortexkit_role_compaction::rules::EditCost::Suffix,
+    )
+}
 use crate::neutral::{number, opencode2, Known};
 
 /// A window numbered above `checkpoint`, after a cut whose message none of these tests'
@@ -65,7 +73,14 @@ fn a_view_becomes_items_with_the_parts_it_drops_named() {
             ),
         ],
     );
-    let plan = host_plan(&entries, Some(&view), PLAN_VERSION, Some(&window(20))).unwrap();
+    let plan = host_plan(
+        &entries,
+        Some(&view),
+        PLAN_VERSION,
+        Some(&window(20)),
+        &unbound(),
+    )
+    .unwrap();
     let wire = serde_json::to_value(&plan).unwrap();
     let items: Vec<(&str, &str)> = wire["items"]
         .as_array()
@@ -90,7 +105,7 @@ fn a_view_becomes_items_with_the_parts_it_drops_named() {
 #[test]
 fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoint() {
     let entries = entries();
-    let plan = host_plan(&entries, None, PLAN_VERSION, Some(&window(20))).unwrap();
+    let plan = host_plan(&entries, None, PLAN_VERSION, Some(&window(20)), &unbound()).unwrap();
     assert_eq!(plan.items.len(), 4);
     assert!(plan.drop.is_empty());
     // A part the view drops still holds its number, so newer parts never reuse it.
@@ -120,7 +135,14 @@ fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoi
             },
         )],
     );
-    let plan = host_plan(&entries, Some(&last), PLAN_VERSION, Some(&window(20))).unwrap();
+    let plan = host_plan(
+        &entries,
+        Some(&last),
+        PLAN_VERSION,
+        Some(&window(20)),
+        &unbound(),
+    )
+    .unwrap();
     // A message left with no part is left out whole.
     let named: Vec<&str> = plan
         .items
@@ -132,7 +154,7 @@ fn with_no_view_everything_is_kept_and_an_empty_session_counts_from_the_checkpoi
         .collect();
     assert_eq!(named, ["u1", "a1", "u2", "u3"]);
     assert_eq!(plan.last_tag, 25);
-    let empty = host_plan(&[], None, PLAN_VERSION, Some(&window(7))).unwrap();
+    let empty = host_plan(&[], None, PLAN_VERSION, Some(&window(7)), &unbound()).unwrap();
     assert_eq!(
         (empty.items.len(), empty.through, empty.last_tag),
         (0, None, 7)
@@ -370,6 +392,7 @@ fn pi_render_case() -> Value {
         Some(&view),
         PLAN_VERSION,
         Some(&window(checkpoint)),
+        &unbound(),
     )
     .unwrap();
     json!({"name": "every_kind_with_a_cut_drops_and_replaces", "rows": rows,
@@ -391,7 +414,7 @@ fn an_estimate_counts_only_what_the_view_renders() {
         .push(json!({"id": "u1", "type": "user", "time": {"created": 3}, "text": "new question"}));
     let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
     number(0, &mut entries);
-    let whole = super::rendered_tokens(&entries, None, None);
+    let whole = super::rendered_tokens(&entries, None, None, &unbound());
     assert!(whole > 20_000, "{whole}");
     let view = View::seal(
         1,
@@ -411,7 +434,7 @@ fn an_estimate_counts_only_what_the_view_renders() {
             ),
         ],
     );
-    let cut = super::rendered_tokens(&entries, Some(&view), None);
+    let cut = super::rendered_tokens(&entries, Some(&view), None, &unbound());
     assert!(
         (100..200).contains(&cut),
         "the cut history was counted: {cut}"
@@ -681,8 +704,14 @@ fn ride_cases(transcript: &RideTranscript) -> Vec<Value> {
         .into_iter()
         .map(|(name, edits, version, rides)| {
             let view = View::seal(1, edits.clone());
-            let plan =
-                host_plan(entries, (!edits.is_empty()).then_some(&view), version, None).unwrap();
+            let plan = host_plan(
+                entries,
+                (!edits.is_empty()).then_some(&view),
+                version,
+                None,
+                &unbound(),
+            )
+            .unwrap();
             let mut case = transcript.host.clone();
             case["name"] = json!(name);
             case["entries"] = json!(entries);

@@ -21,7 +21,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 
 | Crate | What it holds |
 |---|---|
-| `thalamus-harness-module` | The `ck-thalamus-harness` binary and both modules. |
+| `thalamus-harness-module` | The `ck-thalamus-harness` binary: the `thalamus-harness` module and its offline commands. |
 | `thalamus-harness` | Host-independent parts: the adapter contract, the delivery ledger and the runner's base chain (`ledger/`), process identity, session-event v1 types and vectors, and the agent-data store. |
 | `thalamus-harness-opencode` | Launches private OpenCode 2 servers and checks their versions (`host`), and the client for the OpenCode 2 server's API (`v2`, over the loopback client in `http`). |
 | `thalamus-harness-pi` | Pi launch and stop ladder, the RPC client, and read-only readers of Pi's session journal (`content`, `history`). |
@@ -36,7 +36,7 @@ Inside `crates/thalamus-harness-module/src/`:
 
 | Path | What it holds |
 |---|---|
-| `main.rs`, `cli.rs`, `config.rs` | Command line, offline commands, module mode and the `thalamus-pi` configuration. |
+| `main.rs`, `cli.rs`, `config.rs` | Command line, offline commands and the module's configuration, its `pi` section included. |
 | `wire.rs`, `health.rs`, `logging.rs` | Daemon handshake and manifest, frame loop, health and logs. |
 | `runner.rs`, `runner/` | The llm-runner role: admission, sends, runs, reads, subscriptions, plan changes, retention, forks (`runner/fork*`), session exports (`runner/export.rs`) and stop everything (`runner/stop_all.rs`); `runner/store/` holds its records and the message index. |
 | `neutral/`, `runner/compaction.rs`, `compaction/` | The compaction contract: per-host entry mapping, Setup, notices, rides, views, render plans. |
@@ -46,7 +46,7 @@ Inside `crates/thalamus-harness-module/src/`:
 | `routing.rs`, `routing/` | The routing relay for account choices. |
 | `session_events.rs`, `session_events/` | Session-event publication and `events_get`. |
 | `high_water.rs`, `removals.rs`, `restore_install.rs`, `engram_catalog.rs` | Restore detection, the removals journal, `restore-install` and the backup catalog. |
-| `moved_view.rs`, `session_rows.rs` | Offline commands that help move a session onto the runner. |
+| `moved_view.rs`, `session_rows.rs`, `move_sessions.rs` | Offline commands that help move a session onto the runner; `move-sessions` copies sessions another runner hosted into this module's store. |
 | `claude_code.rs`, `claude_code/` | The Claude Code host: one process per session, the session-file reader, the loopback gateway, the MCP tool server, tool names, and the roots file Astrocyte reads. |
 | `vault_relay.rs`, `vault_relay/` | The vault relay for auth plugins inside a host. |
 | `bridge/` | The window transport hosts report their stored messages over (`shim_v4.rs`: the routes the Pi extension uses to send session entries and receive deliveries, and the batch types every host's driver hands the runner), and `shim.rs`, whose `harness_shim` chain an existing store still holds. |

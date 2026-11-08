@@ -1,14 +1,14 @@
 # Thalamus Pi extension
 
 TypeScript with no build step: Pi loads the `.ts` sources as they are, and
-`npm run typecheck` checks them against Pi 1.5.0's own declarations. Every Pi head that `thalamus-pi` runs loads it: the module
+`npm run typecheck` checks them against Pi 1.5.0's own declarations. Every Pi head that the `thalamus-harness` module runs loads it: the module
 starts each head headless as
 `pi --mode rpc --session <session file> --no-extensions -e <dir>/index.ts -e <anthropic-auth>`,
 with this folder staged for the module's build as
-`<thalamus-pi data folder>/pi-extension-<first nine hex digits of the commit>/`. The
+`<module data folder>/pi-extension-<first nine hex digits of the commit>/`. The
 extension attaches the head's session to the module and, from then on, makes every model
 request carry only what the module plans for it. A head attaches only from Pi 1.5.0, the
-release `thalamus-pi` starts every head from.
+release the module starts every head from.
 
 On Pi, as measured on Pi 1.3.0 (`test/live.py`), a handler that throws in `context` or
 `before_provider_request` does **not** stop the provider request; only `ctx.abort()`
@@ -19,7 +19,7 @@ abort.
 
 `index.ts` chooses a path from the environment. With no module launch variables (no
 `THALAMUS_BRIDGE_*`, `THALAMUS_PI_VERSION` or `THALAMUS_PI_LIFECYCLE_GENERATION`) it
-registers head mode, which is how every head runs: `thalamus-pi` refuses those variables in
+registers head mode, which is how every head runs: the module refuses those variables in
 a head's configured environment.
 
 With launch variables present it takes the module-launched path instead (`launch.ts`,
@@ -32,7 +32,7 @@ mode. The module no longer starts Pi with launch variables.
 
 ### Who controls what
 
-`thalamus-pi` starts each head as
+The module starts each head as
 `pi --mode rpc --session <file> --no-extensions -e <this extension> -e <anthropic-auth>` and
 holds Pi's RPC pipe. The module reads from Pi's own RPC events whether a turn runs
 (`agent_start`, `agent_settled`, and `get_state` at attach), stops a turn (`clear_queue`,
@@ -82,9 +82,10 @@ emits `session_start`
 
 ### Attaching
 
-`head/connect.ts` reads the discovery file `$THALAMUS_HEAD_DISCOVERY_FILE`, or
-`$XDG_RUNTIME_DIR/thalamus-pi-heads.json`, falling back to
-`~/.local/share/cortexkit/thalamus-pi-heads.json`. The module publishes it atomically as
+`head/connect.ts` reads the discovery file `$THALAMUS_HEAD_DISCOVERY_FILE`, which the
+module sets for every head it starts, falling back to
+`<data home>/cortexkit/thalamus-harness/pi-heads.json` (`$XDG_DATA_HOME`, or
+`~/.local/share`). The module publishes it atomically as
 a regular file, mode **0600** owned by the current user on Unix, or with an owner-only
 access-control list (DACL) on Windows:
 
@@ -124,7 +125,9 @@ admits the session, and answers `run_control` and its initial state:
   render plan. The request is rendered from Pi's own journal under that plan, and a
   failure aborts it. An answer with no plan and nothing to add leaves Pi's request as Pi
   built it, and once the module answers that it need not be asked on every request
-  (`per_request: false`), the extension stops asking for that session.
+  (`per_request: false`), the extension stops asking for the rest of that run. Each
+  run's first request asks again, since a plan change applied at a run's start may give
+  the session a compaction provider.
 - **Tools.** The plan's tools are registered with `pi.registerTool` and made the active
   set, so Pi's built-in tools are off. A call runs in the module (`/pi/tools/execute`).
   Pi validates a call against a coerced copy of its arguments and gives the tool that

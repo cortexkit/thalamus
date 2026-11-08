@@ -157,6 +157,13 @@ pub(crate) struct PendingPlan {
     /// Setup. Only the item's provider, preset, params and tag rendering are fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_composition: Option<Map<String, Value>>,
+    /// The compaction item the change adds to a session that has none. It takes effect
+    /// with the rest of the change, and the session's next model step calls Setup to
+    /// that provider for the history it already has (compaction contract S1). Absent
+    /// when the session keeps the item it has, or has none and gains none. Boxed, as the
+    /// session's record holds a pending change inline and is held in many deep futures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_added: Option<Box<crate::neutral::session::Item>>,
     /// The new plan's tool definitions, kept only for a host that installs them itself
     /// (`Host::reinstalls_in_place`): it is handed them at its next run's start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,18 +203,42 @@ pub(crate) fn surface(session: &SessionRecord) -> Value {
     })
 }
 
-/// Whether two compaction items agree on what a session keeps for its life: the
-/// provider, its preset and params. The composition is not one of them: it lists every
-/// provider's tools, which a change may replace.
-fn same_fixed_members(
+/// What a plan change does to the session's compaction item, measured against the plan
+/// in effect (compaction contract W2.5, llm-runner §10.2).
+#[derive(Debug, PartialEq)]
+enum CompactionChange {
+    /// The provider, preset and params stay as they are. The composition may change: it
+    /// lists every provider's tools, which a change may replace.
+    Kept,
+    /// A session without a compaction item gains one. Accepted: once the change applies
+    /// at a run's start, the session is compacted by that provider from its next step on,
+    /// which calls Setup for the history it already has.
+    Added,
+    /// The item is removed, or its provider, preset or params change. Refused: the
+    /// provider's state for the session belongs to that item.
+    Refused,
+}
+
+fn compaction_change(
     new: Option<&crate::neutral::session::Item>,
     current: Option<&crate::neutral::session::Item>,
-) -> bool {
+) -> CompactionChange {
     match (new, current) {
-        (None, None) => true,
-        (Some(new), Some(current)) => !new.fixed_members_differ(current),
-        _ => false,
+        (None, None) => CompactionChange::Kept,
+        (Some(_), None) => CompactionChange::Added,
+        (Some(new), Some(current)) if !new.fixed_members_differ(current) => CompactionChange::Kept,
+        _ => CompactionChange::Refused,
     }
+}
+
+/// The refusal for a change that removes the session's compaction item or changes its
+/// provider, preset or params: compaction contract W2.5 names this exact detail.
+fn compaction_refusal() -> Refusal {
+    Refusal::new(
+        errors::INVALID_PARAMS,
+        "a change may add a compaction item to a session without one, but not remove or change the session's item",
+        Some(json!({"field": "plan.compaction_item"})),
+    )
 }
 
 /// A failed restart attempt for the pending change. The runner relaunches the host on the
@@ -375,7 +406,7 @@ impl Runner {
         let Some(session) = self.owned(binding)? else {
             return Err(Refusal::not_owner(None));
         };
-        let groups = super::groups_for_harness(self.mode, &session.harness);
+        let groups = super::groups_for_harness(&session.harness);
         super::plan_notes::check_refresh_policy(&request, groups).map_err(Refusal::invalid)?;
         self.live_session(&session_ref, &session)?;
         let identity = plan::identity(&request.plan)?;
@@ -385,7 +416,7 @@ impl Runner {
         let spec = plan::PlanSpec::decode_with(
             &request.plan,
             self.implements_compaction_for(&session.harness),
-            super::groups_for_harness(self.mode, &session.harness),
+            super::groups_for_harness(&session.harness),
             self.declares_cache_policy(&session.harness),
         )?;
         // The plan's model is checked before anything is accepted (`head_selection`).
@@ -398,19 +429,21 @@ impl Runner {
                 &session.project_root,
             )
             .await?;
-        // A change replaces the tools, the system text and the plan's senders. The
-        // compaction provider and whether the session is interactive are fixed for its
-        // life, so a plan that alters either is refused.
-        let current_compaction = session.compaction.as_ref();
+        // A change replaces the tools, the system text and the plan's senders. It may add
+        // a compaction item to a session without one, but never remove the item or change
+        // its provider, preset or params (compaction contract W2.5). Whether the session
+        // is interactive is fixed for its life. Each refusal names its own cause.
+        let compaction = compaction_change(spec.compaction.as_ref(), session.compaction.as_ref());
+        if compaction == CompactionChange::Refused {
+            return Err(compaction_refusal());
+        }
         let interactive = self
             .store
             .snapshot(&session_ref, |tx| tx.commands_interactive())?;
-        if !same_fixed_members(spec.compaction.as_ref(), current_compaction)
-            || interactive.is_some_and(|interactive| interactive != spec.interactive)
-        {
+        if interactive.is_some_and(|interactive| interactive != spec.interactive) {
             return Err(Refusal::new(
                 errors::INVALID_PARAMS,
-                "a change may not alter the session's compaction provider or interactivity",
+                "a change may not alter whether the session is interactive",
                 Some(json!({"field": "plan", "problem": "fixed_member_changed"})),
             ));
         }
@@ -443,7 +476,7 @@ impl Runner {
         .await??;
         let senders = super::delivery::validate_senders(
             &request.plan,
-            super::groups_for_harness(self.mode, &session.harness),
+            super::groups_for_harness(&session.harness),
         )?;
         // The fetch ran without the session's guard: start again from its record. Another
         // change may have been accepted meanwhile, so this one is ordered against the
@@ -454,6 +487,12 @@ impl Runner {
         };
         if let Some(answer) = standing(&read, &request, &identity)? {
             return Ok(answer);
+        }
+        // A change applied meanwhile may have given the session the item this one adds,
+        // or another: what this change does to the item is judged against the record now.
+        let compaction = compaction_change(spec.compaction.as_ref(), read.compaction.as_ref());
+        if compaction == CompactionChange::Refused {
+            return Err(compaction_refusal());
         }
         // Boxed, as the record is held while the change applies below.
         let read = Box::new(read);
@@ -517,6 +556,11 @@ impl Runner {
                 .compaction
                 .as_ref()
                 .map(|item| item.composition.clone()),
+            compaction_added: spec
+                .compaction
+                .clone()
+                .filter(|_| compaction == CompactionChange::Added)
+                .map(Box::new),
             tool_definitions: self
                 .host_for(&session)
                 .is_ok_and(|host| host.reinstalls_in_place())
@@ -604,7 +648,7 @@ impl Runner {
         // `notes_until_rebuild` is a policy only a runner declaring `plan_notes` takes.
         cortexkit_role_llm_runner::plan_notes::check_policy(
             &request.policy,
-            super::groups_for_harness(self.mode, &session.harness),
+            super::groups_for_harness(&session.harness),
         )
         .map_err(Refusal::invalid)?;
         self.live_session(&session_ref, &session)?;
@@ -816,7 +860,25 @@ impl Runner {
             }
         }
         self.commit_change(session_ref, session, &pending, pending.tools_changed)?;
+        self.set_up_added_provider(session_ref, &pending).await;
         Ok(true)
+    }
+
+    /// After a change that added a compaction item applied, its provider gets Setup again
+    /// at the session's next step ([`crate::neutral::session::Compaction::setup_again`]):
+    /// a step rendered while the install was offered may have set it up already, and its
+    /// calls before the change applied were refused.
+    async fn set_up_added_provider(&self, session_ref: &str, pending: &PendingPlan) {
+        if pending.compaction_added.is_none() {
+            return;
+        }
+        let Some(compaction) = self.compaction() else {
+            return;
+        };
+        if let Err(error) = compaction.sessions.setup_again(session_ref).await {
+            tracing::warn!(target: "runner", session = %session_ref, %error,
+                "the added compaction provider's next Setup could not be recorded");
+        }
     }
 
     /// Put `pending` in effect on `session`, whose host now runs it, and record it.
@@ -855,6 +917,17 @@ impl Runner {
         ) {
             compaction.composition = composition.clone();
         }
+        // An added compaction item: from the next model step on, the session is compacted
+        // by that provider, which first gets Setup for the history already there.
+        let cleaned_before = session.cleans_replies();
+        if session.compaction.is_none() {
+            session.compaction = pending.compaction_added.as_deref().cloned();
+        }
+        // Requests now render tag numbers, so replies are served cleaned of the tags the
+        // model echoes. Replies stored before were sealed over their uncleaned form: the
+        // reseal pass moves them to the cleaned form's digest, as it does for a session
+        // recorded before replies were served cleaned.
+        let starts_cleaning = !cleaned_before && session.cleans_replies();
         let generations = (session.baseline.accepted_generation, pending.generation);
         let rungs = session.baseline.rungs.clone();
         let capabilities = session.baseline.session_capabilities.clone();
@@ -888,6 +961,9 @@ impl Runner {
             if drop_prefix {
                 tx.drop_system_prefix()?;
             }
+            if starts_cleaning {
+                tx.unmark_replies_resealed()?;
+            }
             tx.put_session(&session, now)?;
             tx.event(
                 json!({"event": "plan_applied", "generation": pending.generation,
@@ -895,6 +971,16 @@ impl Runner {
             );
             Ok(())
         })?;
+        // Whether the session's replies are served cleaned is remembered per session;
+        // the next read asks the record again.
+        if starts_cleaning {
+            self.store.content.forget_cleans(session_ref);
+        }
+        if let Some(item) = &pending.compaction_added {
+            tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
+                provider = %item.provider, preset = %item.preset,
+                "a plan change added a compaction provider; its next step calls Setup");
+        }
         // A plugin that stays up learns the new surface from this push before the next
         // request.
         self.store.window_changed(session_ref);
@@ -1036,6 +1122,7 @@ impl Runner {
             };
             self.commit_change(session_ref, session, &pending, false)
                 .map_err(|error| Refusal::transient(&error.to_string()))?;
+            self.set_up_added_provider(session_ref, &pending).await;
             return Ok(applied);
         }
         if pending.required {
@@ -1206,3 +1293,6 @@ pub(super) fn registration_difference(
     }
     None
 }
+
+#[cfg(test)]
+mod tests;

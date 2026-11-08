@@ -13,9 +13,9 @@ not open a public issue for an unpatched vulnerability.
 ## Threat model
 
 Thalamus runs on one machine, as the user who runs the subconscious daemon. One
-binary, `ck-thalamus-harness`, runs as two modules: `thalamus-harness`, which hosts
-OpenCode 2 sessions on one shared OpenCode 2 server, and `thalamus-pi`, which runs Pi
-heads headless. They handle that user's conversations. Their boundaries are the
+binary, `ck-thalamus-harness`, runs as one module, `thalamus-harness`, which hosts
+OpenCode 2 sessions on one shared OpenCode 2 server, runs Pi heads headless and hosts
+Claude Code sessions. It handles that user's conversations. Their boundaries are the
 loopback interface with a token on every endpoint, the identities the daemon attests,
 and the file permissions of the user's account. Thalamus is not a sandbox against a
 compromised account.
@@ -48,7 +48,7 @@ of its own:
 |---|---|
 | The `thalamus-harness` endpoint the OpenCode 2 plugin calls (`/oc2/*`) | 32 random bytes, new at each module start, handed to the server's plugin on an inherited pipe (`THALAMUS_BRIDGE_TOKEN_FD`), never in the environment or a file. A wrong token gets `401 {"error":"not_admitted"}`; a session the module does not host gets `{"managed": false}`. |
 | The OpenCode 2 server's own API | A password set at each server start and sent as Basic auth. It is also written, owner-only, to `opencode2-attach.json` in the module's data folder so a person can attach to a session. |
-| The `thalamus-pi` endpoint the Pi extension calls (`/pi/*`) | A boot token, 32 random bytes new at each module start, published with the address in an owner-only discovery file. The boot token can only open a session (`/pi/open`); the reply carries a token for that session alone, which every other route requires. A module restart invalidates them all. |
+| The `thalamus-harness` endpoint the Pi extension calls (`/pi/*`) | A boot token, 32 random bytes new at each module start, published with the address in an owner-only discovery file. The boot token can only open a session (`/pi/open`); the reply carries a token for that session alone, which every other route requires. A module restart invalidates them all. |
 
 The module refuses a token of the wrong length at once, and compares one of the right
 length without stopping at the first differing byte. The Pi endpoint's rules are
@@ -115,14 +115,14 @@ of diagnostic bundles.
 
 A process running as the same user **can** read every owner-only file: the stores, the
 OpenCode 2 database, Pi's session journals, the daemon's connection file, the discovery
-file and the attach file. With those it can open a Pi head session on the `thalamus-pi`
+file and the attach file. With those it can open a Pi head session on the Pi attach
 endpoint and drive the OpenCode 2 server's API. It can alter owner-writable
 configuration and binaries, and inspect process memory where the operating system
 permits it.
 
-It **cannot** act as `thalamus-harness` or `thalamus-pi` towards the daemon merely by
-claiming the name: those identities come from the daemon's check of each module's
-launch nonce. It cannot obtain a provider credential from the modules, which hold none.
+It **cannot** act as `thalamus-harness` towards the daemon merely by claiming the
+name: that identity comes from the daemon's check of the module's launch nonce. It
+cannot obtain a provider credential from the module, which holds none.
 
 Protect the daemon, the module binary, its data folders and the user account as one
 trust boundary.

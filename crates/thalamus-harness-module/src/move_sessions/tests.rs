@@ -1,0 +1,666 @@
+//! `move-sessions` on stores laid out as the module lays them out: a session's rows are
+//! copied under its new reference, only the members naming the session change, and every
+//! refusal leaves the target as it was.
+use super::*;
+use rusqlite::params;
+use serde_json::json;
+
+const SESSION: &str = "0190f2c4-pi-session";
+
+/// A store at `path` with every table a start creates for the ledger, the runner, its
+/// compaction and session events, closed as a clean stop closes it.
+fn store_at(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let (store, ledger) = crate::tests::open(path);
+    // A first start records the display rules it serves under.
+    crate::runner::store::Store::open(store.clone())
+        .unwrap()
+        .raise_history_for_display_rules(1)
+        .unwrap();
+    crate::neutral::store::CompactionStore::open(store.clone()).unwrap();
+    crate::session_events::store::Bodies::open(store.clone()).unwrap();
+    let high_water = ledger.lock().unwrap().high_water().unwrap();
+    high_water.close().unwrap();
+    drop(high_water);
+    drop(ledger);
+    drop(store);
+}
+
+struct Stores {
+    _root: tempfile::TempDir,
+    from: PathBuf,
+    to: PathBuf,
+    from_ref: String,
+    to_ref: String,
+}
+
+fn args(stores: &Stores, dry_run: bool) -> Args {
+    Args {
+        from: stores.from.clone(),
+        to: stores.to.clone(),
+        runner_from: "thalamus-pi".into(),
+        harness: "pi".into(),
+        sessions: vec![SESSION.into()],
+        dry_run,
+    }
+}
+
+/// A part of the session record, stored apart from it by its digest.
+fn part() -> (String, String) {
+    let json = json!({"plan": {"tools": ["read"]}}).to_string();
+    (sha256(json.as_bytes()), json)
+}
+
+/// The session's event body naming it, as the publisher stores it.
+fn body(reference: &str) -> String {
+    format!(
+        r#"{{"v":1,"event":"turn_started","session_ref":"{reference}","harness":"pi","seq":1,"turn":"t1"}}"#
+    )
+}
+
+/// A source store holding one Pi head the old runner hosted, never adopted, with a
+/// part, two entries, a send, two event batches, a published event, a finished tool call
+/// whose key contains the old reference's text, its dispatch record and its receipt; and
+/// an empty target store.
+fn stores(owner: &str) -> Stores {
+    let root = tempfile::tempdir().unwrap();
+    let from = root.path().join("thalamus-pi/store.db");
+    let to = root.path().join("thalamus-harness/store.db");
+    store_at(&from);
+    store_at(&to);
+    let from_ref = session_ref("thalamus-pi", "pi", SESSION);
+    let to_ref = session_ref(crate::MODULE_ID, "pi", SESSION);
+    let (digest, json) = part();
+    let record = json!({
+        "harness": "pi", "project_root": "/work", "session": SESSION, "lineage": "lin_1",
+        "lineage_no": 1, "history_version": 3, "lineage_generation": 0, "render_seq": 4,
+        "owner": {"principal": {"kind": "reserved", "module_id": owner}, "scope_owner": null},
+        "key": format!("runner:{from_ref}:1"),
+        "launch": {"session_ref": from_ref, "project_root": "/work"},
+        "frozen": {"$part": digest},
+        "baseline": {}, "admission_send_id": "", "last_activity": 1,
+    });
+    let conn = Connection::open(&from).unwrap();
+    conn.execute(
+        "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,?2,7)",
+        params![from_ref, record.to_string()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO harness_runner_session_part(digest,json) VALUES (?1,?2)",
+        params![digest, json],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO runner_retention VALUES (?1,0,0)", [&from_ref])
+        .unwrap();
+    for (mid, ordinal, at) in [("e1", 1, 100), ("e2", 2, 200)] {
+        conn.execute(
+            "INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4)",
+            params![from_ref, mid, ordinal, at],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO harness_runner_send(session_ref,send_id,seq,record) VALUES (?1,'send-1',1,?2)",
+        params![
+            from_ref,
+            json!({"delivery_id": format!("{from_ref}:d1")}).to_string()
+        ],
+    )
+    .unwrap();
+    for wal in [1, 2] {
+        conn.execute(
+            "INSERT INTO harness_runner_event(session_ref,wal_seq,sub_index,event) VALUES (?1,?2,0,?3)",
+            params![from_ref, wal, json!({"event": {"type": "tool_started", "mid": "e2",
+                "tool_call_id": "toolu_1", "call_key": "e2/toolu_1"}}).to_string()],
+        )
+        .unwrap();
+    }
+    let published = body(&from_ref);
+    conn.execute(
+        "INSERT INTO harness_event_body(event_key,event_name,body,digest,session_ref,agent,scope,retained_at,published_at) \
+         VALUES (?1,'turn_started',?2,?3,?4,NULL,NULL,5,6)",
+        params![format!("{from_ref}:turn_started:1"), published, sha256(published.as_bytes()), from_ref],
+    )
+    .unwrap();
+    insert_call(&conn, &from_ref, &planted(&from_ref), "done");
+    conn.execute(
+        "INSERT INTO harness_runner_call_dispatch(session_ref,call_key,module_id,schema_pin) VALUES (?1,'e2/toolu_1','aft','tp1:read:abc:1')",
+        [&from_ref],
+    )
+    .unwrap();
+    let receipt = json!({"state": {"state": "landed"}});
+    conn.execute(
+        "INSERT INTO harness_delivery(id,session,state,receipt,caller_namespace,caller_id) VALUES (?1,?2,'landed',?3,'core',?1)",
+        params![format!("{from_ref}:d1"), SESSION, receipt.to_string()],
+    )
+    .unwrap();
+    Stores {
+        _root: root,
+        from,
+        to,
+        from_ref,
+        to_ref,
+    }
+}
+
+/// A call key that contains the old reference's text, as no key minted here does: the
+/// move must copy it byte for byte, never rewrite the reference wherever it appears.
+fn planted(from_ref: &str) -> String {
+    format!("{from_ref}/toolu_planted")
+}
+
+fn insert_call(conn: &Connection, session_ref: &str, key: &str, state: &str) {
+    conn.execute(
+        "INSERT INTO harness_runner_tool_call(session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches,withdrawal,changed_at) \
+         VALUES (?1,?2,'toolu_planted','inc','aft','read','tp1:read:abc:1','d',NULL,NULL,'{}',1,?3,NULL,'pk',1,NULL,1)",
+        params![session_ref, key, state],
+    )
+    .unwrap();
+}
+
+fn read(path: &Path) -> Connection {
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
+fn clock(path: &Path, family: &str) -> u64 {
+    read(path)
+        .query_row(
+            "SELECT value FROM high_water_clock WHERE family=?1",
+            [family],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Every row the target holds for `reference`, by table.
+fn held(path: &Path, reference: &str) -> BTreeMap<String, usize> {
+    let conn = read(path);
+    let mut rows = BTreeMap::new();
+    for table in tables_of(&conn).unwrap() {
+        let columns = columns_of(&conn, &table).unwrap();
+        let column = if table == "runner_retention" {
+            "session"
+        } else if columns.iter().any(|c| c == "session_ref") {
+            "session_ref"
+        } else {
+            continue;
+        };
+        let n = count(&conn, &table, column, reference).unwrap();
+        if n > 0 {
+            rows.insert(table, n);
+        }
+    }
+    rows
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_session_keeps_its_rows_under_its_new_reference() {
+    let stores = stores("thalamus-pi");
+    let source_bytes = std::fs::read(&stores.from).unwrap();
+    let before: BTreeMap<&str, u64> = [
+        "runner_lineage",
+        "runner_renders",
+        "runner_event_log",
+        "session_event",
+    ]
+    .into_iter()
+    .map(|family| (family, clock(&stores.to, family)))
+    .collect();
+    let report = move_sessions(&args(&stores, false)).unwrap();
+    let moved = &report.sessions[0];
+    assert_eq!(
+        (moved.from_ref.as_str(), moved.to_ref.as_str()),
+        (stores.from_ref.as_str(), stores.to_ref.as_str())
+    );
+    assert_eq!(
+        moved.through,
+        Some(Through {
+            mid: "e2".into(),
+            ordinal: 2,
+            written_at: 200
+        })
+    );
+    // Every row the source held for the session, and nothing under the old reference.
+    let mut expected = moved.rows.clone();
+    expected.remove("harness_delivery");
+    assert_eq!(held(&stores.to, &stores.to_ref), expected);
+    assert!(held(&stores.to, &stores.from_ref).is_empty());
+    assert_eq!(
+        std::fs::read(&stores.from).unwrap(),
+        source_bytes,
+        "the source is only read"
+    );
+
+    let target = read(&stores.to);
+    let record: Value = serde_json::from_str(
+        &target
+            .query_row(
+                "SELECT record FROM harness_runner_session WHERE session_ref=?1",
+                [&stores.to_ref],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["launch"]["session_ref"], stores.to_ref.as_str());
+    assert_eq!(
+        record["owner"]["principal"],
+        json!({"kind": "reserved", "module_id": "thalamus-harness"}),
+        "a head the old runner owned until adopted is this module's"
+    );
+    assert_eq!(
+        record["imported_calls"],
+        json!([{"carrier": "thalamus-pi", "through": {"mid": "e2", "ordinal": 2, "written_at": 200}}])
+    );
+    // Every other member as it was, the host key naming the old reference included.
+    assert_eq!(record["key"], format!("runner:{}:1", stores.from_ref));
+    assert_eq!(record["history_version"], 3);
+    let (digest, json) = part();
+    assert_eq!(
+        target
+            .query_row(
+                "SELECT json FROM harness_runner_session_part WHERE digest=?1",
+                [&digest],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+        json
+    );
+
+    // The event body names the new reference, and nothing else in it changed.
+    let (key, published, published_digest): (String, String, String) = target
+        .query_row(
+            "SELECT event_key, body, digest FROM harness_event_body WHERE session_ref=?1",
+            [&stores.to_ref],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(published, body(&stores.to_ref));
+    assert_eq!(published_digest, sha256(published.as_bytes()));
+    assert_eq!(key, format!("{}:turn_started:1", stores.to_ref));
+
+    // Call keys, send records and delivery ids are copied byte for byte.
+    let planted_key: String = target
+        .query_row(
+            "SELECT call_key FROM harness_runner_tool_call WHERE session_ref=?1",
+            [&stores.to_ref],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(planted_key, planted(&stores.from_ref));
+    let send: String = target
+        .query_row(
+            "SELECT record FROM harness_runner_send WHERE session_ref=?1",
+            [&stores.to_ref],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        send,
+        json!({"delivery_id": format!("{}:d1", stores.from_ref)}).to_string()
+    );
+    let delivery: String = target
+        .query_row(
+            "SELECT id FROM harness_delivery WHERE session=?1",
+            [SESSION],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(delivery, format!("{}:d1", stores.from_ref));
+
+    // The target's restore check counts what the moved rows hold: the record's lineage
+    // number, generation and history version, its render sequence, and each event batch.
+    let after = |family| clock(&stores.to, family) - before[family];
+    assert_eq!(after("runner_lineage"), 1 + 3);
+    assert_eq!(after("runner_renders"), 4);
+    assert_eq!(after("runner_event_log"), 2);
+    assert_eq!(after("session_event"), 0);
+    // And the target opens again cleanly, as the module's next start opens it.
+    let (store, ledger) = crate::tests::open(&stores.to);
+    let high_water = ledger.lock().unwrap().high_water().unwrap();
+    assert!(
+        !high_water.report().is_warning(),
+        "{:?}",
+        high_water.report()
+    );
+    high_water.close().unwrap();
+    drop((store, ledger, high_water));
+}
+
+/// The live store records the storage namespace the daemon's descriptor names for this
+/// module (`default`), not the module id the test stores use: the move opens the target
+/// under the namespace it records, and refuses a store another module owns.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_target_is_opened_under_the_owner_it_records() {
+    let live = stores("prefrontal-core");
+    Connection::open(&live.to)
+        .unwrap()
+        .execute("UPDATE cortexkit_owner SET storage_namespace='default'", [])
+        .unwrap();
+    // The live store's removals journal records the same owner as the store. This one
+    // was written under the test's owner, so it goes, and the open writes a new one.
+    std::fs::remove_dir_all(live.to.parent().unwrap().join("removals")).unwrap();
+    move_sessions(&args(&live, false)).unwrap();
+    let moved: i64 = read(&live.to)
+        .query_row(
+            "SELECT count(*) FROM harness_runner_session WHERE session_ref=?1",
+            [&live.to_ref],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(moved, 1);
+    let foreign = stores("prefrontal-core");
+    Connection::open(&foreign.to)
+        .unwrap()
+        .execute("UPDATE cortexkit_owner SET module_id='another-module'", [])
+        .unwrap();
+    let error = move_sessions(&args(&foreign, false))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("belongs to another-module"), "{error}");
+}
+
+/// An owner other than the old runner, such as core once it adopted the head, stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adopted_heads_owner_stays() {
+    let stores = stores("prefrontal-core");
+    move_sessions(&args(&stores, false)).unwrap();
+    let record: Value = serde_json::from_str(
+        &read(&stores.to)
+            .query_row(
+                "SELECT record FROM harness_runner_session WHERE session_ref=?1",
+                [&stores.to_ref],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        record["owner"]["principal"],
+        json!({"kind": "reserved", "module_id": "prefrontal-core"})
+    );
+}
+
+/// Every refusal names its cause and leaves the target as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_move_changes_nothing() {
+    let refused = |prepare: &dyn Fn(&Stores), expected: &str| {
+        let stores = stores("thalamus-pi");
+        prepare(&stores);
+        let before = held(&stores.to, &stores.to_ref);
+        let lineage = clock(&stores.to, "runner_lineage");
+        let error = move_sessions(&args(&stores, false))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(held(&stores.to, &stores.to_ref), before, "{expected}");
+        assert_eq!(clock(&stores.to, "runner_lineage"), lineage, "{expected}");
+    };
+    // The target already holds the session under its new reference.
+    refused(
+        &|stores| {
+            Connection::open(&stores.to)
+                .unwrap()
+                .execute(
+                    "INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,'x',1,1)",
+                    [&stores.to_ref],
+                )
+                .unwrap();
+        },
+        "already holds",
+    );
+    // A call still out: its late result would go to the old runner.
+    for state in ["dispatched", "held"] {
+        refused(
+            &|stores| {
+                insert_call(
+                    &Connection::open(&stores.from).unwrap(),
+                    &stores.from_ref,
+                    "e2/toolu_9",
+                    state,
+                )
+            },
+            "still dispatched or held: e2/toolu_9",
+        );
+    }
+    // A target served under other display rules than the source.
+    refused(
+        &|stores| {
+            Connection::open(&stores.to)
+                .unwrap()
+                .execute("UPDATE harness_runner_display_rules SET applied=0", [])
+                .unwrap();
+        },
+        "display rules",
+    );
+    // A table the command doesn't know, holding a row for the session.
+    refused(
+        &|stores| {
+            let conn = Connection::open(&stores.from).unwrap();
+            conn.execute(
+                "CREATE TABLE runner_unknown (session_ref TEXT NOT NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO runner_unknown VALUES (?1)", [&stores.from_ref])
+                .unwrap();
+        },
+        "runner_unknown holds 1 rows for it",
+    );
+}
+
+/// A source store kept since before llm-runner 0.8, as thalamus-pi's is, still records the
+/// retired `runner_contract` chain and its empty table. That is an older build's chain,
+/// so the move goes ahead, while a newer version of it is still refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_an_older_build_retired_does_not_stop_the_move() {
+    let stores = stores("thalamus-pi");
+    let conn = Connection::open(&stores.from).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE harness_runner_pre_0_8 (session_ref TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;
+         INSERT INTO cortexkit_schema_version (namespace, version, applied_at_unix) VALUES ('runner_contract', 1, 1793715660);",
+    )
+    .unwrap();
+    let report = move_sessions(&args(&stores, true)).unwrap();
+    assert_eq!(report.sessions[0].rows["harness_runner_session"], 1);
+    conn.execute(
+        "UPDATE cortexkit_schema_version SET version=2 WHERE namespace='runner_contract'",
+        [],
+    )
+    .unwrap();
+    let error = move_sessions(&args(&stores, true)).unwrap_err().to_string();
+    assert!(error.contains("runner_contract version 2"), "{error}");
+}
+
+/// A dry run reports what would move and writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_writes_nothing() {
+    let stores = stores("thalamus-pi");
+    let target = std::fs::read(&stores.to).unwrap();
+    let report = move_sessions(&args(&stores, true)).unwrap();
+    assert!(report.dry_run);
+    assert_eq!(report.sessions[0].rows["harness_runner_session"], 1);
+    assert_eq!(report.sessions[0].rows["harness_event_body"], 1);
+    assert_eq!(std::fs::read(&stores.to).unwrap(), target);
+}
+
+/// The JSON rewrites touch only the members naming the session.
+#[test]
+fn only_the_named_members_are_rewritten() {
+    let (from, to) = ("a".repeat(32), "b".repeat(32));
+    // A body whose other members hold the old reference's text keeps them.
+    let body = format!(r#"{{"session_ref":"{from}","turn":"{from}","seq":1}}"#);
+    assert_eq!(
+        moved_event_body(&body, &from, &to).unwrap(),
+        format!(r#"{{"session_ref":"{to}","turn":"{from}","seq":1}}"#)
+    );
+    // A step hint names no session.
+    assert_eq!(
+        moved_event_body(r#"{"run_id":"r"}"#, &from, &to).unwrap(),
+        r#"{"run_id":"r"}"#
+    );
+    assert!(moved_event_body(&format!(r#"{{"session_ref":"{to}"}}"#), &from, &to).is_err());
+    let record = json!({"launch": {"session_ref": from, "model": from},
+        "owner": {"principal": {"kind": "reserved", "module_id": "thalamus-pi"}}});
+    let moved: Value = serde_json::from_str(
+        &moved_record(&record.to_string(), &from, &to, "thalamus-pi", None).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(moved["launch"], json!({"session_ref": to, "model": from}));
+    assert!(
+        moved.get("imported_calls").is_none(),
+        "a session with no entries imports no calls"
+    );
+    assert!(moved_record(&record.to_string(), &to, &from, "thalamus-pi", None).is_err());
+}
+
+#[test]
+fn the_command_line_is_closed() {
+    let parsed = |words: &[&str]| parse(words.iter().map(OsString::from).collect());
+    let full = [
+        "--from",
+        "/a/store.db",
+        "--to",
+        "/b/store.db",
+        "--runner-from",
+        "thalamus-pi",
+        "--session",
+        "s1",
+        "--session",
+        "s2",
+        "--dry-run",
+    ];
+    assert_eq!(
+        parsed(&full).unwrap(),
+        Args {
+            from: "/a/store.db".into(),
+            to: "/b/store.db".into(),
+            runner_from: "thalamus-pi".into(),
+            harness: "pi".into(),
+            sessions: vec!["s1".into(), "s2".into()],
+            dry_run: true,
+        }
+    );
+    for (words, named) in [
+        (
+            &["--from", "/a", "--to", "/b", "--session", "s"][..],
+            "--runner-from",
+        ),
+        (
+            &["--from", "/a", "--to", "/b", "--runner-from", "thalamus-pi"][..],
+            "--session",
+        ),
+        (
+            &[
+                "--from",
+                "/a",
+                "--to",
+                "/b",
+                "--runner-from",
+                "thalamus-harness",
+                "--session",
+                "s",
+            ][..],
+            "this module",
+        ),
+        (
+            &[
+                "--from",
+                "/a",
+                "--to",
+                "/b",
+                "--runner-from",
+                "x",
+                "--session",
+                "s",
+                "--session",
+                "s",
+            ][..],
+            "twice",
+        ),
+        (&["--from", "/a", "--bad"][..], "--bad"),
+    ] {
+        let error = parsed(words).unwrap_err();
+        assert!(error.contains(named), "{words:?}: {error}");
+    }
+}
+
+/// Every table a store can have whose rows are keyed by a session (a `session_ref`
+/// column, or a `session` column holding a reference or a host session id) is one the
+/// command knows how to treat. The tables are taken from the committed schema baseline
+/// and from a store every migration of this build has been applied to, so a table a new
+/// migration adds fails here until it is classified.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_session_keyed_table_is_classified() {
+    let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let baseline = Connection::open_in_memory().unwrap();
+    baseline
+        .execute_batch(
+            &std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(crate::tests::SCHEMA_BASELINE),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let fresh = root.path().join("thalamus-harness/store.db");
+    std::fs::create_dir_all(fresh.parent().unwrap()).unwrap();
+    let schema = crate::tests::started_schema(&fresh);
+    let started = Connection::open_in_memory().unwrap();
+    for (kind, _, sql) in &schema {
+        if kind == "table" {
+            started.execute_batch(sql).unwrap();
+        }
+    }
+    for conn in [&baseline, &started] {
+        for table in tables_of(conn).unwrap() {
+            tables.insert(table.clone(), columns_of(conn, &table).unwrap());
+        }
+    }
+    assert!(tables.contains_key("harness_runner_session"), "{tables:?}");
+    let unclassified: Vec<&String> = tables
+        .iter()
+        .filter(|(_, columns)| {
+            columns
+                .iter()
+                .any(|column| matches!(column.as_str(), "session_ref" | "session" | "subject"))
+        })
+        .map(|(table, _)| table)
+        .filter(|table| treatment(table).is_none())
+        .collect();
+    assert!(
+        unclassified.is_empty(),
+        "tables keyed by a session that move-sessions doesn't classify: {unclassified:?}"
+    );
+    // Every table the list names is one a store has: a misspelled name would leave the
+    // real table unclassified.
+    let unknown: Vec<&str> = TABLES
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !tables.contains_key(*name))
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "classified tables no store has: {unknown:?}"
+    );
+    // A table keyed by `session_ref` holds only sessions' rows: they are moved, or the
+    // command refuses a session that has any. None is left behind unread.
+    for (table, columns) in &tables {
+        if columns.iter().any(|column| column == "session_ref") {
+            assert!(
+                matches!(
+                    treatment(table),
+                    Some(
+                        Treatment::SessionRef
+                            | Treatment::SessionRecord
+                            | Treatment::EventBodies
+                            | Treatment::ByTrigger
+                            | Treatment::Refused(_)
+                    )
+                ),
+                "{table} is keyed by session_ref but its rows are neither moved nor refused"
+            );
+        }
+    }
+}

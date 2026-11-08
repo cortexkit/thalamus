@@ -351,3 +351,28 @@ test("each rendered request reports its timing once, and the request never waits
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.deepEqual(sent, [{ elapsed_ms: 30, wait_ms: 30, entries: 2, view_version: null, cached: false }]);
 });
+
+// A plan change applies only at a run's start, and may give the session a compaction
+// provider, so every run's first request asks the module, even after an earlier run's
+// answer said its requests needn't.
+test("each run's start has its first request ask the module again", async (t) => {
+  let asked = 0;
+  const connection = fake<HeadConnection>({
+    step: async () => { asked++; return { per_request: false }; },
+    stepRefused: async () => ({}),
+    stepRendered: async () => ({}),
+  });
+  const r = rig(t, chain(3), { step: (queue) => createStep({ queue, connection, helpers: { toMessages: () => [] },
+    clean: async () => (text) => text }) });
+  const pi = fakePi();
+  registerWindow(pi, { head: { session: () => fake<HeadSession>({ connection, initial: {} }) }, create: () => r.window });
+  const ctx = { sessionManager: r.manager, abort() {} };
+  const messages = [{ role: "user", content: "hi" }];
+  assert.deepEqual(await pi.emit("context", { messages }, ctx), [undefined]);
+  assert.deepEqual(await pi.emit("context", { messages }, ctx), [undefined]);
+  assert.equal(asked, 1, "the rest of the run goes out without asking");
+  await pi.emit("agent_start", {}, ctx);
+  assert.deepEqual(await pi.emit("context", { messages }, ctx), [undefined], "Pi's own messages, unchanged");
+  assert.deepEqual(await pi.emit("context", { messages }, ctx), [undefined]);
+  assert.equal(asked, 2, "the next run asked once, before its first request");
+});

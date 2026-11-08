@@ -17,11 +17,18 @@
 //! ([`WindowBase`]), which are all a request renders. So a step's work follows what the
 //! view keeps, not the session's whole history. A view whose edits name a message
 //! before the window is checked over the whole transcript instead.
+//!
+//! A view may say `new_signed: "strip"` (W6.1): a signed part its edits invalidate, in an
+//! entry newer than the view's `built_through` message, is then left out of the request
+//! instead of the view being refused. Mid tool loop a reply lands between the provider
+//! building a view and the runner applying it, and that reply's signed reasoning was
+//! signed against the history before the view's edits. The view library's view-aware
+//! planning (`plan_view`) decides which parts go; the stored view never changes.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-use cortexkit_compaction_view::render::{check_carried, plan};
+use cortexkit_compaction_view::render::{check_carried, plan_view};
 use cortexkit_compaction_view::PLAN_VERSION;
 use cortexkit_role_compaction::read::Entry;
 use cortexkit_role_compaction::rules::ProviderRules;
@@ -78,6 +85,16 @@ pub struct Views {
     /// state that holds it ignores the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_epoch: Option<u32>,
+    /// The module that handed over the applied view, as `session.applied_view` reports it
+    /// (`applied_by`, W5.6): a provider treats a view another module applied as foreign and
+    /// replaces it whole. Recorded when the view was accepted, from the module the daemon
+    /// attested for the call that carried it, never from the call's content. `None` for a
+    /// view applied before builds recorded it, and for a moved session's first view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_by: Option<String>,
+    /// The module that handed over the pending view, moved to `applied_by` when it applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_by: Option<String>,
 }
 
 /// The plan version a view applied by a build that didn't record one renders under:
@@ -261,8 +278,22 @@ impl Views {
     /// Check a view the provider handed over (`session.apply_view`) against the
     /// session's `entries` and `rules`, and keep it for the next step boundary. A refused
     /// view changes nothing. `window` says how `entries` were read ([`window_edits`]).
+    /// The view's module isn't recorded: [`Self::accept_from`] records it.
     pub fn accept(
         &mut self,
+        view: View,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        rules: &ProviderRules,
+    ) -> Result<(), Fit> {
+        self.accept_from(None, view, entries, window, rules)
+    }
+
+    /// [`Self::accept`], recording `by`, the module that handed the view over
+    /// ([`Self::applied_by`]).
+    pub fn accept_from(
+        &mut self,
+        by: Option<&str>,
         view: View,
         entries: &[Entry],
         window: Option<&WindowBase>,
@@ -271,16 +302,30 @@ impl Views {
         self.admissible(&view)?;
         fits(&view, entries, window, rules)?;
         self.pending = Some(view);
+        self.pending_by = by.map(str::to_owned);
         Ok(())
     }
 
-    /// Keep `view` for the next step boundary after only the checks that don't read the
-    /// transcript (checksum, version, carried edits): it is checked over the whole
-    /// transcript at that boundary, as every pending view is checked again there.
-    pub fn accept_unchecked(&mut self, view: View) -> Result<(), ViewRefusal> {
+    /// Keep `view`, handed over by module `by`, for the next step boundary after only the
+    /// checks that don't read the transcript (checksum, version, carried edits): it is
+    /// checked over the whole transcript at that boundary, as every pending view is
+    /// checked again there.
+    pub fn accept_unchecked_from(
+        &mut self,
+        by: Option<&str>,
+        view: View,
+    ) -> Result<(), ViewRefusal> {
         self.admissible(&view)?;
         self.pending = Some(view);
+        self.pending_by = by.map(str::to_owned);
         Ok(())
+    }
+
+    /// Stop rendering with the applied view, which no longer fits the transcript, and
+    /// return it.
+    pub fn take_applied(&mut self) -> Option<View> {
+        self.applied_by = None;
+        self.applied.take()
     }
 
     fn admissible(&self, view: &View) -> Result<(), ViewRefusal> {
@@ -411,6 +456,7 @@ impl Views {
         match fits(&pending, entries, window, rules) {
             Ok(()) => {
                 self.applied = Some(pending);
+                self.applied_by = self.pending_by.take();
                 self.plan_version = Some(PLAN_VERSION);
                 self.render_epoch = Some(RENDER_EPOCH);
                 None
@@ -419,7 +465,10 @@ impl Views {
                 self.pending = Some(pending);
                 None
             }
-            Err(Fit::Refused(refusal)) => Some((pending.version, refusal)),
+            Err(Fit::Refused(refusal)) => {
+                self.pending_by = None;
+                Some((pending.version, refusal))
+            }
         }
     }
 }
@@ -507,9 +556,15 @@ pub fn cut_through(view: &View) -> Option<&String> {
 /// Whether `view`'s edits apply to `entries`, read as `window` says (their shape:
 /// every message, part, anchor and field they name) and keep the provider rules.
 ///
-/// The library's `plan` checks the shape and also rule PR6 (its `check_final_turn`): the
+/// The view library's `plan_view` checks the shape, rule PR6 (its `check_final_turn`: the
 /// newest entry with parts keeps its last tool call, or one of its parts, and no cut
-/// reaches it. Calling `check_final_turn` here as well would only run that check twice.
+/// reaches it) and the signed-part rule PR2, which it lets a view with `new_signed:
+/// "strip"` meet by leaving out the newer signed parts its edits invalidate. Over a window,
+/// a `built_through` message the window doesn't hold grants nothing, as a message off the
+/// active path grants nothing in the library. That costs nothing in practice: the cut a
+/// window starts after was made by the provider over messages it had already indexed, so
+/// a later view's `built_through` lies after that cut whenever it is still on the active
+/// path. And refusing is always allowed where stripping is.
 fn fits(
     view: &View,
     entries: &[Entry],
@@ -517,9 +572,29 @@ fn fits(
     rules: &ProviderRules,
 ) -> Result<(), Fit> {
     let edits = window_edits(view, entries, window).map_err(Fit::Outside)?;
-    plan(entries, &edits)?;
-    cortexkit_compaction_view::rules::check(entries, &edits, rules)
-        .map_err(|rule| Fit::Refused(ViewRefusal::Rule(rule)))
+    plan_view(entries, &planning_view(view, edits), rules)?;
+    Ok(())
+}
+
+/// Whether `view` lets a request leave out the signed parts its edits invalidate in
+/// entries newer than its `built_through` message (`new_signed: "strip"`, W6.1). Any other
+/// value grants nothing, as if absent.
+pub fn strips_new_signed(view: &View) -> bool {
+    view.new_signed.as_deref() == Some("strip")
+}
+
+/// `view` with `edits`, its edits as the view library takes them over the entries read
+/// ([`window_edits`]), for the library's view-aware planning (`plan_view`). That planning
+/// checks a view's checksum before anything else, and over a window the edits differ from
+/// the view's own, so the view is sealed again over them with its `built_through` and
+/// `new_signed` kept. The runner checked the view's own checksum when it arrived.
+pub fn planning_view(view: &View, edits: Cow<'_, [Edit]>) -> View {
+    View::seal_with_policy(
+        view.version,
+        edits.into_owned(),
+        view.built_through.clone(),
+        view.new_signed.clone(),
+    )
 }
 
 #[cfg(test)]

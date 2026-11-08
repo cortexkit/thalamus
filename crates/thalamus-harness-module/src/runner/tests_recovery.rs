@@ -14,7 +14,7 @@ fn request_frame(channel: u16, corr: u64, body: Value) -> subc_protocol::Frame {
     .unwrap()
 }
 
-/// On a Pi heads module, a compaction provider's `session.entries` over the wire reaches
+/// On a module hosting Pi heads, a compaction provider's `session.entries` over the wire reaches
 /// the compaction route's own admission, as on OpenCode 2. The wire used to check the op
 /// against Pi's llm-runner op list first and refused it `invalid_params {field: method}`,
 /// so the provider could never read a Pi head.
@@ -25,14 +25,13 @@ async fn a_pi_heads_module_serves_the_compaction_provider_route_over_the_wire() 
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("pi.db"));
     let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone()).unwrap());
-    let runner = Runner::with_mode_and_clock(
+    let runner = Runner::with_hosts_and_clock(
         store.clone(),
         crate::high_water::test_handle(&store),
         ledger,
         BTreeMap::from([("pi".into(), host as Arc<dyn host::Host>)]),
         None,
         Arc::new(|| 1_000_000),
-        crate::config::ModuleMode::PiHeads,
     )
     .unwrap();
     let (mut module, mut daemon) = tokio::io::duplex(16_384);
@@ -53,7 +52,7 @@ async fn a_pi_heads_module_serves_the_compaction_provider_route_over_the_wire() 
             0,
             1,
             json!({"op":"route.bind","route_channel":7,"epoch":7,
-                "target":{"kind":"management_surface","module_id":"thalamus-pi"},
+                "target":{"kind":"management_surface","module_id":"thalamus-harness"},
                 "identity":{"harness":"pi","session":"pi-head"},
                 "principal":{"kind":"reserved","module_id":"magic-context"},
                 "role_versions":{"compaction-runner":"v1"}}),

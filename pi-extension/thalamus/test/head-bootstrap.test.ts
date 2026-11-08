@@ -124,7 +124,7 @@ test("supported_versions_attach_with_project_metadata_and_the_launch_token_witho
 });
 
 test("a_pi_the_module_did_not_start_does_not_attach", async () => {
-  await refused(fixture({ launch: null }), /Only a Pi head that thalamus-pi starts attaches/);
+  await refused(fixture({ launch: null }), /Only a Pi head that thalamus-harness starts attaches/);
 });
 
 test("the_launch_token_is_taken_from_the_environment_once_and_removed", () => {

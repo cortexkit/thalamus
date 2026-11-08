@@ -34,12 +34,16 @@ pub struct Served {
     pub changed: bool,
 }
 
-/// Answer `method` with `params` for a session. `entries` are the session's numbered
-/// entries on the active path: its whole transcript when `window` is `None`, else the
-/// window after `window`'s cut. `counting` counts the entries a page carries
-/// ([`read`]). `Ok(None)` when the window can't answer (a read of entries before it, a
-/// view naming one), and nothing changed: answer again from the whole transcript.
+/// Answer `method` with `params` for a session. `caller` is the module the daemon attested
+/// for the route, the session's provider: a view it hands over is recorded as applied by
+/// it (W5.6). `entries` are the session's numbered entries on the active path: its whole
+/// transcript when `window` is `None`, else the window after `window`'s cut. `counting`
+/// counts the entries a page carries ([`read`]). `Ok(None)` when the window can't answer
+/// (a read of entries before it, a view naming one), and nothing changed: answer again
+/// from the whole transcript.
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
+    caller: &str,
     method: &str,
     request: Value,
     entries: &[Entry],
@@ -77,7 +81,11 @@ pub fn serve(
         }
         ops::SESSION_APPLY_VIEW => {
             let request: ApplyViewRequest = params(request)?;
-            let (reply, changed) = match stored.views.accept(request.view, entries, window, rules) {
+            let accepted =
+                stored
+                    .views
+                    .accept_from(Some(caller), request.view, entries, window, rules);
+            let (reply, changed) = match accepted {
                 Ok(()) => (ApplyViewAnswer::Accepted, true),
                 Err(Fit::Refused(refusal)) => (ApplyViewAnswer::Refused { refusal }, false),
                 Err(Fit::Outside(_)) => return Ok(None),
@@ -86,10 +94,14 @@ pub fn serve(
         }
         ops::SESSION_APPLIED_VIEW => {
             let _: AppliedViewRequest = params(request)?;
-            let reply = match stored.views.applied.clone() {
-                Some(view) => AppliedViewAnswer::new().with_view(view),
-                None => AppliedViewAnswer::new(),
-            };
+            let mut reply = AppliedViewAnswer::new();
+            if let Some(view) = stored.views.applied.clone() {
+                reply = reply.with_view(view);
+                // Only with the view it names: a module never applied an absent view.
+                if let Some(by) = &stored.views.applied_by {
+                    reply = reply.with_applied_by(by.clone());
+                }
+            }
             answer(serde_json::to_value(reply).map_err(internal)?, false)
         }
         other => Err(Refusal::unknown_method(other)),

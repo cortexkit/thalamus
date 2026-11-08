@@ -30,7 +30,7 @@ test("owner_only_discovery_accepts_0600_and_explicit_path", async (t) => {
   const path = discovery(t, record("http://127.0.0.1:12345/"));
   assert.deepEqual(await readDiscovery(path), { origin: "http://127.0.0.1:12345", token: TOKEN });
   assert.equal(discoveryPath({ THALAMUS_HEAD_DISCOVERY_FILE: path }), path);
-  assert.equal(discoveryPath({ XDG_RUNTIME_DIR: "/private/run" }), "/private/run/thalamus-pi-heads.json");
+  assert.equal(discoveryPath({ XDG_DATA_HOME: "/private/data" }), "/private/data/cortexkit/thalamus-harness/pi-heads.json");
 });
 
 test("discovery_refuses_shared_permissions_wrong_owner_symlinks_and_invalid_records", async (t) => {

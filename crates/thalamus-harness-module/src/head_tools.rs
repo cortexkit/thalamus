@@ -128,7 +128,7 @@ impl HeadTools {
             running: Arc::default(),
             incarnation: uuid::Uuid::new_v4().to_string(),
             keyed: Arc::default(),
-            carrier: crate::config::ModuleMode::running().module_id(),
+            carrier: crate::MODULE_ID,
             calling: Arc::default(),
             unnamed: Arc::default(),
         });

@@ -1,32 +1,32 @@
 # The llm-runner surface
 
-Both modules serve the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.8.19` in `Cargo.toml`): `thalamus-harness`
-for OpenCode 2 sessions and `thalamus-pi` for Pi heads. This document says what each
-declares and how this runner behaves where the contract leaves a choice; the
-contract crate defines every op, member and code.
+The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
+`cortexkit-role-llm-runner` (pinned at `=0.8.19` in `Cargo.toml`), for OpenCode 2
+sessions and Pi heads alike. This document says what it declares to each harness's
+sessions and how this runner behaves where the contract leaves a choice; the contract
+crate defines every op, member and code.
 
 Every op is a `{method, params}` request on a session-bound management route. The
 route's binding names the harness and the native session; the runner keys the session
 by its `session_ref`, computed by the contract's `session_ref` from the module id
-(`thalamus-harness` or `thalamus-pi`), the harness and the native session id, never
-the folder. A reply is the contract's `{result: reply}` envelope; a refusal is an error
+(`thalamus-harness`), the harness and the native session id, never the folder. A reply is the contract's `{result: reply}` envelope; a refusal is an error
 frame with the bare `{code, message, detail?}` body, and records nothing of the refused
 request. Any method not
 listed here or in the [module surface](module-surface.md#4-management-operations) is
 refused as `invalid_request`.
 
-The runner is shared by both hosts (`crates/thalamus-harness-module/src/runner/`).
-What it declares for each comes from the lists in `runner.rs`, and the `role.describe`
-tests pin them.
+The runner is shared by every host (`crates/thalamus-harness-module/src/runner/`).
+What it declares follows the harness of the session a route is bound to: its
+`role.describe`, the ops it serves and the capability groups a send may ask for come
+from that harness's lists in `runner.rs`, and the `role.describe` tests pin them.
 
 ## What `role.describe` declares
 
-| Member | `thalamus-harness` (OpenCode 2) | `thalamus-pi` (Pi heads) |
+| Member | OpenCode 2 sessions | Pi heads |
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.export`, `session.stop_all`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.export`, `session.stop_all` |
-| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `call_identity`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `history_intake`, `call_yield`, `stop_all`, `fork_answer` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `finish_reason`, `live_events`, `live_ids`, `message_senders`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `notices`, `message_marks`, `head_selection`, `call_yield`, `stop_all` |
+| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `history_intake`, `call_yield`, `stop_all`, `fork_answer` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `finish_reason`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `notices`, `message_marks`, `head_selection`, `call_yield`, `stop_all` |
 | `delivery_order_modes` | `tool_result`, `turn_system`, `steer`, `idle_start` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
@@ -35,7 +35,7 @@ tests pin them.
 | `step_hooks` | `["pre_user"]` | `["pre_user"]` |
 | `extensions` | `["harness.host_start"]` | none |
 
-Both modules also serve the `compaction-runner/v1` ops (`session.entries`,
+The module also serves the `compaction-runner/v1` ops (`session.entries`,
 `session.apply_view`, `session.applied_view`) to a session's own compaction provider
 (see [Compaction](#compaction)). A group joins a host's list only once that host serves
 it end to end; anything else is refused when a send or plan asks for it.
@@ -59,7 +59,7 @@ auth plugin reads the policy, which none does by default (see
   the role, starts the head for the native session the route is bound to and applies
   its plan. It records the caller as owner, writes no message and starts no run;
   `session.adopt` then confirms the same plan. An exact repeat replays the first reply.
-- **Pi heads.** `thalamus-pi` runs each listed head's Pi headless, and the Thalamus
+- **Pi heads.** The module runs each listed head's Pi headless, and the Thalamus
   extension in it opens the session (see the
   [architecture](../ARCHITECTURE.md#a-pi-head)); the module asks core for its plan then.
   Core adopts it with `session.adopt` and the plan it answered.
@@ -111,6 +111,17 @@ text in place at the first model request of the next run, and the change takes e
 once it confirms the install. A change it cannot install stays pending and
 `session.baseline` reports the failure; a `required` change that fails ends the
 starting run `error` with `host_relaunch_failed`.
+
+A change may add a `compaction_item` to a session that has none. The item waits with
+the rest of the change and applies at the same run start; from then on the session is
+compacted by that provider (see [Compaction](#compaction)). Until it applies, the
+provider is refused on its route as `compaction_not_permitted` with reason
+`no_compaction_item`. Any other change to the item (another provider, preset or
+`params`, or no item) is refused `invalid_params {field: "plan.compaction_item"}`. A
+change to whether the session is interactive is refused on its own, as
+`invalid_params {field: "plan", problem: "fixed_member_changed"}`. On Claude Code, whose
+host renders no view, a plan naming a compaction provider is refused
+`invalid_params {field: "plan.compaction_item"}`, at admission and in a change alike.
 
 On OpenCode 2 the owner may also choose `notes_until_rebuild` (`plan_notes`), with a
 short `system_note` when the system text changes. The change waits for the reconcile
@@ -188,6 +199,17 @@ prompt.
   stored before it is sent, and a repeated `request_id` gets that reply back without
   stopping anything new. The runner lists none of its own work yet (`runner.items` is
   empty).
+- **Routed accounts.** When routing admitted the account a run's model requests went
+  out on, the runner reports on that admission (`route.account_observe`, under its
+  `admission_id`). A rate limit becomes `account_limit_exhausted`: every 429 the Claude
+  Code gateway sees, and an auth plugin's `exhausted` report. A run that ends on a
+  transient provider failure that is no rate limit (an overloaded provider, a 5xx, a
+  connection lost after the host's own retries) becomes `transient_backoff` on the run's
+  most recent admission. Its `retry_at_ms` is the run's recorded end plus the wait the
+  provider asked for, or plus 5 seconds when it named none, read only from the error's
+  structured class, status and wait, never from its text. That holds for every sign-in
+  method. The run's end then releases each of its admissions with `run_finished`. A run
+  routing admitted nothing for sends nothing.
 
 ## Session cache policy (`cache_policy`)
 
@@ -223,10 +245,11 @@ reports move.
   never a run in progress.
 - **What the plugin reads.** Each model request's answer from the module lists the
   request its run renders under, as `cache`, with `keep_warm` always stated (`off` when
-  the request left it out). A run with no request lists `{"keep_warm": "off"}`, the
-  contract's default: warming never becomes a cost nobody asked for, and the provider's
-  normal lifetime applies. A request to a provider the configuration doesn't list gets
-  `null`, and that provider's plugin keeps its own settings. The bridge plugin hands the
+  the request left it out). A run whose plan carried no request, and a request to a
+  provider the configuration doesn't list, get `null`, and the auth plugin keeps its own
+  settings. Core states a request on every plan it sends a runner declaring the group,
+  so `null` remains for sessions created before it did, which keep the warming they had.
+  The runner itself warms nothing for a run without a request. The bridge plugin hands the
   value to the auth plugin through the routing handle's synchronous `cache()`, which is
   also `null` before the module has answered any request of the session since the server
   started. The handle's `tool_wait()` answers `{since}`, the time the oldest plan tool
@@ -261,6 +284,16 @@ digest of when the message arrived (a Pi message its journal does not hold yet i
 served from the copy the runner keeps until it does). A body that no longer has that digest is refused,
 never served under the same id. Only finished messages are entries.
 
+A message a module's send wrote names that module as `sender`, and, beside it, the
+`send_id` that send carried (`send_ids`, both hosts): on `session.read` with
+`include_display_facts: true`, and on every raw `session.history` entry. It is the value
+a notice of the same send names. Both come from the send record the runner keeps beside
+the message, never from the message, so neither changes its bytes, its digests or the
+history version. Every send is keyed: an unkeyed `session.send` is refused before
+anything is stored, as `invalid_params` naming `send_id` from the session's owner and as
+`scope_owner_mismatch` from anyone else (llm-runner §9 lets a runner refuse unkeyed
+non-owner sends). So no `submission_id` ever stands in for a send's `send_id`.
+
 Every entry of the active path is numbered when it is stored, from 1. Pages are bounded
 by count, bytes and the 4 MiB frame; a single message too large for one frame is
 `reply_too_large`. `session.history` pages forward and backward with opaque cursors
@@ -268,6 +301,14 @@ anchored to an entry and the session's history version. A rewrite of history (a 
 a resync, a store restore) raises the history version, and a cursor whose anchor moved
 is `cursor_expired`. `session.head` carries the history identity, the latest run's
 state, usage and the caller's own sender grant.
+
+A tool call is named by its `call_key` wherever it is served: display rows, display
+facts, notices, send receipts and live events. On OpenCode 2 it is
+`<message id>/<tool item id>`; on Pi it is `<Pi session id>/<assistant entry id>/<call
+id>`, which the Pi extension sends too when it runs the call in the module. A session
+moved here from another runner with `move-sessions` keeps that runner's keys for the
+calls it held, and each such call is served with `call_carrier` naming that runner (`call_identity`, `imported_call_carrier`). A call made after the move has this
+module's key and no carrier.
 
 ## Subscriptions
 
@@ -285,10 +326,29 @@ A plan's `compaction_item` names the session's compaction provider. The runner s
 Setup, a notice after each durable write and a ride before a request that needs a new
 view, and serves it, on the route it opens with `role_versions` naming
 `compaction-runner/v1`, `session.entries`, `session.apply_view` and
-`session.applied_view`, admitting only the provider the session's plan froze. Every
-model request is rendered from the applied view. A turn whose plan names a provider
-that manages no view of the session ends `error` with `compaction_unavailable` before
-any model call. The flow is described in the [architecture](../ARCHITECTURE.md#compaction).
+`session.applied_view`, admitting only the provider the session's applied plan names.
+Every model request is rendered from the applied view. A turn whose provider manages no
+view of the session (its Setup was refused or went unanswered, and no view is applied)
+ends `error` with `compaction_unavailable` before any model call.
+
+A Pi session's Setup names `child_harness: "opencode2"`, so the provider creates the
+sessions it runs for the session's work (its summarizers) on OpenCode 2: Pi's host can't
+create sessions. OpenCode 2 sessions name none. `session.applied_view` answers
+`applied_by`, the module the daemon attested for the call that handed the applied view
+over, or the session's provider for a view a ride answered; a view applied by an earlier
+build, and a moved session's first view, answer without it. A plan change may add a
+compaction item to a session without one; removing the item, or changing its provider,
+preset or params, is refused with `invalid_params` naming `plan.compaction_item`.
+
+A session that gains a provider by a plan change sends it Setup at its first model
+request after the change applies, naming the history already there. On OpenCode 2 that
+is the run's first request, which renders under the change it is offered; the provider
+is set up again at the next request, since its calls were refused until the plugin
+confirmed it had installed the change's tools and system text for that request. Once
+Setup answers `ready`, requests render the existing history unreduced until the
+provider applies its first view, and a request that wouldn't fit asks the provider for a
+view first (an `over_limit` ride). The flow is described in the
+[architecture](../ARCHITECTURE.md#compaction).
 
 ## Retention
 

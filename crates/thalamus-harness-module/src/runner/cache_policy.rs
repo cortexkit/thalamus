@@ -14,12 +14,13 @@
 //!   replaces it at once, and a run takes the value in effect when it starts
 //!   (`RunRecord::cache`), so a refresh reaches the next run and never one in progress.
 //! - **The step answer.** Each model request's answer lists, as `cache`, the request its
-//!   run renders under, with `keep_warm` always stated ([`Runner::answer_cache`]). A run
-//!   that carries none answers `{"keep_warm": "off"}`, the contract's default, so
-//!   warming never becomes a cost nobody asked for, and the provider's normal lifetime
-//!   applies. The answer is `null`, meaning "use the plugin's own settings", only for a
-//!   request to a provider the configuration doesn't list. The plugin hands it to the auth
-//!   plugin through the routing handle's `cache()`.
+//!   run renders under, with `keep_warm` always stated ([`Runner::answer_cache`]). The
+//!   answer is `null`, meaning "use the plugin's own settings", for a run whose plan
+//!   carried no request and for a provider the configuration doesn't list. Core states a
+//!   request on every plan it sends a runner declaring the group, so `null` remains only
+//!   for sessions created before core did, where the plugin's own warming is what they
+//!   had. The plugin hands the answer to the auth plugin through the routing handle's
+//!   `cache()`.
 //! - **The reports.** The auth plugin reports through the handle's `report`:
 //!   `{kind: "cache_touch", at, ttl_ms, source}` when a provider answer (`response`) or a
 //!   keep-warm request (`warm`) touched the cache, with the lifetime the provider applied
@@ -76,7 +77,8 @@ pub(crate) struct Facts {
 impl Facts {
     /// When the session's cache expires by the newest touch: `None` while that is unknown
     /// (no touch since this module started) or the provider caches without a stated
-    /// lifetime.
+    /// lifetime. Which model's cache that is decides [`Runner::cache_expired`].
+    #[cfg(test)]
     pub(crate) fn expires_at(&self) -> Option<u64> {
         self.touch.as_ref().and_then(Touch::expires_at)
     }
@@ -89,6 +91,9 @@ pub(crate) struct Touch {
     pub at: u64,
     pub lifetime: Lifetime,
     pub source: Source,
+    /// The model serving the session when the touch arrived ([`Runner::serving_model`]).
+    /// A prompt cache belongs to one model, so the touch dates only that model's cache.
+    pub model: Option<thalamus_harness::ledger::RunModel>,
 }
 
 impl Touch {
@@ -226,10 +231,12 @@ fn touch_of(report: &Value) -> Option<Touch> {
         "warm" => Source::Warm,
         _ => return None,
     };
+    // The serving model is the runner's to fill in when it takes the report.
     Some(Touch {
         at,
         lifetime,
         source,
+        model: None,
     })
 }
 
@@ -261,8 +268,7 @@ impl Runner {
     /// Whether sessions on `harness` take a cache policy: OpenCode 2's, while its
     /// configuration names a provider whose auth plugin reads it.
     pub(crate) fn declares_cache_policy(&self, harness: &str) -> bool {
-        self.mode != crate::config::ModuleMode::PiHeads
-            && harness == crate::opencode2::HARNESS
+        harness == crate::opencode2::HARNESS
             && !self
                 .cache
                 .providers
@@ -271,12 +277,13 @@ impl Runner {
                 .is_empty()
     }
 
-    /// Whether the configuration lists `provider` as one whose auth plugin reads the
-    /// session's request and reports its cache touches. Only then does a model request
-    /// to it get the request, and only then can the runner's clock prove its cache
-    /// expired.
-    pub(crate) fn lists_cache_provider(&self, provider: &str) -> bool {
-        self.mode != crate::config::ModuleMode::PiHeads
+    /// Whether the configuration lists `provider` as one whose auth plugin, in an
+    /// OpenCode 2 session (`harness`), reads the session's request and reports its cache
+    /// touches. Only then does a model request to it get the request, and only then can
+    /// the runner's clock prove its cache expired. Other hosts' plugins get no request
+    /// yet, so their sessions never qualify.
+    pub(crate) fn lists_cache_provider(&self, harness: &str, provider: &str) -> bool {
+        harness == crate::opencode2::HARNESS
             && self
                 .cache
                 .providers
@@ -288,13 +295,42 @@ impl Runner {
 
     /// Whether the session's clock proves its prompt cache expired by `now_ms` (rule RD3
     /// of the compaction contract): a touch arrived since this module started, the newest
-    /// one states its lifetime, and that lifetime has passed. An unknown clock and an
-    /// `implicit` lifetime prove nothing. Warming that stopped leaves the expiry at the
-    /// last touch plus its lifetime, which is where the clock already stands.
+    /// one states its lifetime, that lifetime has passed, and the model serving the
+    /// session now is the one it touched. An unknown clock, an `implicit` lifetime, and a
+    /// touch on another model prove nothing: after a model change the clock reads as
+    /// unknown until a touch on the model now serving. Warming that stopped leaves the
+    /// expiry at the last touch plus its lifetime, which is where the clock already stands.
     pub(crate) fn cache_expired(&self, session_ref: &str, now_ms: u64) -> bool {
-        self.cache_facts(session_ref)
-            .and_then(|facts| facts.expires_at())
-            .is_some_and(|expires_at| now_ms > expires_at)
+        let Some(touch) = self.cache_facts(session_ref).and_then(|facts| facts.touch) else {
+            return false;
+        };
+        touch.model == self.serving_model(session_ref)
+            && touch
+                .expires_at()
+                .is_some_and(|expires_at| now_ms > expires_at)
+    }
+
+    /// The model serving the session's model requests now: its active run's, else the
+    /// session's head selection, `None` when neither names one.
+    fn serving_model(&self, session_ref: &str) -> Option<thalamus_harness::ledger::RunModel> {
+        let runs: Vec<RunRecord> = self.store.snapshot(session_ref, |tx| tx.live_runs()).ok()?;
+        if let Some(model) = runs
+            .into_iter()
+            .rev()
+            .find(|run| run.state == "active")
+            .and_then(|run| run.model)
+        {
+            return Some(model);
+        }
+        self.session(session_ref)
+            .ok()
+            .flatten()
+            .and_then(|session| {
+                session
+                    .head_selection
+                    .current
+                    .map(|choice| choice.run_model())
+            })
     }
 
     /// Drops the session's cache facts, once it ended or expired: no later request can
@@ -335,22 +371,30 @@ impl Runner {
 
     /// Puts the request a model request to `provider` renders under in its answer, as
     /// `cache`, with `keep_warm` stated even where the request left it out, since the
-    /// contract reads an omitted mode as `off`. A run without a request answers
-    /// `{"keep_warm": "off"}`. A provider the configuration doesn't list answers `null`:
-    /// its auth plugin doesn't read the request, and keeps its own settings.
+    /// contract reads an omitted mode as `off`. A run whose plan carried no cache request
+    /// answers `null`, as does a provider the configuration doesn't list: the auth plugin
+    /// then keeps its own settings. The runner itself still warms nothing for such a run;
+    /// `null` only leaves the plugin's own choice in place, which core relies on for
+    /// sessions it created before it sent cache requests, and for runners and harnesses
+    /// that don't declare the group.
     pub(crate) fn answer_cache(
         &self,
         session_ref: &str,
         provider: Option<&str>,
         answer: &mut Value,
     ) -> Result<(), Error> {
-        let listed = provider.is_some_and(|provider| self.lists_cache_provider(provider));
-        answer[FIELD] = if listed {
-            let mut cache = self.request_cache(session_ref)?.unwrap_or_default();
-            cache.keep_warm = Some(cache.keep_warm());
-            serde_json::to_value(cache)?
-        } else {
-            Value::Null
+        // Only OpenCode 2's endpoint asks.
+        let listed = provider
+            .is_some_and(|provider| self.lists_cache_provider(crate::opencode2::HARNESS, provider));
+        answer[FIELD] = match listed
+            .then(|| self.request_cache(session_ref))
+            .transpose()?
+        {
+            Some(Some(mut cache)) => {
+                cache.keep_warm = Some(cache.keep_warm());
+                serde_json::to_value(cache)?
+            }
+            _ => Value::Null,
         };
         Ok(())
     }
@@ -373,11 +417,12 @@ impl Runner {
     pub(crate) fn take_cache_report(&self, session_ref: &str, report: &Value) -> bool {
         match report["kind"].as_str() {
             Some(kinds::TOUCH) => {
-                let Some(touch) = touch_of(report) else {
+                let Some(mut touch) = touch_of(report) else {
                     tracing::debug!(target: "runner", session = %session_ref,
                         "a malformed cache_touch report was dropped");
                     return true;
                 };
+                touch.model = self.serving_model(session_ref);
                 let mut sessions = self
                     .cache
                     .sessions

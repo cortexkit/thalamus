@@ -6,8 +6,8 @@ use thalamus_harness::{
 pub fn sample() -> (SessionBinding, AdapterEvent, Observation) {
     (
         SessionBinding::new(
-            // A Pi head's session is hosted by the `thalamus-pi` runner.
-            "thalamus-pi",
+            // A Pi head's session is hosted by the `thalamus-harness` runner.
+            "thalamus-harness",
             HarnessIdentity::Pi,
             "pi-session",
             Some(Scope::new("reserved:prefrontal-core", "carrier", 1).unwrap()),

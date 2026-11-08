@@ -25,6 +25,9 @@ fn opus_rules() -> cortexkit_role_compaction::rules::ProviderRules {
     rules(&ModelRef::new("anthropic", "claude-opus-5-5"))
 }
 
+/// The module the daemon attested for the route these calls come on.
+const MC: &str = "magic-context";
+
 fn drop_question(version: u64) -> View {
     View::seal(
         version,
@@ -44,6 +47,7 @@ fn an_accepted_view_waits_for_the_next_step_and_a_refused_one_changes_nothing() 
     let rules = opus_rules();
     let call = |stored: &mut Stored, view: &View| {
         serve(
+            MC,
             "session.apply_view",
             json!({"view": view}),
             &entries(),
@@ -95,6 +99,7 @@ fn the_applied_view_and_entries_are_read_back() {
     stored.views.applied = Some(drop_question(1));
     let rules = opus_rules();
     let applied = serve(
+        MC,
         "session.applied_view",
         json!({}),
         &[],
@@ -108,6 +113,7 @@ fn the_applied_view_and_entries_are_read_back() {
     assert_eq!(applied.answer, json!({"view": drop_question(1)}));
 
     let page = serve(
+        MC,
         "session.entries",
         json!({"select": {"by": "after"}, "detail": "full"}),
         &entries(),
@@ -121,6 +127,57 @@ fn the_applied_view_and_entries_are_read_back() {
     assert_eq!(page.answer["entries"].as_array().unwrap().len(), 2);
     assert_eq!(page.answer["head"]["newest"]["mid"], "a1");
     assert_eq!(page.answer["head"]["applied_view"]["version"], 1);
+}
+
+/// `session.applied_view` names the module whose `session.apply_view` handed over the view
+/// it answers (`applied_by`, W5.6), the module the daemon attested for that call, so a
+/// provider can tell its own views from another module's. A view applied by a build that
+/// didn't record it answers without one, and so does the session with no view.
+#[test]
+fn the_applied_view_is_read_back_with_the_module_that_handed_it_over() {
+    let mut stored = Stored::default();
+    let rules = opus_rules();
+    let call = |stored: &mut Stored, method: &str, params: serde_json::Value| {
+        serve(MC, method, params, &entries(), None, &rules, stored, None)
+            .unwrap()
+            .expect("the whole transcript answers")
+            .answer
+    };
+    assert_eq!(
+        call(&mut stored, "session.applied_view", json!({})),
+        json!({})
+    );
+    let accepted = call(
+        &mut stored,
+        "session.apply_view",
+        json!({"view": drop_question(2)}),
+    );
+    assert_eq!(accepted["answer"], "accepted");
+    assert_eq!(
+        call(&mut stored, "session.applied_view", json!({})),
+        json!({}),
+        "a pending view isn't applied yet"
+    );
+    assert_eq!(
+        stored.views.at_step_boundary(&entries(), None, &rules),
+        None
+    );
+    assert_eq!(
+        call(&mut stored, "session.applied_view", json!({})),
+        json!({"view": drop_question(2), "applied_by": MC})
+    );
+
+    // The module is kept with the session's views, which an older build reads without it.
+    let saved = serde_json::to_value(&stored.views).unwrap();
+    assert_eq!(saved["applied_by"], MC);
+    let read: crate::neutral::views::Views = serde_json::from_value(saved).unwrap();
+    assert_eq!(read, stored.views);
+    let mut older = stored.clone();
+    older.views = serde_json::from_value(json!({"applied": drop_question(2)})).unwrap();
+    assert_eq!(
+        call(&mut older, "session.applied_view", json!({})),
+        json!({"view": drop_question(2)})
+    );
 }
 
 /// A window (the entries after a cut) answers a read inside it; a read reaching before
@@ -139,6 +196,7 @@ fn a_window_answers_only_what_lies_inside_it() {
     };
     let read = |select: serde_json::Value, stored: &mut Stored| {
         serve(
+            MC,
             "session.entries",
             json!({"select": select, "detail": "full"}),
             window,
@@ -160,6 +218,7 @@ fn a_window_answers_only_what_lies_inside_it() {
 
     let before = stored.clone();
     let outside = serve(
+        MC,
         "session.apply_view",
         json!({"view": drop_question(2)}),
         window,
@@ -178,6 +237,7 @@ fn bad_requests_and_unknown_methods_are_refused_by_name() {
     let mut stored = Stored::default();
     let rules = opus_rules();
     let bad = serve(
+        MC,
         "session.entries",
         json!({"detail": "full"}),
         &entries(),
@@ -189,6 +249,7 @@ fn bad_requests_and_unknown_methods_are_refused_by_name() {
     .unwrap_err();
     assert_eq!(bad.code, codes::INVALID_PARAMS);
     let unknown = serve(
+        MC,
         "session.read",
         json!({}),
         &entries(),

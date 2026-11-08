@@ -1330,14 +1330,9 @@ impl Runner {
                         .prompt
                         .as_deref()
                         .is_some_and(|text| super::turn_notes::eligible(ordered, text));
-                let Some(mode) = super::delivery::choose(
-                    ordered,
-                    busy,
-                    tool_due,
-                    turn_system,
-                    self.mode,
-                    &session.harness,
-                ) else {
+                let Some(mode) =
+                    super::delivery::choose(ordered, busy, tool_due, turn_system, &session.harness)
+                else {
                     continue;
                 };
                 if matches!(
@@ -3045,19 +3040,12 @@ impl Runner {
         if released > 0 || kept > 0 {
             tracing::info!(target: "runner", session = session_ref, released, kept, "held call arguments checked against the harness's store");
         }
-        // A harness that may report a message before storing it (Pi) leaves new bodies
-        // held at intake, so its sessions are checked again on every sweep. The held
-        // index keeps that check to the rows still held.
-        if session
-            .content
-            .as_ref()
-            .is_some_and(|locator| locator.stored_before_report())
-        {
-            self.released
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(session_ref.to_owned());
-        }
+        // Intake holds no body once the harness store is known, so nothing new is held
+        // after this pass: the session is checked once per process.
+        self.released
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_ref.to_owned());
     }
 
     /// Run [`Runner::sweep`] whenever a receipt changes, and at least every second.
@@ -3262,6 +3250,8 @@ pub(crate) fn carry_concurrent_writes(
         incarnation: _,
         head: _,
         hosted_since: _,
+        // Written only by `move-sessions`, with the module stopped.
+        imported_calls: _,
         // Kept by the store's session transaction, whatever a writer's copy holds.
         history_version: _,
     } = stored;
@@ -3303,18 +3293,12 @@ pub(crate) fn carry_concurrent_writes(
     carry!(awaiting_adopt);
     carry!(parked_recovery);
     carry!(restore_recovery);
+    // A plan change replaces the item's composition, or adds an item to a session that
+    // had none; the pass itself never changes it.
+    carry!(compaction);
     // Expiry counts from the session's last activity, so the pass never moves it back to
     // the time it read before a send that landed meanwhile.
     session.last_activity = session.last_activity.max(stored.last_activity);
-    if let (Some(into), Some(from), Some(read)) = (
-        session.compaction.as_mut(),
-        stored.compaction.as_ref(),
-        original.compaction.as_ref(),
-    ) {
-        if from.composition != read.composition {
-            into.composition = from.composition.clone();
-        }
-    }
 }
 
 /// The open id of a relaunch. A retried relaunch of the same launch reuses it, so the

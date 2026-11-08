@@ -97,6 +97,9 @@ pub struct Facts {
     /// whose clock can then prove the cache expired: Setup lists `cache_expired` only
     /// then (`super::rides::detects`).
     pub detects_cache_expiry: bool,
+    /// The harness Setup names for the sessions the provider creates for this session's
+    /// work (`child_harness`, W5.1), when the session's own host can't create them.
+    pub child_harness: Option<String>,
 }
 
 /// The token counts of a request's system text and tool definitions.
@@ -170,6 +173,7 @@ impl Facts {
             context_window: self.context_window,
             output_reserve: self.output_reserve,
             detects_cache_expiry: self.detects_cache_expiry,
+            child_harness: self.child_harness.as_deref(),
         }
     }
 }
@@ -346,6 +350,21 @@ impl Compaction {
     /// the caller's to send: no other write may come to send it.
     pub fn take_set_up(&self, session_ref: &str) -> bool {
         self.set_up.lock().expect("set-up set").remove(session_ref)
+    }
+
+    /// Have the session's next step call Setup again, though the provider answered one.
+    /// A plan change that gave the session its provider can be put in effect only after
+    /// the step that first set the provider up (a host that confirms an install once it
+    /// has rendered the request). Until then the provider's own calls were refused, and a
+    /// refused provider suspends its work until a later Setup answers `ready` (W2.5).
+    pub async fn setup_again(&self, session_ref: &str) -> Result<(), String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        if !stored.setup.ready {
+            return Ok(());
+        }
+        stored.setup.ready = false;
+        self.save(session_ref, &mut stored)
     }
 
     /// Call Setup now. `newest` is the session's newest entry, `None` for an empty
@@ -861,11 +880,12 @@ impl Compaction {
         // below changes the applied view: run once here for the estimate, and taken as
         // the request's plan when the view stays. The estimate counts each kept part
         // whole, so it is the same under every plan version (`plan::rendered_tokens`).
-        let planned = super::plan::host_plan(entries, applied_view.as_ref(), plan_version, window);
+        let planned =
+            super::plan::host_plan(entries, applied_view.as_ref(), plan_version, window, &rules);
         let estimate = surface.saturating_add(match &planned {
             Ok(plan) => super::plan::plan_tokens_sized(entries, plan, sizes),
             // As `rendered_tokens` estimates a view that doesn't fit: without it.
-            Err(_) => super::plan::rendered_tokens_sized(entries, None, window, sizes),
+            Err(_) => super::plan::rendered_tokens_sized(entries, None, window, &rules, sizes),
         });
         let mut before = before.clone();
         before.request_tokens = measured_estimate(entries, &facts.fills, &requests, estimate);
@@ -906,13 +926,20 @@ impl Compaction {
             }
             if let Some(view) = outcome.view {
                 let version = view.version;
-                let refused = match stored.views.accept(view.clone(), entries, window, &rules) {
-                    Ok(()) => None,
-                    Err(Fit::Refused(refusal)) => Some(refusal),
-                    // It names a message before the window: checked over the whole
-                    // transcript at the next step, which reads it for this pending view.
-                    Err(Fit::Outside(_)) => stored.views.accept_unchecked(view).err(),
-                };
+                // The ride went to the session's provider, the one module the runner asks
+                // for its views, so that module handed this view over.
+                let by = Some(facts.provider.as_str());
+                let refused =
+                    match stored
+                        .views
+                        .accept_from(by, view.clone(), entries, window, &rules)
+                    {
+                        Ok(()) => None,
+                        Err(Fit::Refused(refusal)) => Some(refusal),
+                        // It names a message before the window: checked over the whole
+                        // transcript at the next step, which reads it for this pending view.
+                        Err(Fit::Outside(_)) => stored.views.accept_unchecked_from(by, view).err(),
+                    };
                 if let Some(refusal) = refused {
                     log_refused(session_ref, version, &refusal, "ride answer");
                     stored.outbox.event(Event::ViewRefused { version, refusal });
@@ -941,14 +968,20 @@ impl Compaction {
             && version == plan_version;
         let planned = match planned {
             planned if unchanged => planned,
-            _ => super::plan::host_plan(entries, stored.views.applied.as_ref(), version, window),
+            _ => super::plan::host_plan(
+                entries,
+                stored.views.applied.as_ref(),
+                version,
+                window,
+                &rules,
+            ),
         };
         let plan = match planned {
             Ok(plan) => plan,
             Err(refusal) => {
                 // The applied view no longer fits (a revert removed what it names): the
                 // step renders without it, and the provider is told.
-                if let Some(applied) = stored.views.applied.take() {
+                if let Some(applied) = stored.views.take_applied() {
                     log_refused(session_ref, applied.version, &refusal, "applied view");
                     stored.outbox.event(Event::ViewRefused {
                         version: applied.version,
@@ -960,8 +993,14 @@ impl Compaction {
                     self.save(session_ref, &mut stored)?;
                     return Err(STALE_WINDOW.into());
                 }
-                super::plan::host_plan(entries, None, stored.views.applied_plan_version(), window)
-                    .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?
+                super::plan::host_plan(
+                    entries,
+                    None,
+                    stored.views.applied_plan_version(),
+                    window,
+                    &rules,
+                )
+                .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?
             }
         };
         // A moved session numbers its new messages from above its provider's checkpoint,
@@ -986,6 +1025,7 @@ impl Compaction {
                 entries,
                 stored.views.applied.as_ref(),
                 window,
+                &rules,
                 sizes,
             ))
         };
@@ -1038,11 +1078,13 @@ impl Compaction {
     ) -> Result<super::plan::HostPlan, String> {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut views = self.read(session_ref)?.views;
-        views.at_step_boundary(entries, window, &facts.rules());
+        let rules = facts.rules();
+        views.at_step_boundary(entries, window, &rules);
         let version = views.applied_plan_version();
-        let mut plan = super::plan::host_plan(entries, views.applied.as_ref(), version, window)
-            .or_else(|_| super::plan::host_plan(entries, None, PLAN_VERSION, window))
-            .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
+        let mut plan =
+            super::plan::host_plan(entries, views.applied.as_ref(), version, window, &rules)
+                .or_else(|_| super::plan::host_plan(entries, None, PLAN_VERSION, window, &rules))
+                .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
         if let (Some(moved), None) = (&views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
         }
@@ -1149,11 +1191,15 @@ impl Compaction {
     /// `entries` are the session's numbered entries on the active path: its whole
     /// transcript when `window` is `None`, else the window after `window`'s cut. A call
     /// the window can't answer gives `Ok(None)`, and the caller serves it again with the
-    /// whole transcript.
+    /// whole transcript. `caller` is the module the daemon attested for the route, which
+    /// the caller has checked is the session's provider; a view it hands over is recorded
+    /// as applied by it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn serve(
         &self,
         session_ref: &str,
         facts: &Facts,
+        caller: &str,
         method: &str,
         request: Value,
         entries: &[Entry],
@@ -1164,6 +1210,7 @@ impl Compaction {
             .load(session_ref)
             .map_err(|e| Refusal::new("internal", e, None))?;
         let Some(served) = super::serve::serve(
+            caller,
             method,
             request,
             entries,

@@ -24,7 +24,7 @@ fn kill_hard(pid: u32) {
     assert!(status.success(), "kill -KILL {pid}: {status}");
 }
 
-/// A thalamus-pi data folder with one head's agent folder as a head needs it, and a
+/// A module data folder with one head's agent folder as a head needs it, and a
 /// session file whose header names `work` as its folder.
 struct Layout {
     _dir: tempfile::TempDir,
@@ -37,7 +37,7 @@ impl Layout {
     fn new(name: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let data = root.join("thalamus-pi");
+        let data = root.join("thalamus-harness");
         let agent = agent_folder(&data, name);
         std::fs::create_dir_all(&agent).unwrap();
         std::fs::write(
@@ -293,7 +293,7 @@ fn record(name: &str, file: &str) -> HeadRecord {
     HeadRecord {
         name: name.into(),
         session_file: file.into(),
-        agent_dir: format!("/data/heads/{name}/agent").into(),
+        agent_dir: format!("/data/pi-heads/{name}/agent").into(),
     }
 }
 
@@ -432,7 +432,7 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
     let (_, ledger) = crate::tests::open(&store);
     Settings {
         data: layout.data.clone(),
-        discovery: layout.root.join("run/thalamus-pi-heads.json"),
+        discovery: layout.root.join("run/pi-heads.json"),
         hosted: HostedHeadsConfig {
             pi: layout.root.join("bin/pi"),
             node: layout.root.join("node"),
@@ -486,7 +486,7 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
     assert_eq!(launch.executable, layout.root.join("bin/pi"));
     assert_eq!(launch.node_dir, layout.root.join("node"));
     assert_eq!(launch.home, home);
-    assert_eq!(launch.head_dir, layout.data.join("heads/demo"));
+    assert_eq!(launch.head_dir, layout.data.join("pi-heads/demo"));
     assert_eq!(launch.session_file, layout.session_file);
     assert_eq!(launch.inventory_dir, inventory(&layout.data));
     assert_eq!(
@@ -501,7 +501,7 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
         vec![
             (
                 "THALAMUS_HEAD_DISCOVERY_FILE".to_owned(),
-                OsString::from(layout.root.join("run/thalamus-pi-heads.json"))
+                OsString::from(layout.root.join("run/pi-heads.json"))
             ),
             (
                 "THALAMUS_HEAD_LAUNCH".to_owned(),

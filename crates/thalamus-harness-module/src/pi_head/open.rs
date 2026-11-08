@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// The Pi versions a head may attach from: those whose session journal and extension
 /// surface this runner has been proven against on real Pi. The extension refuses others
 /// before it attaches (`SUPPORTED_VERSIONS` in pi-extension/thalamus/head/bootstrap.ts),
-/// and a test keeps the two lists equal. Only 1.5.0: `thalamus-pi` starts every head from
+/// and a test keeps the two lists equal. Only 1.5.0: the module starts every head from
 /// that release, and the extension checks plan tool arguments with the schema validator
 /// it ships, which earlier releases lack.
 pub(crate) const SUPPORTED_PI_VERSIONS: &[&str] = &["1.5.0"];
@@ -29,8 +29,10 @@ pub trait Liveness: Send + Sync {
 pub struct HealthLiveness(pub Arc<crate::health::Health>);
 impl Liveness for HealthLiveness {
     fn attached(&self, session: &str) {
-        self.0
-            .session_for(session, json!({"runner":"thalamus-pi", "session":session}));
+        self.0.session_for(
+            session,
+            json!({"runner": crate::MODULE_ID, "session":session}),
+        );
     }
     fn detached(&self, session: &str) {
         self.0.session_closed(session);
@@ -166,8 +168,8 @@ impl Endpoint {
         } else {
             let reference = cortexkit_role_llm_runner::session_ref(
                 &cortexkit_role_llm_runner::SessionIdentity {
-                    runner: "thalamus-pi",
-                    harness: "pi",
+                    runner: crate::MODULE_ID,
+                    harness: crate::pi_head::HARNESS,
                     session,
                 },
             );
@@ -365,8 +367,10 @@ impl Endpoint {
     /// part it rides, and the extension appends its text to that call's result on this
     /// and every later request. A session with no plan gets a rides-only plan
     /// (`ride_plan`) instead, when its history carries any. `per_request` says whether
-    /// the extension must ask before each request: while the session compacts, carries
-    /// rides, or names senders that may send with a tool result.
+    /// the extension must ask before each later request of the run: while the session
+    /// compacts, carries rides, or names senders that may send with a tool result. Every
+    /// run asks before its first request, so a plan change applied at a run's start that
+    /// adds a compaction provider or senders reaches that run's requests.
     async fn step(
         &self,
         reference: &str,
@@ -450,6 +454,8 @@ impl Endpoint {
                 &digest,
                 Some((&system, &tools)),
                 value["at_ms"].as_u64(),
+                // The extension confirms an install at the run's start, before any request.
+                None,
             )
             .await
         {
@@ -680,16 +686,12 @@ impl Drop for Listener {
     }
 }
 
-pub fn discovery_path() -> Result<PathBuf, crate::Error> {
-    if let Some(path) = std::env::var_os("THALAMUS_HEAD_DISCOVERY_FILE") {
-        return Ok(path.into());
-    }
-    let root = match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(root) => PathBuf::from(root),
-        None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is missing")?)
-            .join(".local/share/cortexkit"),
-    };
-    Ok(root.join("thalamus-pi-heads.json"))
+/// The attach endpoint's discovery file, in the module's data folder `root`. Every head
+/// the module starts is told where it is in its launch environment
+/// (`THALAMUS_HEAD_DISCOVERY_FILE`); the extension's own default names the same file in
+/// the default data folder.
+pub fn discovery_path(root: &Path) -> PathBuf {
+    root.join("pi-heads.json")
 }
 
 fn publish(path: &Path, bytes: &[u8]) -> Result<(), crate::Error> {
