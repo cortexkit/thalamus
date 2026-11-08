@@ -200,7 +200,7 @@ impl Tx<'_> {
                 Some((mid, delivered)) => self.tx.execute("UPDATE harness_runner_entry SET run_id=?4,delivered_as=CASE WHEN mid=?3 THEN ?5 ELSE delivered_as END WHERE session_ref=?1 AND lineage=?2 AND ordinal=?6", params![self.session_ref,lineage,mid,run,delivered,entry.ordinal])?,
                 None => self.tx.execute("UPDATE harness_runner_entry SET run_id=?3 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?4", params![self.session_ref,lineage,run,entry.ordinal])?,
             };
-            self.count_step(&entry.mid, run, &entry.raw)?;
+            self.count_step(lineage, entry.ordinal, &entry.mid, run, &entry.raw)?;
             summary.fold(entry.ordinal, facts(&parse(&entry.raw)?));
         }
         if rebuild {

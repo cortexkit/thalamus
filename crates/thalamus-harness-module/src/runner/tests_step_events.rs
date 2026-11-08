@@ -1,0 +1,444 @@
+//! Step hints (`step.finished.v1`) of OpenCode 2 sessions and Pi heads: one per finished
+//! step, carrying the counts and times its host stored, queued after the write that
+//! records the step and ahead of its run's `turn_ended`.
+use super::super::stand_in::{fixture, owner, Fixture};
+use super::super::store::entries::{EntryInput, SourceCheckpoint};
+use super::super::tests::send;
+use super::super::{RunRecord, SessionRecord};
+use crate::session_events::{Notice, Publisher, STEP_FINISHED};
+use cortexkit_role_llm_runner::step_events::{decode_step_finished, StepFinished};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use thalamus_harness::contract::HarnessIdentity;
+
+fn publisher(f: &Fixture) -> Arc<Publisher> {
+    let publisher = Publisher::open(f.store.clone(), &crate::health::Health::default()).unwrap();
+    f.runner.set_step_publisher(publisher.clone());
+    publisher
+}
+
+/// A step hint's body as a reader decodes it from the live subject.
+fn decoded(notice: &Notice) -> StepFinished {
+    let subject = notice.subject_for("acme", crate::MODULE_ID).unwrap();
+    assert_eq!(
+        subject, "ck.acme.live.thalamus-harness.step.finished.v1",
+        "{notice:?}"
+    );
+    decode_step_finished(&subject, notice.body.as_bytes()).unwrap()
+}
+
+fn steps(queued: &[Notice]) -> Vec<StepFinished> {
+    queued
+        .iter()
+        .filter(|notice| notice.event_name == STEP_FINISHED)
+        .map(decoded)
+        .collect()
+}
+
+/// A finished OpenCode 2 model step as OpenCode 2 stores it: the times its model call
+/// started and ended, its model, and the token counts OpenCode wrote.
+fn opencode2_step(id: &str, created: u64, completed: u64, finish: &str, tokens: Value) -> Value {
+    json!({"id": id, "type": "assistant", "time": {"created": created, "completed": completed},
+        "finish": finish, "model": {"providerID": "anthropic", "id": "claude-opus-4-5"},
+        "tokens": tokens, "content": [{"type": "text", "text": "step"}]})
+}
+
+/// A Pi assistant journal entry: the message stamped when its model call started
+/// (`message.timestamp`), the entry when it was written (`timestamp`).
+fn pi_step(id: &str, stop: Option<&str>) -> Value {
+    let mut entry = json!({"type": "message", "id": id, "parentId": null,
+        "timestamp": "2026-11-04T10:15:41.765Z",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "step"}],
+            "api": "anthropic-messages", "provider": "anthropic", "model": "claude-opus-4-5",
+            "usage": {"input": 11, "output": 7, "cacheRead": 900, "cacheWrite": 0,
+                "totalTokens": 918},
+            "timestamp": 1_793_787_339_000u64}});
+    if let Some(stop) = stop {
+        entry["message"]["stopReason"] = json!(stop);
+    }
+    entry
+}
+
+/// The fixture's OpenCode 2 session with one active run: its key and the run's id.
+async fn active_run(f: &Fixture) -> (String, String) {
+    let key = owner().session_ref().unwrap();
+    let sent = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    f.observe(&key).await;
+    let run = sent["run_id"].as_str().expect("a send names its run");
+    (key, run.to_owned())
+}
+
+/// Make the fixture's session one of `harness`'s, as its host reports it.
+fn host_session_as(f: &Fixture, key: &str, harness: &str, identity: HarnessIdentity) {
+    let mut record: SessionRecord = f.runner.session(key).unwrap().unwrap();
+    record.harness = harness.into();
+    record.host.as_mut().unwrap().host.harness = identity;
+    f.runner
+        .store
+        .write(key, |tx| tx.put_session(&record, 1_000_000))
+        .unwrap();
+}
+
+/// Store `row` under `run` as message `mid` of `harness`'s session `key`, in one write
+/// that also logs the run's end when `ending` names its state, and answer the notices
+/// that write queued, in queue order.
+async fn store_row(
+    f: &Fixture,
+    publisher: &Publisher,
+    key: &str,
+    harness: &str,
+    (run, mid, row): (&str, &str, &Value),
+    ending: Option<&str>,
+) -> Vec<Notice> {
+    let before = publisher.pending_for_test(0).await.len();
+    let lineage = f.runner.session(key).unwrap().unwrap().lineage;
+    let raw = row.to_string();
+    let digest = super::super::store::transcript::digest(row);
+    let role = if harness == crate::pi_head::HARNESS {
+        row["message"]["role"].as_str()
+    } else if harness == crate::claude_code::HARNESS {
+        row["role"].as_str()
+    } else {
+        row["type"].as_str()
+    }
+    .unwrap();
+    f.runner
+        .store
+        .write(key, |tx| {
+            tx.append_entries_as(
+                crate::compaction::serializer_profile(harness).unwrap(),
+                &lineage,
+                &[EntryInput {
+                    mid,
+                    raw: &raw,
+                    written_at: 1_000,
+                    role,
+                    parent_mid: None,
+                    origin: "host",
+                    host_semantic_digest: &digest,
+                    entry_digest: &digest,
+                    run_id: Some(run),
+                    delivered_as: None,
+                    anchor_mid: None,
+                    tag_rendered: false,
+                }],
+                SourceCheckpoint::default(),
+            )?;
+            if let Some(state) = ending {
+                tx.event(json!({"event": "run_ended", "run_id": run, "state": state}));
+            }
+            Ok(())
+        })
+        .unwrap();
+    publisher.pending_for_test(0).await.split_off(before)
+}
+
+fn cancel_requested(f: &Fixture, key: &str, run: &str) {
+    f.runner
+        .store
+        .write(key, |tx| {
+            let mut record: RunRecord = tx.run_state(run)?.unwrap();
+            record.cancel_requested = true;
+            tx.put_run_state(run, &record)
+        })
+        .unwrap();
+}
+
+/// A turn of two model steps on an OpenCode 2 session publishes one hint per step, each
+/// with the counts and times OpenCode stored for it, in step order, after the turn's
+/// start and before its end. A count OpenCode stored as zero (its "not reported") is
+/// left out, not sent as zero.
+#[tokio::test]
+async fn each_finished_step_queues_one_hint_with_its_counts_and_times() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let (key, run) = active_run(&f).await;
+    f.host.push(opencode2_step(
+        "m_step_1",
+        2_000,
+        2_400,
+        "tool-calls",
+        json!({"input": 120, "output": 30, "reasoning": 10, "cache": {"read": 4000, "write": 500}}),
+    ));
+    f.host.push(opencode2_step(
+        "m_step_2",
+        2_500,
+        3_100,
+        "stop",
+        json!({"input": 15, "output": 60, "reasoning": 0, "cache": {"read": 4600, "write": 0}}),
+    ));
+    f.host.stop_turn(&f.host.only());
+    f.observe(&key).await;
+    let queued = tokio::time::timeout(Duration::from_secs(5), publisher.pending_for_test(4))
+        .await
+        .expect("the turn's notices did not reach the publisher");
+    let names: Vec<&str> = queued.iter().map(|n| n.event_name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["turn_started", STEP_FINISHED, STEP_FINISHED, "turn_ended"],
+        "{queued:?}"
+    );
+    println!("STEP_FINISHED_BODY {}", queued[1].body);
+    let hints = steps(&queued);
+    let lineage = f.runner.session(&key).unwrap().unwrap().lineage;
+    let finish = |raw: &str| {
+        cortexkit_role_llm_runner::finish::normalize("ai-sdk", Some(raw), false)
+            .unwrap()
+            .unwrap()
+            .as_str()
+            .to_owned()
+    };
+    for (hint, mid) in hints.iter().zip(["m_step_1", "m_step_2"]) {
+        assert_eq!(hint.runner, crate::MODULE_ID);
+        assert_eq!(hint.session_ref, key, "the runner's own session reference");
+        assert_eq!(
+            (hint.harness.as_str(), hint.session.as_str()),
+            ("opencode2", "s1")
+        );
+        assert_eq!(hint.log_incarnation, lineage);
+        assert_eq!(hint.run_id, run);
+        assert_eq!(hint.step_id, mid);
+        assert_eq!(hint.harness_step_ref.as_deref(), Some(mid));
+        assert_eq!(hint.attempt.get(), 1);
+        assert_eq!(hint.terminal_status, "completed");
+        assert_eq!(
+            (hint.provider.as_str(), hint.model.as_str()),
+            ("anthropic", "claude-opus-4-5")
+        );
+        assert_eq!(hint.route_decision_id, None);
+        assert_eq!(hint.sent_to_last_content_ms, None);
+    }
+    assert!(hints[0].seq < hints[1].seq, "{hints:?}");
+    assert_eq!(
+        (hints[0].started_at_ms, hints[0].finished_at_ms),
+        (2_000, 2_400)
+    );
+    assert_eq!(
+        (hints[1].started_at_ms, hints[1].finished_at_ms),
+        (2_500, 3_100)
+    );
+    // The first step: uncached input, cache reads and writes as stored; output counts
+    // reasoning, which OpenCode stores apart.
+    assert_eq!(
+        (
+            hints[0].input_tokens,
+            hints[0].cached_input_tokens,
+            hints[0].cache_write_tokens,
+            hints[0].output_tokens,
+            hints[0].reasoning_tokens,
+            hints[0].reasoning_included_in_output
+        ),
+        (
+            Some(120),
+            Some(4000),
+            Some(500),
+            Some(40),
+            Some(10),
+            Some(true)
+        )
+    );
+    assert_eq!(
+        hints[0].finish_reason.as_deref(),
+        Some(finish("tool-calls").as_str())
+    );
+    assert_eq!(
+        (
+            hints[1].input_tokens,
+            hints[1].cached_input_tokens,
+            hints[1].cache_write_tokens,
+            hints[1].output_tokens,
+            hints[1].reasoning_tokens,
+            hints[1].reasoning_included_in_output
+        ),
+        (Some(15), Some(4600), None, Some(60), None, None)
+    );
+    assert_eq!(
+        hints[1].finish_reason.as_deref(),
+        Some(finish("stop").as_str())
+    );
+    let body: Value = serde_json::from_str(&queued[2].body).unwrap();
+    for absent in [
+        "cache_write_tokens",
+        "reasoning_tokens",
+        "route_decision_id",
+    ] {
+        assert!(body.get(absent).is_none(), "{absent} sent: {body}");
+    }
+    // The hints are grouped with the session's turn events, which name the session by
+    // its host's own id.
+    assert!(queued
+        .iter()
+        .all(|notice| notice.session_ref == queued[0].session_ref));
+}
+
+/// A turn that errors before its host stored any answer (here, the runner can't take
+/// the session's messages in, and the host stops the turn) has no recorded step, so it
+/// ends with no hint.
+#[tokio::test]
+async fn a_turn_ending_before_its_host_stored_an_answer_queues_no_hint() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let (key, run) = active_run(&f).await;
+    crate::opencode2::driver::hold_up_run(&f.runner, &key);
+    f.host.stop_turn(&f.host.only());
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id": run}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "error", "{status}");
+    let queued = tokio::time::timeout(Duration::from_secs(5), publisher.pending_for_test(2))
+        .await
+        .expect("the turn's notices did not reach the publisher");
+    let names: Vec<&str> = queued.iter().map(|n| n.event_name.as_str()).collect();
+    assert_eq!(names, ["turn_started", "turn_ended"], "{queued:?}");
+}
+
+/// A message the host hasn't finished writing is no recorded step and gets no hint; a
+/// step the host recorded as failed or stopped gets one, as llm-runner §14.3 asks
+/// ("terminal failed, cancelled and interrupted steps are included"): `failed` for an
+/// error, `cancelled` when a caller cancelled its run, `interrupted` otherwise.
+#[tokio::test]
+async fn an_unfinished_step_has_no_hint_and_a_failed_or_stopped_one_says_how_it_ended() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let (key, run) = active_run(&f).await;
+    let status = |queued: Vec<Notice>| {
+        steps(&queued)
+            .into_iter()
+            .map(|hint| hint.terminal_status)
+            .collect::<Vec<_>>()
+    };
+    let opencode2 = crate::opencode2::HARNESS;
+    let mut unfinished = opencode2_step("o_open", 10, 0, "stop", json!({}));
+    unfinished["time"] = json!({"created": 10});
+    let mut failed = opencode2_step("o_failed", 10, 20, "error", json!({}));
+    failed["error"] = json!({"type": "api_error", "message": "overloaded"});
+    let mut stopped = opencode2_step("o_stopped", 10, 20, "other", json!({}));
+    stopped["error"] = json!({"type": "aborted", "message": "Step interrupted"});
+    let mut cancelled = stopped.clone();
+    cancelled["id"] = json!("o_cancelled");
+    for (mid, row, expected) in [
+        ("o_open", &unfinished, vec![]),
+        ("o_failed", &failed, vec!["failed"]),
+        ("o_stopped", &stopped, vec!["interrupted"]),
+    ] {
+        let queued = store_row(&f, &publisher, &key, opencode2, (&run, mid, row), None).await;
+        assert_eq!(status(queued), expected, "{mid}");
+    }
+    cancel_requested(&f, &key, &run);
+    let queued = store_row(
+        &f,
+        &publisher,
+        &key,
+        opencode2,
+        (&run, "o_cancelled", &cancelled),
+        None,
+    )
+    .await;
+    assert_eq!(status(queued), ["cancelled"]);
+
+    // Pi writes an assistant entry with no `stopReason` only while its step runs.
+    host_session_as(&f, &key, crate::pi_head::HARNESS, HarnessIdentity::Pi);
+    let pi = crate::pi_head::HARNESS;
+    for (mid, stop, expected) in [
+        ("p_open", None, vec![]),
+        ("p_failed", Some("error"), vec!["failed"]),
+        ("p_cancelled", Some("aborted"), vec!["cancelled"]),
+    ] {
+        let row = pi_step(mid, stop);
+        let queued = store_row(&f, &publisher, &key, pi, (&run, mid, &row), None).await;
+        assert_eq!(status(queued), expected, "{mid}");
+    }
+}
+
+/// When one write records a run's last step and ends the run, the step's hint goes out
+/// just before the run's `turn_ended`, so a reader that takes a turn's end as "no more
+/// steps" never misses one.
+#[tokio::test]
+async fn a_step_recorded_with_its_runs_end_goes_out_before_that_end() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let (key, run) = active_run(&f).await;
+    let row = opencode2_step(
+        "m_last",
+        2_000,
+        2_400,
+        "stop",
+        json!({"input": 5, "output": 6, "cache": {"read": 7, "write": 8}}),
+    );
+    let queued = store_row(
+        &f,
+        &publisher,
+        &key,
+        crate::opencode2::HARNESS,
+        (&run, "m_last", &row),
+        Some("completed"),
+    )
+    .await;
+    let names: Vec<&str> = queued.iter().map(|n| n.event_name.as_str()).collect();
+    assert_eq!(names, [STEP_FINISHED, "turn_ended"], "{queued:?}");
+    assert_eq!(steps(&queued)[0].run_id, run);
+}
+
+/// A runner's `role.describe` declares `step_events` exactly when its sessions publish
+/// step hints: a declaring runner queues a hint for every step it records, and a runner
+/// that queues one declares the group, with the policy the hints follow. OpenCode 2 and
+/// Pi publish; Claude Code doesn't yet.
+#[tokio::test]
+async fn a_runner_publishes_step_hints_exactly_when_its_describe_declares_them() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let (key, run) = active_run(&f).await;
+    let claude = json!({"role": "assistant", "content": [{"type": "text", "text": "step"}]});
+    let opencode2 = opencode2_step("d_opencode2", 10, 20, "stop", json!({"output": 3}));
+    let pi = pi_step("d_pi", Some("stop"));
+    for (harness, identity, describe, mid, row) in [
+        (
+            crate::opencode2::HARNESS,
+            HarnessIdentity::Opencode2,
+            super::super::describe_opencode2(),
+            "d_opencode2",
+            &opencode2,
+        ),
+        (
+            crate::pi_head::HARNESS,
+            HarnessIdentity::Pi,
+            super::super::describe_pi(),
+            "d_pi",
+            &pi,
+        ),
+        (
+            crate::claude_code::HARNESS,
+            HarnessIdentity::ClaudeCode,
+            super::super::describe_claude_code(),
+            "d_claude",
+            &claude,
+        ),
+    ] {
+        host_session_as(&f, &key, harness, identity);
+        let queued = store_row(&f, &publisher, &key, harness, (&run, mid, row), None).await;
+        let declares = describe["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|group| group == "step_events");
+        assert_eq!(
+            steps(&queued).len(),
+            usize::from(declares),
+            "{harness}: declares step_events: {declares}, queued {queued:?}"
+        );
+        if declares {
+            assert_eq!(
+                describe["step_events"],
+                json!({"granularity": "per_completed_step", "history_key": "harness"}),
+                "{harness}"
+            );
+        }
+        let expected = harness != crate::claude_code::HARNESS;
+        assert_eq!(declares, expected, "{harness} declares step_events");
+    }
+}

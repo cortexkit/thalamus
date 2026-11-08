@@ -84,6 +84,9 @@ LOCAL_HOST_BINARY = {
     # them (`token_family`).
     "thalamus-harness-module pi_head::open::tests::real_pi_head_pages_carry_a_steps_reasoning_estimate",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_sends_a_reminder_with_the_next_tool_result",
+    # The same Pi: a turn of two model steps queues one step hint per step, with the
+    # token counts Pi stored, ahead of the turn's end.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step",
     # The same Pi: a head held and idle is exported for its move to Broca, as a copy of
     # its journal to the last complete line beside a side file of its sends; a waiting
     # send or a running turn refuses the export with nothing written.
@@ -225,6 +228,9 @@ LOCAL_HOST_BINARY = {
     # and a run lists its tool calls from its stored replies.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_send_listing_tool_result_first_rides_the_held_calls_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_runs_tool_calls_are_listed",
+    # The same server: a turn of two model steps queues one step hint per step, with the
+    # token counts OpenCode stored, ahead of the turn's end.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_two_step_turn_publishes_a_step_hint_per_step",
     # The same server: a background command's completion a tool provider pushes, for a
     # session started by a send, reaches the model as AFT's notice text, riding the next
     # tool result or starting a run on an idle session, never as raw JSON.

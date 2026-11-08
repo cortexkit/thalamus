@@ -199,7 +199,6 @@ pub const GROUPS: &[&str] = &[
     groups::RETRACT,
     groups::STREAMING,
     groups::LIVE_EVENTS,
-    groups::STEP_EVENTS,
     groups::PLANS,
     // A preset-less `system_text` item is forwarded unchanged when its provider declares
     // `system-text-default/v1` in the daemon catalog, and refused by name otherwise.
@@ -306,6 +305,9 @@ pub const GROUPS_PI: &[&str] = &[
     // Pi records each step's `stopReason`; an ended run reports it normalized through
     // the contract's `pi-ai` source.
     groups::FINISH_REASON,
+    // Each finished model step is announced on the live bus once Pi's journal entry for
+    // it is stored, with its model, token counts and times (`runner::step_events`).
+    groups::STEP_EVENTS,
     // Pi names a message only when it stores it, so a reply's live text goes out under a
     // `live_id` until then, to subscribers that ask for it.
     groups::LIVE_EVENTS,
@@ -408,9 +410,9 @@ pub const OPS_PI: &[&str] = &[
 
 /// OpenCode 2's groups: what its host, its plugin and the shared runner serve end to end
 /// for a session on the shared OpenCode 2 server. A group joins this list only once its
-/// OpenCode 2 path is built: held calls, step events, tool-call lists and structured
-/// output read OpenCode 1's message shape or need plugin behaviour OpenCode 2's plugin
-/// doesn't have yet, so they aren't declared.
+/// OpenCode 2 path is built: held calls, tool-call lists and structured output read
+/// OpenCode 1's message shape or need plugin behaviour OpenCode 2's plugin doesn't have
+/// yet, so they aren't declared.
 pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::PLANS,
     groups::ADOPT,
@@ -426,6 +428,9 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::RUN_USAGE,
     groups::SESSION_USAGE,
     groups::FINISH_REASON,
+    // Each finished model step is announced on the live bus once its row is stored, with
+    // its model, token counts and times (`runner::step_events`).
+    groups::STEP_EVENTS,
     groups::RUN_CANCEL,
     groups::RUN_CANCEL_BY_INTERRUPT,
     // Plan-named senders and ordered delivery lists, narrowed to `tool_result`,
@@ -684,6 +689,7 @@ fn describe_opencode2_contract() -> cortexkit_role_llm_runner::describe::RoleDes
     )
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
     .with_fork_idle_s(fork::FORK_IDLE_S)
+    .with_step_events(step_events::policy())
 }
 
 pub fn describe_pi() -> Value {
@@ -707,6 +713,7 @@ fn describe_pi_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(PI_DELIVERY_MODES.iter().map(|m| (*m).to_owned()).collect())
+    .with_step_events(step_events::policy())
 }
 
 /// The `role.describe` of the module serving Claude Code sessions. It calls no step hook:
@@ -820,10 +827,6 @@ fn describe_contract(
         "idle_start".into(),
     ])
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
-    .with_step_events(cortexkit_role_llm_runner::step_events::StepEvents::new(
-        "per_completed_step",
-        "harness",
-    ))
 }
 
 /// A refusal: the `{code, message, detail?}` body of an ERROR frame.

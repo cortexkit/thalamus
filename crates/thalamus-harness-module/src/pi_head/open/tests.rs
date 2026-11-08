@@ -3963,6 +3963,124 @@ async fn core_turn(
     );
 }
 
+/// Real Pi 1.5.0: a turn of two model steps (a `bash` call, then the answer) publishes
+/// one step hint per step (`step.finished.v1`, `runner::step_events`), each a body a
+/// reader decodes from the live subject, naming the step's journal entry and the
+/// nonzero token counts Pi stored for it, all ahead of the turn's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
+    use crate::session_events::STEP_FINISHED;
+    let f = fixture();
+    let publisher =
+        crate::session_events::Publisher::open(f.store.clone(), &crate::health::Health::default())
+            .unwrap();
+    f.endpoint.runner.set_step_publisher(publisher.clone());
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let mut pi = start_real_pi(&f).await;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let mark = pi.events.len();
+    let sent = went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "steps", "prompt": "TOOL_TURN go"}),
+    )
+    .await;
+    {
+        let RealPi { rx, events, .. } = &mut pi;
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "TOOL_TURN go",
+            mark,
+        );
+    }
+    let status = run_end(&runner, &core, &sent["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let ended = |queued: &[crate::session_events::Notice]| {
+        queued.iter().position(|n| n.event_name == "turn_ended")
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let queued = loop {
+        let queued = publisher.pending_for_test(0).await;
+        if ended(&queued).is_some() {
+            break queued;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the turn's end never reached the publisher: {queued:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let end = ended(&queued).unwrap();
+    let steps: Vec<(usize, &crate::session_events::Notice)> = queued
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.event_name == STEP_FINISHED)
+        .collect();
+    assert_eq!(steps.len(), 2, "{queued:?}");
+    println!("REAL_PI_STEP_FINISHED_BODY {}", steps[1].1.body);
+    let hints: Vec<cortexkit_role_llm_runner::step_events::StepFinished> = steps
+        .iter()
+        .map(|(position, notice)| {
+            assert!(
+                *position < end,
+                "a step hint after the turn's end: {queued:?}"
+            );
+            let subject = notice.subject_for("acme", crate::MODULE_ID).unwrap();
+            cortexkit_role_llm_runner::step_events::decode_step_finished(
+                &subject,
+                notice.body.as_bytes(),
+            )
+            .unwrap()
+        })
+        .collect();
+    for hint in &hints {
+        assert_eq!(hint.run_id, sent["run_id"].as_str().unwrap(), "{hint:?}");
+        assert_eq!(hint.session_ref, core.session_ref().unwrap(), "{hint:?}");
+        assert_eq!(
+            (hint.harness.as_str(), hint.session.as_str()),
+            ("pi", session.as_str())
+        );
+        assert_eq!(hint.terminal_status, "completed", "{hint:?}");
+        assert_eq!(
+            hint.harness_step_ref.as_ref(),
+            Some(&hint.step_id),
+            "{hint:?}"
+        );
+        assert_eq!(
+            (hint.provider.as_str(), hint.model.as_str()),
+            ("probe", "probe")
+        );
+        assert!(hint.input_tokens.is_some_and(|n| n > 0), "{hint:?}");
+        assert!(hint.output_tokens.is_some_and(|n| n > 0), "{hint:?}");
+        assert!(
+            0 < hint.started_at_ms && hint.started_at_ms <= hint.finished_at_ms,
+            "{hint:?}"
+        );
+    }
+    assert!(hints[0].seq < hints[1].seq, "{hints:?}");
+    assert_ne!(hints[0].step_id, hints[1].step_id);
+    assert_eq!(hints[0].finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(hints[1].finish_reason.as_deref(), Some("stop"));
+}
+
 /// Real Pi with a plan-named sender, under a compaction provider (a stand-in Magic
 /// Context). A send whose delivery list is `tool_result` waits while Pi is idle, then
 /// goes out with the first request that sends a tool result: its text follows that

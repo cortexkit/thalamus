@@ -55,6 +55,36 @@ impl Notice {
             })
             .flatten()
     }
+    /// A content-free step hint (`step.finished.v1`, llm-runner contract §14.3), whose body
+    /// is the hint itself, sent as is on the live subject ([`Self::subject_for`]).
+    ///
+    /// The body names the session by the runner's own reference, as every llm-runner
+    /// reader does. `session_ref` is the reference this module's session events give the
+    /// session instead, the one its `turn_started` and `turn_ended` carry: the publisher
+    /// matches a hint to its run's `turn_ended` by it, so the hint goes out ahead of its
+    /// run's end (`runner::event_publish`). The key names the step's durable position, so
+    /// one step queued twice is stored once.
+    pub(crate) fn step_finished(
+        hint: &cortexkit_role_llm_runner::step_events::StepFinished,
+        session_ref: String,
+        agent: Option<String>,
+        scope: Option<crate::management::SessionScope>,
+    ) -> Result<Self, Error> {
+        hint.check()?;
+        let body = serde_json::to_string(hint)?;
+        Ok(Self {
+            event_key: format!(
+                "{}:{}:{}:{}",
+                hint.session_ref, STEP_FINISHED, hint.log_incarnation, hint.seq
+            ),
+            event_name: STEP_FINISHED.into(),
+            digest: digest(body.as_bytes()),
+            body,
+            session_ref,
+            agent,
+            scope,
+        })
+    }
     pub fn new(
         event: &SessionEvent,
         agent: Option<String>,

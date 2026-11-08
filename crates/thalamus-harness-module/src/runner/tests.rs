@@ -66,14 +66,11 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     assert!(decoded.declares("structured_output"));
     assert!(decoded.declares("session_change"));
     assert!(decoded.declares("call_identity"));
-    assert!(decoded.declares("step_events"));
-    assert_eq!(
-        decoded.step_events,
-        Some(cortexkit_role_llm_runner::step_events::StepEvents::new(
-            "per_completed_step",
-            "harness"
-        ))
-    );
+    // Step hints are published only for the harnesses whose own describe declares them
+    // (OpenCode 2 and Pi, `step_events::publishes`); this fallback list serves no host
+    // that publishes them, so it declares neither the group nor its policy.
+    assert!(!decoded.declares("step_events"));
+    assert_eq!(decoded.step_events, None);
     for absent in ["input_token_cap", "model_view", "dispatch_attribution"] {
         assert!(!decoded.declares(absent), "{absent} declared");
     }

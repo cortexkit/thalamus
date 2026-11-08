@@ -21,6 +21,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "read_display_facts",
         "client_message_id",
         "finish_reason",
+        "step_events",
         "live_events",
         "live_ids",
         "message_senders",
