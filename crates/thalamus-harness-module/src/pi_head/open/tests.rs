@@ -2159,6 +2159,40 @@ async fn served_entries(
         .collect()
 }
 
+/// A page of a run's calls can need one reply for several of its calls. Read back from
+/// Pi's journal, the reply is found for every id it is named by: the body read hands out
+/// each message it returns once, so a message is read once however often it is named.
+/// Reading it once per name found it gone the second time, which refused the page
+/// `served_bytes_changed` as if the host no longer held it.
+#[tokio::test]
+async fn a_message_named_twice_is_read_back_for_both() {
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    let key = handed.key.clone();
+    land(&f, &handed, "entry-user").await;
+    store_entries(
+        &f,
+        &key,
+        &[pi_user("entry-user", 10, "hello"), pi_reply("entry-reply", 20)],
+    )
+    .await;
+    let runner = f.endpoint.runner.clone();
+    runner.forget_cached_bodies(&key);
+    let lineage = runner.session(&key).unwrap().unwrap().lineage;
+    let messages = runner
+        .messages_by_mid(&key, &lineage, &["entry-reply", "entry-user", "entry-reply"])
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    for mid in ["entry-user", "entry-reply"] {
+        assert_eq!(
+            messages[mid].as_ref().map(|message| message["id"].clone()),
+            Some(json!(mid)),
+            "{messages:?}"
+        );
+    }
+}
+
 /// `run.tool_calls` on a Pi head lists every call of the run's stored replies, rebuilt
 /// from Pi's journal at each read: in reply order, then block order, each at its reply's
 /// ordinal and its position among the reply's calls, under the key `session.read` serves

@@ -328,6 +328,44 @@ impl Runner {
         })?)
     }
 
+    /// The stored messages on `lineage` that `mids` name, by id, each read back from the
+    /// harness under the same digest check as a read of it: `None` for one the harness no
+    /// longer holds, or holds changed. Index rows first, then bodies, all in one read made
+    /// with no store connection held. A message is read once however often `mids` names
+    /// it (a page can hold several calls of one reply): the body read hands out each
+    /// message the harness returns once, so a second request for it would find it gone.
+    pub(crate) async fn messages_by_mid(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        mids: &[&str],
+    ) -> Result<std::collections::HashMap<String, Option<Value>>, Refusal> {
+        let mut wanted = mids.to_vec();
+        wanted.sort_unstable();
+        wanted.dedup();
+        if wanted.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let (found, read) = self.store.snapshot(session_ref, |tx| {
+            let mut found = tx.entry_indexes_by_mid(lineage, &wanted)?;
+            let read = tx.body_read(&mut found)?;
+            Ok((found, read))
+        })?;
+        let ids: Vec<String> = found.iter().map(|entry| entry.mid.clone()).collect();
+        let filled = store::entries::fill_each_later(found, read)
+            .await
+            .map_err(|error| Refusal::from(Box::new(error) as Error))?;
+        let mut messages = std::collections::HashMap::new();
+        for (mid, entry) in ids.into_iter().zip(filled) {
+            let message = entry
+                .map(|entry| serde_json::from_str::<Value>(&entry.raw))
+                .transpose()
+                .map_err(|_| Refusal::transient("a stored message is not JSON"))?;
+            messages.insert(mid, message);
+        }
+        Ok(messages)
+    }
+
     pub(super) async fn tool_calls(
         &self,
         binding: &Binding,
@@ -405,41 +443,14 @@ impl Runner {
             .store
             .snapshot(&session_ref, |tx| tx.call_places(&run.run_id))?;
         let page = start..(start + limit).min(run.calls.len());
-        // Each message is read once, however many of the page's calls it holds: a body
-        // read takes each message the harness returns once, so a second request for the
-        // same message would find it gone.
-        let mut wanted: Vec<&str> = page
+        let wanted: Vec<&str> = page
             .clone()
             .filter(|&i| run.calls[i].args.is_null() || run.calls[i].call_key.is_none())
             .filter_map(|i| places.get(i).map(|(mid, _)| mid.as_str()))
             .collect();
-        wanted.sort_unstable();
-        wanted.dedup();
-        let messages = if wanted.is_empty() {
-            std::collections::HashMap::new()
-        } else {
-            // The messages' index rows first, then their bodies from the harness, all in
-            // one read made with no store connection held. A message the harness no
-            // longer holds, or holds changed, rebuilds to nothing, refused below.
-            let (found, read) = self.store.snapshot(&session_ref, |tx| {
-                let mut found = tx.entry_indexes_by_mid(&session.lineage, &wanted)?;
-                let read = tx.body_read(&mut found)?;
-                Ok((found, read))
-            })?;
-            let mids: Vec<String> = found.iter().map(|entry| entry.mid.clone()).collect();
-            let filled = store::entries::fill_each_later(found, read)
-                .await
-                .map_err(|error| Refusal::from(Box::new(error) as Error))?;
-            let mut messages = std::collections::HashMap::new();
-            for (mid, entry) in mids.into_iter().zip(filled) {
-                let message = entry
-                    .map(|entry| serde_json::from_str::<Value>(&entry.raw))
-                    .transpose()
-                    .map_err(|_| Refusal::transient("a stored message is not JSON"))?;
-                messages.insert(mid, message);
-            }
-            messages
-        };
+        let messages = self
+            .messages_by_mid(&session_ref, &session.lineage, &wanted)
+            .await?;
         let codec = store::entry_codec::for_session(&session)
             .map_err(|_| Refusal::transient("the session's harness has no entry codec"))?;
         let mut picked = Vec::new();
@@ -643,12 +654,12 @@ mod tests {
             .collect()
     }
 
-    /// Two calls of one stored OpenCode 2 reply, on one page, both take their arguments
-    /// from that reply, which is read back from the host once for the page. Asking for
-    /// it once per call found it already taken the second time, and refused the page
-    /// `served_bytes_changed`, as if the host no longer held the reply.
+    /// Two calls of one stored OpenCode 2 reply, on one page, are listed at their
+    /// positions 0 and 1 among that reply's calls, at its ordinal, each with the
+    /// arguments the reply holds for it: reasoning and text between them take no
+    /// position.
     #[tokio::test]
-    async fn a_page_of_one_replys_sibling_calls_reads_the_reply_once() {
+    async fn a_page_lists_one_replys_sibling_calls_at_their_positions() {
         use crate::runner::stand_in::{fixture, owner};
         let f = fixture();
         let key = owner().session_ref().unwrap();
