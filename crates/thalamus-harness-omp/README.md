@@ -9,7 +9,7 @@ launch, hook refusal and RPC behavior on that pair, not a semver range; see
 `.cortexkit/internal-docs/designs/harness-step3-omp.md` §2/§9/§11.
 The installed `omp/18.10.4` is deliberately refused.
 The caller names the absolute Bun executable and private OMP `dist/cli.js`, not a moving
-global `omp` launcher. Both version probes use the private environment and owned group.
+global `omp` launcher. Both version probes use the private environment and an owned process.
 
 ## Supported boundary
 

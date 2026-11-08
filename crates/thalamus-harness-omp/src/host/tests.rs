@@ -4,11 +4,11 @@ use std::os::unix::fs::PermissionsExt;
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn owner_sigkill_stops_the_private_omp_group() {
+async fn owner_sigkill_stops_the_omp_host() {
     use thalamus_harness::test_support::owner_death;
     let scratch = tempfile::tempdir().unwrap();
     let Some(ready) = owner_death::run(
-        "host::tests::owner_sigkill_stops_the_private_omp_group",
+        "host::tests::owner_sigkill_stops_the_omp_host",
         scratch.path(),
     ) else {
         return;
@@ -25,7 +25,7 @@ async fn signal_ack(signal: i32) {
     let mut host = OmpHost::start(fake(scratch.path(), "owner-death"))
         .await
         .unwrap();
-    let group = host.group.child.group();
+    let group = host.group.child.process();
     thalamus_harness::test_support::assert_supervisor_signal_ack(
         signal,
         |signal| group.signal(signal),

@@ -72,11 +72,11 @@ fn completed(fd: RawFd, status: i32) {
     let _ = frame(fd, control::DONE, 0);
 }
 
-/// Only a successful fork constructs this authority. A child not yet in its own
-/// session is signalled by its positive PID, never by the inherited group.
+/// Only a successful fork constructs this authority. The child stays in the module's process
+/// group and session, so it is only ever signalled by its own positive PID: a signal to its
+/// group would reach the module and every other process the module started.
 struct UnreapedChild {
     pid: libc::pid_t,
-    grouped: bool,
     reaped: bool,
     status: i32,
 }
@@ -96,7 +96,6 @@ impl UnreapedChild {
         assert!(pid > 1);
         Self {
             pid,
-            grouped: false,
             reaped: false,
             status: RUNNING,
         }
@@ -145,11 +144,20 @@ impl UnreapedChild {
         }
     }
     fn signal(&self, signal: i32) -> i32 {
+        // SAFETY: kill takes plain integers; `signal_with` passes only this child's own PID.
+        self.signal_with(signal, |pid, signal| unsafe { libc::kill(pid, signal) })
+    }
+    /// The signal decision with the kernel call passed in, so tests can record what would be
+    /// sent. Only the child's own PID above init is ever a target: never 0, 1 or a negative
+    /// number, which would name the module's group, init or every process of this user.
+    fn signal_with(&self, signal: i32, send: impl FnOnce(libc::pid_t, i32) -> i32) -> i32 {
         if self.reaped {
             return 0;
         }
-        let target = if self.grouped { -self.pid } else { self.pid };
-        if unsafe { libc::kill(target, signal) } == 0 {
+        if self.pid <= 1 {
+            return -libc::EINVAL;
+        }
+        if send(self.pid, signal) == 0 {
             return 1;
         }
         let error = errno();
@@ -346,11 +354,11 @@ fn run_inner(mut config: Config, module_death: ModuleDeath, exit: RawFd) -> io::
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
     #[cfg(feature = "test-support")]
-    let pause_before_session = std::env::var_os("THALAMUS_TEST_STOP_BEFORE_SESSION").is_some();
+    let pause_before_setup = std::env::var_os("THALAMUS_TEST_STOP_BEFORE_SETUP").is_some();
     #[cfg(not(feature = "test-support"))]
-    let pause_before_session = false;
+    let pause_before_setup = false;
     #[cfg(feature = "test-support")]
-    if pause_before_session {
+    if pause_before_setup {
         unsafe {
             libc::alarm(8);
         }
@@ -382,13 +390,12 @@ fn run_inner(mut config: Config, module_death: ModuleDeath, exit: RawFd) -> io::
                 );
                 libc::_exit(127);
             }
-            if pause_before_session {
+            if pause_before_setup {
                 libc::raise(libc::SIGSTOP);
             }
-            if libc::setsid() < 0 {
-                setup_failure(setup_write.as_raw_fd(), &diagnostic::last(Call::Session));
-                libc::_exit(127);
-            }
+            // No setsid here: the host stays in the module's process group and session, the
+            // containment the daemon keeps and ends. A host in a session of its own would
+            // outlive a terminal stop that signals that group.
         }
         let _ = frame(setup_write.as_raw_fd(), 0, 0);
         let mut permit = [0u8; 4];
@@ -508,8 +515,8 @@ fn supervise(
             completed(exit, status);
             return Ok(());
         }
-        // This descriptor is watched even before setsid or exec has completed.
-        // The child is already ours, so pre-session cleanup targets only its PID.
+        // This descriptor is watched even before exec has completed. The child is
+        // already ours, so cleanup at any stage targets only its PID.
         if ready[0].revents != 0 {
             #[cfg(feature = "test-support")]
             crate::test_support::owner_event("owner poll woke");
@@ -584,9 +591,9 @@ fn supervise(
                 #[cfg(feature = "test-support")]
                 if event.signal == libc::SIGALRM {
                     crate::test_support::owner_event("stop reason=test startup alarm");
-                    // Test builds only: when THALAMUS_TEST_STOP_BEFORE_SESSION holds
-                    // the host stopped before setsid, an 8-second alarm stops it here.
-                    // The alarm bounds this stopped host even if the kernel
+                    // Test builds only: when THALAMUS_TEST_STOP_BEFORE_SETUP holds
+                    // the host stopped before its setup report, an 8-second alarm stops
+                    // it here. The alarm bounds this stopped host even if the kernel
                     // module-death handling is deliberately disabled.
                     let status = child.stop()?;
                     completed(exit, status);
@@ -606,26 +613,20 @@ fn supervise(
                     let reply = child.signal(signal);
                     #[cfg(feature = "test-support")]
                     crate::test_support::owner_event(&format!(
-                        "forward host signal={signal} pid={} grouped={} result={reply}",
-                        child.pid, child.grouped
+                        "forward host signal={signal} pid={} result={reply}",
+                        child.pid
                     ));
                     reply
-                } else if event.signal == control::KILL_LEADER {
-                    if child.reaped {
-                        0
-                    } else if unsafe { libc::kill(child.pid, libc::SIGKILL) } == 0 {
-                        1
-                    } else {
-                        -errno()
-                    }
+                } else if event.signal == control::KILL_HOST {
+                    child.signal(libc::SIGKILL)
                 } else {
                     continue;
                 };
                 if reply < 0 {
-                    let call = if event.signal == control::KILL_LEADER {
-                        Call::LeaderSignal
+                    let call = if event.signal == control::KILL_HOST {
+                        Call::HostKill
                     } else {
-                        Call::GroupSignal
+                        Call::HostSignal
                     };
                     report_failure(
                         exit,
@@ -660,7 +661,6 @@ fn supervise(
                 let call = i32::from_ne_bytes(setup_bytes[4..8].try_into().unwrap());
                 setup_bytes.drain(..8);
                 if stage == 0 {
-                    child.grouped = true;
                     if !published {
                         word(owner_fd, child.pid)?;
                         published = true;
@@ -723,6 +723,39 @@ fn supervise(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
+
+#[cfg(test)]
+mod signal_tests {
+    use super::UnreapedChild;
+
+    /// Only the child's own PID above init may reach kill(2): 0 is the caller's own group, 1 is
+    /// init, and a negative number is a whole group or, at -1, every process of this user.
+    #[test]
+    fn the_host_signal_targets_only_its_own_pid_above_init() {
+        for pid in [1, 0, -1, -4100, i32::MIN] {
+            let child = UnreapedChild {
+                pid,
+                reaped: false,
+                status: crate::RUNNING,
+            };
+            let mut sent = Vec::new();
+            let reply = child.signal_with(libc::SIGKILL, |target, signal| {
+                sent.push((target, signal));
+                0
+            });
+            assert_eq!(reply, -libc::EINVAL, "pid {pid}");
+            assert!(sent.is_empty(), "pid {pid} reached kill: {sent:?}");
+        }
+        let child = UnreapedChild::new(4100);
+        let mut sent = Vec::new();
+        let reply = child.signal_with(libc::SIGTERM, |target, signal| {
+            sent.push((target, signal));
+            0
+        });
+        assert_eq!(reply, 1);
+        assert_eq!(sent, [(4100, libc::SIGTERM)]);
+    }
+}
 
 #[cfg(test)]
 mod status_tests {

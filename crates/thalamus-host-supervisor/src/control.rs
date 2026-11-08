@@ -1,17 +1,19 @@
 use std::io;
 
 // The module commands its supervisor with catchable signals, since SIGKILL and
-// SIGSTOP can't be caught and forwarded. Only the supervisor signals the host group:
-// it holds the unreaped group leader, so the group id can't be reused meanwhile.
-// STOP (SIGTERM) runs the stop ladder and exits. TERM, KILL and PAUSE forward
-// SIGTERM, SIGKILL and SIGSTOP to the host group, and KILL_LEADER kills only the
-// leader. EXIT, DONE and DIAGNOSTIC (a failed call the supervisor reports) are tags
-// in reply frames on the notification socket, not signals.
+// SIGSTOP can't be caught and forwarded. Only the supervisor signals the host: it
+// holds the unreaped host, so the host's PID can't be reused meanwhile. The host
+// shares the module's process group, so every forwarded signal goes to the host's
+// own PID, never to a group. STOP (SIGTERM) runs the stop ladder and exits. TERM,
+// KILL and PAUSE forward SIGTERM, SIGKILL and SIGSTOP to the host, and KILL_HOST
+// sends it SIGKILL for the module's plain kill. EXIT, DONE and DIAGNOSTIC (a failed
+// call the supervisor reports) are tags in reply frames on the notification
+// socket, not signals.
 pub(crate) const STOP: i32 = libc::SIGTERM;
 pub(crate) const TERM: i32 = libc::SIGUSR1;
 pub(crate) const KILL: i32 = libc::SIGUSR2;
 pub(crate) const PAUSE: i32 = libc::SIGURG;
-pub(crate) const KILL_LEADER: i32 = libc::SIGWINCH;
+pub(crate) const KILL_HOST: i32 = libc::SIGWINCH;
 pub(crate) const EXIT: i32 = 0;
 pub(crate) const DONE: i32 = -1;
 pub(crate) const DIAGNOSTIC: i32 = -2;
@@ -24,14 +26,14 @@ pub(crate) fn signals() -> &'static [i32] {
             TERM,
             KILL,
             PAUSE,
-            KILL_LEADER,
+            KILL_HOST,
             libc::SIGCHLD,
             libc::SIGALRM,
         ]
     }
     #[cfg(not(feature = "test-support"))]
     {
-        &[STOP, TERM, KILL, PAUSE, KILL_LEADER, libc::SIGCHLD]
+        &[STOP, TERM, KILL, PAUSE, KILL_HOST, libc::SIGCHLD]
     }
 }
 

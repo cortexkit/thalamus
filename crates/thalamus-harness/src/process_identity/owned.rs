@@ -1,32 +1,38 @@
-//! Launch-only authority to signal a process group.
+//! Launch-only authority to signal one child process.
 //!
-//! A supervisor may signal the process group of a session it created, but only while the
-//! session leader is still its own unreaped child: until the leader is reaped, the kernel can
-//! hand neither its PID nor its group number to another process. [`OwnedProcessGroup`] is that
-//! authority. It is created only by [`OwnedChild::spawn`] or [`OwnedAsyncChild::spawn`], which
-//! start the child in a new session and read its identity from the spawn result. Nothing builds
-//! one from a file, a process table or a message, it cannot be deserialized, and it stops
-//! granting anything once the leader is reaped: every reap and every group signal take the same
-//! lock, and a signal after the reap is refused without reaching the kernel.
+//! A supervisor may signal a process it launched, but only while that process is still its own
+//! unreaped child: until the child is reaped, the kernel cannot hand its PID to another
+//! process. [`OwnedProcess`] is that authority. It is created only by a launch
+//! ([`OwnedChild::spawn_watched_with`], [`OwnedChild::spawn`] and their async forms), which reads
+//! the child's identity from the spawn result. Nothing builds one from a file, a process table
+//! or a message, it cannot be deserialized, and it stops granting anything once the child is
+//! reaped: every reap and every signal take the same lock, and a signal after the reap is
+//! refused without reaching the kernel.
+//!
+//! It signals the child's own PID and never a process group. A launched child stays in the
+//! module's process group and session, the containment the daemon keeps and ends, so a signal
+//! to the child's group would reach the module and every other process the module started.
+//! Each signal also re-reads the child's identity and goes ahead only while it still matches
+//! the one recorded at launch (see [`super::signal_process`]).
 
 use super::{read_identity, verify_recorded, IdentityError, ProcessIdentity};
 use std::io;
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// The most journal entries one group keeps. A stop ladder sends a handful of signals, so this
+/// The most journal entries one process keeps. A stop ladder sends a handful of signals, so this
 /// bounds memory without losing the entries a stop-order check reads.
 const JOURNAL_LIMIT: usize = 64;
 
-/// What happened to a group, in order. Supervisor tests read this to prove that every group
-/// signal came before the leader was reaped.
+/// What happened to an owned process, in order. Supervisor tests read this to prove that every
+/// signal came before the process was reaped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GroupEvent {
-    /// A group signal reached the kernel.
+pub enum ProcessEvent {
+    /// A signal passed the identity check and was handed to the kernel.
     Signalled(i32),
-    /// A group signal was refused because the leader had already been reaped.
+    /// A signal was refused because the process had already been reaped.
     RefusedAfterReap(i32),
-    /// The leader was reaped; from here on the group number may belong to someone else.
+    /// The process was reaped; from here on its PID may belong to someone else.
     Reaped,
 }
 
@@ -39,14 +45,14 @@ enum Child {
 }
 
 #[derive(Debug)]
-struct Leader {
+struct Reapable {
     child: Child,
     status: Option<ExitStatus>,
-    journal: Vec<GroupEvent>,
+    journal: Vec<ProcessEvent>,
 }
 
-impl Leader {
-    fn record(&mut self, event: GroupEvent) {
+impl Reapable {
+    fn record(&mut self, event: ProcessEvent) {
         if self.journal.len() < JOURNAL_LIMIT {
             self.journal.push(event);
         }
@@ -64,32 +70,32 @@ impl Leader {
         }?;
         if let Some(status) = status {
             self.status = Some(status);
-            self.record(GroupEvent::Reaped);
+            self.record(ProcessEvent::Reaped);
         }
         Ok(status)
     }
 }
 
-impl Drop for Leader {
+impl Drop for Reapable {
     fn drop(&mut self) {
-        // Collect an exited leader so it does not stay a zombie; a running one is left alone,
+        // Collect an exited child so it does not stay a zombie; a running one is left alone,
         // as dropping a standard library child would.
         let _ = self.try_reap();
     }
 }
 
-/// Authority to signal one session's process group, held only by the launch that created it.
+/// Authority to signal one launched process, held only by the launch that created it.
 #[derive(Clone, Debug)]
-pub struct OwnedProcessGroup {
+pub struct OwnedProcess {
     identity: ProcessIdentity,
-    leader: Arc<Mutex<Leader>>,
+    reapable: Arc<Mutex<Reapable>>,
 }
 
-impl OwnedProcessGroup {
+impl OwnedProcess {
     fn new(identity: ProcessIdentity, child: Child) -> Self {
         Self {
             identity,
-            leader: Arc::new(Mutex::new(Leader {
+            reapable: Arc::new(Mutex::new(Reapable {
                 child,
                 status: None,
                 journal: Vec::new(),
@@ -97,47 +103,47 @@ impl OwnedProcessGroup {
         }
     }
 
-    fn lock(&self) -> io::Result<MutexGuard<'_, Leader>> {
-        self.leader
+    fn lock(&self) -> io::Result<MutexGuard<'_, Reapable>> {
+        self.reapable
             .lock()
-            .map_err(|_| io::Error::other("process group leader lock poisoned"))
+            .map_err(|_| io::Error::other("owned process lock poisoned"))
     }
 
-    /// The leader's identity as read right after spawn.
+    /// The process's identity as read right after spawn.
     pub fn identity(&self) -> &ProcessIdentity {
         &self.identity
     }
 
     /// The signals and reap so far, oldest first; at most `JOURNAL_LIMIT` are kept.
-    pub fn journal(&self) -> Vec<GroupEvent> {
+    pub fn journal(&self) -> Vec<ProcessEvent> {
         self.lock()
-            .map(|leader| leader.journal.clone())
+            .map(|reapable| reapable.journal.clone())
             .unwrap_or_default()
     }
 
-    /// Whether the leader has been reaped, after which this group can never be signalled again.
+    /// Whether the process has been reaped, after which it can never be signalled again.
     pub fn is_reaped(&self) -> bool {
         self.lock()
-            .map(|leader| leader.status.is_some())
+            .map(|reapable| reapable.status.is_some())
             .unwrap_or(true)
     }
 
-    /// The leader's exit status if it has exited, without reaping it. The leader stays a zombie
-    /// that reserves its PID and group number until [`Self::try_reap`] or [`Self::reap`].
+    /// The process's exit status if it has exited, without reaping it. The process stays a
+    /// zombie that reserves its PID until [`Self::try_reap`] or [`Self::reap`].
     pub fn peek_exit(&self) -> io::Result<Option<ExitStatus>> {
-        let mut leader = self.lock()?;
-        if let Some(status) = leader.status {
+        let mut reapable = self.lock()?;
+        if let Some(status) = reapable.status {
             return Ok(Some(status));
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Child::Watched(child) = &mut leader.child {
+        if let Child::Watched(child) = &mut reapable.child {
             return child.peek_exit();
         }
         wait_exit(self.identity.pid, true)
     }
 
-    /// Blocks until the leader exits, without reaping it. The lock is not held while blocked,
-    /// so the stop ladder can still signal the group meanwhile.
+    /// Blocks until the process exits, without reaping it. The lock is not held while blocked,
+    /// so the stop ladder can still signal the process meanwhile.
     pub fn wait_for_exit(&self) -> io::Result<ExitStatus> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(notice) = self.watched_exit_notice()? {
@@ -159,12 +165,12 @@ impl OwnedProcessGroup {
         })
     }
 
-    /// Reaps the leader if it has exited. Every group signal must come before this.
+    /// Reaps the process if it has exited. Every signal must come before this.
     pub fn try_reap(&self) -> io::Result<Option<ExitStatus>> {
         self.lock()?.try_reap()
     }
 
-    /// Waits for the leader to exit and reaps it, polling so a concurrent signal can still take
+    /// Waits for the process to exit and reaps it, polling so a concurrent signal can still take
     /// the lock between polls.
     pub fn reap(&self) -> io::Result<ExitStatus> {
         self.wait_for_exit()?;
@@ -176,84 +182,65 @@ impl OwnedProcessGroup {
         }
     }
 
-    /// Signals the whole group. `Ok(false)` means nothing was left to signal: the leader was
-    /// already reaped, or the group has no member that can still receive a signal.
+    /// Signals this one process, never its group. `Ok(false)` means nothing was left to signal:
+    /// the process was already reaped, or it has exited and only its zombie is left. A live
+    /// process whose identity no longer matches the launch record is refused with
+    /// [`IdentityError::Mismatch`] before anything reaches the kernel.
     pub fn signal(&self, signal: i32) -> Result<bool, IdentityError> {
-        let mut leader = self.lock()?;
-        let reaped = leader.status.is_some();
+        let mut reapable = self.lock()?;
+        if reapable.status.is_some() {
+            reapable.record(ProcessEvent::RefusedAfterReap(signal));
+            return Ok(false);
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let sent = if let Child::Watched(child) = &mut leader.child {
-            if reaped {
-                Ok(false)
-            } else {
-                child.signal(signal).map_err(IdentityError::Io)
+        let sent = {
+            let uid = super::current_uid()?;
+            match &mut reapable.child {
+                // The supervisor holds the unreaped host and signals that one PID for us.
+                Child::Watched(child) => super::signal_process_with(
+                    &self.identity,
+                    signal,
+                    uid,
+                    read_identity,
+                    |_, signal| child.signal(signal),
+                ),
+                _ => super::signal_process_with(
+                    &self.identity,
+                    signal,
+                    uid,
+                    read_identity,
+                    super::dispatch,
+                ),
             }
-        } else {
-            signal_group_with(
-                &self.identity,
-                reaped,
-                signal,
-                super::current_uid()?,
-                read_identity,
-                super::dispatch,
-            )
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let sent: Result<bool, IdentityError> = {
-            let _ = (reaped, signal);
+            let _ = signal;
             Err(IdentityError::UnsupportedPlatform)
         };
-        if reaped {
-            leader.record(GroupEvent::RefusedAfterReap(signal));
-        } else if sent.is_ok() {
-            leader.record(GroupEvent::Signalled(signal));
+        if sent.is_ok() {
+            reapable.record(ProcessEvent::Signalled(signal));
         }
         sent
     }
 
-    /// SIGKILL to the leader alone, never its group; nothing once it has been reaped.
-    fn kill_leader(&self) -> io::Result<()> {
-        let mut leader = self.lock()?;
-        if leader.status.is_some() {
+    /// SIGKILL to the process, like the standard library's kill; nothing once it has been reaped.
+    fn kill(&self) -> io::Result<()> {
+        let mut reapable = self.lock()?;
+        if reapable.status.is_some() {
             return Ok(());
         }
-        match &mut leader.child {
+        match &mut reapable.child {
             Child::Sync(child) => child.kill(),
             Child::Async(child) => child.start_kill(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Child::Watched(child) => child.kill_leader(),
+            Child::Watched(child) => child.kill_host(),
         }
     }
 }
 
-/// The group-signal decision, with the identity read and the kernel call passed in so tests
-/// can drive it with recording fakes. A reaped leader grants nothing. A live leader must still
-/// be the recorded one; a leader that has exited but is unreaped (a zombie, which reads as
-/// gone) still reserves its group number, so the group may be signalled.
-pub(super) fn signal_group_with(
-    identity: &ProcessIdentity,
-    reaped: bool,
-    signal: i32,
-    uid: u32,
-    read: impl FnOnce(u32) -> Result<Option<ProcessIdentity>, IdentityError>,
-    send: impl FnOnce(i32, i32) -> io::Result<bool>,
-) -> Result<bool, IdentityError> {
-    if reaped {
-        return Ok(false);
-    }
-    verify_recorded(identity, identity, uid)?;
-    if let Some(current) = read(identity.pid)? {
-        verify_recorded(identity, &current, uid)?;
-    }
-    let target = i32::try_from(identity.group)
-        .map_err(|_| IdentityError::Mismatch(identity.group))?
-        .checked_neg()
-        .ok_or(IdentityError::Mismatch(identity.group))?;
-    Ok(send(target, signal)?)
-}
-
-/// The leader's exit status once it has exited, leaving it unreaped. With `poll` this returns
-/// `None` at once while the leader runs; without it, this blocks until the leader exits.
+/// The process's exit status once it has exited, leaving it unreaped. With `poll` this returns
+/// `None` at once while the process runs; without it, this blocks until the process exits.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn wait_exit(pid: u32, poll: bool) -> io::Result<Option<ExitStatus>> {
     use std::os::unix::process::ExitStatusExt;
@@ -280,21 +267,22 @@ fn wait_exit(pid: u32, poll: bool) -> io::Result<Option<ExitStatus>> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn wait_exit(_: u32, _: bool) -> io::Result<Option<ExitStatus>> {
-    Err(io::Error::other("process sessions are unsupported here"))
+    Err(io::Error::other("owned processes are unsupported here"))
 }
 
-/// Reads the new leader's identity and requires it to lead its own group as this user.
+/// Reads a just-launched child's identity and requires a PID above init that this user owns. It
+/// does not ask the child to lead a group: a launched child stays in the module's group.
 fn capture(pid: u32) -> Result<ProcessIdentity, IdentityError> {
     let identity = read_identity(pid)?.ok_or(IdentityError::Mismatch(pid))?;
     verify_recorded(&identity, &identity, super::current_uid()?)?;
     Ok(identity)
 }
 
-/// A child started as the leader of a new session, with its pipes taken out so they can move
-/// independently of the authority to signal its group.
+/// A launched child, with its pipes taken out so they can move independently of the authority
+/// to signal it.
 #[derive(Debug)]
 pub struct OwnedChild {
-    group: OwnedProcessGroup,
+    process: OwnedProcess,
     pub stdin: Option<std::process::ChildStdin>,
     pub stdout: Option<std::process::ChildStdout>,
     pub stderr: Option<std::process::ChildStderr>,
@@ -333,13 +321,13 @@ impl OwnedChild {
             let identity = match capture(pid) {
                 Ok(identity) => identity,
                 Err(error) => {
-                    let _ = watch.kill_leader();
+                    let _ = watch.kill_host();
                     return Err(error);
                 }
             };
             watch.start()?;
             Ok(Self {
-                group: OwnedProcessGroup::new(identity, Child::Watched(watch)),
+                process: OwnedProcess::new(identity, Child::Watched(watch)),
                 stdin,
                 stdout,
                 stderr,
@@ -352,17 +340,12 @@ impl OwnedChild {
         }
     }
 
-    /// Spawns `command` as the leader of a new session. The command must not also ask for a
-    /// process group: `setsid` refuses a process that already leads one.
+    /// Spawns `command` as a plain child, without a supervisor. The child stays in this
+    /// process's group and session, so the command must not ask for a group or session of its
+    /// own: that would take it out of the module's containment.
     pub fn spawn(command: &mut std::process::Command) -> Result<Self, IdentityError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: runs in the forked child before exec and calls only setsid, which is
-            // async-signal-safe.
-            unsafe {
-                command.pre_exec(new_session);
-            }
             let mut child = command.spawn()?;
             let identity = match capture(child.id()) {
                 Ok(identity) => identity,
@@ -377,7 +360,7 @@ impl OwnedChild {
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             Ok(Self {
-                group: OwnedProcessGroup::new(identity, Child::Sync(child)),
+                process: OwnedProcess::new(identity, Child::Sync(child)),
                 stdin,
                 stdout,
                 stderr,
@@ -390,44 +373,65 @@ impl OwnedChild {
         }
     }
 
-    /// The authority to signal this child's group; clones share the same reap state.
-    pub fn group(&self) -> OwnedProcessGroup {
-        self.group.clone()
+    /// Tests only: spawns `command` as the leader of a new session. A test's module stand-in
+    /// runs this way so that whatever it launches stays in a group and session of its own,
+    /// apart from the test runner's. Production code never leaves the module's containment, so
+    /// it has no way to reach this. The command must not also ask for a process group: `setsid`
+    /// refuses a process that already leads one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spawn_in_new_session(
+        command: &mut std::process::Command,
+    ) -> Result<Self, IdentityError> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: runs in the forked child before exec and calls only setsid, which is
+            // async-signal-safe.
+            unsafe {
+                command.pre_exec(new_session);
+            }
+        }
+        Self::spawn(command)
+    }
+
+    /// The authority to signal this child; clones share the same reap state.
+    pub fn process(&self) -> OwnedProcess {
+        self.process.clone()
     }
 
     pub fn id(&self) -> u32 {
-        self.group.identity.pid
+        self.process.identity.pid
     }
 
     pub fn peek_exit(&self) -> io::Result<Option<ExitStatus>> {
-        self.group.peek_exit()
+        self.process.peek_exit()
     }
 
     /// Blocks until the child exits, without reaping it.
     pub fn wait_for_exit(&self) -> io::Result<ExitStatus> {
-        self.group.wait_for_exit()
+        self.process.wait_for_exit()
     }
 
-    /// Reaps the child if it has exited; afterwards its group can no longer be signalled.
+    /// Reaps the child if it has exited; afterwards it can no longer be signalled.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.group.try_reap()
+        self.process.try_reap()
     }
 
     /// Waits for the child to exit and reaps it.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.group.reap()
+        self.process.reap()
     }
 
     /// SIGKILL to the child alone.
     pub fn kill(&mut self) -> io::Result<()> {
-        self.group.kill_leader()
+        self.process.kill()
     }
 }
 
 /// [`OwnedChild`] for a Tokio child.
 #[derive(Debug)]
 pub struct OwnedAsyncChild {
-    group: OwnedProcessGroup,
+    process: OwnedProcess,
     pub stdin: Option<tokio::process::ChildStdin>,
     pub stdout: Option<tokio::process::ChildStdout>,
     pub stderr: Option<tokio::process::ChildStderr>,
@@ -447,7 +451,7 @@ impl OwnedAsyncChild {
         let mut child =
             OwnedChild::spawn_watched_with(command.as_std_mut(), inherited_fds, environment)?;
         Ok(Self {
-            group: child.group(),
+            process: child.process(),
             stdin: child
                 .stdin
                 .take()
@@ -466,14 +470,10 @@ impl OwnedAsyncChild {
         })
     }
 
-    /// Spawns `command` as the leader of a new session; see [`OwnedChild::spawn`].
+    /// Spawns `command` as a plain child in this process's group; see [`OwnedChild::spawn`].
     pub fn spawn(command: &mut tokio::process::Command) -> Result<Self, IdentityError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            // SAFETY: as in `OwnedChild::spawn`.
-            unsafe {
-                command.pre_exec(new_session);
-            }
             let mut child = command.spawn()?;
             let captured = child
                 .id()
@@ -492,7 +492,7 @@ impl OwnedAsyncChild {
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             Ok(Self {
-                group: OwnedProcessGroup::new(identity, Child::Async(child)),
+                process: OwnedProcess::new(identity, Child::Async(child)),
                 stdin,
                 stdout,
                 stderr,
@@ -505,19 +505,20 @@ impl OwnedAsyncChild {
         }
     }
 
-    pub fn group(&self) -> OwnedProcessGroup {
-        self.group.clone()
+    /// The authority to signal this child; clones share the same reap state.
+    pub fn process(&self) -> OwnedProcess {
+        self.process.clone()
     }
 
     /// The child's PID until it is reaped, like `tokio::process::Child::id`.
     pub fn id(&self) -> Option<u32> {
-        (!self.group.is_reaped()).then_some(self.group.identity.pid)
+        (!self.process.is_reaped()).then_some(self.process.identity.pid)
     }
 
     /// Waits until the child exits, without reaping it.
     pub async fn wait_for_exit(&self) -> io::Result<ExitStatus> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(notice) = self.group.watched_exit_notice()? {
+        if let Some(notice) = self.process.watched_exit_notice()? {
             let ready = tokio::io::unix::AsyncFd::new(notice.registration_fd()?)?;
             loop {
                 if let Some(status) = notice.peek()? {
@@ -527,7 +528,7 @@ impl OwnedAsyncChild {
             }
         }
         loop {
-            if let Some(status) = self.group.peek_exit()? {
+            if let Some(status) = self.process.peek_exit()? {
                 return Ok(status);
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -535,25 +536,29 @@ impl OwnedAsyncChild {
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.group.try_reap()
+        self.process.try_reap()
     }
 
     /// Waits for the child to exit and reaps it.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         self.wait_for_exit().await?;
-        let group = self.group.clone();
-        tokio::task::spawn_blocking(move || group.reap())
+        let process = self.process.clone();
+        tokio::task::spawn_blocking(move || process.reap())
             .await
             .map_err(|error| io::Error::other(error.to_string()))?
     }
 
     /// SIGKILL to the child alone.
     pub fn start_kill(&mut self) -> io::Result<()> {
-        self.group.kill_leader()
+        self.process.kill()
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Only [`OwnedChild::spawn_in_new_session`] reaches this, and only tests can call that.
+#[cfg(all(
+    any(test, feature = "test-support"),
+    any(target_os = "linux", target_os = "macos")
+))]
 fn new_session() -> io::Result<()> {
     // SAFETY: setsid takes no arguments and is async-signal-safe.
     if unsafe { libc::setsid() } < 0 {

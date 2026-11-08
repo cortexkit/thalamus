@@ -7,12 +7,14 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use thalamus_harness::process_identity::{self as identity, ProcessIdentity};
 
-// Keeping a supervisor alive after Bun exits keeps the group's leader running, so the stop can
-// still signal the group through the launch's authority. Otherwise successful EOF can orphan
-// grandchildren before the stop reaches them. A descendant that detaches into a different
+// The wrapper shell stays alive after Bun exits, so its PID stays reserved until the stop has
+// signalled and reaped it, and Bun's exit status still reaches the status pipe. The wrapper
+// shares the module's process group, so every stop signal goes to the wrapper's own PID and
+// never to a group: Bun, the wrapper's child, ends on stdin EOF, and anything still running in
+// the group ends with the module's containment. A descendant that detaches into a different
 // group is outside this cleanup: real tools stay disabled until that case is tested (§4.3).
-// The supervisor ignores TERM rather than catching it, so TERM cannot interrupt its guard
-// read and release the group identity. The child restores TERM's default action before exec.
+// The wrapper ignores TERM rather than catching it, so TERM cannot interrupt its guard read and
+// release its identity. The child restores TERM's default action before exec.
 const SUPERVISOR: &str = r#"
 trap '' TERM
 read -r launch <&3 || exit 1
@@ -60,22 +62,22 @@ pub(crate) fn spawn(command: &mut Command, token: &[u8]) -> Result<Group> {
             Ok(())
         });
     }
-    // The launch reads the supervisor's identity as the leader of a new session and refuses
-    // one it cannot read, killing only that directly owned child; Bun has not started then.
+    // The launch reads the wrapper's identity and refuses one it cannot read, killing only
+    // that directly owned child; Bun has not started then.
     let child = identity::OwnedChild::spawn_watched_with(
         command,
         &[3, 4, 5],
         identity::HostEnvironment::Clear,
     )
     .map_err(Error::Identity)?;
-    let record = child.group().identity().clone();
+    let record = child.process().identity().clone();
     let mut group = Group {
         child,
         identity: record,
         guard: File::from(guard_write),
         status: status_read,
     };
-    // Bun cannot start until its supervisor has a recorded group identity.
+    // Bun cannot start until its wrapper has a recorded identity.
     group.guard.write_all(b"launch\n")?;
     Ok(group)
 }
@@ -126,31 +128,31 @@ impl Group {
         count == 2 && bytes[..2] == *b"0\n"
     }
 
-    /// TERM and KILL to the group, then the reap once the supervisor has exited. A group
-    /// signal is only safe while the supervisor is unreaped, so nothing reaps it earlier.
+    /// TERM and KILL to the wrapper's own PID, then the reap once it has exited. A signal is
+    /// only safe while the wrapper is unreaped, so nothing reaps it earlier.
     pub fn stop(&mut self) -> Result<()> {
-        let group = self.child.group();
-        if group.is_reaped() {
+        let owned = self.child.process();
+        if owned.is_reaped() {
             return Ok(());
         }
         if self.child.peek_exit()?.is_some() {
-            identity::signal_owned_group(&group, identity::KILL).map_err(Error::Identity)?;
+            identity::signal_owned_process(&owned, identity::KILL).map_err(Error::Identity)?;
             self.child.wait()?;
             return Ok(());
         }
         self.child.stdin.take();
         stop_ladder(|signal| {
-            identity::signal_owned_group(&group, signal).map_err(Error::Identity)
+            identity::signal_owned_process(&owned, signal).map_err(Error::Identity)
         })?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             if self.child.peek_exit()?.is_some() {
-                identity::signal_owned_group(&group, identity::KILL).map_err(Error::Identity)?;
+                identity::signal_owned_process(&owned, identity::KILL).map_err(Error::Identity)?;
                 self.child.wait()?;
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(Error::Refused("OMP group did not exit"));
+                return Err(Error::Refused("OMP wrapper did not exit"));
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -164,8 +166,8 @@ impl Drop for Group {
 }
 
 fn stop_ladder(mut signal: impl FnMut(i32) -> Result<bool>) -> Result<()> {
-    // Keep the supervisor's identity alive throughout TERM/KILL, even if Bun already
-    // exited on stdin EOF. An early return would leave its remaining group unchecked.
+    // Keep the wrapper's identity alive throughout TERM/KILL, even if Bun already exited on
+    // stdin EOF. An early return would leave the wrapper unsignalled.
     std::thread::sleep(Duration::from_millis(50));
     let term = signal(identity::TERM);
     std::thread::sleep(Duration::from_millis(50));
@@ -198,6 +200,7 @@ mod tests {
             .read_line(&mut line)
             .unwrap();
         let child_pid: u32 = line.trim().parse().unwrap();
+        // Read while the wrapper is still its parent, so this is the test's own process.
         let child = identity::read_identity(child_pid).unwrap().unwrap();
         assert_eq!(child.group, group.identity.group);
         assert!(identity::signal_process(&group.identity, identity::TERM).unwrap());
@@ -206,28 +209,38 @@ mod tests {
             identity::read_identity(group.identity.pid).unwrap(),
             Some(group.identity.clone())
         );
-        let authority = group.child.group();
+        let authority = group.child.process();
         group.stop().unwrap();
         let journal = authority.journal();
+        // The wrapper shares the module's group, so the stop signalled only the wrapper; its
+        // TERM-immune child is left for the module's containment, and the test ends it here.
+        let left = identity::read_identity(child_pid).unwrap();
+        if left.is_some() {
+            identity::signal_process(&child, identity::KILL).unwrap();
+        }
         assert_eq!(
             journal.last(),
-            Some(&identity::GroupEvent::Reaped),
+            Some(&identity::ProcessEvent::Reaped),
             "the stop must end with the reap: {journal:?}"
         );
         assert!(
             journal[..journal.len() - 1]
                 .iter()
-                .all(|event| matches!(event, identity::GroupEvent::Signalled(_))),
-            "every group signal must come before the reap: {journal:?}"
+                .all(|event| matches!(event, identity::ProcessEvent::Signalled(_))),
+            "every signal must come before the reap: {journal:?}"
         );
-        assert!(identity::read_identity(child_pid).unwrap().is_none());
+        assert_eq!(
+            left,
+            Some(child),
+            "the stop signalled a child in the module's group"
+        );
         assert!(identity::read_identity(group.identity.pid)
             .unwrap()
             .is_none());
     }
 
     #[test]
-    fn stop_always_kills_group_after_term() {
+    fn stop_always_kills_after_term() {
         let mut seen = Vec::new();
         stop_ladder(|signal| {
             seen.push(signal);

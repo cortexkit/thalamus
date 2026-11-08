@@ -123,10 +123,39 @@ pub struct PreparedWatch {
     watcher: UnixStream,
     exit_reader: UnixStream,
     exit_writer: UnixStream,
+    _null: OwnedFd,
+}
+
+/// A descriptor's device and inode: what tells one open file from another, whatever the number.
+type FileIdentity = (libc::dev_t, libc::ino_t);
+
+/// The file open at `fd`, or `None` when it is closed or can't be read. fstat is
+/// async-signal-safe, so this also runs in the forked child before exec.
+fn file_identity(fd: RawFd) -> Option<FileIdentity> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstat(fd, &mut stat) } == 0).then_some((stat.st_dev, stat.st_ino))
+}
+
+/// Points each of the forked child's standard descriptors that still names one of the module's
+/// own standard streams at the null device. A supervisor or host that kept the module's stdout
+/// or stderr would hold the daemon's log pipe for an instance that has already exited, so the
+/// daemon's reader for it would never reach end of file. Descriptors the host's command routed
+/// elsewhere (a pipe, a log file) are left alone. Runs between fork and exec, so it makes only
+/// async-signal-safe calls.
+fn detach_module_stdio(module: &[Option<FileIdentity>; 3], null: RawFd) -> io::Result<()> {
+    for fd in 0..3 {
+        let Some(current) = file_identity(fd) else {
+            continue;
+        };
+        if module.contains(&Some(current)) && unsafe { libc::dup2(null, fd) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 impl PreparedWatch {
-    /// Append after the host's fd-routing hooks. Only fcntl, setsid and execve
+    /// Append after the host's fd-routing hooks. Only fstat, dup2, fcntl and execve
     /// run between std's fork and the fresh supervisor image.
     pub fn install(
         command: &mut Command,
@@ -170,6 +199,23 @@ impl PreparedWatch {
         ));
         let owner_fd = watcher.as_raw_fd();
         let exit_fd = exit_writer.as_raw_fd();
+        let module_stdio = [0, 1, 2].map(file_identity);
+        // Above 64, like the protocol sockets, so no fd-routing hook the host's command ran
+        // before this one can have reused the number for one of its own files.
+        let device = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")?;
+        let null = unsafe { libc::fcntl(device.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+        if null < 0 {
+            return Err(diagnostic::announce(
+                Call::Duplicate,
+                io::Error::last_os_error(),
+            ));
+        }
+        drop(device);
+        let null = unsafe { OwnedFd::from_raw_fd(null) };
+        let null_fd = null.as_raw_fd();
         let image = ExecImage::new(
             command,
             executable,
@@ -181,10 +227,11 @@ impl PreparedWatch {
         )?;
         unsafe {
             command.pre_exec(move || {
-                // The supervisor must survive signals to the module's own group.
-                if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
+                // No setsid: the supervisor and its host stay in the module's process group
+                // and session, the containment the daemon keeps across a restart and ends on
+                // a terminal stop. Only the supervisor's own death watch and stop ladder end
+                // the host earlier.
+                detach_module_stdio(&module_stdio, null_fd)?;
                 if libc::fcntl(owner_fd, libc::F_SETFD, 0) < 0
                     || libc::fcntl(exit_fd, libc::F_SETFD, 0) < 0
                 {
@@ -198,6 +245,7 @@ impl PreparedWatch {
             watcher,
             exit_reader,
             exit_writer,
+            _null: null,
         })
     }
 
@@ -333,8 +381,9 @@ impl OwnerWatch {
         let command = control::command(signal)?;
         control::ack(self.command(command)?)
     }
-    pub fn kill_leader(&mut self) -> io::Result<()> {
-        let reply = self.command(control::KILL_LEADER)?;
+    /// SIGKILL to the host's own PID, for the module's plain kill of its child.
+    pub fn kill_host(&mut self) -> io::Result<()> {
+        let reply = self.command(control::KILL_HOST)?;
         if reply < 0 {
             return Err(io::Error::from_raw_os_error(-reply));
         }

@@ -1,4 +1,4 @@
-//! Synchronous, deadline-bounded owner of one stdio app-server and its process group.
+//! Synchronous, deadline-bounded owner of one stdio app-server and its process.
 use crate::config::{EffectiveToolPolicy, SealedConfig};
 use crate::gateway::{InstanceToken, INSTANCE_ENV};
 use crate::protocol::{self, Event, Id, Method, Reader};
@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thalamus_harness::process_identity as identity;
 
-/// Why a request or event wait failed, and what that did to the process group.
+/// Why a request or event wait failed, and what that did to the process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostError {
     /// Codex answered with a JSON-RPC error: it refused this request and is still usable.
@@ -21,18 +21,18 @@ pub enum HostError {
     /// Refused here before any byte of the request was written; the process is unchanged.
     Refused(String),
     /// The effective-layer audit run before each request failed. The request was not
-    /// written; the process group was stopped, because its configuration is not trusted.
+    /// written; the process was stopped, because its configuration is not trusted.
     Audit(String),
-    /// The deadline passed. For a request the group was stopped, since the request may
+    /// The deadline passed. For a request the process was stopped, since the request may
     /// have been written and its effect is unknown. For an event wait nothing changed.
     Timeout,
-    /// The pipes failed or reached EOF; the group was stopped.
+    /// The pipes failed or reached EOF; the process was stopped.
     Transport(String),
-    /// A frame broke the pinned protocol profile; the group was stopped.
+    /// A frame broke the pinned protocol profile; the process was stopped.
     Protocol(String),
-    /// A reply was well formed but contradicts the sealed launch; the group was stopped.
+    /// A reply was well formed but contradicts the sealed launch; the process was stopped.
     Policy(String),
-    /// The process group was already stopped.
+    /// The process was already stopped.
     Stopped,
 }
 impl std::fmt::Display for HostError {
@@ -51,7 +51,7 @@ impl std::fmt::Display for HostError {
 }
 impl std::error::Error for HostError {}
 impl HostError {
-    /// Whether this error leaves the process group running.
+    /// Whether this error leaves the process running.
     fn keeps_process(&self) -> bool {
         matches!(self, Self::Rejected { .. } | Self::Refused(_))
     }
@@ -59,7 +59,7 @@ impl HostError {
 
 pub struct Host {
     config: SealedConfig,
-    owner: GroupOwner,
+    owner: ProcessOwner,
     stdin: Option<ChildStdin>,
     incoming: Receiver<std::result::Result<Value, HostError>>,
     reader: Option<JoinHandle<()>>,
@@ -86,7 +86,7 @@ impl Host {
         config.audit_files()?;
         let mut version_cmd = command(binary, &config, instance);
         version_cmd.arg("--version");
-        let mut version_owner = GroupOwner::spawn(&mut version_cmd)?;
+        let mut version_owner = ProcessOwner::spawn(&mut version_cmd)?;
         let version_stdout = version_owner
             .child
             .stdout
@@ -117,7 +117,7 @@ impl Host {
 
         let mut cmd = command(binary, &config, instance);
         cmd.args(["--strict-config", "app-server", "--listen", "stdio://"]);
-        let mut owner = GroupOwner::spawn(&mut cmd)?;
+        let mut owner = ProcessOwner::spawn(&mut cmd)?;
         let stdin = owner.child.stdin.take().ok_or("Codex stdin unavailable")?;
         #[cfg(unix)]
         {
@@ -214,7 +214,7 @@ impl Host {
         self.policy.as_ref()
     }
 
-    /// The process can still be written to and read from. False once the group was stopped
+    /// The process can still be written to and read from. False once the process was stopped
     /// or Codex closed its output (for example because the process died).
     pub fn is_alive(&self) -> bool {
         self.stdin.is_some() && self.reader.as_ref().is_some_and(|r| !r.is_finished())
@@ -242,7 +242,7 @@ impl Host {
     /// An RPC failure is not a delivery receipt; the caller owns retry policy. A JSON-RPC
     /// error reply or a local refusal leaves the process running. Transport loss, a protocol
     /// violation, a reply deadline (the request may have been written, so its effect is
-    /// unknown) and a failed audit stop the group.
+    /// unknown) and a failed audit stop the process.
     pub fn call(
         &mut self,
         method: Method,
@@ -356,7 +356,7 @@ impl Host {
     /// The next notification or reverse request. Reaching the deadline returns `Timeout`
     /// and leaves the process running: an idle thread sends nothing, and a stalled model
     /// stream is not proof the app-server died (`harness-step3-codex.md` §7.2). Transport
-    /// loss and protocol violations stop the group.
+    /// loss and protocol violations stop the process.
     pub fn next_event(&mut self, timeout: Duration) -> std::result::Result<Event, HostError> {
         if let Some(event) = self.events.pop_front() {
             return Ok(event);
@@ -459,20 +459,20 @@ fn command(binary: &Path, config: &SealedConfig, instance: &InstanceToken) -> Co
     cmd
 }
 
-struct GroupOwner {
+struct ProcessOwner {
     child: identity::OwnedChild,
     identity: identity::ProcessIdentity,
     stopped: bool,
 }
-impl GroupOwner {
+impl ProcessOwner {
     fn exit_reason(&mut self) -> thalamus_harness::contract::ExitReason {
         use thalamus_harness::contract::ExitReason;
 
         if self.stopped {
             return ExitReason::Stopped;
         }
-        // Observe the exit without reaping: the later stop still signals the group, which is
-        // only safe while the leader is unreaped.
+        // Observe the exit without reaping: the later stop still signals the process, which
+        // is only safe while it is unreaped.
         match self.child.peek_exit() {
             Ok(Some(status)) => exit_status_reason(&status),
             Ok(None) => match identity::read_identity(self.identity.pid) {
@@ -486,14 +486,14 @@ impl GroupOwner {
     fn spawn(cmd: &mut Command) -> Result<Self> {
         #[cfg(not(unix))]
         {
-            return Err("sealed launch requires Unix process groups".into());
+            return Err("sealed launch requires a Unix process supervisor".into());
         }
-        // The launch captures the new session leader's identity, and refuses a child whose
-        // identity it could not read, so the group number comes only from this spawn.
+        // The launch captures the child's identity, and refuses a child whose identity it
+        // could not read, so the PID every later signal targets comes only from this spawn.
         let child =
             identity::OwnedChild::spawn_watched_with(cmd, &[], identity::HostEnvironment::Clear)
                 .map_err(|e| format!("could not capture private process identity: {e}"))?;
-        let identity = child.group().identity().clone();
+        let identity = child.process().identity().clone();
         Ok(Self {
             child,
             identity,
@@ -504,15 +504,17 @@ impl GroupOwner {
         if self.stopped {
             return Ok(());
         }
-        // TERM, a grace period, KILL, and only then the reap. An unreaped leader reserves
-        // its PID, so its group number cannot be reused after the leader exits; the launch's
-        // group authority refuses any signal once the leader has been reaped.
-        let group = self.child.group();
-        let term = identity::signal_owned_group(&group, identity::TERM)
+        // TERM, a grace period, KILL, and only then the reap. An unreaped child reserves its
+        // PID, so it cannot be reused while the stop runs; the launch's authority refuses any
+        // signal once the child has been reaped. The child shares the module's process group,
+        // so only its own PID is signalled; its descendants are left to the module's
+        // containment.
+        let owned = self.child.process();
+        let term = identity::signal_owned_process(&owned, identity::TERM)
             .map(|_| ())
             .map_err(|e| e.to_string());
         thread::sleep(Duration::from_millis(50));
-        identity::signal_owned_group(&group, identity::KILL).map_err(|e| e.to_string())?;
+        identity::signal_owned_process(&owned, identity::KILL).map_err(|e| e.to_string())?;
         self.stopped = true;
         self.child.wait().map_err(|e| e.to_string())?;
         term
@@ -530,7 +532,7 @@ fn exit_status_reason(status: &ExitStatus) -> thalamus_harness::contract::ExitRe
         thalamus_harness::contract::ExitReason::from_exit_status(status.code(), None)
     }
 }
-impl Drop for GroupOwner {
+impl Drop for ProcessOwner {
     fn drop(&mut self) {
         let _ = self.stop();
     }

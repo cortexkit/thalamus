@@ -6,11 +6,11 @@ use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[tokio::test]
-async fn owner_sigkill_stops_the_private_pi_group() {
+async fn owner_sigkill_stops_the_pi_host() {
     use thalamus_harness::test_support::owner_death;
     let fixture = Fixture::new(serde_json::json!({"ignore_eof":true,"ignore_term":true}));
     let Some(ready) = owner_death::run(
-        "host::tests::owner_sigkill_stops_the_private_pi_group",
+        "host::tests::owner_sigkill_stops_the_pi_host",
         &fixture.root,
     ) else {
         return;
@@ -29,12 +29,12 @@ async fn signal_ack(signal: i32) {
         .start(SessionStart::Open(new_session_id()))
         .await
         .unwrap();
-    let group = host.group.clone();
+    let owned = host.owned.clone();
     thalamus_harness::test_support::assert_supervisor_signal_ack(
         signal,
-        |signal| signal_group(&group, signal),
+        |signal| signal_host(&owned, signal),
         || {
-            group.reap().unwrap();
+            owned.reap().unwrap();
         },
     );
     host.shutdown().await.unwrap();
@@ -298,7 +298,7 @@ impl Drop for TestHost {
     fn drop(&mut self) {
         if !self.0.stopped {
             self.0.stopped = true;
-            if stop_recorded(&self.0.group, &self.0.record, Some(&self.0.stdin)).is_ok() {
+            if stop_recorded(&self.0.owned, &self.0.record, Some(&self.0.stdin)).is_ok() {
                 let _ = remove_record(&self.0.record_path);
             }
         }
@@ -389,7 +389,9 @@ async fn record_is_durable_before_start_returns() {
     );
     assert_eq!(persisted.module, MODULE);
     assert_eq!(persisted.schema, 1);
-    assert_eq!(persisted.process.group, persisted.process.pid);
+    // Pi stays in the module's process group: nothing the module launches leaves it.
+    assert_eq!(persisted.process.group, persisted.owner.group);
+    assert_ne!(persisted.process.group, persisted.process.pid);
     assert_eq!(persisted.session_id, id);
     assert_eq!(persisted.working_dir, fixture.config.project_dir);
     assert_eq!(persisted.launch_dir, fixture.config.launch_dir);
@@ -686,7 +688,7 @@ async fn stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child() 
         .await
         .unwrap();
     let pid = host.record().process.pid;
-    let group = host.group.clone();
+    let owned = host.owned.clone();
     fixture.captured(pid).await;
     let stop_requested = host.stop_requested();
     assert!(!stop_requested.load(std::sync::atomic::Ordering::SeqCst));
@@ -700,27 +702,27 @@ async fn stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child() 
     assert_eq!(report.step, StopStep::StdinClosed);
     assert_eq!(report.exit.and_then(|e| e.code), Some(0));
     assert_eq!(stdio.exit.await.code, Some(0));
-    assert_group_signals_precede_reap(&group);
+    assert_signals_precede_reap(&owned);
 }
 
-/// Every group signal reached the kernel while Pi was still unreaped, and the stop ended
+/// Every signal reached the kernel while Pi was still unreaped, and the stop ended
 /// with the reap: a signal attempted after the reap shows up as `RefusedAfterReap`.
-fn assert_group_signals_precede_reap(group: &identity::OwnedProcessGroup) {
-    let journal = group.journal();
+fn assert_signals_precede_reap(owned: &identity::OwnedProcess) {
+    let journal = owned.journal();
     assert_eq!(
         journal.last(),
-        Some(&identity::GroupEvent::Reaped),
+        Some(&identity::ProcessEvent::Reaped),
         "the stop must end with the reap: {journal:?}"
     );
     assert!(
         journal[..journal.len() - 1]
             .iter()
-            .all(|event| matches!(event, identity::GroupEvent::Signalled(_))),
-        "every group signal must come before the reap: {journal:?}"
+            .all(|event| matches!(event, identity::ProcessEvent::Signalled(_))),
+        "every signal must come before the reap: {journal:?}"
     );
     assert!(
-        journal.contains(&identity::GroupEvent::Signalled(identity::KILL)),
-        "the stop must end the group with KILL: {journal:?}"
+        journal.contains(&identity::ProcessEvent::Signalled(identity::KILL)),
+        "the stop must end with KILL: {journal:?}"
     );
 }
 
@@ -754,7 +756,7 @@ async fn stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored() {
         .await
         .unwrap();
     let pid = host.record().process.pid;
-    let group = host.group.clone();
+    let owned = host.owned.clone();
     fixture.captured(pid).await;
     let started = Instant::now();
     let report = host.shutdown().await.unwrap();
@@ -763,14 +765,14 @@ async fn stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored() {
         vec!["eof", "term"],
         "{SKIPPED_STEP}: SIGKILL came before stdin close and SIGTERM had their chance"
     );
-    assert_group_signals_precede_reap(&group);
+    assert_signals_precede_reap(&owned);
     assert_eq!(
-        group.journal(),
+        owned.journal(),
         [
-            identity::GroupEvent::Signalled(identity::TERM),
-            identity::GroupEvent::Signalled(identity::KILL),
-            identity::GroupEvent::Signalled(identity::KILL),
-            identity::GroupEvent::Reaped
+            identity::ProcessEvent::Signalled(identity::TERM),
+            identity::ProcessEvent::Signalled(identity::KILL),
+            identity::ProcessEvent::Signalled(identity::KILL),
+            identity::ProcessEvent::Reaped
         ]
     );
     assert!(started.elapsed() >= STDIN_GRACE + TERM_GRACE);

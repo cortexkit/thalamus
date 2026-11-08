@@ -9,17 +9,11 @@ use thalamus_host_supervisor::test_support::{owner_event, owner_event_at, OWNER_
 
 const READY: &str = "THALAMUS_TEST_OWNER_READY";
 
-/// Returns the publication path in the stand-in; the parent kills its own child
-/// and proves every member of the launched groups exits, not just each leader.
+/// Returns the publication path in the stand-in; the parent kills its own child and proves that
+/// every published host exits. The stand-in leads a session of its own, and each host it
+/// launched must have stayed in the stand-in's process group: nothing a module launches leaves
+/// its containment.
 pub fn run(test: &str, scratch: &Path) -> Option<PathBuf> {
-    run_mode(test, scratch, false)
-}
-
-pub fn run_group_death(test: &str, scratch: &Path) -> Option<PathBuf> {
-    run_mode(test, scratch, true)
-}
-
-fn run_mode(test: &str, scratch: &Path, kill_group: bool) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os(READY) {
         return Some(path.into());
     }
@@ -36,14 +30,16 @@ fn run_mode(test: &str, scratch: &Path, kill_group: bool) -> Option<PathBuf> {
         // diagnostics without letting count-based test tools parse a second run.
         .stdout(output.try_clone().unwrap())
         .stderr(output);
-    let mut owner = OwnedChild::spawn(&mut command).unwrap();
+    let mut owner = OwnedChild::spawn_in_new_session(&mut command).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while !ready.exists() {
-        assert!(
-            owner.try_wait().unwrap().is_none(),
-            "module stand-in exited before launch: {}",
-            std::fs::read_to_string(&output_path).unwrap_or_default()
-        );
+        if let Some(status) = owner.peek_exit().unwrap() {
+            owner.wait().unwrap();
+            panic!(
+                "module stand-in exited before launch ({status}): {}",
+                std::fs::read_to_string(&output_path).unwrap_or_default()
+            );
+        }
         if Instant::now() >= deadline {
             owner.kill().unwrap();
             owner.wait().unwrap();
@@ -60,22 +56,23 @@ fn run_mode(test: &str, scratch: &Path, kill_group: bool) -> Option<PathBuf> {
             read_identity(identity.pid).unwrap().as_ref(),
             Some(identity)
         );
+        assert_eq!(
+            identity.group,
+            owner.id(),
+            "a host left the module stand-in's process group"
+        );
     }
     let mut monitor = GroupMonitor::new(&trace);
     monitor.alive(&identities);
     monitor.event(&format!("SIGKILL owner={}", owner.id()));
-    if kill_group {
-        owner.group().signal(libc::SIGKILL).unwrap();
-    } else {
-        owner.kill().unwrap();
-    }
+    owner.kill().unwrap();
     owner.wait().unwrap();
     monitor.event("owner reaped");
     let deadline = Instant::now() + Duration::from_secs(2);
-    while monitor.alive(&identities) && Instant::now() < deadline {
+    while monitor.alive(&identities).0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let survived = monitor.alive(&identities);
+    let survived = monitor.alive(&identities).0;
     monitor.event(&format!("owner-death check survived={survived}"));
     if survived {
         monitor.socket_holders();
@@ -83,7 +80,7 @@ fn run_mode(test: &str, scratch: &Path, kill_group: bool) -> Option<PathBuf> {
     // Fakes have their own eight-second lifetime. Even a broken watch must leave
     // no processes behind, without the test signalling a previous owner's hosts.
     let cleanup = Instant::now() + Duration::from_secs(10);
-    while monitor.alive(&identities) && Instant::now() < cleanup {
+    while monitor.alive(&identities).1 && Instant::now() < cleanup {
         std::thread::sleep(Duration::from_millis(20));
     }
     if survived || std::env::var_os("THALAMUS_TEST_OWNER_TRACE_ALL").is_some() {
@@ -92,8 +89,8 @@ fn run_mode(test: &str, scratch: &Path, kill_group: bool) -> Option<PathBuf> {
             std::fs::read_to_string(&trace).unwrap_or_default()
         );
     }
-    assert!(!monitor.alive(&identities), "bounded fake failed to exit");
-    assert!(!survived, "host group outlived its SIGKILLed module owner");
+    assert!(!monitor.alive(&identities).1, "bounded fake failed to exit");
+    assert!(!survived, "a host outlived its SIGKILLed module owner");
     None
 }
 
@@ -144,10 +141,16 @@ impl GroupMonitor {
         }
     }
 
-    fn alive(&mut self, groups: &[ProcessIdentity]) -> bool {
+    /// Whether any published host is still alive, and whether anything is still left in their
+    /// process group, the stand-in's containment. A host's own children stay in that group after
+    /// the host is stopped, since stops signal the host's PID alone; they exit on their own bounds.
+    fn alive(&mut self, hosts: &[ProcessIdentity]) -> (bool, bool) {
         use std::os::unix::fs::MetadataExt;
         let mut states = std::collections::BTreeMap::new();
-        let mut alive = false;
+        let host_alive = hosts
+            .iter()
+            .any(|host| read_identity(host.pid).ok().flatten().as_ref() == Some(host));
+        let mut group_alive = false;
         for entry in std::fs::read_dir("/proc").unwrap().flatten() {
             let Some(pid) = entry
                 .file_name()
@@ -156,10 +159,10 @@ impl GroupMonitor {
             else {
                 continue;
             };
-            alive |= read_identity(pid)
+            group_alive |= read_identity(pid)
                 .ok()
                 .flatten()
-                .is_some_and(|p| groups.iter().any(|g| p.group == g.group && p.uid == g.uid));
+                .is_some_and(|p| hosts.iter().any(|g| p.group == g.group && p.uid == g.uid));
             let path = entry.path();
             let Ok(stat) = std::fs::read_to_string(path.join("stat")) else {
                 continue;
@@ -174,7 +177,7 @@ impl GroupMonitor {
             let Ok(metadata) = std::fs::metadata(&path) else {
                 continue;
             };
-            if groups
+            if hosts
                 .iter()
                 .any(|g| group == g.group && metadata.uid() == g.uid)
             {
@@ -192,14 +195,14 @@ impl GroupMonitor {
             }
         }
         self.states = states;
-        alive
+        (host_alive, group_alive)
     }
 }
 
-pub fn publish_and_park(path: &Path, groups: &[ProcessIdentity]) -> ! {
-    owner_event("owner publishing groups");
+pub fn publish_and_park(path: &Path, hosts: &[ProcessIdentity]) -> ! {
+    owner_event("owner publishing hosts");
     let temporary = path.with_extension("pending");
-    std::fs::write(&temporary, serde_json::to_vec(groups).unwrap()).unwrap();
+    std::fs::write(&temporary, serde_json::to_vec(hosts).unwrap()).unwrap();
     std::fs::rename(temporary, path).unwrap();
     loop {
         std::thread::park();
