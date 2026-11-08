@@ -83,6 +83,7 @@ fn facts() -> Facts {
         surface: None,
         fills: Default::default(),
         detects_cache_expiry: false,
+        child_harness: None,
     }
 }
 
@@ -313,6 +314,7 @@ async fn a_view_applied_before_plan_versions_were_recorded_keeps_its_rides_until
         .serve(
             "s1",
             &facts(),
+            "magic-context",
             "session.apply_view",
             json!({"view": next}),
             &entries,
@@ -357,6 +359,7 @@ async fn the_next_request_shows_the_numbers_of_the_parts_its_view_keeps() {
         .serve(
             "s1",
             &facts(),
+            "magic-context",
             "session.apply_view",
             json!({"view": drop_first_question(3)}),
             &entries(),
@@ -454,6 +457,7 @@ async fn a_view_handed_over_applies_from_the_next_step() {
         .serve(
             "s1",
             &facts(),
+            "magic-context",
             "session.apply_view",
             json!({"view": drop_first_question(3)}),
             &entries(),
@@ -580,6 +584,7 @@ async fn a_notice_left_in_flight_is_released_even_when_nothing_is_saved_first() 
         .serve(
             "s1",
             &facts(),
+            "magic-context",
             "session.applied_view",
             json!({}),
             &entries(),
@@ -614,6 +619,7 @@ async fn a_step_that_changes_no_view_writes_none() {
         .serve(
             "s1",
             &facts(),
+            "magic-context",
             "session.apply_view",
             json!({"view": drop_first_question(3)}),
             &entries(),

@@ -1416,6 +1416,7 @@ async fn read_as_the_whole_transcript(
         .serve(
             &reference,
             &facts,
+            &facts.provider,
             "session.entries",
             params,
             &entries,

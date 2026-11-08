@@ -214,6 +214,216 @@ fn a_view_naming_what_the_transcript_lacks_or_breaking_signed_thinking_is_refuse
     assert_eq!(views, Views::default());
 }
 
+/// A view whose edits invalidate signed thinking is refused unless it says `new_signed:
+/// "strip"` (W6.1) and the thinking is in an entry strictly after its `built_through`
+/// message on the active path: then it is accepted, and the request leaves that thinking
+/// out. Mid tool loop a reply lands after the provider built its view, signed against the
+/// history before the view's edits; without this every such view was refused. Every other
+/// case keeps refusing: no anchor, an anchor at or after the signed entry, an anchor no
+/// longer in the transcript, or a value other than `strip`.
+#[test]
+fn a_view_may_leave_out_newer_signed_thinking_only_when_it_says_strip_and_names_an_older_anchor() {
+    let entries = entries();
+    let bound = rules(SignedParts::Bound);
+    // Dropping the first question invalidates the thinking of the reply after it.
+    let edits = vec![drop(1, "u1", "text")];
+    let view = |built_through: Option<&str>, new_signed: Option<&str>| {
+        View::seal_with_policy(
+            1,
+            edits.clone(),
+            built_through.map(str::to_owned),
+            new_signed.map(str::to_owned),
+        )
+    };
+    let invalid = Err(Fit::Refused(ViewRefusal::Rule(
+        RuleBreak::SignedPartInvalid {
+            mid: "a1".into(),
+            part: "0".into(),
+        },
+    )));
+    for (what, refused) in [
+        ("no policy", view(None, None)),
+        ("strip without an anchor", view(None, Some("strip"))),
+        (
+            "an anchor at the signed reply",
+            view(Some("a1"), Some("strip")),
+        ),
+        ("an anchor after it", view(Some("u2"), Some("strip"))),
+        (
+            "an anchor a revert removed",
+            view(Some("gone"), Some("strip")),
+        ),
+        ("an unknown value", view(Some("u1"), Some("drop"))),
+    ] {
+        let mut views = Views::default();
+        assert_eq!(
+            views.accept(refused, &entries, None, &bound),
+            invalid,
+            "{what}"
+        );
+        assert_eq!(views, Views::default(), "{what}");
+    }
+
+    let stripping = view(Some("u1"), Some("strip"));
+    let mut views = Views::default();
+    views
+        .accept(stripping.clone(), &entries, None, &bound)
+        .unwrap();
+    assert_eq!(views.at_step_boundary(&entries, None, &bound), None);
+    assert_eq!(
+        views.applied,
+        Some(stripping.clone()),
+        "the stored view is the provider's own, with no drop of its own added"
+    );
+
+    // Each request leaves the invalidated thinking out, and only that.
+    let plan = crate::neutral::plan::host_plan(
+        &entries,
+        views.applied.as_ref(),
+        views.applied_plan_version(),
+        None,
+        &bound,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.drop.get("a1").map(Vec::as_slice),
+        Some(&["0".to_owned()][..]),
+        "{:?}",
+        plan.drop
+    );
+    // Under rules that bind no signature, nothing is invalid and nothing more is left out.
+    let unbound = crate::neutral::plan::host_plan(
+        &entries,
+        views.applied.as_ref(),
+        views.applied_plan_version(),
+        None,
+        &rules(SignedParts::None),
+    )
+    .unwrap();
+    assert_eq!(unbound.drop.get("a1"), None);
+}
+
+/// The applied view renders from its edits alone, as it always has, unless it says `strip`
+/// and leaving out the invalidated thinking is allowed. Where it isn't (a revert removed
+/// the view's anchor after it applied), the view still renders, keeping the thinking as a
+/// view without the permission does: refusing would drop the applied view and send the
+/// whole history at once.
+#[test]
+fn an_applied_view_whose_strip_no_longer_holds_renders_from_its_edits() {
+    let entries = entries();
+    let rules = rules(SignedParts::Bound);
+    let edits = vec![drop(1, "u1", "text")];
+    let edits_only = crate::neutral::plan::host_plan(
+        &entries,
+        Some(&View::seal(1, edits.clone())),
+        cortexkit_compaction_view::PLAN_VERSION,
+        None,
+        &rules,
+    )
+    .unwrap();
+    assert_eq!(
+        edits_only.drop.get("a1"),
+        None,
+        "a view without the permission"
+    );
+    let anchorless = View::seal_with_policy(1, edits, Some("gone".into()), Some("strip".into()));
+    let plan = crate::neutral::plan::host_plan(
+        &entries,
+        Some(&anchorless),
+        cortexkit_compaction_view::PLAN_VERSION,
+        None,
+        &rules,
+    )
+    .unwrap();
+    assert_eq!(plan, edits_only);
+}
+
+/// A view's checksum covers its `built_through` and `new_signed` (W7): one whose policy
+/// differs from what its checksum was computed over is refused, and changes nothing.
+#[test]
+fn a_view_whose_policy_its_checksum_doesnt_cover_is_refused() {
+    let entries = entries();
+    let rules = rules(SignedParts::Bound);
+    let mut added = View::seal(1, vec![drop(1, "u1", "text")]);
+    added.built_through = Some("u1".into());
+    added.new_signed = Some("strip".into());
+    let mut changed = View::seal_with_policy(
+        1,
+        vec![drop(1, "u1", "text")],
+        Some("u1".into()),
+        Some("strip".into()),
+    );
+    changed.built_through = Some("a1".into());
+    for tampered in [added, changed] {
+        let mut views = Views::default();
+        assert_eq!(
+            views.accept(tampered, &entries, None, &rules),
+            Err(Fit::Refused(ViewRefusal::BadChecksum))
+        );
+        assert_eq!(views, Views::default());
+    }
+}
+
+/// The module that handed a view over goes with it from pending to applied, and leaves
+/// with it: a refused pending view, or an applied view that stopped fitting, takes its
+/// module along. A view accepted without one (a moved session's first view) records none.
+#[test]
+fn the_module_that_handed_a_view_over_follows_the_view() {
+    let entries = entries();
+    let rules = rules(SignedParts::None);
+    let mut views = Views::default();
+    views
+        .accept_from(
+            Some("magic-context"),
+            View::seal(1, vec![]),
+            &entries,
+            None,
+            &rules,
+        )
+        .unwrap();
+    assert_eq!(views.pending_by.as_deref(), Some("magic-context"));
+    assert_eq!(views.applied_by, None, "not applied before the boundary");
+    views.at_step_boundary(&entries, None, &rules);
+    assert_eq!(views.applied_by.as_deref(), Some("magic-context"));
+    assert_eq!(views.pending_by, None);
+
+    views
+        .accept_from(
+            Some("magic-context"),
+            View::seal(2, vec![drop(2, "u2", "text")]),
+            &entries,
+            None,
+            &rules,
+        )
+        .unwrap();
+    // A revert removed the second question before the next step.
+    assert!(views
+        .at_step_boundary(&entries[..2], None, &rules)
+        .is_some());
+    assert_eq!(
+        views.pending_by, None,
+        "the refused view took its module along"
+    );
+    assert_eq!(views.applied_by.as_deref(), Some("magic-context"));
+
+    views
+        .accept_unchecked_from(Some("magic-context"), View::seal(3, vec![]))
+        .unwrap();
+    views
+        .accept(View::seal(4, vec![]), &entries, None, &rules)
+        .unwrap();
+    assert_eq!(
+        views.pending_by, None,
+        "a newer view without a module replaced it"
+    );
+    views.at_step_boundary(&entries, None, &rules);
+    assert_eq!(views.applied_by, None);
+
+    views.applied_by = Some("magic-context".into());
+    assert_eq!(views.take_applied().map(|view| view.version), Some(4));
+    assert_eq!(views.applied_by, None);
+}
+
 #[test]
 fn a_pending_view_that_no_longer_fits_at_the_boundary_is_dropped_and_reported() {
     let entries = entries();

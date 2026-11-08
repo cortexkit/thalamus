@@ -154,6 +154,7 @@ impl Runner {
             surface: None,
             fills: Default::default(),
             detects_cache_expiry,
+            child_harness: child_harness(&session.harness).map(str::to_owned),
         }))
     }
 
@@ -1453,6 +1454,7 @@ impl Runner {
             .serve(
                 &session_ref,
                 &facts,
+                &caller,
                 method,
                 params.clone(),
                 &entries,
@@ -1488,6 +1490,7 @@ impl Runner {
                         .serve(
                             &session_ref,
                             &facts,
+                            &caller,
                             method,
                             params.clone(),
                             &read.entries,
@@ -1529,7 +1532,15 @@ impl Runner {
             "a compaction call read the whole transcript: the window couldn't answer it");
         let answer = compaction
             .sessions
-            .serve(&session_ref, &facts, method, params, &entries, None)
+            .serve(
+                &session_ref,
+                &facts,
+                &caller,
+                method,
+                params,
+                &entries,
+                None,
+            )
             .await
             .map_err(wire)?
             .ok_or_else(|| unavailable("the whole transcript didn't answer the call"))?;
@@ -1561,6 +1572,17 @@ fn transcript_unreadable(unreadable: crate::neutral::Unreadable) -> Refusal {
         ),
         Some(json!({"mid": unreadable.message})),
     )
+}
+
+/// The harness a session on `harness` names in Setup for the sessions its provider creates
+/// for its work, such as summarizer children (`child_harness`, W5.1), or `None` to leave
+/// them on the session's own harness. The runner names one only when the session's own
+/// host can't create sessions, and the provider never guesses it from host names. Pi's
+/// host here runs only the sessions a Pi process attaches, so it can't start one for a
+/// provider; this module also hosts OpenCode 2, whose host can, so a Pi session's children
+/// run there. OpenCode 2 sessions create their own.
+fn child_harness(harness: &str) -> Option<&'static str> {
+    (harness == crate::pi_head::HARNESS).then_some(crate::opencode2::HARNESS)
 }
 
 /// The fill of each step among `rows`, a session's host rows on `harness`, whose usage
@@ -1659,6 +1681,8 @@ mod reuse_tests;
 pub(super) mod rig;
 #[cfg(test)]
 mod undo_tests;
+#[cfg(test)]
+mod wire_tests;
 
 /// A Setup a step's request asked for sends, once answered `ready`, the notice it leaves
 /// owed, with no further write needed.

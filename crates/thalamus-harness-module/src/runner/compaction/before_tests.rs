@@ -65,6 +65,7 @@ async fn whole(rig: &Rig, params: &Value) -> Value {
         .serve(
             &rig.key,
             &facts,
+            &facts.provider,
             "session.entries",
             params.clone(),
             &entries,

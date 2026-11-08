@@ -29,6 +29,10 @@ pub struct Session<'a> {
     /// Whether the runner can prove the session's prompt cache expired, so Setup lists
     /// `cache_expired` ([`super::rides::detects`]).
     pub detects_cache_expiry: bool,
+    /// The harness the provider binds for sessions it creates for this session's work,
+    /// such as summarizer children (`child_harness`, W5.1). Sent only when the session's
+    /// own host can't create sessions; `None` leaves them on the session's own harness.
+    pub child_harness: Option<&'a str>,
 }
 
 pub fn request(
@@ -48,6 +52,9 @@ pub fn request(
     );
     if let Some(view) = applied_view {
         request = request.with_applied_view(view);
+    }
+    if let Some(harness) = session.child_harness {
+        request = request.with_child_harness(harness);
     }
     if let Some(newest) = newest {
         request = request.with_newest(newest);

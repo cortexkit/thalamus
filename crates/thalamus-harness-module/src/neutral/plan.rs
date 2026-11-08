@@ -12,13 +12,14 @@
 
 use std::collections::BTreeMap;
 
-use cortexkit_compaction_view::render::{plan, plan_at, PlanItem};
+use cortexkit_compaction_view::render::{plan, plan_at, plan_view, plan_view_at, PlanItem};
 use cortexkit_role_compaction::read::Entry;
+use cortexkit_role_compaction::rules::{ProviderRules, RuleBreak};
 use cortexkit_role_compaction::view::{View, ViewRefusal};
 use serde::Serialize;
 
 use super::session::mapped::PartSizes;
-use super::views::WindowBase;
+use super::views::{planning_view, strips_new_signed, WindowBase};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HostPlan {
@@ -70,9 +71,15 @@ impl HostPlan {
 /// An estimate, in tokens, of the history a request rendered from `view` sends: the
 /// texts the view inserts, the parts each entry it keeps keeps, and every entry newer
 /// than the plan covers, at four bytes a token. A view that no longer fits is left out,
-/// as the step leaves it out. `window` says how `entries` were read ([`host_plan`]).
-pub fn rendered_tokens(entries: &[Entry], view: Option<&View>, window: Option<&WindowBase>) -> u64 {
-    rendered_tokens_sized(entries, view, window, None)
+/// as the step leaves it out. `window` says how `entries` were read, and `rules` are the
+/// session's provider rules ([`host_plan`]).
+pub fn rendered_tokens(
+    entries: &[Entry],
+    view: Option<&View>,
+    window: Option<&WindowBase>,
+    rules: &ProviderRules,
+) -> u64 {
+    rendered_tokens_sized(entries, view, window, rules, None)
 }
 
 /// [`rendered_tokens`], counting each part's size from `sizes` when they are given for
@@ -81,13 +88,14 @@ pub fn rendered_tokens_sized(
     entries: &[Entry],
     view: Option<&View>,
     window: Option<&WindowBase>,
+    rules: &ProviderRules,
     sizes: Option<&PartSizes>,
 ) -> u64 {
     // The plan version only decides which rides render, and the estimate counts each
     // kept part whole, rides included, so any version gives the same estimate.
     let version = cortexkit_compaction_view::PLAN_VERSION;
-    let Ok(plan) = host_plan(entries, view, version, window)
-        .or_else(|_| host_plan(entries, None, version, window))
+    let Ok(plan) = host_plan(entries, view, version, window, rules)
+        .or_else(|_| host_plan(entries, None, version, window, rules))
     else {
         return 0;
     };
@@ -189,11 +197,23 @@ pub(crate) fn encoded<T: Serialize + ?Sized>(value: &T) -> usize {
 /// ([`super::views::Views::applied_plan_version`]). Each tool part lists the sends that
 /// ride its result under that version's rules, so a view keeps rendering its rides as
 /// its first request did.
+///
+/// A view is planned from its edits alone, as it always was, so the bytes of requests it
+/// has already gone out in never change. The one exception is a view that says
+/// `new_signed: "strip"` ([`super::views::strips_new_signed`]) when its edits invalidate a
+/// signed part under `rules`, the session's provider rules: then the library's view-aware
+/// planning leaves out the invalidated parts newer than the view's `built_through`, so the
+/// request carries no signature the model provider would reject. It does so the same way at
+/// every step, while the view stays applied. Where that planning can't leave them all out
+/// (the anchor is gone after a revert, or a part is older than it), the view renders from
+/// its edits as a view without the permission does: refusing would drop the applied view
+/// and send the whole history.
 pub fn host_plan(
     entries: &[Entry],
     view: Option<&View>,
     plan_version: u32,
     window: Option<&WindowBase>,
+    rules: &ProviderRules,
 ) -> Result<HostPlan, ViewRefusal> {
     let checkpoint = window.map_or(0, |base| base.checkpoint);
     let edits = match view {
@@ -203,11 +223,30 @@ pub fn host_plan(
     };
     let items = {
         let _span = super::session::timing::span("plan/library");
-        match plan_at(plan_version, entries, &edits) {
-            Some(planned) => planned?.items,
+        let planned = match plan_at(plan_version, entries, &edits) {
+            Some(planned) => planned?,
             // A version this library doesn't render, written by a newer build before a
             // rollback: the library's own rules are the nearest it has.
-            None => plan(entries, &edits)?.items,
+            None => plan(entries, &edits)?,
+        };
+        match view.filter(|view| strips_new_signed(view)) {
+            // Most steps invalidate no signed part: the edits' own plan is the plan.
+            Some(view)
+                if !cortexkit_compaction_view::rules::invalid_signed_parts(
+                    entries, &edits, rules,
+                )
+                .is_empty() =>
+            {
+                let planning = planning_view(view, edits);
+                let stripped = plan_view_at(plan_version, entries, &planning, rules)
+                    .unwrap_or_else(|| plan_view(entries, &planning, rules));
+                match stripped {
+                    Ok(stripped) => stripped.items,
+                    Err(ViewRefusal::Rule(RuleBreak::SignedPartInvalid { .. })) => planned.items,
+                    Err(refusal) => return Err(refusal),
+                }
+            }
+            _ => planned.items,
         }
     };
     let by_mid: BTreeMap<&str, &Entry> = entries

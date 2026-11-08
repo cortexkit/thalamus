@@ -42,6 +42,7 @@ fn setup_carries_limits_rules_detected_causes_view_and_newest_entry() {
         context_window: 1_000_000,
         output_reserve: 32_000,
         detects_cache_expiry: false,
+        child_harness: None,
     };
     let view = AppliedView::new(3, "c");
     let newest = Cursor::new(9, "m9", "d");
@@ -65,4 +66,28 @@ fn setup_carries_limits_rules_detected_causes_view_and_newest_entry() {
     let setup = request(&proving, None, None, 42);
     assert_eq!(setup.detects[0], RideCause::CacheExpired);
     assert_eq!(setup.detects[1..], DETECTS);
+}
+
+/// Setup names a harness for the provider's child sessions only when the runner gives one
+/// (W5.1 `child_harness`), and then exactly that one. Absent, the children run on the
+/// session's own harness.
+#[test]
+fn setup_names_the_child_harness_only_when_it_has_one() {
+    let opus = model("anthropic", "claude-opus-5-5");
+    let session = Session {
+        preset: "head",
+        model: &opus,
+        context_window: 1_000_000,
+        output_reserve: 32_000,
+        detects_cache_expiry: false,
+        child_harness: None,
+    };
+    let own = serde_json::to_value(request(&session, None, None, 42)).unwrap();
+    assert!(own.get("child_harness").is_none(), "{own}");
+    let elsewhere = Session {
+        child_harness: Some("opencode2"),
+        ..session
+    };
+    let named = serde_json::to_value(request(&elsewhere, None, None, 42)).unwrap();
+    assert_eq!(named["child_harness"], "opencode2", "{named}");
 }

@@ -153,6 +153,7 @@ fn facts(fills: StepFills) -> Facts {
         surface: None,
         fills,
         detects_cache_expiry: false,
+        child_harness: None,
     }
 }
 
