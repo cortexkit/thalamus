@@ -1293,6 +1293,10 @@ mod plan_wait {
         assert_eq!(taken, [true]);
         assert!(landed(&f, &notice).is_some(), "the host holds no notice");
         assert!(f.host.session(|s| s.busy), "the notice started no run");
+        assert!(
+            sender.unnamed.lock().unwrap().is_empty(),
+            "a plan naming the provider left its gap open"
+        );
     }
 
     /// A notice no plan of the session names its provider for in [`PLAN_WAIT`] is
@@ -1320,6 +1324,54 @@ mod plan_wait {
         tokio::time::sleep(PLAN_POLL * 2).await;
         assert_eq!(landed(&f, &notice), None);
         assert!(!f.host.session(|s| s.busy), "a run started");
+    }
+
+    /// A gap's bound holds however many notices meet it. Notices waiting in one gap, one
+    /// after another as a route sends them and from a second route meanwhile, are all
+    /// answered within [`PLAN_WAIT`] plus [`PLAN_POLL`] of the first one's start, rather than
+    /// each waiting a whole bound of its own.
+    #[tokio::test(start_paused = true)]
+    async fn every_notice_in_a_gap_ends_with_the_gaps_bound() {
+        let f = fixture();
+        let (_reference, sender) = idle_without_aft(&f).await;
+        let notices = ["bgb-1", "bgb-2", "bgb-3"].map(completed);
+        let started = tokio::time::Instant::now();
+        let route = sending(&sender, notices[..2].to_vec());
+        tokio::time::sleep(PLAN_WAIT / 3).await;
+        let other = sending(&sender, notices[2..].to_vec());
+        let (route, other) = tokio::join!(route, other);
+        assert_eq!(route.unwrap(), [false, false]);
+        assert_eq!(other.unwrap(), [false]);
+        let waited = started.elapsed();
+        assert!(waited <= PLAN_WAIT + PLAN_POLL, "waited {waited:?}");
+        for notice in &notices {
+            assert_eq!(landed(&f, notice), None);
+        }
+    }
+
+    /// A gap no notice has met for a whole wait is over: a notice much later waits again,
+    /// rather than being dropped at once, and is sent once the plan names its provider.
+    #[tokio::test(start_paused = true)]
+    async fn a_much_later_gap_gets_a_wait_of_its_own() {
+        let f = fixture();
+        let (reference, sender) = idle_without_aft(&f).await;
+        let dropped = sending(&sender, vec![completed("bgb-1")]);
+        assert_eq!(dropped.await.unwrap(), [false]);
+        tokio::time::sleep(PLAN_WAIT).await;
+        let notice = completed("bgb-2");
+        let sent = sending(&sender, vec![notice.clone()]);
+        tokio::time::sleep(PLAN_POLL * 12).await;
+        assert!(
+            !sent.is_finished(),
+            "the notice was dropped without waiting"
+        );
+        plan_names_aft(&f, &reference).await;
+        let taken = tokio::time::timeout(PLAN_POLL * 2, sent)
+            .await
+            .expect("the notice wasn't sent soon after the plan named its provider")
+            .unwrap();
+        assert_eq!(taken, [true]);
+        assert!(landed(&f, &notice).is_some(), "the host holds no notice");
     }
 
     /// Notices sent one after another, as a route sends them, keep their order across

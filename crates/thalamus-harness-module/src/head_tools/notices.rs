@@ -11,7 +11,7 @@ use crate::native_tools::{NoticeSender, ProviderNotice};
 use crate::runner::{Binding, Runner};
 use cortexkit_role_llm_runner::{errors, ops};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -25,17 +25,30 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// session record again. One read is a single store lookup, so every 5 seconds is cheap
 /// even with many notices waiting, and a plan that lands is noticed within seconds.
 pub(super) const PLAN_POLL: Duration = Duration::from_secs(5);
-/// How long a notice waits for the session's plan to name its provider before it is
-/// dropped. A plan refresh can be held back behind a long run before the runner accepts
-/// it; 30 minutes covers that, while a notice that never finds a plan naming its provider
-/// is still let go of in the end. The wait lives in memory only: a module restart loses
-/// a waiting notice.
+/// How long a gap in which the session's plan doesn't name a provider may hold that
+/// provider's notices: from the moment the first notice meets the gap, every notice in it
+/// waits at most this long, and once it has passed, notices in the gap are dropped at
+/// once. A plan refresh can be held back behind a long run before the runner accepts it;
+/// 30 minutes covers that, while a plan that never names the provider still lets its
+/// notices go in the end, however many come. The wait lives in memory only: a module
+/// restart loses a waiting notice.
 pub(super) const PLAN_WAIT: Duration = Duration::from_secs(30 * 60);
 
-/// The sessions, by reference, and providers that have a notice waiting now for the
-/// session's plan to name the provider. A gap is logged when its first notice starts
-/// waiting, so two routes' notices waiting in the same gap log it once.
-pub(super) type Unnamed = Arc<Mutex<BTreeSet<(String, String)>>>;
+/// The open gaps: by session reference and provider, a time in which the provider's
+/// notices found the session's plan not naming the provider as a sender.
+pub(super) type Unnamed = Arc<Mutex<BTreeMap<(String, String), Gap>>>;
+
+/// A time in which a session's plan doesn't name a provider as a sender. It closes when
+/// a notice of the provider finds a plan naming it, or once no notice has met it for
+/// [`PLAN_WAIT`], so a much later gap gets a whole wait of its own.
+pub(super) struct Gap {
+    /// When the first notice met the gap. Every notice in it waits until [`PLAN_WAIT`]
+    /// after this, so a backlog of notices ends with the gap's own bound rather than
+    /// each notice starting a new wait.
+    since: Instant,
+    /// When a notice last met the gap.
+    seen: Instant,
+}
 
 /// The runner's send path for session `reference`.
 pub(super) struct RunnerNotices {
@@ -44,43 +57,37 @@ pub(super) struct RunnerNotices {
     pub(super) unnamed: Unnamed,
 }
 
-/// A notice waiting for the session's plan to name its provider: when the wait started,
-/// and the [`Unnamed`] entry its start-of-wait log took, which it gives back when the
-/// wait ends, however it ends.
-struct Waiting {
-    since: Instant,
-    logged: Option<(Unnamed, (String, String))>,
-}
-
-impl Drop for Waiting {
-    fn drop(&mut self) {
-        if let Some((unnamed, key)) = self.logged.take() {
-            unnamed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&key);
-        }
-    }
-}
-
 impl RunnerNotices {
-    /// Start `notice`'s wait for the session's plan to name provider `module_id`, and
-    /// log it unless another notice of the provider already waits in the same gap.
-    fn start_waiting(&self, module_id: &str, notice: &ProviderNotice) -> Waiting {
-        let key = (self.reference.clone(), module_id.to_owned());
-        let first = self
-            .unnamed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone());
-        if first {
-            tracing::info!(target: "head_tools", session = %self.reference, provider = module_id,
-                send_id = %notice.send_id,
-                "a provider's notice waits for the session's plan to name the provider as a sender");
-        }
-        Waiting {
-            since: Instant::now(),
-            logged: first.then(|| (self.unnamed.clone(), key)),
+    /// `notice` found the session's plan not naming its provider `module_id`: the time by
+    /// which the gap it met ends. Opens the gap, and logs it, when none is open, or when
+    /// the open one is over because no notice has met it for [`PLAN_WAIT`].
+    fn gap_ends(&self, module_id: &str, notice: &ProviderNotice) -> Instant {
+        let now = Instant::now();
+        let mut gaps = self.unnamed.lock().unwrap_or_else(PoisonError::into_inner);
+        // Gaps no notice met for a whole wait are over, wherever they were, which also
+        // lets go of the gaps of sessions that ended.
+        gaps.retain(|_, gap| now.duration_since(gap.seen) < PLAN_WAIT);
+        let gap = gaps
+            .entry((self.reference.clone(), module_id.to_owned()))
+            .or_insert_with(|| {
+                tracing::info!(target: "head_tools", session = %self.reference, provider = module_id,
+                    send_id = %notice.send_id,
+                    "a provider's notices wait for the session's plan to name the provider as a sender");
+                Gap {
+                    since: now,
+                    seen: now,
+                }
+            });
+        gap.seen = now;
+        gap.since + PLAN_WAIT
+    }
+
+    /// Close the session's gap for provider `module_id`, if one is open: its plan names
+    /// the provider now.
+    fn gap_closed(&self, module_id: &str) {
+        let mut gaps = self.unnamed.lock().unwrap_or_else(PoisonError::into_inner);
+        if !gaps.is_empty() {
+            gaps.remove(&(self.reference.clone(), module_id.to_owned()));
         }
     }
 }
@@ -93,7 +100,8 @@ impl NoticeSender for RunnerNotices {
         // the session again while the notice waits for a plan naming its provider uses
         // none of them.
         let mut attempt = 1;
-        let mut waiting: Option<Waiting> = None;
+        // When this notice started waiting for the session's plan to name its provider.
+        let mut waiting: Option<Instant> = None;
         loop {
             let record = match self.runner.session(&self.reference) {
                 Ok(Some(record)) => record,
@@ -117,20 +125,23 @@ impl NoticeSender for RunnerNotices {
                 .find(|sender| sender.module == module_id)
             else {
                 // The plan may name the provider once a pending plan change is accepted,
-                // so the notice waits for it rather than being lost in that gap. A route
-                // sends its notices one at a time, so its later notices wait behind this
-                // one and keep their order.
-                let waiting = waiting.get_or_insert_with(|| self.start_waiting(module_id, notice));
-                let left = PLAN_WAIT.saturating_sub(waiting.since.elapsed());
-                if left.is_zero() {
+                // so the notice waits for it rather than being lost in that gap, but no
+                // longer than the gap's own bound. A route sends its notices one at a
+                // time, so its later notices wait behind this one and keep their order.
+                let ends = self.gap_ends(module_id, notice);
+                let now = Instant::now();
+                if now >= ends {
                     tracing::warn!(target: "head_tools", session = %self.reference, provider = module_id,
-                        send_id = %notice.send_id, waited_s = PLAN_WAIT.as_secs(),
-                        "a provider's notice was dropped: no plan of the session named the provider as a sender in time");
+                        send_id = %notice.send_id,
+                        waited_s = waiting.map_or(0, |since| now.duration_since(since).as_secs()),
+                        "a provider's notice was dropped: the session's plan hasn't named the provider as a sender for the whole wait");
                     return false;
                 }
-                tokio::time::sleep(PLAN_POLL.min(left)).await;
+                waiting.get_or_insert(now);
+                tokio::time::sleep(PLAN_POLL.min(ends - now)).await;
                 continue;
             };
+            self.gap_closed(module_id);
             let mut delivery = vec!["tool_result", "steer"];
             if notice.wakes && grant.idle_start {
                 delivery.push("idle_start");
@@ -155,9 +166,9 @@ impl NoticeSender for RunnerNotices {
             .to_string();
             match self.runner.dispatch(&binding, body.as_bytes()).await {
                 Ok(_) => {
-                    if let Some(waiting) = &waiting {
+                    if let Some(since) = waiting {
                         tracing::info!(target: "head_tools", session = %self.reference, provider = module_id,
-                            send_id = %notice.send_id, waited_s = waiting.since.elapsed().as_secs(),
+                            send_id = %notice.send_id, waited_s = since.elapsed().as_secs(),
                             "a provider's notice that waited for the session's plan to name the provider was sent");
                     }
                     return true;
