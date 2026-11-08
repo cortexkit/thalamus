@@ -134,6 +134,39 @@ pub(super) fn pi_outcome(keyed: bool, result: Option<&Value>) -> &'static str {
     }
 }
 
+/// The calls the host reported running for run `run_id` from replies the runner hasn't
+/// stored yet, each with the reply holding it, as the runner kept them from the host's
+/// tool events (`put_live_call`): their names, arguments, positions and the ordinal each
+/// reply will take. They are in the order they are listed in: by that ordinal, then
+/// reply, then position. Each is `indeterminate` with no stored result, since the reply
+/// that will hold its result isn't stored. A reply that is stored, or whose calls the
+/// run's call records already hold, is left out: its calls are listed from there.
+fn unstored_live_calls(
+    tx: &store::Tx<'_>,
+    lineage: &str,
+    run_id: &str,
+) -> rusqlite::Result<Vec<(String, RunToolCall)>> {
+    let recorded: std::collections::BTreeSet<String> = tx
+        .call_places(run_id)?
+        .into_iter()
+        .map(|(mid, _)| mid)
+        .collect();
+    let mut live = Vec::new();
+    for (mid, mut call) in tx.live_calls(run_id)? {
+        if recorded.contains(&mid) || tx.entry_ordinal(lineage, &mid)?.is_some() {
+            continue;
+        }
+        call.outcome = outcomes::INDETERMINATE.into();
+        call.result_bytes = None;
+        call.result_ordinal = None;
+        live.push((mid, call));
+    }
+    live.sort_by(|(a_mid, a), (b_mid, b)| {
+        (a.ordinal, a_mid, a.position).cmp(&(b.ordinal, b_mid, b.position))
+    });
+    Ok(live)
+}
+
 /// One stored entry of a run's window, its body read back.
 struct WindowEntry {
     ordinal: u64,
@@ -279,15 +312,7 @@ impl Runner {
                 call.call_key = keyed.map(|keyed| keyed.key);
                 calls.push(call);
             }
-            let mut live = Vec::new();
-            for (mid, mut call) in tx.live_calls(&run.run_id)? {
-                // A stored reply's calls are listed from the reply.
-                if tx.entry_ordinal(&session.lineage, &mid)?.is_some() {
-                    continue;
-                }
-                call.outcome = outcomes::INDETERMINATE.into();
-                call.result_bytes = None;
-                call.result_ordinal = None;
+            for (mid, mut call) in unstored_live_calls(tx, &session.lineage, &run.run_id)? {
                 call.dispatched_to = None;
                 call.call_key = None;
                 if !call.tool_call_id.is_empty() {
@@ -297,12 +322,8 @@ impl Runner {
                             .map(|(module, _)| module);
                     call.call_key = Some(keyed.key);
                 }
-                live.push((mid, call));
+                calls.push(call);
             }
-            live.sort_by(|(a_mid, a), (b_mid, b)| {
-                (a.ordinal, a_mid, a.position).cmp(&(b.ordinal, b_mid, b.position))
-            });
-            calls.extend(live.into_iter().map(|(_, call)| call));
             Ok(calls)
         })?)
     }
@@ -358,6 +379,21 @@ impl Runner {
         if rebuilt {
             run.calls = self.pi_calls(&session_ref, &session, &run).await?;
         }
+        // A call the host reported running from a reply it hasn't stored yet has no call
+        // record until that reply is stored with the call's result, when the record is
+        // added after the run's others. Until then it is listed there from what the runner
+        // kept of the host's tool event, `indeterminate`, and never written back as a
+        // record.
+        let recorded = run.calls.len();
+        if !rebuilt {
+            let live = self.store.snapshot(&session_ref, |tx| {
+                unstored_live_calls(tx, &session.lineage, &run.run_id)
+            })?;
+            for (_, mut call) in live {
+                call.dispatched_to = dispatched_to(&call.name, &session.registrations);
+                run.calls.push(call);
+            }
+        }
         // A call in a numbered message keeps no arguments in its record: they are rebuilt
         // from that message in the harness's store, under the same digest check as a read
         // of it, by the call's position among the message's tool calls, never by the
@@ -369,11 +405,16 @@ impl Runner {
             .store
             .snapshot(&session_ref, |tx| tx.call_places(&run.run_id))?;
         let page = start..(start + limit).min(run.calls.len());
-        let wanted: Vec<&str> = page
+        // Each message is read once, however many of the page's calls it holds: a body
+        // read takes each message the harness returns once, so a second request for the
+        // same message would find it gone.
+        let mut wanted: Vec<&str> = page
             .clone()
             .filter(|&i| run.calls[i].args.is_null() || run.calls[i].call_key.is_none())
             .filter_map(|i| places.get(i).map(|(mid, _)| mid.as_str()))
             .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
         let messages = if wanted.is_empty() {
             std::collections::HashMap::new()
         } else {
@@ -482,6 +523,8 @@ impl Runner {
         }
         if rebuilt {
             run.calls.clear();
+        } else {
+            run.calls.truncate(recorded);
         }
         self.store
             .write(&session_ref, |tx| tx.put_run(&run.run_id, &run))?;
@@ -578,5 +621,155 @@ mod tests {
             "toolCallId": "call_1", "content": [], "isError": false}});
         assert!(pi_result(&entry, "call_1").is_some());
         assert!(pi_result(&entry, "call_2").is_none());
+    }
+
+    /// A `read` call `id` of `path` that completed with `text`, as an OpenCode 2 reply
+    /// holds it.
+    fn opencode2_read(id: &str, path: &str, text: &str) -> Value {
+        json!({"type": "tool", "id": id, "name": "read", "state": {"status": "completed",
+            "input": {"filePath": path}, "content": [{"type": "text", "text": text}]}})
+    }
+
+    /// What a page lists of each call: its id, arguments, outcome, position and ordinal.
+    fn listed(page: &Value) -> Vec<Value> {
+        page["calls"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{page}"))
+            .iter()
+            .map(|call| {
+                json!([call["tool_call_id"], call["args"], call["outcome"], call["position"],
+                    call["ordinal"]])
+            })
+            .collect()
+    }
+
+    /// Two calls of one stored OpenCode 2 reply, on one page, both take their arguments
+    /// from that reply, which is read back from the host once for the page. Asking for
+    /// it once per call found it already taken the second time, and refused the page
+    /// `served_bytes_changed`, as if the host no longer held the reply.
+    #[tokio::test]
+    async fn a_page_of_one_replys_sibling_calls_reads_the_reply_once() {
+        use crate::runner::stand_in::{fixture, owner};
+        let f = fixture();
+        let key = owner().session_ref().unwrap();
+        let sent = f
+            .call(
+                &owner(),
+                "session.send",
+                crate::runner::tests::send("go", "s1"),
+            )
+            .await
+            .unwrap();
+        f.host.reply(
+            &f.host.only(),
+            json!([
+                {"type": "reasoning", "text": "thinking"},
+                opencode2_read("call_a", "/a", "A"),
+                {"type": "text", "text": "between"},
+                opencode2_read("call_b", "/b", "B"),
+            ]),
+        );
+        f.observe(&key).await;
+        let page = f
+            .call(
+                &owner(),
+                "run.tool_calls",
+                json!({"run_id": sent["run_id"]}),
+            )
+            .await
+            .unwrap_or_else(|refusal| panic!("run.tool_calls refused: {refusal:?}"));
+        let ordinal = &page["calls"][0]["ordinal"];
+        assert_eq!(
+            listed(&page),
+            [
+                json!(["call_a", {"filePath": "/a"}, "succeeded", 0, ordinal]),
+                json!(["call_b", {"filePath": "/b"}, "succeeded", 1, ordinal]),
+            ],
+            "{page}"
+        );
+    }
+
+    /// A call OpenCode 2 reports running from a reply it hasn't stored yet is listed after
+    /// the run's recorded calls, `indeterminate` with no stored result, at the ordinal its
+    /// reply takes, under its key. Once the reply is stored it keeps that place, key and
+    /// ordinal, and is `succeeded` with its result's size; it was never written back as a
+    /// record of its own, so it is listed once.
+    #[tokio::test]
+    async fn a_running_opencode2_call_is_listed_until_its_reply_is_stored() {
+        use crate::bridge::shim_v4::{EventBatch, WindowIngest};
+        use crate::runner::stand_in::{fixture, owner};
+        let f = fixture();
+        let key = owner().session_ref().unwrap();
+        let sent = f
+            .call(
+                &owner(),
+                "session.send",
+                crate::runner::tests::send("go", "s1"),
+            )
+            .await
+            .unwrap();
+        f.observe(&key).await;
+        // The host names its messages `m<n>` in the order it makes them: the reply is next.
+        let reply = f.host.session(|session| {
+            let newest = session
+                .rows
+                .iter()
+                .filter_map(|row| row["id"].as_str()?.strip_prefix('m')?.parse::<u64>().ok())
+                .max()
+                .unwrap();
+            format!("m{:04}", newest + 1)
+        });
+        let started = json!({"kind": "control", "event": {"type": "tool_started",
+            "mid": reply, "tool_call_id": "call_a", "name": "read",
+            "arguments": {"filePath": "/a"}}});
+        f.runner
+            .events(
+                &key,
+                EventBatch {
+                    batch: vec![started],
+                    gap: false,
+                },
+            )
+            .await
+            .unwrap();
+        let (fixture_ref, run) = (&f, sent["run_id"].clone());
+        let ask = || {
+            let run = run.clone();
+            async move {
+                fixture_ref
+                    .call(&owner(), "run.tool_calls", json!({"run_id": run}))
+                    .await
+                    .unwrap_or_else(|refusal| panic!("run.tool_calls refused: {refusal:?}"))
+            }
+        };
+        let running = ask().await;
+        let call = &running["calls"][0];
+        let ordinal = call["ordinal"].clone();
+        assert_eq!(
+            listed(&running),
+            [json!(["call_a", {"filePath": "/a"}, "indeterminate", 0, ordinal])],
+            "{running}"
+        );
+        assert_eq!(call["call_key"], format!("{reply}/call_a"), "{running}");
+        assert!(call.get("result_bytes").is_none(), "{running}");
+        assert!(call.get("result_ordinal").is_none(), "{running}");
+        // Asked again, it is still listed once: the first answer wrote no record of it.
+        assert_eq!(ask().await, running);
+
+        f.host
+            .reply(&f.host.only(), json!([opencode2_read("call_a", "/a", "A")]));
+        f.observe(&key).await;
+        let stored = ask().await;
+        assert_eq!(
+            listed(&stored),
+            [json!(["call_a", {"filePath": "/a"}, "succeeded", 0, ordinal])],
+            "{stored}"
+        );
+        assert_eq!(stored["calls"][0]["call_key"], call["call_key"]);
+        assert_eq!(stored["calls"][0]["result_ordinal"], ordinal);
+        assert_eq!(
+            stored["calls"][0]["result_bytes"],
+            json!([{"type": "text", "text": "A"}]).to_string().len()
+        );
     }
 }
