@@ -1,0 +1,480 @@
+//! Plan changes to a Claude Code session's tools, on real Claude Code 2.1.318: the MCP
+//! server tells the running process its tools changed and Claude Code asks for them again,
+//! so an added tool runs with no restart; a process that doesn't ask, or whose first
+//! request of the run shows it didn't take the change, is started again with `--resume`
+//! on the right tools; a required change that can't be put on the process ends the run
+//! `host_relaunch_failed` with nothing sent on the tools it replaces.
+use super::rendering::{carrying, changed_plan, system_texts, tool_names, CHANGED_TEXT};
+use super::{model, plan, settle, Rig, SYSTEM};
+use crate::claude_code::host::{FAILED_RELAUNCHES, STALE_LISTS, SUPPRESSED_RELISTS};
+use cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
+use serde_json::{json, Value};
+
+/// The stand-in's plans for the tool a change adds: `cc-shout` calls it, then answers.
+fn plans() -> Value {
+    json!({
+        "cc-shout": [
+            {"text": "Calling shout.", "tools": [{"name": "mcp__thalamus__shout", "input": {"text": "hi"}}]},
+            {"text": "Shout answered."},
+        ],
+    })
+}
+
+/// The texts of the tool results `request` sends.
+fn result_texts(request: &Value) -> Vec<String> {
+    let mut texts = Vec::new();
+    for message in request["messages"].as_array().into_iter().flatten() {
+        for block in message["content"].as_array().into_iter().flatten() {
+            if block["type"] != "tool_result" {
+                continue;
+            }
+            match &block["content"] {
+                Value::String(text) => texts.push(text.clone()),
+                Value::Array(items) => texts.extend(
+                    items
+                        .iter()
+                        .filter_map(|item| item["text"].as_str().map(str::to_owned)),
+                ),
+                _ => {}
+            }
+        }
+    }
+    texts
+}
+
+/// A rig whose stand-in also scripts [`plans`], and whose provider answers `shout`.
+async fn rig(label: &str, hook: Option<&str>) -> Rig {
+    let rig = Rig::start_with(label, hook, &plans()).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "shout".into()),
+        json!({"content": [{"type": "text", "text": "SHOUT: HI"}]}),
+    );
+    rig
+}
+
+impl Rig {
+    /// Change the session's plan to `changed_plan(tools)`, whose system text is
+    /// [`CHANGED_TEXT`], under `policy`, `required` or not, as generation 1. A change
+    /// that waits for its reconcile point carries the owner's note on the system text.
+    async fn refresh(
+        &self,
+        binding: &super::super::Binding,
+        tools: &[&str],
+        policy: &str,
+        required: bool,
+    ) {
+        self.provider
+            .texts
+            .lock()
+            .unwrap()
+            .insert("prefrontal-core".into(), CHANGED_TEXT.into());
+        let mut params = json!({"plan": changed_plan(tools), "policy": policy, "generation": 1,
+            "required": required});
+        // A change that waits for its reconcile point tells the model of its system text.
+        if policy == "notes_until_rebuild" {
+            params["system_note"] = json!("The plan's system text changed.");
+        }
+        let reply = self.call(binding, "session.refresh", params).await;
+        assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    }
+
+    /// How many calls of `tool` reached the plan's provider.
+    fn provider_calls(&self, tool: &str) -> usize {
+        self.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body["name"] == tool)
+            .count()
+    }
+
+    /// Wait until the run that send `send_id` starts is a run other than `earlier`, and
+    /// has ended: answers its status.
+    async fn redelivered(
+        &self,
+        binding: &super::super::Binding,
+        send_id: &str,
+        earlier: &Value,
+    ) -> Value {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            let status = self
+                .call(binding, "session.send_status", json!({"send_id": send_id}))
+                .await;
+            if !status["run_id"].is_null() && status["run_id"] != *earlier {
+                let run = settle(&self.runner, binding, &status["run_id"], 120).await;
+                if run["state"] != "pending" {
+                    return run;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the send was never delivered again: {status}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    }
+}
+
+/// An added tool reaches the running process through `list_changed`: at the next run's
+/// start Claude Code asks for its tools again, the run's first request offers the added
+/// tool, and the model's call of it runs in the module's tool lane and returns its result,
+/// all with the process Claude Code ran before the change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_takes_an_added_tool_without_a_relaunch() {
+    let rig = rig("real-claude-code-tool-added", None).await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-tool-added");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] first run", "send_id": "first",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    let starts = rig.host.process_starts(&reference);
+    rig.refresh(&binding, &["echo", "shout"], "immediately", false)
+        .await;
+
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-shout]] second run", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(
+        rig.host.process_starts(&reference),
+        starts,
+        "Claude Code was started again"
+    );
+    assert_eq!(rig.provider_calls("shout"), 1, "shout ran in the lane");
+    let second = carrying(&rig, "second run");
+    assert_eq!(second.len(), 2, "{second:?}");
+    for request in &second {
+        let names = tool_names(request);
+        assert!(names.contains(&"shout".to_owned()), "{names:?}");
+        assert!(
+            system_texts(request)
+                .iter()
+                .any(|text| text == CHANGED_TEXT),
+            "the change's system text goes with its tools: {request}"
+        );
+    }
+    assert!(
+        second[1].to_string().contains("SHOUT: HI"),
+        "the model read shout's result: {}",
+        second[1]
+    );
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    assert!(baseline["baseline"].get("pending").is_none(), "{baseline}");
+}
+
+/// A call of a tool a pending change removes is refused at the MCP gate, before the tool
+/// lane runs it, while Claude Code still offers the tool. At the change's reconcile point,
+/// a process that isn't told its tools changed is started again with `--resume` on the
+/// new tools before the next prompt reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_refuses_a_removed_tool_and_relaunches_when_not_told() {
+    let rig = rig("real-claude-code-tool-removed", None).await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-tool-removed");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] first run", "send_id": "first",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rig.provider_calls("echo"), 1);
+    let reference = binding.session_ref().unwrap();
+    // The process is never told its tools changed.
+    SUPPRESSED_RELISTS.lock().unwrap().insert(reference.clone());
+    let starts = rig.host.process_starts(&reference);
+    rig.refresh(&binding, &["shout"], "notes_until_rebuild", false)
+        .await;
+
+    // The change waits for its reconcile point: echo is still offered, and its call is
+    // refused at the gate with the contract's removal sentence.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] call the removed echo", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(
+        rig.provider_calls("echo"),
+        1,
+        "the removed tool never reached the lane"
+    );
+    let second = carrying(&rig, "call the removed echo");
+    assert_eq!(tool_names(&second[0]), ["echo"], "{}", second[0]);
+    let removal = cortexkit_role_llm_runner::plan_notes::tool_removal("echo");
+    assert!(
+        result_texts(second.last().unwrap())
+            .iter()
+            .any(|text| text.contains(&removal)),
+        "the model read the gate's refusal: {:?}",
+        result_texts(second.last().unwrap())
+    );
+
+    // The reconcile point, with the process not told: it is started again on the new tools
+    // before the next prompt.
+    rig.call(
+        &binding,
+        "session.flush_prefix",
+        json!({"send_id": "flush"}),
+    )
+    .await;
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-shout]] third run", "send_id": "third"}),
+        )
+        .await;
+    SUPPRESSED_RELISTS.lock().unwrap().remove(&reference);
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rig.host.process_starts(&reference), starts + 1);
+    assert_eq!(rig.provider_calls("shout"), 1);
+    let third = carrying(&rig, "third run");
+    assert!(!third.is_empty());
+    for request in &third {
+        // The process started again offers the new tool from the run's first request on,
+        // and resumed the session. Like a process told of the change, 2.1.318 keeps the
+        // removed tool in the list it sends, after the tools of the session's earlier
+        // requests.
+        let names = tool_names(request);
+        assert!(names.contains(&"shout".to_owned()), "{request}");
+        assert!(
+            names.iter().all(|name| name == "shout" || name == "echo"),
+            "{names:?}"
+        );
+        assert!(request.to_string().contains("first run"), "{request}");
+    }
+}
+
+/// A required change whose tools can't be put on the process (it isn't told, and can't
+/// be started again on them) ends the next send's run `host_relaunch_failed`: its prompt
+/// never reaches Claude Code, so no request on the tools the change replaces goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_ends_a_run_when_a_required_tools_change_cant_be_installed() {
+    let rig = rig("real-claude-code-tool-relaunch-fails", None).await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-tool-relaunch-fails");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] first run", "send_id": "first",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = binding.session_ref().unwrap();
+    SUPPRESSED_RELISTS.lock().unwrap().insert(reference.clone());
+    FAILED_RELAUNCHES.lock().unwrap().insert(reference.clone());
+    rig.refresh(&binding, &["echo", "shout"], "immediately", true)
+        .await;
+
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-shout]] on stale tools", "send_id": "stale"}),
+        )
+        .await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["class"], HOST_RELAUNCH_FAILED, "{status}");
+    // Give a prompt that had gone out time to reach the model.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert!(
+        carrying(&rig, "on stale tools").is_empty(),
+        "a request on the old tools went out"
+    );
+    assert_eq!(rig.provider_calls("shout"), 0);
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
+
+    // Once the process can be started on them, the change goes in effect.
+    SUPPRESSED_RELISTS.lock().unwrap().remove(&reference);
+    FAILED_RELAUNCHES.lock().unwrap().remove(&reference);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-shout]] on new tools", "send_id": "again"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rig.provider_calls("shout"), 1);
+}
+
+/// The run's first request is checked against the change being applied. On a required
+/// change whose tools the process didn't take, nothing goes out: the first attempt ends
+/// `host_relaunch_failed`, Claude Code starts again on the change's tools, and the send is
+/// delivered again as a new run, which runs on them. On an optional change the run goes
+/// ahead on the plan in effect, its system text and tools, and the change stays pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_checks_a_runs_first_request_against_the_tools_change() {
+    for required in [true, false] {
+        let label = if required { "required" } else { "optional" };
+        let rig = rig(&format!("real-claude-code-tool-mismatch-{label}"), None).await;
+        let _gateway = rig.through_gateway().await;
+        let binding = rig.binding(&format!("cc-tool-mismatch-{label}"));
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": "[[script:cc-echo]] first run", "send_id": "first",
+                    "model": model(), "plan": plan()}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        let reference = binding.session_ref().unwrap();
+        // Claude Code asks for its tools again but is answered the old ones.
+        STALE_LISTS.lock().unwrap().insert(reference.clone());
+        let starts = rig.host.process_starts(&reference);
+        rig.refresh(&binding, &["echo", "shout"], "immediately", required)
+            .await;
+        let prompt = format!("[[script:cc-shout]] {label} mismatch");
+        let first = rig
+            .start_run(&binding, json!({"prompt": prompt, "send_id": "mismatch"}))
+            .await;
+        let status = settle(&rig.runner, &binding, &first, 180).await;
+        STALE_LISTS.lock().unwrap().remove(&reference);
+        let forwarded: Vec<Value> = crate::claude_code::gateway::FORWARDED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(session, _, _)| *session == reference)
+            .map(|(_, _, body)| serde_json::from_slice(body).unwrap())
+            .filter(|body: &Value| body.to_string().contains("mismatch"))
+            .collect();
+        if required {
+            assert_eq!(status["state"], "error", "{status}");
+            assert_eq!(status["error"]["class"], HOST_RELAUNCH_FAILED, "{status}");
+            let again = rig.redelivered(&binding, "mismatch", &first).await;
+            assert_eq!(again["state"], "completed", "{again}");
+            assert_eq!(rig.host.process_starts(&reference), starts + 1);
+            assert_eq!(rig.provider_calls("shout"), 1);
+            // Nothing went out on the old tools.
+            for body in &forwarded {
+                assert_eq!(tool_names(body), ["echo", "shout"], "{body}");
+            }
+            let held = crate::claude_code::gateway::HELD
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(session, _)| *session == reference)
+                .count();
+            assert_eq!(held, 1, "the first attempt's request was held");
+            let send = rig
+                .call(
+                    &binding,
+                    "session.send_status",
+                    json!({"send_id": "mismatch"}),
+                )
+                .await;
+            assert_ne!(send["run_id"], first, "{send}");
+            assert_eq!(send["delivered"]["as"], "turn", "{send}");
+            let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+            assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+        } else {
+            assert_eq!(status["state"], "completed", "{status}");
+            assert_eq!(rig.host.process_starts(&reference), starts);
+            assert!(!forwarded.is_empty());
+            for body in &forwarded {
+                assert_eq!(tool_names(body), ["echo"], "{body}");
+                assert!(
+                    system_texts(body).iter().any(|text| text == SYSTEM),
+                    "the plan in effect's system text: {body}"
+                );
+                assert!(!body.to_string().contains(CHANGED_TEXT), "{body}");
+            }
+            let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+            assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
+            assert!(baseline["baseline"].get("pending").is_some(), "{baseline}");
+        }
+    }
+}
+
+/// A run whose first request goes to another route, with a required tools change
+/// pending, goes ahead on the plan in effect: the process offers the tools it had, and
+/// nothing ends `host_relaunch_failed`. The change applies at the next run's start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_goes_ahead_on_a_route_change_with_a_tools_change_pending() {
+    // The second run alone goes to another model, so its first request reaches the
+    // reconcile point by its route.
+    let hook = r#"
+    let turns = 0;
+    on("turn.start", async ($, e, next) => {
+      if (e.agentId === undefined) turns += 1;
+      return next(e);
+    });
+    on("turn.step", async function* ($, e, next) {
+      return yield* next(e.agentId === undefined && turns === 2
+        ? { ...e, model: "claude-opus-4-5" } : e);
+    });
+    "#;
+    let rig = rig("real-claude-code-tool-route-change", Some(hook)).await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-tool-route-change");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] first run", "send_id": "first",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    rig.refresh(&binding, &["echo", "shout"], "notes_until_rebuild", true)
+        .await;
+
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] second run", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let second = carrying(&rig, "second run");
+    assert!(!second.is_empty());
+    for request in &second {
+        assert_eq!(request["model"], "claude-opus-4-5", "{request}");
+        assert_eq!(tool_names(request), ["echo"], "{request}");
+        assert!(
+            system_texts(request).iter().any(|text| text == SYSTEM),
+            "the plan in effect's system text: {request}"
+        );
+    }
+
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-shout]] third run", "send_id": "third"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rig.provider_calls("shout"), 1);
+    for request in &carrying(&rig, "third run") {
+        assert!(
+            tool_names(request).contains(&"shout".to_owned()),
+            "{request}"
+        );
+        assert!(
+            system_texts(request)
+                .iter()
+                .any(|text| text == CHANGED_TEXT),
+            "{request}"
+        );
+    }
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+}

@@ -24,6 +24,7 @@ mod groups;
 mod live;
 mod notices;
 mod rendering;
+mod tools;
 
 struct Kill(std::process::Child);
 impl Drop for Kill {
@@ -87,12 +88,31 @@ fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The stand-in Anthropic server, writing what it receives under `out`.
-fn standin(out: &Path) -> (Kill, u16) {
+/// The stand-in Anthropic server, writing what it receives under `out`, with `plans` (a
+/// JSON object of the stand-in's scripted plans, by name) added to its own.
+fn standin(out: &Path, plans: &Value) -> (Kill, u16) {
     use std::io::BufRead;
     std::fs::create_dir_all(out).unwrap();
-    let mut server = std::process::Command::new("python3")
-        .arg(repo().join("probes/claude-code-linux/standin.py"))
+    let script = repo().join("probes/claude-code-linux/standin.py");
+    let mut command = std::process::Command::new("python3");
+    if plans.as_object().is_some_and(|plans| !plans.is_empty()) {
+        // The spike's stand-in, which the Linux one builds on, takes the plans first; the
+        // Linux one then runs as its own script would, finding that module loaded.
+        let file = out.join("extra-plans.json");
+        std::fs::write(&file, plans.to_string()).unwrap();
+        command.arg("-c").arg(format!(
+            "import json, runpy, sys\n\
+             sys.path.insert(0, {spike:?})\n\
+             import standin\n\
+             standin.PLANS.update(json.load(open({file:?})))\n\
+             sys.argv = [{script:?}] + sys.argv[1:]\n\
+             runpy.run_path({script:?}, run_name='__main__')\n",
+            spike = repo().join("probes/claude-code-spike"),
+        ));
+    } else {
+        command.arg(&script);
+    }
+    let mut server = command
         .arg("--out")
         .arg(out)
         .stdout(std::process::Stdio::piped())
@@ -112,6 +132,11 @@ impl Rig {
     }
 
     async fn start_with_hook(label: &str, hook: Option<&str>) -> Self {
+        Self::start_with(label, hook, &json!({})).await
+    }
+
+    /// [`Self::start_with_hook`], with the stand-in also scripting `plans`.
+    async fn start_with(label: &str, hook: Option<&str>, plans: &Value) -> Self {
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
             .ok()
             .and_then(|level| level.parse().ok())
@@ -127,7 +152,7 @@ impl Rig {
         );
         let root = crate::tests::scratch::scratch(label);
         let out = root.join("standin");
-        let (server, port) = standin(&out);
+        let (server, port) = standin(&out, plans);
         let (store, ledger) = crate::tests::open(&root.join("store.db"));
         let plugin = if let Some(hook) = hook {
             let plugin = root.join("test-plugin");

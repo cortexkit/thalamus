@@ -244,7 +244,11 @@ pub(super) fn requeue_ordered_steer(send: &mut SendRecord, session_ref: &str) {
 /// delivery status starts over, following the new delivery's landing. Answers the delivery
 /// id it had, whose uploads go with it. `prompt` is its text, which the earlier delivery's
 /// receipt holds.
-pub(super) fn redeliver_aborted(send: &mut SendRecord, session_ref: &str, prompt: String) -> String {
+pub(super) fn redeliver_aborted(
+    send: &mut SendRecord,
+    session_ref: &str,
+    prompt: String,
+) -> String {
     let earlier = send.delivery_id.clone();
     let stem = earlier
         .strip_suffix(":join")

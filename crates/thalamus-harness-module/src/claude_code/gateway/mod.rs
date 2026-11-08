@@ -35,8 +35,8 @@ pub use render::{
     answers_to_tell, first_entry, fresh_result, turn_prompt, FreshResult, Note, Rendering,
     ResultSend, PLAN_TEXT_MISSING,
 };
-pub use stream::{LiveFrame, ResponseOutcome, Usage};
 pub(crate) use request::PLACEHOLDER_TOOL;
+pub use stream::{LiveFrame, ResponseOutcome, Usage};
 
 use crate::routing::{Admission, RateLimited};
 use async_trait::async_trait;

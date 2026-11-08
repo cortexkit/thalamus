@@ -391,6 +391,15 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_a_ride_and_a_turn_note_reach_the_model_with_their_result",
     "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_on_a_model_without_a_note_form_a_note_rides_and_a_change_applies_at_run_start",
     "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_after_a_switch_to_a_model_without_a_note_form_notes_ride_their_results",
+    # Plan changes to the tools: an added tool taken through list_changed with no restart;
+    # a removed tool refused at the MCP gate and a relaunch when the process isn't told;
+    # a required change that can't be installed; the run's first request checked against
+    # the change; a route change going ahead with a required tools change pending.
+    "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_takes_an_added_tool_without_a_relaunch",
+    "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_refuses_a_removed_tool_and_relaunches_when_not_told",
+    "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_ends_a_run_when_a_required_tools_change_cant_be_installed",
+    "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_checks_a_runs_first_request_against_the_tools_change",
+    "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_goes_ahead_on_a_route_change_with_a_tools_change_pending",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",

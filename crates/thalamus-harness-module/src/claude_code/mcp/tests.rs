@@ -315,7 +315,7 @@ async fn initialize_answers_a_revision_claude_code_speaks() {
         assert_eq!(reply["result"]["protocolVersion"], answered, "{asked}");
         assert_eq!(
             reply["result"]["capabilities"],
-            json!({"tools": {"listChanged": false}})
+            json!({"tools": {"listChanged": true}})
         );
         assert_eq!(reply["result"]["serverInfo"]["name"], "thalamus");
         // No instructions: Claude Code would put them in front of the model.
@@ -332,6 +332,100 @@ async fn initialize_answers_a_revision_claude_code_speaks() {
         rpc(url, &token, "resources/list", json!({})).await["error"]["code"],
         METHOD_NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn a_session_is_told_on_its_event_stream_that_its_tools_changed() {
+    let served = serve().await;
+    let fake = Fake::new(vec![echo_tool()], None, json!({}));
+    let token = served.server.admit("s1", fake.clone());
+    let other = served
+        .server
+        .admit("s2", Fake::new(vec![echo_tool()], None, json!({})));
+    let url = &served.listener.url;
+    // Before Claude Code opened its event stream, nothing can carry the news.
+    let started = Instant::now();
+    assert!(
+        !served
+            .server
+            .list_changed("s1", Duration::from_secs(5))
+            .await
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let (response, connection) = send(url, request(Method::GET, Some(&token), &json!({}))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let mut stream = response.into_body();
+    let (opened, ended) = read_until(&mut stream, |text| text.contains(": open")).await;
+    assert!(!ended, "{opened}");
+    let (other_stream, _other_connection) =
+        send(url, request(Method::GET, Some(&other), &json!({}))).await;
+    let mut other_stream = other_stream.into_body();
+
+    // Told, Claude Code asks for its tools again, and the change's sender learns it did.
+    let server = served.server.clone();
+    let told = tokio::spawn(async move { server.list_changed("s1", Duration::from_secs(5)).await });
+    let (text, _) = read_until(&mut stream, |text| {
+        text.contains("notifications/tools/list_changed")
+    })
+    .await;
+    assert_eq!(
+        events(&text),
+        [json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})]
+    );
+    let lists = fake.lists.load(Ordering::SeqCst);
+    rpc(url, &token, "tools/list", json!({})).await;
+    assert!(
+        told.await.unwrap(),
+        "the list asked for after the news counts"
+    );
+    assert_eq!(fake.lists.load(Ordering::SeqCst), lists + 1);
+    // The other session's stream heard nothing of it.
+    let (text, _) = read_until(&mut other_stream, |text| text.contains(": open")).await;
+    assert!(events(&text).is_empty(), "{text}");
+
+    // A process that doesn't ask again in time leaves the sender to start it again.
+    assert!(
+        !served
+            .server
+            .list_changed("s1", Duration::from_millis(200))
+            .await
+    );
+
+    // An idle stream carries a comment now and then, so it isn't taken for a dead one.
+    let (text, ended) = read_until(&mut stream, |text| text.matches(": open").count() >= 2).await;
+    assert!(!ended, "{text}");
+
+    // A stream Claude Code closed carries nothing more.
+    drop(stream);
+    connection.abort();
+    let admitted = served
+        .server
+        .sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|admitted| admitted.session == "s1")
+        .cloned()
+        .unwrap();
+    eventually("the server sees the stream closed", || {
+        admitted
+            .events
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|events| events.is_closed())
+    })
+    .await;
+    let started = Instant::now();
+    assert!(
+        !served
+            .server
+            .list_changed("s1", Duration::from_secs(5))
+            .await
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[tokio::test]
@@ -375,6 +469,9 @@ async fn a_request_without_the_sessions_token_is_refused_before_any_work() {
         for token in [None, Some("wrong"), Some(&token[1..])] {
             let (status, _, _) = exchange(url, request(Method::POST, token, body)).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{token:?}");
+            // Nor is the event stream opened.
+            let (status, _, _) = exchange(url, request(Method::GET, token, body)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{token:?}");
         }
         // The token twice.
         let mut twice = request(Method::POST, Some(&token), body);
@@ -394,11 +491,9 @@ async fn a_request_without_the_sessions_token_is_refused_before_any_work() {
     }
     assert_eq!(fake.lists.load(Ordering::SeqCst), 0);
     assert!(fake.steps().is_empty());
-    // No stream of the server's own, and no session to end.
-    for method in [Method::GET, Method::DELETE] {
-        let (status, _, _) = exchange(url, request(method, Some(&token), &json!({}))).await;
-        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-    }
+    // No session to end.
+    let (status, _, _) = exchange(url, request(Method::DELETE, Some(&token), &json!({}))).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     // A released session's token is refused from then on.
     served.server.release("s1");
     assert_eq!(

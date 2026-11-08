@@ -1117,7 +1117,11 @@ impl Runner {
     /// The host stopped the starting run before its first model request reached the
     /// provider, as the run couldn't use the plan's surface: the run ends `error` with
     /// `host_relaunch_failed` and `reason`. A pending change stays pending.
-    pub(crate) async fn abort_run_start(&self, session_ref: &str, reason: &str) -> Result<(), Refusal> {
+    pub(crate) async fn abort_run_start(
+        &self,
+        session_ref: &str,
+        reason: &str,
+    ) -> Result<(), Refusal> {
         let _guard = self.lock(session_ref).await;
         let mut session = self
             .session(session_ref)?

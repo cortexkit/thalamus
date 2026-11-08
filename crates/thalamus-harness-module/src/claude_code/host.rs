@@ -1117,10 +1117,7 @@ impl ClaudeCodeHost {
             runner
                 .confirm_surface(reference, change.generation, true, "")
                 .await?;
-            *session
-                .installing
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = None;
+            *session.installing.lock().unwrap_or_else(|p| p.into_inner()) = None;
             // The lane is frozen again from the plan now in effect.
             if let Some(tools) = self.mcp() {
                 tools.lane.plan_changed(&session.id.to_string());
@@ -1182,20 +1179,14 @@ impl ClaudeCodeHost {
 
     /// The module's MCP server and tool lane, once set.
     fn mcp(&self) -> Option<Tools> {
-        self.tools
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.tools.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// Take `change`'s tools off `session`: the MCP server lists the plan in effect's
     /// tools again and the session's calls run in a lane of them, and Claude Code is told
     /// its tools changed, without waiting for it to ask for them.
     fn put_back(&self, session: &Session, change: &Installing) {
-        *session
-            .installing
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
+        *session.installing.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let Some(tools) = self.mcp() else {
             return;
         };
@@ -2192,6 +2183,20 @@ impl ClaudeCodeHost {
         let live = session.running().expect("Claude Code runs");
         process::signal(&live.group, libc::SIGKILL);
     }
+
+    /// How many times a Claude Code process was started for the session the runner names
+    /// `session_ref`.
+    pub(crate) fn process_starts(&self, session_ref: &str) -> u64 {
+        let session = self
+            .by_reference(session_ref)
+            .expect("the session is hosted");
+        let starts = session
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .generation;
+        starts
+    }
 }
 
 /// Read `session`'s file whenever something may have changed it, and at a steady pace,
@@ -2775,10 +2780,33 @@ impl Host for ClaudeCodeHost {
             }
             installing.clone().expect("set above")
         };
-        // A process started from now on starts on the change's tools.
+        // A session whose process never started starts on the change's tools. One whose
+        // process stopped is started again on them now, so a process that can't take them
+        // is known before the next prompt.
         if session.running().is_none() {
-            return Ok(());
+            let launched_before = session
+                .launched
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some();
+            if !launched_before {
+                return Ok(());
+            }
+            if let Some(installing) = session
+                .installing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                installing.relaunch = true;
+            }
         }
+        let change = session
+            .installing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or(change);
         let lists = session
             .launched
             .lock()

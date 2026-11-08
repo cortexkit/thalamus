@@ -30,7 +30,7 @@ fn launch_system_text(rig: &Rig, reference: &str) -> String {
 }
 
 /// The texts of a request's `system` blocks, in order.
-fn system_texts(request: &Value) -> Vec<String> {
+pub(super) fn system_texts(request: &Value) -> Vec<String> {
     match &request["system"] {
         Value::String(text) => vec![text.clone()],
         Value::Array(blocks) => blocks
@@ -253,11 +253,11 @@ async fn real_claude_code_records_where_its_control_message_stands() {
 const SYSTEM_NOTE: &str = "The plan's system text changed: keep answers short.";
 
 /// The system text a changed plan's provider answers.
-const CHANGED_TEXT: &str = "Changed Claude Code system";
+pub(super) const CHANGED_TEXT: &str = "Changed Claude Code system";
 
 /// [`plan`] offering the tools `tools` of the provider, with another identity (its
 /// system-text item's params differ), so a refresh to it is a new plan.
-fn changed_plan(tools: &[&str]) -> Value {
+pub(super) fn changed_plan(tools: &[&str]) -> Value {
     let mut plan = plan();
     plan["system_text_items"][0]["params"]["role"] = json!("changed");
     plan["composition"]["providers"] = json!([{
@@ -284,7 +284,7 @@ fn holding(request: &Value, text: &str) -> Vec<usize> {
 }
 
 /// The names of the tools a request offers.
-fn tool_names(request: &Value) -> Vec<String> {
+pub(super) fn tool_names(request: &Value) -> Vec<String> {
     request["tools"]
         .as_array()
         .unwrap()
@@ -294,7 +294,7 @@ fn tool_names(request: &Value) -> Vec<String> {
 }
 
 /// The requests the stand-in received that carry `text`, in arrival order.
-fn carrying(rig: &Rig, text: &str) -> Vec<Value> {
+pub(super) fn carrying(rig: &Rig, text: &str) -> Vec<Value> {
     rig.requests()
         .into_iter()
         .filter(|request| request.to_string().contains(text))

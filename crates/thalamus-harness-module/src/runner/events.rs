@@ -2633,7 +2633,9 @@ impl Runner {
             }
             tracing::info!(target: "runner", session = session_ref, run = %aborted, send = %send.send_id,
                 next = %send.run_id, "a run stopped at its start is delivered again as a new run");
-            events.push(json!({"event": "send_requeued", "send_id": send.send_id, "run_id": aborted}));
+            events.push(
+                json!({"event": "send_requeued", "send_id": send.send_id, "run_id": aborted}),
+            );
         }
         ends_before_starts(&mut events);
         #[cfg(feature = "runner-crash-hooks")]
