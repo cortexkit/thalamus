@@ -667,6 +667,9 @@ async fn real_opencode2_session_renders_its_compaction_view() {
         "{:?}",
         mc.calls.lock().unwrap()
     );
+    // OpenCode 2 creates the provider's child sessions itself: Setup names no other harness.
+    let setup = &mc.calls_to("compaction.setup")[0];
+    assert!(setup["params"].get("child_harness").is_none(), "{setup}");
 
     // The provider's own route: another module is refused; the provider reads the
     // session and hands its view over.
@@ -742,6 +745,15 @@ async fn real_opencode2_session_renders_its_compaction_view() {
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
+    // The view applied at that request is read back as handed over by the provider.
+    let applied = call(provider.clone(), "session.applied_view", json!({}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.applied_view refused: {refusal:?}"));
+    assert_eq!(
+        applied,
+        json!({"view": view, "applied_by": "magic-context"}),
+        "{applied}"
+    );
     let request = rig
         .captures()
         .into_iter()

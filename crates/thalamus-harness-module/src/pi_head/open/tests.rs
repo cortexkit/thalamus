@@ -3257,6 +3257,11 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
         !mc.calls_to("compaction.setup").is_empty(),
         "Setup never ran before the first request"
     );
+    // Pi's host can't create a session for the provider, so its summarizer children are
+    // named to run on OpenCode 2, which the module hosts beside it.
+    for setup in mc.calls_to("compaction.setup") {
+        assert_eq!(setup["params"]["child_harness"], "opencode2", "{setup}");
+    }
 
     // The provider cuts the first turn and puts a summary at the start.
     let mut provider = core.clone();
