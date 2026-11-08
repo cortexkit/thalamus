@@ -1054,7 +1054,10 @@ impl Runner {
     /// When the provider manages no view of the session, after a refused or unanswered
     /// Setup with none applied, the step must not reach the model (W1.3a): this records
     /// the refusal against the session's active run, which then ends `error` with
-    /// `compaction_unavailable`, and answers it.
+    /// `compaction_unavailable`, and answers it. A step the session's compaction withholds
+    /// ends the same way: one with no view applied over history a move or a written marker
+    /// already cut, and one still over the model's window after a ride that brought no
+    /// view ([`crate::neutral::session::WITHHELD`]).
     ///
     /// `rendered_at_ms` is when the host renders the request, by the host's own clock:
     /// its reply is stamped later, so the reply is attributed to this request's view.
@@ -1186,7 +1189,13 @@ impl Runner {
         // Nothing else sends what that write left owed before the session's next write,
         // which may be long in coming when this request fails or waits. The notice reads
         // the transcript afresh, so it carries the write.
-        if compaction.sessions.take_set_up(session_ref) {
+        //
+        // A step withheld from the model writes nothing either, so nothing else sends the
+        // notice that tells the provider a view it handed over was dropped
+        // (`view_refused`), and the provider's next view is what lets the session's steps
+        // go out again.
+        let withheld = matches!(&step, Err(error) if crate::neutral::session::is_withheld(error));
+        if compaction.sessions.take_set_up(session_ref) || withheld {
             if let Some(runner) = self.self_ref.upgrade() {
                 runner.compaction_wrote(session_ref);
             }

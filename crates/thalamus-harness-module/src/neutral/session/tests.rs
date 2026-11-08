@@ -254,8 +254,9 @@ async fn each_ride_and_notice_round_trip_logs_one_line() {
         .answer("compaction.ride", vec![json!({"answer": "nothing"})])
         .answer("compaction.notice", vec![json!({"answer": "received"})]);
     let model = opus();
+    // A new surface rides, and the request still goes out when the ride brings no view.
     let mut before = warm(&model);
-    before.request_tokens = 170_000;
+    before.previous_surface = Some("older");
     compaction
         .before_step("s1", &facts(), &provider, &before, &entries(), None)
         .await
@@ -829,7 +830,7 @@ async fn notices_and_rides_carry_the_newest_reported_prompt_size() {
         .answer("compaction.ride", vec![json!({"answer": "nothing"})]);
     let model = opus();
     let mut before = warm(&model);
-    before.request_tokens = 170_000;
+    before.previous_surface = Some("older");
     compaction
         .before_step("s1", &facts(), &provider, &before, &entries, None)
         .await
@@ -866,7 +867,7 @@ async fn notices_carry_the_surface_counts_and_rides_do_not() {
     );
     let model = opus();
     let mut before = warm(&model);
-    before.request_tokens = 170_000;
+    before.previous_surface = Some("older");
     compaction
         .before_step("s1", &facts, &provider, &before, &entries(), None)
         .await
@@ -1091,10 +1092,11 @@ async fn a_reading_names_the_view_its_request_was_rendered_with() {
         Some(5)
     );
     hand_over(&compaction, summarised(6), &measured(2)).await;
-    let mut over = warm.clone();
-    over.request_tokens = 170_000;
+    // A new surface rides, and the step renders with view 6 when the ride brings none.
+    let mut riding = warm.clone();
+    riding.previous_surface = Some("older");
     assert_eq!(
-        step_over(&compaction, &provider, &over, &measured(2)).await,
+        step_over(&compaction, &provider, &riding, &measured(2)).await,
         Some(6)
     );
     let ride = newest(&provider, "compaction.ride");
@@ -1212,5 +1214,208 @@ fn prompt_view_notices_match_the_contracts_samples() {
             serde_json::from_slice(&wire::encode(ops::COMPACTION_NOTICE, &notice)).unwrap();
         let expected: Value = serde_json::from_str(sample).unwrap();
         assert_eq!(encoded, expected);
+    }
+}
+
+/// Session `s1`'s stored views are `views`, as a step earlier than this one left them.
+fn store_views(compaction: &Compaction, views: crate::neutral::views::Views) {
+    let stored = super::Stored {
+        views,
+        ..Default::default()
+    };
+    compaction.store.put("s1", &stored).unwrap();
+}
+
+/// A view that drops message `mid`.
+fn dropping(version: u64, mid: &str) -> View {
+    View::seal(
+        version,
+        vec![Edit::new(
+            version,
+            EditOp::Drop {
+                mid: mid.into(),
+                part: None,
+            },
+        )],
+    )
+}
+
+/// A question of 40,000 bytes, its reply and a second question: the first question is
+/// most of the history a request sends.
+fn long_question() -> Vec<Entry> {
+    let messages = vec![
+        json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "q".repeat(40_000)}),
+        json!({"id": "a1", "type": "assistant", "time": {"created": 2},
+               "content": [{"type": "text", "text": "hi"}]}),
+        json!({"id": "u2", "type": "user", "time": {"created": 3}, "text": "again"}),
+    ];
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    entries
+}
+
+/// A step whose system text and tools take 160,000 tokens of the 168,000 the model's
+/// window leaves for a request: [`long_question`]'s history, about 10,000 tokens, puts it
+/// over, and a view without its first question brings it back under.
+fn over(model: &ModelRef) -> Before<'_> {
+    let mut before = warm(model);
+    before.request_tokens = 160_000;
+    before
+}
+
+/// A session moved here from another host whose applied view stops fitting (a revert
+/// removed a message it names) has no request to send without a view: its history is the
+/// old host's whole session. The step is withheld from the model, with a warning naming
+/// the session and why, and the provider is still told the view was dropped. With Setup
+/// ready and a view applied again, the session's steps go out.
+#[tokio::test]
+async fn a_moved_sessions_step_whose_view_was_dropped_is_withheld() {
+    let (lines, _guard) = crate::logging::tests::Lines::of(&[
+        "refused a step before it reached the model; its run ends compaction_unavailable",
+    ]);
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.notice", vec![json!({"answer": "received"})]);
+    let model = opus();
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            applied: Some(dropping(2, "reverted")),
+            moved: Some(crate::neutral::views::Moved {
+                through: "a1".into(),
+                checkpoint: 100,
+            }),
+            ..Default::default()
+        },
+    );
+    let error = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+        .await
+        .expect_err("a moved session's step rendered without a view");
+    assert!(super::is_withheld(&error), "{error}");
+    assert!(compaction.load("s1").unwrap().views.applied.is_none());
+    let logged = lines.taken();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].target, "compaction");
+    assert_eq!(logged[0].fields["session"], "s1");
+    assert!(
+        logged[0].fields["reason"].contains("moved here"),
+        "{logged:?}"
+    );
+    let notice = notice_of(&compaction, &provider, &entries()).await;
+    assert!(
+        notice["events"].to_string().contains("view_refused"),
+        "the provider wasn't told the view was dropped: {notice}"
+    );
+
+    hand_over(&compaction, dropping(3, "u1"), &entries()).await;
+    assert_eq!(
+        step_over(&compaction, &provider, &warm(&model), &entries()).await,
+        Some(3)
+    );
+}
+
+/// A session whose host wrote its compaction marker loads only the messages after the
+/// marker: with no applied view its step is withheld too, while a session with neither a
+/// marker written nor a move renders its whole transcript, as before its first view.
+#[tokio::test]
+async fn a_step_past_a_written_marker_without_a_view_is_withheld() {
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default().answer("compaction.setup", vec![json!({"answer": "ready"})]);
+    let model = opus();
+    let marker = |written: bool| crate::neutral::views::Marker {
+        version: 1,
+        through: "a1".into(),
+        id: "marker".into(),
+        checkpoint: 2,
+        asked_at_ms: 0,
+        written,
+    };
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            marker: Some(marker(true)),
+            ..Default::default()
+        },
+    );
+    let error = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+        .await
+        .expect_err("a step past a written marker rendered without a view");
+    assert!(super::is_withheld(&error), "{error}");
+    assert!(error.contains("marker"), "{error}");
+
+    // A marker asked for and not written yet cuts nothing.
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            marker: Some(marker(false)),
+            ..Default::default()
+        },
+    );
+    let plan = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+        .await
+        .unwrap();
+    assert_eq!(plan.view_version, None);
+    assert_eq!(mids(&plan), ["u1", "a1", "u2"]);
+}
+
+/// A request over the model's usable window is never sent when the ride the step makes
+/// for it brings no view: the provider answers nothing, or a view the runner refuses. A
+/// view the ride brings is the provider's judgment of what fits, so the request goes out
+/// with it even when the runner's estimate still puts it over the window.
+#[tokio::test]
+async fn a_request_still_over_the_window_after_a_ride_without_a_view_is_withheld() {
+    let model = opus();
+    for answer in [
+        json!({"answer": "nothing"}),
+        json!({"answer": "view", "view": dropping(2, "unknown")}),
+    ] {
+        let (_dir, compaction) = compaction();
+        let provider = Provider::default()
+            .answer("compaction.setup", vec![json!({"answer": "ready"})])
+            .answer("compaction.ride", vec![answer.clone()]);
+        let error = compaction
+            .before_step(
+                "s1",
+                &facts(),
+                &provider,
+                &over(&model),
+                &long_question(),
+                None,
+            )
+            .await
+            .expect_err("a request over the window went out");
+        assert!(super::is_withheld(&error), "{answer}: {error}");
+        assert!(error.contains("usable window"), "{answer}: {error}");
+        let rides = provider.calls("compaction.ride");
+        assert_eq!(rides.len(), 1, "{answer}");
+        assert_eq!(rides[0]["causes"], json!(["over_limit"]), "{answer}");
+    }
+
+    // A view that brings the request under the window, and one that leaves it over.
+    for (view, under) in [(drop_first_question(2), true), (summarised(2), false)] {
+        let (_dir, compaction) = compaction();
+        let provider = Provider::default()
+            .answer("compaction.setup", vec![json!({"answer": "ready"})])
+            .answer(
+                "compaction.ride",
+                vec![json!({"answer": "view", "view": view})],
+            );
+        let plan = compaction
+            .before_step(
+                "s1",
+                &facts(),
+                &provider,
+                &over(&model),
+                &long_question(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.view_version, Some(2));
+        assert_eq!(plan.estimate < 168_000, under, "{}", plan.estimate);
     }
 }

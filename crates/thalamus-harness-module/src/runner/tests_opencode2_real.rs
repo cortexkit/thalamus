@@ -12164,3 +12164,7 @@ async fn real_opencode2_the_vault_accessor_plugin_changes_no_model_request() {
         );
     }
 }
+
+// Sessions whose compaction provider has no view for the request a step would send.
+#[path = "tests_compaction_moved.rs"]
+mod compaction_moved;

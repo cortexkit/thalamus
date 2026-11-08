@@ -1071,9 +1071,29 @@ impl Compaction {
                 sizes,
             ))
         };
+        // Some requests never go out, whatever else the step found: one that would send
+        // history a cut already left behind with no view to render it, and one still over
+        // the model's window after its provider was asked for a view and brought none. A
+        // view the provider brought is its judgment of what fits, so its request goes out
+        // even when the runner's estimate still puts it over the window.
+        let over_limit_ride = ride
+            .as_ref()
+            .is_some_and(|ride| ride.request_tokens.is_some());
+        let brought_view = stored.views.applied.is_some() && stored.views.applied_name() != applied;
+        let withheld = withheld(&stored.views, || {
+            over_limit_ride
+                && !brought_view
+                && measured_estimate(entries, &facts.fills, &requests, estimate)
+                    > before.usable_tokens
+        });
         let saving = span("step_state");
         self.save(session_ref, &mut stored)?;
         drop(saving);
+        if let Some(reason) = withheld {
+            tracing::warn!(target: "compaction", session = session_ref, reason,
+                "refused a step before it reached the model; its run ends compaction_unavailable");
+            return Err(format!("{WITHHELD}: {reason}"));
+        }
         // Only a managed session's request goes out. Its reply is stored after the newest
         // message stored now, and the prompt size it reports names the view it renders
         // with.
@@ -1325,6 +1345,50 @@ fn keep_request(
 /// no longer starts at the applied view's cut: a pending first view didn't apply, or the
 /// applied view stopped fitting. The caller reads the whole transcript and calls again.
 pub const STALE_WINDOW: &str = "the window no longer starts at the applied view's cut";
+
+/// The start of what [`Compaction::before_step`] answers when the step must not reach the
+/// model at all ([`withheld`]): the caller ends the step's run `compaction_unavailable`,
+/// as for a session its provider doesn't manage.
+pub const WITHHELD: &str = "the step's request was withheld from the model";
+
+/// Whether `error`, what [`Compaction::before_step`] answered, withheld the step's
+/// request from the model ([`WITHHELD`]).
+pub fn is_withheld(error: &str) -> bool {
+    error.starts_with(WITHHELD)
+}
+
+/// Why a step whose views are `views` must not send its request, or `None` when it may.
+/// `over_after_ride` says whether the step asked its provider for a view because the
+/// request was over the model's usable window, no view applied since, and the request is
+/// still over it.
+///
+/// A session whose history a cut has already left behind has no view-less request to
+/// send: a moved session's history is the old host's whole session, often millions of
+/// tokens, and a host that wrote its compaction marker loads only the messages after it,
+/// so a plan over the whole transcript names messages the host's request doesn't hold.
+/// When such a session's applied view is dropped, or none is applied, its steps are
+/// refused until the provider's next view applies. And a request still over the window
+/// after its provider brought no view is known not to fit, so it isn't sent either.
+fn withheld(
+    views: &super::views::Views,
+    over_after_ride: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if views.applied.is_none() {
+        if views.moved.is_some() {
+            return Some(
+                "the session moved here from another host, and no compaction view of its history is applied",
+            );
+        }
+        if views.marker.as_ref().is_some_and(|marker| marker.written) {
+            return Some(
+                "the host's compaction marker cut the session's history, and no compaction view is applied",
+            );
+        }
+    }
+    over_after_ride().then_some(
+        "the request is over the model's usable window, and the compaction provider brought no view",
+    )
+}
 
 /// Log a view the runner refused after the provider handed it over, with the refusal
 /// the next notice carries (`view_refused`). A refused view throws away the provider's

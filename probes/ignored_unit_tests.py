@@ -219,6 +219,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_step_with_nothing_new_asks_the_server_nothing",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_replay_reads_tool_calls_by_page",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_step_ends_its_run_without_a_model_call",
+    # A moved head whose applied view was dropped, and a request over the model's window
+    # whose ride brought no view, end `compaction_unavailable` with no model request.
+    "thalamus-harness-module runner::tests_opencode2_real::compaction_moved::real_opencode2_a_moved_head_whose_view_was_dropped_sends_the_model_nothing",
+    "thalamus-harness-module runner::tests_opencode2_real::compaction_moved::real_opencode2_a_request_over_the_window_a_ride_brought_no_view_for_sends_nothing",
     # A turn OpenCode itself fails after a model step, with a send queued behind it, ends
     # `error` with OpenCode's message within seconds, and the queued run completes; so
     # does a person's turn on a head, which has no send behind it.
