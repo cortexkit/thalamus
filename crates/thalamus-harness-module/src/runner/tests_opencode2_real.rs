@@ -10221,8 +10221,8 @@ async fn real_opencode2_every_row_kind_reads_a_part_digest_per_part_and_old_reco
     }
 
     // The records an earlier build stored: no part digest for the notice, skill,
-    // folder-switch and shell rows, and a prompt's files alone (here none). A store
-    // last served by a build before the rule that lists them.
+    // folder-switch and shell rows, and a prompt's files alone (here none), as a build
+    // that didn't yet list a part digest for every part these rows have stored them.
     let reference = kinds.session_ref().unwrap();
     let plain_reference = plain.session_ref().unwrap();
     rig.store

@@ -117,8 +117,9 @@ pub(super) fn notice(
     }
     // The routing decision the run was started under, so a reader can tie each step's
     // usage to it. llm-runner's readers-first rule (§14.3) holds this member back until
-    // every reader of these hints decodes llm-runner 0.8.7 or later, because the body is
-    // closed; every reader of this module's hints does.
+    // every reader of these hints decodes llm-runner 0.8.7 or later, because the hint's
+    // type refuses members it doesn't know, so an older reader would refuse the whole
+    // hint. Every reader of this module's hints decodes 0.8.7 or later.
     if let Some(decision) = run.and_then(|run| run.route_decision_id.as_deref()) {
         hint = hint.with_route_decision_id(decision);
     }
