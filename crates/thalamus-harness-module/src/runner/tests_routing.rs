@@ -1,6 +1,7 @@
 //! What routing hears when a run of an admission the runner holds ends: a run that ended
-//! on a transient provider failure backs its account off (`transient_backoff`) before
-//! the admission is released, end to end from the host's failed reply to the relay.
+//! on a transient provider failure backs its account off (`transient_backoff`), and one
+//! whose API key the provider refused blocks that key (`credential_refused`), before the
+//! admission is released, end to end from the host's failed reply to the relay.
 use super::*;
 use crate::routing::tests::Fake;
 use crate::routing::Relay;
@@ -23,6 +24,22 @@ async fn started(admitted: bool) -> (super::super::stand_in::Fixture, Binding, S
         admit(&f, &session).await;
     }
     (f, binding, session, fake)
+}
+
+/// As [`started`] with an admission, where routing's answer names how the admitted
+/// credential signs in: `method` is routing's `auth_method` spelling (`account.method`).
+async fn started_as(method: &str) -> (super::super::stand_in::Fixture, Binding, String, Arc<Fake>) {
+    let (f, binding, session, fake) = started(false).await;
+    *fake.answer.lock().unwrap() = Ok(json!({"account": {"provider": "anthropic",
+        "account_id": "a", "credential_id": "c", "method": method}}));
+    admit(&f, &session).await;
+    (f, binding, session, fake)
+}
+
+/// OpenCode 2's session error when the provider refused the request's credential with a
+/// 401: its structured auth type, which the runner records as class `auth_required`.
+fn refused_401() -> Value {
+    json!({"type": "provider.auth", "message": "invalid x-api-key", "status": 401})
 }
 
 async fn send(f: &super::super::stand_in::Fixture, binding: &Binding, session: &str, id: &str) {
@@ -97,10 +114,12 @@ fn kinds(observations: &[Value]) -> Vec<&str> {
 }
 
 /// A transient failure that names the provider's wait backs the admitted account off
-/// until the failure's time plus that wait, once, ahead of the admission's release.
+/// until the failure's time plus that wait, once, ahead of the admission's release. The
+/// admission is an API key's, whose refusal routing would also hear: a failure that is
+/// no refusal of the key reports nothing else.
 #[tokio::test]
 async fn a_transient_failure_backs_the_account_off_for_the_providers_wait() {
-    let (f, _binding, session, fake) = started(true).await;
+    let (f, _binding, session, fake) = started_as("apikey").await;
     let ended = fail(
         &f,
         &session,
@@ -142,11 +161,12 @@ async fn a_transient_failure_without_a_wait_backs_off_for_routings_default() {
 }
 
 /// A rate limit already reached routing as `account_limit_exhausted` (here the auth
-/// plugin's `exhausted` report). The run that then ends on that 429 adds no backoff:
-/// routing hears of the one refusal once.
+/// plugin's `exhausted` report). The run that then ends on that 429 adds no backoff, and
+/// though the admission is an API key's, no credential refusal either: routing hears of
+/// the one refusal once, as the limit it is.
 #[tokio::test]
 async fn a_rate_limit_is_reported_as_account_limit_exhausted_only() {
-    let (f, _binding, session, fake) = started(true).await;
+    let (f, _binding, session, fake) = started_as("apikey").await;
     f.runner
         .route_account(
             &session,
@@ -189,6 +209,64 @@ async fn a_run_routing_admitted_nothing_for_sends_nothing() {
             "status": 503, "retryAfterMs": 2_500}),
     )
     .await;
+    let o = observed(&fake, 1).await;
+    assert_eq!(kinds(&o), ["run_finished"], "{o:?}");
+}
+
+/// The provider refused the run's API key with a 401, and OpenCode 2's retries didn't
+/// change that: routing hears `credential_refused` once on the admission, naming it, ahead
+/// of its release, so no runner is handed that key again.
+#[tokio::test]
+async fn an_api_key_the_provider_refused_is_reported_as_credential_refused_once() {
+    let (f, _binding, session, fake) = started_as("apikey").await;
+    let ended = fail(&f, &session, refused_401()).await;
+    let error = ended.error.as_ref().unwrap();
+    assert_eq!(error["class"], "auth_required", "{error}");
+    assert_eq!(error["status"], 401, "{error}");
+    let o = observed(&fake, 2).await;
+    assert_eq!(kinds(&o), ["credential_refused", "run_finished"], "{o:?}");
+    let admission = o[0]["admission_id"].as_str().unwrap();
+    assert_eq!(o[1]["admission_id"], admission);
+    println!(
+        "credential_refused body: {}",
+        serde_json::to_string(&o[0]).unwrap()
+    );
+    assert_eq!(
+        o[0],
+        json!({"kind": "credential_refused", "admission_id": admission,
+            "event_id": format!("{admission}:end:credential_refused")})
+    );
+}
+
+/// A subscription sign-in the provider refused the same way needs signing in again, and
+/// routing hears nothing of it: blocking the account would take it from every runner. Nor
+/// does an admission whose answer named no sign-in method, which can't be told from one.
+#[tokio::test]
+async fn a_refused_sign_in_or_unknown_method_sends_no_credential_refused() {
+    for method in ["oauth", "chatgpt", "antigravity"] {
+        let (f, _binding, session, fake) = started_as(method).await;
+        fail(&f, &session, refused_401()).await;
+        let o = observed(&fake, 1).await;
+        assert_eq!(kinds(&o), ["run_finished"], "{method}: {o:?}");
+    }
+    let (f, _binding, session, fake) = started(true).await;
+    fail(&f, &session, refused_401()).await;
+    let o = observed(&fake, 1).await;
+    assert_eq!(kinds(&o), ["run_finished"], "no method: {o:?}");
+}
+
+/// A refused key on a run routing admitted nothing for is the host's own credential, not
+/// routing's: nothing is reported, not even on the API key the session's earlier run was
+/// admitted to.
+#[tokio::test]
+async fn a_refused_key_on_a_run_routing_admitted_nothing_for_sends_nothing() {
+    let (f, binding, session, fake) = started_as("apikey").await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&session).await;
+    let o = observed(&fake, 1).await;
+    assert_eq!(kinds(&o), ["run_finished"], "{o:?}");
+    send(&f, &binding, &session, "second").await;
+    fail(&f, &session, refused_401()).await;
     let o = observed(&fake, 1).await;
     assert_eq!(kinds(&o), ["run_finished"], "{o:?}");
 }
