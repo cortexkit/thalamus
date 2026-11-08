@@ -1,0 +1,77 @@
+//! The test-only holder override, `THALAMUS_TEST_HOLDER_OVERRIDE`.
+//!
+//! Tests set it to a JSON object to stop a held host's launch at a chosen point:
+//! - `pause_at`: a named point of the launch. The process that reaches it writes
+//!   `paused-<point>` (holding its pid) into `marker_dir` and waits there until the test
+//!   creates `resume-<point>`, so the test can kill a chosen process at that point. Module
+//!   points: `module:after_spawn` (the holder runs, no record yet), `module:after_record`
+//!   (the first record is written, the holder not yet released). Holder points:
+//!   `holder:before_keeper_record` (the keeper runs, unrecorded),
+//!   `holder:after_keeper_record` (recorded, the host not yet forked),
+//!   `holder:after_host_capture` (the host forked and waiting, unrecorded),
+//!   `holder:after_host_record` (recorded, not yet let go to run).
+//! - `marker_dir`: where pause markers go, and where the test resumes a paused process.
+//!
+//! Only builds with debug assertions or the `test-support` feature read it; a release build
+//! has none of this code, so production never honours the variable.
+
+use serde::Deserialize;
+use std::path::PathBuf;
+
+pub const VARIABLE: &str = "THALAMUS_TEST_HOLDER_OVERRIDE";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(not(any(debug_assertions, feature = "test-support")), allow(dead_code))]
+pub struct Override {
+    #[serde(default)]
+    pub pause_at: Option<String>,
+    #[serde(default)]
+    pub marker_dir: Option<PathBuf>,
+}
+
+/// The override this process runs under, read once.
+#[cfg(any(debug_assertions, feature = "test-support"))]
+pub fn get() -> &'static Override {
+    static OVERRIDE: std::sync::OnceLock<Override> = std::sync::OnceLock::new();
+    OVERRIDE.get_or_init(|| match std::env::var(VARIABLE) {
+        Ok(text) => serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("{VARIABLE} is not a holder override: {error}")),
+        Err(_) => Override::default(),
+    })
+}
+
+#[cfg(not(any(debug_assertions, feature = "test-support")))]
+pub fn get() -> &'static Override {
+    static NONE: Override = Override {
+        pause_at: None,
+        marker_dir: None,
+    };
+    &NONE
+}
+
+/// Stop at `point` when the override names it: write its marker, then wait until the test
+/// creates `resume-<point>` beside it (or for good, with no marker folder).
+pub fn pause(point: &str) {
+    #[cfg(any(debug_assertions, feature = "test-support"))]
+    {
+        let found = get();
+        if found.pause_at.as_deref() == Some(point) {
+            let name = point.replace(':', "-");
+            let Some(dir) = &found.marker_dir else {
+                loop {
+                    std::thread::park();
+                }
+            };
+            let _ = std::fs::write(
+                dir.join(format!("paused-{name}")),
+                std::process::id().to_string(),
+            );
+            while !dir.join(format!("resume-{name}")).exists() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+    #[cfg(not(any(debug_assertions, feature = "test-support")))]
+    let _ = point;
+}

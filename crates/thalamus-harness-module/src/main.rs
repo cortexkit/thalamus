@@ -9,6 +9,9 @@ fn main() -> Result<(), Error> {
     if let Some(code) = thalamus_harness_module::supervisor_entry() {
         std::process::exit(code);
     }
+    if let Some(code) = thalamus_harness_module::holder::holder_entry() {
+        std::process::exit(code);
+    }
     // Parse the entire argument list before even creating the runtime: an unknown
     // flag must not consume the inherited nonce or touch the daemon's files.
     match parse(std::env::args_os().skip(1))? {

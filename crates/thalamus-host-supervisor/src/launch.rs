@@ -280,6 +280,19 @@ impl PreparedWatch {
     }
 
     pub fn finish(self, supervisor: Child) -> io::Result<(OwnerWatch, u32)> {
+        let mut watch = self.handshake(supervisor)?;
+        let pid = watch.host_pid()?;
+        Ok((watch, pid))
+    }
+
+    /// A keeper's startup: the handshake alone. The keeper forks no host until
+    /// [`OwnerWatch::fork_host`] asks, so its launcher can record the keeper first; a
+    /// launcher that dies before asking leaves a keeper that exits without a host.
+    pub fn finish_keeper(self, keeper: Child) -> io::Result<OwnerWatch> {
+        self.handshake(keeper)
+    }
+
+    fn handshake(self, supervisor: Child) -> io::Result<OwnerWatch> {
         drop(self.watcher);
         drop(self.exit_writer);
         let mut watch = OwnerWatch {
@@ -307,19 +320,7 @@ impl PreparedWatch {
             }
             Err(error) => return Err(watch.startup_error(error, "before handshake")),
         }
-        let pid = match watch.read() {
-            Ok(pid) => pid,
-            Err(error) => return Err(watch.startup_error(error, "before host PID")),
-        };
-        if pid <= 0 {
-            let _ = watch.exit.diagnostic();
-            return Err(if pid < 0 {
-                io::Error::from_raw_os_error(-pid)
-            } else {
-                io::Error::other("host_supervisor_invalid_host_pid")
-            });
-        }
-        Ok((watch, pid as u32))
+        Ok(watch)
     }
 }
 
@@ -331,6 +332,53 @@ pub struct OwnerWatch {
 }
 
 impl OwnerWatch {
+    /// The host's PID, which the supervisor publishes once it has forked the host.
+    fn host_pid(&mut self) -> io::Result<u32> {
+        let pid = match self.read() {
+            Ok(pid) => pid,
+            Err(error) => return Err(self.startup_error(error, "before host PID")),
+        };
+        if pid <= 0 {
+            let _ = self.exit.diagnostic();
+            return Err(if pid < 0 {
+                io::Error::from_raw_os_error(-pid)
+            } else {
+                io::Error::other("host_supervisor_invalid_host_pid")
+            });
+        }
+        Ok(pid as u32)
+    }
+
+    /// Ask a keeper ([`PreparedWatch::finish_keeper`]) to fork its host, and answer the
+    /// host's PID. The host waits, unexecuted, for [`Self::start`].
+    pub fn fork_host(&mut self) -> io::Result<u32> {
+        self.socket
+            .as_mut()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "host_supervisor_startup_closed",
+                )
+            })?
+            .write_all(&crate::FORK.to_ne_bytes())
+            .map_err(|error| diagnostic::announce(Call::ProtocolWrite, error))?;
+        self.host_pid()
+    }
+
+    /// The supervisor's own exit, once it has exited: a keeper that ends before reporting
+    /// its host's exit has lost the host, which it no longer stops.
+    pub fn supervisor_exit(&mut self) -> io::Result<Option<ExitStatus>> {
+        match self.supervisor.as_mut() {
+            Some(child) => child.try_wait(),
+            None => Ok(None),
+        }
+    }
+
+    /// The supervisor's PID: a keeper's, which its holder records.
+    pub fn supervisor_pid(&self) -> Option<u32> {
+        self.supervisor.as_ref().map(Child::id)
+    }
+
     fn startup_error(&mut self, error: io::Error, phase: &str) -> io::Error {
         let waited = if error.kind() == io::ErrorKind::UnexpectedEof {
             self.wait_supervisor().map(Some)

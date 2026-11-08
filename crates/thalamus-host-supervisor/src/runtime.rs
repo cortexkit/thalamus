@@ -388,7 +388,27 @@ fn run_inner(mut config: Config, module_death: ModuleDeath, exit: RawFd) -> io::
             return Err(diagnostic::last(Call::CloseOnExec));
         }
     }
-    let owner = unsafe { UnixStream::from_raw_fd(config.owner) };
+    let mut owner = unsafe { UnixStream::from_raw_fd(config.owner) };
+    if config.keeper {
+        // A keeper forks its host only when its holder asks, after the holder has
+        // recorded this keeper. A holder that ends first leaves nothing to fork.
+        let mut word = [0u8; 4];
+        match owner.read_exact(&mut word) {
+            Ok(()) if i32::from_ne_bytes(word) == crate::FORK => {}
+            Ok(()) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "host_supervisor_invalid_fork_command",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                #[cfg(feature = "test-support")]
+                crate::test_support::owner_event("keeper's holder left before asking for a host");
+                return Ok(());
+            }
+            Err(error) => return Err(diagnostic::context(Call::OwnerRead, error)),
+        }
+    }
     owner
         .set_nonblocking(true)
         .map_err(|error| diagnostic::context(Call::SocketNonblocking, error))?;

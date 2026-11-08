@@ -241,6 +241,10 @@ pub fn supervisor_entry(own_identity: &str) -> Option<i32> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const START: i32 = -4;
+/// A keeper's launcher asks it to fork the host with this word, once it has recorded the
+/// keeper.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const FORK: i32 = -5;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const RUNNING: i32 = i32::MIN;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

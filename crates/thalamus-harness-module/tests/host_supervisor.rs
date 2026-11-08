@@ -5,6 +5,18 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 use thalamus_host_supervisor::{Environment, PreparedWatch};
 
+/// The holder and keeper cases run the module image that `ckdev_binary` staged, in its
+/// hidden holder mode.
+#[path = "support/holders.rs"]
+mod holders;
+#[path = "support/scratch.rs"]
+mod scratch;
+
+/// The module image as `ckdev_binary` staged it (a `ckdev-` copy on the machine's own disk).
+fn module_image() -> std::path::PathBuf {
+    ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"))
+}
+
 #[test]
 fn version_skew_refuses_launch_by_name_without_starting_a_host() {
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));

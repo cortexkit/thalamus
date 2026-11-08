@@ -32,6 +32,7 @@ pub mod gateway_client;
 pub(crate) mod head_tools;
 pub mod health;
 pub mod high_water;
+pub mod holder;
 pub(crate) mod host_db;
 pub mod management;
 pub mod move_sessions;
