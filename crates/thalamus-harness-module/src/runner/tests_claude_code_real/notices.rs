@@ -424,7 +424,8 @@ fn system_texts(request: &Value) -> Vec<String> {
 /// (`claude-haiku-5-5`) rides its result instead once the session's requests go to a
 /// model that doesn't (`claude-opus-4-5`, which a plan change selects: the mod's
 /// `turn.step` hook sets it from the next run's start, with no relaunch): every request of
-/// that run carries the note appended to the result, with the shared helper's bytes, and
+/// that run carries the note appended to the result, with the bytes the llm-runner
+/// contract's `rides` helper appends (as OpenCode 2 and Pi send them, [`ridden`]), and
 /// no system message holding it, and each reached the stand-in past the gateway's
 /// provider rules. The note's record is unchanged: readers are served it as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
