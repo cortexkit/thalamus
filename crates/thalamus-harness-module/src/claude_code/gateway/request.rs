@@ -9,9 +9,13 @@
 //! each plan tool by its MCP name, and the gateway renames it (in the tool list, in every
 //! earlier tool call of the history, and in `tool_choice`) by the rule in
 //! [`crate::claude_code::tool_names`]. The `DeferredToolPlaceholder` tool Claude Code
-//! always offers is taken out. Every other byte goes on as Claude Code wrote it.
+//! always offers is taken out. A person's prompt or steer that Claude Code holds with the
+//! mark the host put in front of it, so Claude Code wouldn't take it for one of its
+//! commands, loses that mark ([`crate::claude_code::stream::prompt_text`]). Every other
+//! byte goes on as Claude Code wrote it.
 
 use super::scan::{self, Edits, Malformed, Span};
+use crate::claude_code::stream::prompt_text;
 use crate::claude_code::tool_names;
 use hyper::{http::request::Parts, HeaderMap, Method};
 use serde_json::Value;
@@ -73,8 +77,9 @@ pub(super) struct ModelRequest {
     pub offered: BTreeSet<String>,
 }
 
-/// Rename the plan's tools to the names the model sees and take the placeholder tool
-/// out, changing only those spans of `body`.
+/// Rename the plan's tools to the names the model sees, take the placeholder tool out, and
+/// take the host's mark off each message's first text, changing only those spans of
+/// `body`.
 pub(super) fn to_model_names(body: &[u8]) -> Result<ModelRequest, String> {
     let walk = |Malformed(at)| format!("the request body could not be walked at byte {at}");
     let top = scan::object(body, &scan::root(body).map_err(walk)?).map_err(walk)?;
@@ -132,21 +137,36 @@ pub(super) fn to_model_names(body: &[u8]) -> Result<ModelRequest, String> {
                 continue;
             }
             let fields = scan::object(body, &message).map_err(walk)?;
-            let Some(content) =
-                scan::member(&fields, "content").filter(|m| scan::is_array(body, &m.value))
-            else {
+            // A person's prompt is a user message's string content or its first text
+            // block, and a steer stands at the start of a message's first text: the places
+            // the host's mark can stand. The model's own messages hold none.
+            let role = scan::member(&fields, "role")
+                .and_then(|role| scan::string(body, &role.value))
+                .unwrap_or_default();
+            let Some(content) = scan::member(&fields, "content") else {
                 continue;
             };
+            if !scan::is_array(body, &content.value) {
+                unmark(body, &role, &content.value, &mut edits);
+                continue;
+            }
+            let mut first_text = true;
             for block in scan::array(body, &content.value).map_err(walk)? {
                 if !scan::is_object(body, &block) {
                     continue;
                 }
                 let fields = scan::object(body, &block).map_err(walk)?;
-                let is_call = scan::member(&fields, "type")
-                    .and_then(|kind| scan::string(body, &kind.value))
-                    .is_some_and(|kind| kind == "tool_use");
-                if is_call {
-                    rename(body, &fields, &mut edits);
+                let kind =
+                    scan::member(&fields, "type").and_then(|kind| scan::string(body, &kind.value));
+                match kind.as_deref() {
+                    Some("tool_use") => rename(body, &fields, &mut edits),
+                    Some("text") if first_text => {
+                        first_text = false;
+                        if let Some(text) = scan::member(&fields, "text") {
+                            unmark(body, &role, &text.value, &mut edits);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -154,6 +174,17 @@ pub(super) fn to_model_names(body: &[u8]) -> Result<ModelRequest, String> {
 
     let body = edits.apply(body).map_err(walk)?;
     Ok(ModelRequest { body, offered })
+}
+
+/// Take the host's mark off the string literal at `literal`, the first text of a message
+/// of `role`, removing only the mark's own bytes.
+fn unmark(body: &[u8], role: &str, literal: &Span, edits: &mut Edits) {
+    if let Some(mark) = body
+        .get(literal.clone())
+        .and_then(|literal| prompt_text::marked_literal(role, literal))
+    {
+        edits.remove(literal.start + mark.start..literal.start + mark.end);
+    }
 }
 
 /// The span and value of the `name` member of the object at `item`, if it has a string
@@ -233,5 +264,52 @@ mod tests {
     fn a_name_written_with_escapes_is_still_renamed() {
         let out = renamed(r#"{"tools":[{"name":"mcp__thalamus__\u0065cho"}]}"#);
         assert_eq!(out, r#"{"tools":[{"name":"echo"}]}"#);
+    }
+
+    /// The host's mark comes off each message's first text where it stands (written as
+    /// itself or escaped): at the start of a user message's text, and right after Claude
+    /// Code's steer wrapper. A later text block, a tool result, the model's own text and a
+    /// system message's leading mark keep it, and every other byte is as Claude Code wrote
+    /// it. The session-file reader restores the same messages the same way, so what the
+    /// model is sent and what readers are served agree.
+    #[test]
+    fn the_mark_comes_off_each_messages_first_text_and_nowhere_else() {
+        use crate::claude_code::stream::prompt_text::restore_message;
+        let m = "\u{E000}";
+        let w = r"The user sent a new message while you were working:\n";
+        let body = format!(
+            r#"{{"tools":[],"messages":[
+ {{"role":"user","content":"{m}/clear"}},
+ {{"role":"system","content":[{{"type":"text","text":"{m}/kept"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"{m}/kept"}}]}},
+ {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":[{{"type":"text","text":"{m}/kept"}}]}},
+   {{"type":"text", "text" : "{m}{m}/once", "cache_control":{{"type":"ephemeral"}}}},{{"type":"text","text":"{m}/kept"}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"\uE000/escaped \u00e9"}}]}},
+ {{"role":"system","content":[{{"type":"text","text":"{w}{m}/steer\n\nThis is how"}}]}},
+ {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":"r"}},{{"type":"text","text":"{w}\ue000/steer"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"{w}{m}/kept"}}]}},
+ {{"role":"user","content":"x{w}{m}/kept"}},
+ {{"role":"user","content":"a /clear later"}}]}}"#
+        );
+        let expected = format!(
+            r#"{{"tools":[],"messages":[
+ {{"role":"user","content":"/clear"}},
+ {{"role":"system","content":[{{"type":"text","text":"{m}/kept"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"{m}/kept"}}]}},
+ {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":[{{"type":"text","text":"{m}/kept"}}]}},
+   {{"type":"text", "text" : "{m}/once", "cache_control":{{"type":"ephemeral"}}}},{{"type":"text","text":"{m}/kept"}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"/escaped \u00e9"}}]}},
+ {{"role":"system","content":[{{"type":"text","text":"{w}/steer\n\nThis is how"}}]}},
+ {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":"r"}},{{"type":"text","text":"{w}/steer"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"{w}{m}/kept"}}]}},
+ {{"role":"user","content":"x{w}{m}/kept"}},
+ {{"role":"user","content":"a /clear later"}}]}}"#
+        );
+        assert_eq!(renamed(&body), expected);
+        let mut read: Value = serde_json::from_str(&body).unwrap();
+        for message in read["messages"].as_array_mut().unwrap() {
+            restore_message(message);
+        }
+        assert_eq!(read, serde_json::from_str::<Value>(&expected).unwrap());
     }
 }

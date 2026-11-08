@@ -1189,7 +1189,10 @@ impl Journal {
     }
 
     /// The message `hash` names, read from the file, as Claude Code sends it with its
-    /// content as a block list.
+    /// content as a block list, and with a person's text as it was sent: the mark the host
+    /// put in front of a prompt Claude Code would take for a command is taken off
+    /// ([`super::stream::prompt_text::restore_message`]) once the message is known to be the
+    /// one Claude Code hashed.
     fn read_message(&self, file: &mut File, hash: &Hash) -> Result<Value, JournalError> {
         let indexed = self.messages.get(hash).ok_or_else(|| {
             JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
@@ -1221,6 +1224,8 @@ impl Journal {
                 hex(hash)
             )));
         }
+        let mut message = message;
+        super::stream::prompt_text::restore_message(&mut message);
         Ok(message)
     }
 }

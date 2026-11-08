@@ -12,11 +12,15 @@
 use crate::runner::host::TurnEnding;
 use serde_json::{json, Value};
 
-/// The stdin line delivering `text` as a prompt under `uuid`.
+pub mod prompt_text;
+
+/// The stdin line delivering `text` as a prompt under `uuid`. The text goes as
+/// [`prompt_text::to_claude_code`] writes it, so Claude Code never takes a person's text
+/// for one of its own commands.
 pub fn prompt_line(uuid: &str, text: &str) -> String {
     json!({
         "type": "user",
-        "message": {"role": "user", "content": text},
+        "message": {"role": "user", "content": prompt_text::to_claude_code(text)},
         "parent_tool_use_id": null,
         "session_id": "",
         "uuid": uuid,
@@ -181,6 +185,10 @@ mod tests {
             line["message"],
             json!({"role": "user", "content": "hi \"there\""})
         );
+        // A text Claude Code would take for one of its commands goes with the mark in
+        // front.
+        let line: Value = serde_json::from_str(&prompt_line("u-2", "/clear")).unwrap();
+        assert_eq!(line["message"]["content"], "\u{E000}/clear");
         let line: Value = serde_json::from_str(&interrupt_line("int-1")).unwrap();
         assert_eq!(line["request"]["subtype"], "interrupt");
     }

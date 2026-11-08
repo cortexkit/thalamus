@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
+mod groups;
+
 struct Kill(std::process::Child);
 impl Drop for Kill {
     fn drop(&mut self) {
