@@ -9,7 +9,9 @@
 //!   `holder:before_keeper_record` (the keeper runs, unrecorded),
 //!   `holder:after_keeper_record` (recorded, the host not yet forked),
 //!   `holder:after_host_capture` (the host forked and waiting, unrecorded),
-//!   `holder:after_host_record` (recorded, not yet let go to run).
+//!   `holder:after_host_record` (recorded, not yet let go to run), `holder:after_start`
+//!   (the host let go to run; the holder not yet serving, so no instance can attach and
+//!   the orphan bound hasn't started).
 //! - `marker_dir`: where pause markers go, and where the test resumes a paused process.
 //! - `orphan_ms`: the orphan bound in place of [`super::process::ORPHAN_BOUND`].
 //! - `event_buffer`: how many host events the holder keeps, in place of

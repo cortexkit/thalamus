@@ -154,6 +154,7 @@ fn run_inner() -> io::Result<i32> {
         None => None,
     };
     let (watch, control) = launch_host(&spec, &writer, plugin_env)?;
+    overrides::pause("holder:after_start");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

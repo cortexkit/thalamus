@@ -60,7 +60,7 @@ impl Rig {
             super::scratch::create_private_dir_all(dir).unwrap();
         }
         let image = bin.join("ckdev-thalamus-harness");
-        copy_executable(&super::module_image(), &image);
+        link_executable(&super::module_image(), &image);
         let host = bin.join("host-sleep");
         copy_executable(std::path::Path::new("/bin/sleep"), &host);
         Self {
@@ -256,7 +256,7 @@ impl Rig {
     pub fn http_spec(&self) -> LaunchSpec {
         let host = self.bin.join("host-http");
         if !host.exists() {
-            copy_executable(&std::env::current_exe().unwrap(), &host);
+            link_executable(&std::env::current_exe().unwrap(), &host);
         }
         LaunchSpec {
             host_id: HOST_ID.into(),
@@ -341,6 +341,19 @@ impl Drop for Rig {
         for (identity, _, _) in self.ours() {
             let _ = signal_process(&identity, KILL);
         }
+    }
+}
+
+/// Put the program `from` at `to`, inside a case's folder: a hard link where both are on one
+/// file system, else a copy. The module image and this test binary are hundreds of
+/// megabytes in a debug build, and every launch reads the holder's image whole for its
+/// digest. With a copy per case, the cases running at once read that many separate files,
+/// and the read alone took 16 to 18 s on 16 vCPUs; with links they share one file and its
+/// cache. A process run through the link still shows the link's path as its executable, so
+/// a case still proves its processes by their folder.
+fn link_executable(from: &std::path::Path, to: &std::path::Path) {
+    if std::fs::hard_link(from, to).is_err() {
+        copy_executable(from, to);
     }
 }
 
@@ -1130,10 +1143,22 @@ fn an_orphaned_holder_stops_its_host_and_records_orphan_stop() {
     assert!(thalamus_harness::process_identity::proven_gone(&host));
     step(t0, "first part done");
 
+    // The second holder is held before it serves, so before its orphan bound starts, until
+    // its host has exited by itself: the host's exit comes first whatever the machine's load,
+    // where racing the host's 1 s against the 3 s bound flipped the reason to orphan_stop
+    // once the host's exit came more than 2 s late.
     let mut exited = Rig::new("holder-orphan-exited");
     step(t0, "rig 2");
-    exited.standin_with(Some(json!({"orphan_ms": 3000})), &["1"], None);
+    let point = "holder:after_start";
+    let overrides = json!({"orphan_ms": 3000, "pause_at": point, "marker_dir": exited.markers});
+    exited.standin_with(Some(overrides), &["1"], Some(point));
     step(t0, "standin 2");
+    let exited_host = exited.record().unwrap().host.unwrap().identity;
+    wait_until(Duration::from_secs(10), "the host's own exit", || {
+        thalamus_harness::process_identity::proven_gone(&exited_host)
+    });
+    step(t0, "host exited");
+    exited.resume(point);
     wait_until(Duration::from_secs(10), "the recorded exit", || {
         exited
             .record()
