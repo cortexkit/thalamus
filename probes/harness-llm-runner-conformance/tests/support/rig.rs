@@ -368,6 +368,18 @@ pub struct Subject {
     captures: Mutex<capture::Captures>,
     instances: Arc<Mutex<Vec<Weak<InstanceState>>>>,
     shutdown_failures: Arc<Mutex<Vec<String>>>,
+    /// The folder the cleared-note auth stand-in reads its routes from
+    /// ([`model::ClearedRoutes`]), when the run opts into the cleared-ride cases.
+    cleared_routes: Option<tempfile::TempDir>,
+}
+
+/// Whether this run opts into the kit's cleared-ride cases: its environment sets the
+/// module's test switch (`TEST_TURN_SYSTEM_CLEARED_ENV`) to `1`. The module then lists
+/// and lands `turn_system_cleared`, and the rig loads the cleared-note auth stand-in.
+/// Off by default, as the shipped module is.
+fn cleared_rides_opted_in() -> bool {
+    std::env::var_os(thalamus_harness_module::runner::TEST_TURN_SYSTEM_CLEARED_ENV)
+        .is_some_and(|value| value == "1")
 }
 
 /// The OpenCode provider that reaches the loopback model over the Anthropic Messages
@@ -512,8 +524,14 @@ impl Subject {
         ));
         let harness = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
         let provider = ckdev_binary(env!("CARGO_BIN_EXE_conformance-provider"));
+        let model = model::Model::start();
+        let cleared_routes = cleared_rides_opted_in().then(|| tempfile::tempdir().unwrap());
+        if let Some(folder) = &cleared_routes {
+            let mut state = model.shared.0.lock().unwrap();
+            state.cleared.folder = Some(folder.path().to_owned());
+        }
         Self {
-            model: model::Model::start(),
+            model,
             daemon,
             harness,
             provider,
@@ -522,6 +540,7 @@ impl Subject {
             captures: Mutex::new(capture::Captures::default()),
             instances: Default::default(),
             shutdown_failures: Default::default(),
+            cleared_routes,
         }
     }
     fn model(&self, session: &str) -> String {
@@ -606,12 +625,21 @@ impl Subject {
         }
         start_fork_clock(root)?;
         let harness_config = root.join("harness.json");
-        json_file(
-            &harness_config,
-            &json!({"opencode2":{"executable":self.opencode,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}}}),
-        )?;
+        let mut opencode2 = json!({"executable":self.opencode,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}});
+        // A run opted into the cleared-ride cases loads the cleared-note auth stand-in
+        // into the server, reading its routes from the rig's folder.
+        if let Some(folder) = &self.cleared_routes {
+            opencode2["hosts"] = json!({
+                "plugins": [self.repo.join("probes/harness-llm-runner-conformance/tests/support/cleared-auth")],
+                "env": {"THALAMUS_TEST_TURN_NOTES": folder.path()},
+            });
+        }
+        json_file(&harness_config, &json!({ "opencode2": opencode2 }))?;
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
         let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
+        if self.cleared_routes.is_some() {
+            harness_env[thalamus_harness_module::runner::TEST_TURN_SYSTEM_CLEARED_ENV] = json!("1");
+        }
         // The daemon starts modules with only the environment its config names, so a
         // run that needs the harness module's finer log levels (say `debug` while a
         // case is investigated) names them in `KIT_MODULE_CK_LOG`, which the module
@@ -954,6 +982,95 @@ impl LlmRunnerSubject for Subject {
     fn runner_id(&self) -> &str {
         thalamus_harness_module::MODULE_ID
     }
+    /// The run opted into the cleared-ride cases: the module runs with its
+    /// `turn_system_cleared` switch on, and the cleared-note auth stand-in confirms the
+    /// routes the kit asks for.
+    fn turn_system_cleared_supported(&self) -> bool {
+        cleared_rides_opted_in()
+    }
+    /// With no session, every scripted model the next fixture is given gets a route that
+    /// clears a turn note at the next user message (`confirmed`) or one that doesn't. With
+    /// a session, the session moves to another scripted model with that route through
+    /// the runner's plan path: a `session.refresh` applied at once, whose plan names the
+    /// new model, so its next request goes to that model with its prompt rebuilt.
+    async fn configure_turn_system_cleared_route(
+        &self,
+        session: Option<&str>,
+        confirmed: bool,
+    ) -> Result<(), HarnessError> {
+        use cortexkit_role_llm_runner_conformance::{Reply, RunnerRoute as _};
+        if !cleared_rides_opted_in() {
+            return Err(error("the run did not opt into the cleared-ride cases"));
+        }
+        let Some(session) = session else {
+            self.model.shared.0.lock().unwrap().cleared.pending = Some(confirmed);
+            return Ok(());
+        };
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        let route = self.bound_root(&root, session, &self.owner_stamp()).await?;
+        let baseline = match route.request("session.baseline", json!({})).await {
+            Ok(Reply::Response(value)) => value,
+            other => return Err(error(format!("baseline before the route switch: {other:?}"))),
+        };
+        let generation = baseline["accepted_generation"]
+            .as_u64()
+            .ok_or_else(|| error(format!("no accepted_generation: {baseline}")))?;
+        let (model, plan) = {
+            let mut state = self.model.shared.0.lock().unwrap();
+            let old = model::model_id(&mut state, session);
+            if old.starts_with("claude-") {
+                return Err(error("a route switch needs a scripted model with a twin"));
+            }
+            // The session's model's text-only twin, which every provider lists beside it,
+            // or back: the scripted model answers it from the same script.
+            let model = match old.strip_suffix("-text") {
+                Some(base) => base.to_owned(),
+                None => format!("{}-text", old.trim_end_matches("-media")),
+            };
+            let script = state
+                .scripts
+                .get(&old)
+                .cloned()
+                .ok_or_else(|| error("model script not installed"))?;
+            state.scripts.insert(model.clone(), script);
+            if let Some(answered) = state.answered.get(&old).copied() {
+                state.answered.insert(model.clone(), answered);
+            }
+            state.sessions.insert(session.into(), model.clone());
+            state.cleared.set(&model, confirmed);
+            let plan = state
+                .plans
+                .get(session)
+                .cloned()
+                .ok_or_else(|| error("the session's first plan was not recorded"))?;
+            (model, plan)
+        };
+        let provider = if self
+            .model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .uses_anthropic_protocol(&model)
+        {
+            ANTHROPIC_PROVIDER
+        } else {
+            "conformance"
+        };
+        let mut plan = plan;
+        plan["model"] = json!({"provider": provider, "model": model});
+        let reply = route
+            .request(
+                "session.refresh",
+                json!({"plan": plan, "policy": "immediately", "generation": generation + 1}),
+            )
+            .await
+            .map_err(|failure| error(failure.message))?;
+        match reply {
+            Reply::Response(value) if value["accepted_generation"] == generation + 1 => Ok(()),
+            other => Err(error(format!("the route switch's refresh: {other:?}"))),
+        }
+    }
     fn owner_stamp(&self) -> RouteStamp {
         stamp("conformance-owner")
     }
@@ -1071,6 +1188,15 @@ impl LlmRunnerSubject for Subject {
         }
         if call_yield_case(session) {
             with_provider_sender(fields.get_mut("plan")?);
+        }
+        if first {
+            self.model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .plans
+                .insert(session.into(), fields.get("plan")?.clone());
         }
         Some(if first { fields } else { Map::new() })
     }
@@ -1245,6 +1371,13 @@ impl LlmRunnerSubject for Subject {
             {
                 fields["stop_when"] = json!({"max_steps": 1});
             }
+            self.model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .plans
+                .insert(session.into(), fields["plan"].clone());
             fields.as_object().unwrap().clone()
         } else {
             Map::new()

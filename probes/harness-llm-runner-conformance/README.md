@@ -1,7 +1,7 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` (`tests/live.rs`) runs the published
-`cortexkit-role-llm-runner-conformance = 0.17.30` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.17.34` kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
 on a stock OpenCode **2.2.3** server. It is an opt-in, Linux-only test (`#[ignore]`d,
 and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
@@ -9,7 +9,7 @@ that the module and its private daemon start.
 
 This is a separate workspace with its own lockfile, so the kit and its fixtures never
 enter the production dependency graph. It pins the same runner contract as the
-production workspace (`cortexkit-role-llm-runner = 0.8.26`) and consumes
+production workspace (`cortexkit-role-llm-runner = 0.8.29`) and consumes
 `thalamus-harness-module` by path with its test-only `test-support` and
 `runner-crash-hooks` features. The `ck-thalamus-harness` it runs is built from the
 module's own `src/main.rs`, not a stand-in wire server.
@@ -70,6 +70,24 @@ numbers. A part's number is read from the captured model requests (the plugin's 
 prefix, `tests/support/shown.rs`). A part no request has shown yet, such as a run's
 final reply, takes its number from `session.entries`, read over a route the daemon
 attests as `conformance-compaction`, as the session's compaction provider would read it.
+
+## Cleared-ride cases
+
+The kit's seven `cleared_ride_*` cases are opt-in, and the shipped module doesn't take
+`turn_system_cleared` (its `TURN_SYSTEM_CLEARED` switch is off), so they report N/A in an
+ordinary run. A run whose environment sets `THALAMUS_TEST_TURN_SYSTEM_CLEARED=1` opts in:
+the module, a test build, runs with the switch on, and the rig loads a stand-in for the
+Anthropic auth plugin's turn-note pass (`tests/support/cleared-auth`) into the server. The
+stand-in reports each scripted model's route as the kit configured it, and places each
+note the module lists after its call's result as a system message carrying
+`clear_at: "next_user_message"`, which the loopback model observes as cleared system text.
+A route switch moves the session to its model's text-only twin through a
+`session.refresh` that names the new model and applies at once.
+
+```sh
+THALAMUS_TEST_TURN_SYSTEM_CLEARED=1 KIT_CASES=cleared_ride_confirmed_route,cleared_ride_route_switch_omits \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
 
 ## Capabilities and crash cuts
 
@@ -142,7 +160,7 @@ OpenCode or daemon:
 
 ## Status
 
-No full-suite result against OpenCode 2.2.3 and kit 0.17.30 is recorded here; run the
+No full-suite result against OpenCode 2.2.3 and kit 0.17.34 is recorded here; run the
 kit before quoting a verdict.
 
 The workspace's own checks:
