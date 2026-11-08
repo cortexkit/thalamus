@@ -178,18 +178,25 @@ each such session the runner:
 
 - sends **Setup** when it starts serving the session, including when a plan change
   gives a session already under way its provider: the model and its limits, the
-  route's rules, the newest entry and the applied view, with no content;
+  route's rules, the newest entry and the applied view, with no content. A Pi session's
+  Setup also names `child_harness: "opencode2"`: Pi's host can't create sessions, so
+  the provider's child sessions (its summarizers) run on OpenCode 2, which the module
+  hosts beside it;
 - sends a **notice** after each durable change to the transcript, one at a time;
 - asks the provider for a new view before a model request that would rewrite the
   prompt cache anyway or would not fit the model's window (a **ride**), and waits up to
   a deadline for it;
 - checks each **view** the provider hands over (`session.apply_view`) with the same view
-  library the provider uses (`cortexkit-compaction-view`), and applies it at the next
-  step boundary. A new view that no longer fits by then is dropped, and the applied one
-  is kept. An applied view that stops fitting (a revert removed what it names) is
-  dropped too, and the step renders without it. Either way the provider is told
-  (`view_refused`);
-- renders every model request from the applied view;
+  library the provider uses (`cortexkit-compaction-view`, its view-aware `plan_view`),
+  and applies it at the next step boundary. A new view that no longer fits by then is
+  dropped, and the applied one is kept. An applied view that stops fitting (a revert
+  removed what it names) is dropped too, and the step renders without it. Either way the
+  provider is told (`view_refused`). `session.applied_view` reads the applied view back
+  with `applied_by`, the module that handed it over;
+- renders every model request from the applied view. A view that says
+  `new_signed: "strip"` may leave out signed reasoning its edits invalidate in replies
+  newer than its `built_through` message (a reply that landed mid tool loop after the
+  provider built it); every other view renders from its edits alone;
 - has the host write its own compaction **marker** where an applied view cuts history:
   OpenCode 2 through its compact operation, with the plugin's `compaction` hook taking
   the summary from the module, and Pi through a `compaction` entry the extension

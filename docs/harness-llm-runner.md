@@ -320,6 +320,15 @@ Every model request is rendered from the applied view. A turn whose provider man
 view of the session (its Setup was refused or went unanswered, and no view is applied)
 ends `error` with `compaction_unavailable` before any model call.
 
+A Pi session's Setup names `child_harness: "opencode2"`, so the provider creates the
+sessions it runs for the session's work (its summarizers) on OpenCode 2: Pi's host can't
+create sessions. OpenCode 2 sessions name none. `session.applied_view` answers
+`applied_by`, the module the daemon attested for the call that handed the applied view
+over, or the session's provider for a view a ride answered; a view applied by an earlier
+build, and a moved session's first view, answer without it. A plan change may add a
+compaction item to a session without one; removing the item, or changing its provider,
+preset or params, is refused with `invalid_params` naming `plan.compaction_item`.
+
 A session that gains a provider by a plan change sends it Setup at its first model
 request after the change applies, naming the history already there. On OpenCode 2 that
 is the run's first request, which renders under the change it is offered; the provider
