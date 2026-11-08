@@ -559,16 +559,15 @@ const OPENCODE2_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer
 /// for one of its own commands goes in marked and reaches the model and every reader as
 /// sent (`claude_code::stream::prompt_text`). The host reports each turn's end from
 /// Claude Code's `result` event, and reads serve the messages of Claude Code's own model
-/// requests from its session file. Compaction and notices (sends delivered with a tool
-/// result, `tool_result` and `turn_system`) aren't served yet, so they aren't declared.
+/// requests from its session file. Compaction isn't served yet, so it isn't declared.
 ///
 /// A head starts as OpenCode 2's does: `harness.host_start` applies the plan and
 /// registers the session with no process and no turn, `session.adopt` makes its first
 /// adopter with that plan the owner, and the first send starts `claude`. The plan's named
-/// senders and ordered delivery lists (`delivery_order`, narrowed to `steer` and
-/// `idle_start`) are admitted by the shared runner, and each sender's grant is served on
-/// `session.head` (`head_sender`); its named readers are admitted to reads
-/// (`app_readers`).
+/// senders and ordered delivery lists (`delivery_order`, narrowed to
+/// `CLAUDE_CODE_DELIVERY_MODES`) are admitted by the shared runner, and each sender's
+/// grant is served on `session.head` (`head_sender`); its named readers are admitted to
+/// reads (`app_readers`).
 pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::PLANS,
     groups::ADOPT,
@@ -645,6 +644,12 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // module's per-call gate from acceptance on.
     groups::SESSION_CHANGE,
     groups::PLAN_NOTES,
+    // A send that rode a tool result is served as a notice on the user message holding
+    // that result, from the ride record the runner keeps, and announced live when it
+    // lands. The gateway lands it before it forwards the request that first sends the
+    // result, and renders it into every request from that record
+    // (`claude_code::gateway::render`); Claude Code's session file never holds it.
+    groups::NOTICES,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -668,9 +673,14 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::SESSION_REFRESH_POLICY,
     ops::SESSION_FLUSH_PREFIX,
 ];
-/// The delivery modes Claude Code sessions take: a prompt that starts a turn, and a steer
-/// into the running one. Claude Code has no way to carry a send with a tool result.
-const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["steer", "idle_start"];
+/// The delivery modes Claude Code sessions take, as OpenCode 2's: a prompt that starts a
+/// turn, a steer into the running one, and a send carried by the next tool result a model
+/// request sends for the first time. The module's gateway lands that send before it
+/// forwards the request, then appends a `tool_result` send's text to the result in every
+/// later request, and places a `turn_system` send as a system message right after the
+/// message holding the result while the request's model takes such messages
+/// (`runner::plan_notes::note_form`), appending it to the result otherwise.
+const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[(groups::INTERRUPT, "H9a/H14")];

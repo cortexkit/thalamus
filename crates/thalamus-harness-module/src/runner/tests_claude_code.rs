@@ -10,6 +10,7 @@ use thalamus_harness::contract::SessionId;
 
 mod kit;
 mod live;
+mod notices;
 mod tool_calls;
 
 const SESSION: &str = include_str!("../claude_code/fixtures/session-2.1.318.jsonl");
@@ -422,12 +423,18 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::MESSAGE_SENDERS,
         groups::SESSION_CHANGE,
         groups::PLAN_NOTES,
+        groups::NOTICES,
     ] {
         assert!(decoded.declares(group), "{group}");
     }
     assert_eq!(
         decoded.delivery_order_modes,
-        Some(vec!["steer".into(), "idle_start".into()])
+        Some(vec![
+            "tool_result".into(),
+            "turn_system".into(),
+            "steer".into(),
+            "idle_start".into()
+        ])
     );
     assert_eq!(value["extensions"], json!([HOST_START_EXTENSION]));
     for op in [

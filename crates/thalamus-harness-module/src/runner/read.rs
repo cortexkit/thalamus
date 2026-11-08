@@ -1610,6 +1610,9 @@ impl Runner {
                     Ok(time)
                 })
                 .collect::<Result<_, Refusal>>()?;
+            if super::declares_group(&session.harness, groups::NOTICES) {
+                beside.notices = self.notices_on(session_ref, session, ordinal, message)?;
+            }
             return Ok(beside);
         }
         let answers = if session.harness == "pi" && role == "assistant" {

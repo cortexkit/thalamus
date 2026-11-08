@@ -17,14 +17,23 @@
 //!   already put a `role: system` message right after that message (its per-turn control
 //!   message, `{"role":"system","content":[],"output_config":{..}}`), the note's texts
 //!   are added to that message's content, its other members kept, so the request still
-//!   holds one system message there. Elsewhere the note is a system message of its own.
+//!   holds one system message there. Elsewhere the note is a system message of its own;
+//! - each send delivered with a tool result (llm-runner `delivery_order`) is rendered on
+//!   the result of the call it rode, found by the answer holding the call and the call's
+//!   `tool_use` id: a `tool_result` send's text is appended to that result as the
+//!   llm-runner contract's shared `rides` helper appends it, the bytes OpenCode 2 and Pi
+//!   send; a `turn_system` send (a turn note) is placed as a plan note is, right after the
+//!   message holding the result. A note that couldn't stand there (the provider takes a
+//!   system message only before an assistant message or at the end) is appended to the
+//!   result instead, so the request still meets the provider's rules.
 //!
 //! A request with no plan-text block, or more than one, can't be rendered: which block
 //! holds the plan's words can't be told, so it is never forwarded.
 //!
 //! Every byte the rendering doesn't change is copied as Claude Code wrote it, so the
-//! provider's prompt cache sees the same prefix from request to request: the plan text
-//! and the notes come from the runner's records, which a module restart doesn't change.
+//! provider's prompt cache sees the same prefix from request to request: the plan text,
+//! the notes and the sends come from the runner's records, which a module restart doesn't
+//! change.
 
 use super::request::encoded;
 use super::scan::{self, Edits, Malformed, Span};
@@ -44,6 +53,25 @@ pub struct Note {
     pub texts: Vec<String>,
 }
 
+/// A send delivered with a tool result, as a request lists it: the call whose result
+/// carried it, by the provider message id of the answer holding the call and the call's
+/// `tool_use` id, the send's text, and whether it goes out as a turn note (a system
+/// message after the result) rather than appended to the result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultSend {
+    pub mid: String,
+    pub tool_use: String,
+    pub text: String,
+    pub note: bool,
+}
+
+impl ResultSend {
+    /// The call's key, `<answer id>/<tool_use id>`.
+    pub fn call_key(&self) -> String {
+        format!("{}/{}", self.mid, self.tool_use)
+    }
+}
+
 /// What a request is rendered from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rendering {
@@ -57,6 +85,12 @@ pub struct Rendering {
     pub system: String,
     /// The plan notes the request lists, oldest first.
     pub notes: Vec<Note>,
+    /// The sends the request carries on its calls' results, in the order they landed.
+    pub sends: Vec<ResultSend>,
+    /// The provider message id of each of the request's messages the host could tell, by
+    /// position. Read only where a send's `tool_use` id stands in more than one answer of
+    /// the request, to tell which of them holds its call.
+    pub answers: Vec<Option<String>>,
 }
 
 /// A rendered request.
@@ -66,6 +100,9 @@ pub(super) struct Rendered {
     /// The `after` of every note whose message the request doesn't carry: those notes
     /// were left out.
     pub missing: Vec<String>,
+    /// The call key of every send whose call's result the request doesn't carry, or
+    /// can't tell apart: those sends were left out.
+    pub unplaced: Vec<String>,
 }
 
 /// Why a request can't be rendered.
@@ -101,34 +138,55 @@ pub(super) fn render(
     }
 
     let mut missing = Vec::new();
-    if !rendering.notes.is_empty() {
+    let mut unplaced = Vec::new();
+    if !rendering.notes.is_empty() || !rendering.sends.is_empty() {
         let messages = scan::member(&top, "messages")
             .filter(|m| scan::is_array(body, &m.value))
             .map(|m| scan::array(body, &m.value))
             .transpose()
             .map_err(walk)?
             .unwrap_or_default();
-        let ids = entry_ids(sent);
-        // The notes for each message, in the order listed.
-        let mut placed: Vec<(&str, Vec<&str>)> = Vec::new();
-        for note in &rendering.notes {
-            match placed.iter_mut().find(|(after, _)| *after == note.after) {
-                Some((_, texts)) => texts.extend(note.texts.iter().map(String::as_str)),
-                None => placed.push((
-                    note.after.as_str(),
-                    note.texts.iter().map(String::as_str).collect(),
-                )),
+        let listed: &[Value] = sent["messages"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        // The system messages to place, by the position of the message each follows: the
+        // plan notes first, then the turn notes, each in the order listed.
+        let mut placed: Vec<(usize, Vec<&str>)> = Vec::new();
+        if !rendering.notes.is_empty() {
+            let ids = entry_ids(sent);
+            for note in &rendering.notes {
+                let found = ids
+                    .iter()
+                    .position(|(id, role)| id.as_str() == note.after && role.as_str() == "user")
+                    .filter(|at| *at < messages.len());
+                match found {
+                    Some(at) => follow(&mut placed, at, note.texts.iter().map(String::as_str)),
+                    None if !missing.contains(&note.after) => missing.push(note.after.clone()),
+                    None => {}
+                }
             }
         }
-        for (after, texts) in placed {
-            let found = ids
-                .iter()
-                .position(|(id, role)| id.as_str() == after && role.as_str() == "user")
-                .filter(|at| *at < messages.len());
-            let Some(at) = found else {
-                missing.push(after.to_owned());
+        // The texts appended to each result, by the message and the block holding it, in
+        // the order the sends landed.
+        let mut appended: Vec<((usize, usize), Vec<&str>)> = Vec::new();
+        for send in &rendering.sends {
+            let Some((at, block)) =
+                result_of(listed, &rendering.answers, send).filter(|(at, _)| *at < messages.len())
+            else {
+                unplaced.push(send.call_key());
                 continue;
             };
+            if send.note && may_precede(listed, at) {
+                follow(&mut placed, at, [send.text.as_str()]);
+                continue;
+            }
+            match appended.iter_mut().find(|(spot, _)| *spot == (at, block)) {
+                Some((_, texts)) => texts.push(&send.text),
+                None => appended.push(((at, block), vec![&send.text])),
+            }
+        }
+        for (at, texts) in placed {
             if texts.is_empty() {
                 continue;
             }
@@ -149,10 +207,170 @@ pub(super) fn render(
                 }
             }
         }
+        for ((at, block), texts) in appended {
+            append_to_result(body, &messages[at], block, &texts, &mut edits).map_err(walk)?;
+        }
     }
 
     let body = edits.apply(body).map_err(walk)?;
-    Ok(Rendered { body, missing })
+    Ok(Rendered {
+        body,
+        missing,
+        unplaced,
+    })
+}
+
+/// Add `texts` to the system message placed after the message at position `at`.
+fn follow<'a>(
+    placed: &mut Vec<(usize, Vec<&'a str>)>,
+    at: usize,
+    texts: impl IntoIterator<Item = &'a str>,
+) {
+    match placed.iter_mut().find(|(after, _)| *after == at) {
+        Some((_, listed)) => listed.extend(texts),
+        None => placed.push((at, texts.into_iter().collect())),
+    }
+}
+
+/// Where the result of `send`'s call stands among the request's messages `listed`: the
+/// position of the message holding it and of its `tool_result` block in that message's
+/// content. The call is the `tool_use` block with the send's id in an answer of the
+/// request; where more than one answer holds that id, the one `answers` names with the
+/// send's answer id. Its result is in the message straight after it, as the provider
+/// requires. `None` when the request doesn't carry the call and its result, or when the
+/// answer holding the call can't be told.
+fn result_of(
+    listed: &[Value],
+    answers: &[Option<String>],
+    send: &ResultSend,
+) -> Option<(usize, usize)> {
+    let holding = holding(listed, &send.tool_use);
+    let answer = |at: &usize| answers.get(*at).and_then(Option::as_deref);
+    let call = match holding.as_slice() {
+        // An answer the host told as another one doesn't hold this send's call.
+        [one] if answer(one).is_none_or(|id| id == send.mid) => *one,
+        [_] => return None,
+        _ => {
+            let named: Vec<usize> = holding
+                .into_iter()
+                .filter(|at| answer(at) == Some(send.mid.as_str()))
+                .collect();
+            match named.as_slice() {
+                [one] => *one,
+                _ => return None,
+            }
+        }
+    };
+    let next = listed.get(call + 1).filter(|next| next["role"] == "user")?;
+    let block = blocks(next).iter().position(|block| {
+        block["type"] == "tool_result" && block["tool_use_id"] == send.tool_use.as_str()
+    })?;
+    Some((call + 1, block))
+}
+
+/// A message's content blocks; none when its content is a string.
+fn blocks(message: &Value) -> &[Value] {
+    message["content"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+/// Whether a system message placed right after the message at position `at` would stand
+/// where the provider takes one: before an assistant message, or at the end. A system
+/// message already standing right after `at` is the one it would join.
+fn may_precede(listed: &[Value], at: usize) -> bool {
+    let mut next = at + 1;
+    if listed
+        .get(next)
+        .is_some_and(|message| message["role"] == "system")
+    {
+        next += 1;
+    }
+    listed
+        .get(next)
+        .is_none_or(|message| message["role"] == "assistant")
+}
+
+/// Append `texts` to the `tool_result` block at position `block` of the message at
+/// `message`, as the llm-runner contract's shared `rides` helper appends rides to a
+/// result's content (`rides::append_to_content`): two line breaks and each text, added
+/// to the result's last item when that is text, else as a text item of its own after
+/// it; a result given as a string is one text item, and a result with no content an
+/// empty list. Every byte already there stays.
+fn append_to_result(
+    body: &[u8],
+    message: &Span,
+    block: usize,
+    texts: &[&str],
+    edits: &mut Edits,
+) -> Result<(), Malformed> {
+    use cortexkit_role_llm_runner::rides::{append, Ride};
+    let rides: Vec<Ride> = texts
+        .iter()
+        .map(|text| Ride::new("", "", "", *text))
+        .collect();
+    let literal = encoded(&append("", &rides));
+    // The suffix's bytes inside a string literal: its quotes left off.
+    let inner = &literal[1..literal.len() - 1];
+    let text_item = || {
+        let mut item = br#"{"type":"text","text":""#.to_vec();
+        item.extend_from_slice(inner);
+        item.extend_from_slice(b"\"}");
+        item
+    };
+    let fields = scan::object(body, message)?;
+    let content = scan::member(&fields, "content").ok_or(Malformed(message.start))?;
+    let items = scan::array(body, &content.value)?;
+    let result = items.get(block).ok_or(Malformed(content.value.start))?;
+    let result_fields = scan::object(body, result)?;
+    let Some(output) = scan::member(&result_fields, "content") else {
+        let mut added = br#","content":["#.to_vec();
+        added.extend(text_item());
+        added.push(b']');
+        let close = result.end - 1;
+        edits.replace(close..close, added);
+        return Ok(());
+    };
+    if scan::string(body, &output.value).is_some() {
+        let close = output.value.end - 1;
+        edits.replace(close..close, inner.to_vec());
+        return Ok(());
+    }
+    let parts = scan::array(body, &output.value)?;
+    let last_text = parts
+        .last()
+        .filter(|last| scan::is_object(body, last))
+        .map(|last| scan::object(body, last))
+        .transpose()?
+        .filter(|last| {
+            scan::member(last, "type")
+                .and_then(|kind| scan::string(body, &kind.value))
+                .as_deref()
+                == Some("text")
+        })
+        .and_then(|last| {
+            scan::member(&last, "text")
+                .filter(|text| scan::string(body, &text.value).is_some())
+                .map(|text| text.value.clone())
+        });
+    match last_text {
+        Some(text) => {
+            let close = text.end - 1;
+            edits.replace(close..close, inner.to_vec());
+        }
+        None => {
+            let mut added = if parts.is_empty() {
+                Vec::new()
+            } else {
+                b",".to_vec()
+            };
+            added.extend(text_item());
+            let at = parts.last().map_or(output.value.start + 1, |last| last.end);
+            edits.replace(at..at, added);
+        }
+    }
+    Ok(())
 }
 
 enum Located {
@@ -227,6 +445,87 @@ fn entry_ids(sent: &Value) -> Vec<(String, String)> {
 /// text and tools, which the reconcile point compares from run to run.
 pub fn first_entry(sent: &Value) -> Option<String> {
     entry_ids(sent).into_iter().next().map(|(id, _)| id)
+}
+
+/// The call whose result a request sends for the first time, as the request shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreshResult {
+    /// The position of the answer holding the call among the request's messages.
+    pub answer: usize,
+    /// The call's `tool_use` id, and the position of its block in the answer's content.
+    pub tool_use: String,
+    pub part: u32,
+    /// The entry id of the user message holding the call's result, and the position of
+    /// the result's block in that message's content.
+    pub result: String,
+    pub result_part: u32,
+}
+
+/// When `sent` ends with tool results (apart from any `role: system` message after
+/// them), the call that carries the sends delivered with them: the answer's last call
+/// whose result the request's last message holds. `None` for a request ending
+/// otherwise: with a turn's prompt, or with the model's own message.
+pub fn fresh_result(sent: &Value) -> Option<FreshResult> {
+    let messages = sent["messages"].as_array()?;
+    let at = messages
+        .iter()
+        .rposition(|message| message["role"] != "system")?;
+    let (results, answer) = (&messages[at], messages.get(at.checked_sub(1)?)?);
+    if results["role"] != "user" || answer["role"] != "assistant" {
+        return None;
+    }
+    let answered = |id: &Value| {
+        blocks(results).iter().position(|block| {
+            block["type"] == "tool_result" && block["tool_use_id"] == *id && id.is_string()
+        })
+    };
+    let (part, tool_use, result_part) = blocks(answer)
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, block)| block["type"] == "tool_use")
+        .find_map(|(part, block)| Some((part, block["id"].as_str()?, answered(&block["id"])?)))?;
+    let result = entry_ids(sent).into_iter().nth(at).map(|(id, _)| id)?;
+    Some(FreshResult {
+        answer: at - 1,
+        tool_use: tool_use.to_owned(),
+        part: u32::try_from(part).ok()?,
+        result,
+        result_part: u32::try_from(result_part).ok()?,
+    })
+}
+
+/// The positions of the answers in `sent` whose provider message id the rendering of
+/// `sends` needs ([`Rendering::answers`]): those holding a call whose `tool_use` id
+/// another answer of the request holds too.
+pub fn answers_to_tell(sent: &Value, sends: &[ResultSend]) -> Vec<usize> {
+    let listed: &[Value] = sent["messages"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut told = std::collections::BTreeSet::new();
+    for send in sends {
+        let holding = holding(listed, &send.tool_use);
+        if holding.len() > 1 {
+            told.extend(holding);
+        }
+    }
+    told.into_iter().collect()
+}
+
+/// The positions of the answers among `listed` that make the call `tool_use`.
+fn holding(listed: &[Value], tool_use: &str) -> Vec<usize> {
+    listed
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| {
+            message["role"] == "assistant"
+                && blocks(message)
+                    .iter()
+                    .any(|block| block["type"] == "tool_use" && block["id"] == tool_use)
+        })
+        .map(|(at, _)| at)
+        .collect()
 }
 
 /// The entry id of the message a turn's first request ends with: the user message
@@ -328,6 +627,8 @@ mod tests {
             plan_text_from: "the test",
             system: system.to_owned(),
             notes,
+            sends: Vec::new(),
+            answers: Vec::new(),
         }
     }
 
@@ -541,5 +842,238 @@ mod tests {
             out,
             format!(r#"{{"system":{launch},"messages":[{plain},{answer},{marked},{system}]}}"#)
         );
+    }
+
+    /// A request whose answer `msg_a` called `toolu_1`, followed by that call's result
+    /// whose `content` member is `content` (or none), and then `after`, more messages.
+    fn tool_step(content: Option<&str>, after: &[&str]) -> String {
+        let result = match content {
+            Some(content) => {
+                format!(r#"{{"type":"tool_result","tool_use_id":"toolu_1","content":{content}}}"#)
+            }
+            None => r#"{"type":"tool_result","tool_use_id":"toolu_1"}"#.to_owned(),
+        };
+        let mut messages = vec![
+            r#"{"role":"user","content":"read it"}"#.to_owned(),
+            r#"{"role":"assistant","content":[{"type":"text","text":"reading"},{"type":"tool_use","id":"toolu_1","name":"read","input":{}}]}"#.to_owned(),
+            format!(r#"{{"role":"user","content":[{result}]}}"#),
+        ];
+        messages.extend(after.iter().map(|m| (*m).to_owned()));
+        format!(
+            r#"{{"system":{},"messages":[{}]}}"#,
+            serde_json::to_string(LAUNCH).unwrap(),
+            messages.join(",")
+        )
+    }
+
+    fn sends(texts: &[&str], note: bool) -> Rendering {
+        let mut rendering = rendering(LAUNCH, Vec::new());
+        rendering.sends = texts
+            .iter()
+            .map(|text| ResultSend {
+                mid: "msg_a".into(),
+                tool_use: "toolu_1".into(),
+                text: (*text).into(),
+                note,
+            })
+            .collect();
+        rendering
+    }
+
+    /// A content item of the shared ride vectors as an Anthropic content block: a text
+    /// block for `{text}`, an image block for `{image}`, in the key order Claude Code
+    /// writes them.
+    fn block(item: &Value) -> String {
+        match item["text"].as_str() {
+            Some(text) => format!(
+                r#"{{"type":"text","text":{}}}"#,
+                serde_json::to_string(text).unwrap()
+            ),
+            None => format!(
+                r#"{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":{}}}}}"#,
+                item["image"]
+            ),
+        }
+    }
+
+    /// A `tool_result` send's text reaches the model as the llm-runner contract's shared
+    /// `rides` helper appends it, so with the bytes OpenCode 2 and Pi send: on the
+    /// helper's own vectors, for a result given as a string and as a content list, the
+    /// request carries exactly the expected result, and every other byte as it came.
+    #[test]
+    fn a_ride_is_appended_to_its_result_as_the_shared_helper_appends_it() {
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../neutral/vectors/rides.json")).unwrap();
+        let texts = |case: &Value| -> Vec<String> {
+            case["rides"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|text| text.as_str().unwrap().to_owned())
+                .collect()
+        };
+        let mut cases: Vec<(String, String, String, Vec<String>)> = Vec::new();
+        for case in vectors["strings"].as_array().unwrap() {
+            cases.push((
+                case["name"].to_string(),
+                case["output"].to_string(),
+                case["expected"].to_string(),
+                texts(case),
+            ));
+        }
+        for case in vectors["content"].as_array().unwrap() {
+            let list = |items: &Value| {
+                let blocks: Vec<String> = items.as_array().unwrap().iter().map(block).collect();
+                format!("[{}]", blocks.join(","))
+            };
+            cases.push((
+                case["name"].to_string(),
+                list(&case["input"]),
+                list(&case["expected"]),
+                texts(case),
+            ));
+        }
+        assert!(cases.len() >= 10, "the vectors were read");
+        for (name, input, expected, rides) in cases {
+            let rides: Vec<&str> = rides.iter().map(String::as_str).collect();
+            let body = tool_step(Some(&input), &[]);
+            let (out, _) = rendered(&body, &sends(&rides, false)).unwrap();
+            assert_eq!(out, tool_step(Some(&expected), &[]), "{name}");
+            super::super::outbound::check(out.as_bytes()).unwrap();
+        }
+        // A result with no content is an empty list: the text becomes its one item.
+        let (out, _) = rendered(&tool_step(None, &[]), &sends(&["note"], false)).unwrap();
+        assert_eq!(
+            out,
+            tool_step(Some(r#"[{"type":"text","text":"\n\nnote"}]"#), &[])
+        );
+    }
+
+    /// Every later request renders a ride on the same result again, with the same bytes,
+    /// whatever follows the result now; a ride whose call the request doesn't carry is
+    /// left out and reported by its call key.
+    #[test]
+    fn a_ride_stays_on_its_result_in_later_requests() {
+        let answer = r#"{"role":"assistant","content":[{"type":"text","text":"done"}]}"#;
+        let content = r#"[{"type":"text","text":"output","cache_control":{"type":"ephemeral"}}]"#;
+        let with =
+            r#"[{"type":"text","text":"output\n\nnote","cache_control":{"type":"ephemeral"}}]"#;
+        for after in [&[][..], &[answer][..]] {
+            let (out, _) =
+                rendered(&tool_step(Some(content), after), &sends(&["note"], false)).unwrap();
+            assert_eq!(out, tool_step(Some(with), after));
+        }
+        let mut gone = sends(&["note"], false);
+        gone.sends[0].tool_use = "toolu_9".into();
+        let body = tool_step(Some(content), &[]);
+        let sent: Value = serde_json::from_str(&body).unwrap();
+        let out = render(body.as_bytes(), &sent, &gone).unwrap();
+        assert_eq!(out.unplaced, ["msg_a/toolu_9"]);
+        assert_eq!(String::from_utf8(out.body).unwrap(), body);
+    }
+
+    /// A turn note is a system message right after the message holding its call's
+    /// result: last in the request that first sends the result, and before the next
+    /// answer in every later one. It is never appended to the result.
+    #[test]
+    fn a_turn_note_follows_the_message_holding_its_result() {
+        let content = r#""output""#;
+        let system = r#"{"role":"system","content":[{"type":"text","text":"NOTE 1"}]}"#;
+        let (out, _) = rendered(&tool_step(Some(content), &[]), &sends(&["NOTE 1"], true)).unwrap();
+        assert_eq!(out, tool_step(Some(content), &[system]));
+        super::super::outbound::check(out.as_bytes()).unwrap();
+        let answer = r#"{"role":"assistant","content":[{"type":"text","text":"done"}]}"#;
+        let (out, _) = rendered(
+            &tool_step(Some(content), &[answer]),
+            &sends(&["NOTE 1"], true),
+        )
+        .unwrap();
+        assert_eq!(out, tool_step(Some(content), &[system, answer]));
+        super::super::outbound::check(out.as_bytes()).unwrap();
+    }
+
+    /// Where a system message couldn't stand after the result's message (a user message
+    /// follows it), a turn note is appended to its result after the rides landed before
+    /// it, in landing order, and the request still meets the provider's rules.
+    #[test]
+    fn a_turn_note_that_cannot_stand_after_its_result_rides_it() {
+        let more = r#"{"role":"user","content":"and more"}"#;
+        let mut rendering = sends(&["ride", "NOTE"], false);
+        rendering.sends[1].note = true;
+        let (out, _) = rendered(&tool_step(Some(r#""output""#), &[more]), &rendering).unwrap();
+        assert_eq!(out, tool_step(Some(r#""output\n\nride\n\nNOTE""#), &[more]));
+        super::super::outbound::check(out.as_bytes()).unwrap();
+    }
+
+    /// A send finds its call by the call's `tool_use` id. Where two answers of the request
+    /// made a call with that id, the answer the host told by its provider message id
+    /// holds it; untold, the send is left out rather than put on the wrong result.
+    #[test]
+    fn a_send_finds_its_call_by_the_answer_holding_it() {
+        let call = r#"{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"read","input":{}}]}"#;
+        let result = |text: &str| {
+            format!(
+                r#"{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_1","content":"{text}"}}]}}"#
+            )
+        };
+        let body = tool_step(Some(r#""first""#), &[call, &result("second")]);
+        let sent: Value = serde_json::from_str(&body).unwrap();
+        let rides = sends(&["note"], false);
+        assert_eq!(answers_to_tell(&sent, &rides.sends), [1, 3]);
+        let untold = render(body.as_bytes(), &sent, &rides).unwrap();
+        assert_eq!(untold.unplaced, ["msg_a/toolu_1"]);
+        assert_eq!(String::from_utf8(untold.body).unwrap(), body);
+        let mut told = rides.clone();
+        told.answers = vec![None, Some("msg_b".into()), None, Some("msg_a".into())];
+        let (out, _) = rendered(&body, &told).unwrap();
+        assert_eq!(
+            out,
+            tool_step(Some(r#""first""#), &[call, &result("second\\n\\nnote")])
+        );
+        told.answers = vec![None, Some("msg_a".into())];
+        let (out, _) = rendered(&body, &told).unwrap();
+        assert_eq!(
+            out,
+            tool_step(Some(r#""first\n\nnote""#), &[call, &result("second")])
+        );
+    }
+
+    /// A request ending with tool results names the call its sends ride: the answer's
+    /// last call answered there, its result's message by entry id and the result's
+    /// position. A request ending with a prompt or with the model's own message names none.
+    #[test]
+    fn a_fresh_result_is_the_last_answered_call_of_the_request() {
+        let results = json!({"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_1","content":"one"},
+            {"type":"tool_result","tool_use_id":"toolu_2","content":"two"}]});
+        let sent = json!({"messages": [
+            {"role":"user","content":"go"},
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"toolu_1","name":"a","input":{}},
+                {"type":"text","text":"and"},
+                {"type":"tool_use","id":"toolu_2","name":"b","input":{}}]},
+            results.clone(),
+        ]});
+        assert_eq!(
+            fresh_result(&sent),
+            Some(FreshResult {
+                answer: 1,
+                tool_use: "toolu_2".into(),
+                part: 2,
+                result: id(&results),
+                result_part: 1,
+            })
+        );
+        let mut prompt = sent.clone();
+        prompt["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"assistant","content":"ok"}));
+        assert_eq!(fresh_result(&prompt), None);
+        prompt["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"next"}));
+        assert_eq!(fresh_result(&prompt), None);
     }
 }

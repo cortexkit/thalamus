@@ -961,6 +961,143 @@ impl ClaudeCodeHost {
         }
     }
 
+    /// Land the sends waiting for the tool result `request` sends for the first time, when
+    /// it sends one, and answer every send the session's history carries on a tool result,
+    /// as the request renders them ([`super::gateway::ResultSend`]). A landing is recorded
+    /// before this answers, so the request that first carries a send, and every later one,
+    /// renders it from the same record, also after a module restart.
+    ///
+    /// Whether a send may go out as a turn note (a system message after its result)
+    /// follows the request's model, as OpenCode 2 decides where a plan note may stand
+    /// (`runner::plan_notes::note_form`), and is kept on the session for the runner's
+    /// delivery choice. On a model that takes no such message, a send waiting for this
+    /// request takes its list's next mode, and a note that already went out as a system
+    /// message, before the session moved to such a model, is appended to its result.
+    async fn request_sends(
+        &self,
+        runner: &Arc<Runner>,
+        session: &Arc<Session>,
+        request: &super::gateway::MainRequest<'_>,
+    ) -> Result<Vec<super::gateway::ResultSend>, String> {
+        use crate::runner::plan_notes::{note_form, Protocol};
+        let reference = &session.reference;
+        let takes_notes = note_form(Protocol::AnthropicMessages, request.model).is_some();
+        runner
+            .record_turn_note_support(reference, request.model, takes_notes)
+            .await
+            .map_err(|error| format!("the session's model couldn't be recorded: {error}"))?;
+        let carrier = match super::gateway::fresh_result(request.sent) {
+            Some(fresh) => Self::carrier(session, request.sent, fresh).await,
+            None => None,
+        };
+        runner
+            .land_request_rides_on(reference, Some(request.model), carrier.as_ref())
+            .await
+            .map_err(|error| {
+                format!("the sends this request carries couldn't be recorded: {error}")
+            })?;
+        let landed = runner
+            .request_rides(reference)
+            .map_err(|error| format!("the sends this request carries couldn't be read: {error}"))?;
+        Ok(landed
+            .into_iter()
+            .filter_map(|ride| {
+                let tool_use = ride.call_key.strip_prefix(&format!("{}/", ride.mid))?;
+                Some(super::gateway::ResultSend {
+                    tool_use: tool_use.to_owned(),
+                    mid: ride.mid,
+                    text: ride.text,
+                    note: ride.note && takes_notes,
+                })
+            })
+            .collect())
+    }
+
+    /// [`Self::request_sends`] for the session the runner names `session_ref`, as a
+    /// main-thread request to `model` whose body Claude Code sent as `sent` runs it.
+    #[cfg(test)]
+    pub(crate) async fn request_sends_for(
+        &self,
+        session_ref: &str,
+        model: &str,
+        sent: &Value,
+    ) -> Result<Vec<super::gateway::ResultSend>, String> {
+        let session = self
+            .by_reference(session_ref)
+            .ok_or("the session isn't hosted")?;
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let body = serde_json::to_vec(sent).map_err(|error| error.to_string())?;
+        let request = super::gateway::MainRequest {
+            model,
+            body: &body,
+            sent,
+        };
+        self.request_sends(&runner, &session, &request).await
+    }
+
+    /// What carries the sends a request's fresh result can carry
+    /// ([`crate::runner::request_rides::RequestCarrier`]): the call `fresh` names, keyed by
+    /// the one answer known to hold its `tool_use` id, as the module's MCP gate keys the
+    /// call. `None`, so nothing lands on it, when no answer is known to hold it, or more
+    /// than one and the request's copy of the answer doesn't tell which.
+    async fn carrier(
+        session: &Session,
+        sent: &Value,
+        fresh: super::gateway::FreshResult,
+    ) -> Option<crate::runner::request_rides::RequestCarrier> {
+        let holders = SessionKeys::holders(session, &fresh.tool_use).await;
+        let mid = if holders.len() == 1 {
+            holders.into_iter().next()?
+        } else {
+            let journal = session.journal.lock().await;
+            let told: Vec<String> = journal
+                .answer_ids_of(&sent["messages"][fresh.answer])
+                .into_iter()
+                .filter(|id| holders.contains(id))
+                .collect();
+            match told.as_slice() {
+                [one] => one.clone(),
+                _ => {
+                    tracing::warn!(target: "claude_code", session = %session.reference,
+                        tool_use = %fresh.tool_use, answers = holders.len(),
+                        "no single answer is known to make a request's fresh tool call; no send rides its result");
+                    return None;
+                }
+            }
+        };
+        Some(crate::runner::request_rides::RequestCarrier {
+            call_key: format!("{mid}/{}", fresh.tool_use),
+            mid,
+            part: fresh.part,
+            result: (fresh.result, fresh.result_part),
+        })
+    }
+
+    /// The provider message id of each answer of `sent` that rendering `sends` needs told
+    /// ([`super::gateway::answers_to_tell`]), by position, as the session file records the
+    /// answers: one whose body isn't recorded as sent stays untold.
+    async fn answers(
+        session: &Session,
+        sent: &Value,
+        sends: &[super::gateway::ResultSend],
+    ) -> Vec<Option<String>> {
+        let positions = super::gateway::answers_to_tell(sent, sends);
+        let Some(last) = positions.last() else {
+            return Vec::new();
+        };
+        let mut answers = vec![None; last + 1];
+        let mut journal = session.journal.lock().await;
+        if journal.refresh().is_err() {
+            return answers;
+        }
+        for at in positions {
+            if let [one] = journal.answer_ids_of(&sent["messages"][at]).as_slice() {
+                answers[at] = Some(one.clone());
+            }
+        }
+        answers
+    }
+
     /// Stop `session`'s process: close its input, which ends a headless Claude Code, then
     /// signal its group politely and at last by force. A write blocked on a process that
     /// stopped reading holds the input, and gives it back only once the process is gone,
@@ -1971,7 +2108,8 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
 
     /// Each main-thread request is rendered from the plan last applied
     /// ([`super::gateway::Rendering`]): the plan's system text in place of the text this
-    /// launch was given, and the plan notes the runner lists. A run's first request is
+    /// launch was given, the plan notes the runner lists, and the sends the session's
+    /// history carries on tool results ([`Self::request_sends`]). A run's first request is
     /// where a waiting plan change meets its reconcile point or is told as a plan note
     /// ([`Self::run_start_plan`]).
     async fn render_plan(
@@ -2011,6 +2149,11 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 return unavailable(&refusal.message);
             }
         }
+        let sends = match self.request_sends(&runner, &session, request).await {
+            Ok(sends) => sends,
+            Err(why) => return unavailable(&why),
+        };
+        let answers = Self::answers(&session, request.sent, &sends).await;
         let surface = match runner.surface_in_effect(session_ref).await {
             Ok(surface) => surface,
             Err(refusal) => return unavailable(&refusal.message),
@@ -2062,6 +2205,8 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                     texts: note.texts,
                 })
                 .collect(),
+            sends,
+            answers,
         })
     }
 

@@ -8,10 +8,10 @@
 //! 2. serves only the session's main-thread model requests, refusing Claude Code's side
 //!    requests with an error it doesn't retry (`request.rs`);
 //! 3. shows the model the plan's tool names instead of Claude Code's MCP names, changing
-//!    only those bytes (`request.rs`), renders the plan's system text and plan notes into
-//!    it from the plan last applied (`render.rs`), and checks the result meets the
-//!    provider's rules (`outbound.rs`). A request that can't be rendered is held, never
-//!    forwarded, and the module stops its turn;
+//!    only those bytes (`request.rs`), renders the plan's system text, plan notes and the
+//!    sends delivered with tool results into it from the runner's records (`render.rs`),
+//!    and checks the result meets the provider's rules (`outbound.rs`). A request that
+//!    can't be rendered is held, never forwarded, and the module stops its turn;
 //! 4. sends it with a Claude subscription routing chose, read from the vault, never with
 //!    Claude Code's key or the launch secret (`credential.rs`, `forward.rs`);
 //! 5. streams the response back with tool calls renamed to Claude Code's names, reading
@@ -31,7 +31,10 @@ pub(crate) mod tests;
 
 pub use credential::Vault;
 pub use forward::Upstream;
-pub use render::{first_entry, turn_prompt, Note, Rendering, PLAN_TEXT_MISSING};
+pub use render::{
+    answers_to_tell, first_entry, fresh_result, turn_prompt, FreshResult, Note, Rendering,
+    ResultSend, PLAN_TEXT_MISSING,
+};
 pub use stream::{LiveFrame, ResponseOutcome, Usage};
 
 use crate::routing::{Admission, RateLimited};
@@ -404,6 +407,11 @@ async fn serve(
                         .sessions
                         .notes_missing(&hosted.session_ref, &rendered.missing)
                         .await;
+                }
+                if !rendered.unplaced.is_empty() {
+                    tracing::warn!(target: "claude_code", session = %hosted.session_ref,
+                        calls = ?rendered.unplaced,
+                        "sends that rode tool results were left out of a request: it doesn't carry those calls' results, or can't tell which answer holds them");
                 }
                 rendered.body
             }

@@ -903,6 +903,16 @@ impl Journal {
             .unwrap_or_default()
     }
 
+    /// The provider message ids of the answers whose rows, as the file holds them, make
+    /// up a message equal to `message` (by Claude Code's content hash, so cache markers
+    /// aside): which answer an assistant message a request carries is, while the request
+    /// sends it as it was written.
+    pub fn answer_ids_of(&self, message: &Value) -> Vec<String> {
+        unhex(&message_hash(message))
+            .and_then(|hash| self.assistant_ids.get(&hash).cloned())
+            .unwrap_or_default()
+    }
+
     /// How the file's `tool_result` for call `tool_use` of answer `mid` says the call
     /// ended, or `None` while the file holds no result for it.
     pub fn stored_result(
