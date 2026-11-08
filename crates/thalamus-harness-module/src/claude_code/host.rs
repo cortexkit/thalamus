@@ -1345,6 +1345,21 @@ pub(crate) static INDEX_READS: Mutex<std::collections::BTreeMap<uuid::Uuid, u64>
 pub(crate) static HASH_IDS: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 
+/// For tests: a delivery held between its hand-over (the ledger's `HandedToHost`
+/// transition) and its stdin write. The delivery adds a permit to `reached` once it is
+/// there, and waits for one on `go`.
+#[cfg(test)]
+pub(crate) struct DeliverPause {
+    pub(crate) reached: tokio::sync::Semaphore,
+    pub(crate) go: tokio::sync::Semaphore,
+}
+
+/// For tests: the next delivery to each session, by session reference, that pauses as
+/// [`DeliverPause`] says.
+#[cfg(test)]
+pub(crate) static DELIVER_PAUSES: Mutex<std::collections::BTreeMap<String, Arc<DeliverPause>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
 /// Read `session`'s file whenever something may have changed it, and at a steady pace,
 /// until the session is detached.
 async fn follow(host: Weak<ClaudeCodeHost>, session: Arc<Session>) {
@@ -1813,6 +1828,17 @@ impl Host for ClaudeCodeHost {
         };
         let uuid = delivery_uuid(&id);
         session.mark(|state| state.register(uuid.clone(), generation));
+        #[cfg(test)]
+        {
+            let pause = DELIVER_PAUSES
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&session.reference);
+            if let Some(pause) = pause {
+                pause.reached.add_permits(1);
+                let _ = pause.go.acquire().await;
+            }
+        }
         if let Err(error) = self
             .write(&session, &stream::prompt_line(&uuid, &request.text))
             .await

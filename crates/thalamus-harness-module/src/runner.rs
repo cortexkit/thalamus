@@ -555,7 +555,9 @@ const OPENCODE2_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer
 /// own headless `claude` process. Plan tools run through the module's MCP server and the
 /// plan's system text replaces Claude Code's own. A prompt goes in as a stdin line
 /// (`idle_start`), a steer as a stdin line Claude Code folds into the running turn, and a
-/// run is stopped with Claude Code's interrupt. The host reports each turn's end from
+/// run is stopped with Claude Code's interrupt; a person's text that Claude Code would take
+/// for one of its own commands goes in marked and reaches the model and every reader as
+/// sent (`claude_code::stream::prompt_text`). The host reports each turn's end from
 /// Claude Code's `result` event, and reads serve the messages of Claude Code's own model
 /// requests from its session file. Compaction, notices, rides and the plan-change groups
 /// aren't served yet, so they aren't declared.
@@ -599,6 +601,26 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // A run's calls are rebuilt at each read from its stored replies, joined to the
     // gate's records and to the results Claude Code stored (`runner::tool_calls`).
     groups::RUN_TOOL_CALLS,
+    // The send-side groups the shared runner serves for every host, each proven on Claude
+    // Code. A send still queued in the runner can be retracted until the host's `deliver`
+    // hands it over (its ledger transition, just before the stdin write); from then on it
+    // has started. A plan sender may name its predecessor, whose keyed sends it retries and
+    // reads. A send's `client_message_id` and display marks are kept with its record and
+    // served on the message it landed as. A send may ask for wake directives, parsed from
+    // its completed run's stored final reply. A run copies the plan's rich UI stamp, served
+    // on its replies' display rows, on `session.head` and on opted-in reads. A sender granted
+    // `interrupt` stops the running turn with Claude Code's interrupt and starts its own
+    // message. A run sealed by a module shutdown records why. User commands go to the
+    // provider that declares them and never to Claude Code, whose own commands never run.
+    groups::RETRACT,
+    groups::SENDER_SUCCESSION,
+    groups::CLIENT_MESSAGE_ID,
+    groups::MESSAGE_MARKS,
+    groups::TURN_DIRECTIVES,
+    groups::RICH_UI_STAMP,
+    groups::INTERRUPT,
+    groups::INTERRUPT_REASON,
+    groups::USER_COMMANDS,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -614,6 +636,9 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::RUN_CANCEL,
     ops::SESSION_ADOPT,
     ops::RUN_TOOL_CALLS,
+    ops::SESSION_RETRACT,
+    ops::SESSION_USER_COMMAND,
+    ops::SESSION_USER_COMMAND_STATUS,
 ];
 /// The delivery modes Claude Code sessions take: a prompt that starts a turn, and a steer
 /// into the running one. Claude Code has no way to carry a send with a tool result.

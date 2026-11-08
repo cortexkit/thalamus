@@ -695,8 +695,9 @@ impl Runner {
             self.probe_history_read(reference);
             // The read serializer, so bytes, run envelopes and digests cannot drift
             // between `session.read` and `session.history`. History entries carry no
-            // run stamp or display facts, but do carry the sender and display marks of
-            // the send that wrote them; a display row takes its run's stamp separately.
+            // run stamp or display facts, but do carry the display marks of the send that
+            // wrote them, and its sender where the runner declares `message_senders`; a
+            // display row takes its run's stamp separately.
             let page = match self
                 .page(
                     reference,
@@ -707,6 +708,7 @@ impl Runner {
                     request.media.unwrap_or_default(),
                     super::read::ReadOptions {
                         senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
+                        marks: super::declares_group(&session.harness, groups::MESSAGE_MARKS),
                         display_rows: request.form() == HistoryForm::Display,
                         ..super::read::ReadOptions::default()
                     },

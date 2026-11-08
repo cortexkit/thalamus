@@ -421,13 +421,16 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
 /// writing run's rich UI stamp (`include_rich_ui`) and the entry's display facts
 /// (`include_display_facts`). `senders` serves the sender and display marks of the send
 /// that wrote an entry without the other display facts, as raw `session.history` entries
-/// carry them. `display_rows` says the entries feed `session.history` display rows,
-/// which describe media by refs projected from the stored message.
+/// carry them. `marks` serves those display marks alone, for a runner that declares
+/// `message_marks` but not `message_senders` (Claude Code's). `display_rows` says the
+/// entries feed `session.history` display rows, which describe media by refs projected
+/// from the stored message.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ReadOptions {
     pub rich_ui: bool,
     pub display_facts: bool,
     pub senders: bool,
+    pub marks: bool,
     pub display_rows: bool,
 }
 
@@ -963,6 +966,7 @@ impl Runner {
                 rich_ui: request.include_rich_ui,
                 display_facts: request.include_display_facts,
                 senders: false,
+                marks: false,
                 display_rows: false,
             },
         )
@@ -1561,15 +1565,17 @@ impl Runner {
         options: ReadOptions,
     ) -> Result<Beside, Refusal> {
         let mut beside = Beside::default();
-        if (options.display_facts || options.senders) && role == "user" {
+        if (options.display_facts || options.senders || options.marks) && role == "user" {
             let facts = self
                 .store
                 .snapshot(session_ref, |tx| tx.message_send_facts(mid))?;
             if options.display_facts {
                 beside.client_message_id = facts.client_message_id;
             }
-            beside.sender = facts.sender;
-            beside.send_id = facts.send_id;
+            if options.display_facts || options.senders {
+                beside.sender = facts.sender;
+                beside.send_id = facts.send_id;
+            }
             beside.speaks_for = facts.marks.speaks_for;
             beside.notice = facts.marks.notice;
         }

@@ -380,9 +380,11 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
 /// plan-named senders with their grants on `session.head`, ordered delivery lists of the
 /// two modes Claude Code takes, and plan-named readers. It also declares the read groups
 /// served from Claude Code's session file and the MCP gate's call records (finish,
-/// display facts, run and session usage, call keys and pins, and `run.tool_calls`).
-/// `message_senders` isn't declared: it requires `live_events`, which Claude Code
-/// sessions don't serve.
+/// display facts, run and session usage, call keys and pins, and `run.tool_calls`), and
+/// the send-side groups the shared runner serves (retract, sender succession, client
+/// message ids, message marks, wake directives, the rich UI stamp, interrupt and its
+/// reason, user commands) with their ops. `message_senders` isn't declared: it requires
+/// `live_events`, which Claude Code sessions don't serve.
 #[test]
 fn the_claude_code_describe_declares_what_a_head_needs() {
     use cortexkit_role_llm_runner::capabilities as groups;
@@ -404,6 +406,15 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::SESSION_USAGE,
         groups::CALL_IDENTITY,
         groups::RUN_TOOL_CALLS,
+        groups::RETRACT,
+        groups::SENDER_SUCCESSION,
+        groups::CLIENT_MESSAGE_ID,
+        groups::MESSAGE_MARKS,
+        groups::TURN_DIRECTIVES,
+        groups::RICH_UI_STAMP,
+        groups::INTERRUPT,
+        groups::INTERRUPT_REASON,
+        groups::USER_COMMANDS,
     ] {
         assert!(decoded.declares(group), "{group}");
     }
@@ -414,8 +425,15 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         Some(vec!["steer".into(), "idle_start".into()])
     );
     assert_eq!(value["extensions"], json!([HOST_START_EXTENSION]));
-    assert!(OPS_CLAUDE_CODE.contains(&ops::SESSION_ADOPT));
-    assert!(OPS_CLAUDE_CODE.contains(&ops::RUN_TOOL_CALLS));
+    for op in [
+        ops::SESSION_ADOPT,
+        ops::RUN_TOOL_CALLS,
+        ops::SESSION_RETRACT,
+        ops::SESSION_USER_COMMAND,
+        ops::SESSION_USER_COMMAND_STATUS,
+    ] {
+        assert!(OPS_CLAUDE_CODE.contains(&op), "{op}");
+    }
 }
 
 /// After an interrupt Claude Code merges the stopped prompt with the record of the
