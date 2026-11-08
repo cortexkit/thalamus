@@ -13,6 +13,7 @@ mod limits;
 mod live;
 mod media;
 mod notices;
+mod retention;
 mod stop_all;
 mod tool_calls;
 mod tools;
@@ -58,6 +59,12 @@ fn config() -> crate::claude_code::Config {
     }
 }
 
+/// The module root under scratch folder `dir`, as production keeps it under the data home:
+/// `<data home>/thalamus-harness`.
+fn module_root(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("thalamus-harness")
+}
+
 impl Rig {
     /// A Claude Code session registered with a host whose session file holds `text`. No
     /// Claude Code runs: the host only reads the file.
@@ -93,17 +100,13 @@ impl Rig {
             binding.identity.session = name.into();
         }
         let reference = binding.session_ref().unwrap();
-        let host =
-            crate::claude_code::host::ClaudeCodeHost::new(f.ledger.clone(), config(), dir.path());
+        let root = module_root(dir.path());
+        let host = crate::claude_code::host::ClaudeCodeHost::new(f.ledger.clone(), config(), &root);
         let open_id = uuid::Uuid::new_v4();
         // A session the host ran before: its folder exists, so launching it (as after a
         // module restart) asks nothing of the Claude Code executable.
-        std::fs::create_dir_all(
-            dir.path()
-                .join("claude-code/sessions")
-                .join(open_id.to_string()),
-        )
-        .unwrap();
+        std::fs::create_dir_all(root.join("claude-code/sessions").join(open_id.to_string()))
+            .unwrap();
         let launch = host::Launch {
             session_ref: reference.clone(),
             project_root: project.to_string_lossy().into_owned(),
@@ -148,20 +151,7 @@ impl Rig {
                 Ok(())
             })
             .unwrap();
-        let tick = f.clock.clone();
-        let runner = Runner::with_hosts_and_clock(
-            f.store.clone(),
-            crate::high_water::test_handle(&f.store),
-            f.ledger.clone(),
-            BTreeMap::from([(
-                crate::claude_code::HARNESS.into(),
-                host.clone() as Arc<dyn host::Host>,
-            )]),
-            None,
-            Arc::new(move || tick.load(std::sync::atomic::Ordering::SeqCst)),
-        )
-        .unwrap();
-        host.attach_runner(&runner);
+        let runner = Self::runner_over(&f, &host);
         Self {
             _dir: dir,
             _f: f,
@@ -178,6 +168,35 @@ impl Rig {
         self.binding.session_ref().unwrap()
     }
 
+    /// The module root the rig's Claude Code host keeps its folder in, `<scratch>/thalamus-harness`,
+    /// so the data home Astrocyte's acknowledgement file is looked for in is the rig's own.
+    fn root(&self) -> std::path::PathBuf {
+        module_root(self._dir.path())
+    }
+
+    /// A runner over the rig's store with `host` as its Claude Code host, attached to it,
+    /// as a module start brings them up.
+    fn runner_over(
+        f: &stand_in::Fixture,
+        host: &Arc<crate::claude_code::host::ClaudeCodeHost>,
+    ) -> Arc<Runner> {
+        let tick = f.clock.clone();
+        let runner = Runner::with_hosts_and_clock(
+            f.store.clone(),
+            crate::high_water::test_handle(&f.store),
+            f.ledger.clone(),
+            BTreeMap::from([(
+                crate::claude_code::HARNESS.into(),
+                host.clone() as Arc<dyn host::Host>,
+            )]),
+            None,
+            Arc::new(move || tick.load(std::sync::atomic::Ordering::SeqCst)),
+        )
+        .unwrap();
+        host.attach_runner(&runner);
+        runner
+    }
+
     /// The module restarted: a new host and runner over the same store take the session
     /// up again, knowing nothing of what the ones before read.
     async fn restart(&mut self) {
@@ -185,7 +204,7 @@ impl Rig {
         let host = crate::claude_code::host::ClaudeCodeHost::new(
             self._f.ledger.clone(),
             config(),
-            self._dir.path(),
+            &self.root(),
         );
         let launch = self
             .runner
@@ -196,23 +215,25 @@ impl Rig {
         let launched = host::Host::launch(host.as_ref(), &self.key, &launch, None)
             .await
             .unwrap();
-        let tick = self._f.clock.clone();
-        let runner = Runner::with_hosts_and_clock(
-            self._f.store.clone(),
-            crate::high_water::test_handle(&self._f.store),
-            self._f.ledger.clone(),
-            BTreeMap::from([(
-                crate::claude_code::HARNESS.into(),
-                host.clone() as Arc<dyn host::Host>,
-            )]),
-            None,
-            Arc::new(move || tick.load(std::sync::atomic::Ordering::SeqCst)),
-        )
-        .unwrap();
-        host.attach_runner(&runner);
+        let runner = Self::runner_over(&self._f, &host);
         self.host = host;
         self.runner = runner;
         self.handle = launched.session.id;
+    }
+
+    /// The module stopped, and started again with nothing taking the session up: a new
+    /// host and runner over the same store and folders, as after a restart that finds the
+    /// session expired.
+    async fn restart_without_the_session(&mut self) {
+        self.host.shutdown().await;
+        let host = crate::claude_code::host::ClaudeCodeHost::new(
+            self._f.ledger.clone(),
+            config(),
+            &self.root(),
+        );
+        let runner = Self::runner_over(&self._f, &host);
+        self.host = host;
+        self.runner = runner;
     }
 
     /// Let the host take in what its session file holds now.
@@ -394,8 +415,9 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
 /// declares the owner's plan changes (`session_change`) with plan notes, and their ops,
 /// and the run limits the module holds itself (`max_steps`, `max_output_tokens`,
 /// `no_tools`) with `system_text_default`, stopping everything a session runs
-/// (`stop_all`) with its op, and photos and files: uploads on sends, sends of files
-/// alone and media references on reads, with the upload ops and `session.media_read`.
+/// (`stop_all`) with its op, photos and files: uploads on sends, sends of files alone and
+/// media references on reads, with the upload ops and `session.media_read`, and a
+/// session's retention with the runner's limits.
 #[test]
 fn the_claude_code_describe_declares_what_a_head_needs() {
     use cortexkit_role_llm_runner::capabilities as groups;
@@ -441,9 +463,14 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::ATTACHMENTS,
         groups::MEDIA_ONLY_SEND,
         groups::MEDIA_REFS,
+        groups::RETENTION,
     ] {
         assert!(decoded.declares(group), "{group}");
     }
+    assert_eq!(
+        value["retention"],
+        json!({"max_seconds": RETENTION_MAX_SECONDS, "delete_within_ms": RETENTION_DELETE_WITHIN_MS})
+    );
     assert_eq!(
         decoded.delivery_order_modes,
         Some(vec![

@@ -690,6 +690,14 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::ATTACHMENTS,
     groups::MEDIA_ONLY_SEND,
     groups::MEDIA_REFS,
+    // A send may set how long the session is kept after its last activity. Once that
+    // has passed, the runner erases what it holds of the session at once, so every read
+    // answers `expired`, and stops its Claude Code process. The session's folder, Claude
+    // Code's session file in it, is the copy Astrocyte bills from: it is marked done in
+    // `roots.json` and deleted only once Astrocyte's acknowledgement lists it and an
+    // hour has passed since it was marked done (`claude_code::billing`), checked again on
+    // every retention sweep, after a module restart as well.
+    groups::RETENTION,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -832,6 +840,7 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
             .map(|m| (*m).to_owned())
             .collect(),
     )
+    .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
 }
 
 /// The description send admission checks a delivery list against for a session on

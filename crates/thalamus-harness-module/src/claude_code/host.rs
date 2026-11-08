@@ -751,6 +751,13 @@ impl ClaudeCodeHost {
         }
     }
 
+    /// Put `now` in the clock's place for this host's billing (`None` gives the clock back),
+    /// so a test reaches the hour a done session's folder waits without waiting it out.
+    #[cfg(test)]
+    pub(crate) fn set_clock(&self, now: Option<u64>) {
+        *self.clock.lock().unwrap_or_else(|p| p.into_inner()) = now;
+    }
+
     /// Declare `session` to Astrocyte, owned by `owner`, then `start` its process. The
     /// entry is written and synced before Claude Code can write a call into the session's
     /// folder, so Astrocyte always knows whose calls it reads. A declaration that fails
