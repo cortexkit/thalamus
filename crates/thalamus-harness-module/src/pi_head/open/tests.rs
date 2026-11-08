@@ -3056,12 +3056,14 @@ async fn a_plan_named_sender_delivers_ordered_and_template_sends() {
 
     // Pi takes turn-scoped system text as a turn note, which the Anthropic auth plugin
     // places only once it reports that the session's model takes notes. Pi's stand-in
-    // model reported nothing, so a list naming only `turn_system` is accepted and waits,
-    // queued, never refused for the route.
+    // model reported nothing, so a list naming only `turn_system_cleared` is accepted and
+    // waits, queued, never refused for the route.
     let waiting =
-        send(json!({"send_id": "system-only", "prompt": "x", "delivery": ["turn_system"]}))
+        send(json!({"send_id": "system-only", "prompt": "x", "delivery": ["turn_system_cleared"]}))
             .await
-            .unwrap_or_else(|refusal| panic!("a turn_system send was refused: {refusal:?}"));
+            .unwrap_or_else(|refusal| {
+                panic!("a turn_system_cleared send was refused: {refusal:?}")
+            });
     assert_eq!(waiting["state"], "pending", "{waiting}");
 
     // A template send that may start a run starts one.
@@ -4519,12 +4521,12 @@ async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
 /// (`tests/fixtures/turn-notes-auth-pi.mjs`), which reports whether the request's model
 /// takes turn notes and places each note the routing accessor's `turn_notes()` lists as a
 /// system message right after its call's result. While the stand-in reports the model
-/// unsupported, a template reminder listing `turn_system` first rides its tool result.
-/// Once it reports the model supported, the next one lands as a note on the call whose
-/// result the next request sends first, anchored by Pi's `toolCallId`, and every later
-/// request lists it with the same anchor and text and carries it at the same place, never
-/// appended to the result. A plain-prompt reminder with the same list still rides, and
-/// the note shows to readers as a notice on its call's result.
+/// unsupported, a template reminder listing `turn_system_cleared` first rides its tool
+/// result. Once it reports the model supported, the next one lands as a note on the call
+/// whose result the next request sends first, anchored by Pi's `toolCallId`, and every
+/// later request lists it with the same anchor and text and carries it at the same place,
+/// never appended to the result. A plain-prompt reminder with the same list still rides,
+/// and the note shows to readers as a notice on its call's result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() {
@@ -4556,7 +4558,7 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
     .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
     let digest = cortexkit_role_llm_runner::delivery_order::template_digest(&note_template());
     let note = |n: u64| {
-        json!({"send_id": format!("note-{n}"), "delivery": ["turn_system", "tool_result"],
+        json!({"send_id": format!("note-{n}"), "delivery": ["turn_system_cleared", "tool_result"],
             "template": {"id": "note", "digest": digest, "slots": {"n": n}}})
     };
     let send = |params: Value| {
@@ -4607,7 +4609,7 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
     assert_eq!(send(note(2)).await["state"], "pending");
     // Free text never takes system authority: the same list falls through to a ride.
     let plain = json!({"send_id": "plain-1", "prompt": "PLAIN_REMINDER",
-        "delivery": ["turn_system", "tool_result"]});
+        "delivery": ["turn_system_cleared", "tool_result"]});
     assert_eq!(send(plain).await["state"], "pending");
     core_turn(&runner, &core, &mut pi, "tool-2", "TOOL_TURN two").await;
     core_turn(&runner, &core, &mut pi, "after", "AFTER_TURN").await;
@@ -4692,10 +4694,12 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
         .filter(|notice| notice["send_id"] == "note-2")
         .collect();
     assert_eq!(notices.len(), 1, "{facts}");
-    assert_eq!(notices[0]["delivered_as"], "turn_system", "{facts}");
+    assert_eq!(notices[0]["delivered_as"], "turn_system_cleared", "{facts}");
     assert_eq!(notices[0]["text"], "NOTE 2", "{facts}");
     assert!(
-        !facts.to_string().contains("\"mode\":\"turn_system\""),
+        !facts
+            .to_string()
+            .contains("\"mode\":\"turn_system_cleared\""),
         "the note became a message of its own: {facts}"
     );
 }

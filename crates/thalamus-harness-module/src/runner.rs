@@ -331,8 +331,8 @@ pub const GROUPS_PI: &[&str] = &[
     // `tool_result`, the turn-note mode, `steer` and `idle_start`
     // (`note_taking_delivery_modes`): a `tool_result` send lands when the extension asks
     // before the request that first sends a tool result, which then carries it after that
-    // result (`Runner::land_request_rides`). A turn-note send (`turn_system`, or
-    // `turn_system_cleared` once `TURN_SYSTEM_CLEARED` is on) lands at the same request as
+    // result (`Runner::land_request_rides`). A turn-note send (`turn_system_cleared`, or
+    // `turn_system` while `TURN_SYSTEM_CLEARED` is off) lands at the same request as
     // a turn note, which the session's Anthropic auth plugin places after that result,
     // once it has reported that the request's model takes notes (`runner::turn_notes`).
     groups::DELIVERY_ORDER,
@@ -400,35 +400,21 @@ pub const GROUPS_PI: &[&str] = &[
 /// llm-runner contract's name since 0.8.29 for a template reminder sent as a system
 /// message the provider clears at the next user message (`runner::turn_notes`).
 ///
-/// Off for now. On, these sessions' `delivery_order_modes` list `turn_system_cleared`
-/// where they list `turn_system` today, so a note lands, and is served, under the new
-/// name, and a send listing `turn_system` falls through to its next mode as on a model
-/// that takes no notes. Off, they list and land `turn_system` exactly as before.
-/// Occipital (llm-runner 0.8.22) and core (0.8.28) refuse a runner's whole
-/// `role.describe` when `delivery_order_modes` names a mode they don't know, and then
-/// treat the runner as declaring nothing: every head would lose each feature they gate
-/// on that description (photo uploads, notices, hand-back of waiting calls, sends riding
-/// tool results). Turn it on once both run llm-runner 0.8.29 or later. The build that
-/// turns it on stores the new name in send records, so the build it may roll back to
-/// must be one with these 0.8.29 decoders (this one or later), never one before it.
-pub(crate) const TURN_SYSTEM_CLEARED: bool = false;
-
-/// The environment variable a test build (the `test-support` feature) reads to turn
-/// [`TURN_SYSTEM_CLEARED`] on: the llm-runner conformance probe sets it to `1` to run the
-/// kit's cleared-ride cases against a module running as its own process. A shipped build
-/// has no such feature and never reads it.
-#[cfg(feature = "test-support")]
-pub const TEST_TURN_SYSTEM_CLEARED_ENV: &str = "THALAMUS_TEST_TURN_SYSTEM_CLEARED";
-
-/// [`TURN_SYSTEM_CLEARED`] as a runner starts with it: on in a test build whose
-/// environment sets [`TEST_TURN_SYSTEM_CLEARED_ENV`] to `1`, otherwise the constant.
-fn turn_system_cleared_at_start() -> bool {
-    #[cfg(feature = "test-support")]
-    if std::env::var_os(TEST_TURN_SYSTEM_CLEARED_ENV).is_some_and(|value| value == "1") {
-        return true;
-    }
-    TURN_SYSTEM_CLEARED
-}
+/// On: these sessions' `delivery_order_modes` and the owner's head grant list
+/// `turn_system_cleared` and not `turn_system`, so a note lands, and is served, as
+/// `turn_system_cleared`. A send listing `turn_system` goes out by the next mode it lists,
+/// as on a model that takes no notes, and one listing only `turn_system` is refused
+/// (`delivery_unsupported`). A note that landed as `turn_system` on a build with it off
+/// keeps that name and its listing. Off, these sessions list and land `turn_system`.
+///
+/// It is on because every reader of this description (core, Occipital, Magic Context)
+/// decodes it with llm-runner 0.8.30 or later, which skips a delivery mode it doesn't know
+/// and keeps the rest, so naming `turn_system_cleared` takes no feature away from them.
+///
+/// Rollback: with it on, send records store the name `turn_system_cleared`, which a build
+/// before llm-runner 0.8.29 can't decode. A build that ships with it on may roll back only
+/// to a build that decodes the name (llm-runner 0.8.29 or later).
+pub(crate) const TURN_SYSTEM_CLEARED: bool = true;
 
 /// The delivery list mode OpenCode 2 and Pi turn notes land as: `turn_system_cleared`
 /// when `cleared` (the switch [`TURN_SYSTEM_CLEARED`]), `turn_system` otherwise.
@@ -505,8 +491,8 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // Plan-named senders and ordered delivery lists, narrowed to `tool_result`, the
     // turn-note mode, `steer` and `idle_start` (`note_taking_delivery_modes`): a
     // `tool_result` send rides the next tool result a model request sends
-    // (`land_request_rides`), and a turn-note send (`turn_system`, or `turn_system_cleared`
-    // once `TURN_SYSTEM_CLEARED` is on) goes out with it as a turn note
+    // (`land_request_rides`), and a turn-note send (`turn_system_cleared`, or `turn_system`
+    // while `TURN_SYSTEM_CLEARED` is off) goes out with it as a turn note
     // (`runner::turn_notes`).
     groups::DELIVERY_ORDER,
     groups::HEAD_SENDER,
@@ -1476,8 +1462,8 @@ pub struct Runner {
     late_landing_proofs: std::sync::atomic::AtomicU64,
     history_read_retries: std::sync::atomic::AtomicU64,
     history_changing_refusals: std::sync::atomic::AtomicU64,
-    /// [`TURN_SYSTEM_CLEARED`] as this runner applies it: the constant, unless a test build
-    /// turned it on ([`turn_system_cleared_at_start`]).
+    /// [`TURN_SYSTEM_CLEARED`] as this runner applies it: the constant, unless a unit test
+    /// set it otherwise (`Runner::set_turn_system_cleared`).
     turn_system_cleared: std::sync::atomic::AtomicBool,
     /// How many times compaction read a session's transcript from its host, for tests
     /// that check a path doesn't read it.
@@ -1738,7 +1724,7 @@ impl Runner {
             late_landing_proofs: std::sync::atomic::AtomicU64::new(0),
             history_read_retries: std::sync::atomic::AtomicU64::new(0),
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
-            turn_system_cleared: std::sync::atomic::AtomicBool::new(turn_system_cleared_at_start()),
+            turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
             #[cfg(test)]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
         }))

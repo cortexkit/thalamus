@@ -38,9 +38,9 @@ pub(crate) struct OrderedSend {
     /// because that run's model loop stopped before the steer's row reached the host.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub requeued: u32,
-    /// For a send that went out as a turn note (`landed_as: turn_system`): the auth
-    /// plugin's report that it left the note out of a request, which ends the note. Kept
-    /// beside the note's landing record, which never changes.
+    /// For a send that went out as a turn note (`landed_as: turn_system_cleared`, or
+    /// `turn_system`): the auth plugin's report that it left the note out of a request,
+    /// which ends the note. Kept beside the note's landing record, which never changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_note_skipped: Option<super::turn_notes::Skip>,
 }
@@ -77,10 +77,10 @@ pub(super) fn check_declared(
 /// The delivery list an admitted send keeps: its own list, without `turn_system_cleared`
 /// unless `describe` declares it. An undeclared mode is never chosen, so leaving it out
 /// changes no delivery, only the ride forms the list later gives. It is left out because
-/// a build before llm-runner 0.8.29, which a deploy of this one may roll back to, can't
-/// decode that name: one stored send naming it would leave the whole session unreadable
-/// there. Once `TURN_SYSTEM_CLEARED` is on, OpenCode 2 and Pi declare it and keep it; a
-/// build that turns it on may only roll back to one with 0.8.29's decoders, such as this.
+/// a build before llm-runner 0.8.29 can't decode that name: one stored send naming it
+/// would leave the whole session unreadable there. While `TURN_SYSTEM_CLEARED` is on,
+/// OpenCode 2 and Pi declare it and keep it, so a build shipping it on may only roll back
+/// to one with 0.8.29's decoders or later.
 fn stored_modes(
     modes: Vec<Mode>,
     describe: &cortexkit_role_llm_runner::describe::RoleDescribe,

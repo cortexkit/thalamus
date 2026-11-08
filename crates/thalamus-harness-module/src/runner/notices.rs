@@ -94,8 +94,8 @@ pub(super) fn fact(
         fact = fact.with_call_carrier(carrier);
     }
     // A turn note shows where a ride shows, on its call, but says how it went out: under
-    // the mode it landed as (`turn_system`, or `turn_system_cleared` once the runner names
-    // its notes so), recorded once at delivery and never changed.
+    // the mode it landed as (`turn_system_cleared`, or `turn_system` for a note landed while
+    // the runner named its notes so), recorded once at delivery and never changed.
     if let Some(mode) = super::turn_notes::note_mode(send) {
         fact.delivered_as = mode.as_str().into();
     }

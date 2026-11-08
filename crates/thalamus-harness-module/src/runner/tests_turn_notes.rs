@@ -1,8 +1,10 @@
-//! Turn notes (`turn_system` delivery, `runner::turn_notes`) on a Pi head: which sends go
-//! out as notes at a model request, how each lands once and is listed on every later
-//! request, how the auth plugin's reports end a note or teach the runner a model, and how
-//! a note shows to readers. The sends are written to the store as admission leaves them,
-//! so each test sets exactly the list, template and text it needs.
+//! Turn notes (`turn_system_cleared` delivery, or `turn_system` with `TURN_SYSTEM_CLEARED`
+//! off, `runner::turn_notes`) on a Pi head: which sends go out as notes at a model
+//! request, how each lands once and is listed on every later request, how the auth
+//! plugin's reports end a note or teach the runner a model, and how a note shows to
+//! readers. The sends are written to the store as admission leaves them, so each test
+//! sets exactly the list, template and text it needs. A runner starts with the switch as
+//! it ships (on); a test about the off setting turns it off on its own runner.
 use super::*;
 use cortexkit_role_llm_runner::delivery_order::Mode;
 use std::io::Write;
@@ -277,10 +279,10 @@ fn rides(answer: &Value) -> Vec<String> {
 }
 
 /// At a model request sending a tool result for the first time, a send whose list puts
-/// `turn_system` first goes out as a note only when its text came from a plan template,
-/// fits the auth plugin's limit, and the request's model was reported to take notes.
-/// Otherwise its list falls through to the next mode possible there, and a list with no
-/// other mode possible stays queued.
+/// `turn_system_cleared` first goes out as a note only when its text came from a plan
+/// template, fits the auth plugin's limit, and the request's model was reported to take
+/// notes. Otherwise its list falls through to the next mode possible there, and a list
+/// with no other mode possible stays queued.
 #[tokio::test]
 async fn a_send_goes_out_as_a_note_only_on_a_model_reported_to_take_notes() {
     let limit = "n".repeat(turn_notes::MAX_TEXT_BYTES);
@@ -300,25 +302,25 @@ async fn a_send_goes_out_as_a_note_only_on_a_model_reported_to_take_notes() {
             "supported",
             vec![(MODEL, true)],
             Some(MODEL),
-            vec!["turn_system", "tool_result"],
+            vec!["turn_system_cleared", "tool_result"],
             true,
             "note",
-            Some(Mode::TurnSystem),
+            Some(Mode::TurnSystemCleared),
         ),
         (
-            "only turn_system, supported",
+            "only turn_system_cleared, supported",
             vec![(MODEL, true)],
             Some(MODEL),
-            vec!["turn_system"],
+            vec!["turn_system_cleared"],
             true,
             "note",
-            Some(Mode::TurnSystem),
+            Some(Mode::TurnSystemCleared),
         ),
         (
             "unknown model",
             vec![],
             Some(MODEL),
-            vec!["turn_system", "tool_result"],
+            vec!["turn_system_cleared", "tool_result"],
             true,
             "note",
             Some(Mode::ToolResult),
@@ -327,7 +329,7 @@ async fn a_send_goes_out_as_a_note_only_on_a_model_reported_to_take_notes() {
             "unsupported model",
             vec![(MODEL, false)],
             Some(MODEL),
-            vec!["turn_system", "tool_result"],
+            vec!["turn_system_cleared", "tool_result"],
             true,
             "note",
             Some(Mode::ToolResult),
@@ -336,7 +338,7 @@ async fn a_send_goes_out_as_a_note_only_on_a_model_reported_to_take_notes() {
             "supported, then not",
             vec![(MODEL, true), (MODEL, false)],
             Some(MODEL),
-            vec!["turn_system", "tool_result"],
+            vec!["turn_system_cleared", "tool_result"],
             true,
             "note",
             Some(Mode::ToolResult),
@@ -345,7 +347,7 @@ async fn a_send_goes_out_as_a_note_only_on_a_model_reported_to_take_notes() {
             "another model supported",
             vec![("claude-sonnet-5-5", true)],
             Some(MODEL),
-            vec!["turn_system", "tool_result"],
+            vec!["turn_system_cleared", "tool_result"],
             true,
             "note",
             Some(Mode::ToolResult),
@@ -354,7 +356,7 @@ async fn a_send_goes_out_as_a_note_only_on_a_model_reported_to_take_notes() {
             "no model named",
             vec![(MODEL, true)],
             None,
-            vec!["turn_system", "tool_result"],
+            vec!["turn_system_cleared", "tool_result"],
             true,
             "note",
             Some(Mode::ToolResult),
@@ -363,7 +365,7 @@ async fn a_send_goes_out_as_a_note_only_on_a_model_reported_to_take_notes() {
             "plain prompt",
             vec![(MODEL, true)],
             Some(MODEL),
-            vec!["turn_system", "tool_result"],
+            vec!["turn_system_cleared", "tool_result"],
             false,
             "note",
             Some(Mode::ToolResult),
@@ -372,34 +374,34 @@ async fn a_send_goes_out_as_a_note_only_on_a_model_reported_to_take_notes() {
             "at the size limit",
             vec![(MODEL, true)],
             Some(MODEL),
-            vec!["turn_system", "tool_result"],
+            vec!["turn_system_cleared", "tool_result"],
             true,
             &limit,
-            Some(Mode::TurnSystem),
+            Some(Mode::TurnSystemCleared),
         ),
         (
             "over the size limit",
             vec![(MODEL, true)],
             Some(MODEL),
-            vec!["turn_system", "tool_result"],
+            vec!["turn_system_cleared", "tool_result"],
             true,
             &over,
             Some(Mode::ToolResult),
         ),
         (
-            "only turn_system, unknown model",
+            "only turn_system_cleared, unknown model",
             vec![],
             Some(MODEL),
-            vec!["turn_system"],
+            vec!["turn_system_cleared"],
             true,
             "note",
             None,
         ),
         (
-            "only turn_system, plain prompt",
+            "only turn_system_cleared, plain prompt",
             vec![(MODEL, true)],
             Some(MODEL),
-            vec!["turn_system"],
+            vec!["turn_system_cleared"],
             false,
             "note",
             None,
@@ -408,7 +410,7 @@ async fn a_send_goes_out_as_a_note_only_on_a_model_reported_to_take_notes() {
             "then steer, unsupported",
             vec![(MODEL, false)],
             Some(MODEL),
-            vec!["turn_system", "steer"],
+            vec!["turn_system_cleared", "steer"],
             true,
             "note",
             None,
@@ -516,7 +518,7 @@ async fn a_note_lands_once_and_every_later_request_lists_every_note_in_order() {
     let head_before = rig.call("session.head", json!({})).await;
     rig.wait(
         "note-1",
-        &["turn_system", "tool_result"],
+        &["turn_system_cleared", "tool_result"],
         true,
         "First note.",
     );
@@ -528,7 +530,7 @@ async fn a_note_lands_once_and_every_later_request_lists_every_note_in_order() {
         "a note is never appended: {first}"
     );
     let landed = rig.send("note-1");
-    assert_eq!(landed.delivery, "turn_system");
+    assert_eq!(landed.delivery, "turn_system_cleared");
     let delivered = landed.delivered.clone().unwrap();
     assert_eq!(
         (
@@ -567,7 +569,7 @@ async fn a_note_lands_once_and_every_later_request_lists_every_note_in_order() {
     rig.tool_step("e3", "toolu_2", "e4");
     rig.wait(
         "note-2",
-        &["turn_system", "tool_result"],
+        &["turn_system_cleared", "tool_result"],
         true,
         "Second note.",
     );
@@ -581,8 +583,10 @@ async fn a_note_lands_once_and_every_later_request_lists_every_note_in_order() {
         ])
     );
     assert_eq!(rides(&second), ["ride-1"]);
-    // A request on a model that takes no notes still lists the notes already placed:
-    // they are history the auth plugin renders, and one left out would break its cache.
+    // A request on a model the auth plugin never reported to take notes still lists the
+    // notes already placed: they are history the auth plugin renders, and one left out
+    // would break its cache. (Only a model it reported to take none leaves a cleared note
+    // out: `on_a_cleared_note_is_left_out_on_a_model_known_to_take_no_notes`.)
     rig.tool_step("e5", "toolu_3", "e6");
     let third = rig.request(Some("gpt-5")).await;
     assert_eq!(third["turn_notes"], second["turn_notes"]);
@@ -603,7 +607,7 @@ async fn a_skip_report_ends_a_note_and_leaves_its_record_as_it_was() {
     rig.supported(MODEL, true).await;
     rig.wait(
         "note-1",
-        &["turn_system", "tool_result"],
+        &["turn_system_cleared", "tool_result"],
         true,
         "First note.",
     );
@@ -611,7 +615,7 @@ async fn a_skip_report_ends_a_note_and_leaves_its_record_as_it_was() {
     rig.tool_step("e3", "toolu_2", "e4");
     rig.wait(
         "note-2",
-        &["turn_system", "tool_result"],
+        &["turn_system_cleared", "tool_result"],
         true,
         "Second note.",
     );
@@ -710,7 +714,7 @@ async fn a_note_is_a_notice_on_the_result_entry_of_its_call() {
     rig.supported(MODEL, true).await;
     rig.wait(
         "note-1",
-        &["turn_system", "tool_result"],
+        &["turn_system_cleared", "tool_result"],
         true,
         "First note.",
     );
@@ -722,7 +726,10 @@ async fn a_note_is_a_notice_on_the_result_entry_of_its_call() {
         .unwrap();
     let delivered = serde_json::to_value(&plan).unwrap()["items"][0]["parts"][0]["rides"].clone();
     assert_eq!(delivered[0]["send_id"], "note-1");
-    assert_eq!(delivered[0]["forms"], json!(["turn_system", "tool_result"]));
+    assert_eq!(
+        delivered[0]["forms"],
+        json!(["turn_system_cleared", "tool_result"])
+    );
     let facts = rig
         .call(
             "session.read",
@@ -741,23 +748,23 @@ async fn a_note_is_a_notice_on_the_result_entry_of_its_call() {
     assert_eq!(
         entry("e2")["notices"],
         json!([{"part": 0, "call_key": "s1/e1/toolu_1", "send_id": "note-1", "sender": "notifier",
-            "text": "First note.", "delivered_as": "turn_system"}])
+            "text": "First note.", "delivered_as": "turn_system_cleared"}])
     );
     assert!(entry("e1").get("notices").is_none());
 }
 
 /// A note's live `notice_delivered` event says how it went out as its read fact does
-/// (`delivered_as: "turn_system"`), so a reader following the session can tell a note,
-/// which clears after the next user message, from an ordinary notice without waiting
-/// for a read. A ride landed by the same request is announced without the member, which
-/// means `tool_result`, though its read fact spells that out.
+/// (`delivered_as: "turn_system_cleared"`), so a reader following the session can tell a
+/// note, which clears after the next user message, from an ordinary notice without
+/// waiting for a read. A ride landed by the same request is announced without the member,
+/// which means `tool_result`, though its read fact spells that out.
 #[tokio::test]
 async fn a_notes_live_event_names_its_form_as_its_fact_does_and_a_rides_leaves_it_out() {
     let rig = Rig::new().await;
     rig.supported(MODEL, true).await;
     rig.wait(
         "note-1",
-        &["turn_system", "tool_result"],
+        &["turn_system_cleared", "tool_result"],
         true,
         "First note.",
     );
@@ -807,7 +814,7 @@ async fn a_notes_live_event_names_its_form_as_its_fact_does_and_a_rides_leaves_i
             .clone()
     };
     let note = event("note-1");
-    assert_eq!(fact("note-1")["delivered_as"], "turn_system");
+    assert_eq!(fact("note-1")["delivered_as"], "turn_system_cleared");
     assert_eq!(
         note["delivered_as"],
         fact("note-1")["delivered_as"],
@@ -817,7 +824,7 @@ async fn a_notes_live_event_names_its_form_as_its_fact_does_and_a_rides_leaves_i
     let cortexkit_role_llm_runner::live::LiveEvent::NoticeDelivered(decoded) = decoded else {
         panic!("not a notice event: {note}");
     };
-    assert_eq!(decoded.delivered_as.as_deref(), Some("turn_system"));
+    assert_eq!(decoded.delivered_as.as_deref(), Some("turn_system_cleared"));
     let ride = event("ride-1");
     assert_eq!(fact("ride-1")["delivered_as"], "tool_result");
     assert!(ride.get("delivered_as").is_none(), "{ride}");
@@ -880,10 +887,12 @@ async fn notice_events(rig: &Rig) -> Vec<Value> {
         .collect()
 }
 
-/// The shipped switch is off, and each setting lists exactly its note mode in both hosts'
-/// `delivery_order_modes`: `turn_system` off, as before, and `turn_system_cleared` in its
-/// place on. The shipped describe answers and a runner started without a test override
-/// list the off setting; a runner switched on answers `role.describe` with the other.
+/// Each switch setting lists exactly its note mode, in both hosts' `delivery_order_modes`
+/// and in the owner's head grant (`session.head`'s `sender.modes`, which grants exactly
+/// the modes the runner declares): `turn_system_cleared` on, as the switch ships, and
+/// `turn_system` in its place off. The shipped describe answers and a runner started
+/// without a test override list the on setting; a runner switched off answers
+/// `role.describe` and `session.head` with the other.
 #[tokio::test]
 async fn each_switch_setting_lists_exactly_its_note_mode() {
     let off = json!(["tool_result", "turn_system", "steer", "idle_start"]);
@@ -895,27 +904,36 @@ async fn each_switch_setting_lists_exactly_its_note_mode() {
             assert_eq!(&describe["delivery_order_modes"], expected, "{cleared}");
         }
     }
-    assert_eq!(describe_opencode2()["delivery_order_modes"], off);
-    assert_eq!(describe_pi()["delivery_order_modes"], off);
+    assert_eq!(describe_opencode2()["delivery_order_modes"], on);
+    assert_eq!(describe_pi()["delivery_order_modes"], on);
     let rig = Rig::new().await;
+    assert_eq!(
+        rig.call("role.describe", json!({})).await["delivery_order_modes"],
+        on
+    );
+    assert_eq!(
+        rig.call("session.head", json!({})).await["sender"]["modes"],
+        on
+    );
+    rig.runner.set_turn_system_cleared(false);
     assert_eq!(
         rig.call("role.describe", json!({})).await["delivery_order_modes"],
         off
     );
-    rig.runner.set_turn_system_cleared(true);
     assert_eq!(
-        rig.call("role.describe", json!({})).await["delivery_order_modes"],
-        on
+        rig.call("session.head", json!({})).await["sender"]["modes"],
+        off
     );
 }
 
 /// With the switch off, a send listing `turn_system_cleared` before a mode the runner
 /// takes is admitted and rides as `tool_result`, and neither its stored list nor the ride
-/// forms served for it name `turn_system_cleared`: a build before llm-runner 0.8.29, which
-/// a deploy of this one may roll back to, can't decode that name.
+/// forms served for it name `turn_system_cleared`: a build before llm-runner 0.8.29 can't
+/// decode that name, and a build with the switch off may still roll back to one.
 #[tokio::test]
 async fn off_a_send_naming_turn_system_cleared_rides_and_stores_no_such_name() {
     let rig = Rig::new().await;
+    rig.runner.set_turn_system_cleared(false);
     rig.supported(MODEL, true).await;
     rig.call(
         "session.send",
@@ -1097,12 +1115,13 @@ async fn on_a_cleared_note_is_left_out_on_a_model_known_to_take_no_notes() {
     assert_eq!(serde_json::to_string(&rig.send("note-1")).unwrap(), record);
 }
 
-/// A note that landed as `turn_system` before the switch was turned on keeps the name it
-/// landed under and its listing: every later request carries it exactly as before, on
-/// any model, so no request a model was already sent changes.
+/// A note that landed as `turn_system` while the switch was off keeps the name it landed
+/// under and its listing once the switch is on: every later request carries it exactly as
+/// before, on any model, so no request a model was already sent changes.
 #[tokio::test]
 async fn a_note_landed_before_the_switch_keeps_its_name_and_listing() {
     let mut rig = Rig::new().await;
+    rig.runner.set_turn_system_cleared(false);
     rig.supported(MODEL, true).await;
     rig.wait(
         "note-1",
