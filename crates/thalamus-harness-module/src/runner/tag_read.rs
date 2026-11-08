@@ -7,8 +7,9 @@
 //! [`crate::neutral::store`]). A call is recorded when it reaches the runner, after its
 //! step's request was numbered and before its provider sees it
 //! (`harness_runner_tool_call`), so the number is looked up as it stood when that
-//! request was rendered. Core resolves a citation while the citing call still runs,
-//! when no undo can land (the session is busy for the whole step).
+//! request was rendered. The session's owner (the application coordinating agents)
+//! asks for a citation while the citing call still runs, when no undo can land (the
+//! session is busy for the whole step).
 //!
 //! A call an undo removed is no longer one of the session's own calls and is refused
 //! `unknown_call`; the runner keeps nothing of the messages an undo removed. A number
