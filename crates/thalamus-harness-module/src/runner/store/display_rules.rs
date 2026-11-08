@@ -28,10 +28,21 @@ CREATE TABLE harness_runner_resealed_replies (session_ref TEXT PRIMARY KEY) WITH
 ///    every live OpenCode 2 session on the media backfill's list, and that pass raises
 ///    each session it changes once, when it puts the session's new records in place
 ///    ([`super::media_backfill`]).
-pub(crate) const DISPLAY_RULES: u64 = 4;
+/// 5. A descriptors read lists a part digest for every part the runner contract counts
+///    in an OpenCode 2 message: the one part of a synthetic, system, skill,
+///    location-switched or foreground shell row, and a user row's skills and text
+///    besides its files. Which stored records list too few is told from the records,
+///    but each message must be read back to describe it again, so this rule raises no
+///    session at start either: it names the messages whose records may be short and
+///    puts their sessions on the media backfill's list, which raises a session once,
+///    only when it replaces one of its records.
+pub(crate) const DISPLAY_RULES: u64 = 5;
 
 /// The first display rules whose change a start leaves to the media backfill.
 const MEDIA_BACKFILL_RULES: u64 = 4;
+
+/// The first display rules under which a descriptors read lists every OpenCode 2 part.
+const PART_DIGEST_RULES: u64 = 5;
 
 /// Whether moving a store from display rules `applied` to this build's changes how
 /// `session_ref`'s stored messages are shown. `with_rides` lists the sessions holding an
@@ -86,9 +97,14 @@ impl Store {
         }
         // The list is filled in the same transaction that records the rules, so a start
         // that stops before it fills the list again next time.
-        let queued = self.db.with_conn_fenced(|tx| {
+        let (queued, named) = self.db.with_conn_fenced(|tx| {
             let queued = if applied < MEDIA_BACKFILL_RULES {
                 super::media_backfill::queue(tx)?
+            } else {
+                0
+            };
+            let named = if applied < PART_DIGEST_RULES {
+                super::media_backfill::queue_part_digests(tx)?
             } else {
                 0
             };
@@ -96,10 +112,13 @@ impl Store {
                 "UPDATE harness_runner_display_rules SET applied=?1",
                 [i64::try_from(DISPLAY_RULES).unwrap_or(i64::MAX)],
             )?;
-            Ok(queued)
+            Ok((queued, named))
         })?;
         if queued > 0 {
             tracing::info!(target: "runner", queued, "OpenCode 2 sessions to check for tool-result images stored without media records");
+        }
+        if named > 0 {
+            tracing::info!(target: "runner", messages = named, "OpenCode 2 messages to check for descriptor records listing too few part digests");
         }
         Ok(raised)
     }
