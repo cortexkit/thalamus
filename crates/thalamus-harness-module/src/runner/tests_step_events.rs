@@ -150,8 +150,9 @@ fn cancel_requested(f: &Fixture, key: &str, run: &str) {
 
 /// A turn of two model steps on an OpenCode 2 session publishes one hint per step, each
 /// with the counts and times OpenCode stored for it, in step order, after the turn's
-/// start and before its end. A count OpenCode stored as zero (its "not reported") is
-/// left out, not sent as zero.
+/// start and before its end. A count OpenCode stored as zero is sent as zero: the row
+/// usage-steps records later from the same host record carries it too, and the hint's
+/// row must describe the step as that row does.
 #[tokio::test]
 async fn each_finished_step_queues_one_hint_with_its_counts_and_times() {
     let f = fixture();
@@ -254,20 +255,19 @@ async fn each_finished_step_queues_one_hint_with_its_counts_and_times() {
             hints[1].reasoning_tokens,
             hints[1].reasoning_included_in_output
         ),
-        (Some(15), Some(4600), None, Some(60), None, None)
+        (Some(15), Some(4600), Some(0), Some(60), Some(0), Some(true))
     );
     assert_eq!(
         hints[1].finish_reason.as_deref(),
         Some(finish("stop").as_str())
     );
     let body: Value = serde_json::from_str(&queued[2].body).unwrap();
-    for absent in [
-        "cache_write_tokens",
-        "reasoning_tokens",
-        "route_decision_id",
-    ] {
-        assert!(body.get(absent).is_none(), "{absent} sent: {body}");
-    }
+    assert_eq!(
+        (&body["cache_write_tokens"], &body["reasoning_tokens"]),
+        (&json!(0), &json!(0)),
+        "stored zeros are sent: {body}"
+    );
+    assert!(body.get("route_decision_id").is_none(), "{body}");
     // The hints are grouped with the session's turn events, which name the session by
     // its host's own id.
     assert!(queued

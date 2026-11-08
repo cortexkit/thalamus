@@ -107,7 +107,7 @@ pub(super) fn notice(
         host.finished_at_ms,
     )
     .with_harness_step_ref(step.mid)
-    .with_usage(readings(step.facts.usage));
+    .with_usage(host_counts(&session.harness, step.row, step.facts.usage));
     // The runner's output count includes reasoning (`runner::usage`, llm-runner §6.4).
     if hint.reasoning_tokens.is_some() {
         hint = hint.with_reasoning_included_in_output(true);
@@ -183,21 +183,64 @@ fn host_step(harness: &str, row: &Value, facts: &EntryFacts, cancelled: bool) ->
     }
 }
 
-/// `usage` without its zero counts. Both hosts write zero for a count their provider
-/// didn't report: OpenCode stores `?? 0` (`runner::usage`), and Pi starts every reply's
-/// usage at zero and writes `|| 0` for reasoning its provider didn't count. So a zero
-/// is no reading, and the hint leaves it out rather than claim it.
-fn readings(
+/// The step's counts as its host stored them. On OpenCode 2 that includes zeros: a hint's
+/// row is later replaced by the row usage-steps records from the same host record
+/// (`harness_step_ref`), which reads every stored count, zeros too. A hint that left a
+/// zero out would describe the step differently from the row that replaces it, and a
+/// cache verdict computed on the hint (a stored `0` cache read next to a large cache
+/// write, say) would differ from the one on the recorded row. A row whose counts are all
+/// zero is OpenCode's "nothing reported" (a failed or stopped step stores all zeros), so
+/// it carries no counts. OpenCode 2's `usage` drops every zero for run totals
+/// (llm-runner §6.4), so these counts are read again from the row.
+///
+/// Pi's hint still leaves zeros out: Pi starts every reply's usage at zero and writes
+/// zero for reasoning its provider didn't count, and Pi hint rows don't yet join a
+/// recorded row.
+fn host_counts(
+    harness: &str,
+    row: &Value,
     usage: cortexkit_role_llm_runner::run::StepUsage,
 ) -> cortexkit_role_llm_runner::run::StepUsage {
-    let reading = |count: Option<u64>| count.filter(|count| *count > 0);
-    let mut kept = cortexkit_role_llm_runner::run::StepUsage::unreported();
-    kept.input_tokens = reading(usage.input_tokens);
-    kept.cached_input_tokens = reading(usage.cached_input_tokens);
-    kept.cache_write_tokens = reading(usage.cache_write_tokens);
-    kept.output_tokens = reading(usage.output_tokens);
-    kept.reasoning_tokens = reading(usage.reasoning_tokens);
-    kept
+    if harness != crate::opencode2::HARNESS {
+        let reading = |count: Option<u64>| count.filter(|count| *count > 0);
+        let mut kept = cortexkit_role_llm_runner::run::StepUsage::unreported();
+        kept.input_tokens = reading(usage.input_tokens);
+        kept.cached_input_tokens = reading(usage.cached_input_tokens);
+        kept.cache_write_tokens = reading(usage.cache_write_tokens);
+        kept.output_tokens = reading(usage.output_tokens);
+        kept.reasoning_tokens = reading(usage.reasoning_tokens);
+        return kept;
+    }
+    let tokens = &row["tokens"];
+    let count = |value: &Value| {
+        value
+            .as_f64()
+            .filter(|count| count.is_finite() && *count >= 0.0)
+            .map(|count| count as u64)
+    };
+    let input = count(&tokens["input"]);
+    let read = count(&tokens["cache"]["read"]);
+    let write = count(&tokens["cache"]["write"]);
+    let output = count(&tokens["output"]);
+    let reasoning = count(&tokens["reasoning"]);
+    let mut stored = cortexkit_role_llm_runner::run::StepUsage::unreported();
+    if [input, read, write, output, reasoning]
+        .iter()
+        .all(|count| count.unwrap_or(0) == 0)
+    {
+        return stored;
+    }
+    stored.input_tokens = input;
+    stored.cached_input_tokens = read;
+    stored.cache_write_tokens = write;
+    // The runner's output count includes reasoning, which OpenCode stores apart
+    // (`runner::usage`).
+    stored.output_tokens = match (output, reasoning) {
+        (None, None) => None,
+        (output, reasoning) => Some(output.unwrap_or(0).saturating_add(reasoning.unwrap_or(0))),
+    };
+    stored.reasoning_tokens = reasoning;
+    stored
 }
 
 /// The step's finish reason, normalized as `run.result`'s is (llm-runner §6.6), so no
