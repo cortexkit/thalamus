@@ -1622,3 +1622,49 @@ async fn no_marker_is_asked_for_at_a_cut_before_a_moved_sessions_own() {
         .unwrap();
     assert_eq!(compaction.awaited_marker("s1").unwrap(), Some(awaited));
 }
+
+/// The log line of a ride names which plan its estimate came from, and the view that plan
+/// was made under: the whole transcript under the applied view, then the same transcript
+/// planned again after the window's plan failed, where the view no longer plans.
+#[tokio::test]
+async fn a_rides_log_line_names_the_plan_and_view_of_its_estimate() {
+    let (lines, _guard) = crate::logging::tests::Lines::of(&[
+        "asked the compaction provider for a view before a step",
+    ]);
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.ride", vec![json!({"answer": "nothing"})]);
+    let model = opus();
+    let mut riding = warm(&model);
+    riding.previous_surface = Some("older");
+    hand_over(&compaction, drop_first_question(1), &entries()).await;
+    step_over(&compaction, &provider, &riding, &entries()).await;
+    // A view naming a message the transcript no longer holds doesn't plan.
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            applied: Some(dropping(2, "reverted")),
+            ..Default::default()
+        },
+    );
+    riding.replanned = true;
+    step_over(&compaction, &provider, &riding, &entries()).await;
+    let logged = lines.taken();
+    let fields: Vec<(&str, &str)> = logged
+        .iter()
+        .map(|line| {
+            (
+                line.fields["pass"].as_str(),
+                line.fields["estimate_view"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("whole transcript", "Some(1)"),
+            ("whole transcript, after the window's plan failed", "None"),
+        ]
+    );
+}
