@@ -5028,6 +5028,192 @@ async fn real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs(
     rig.running.shutdown().await;
 }
 
+/// The control frames among `frames`, each as its cursor and its event.
+fn control_frames(frames: &[Value]) -> Vec<(Value, Value)> {
+    frames
+        .iter()
+        .filter(|frame| frame["kind"] == "control")
+        .map(|frame| (frame["cursor"].clone(), frame["event"].clone()))
+        .collect()
+}
+
+/// A reader that opens a session while one of its calls runs attaches `"live"`, as an
+/// app does, and first gets the running step's controls: its reply's start and the
+/// call's start, with the call's name, arguments and key, under the cursors they were
+/// stored with, then the display snapshot. Without them the reader would show nothing
+/// running until the call returned. The live events follow, the call's finish among
+/// them, and nothing starts twice. With the run over, a live attach replays nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_live_attach_mid_call_replays_the_steps_controls() {
+    let rig = Rig::start("real-opencode2-live-attach-mid-call").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    // The call runs until the test lets it return.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_liveattachmid01");
+    let send = json!({"prompt": "TOOL_TURN, then answer.", "send_id": "live-attach-1",
+        "model": model(), "plan": plan(&["aft", "prefrontal-core"])});
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let run_id = loop {
+        let reply = rig.call(&binding, "session.send", send.clone()).await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no run started: {reply}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    wait_until("the tool call never started", || {
+        rig.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    })
+    .await;
+    // The session's history so far, once it holds the running call's start.
+    let mut from_start = rig
+        .runner
+        .subscribe(&binding, &json!({"from": "start"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let mut history: Vec<Value> = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !control_frames(&history)
+        .iter()
+        .any(|(_, event)| event["type"] == "tool_started")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the running call's start was never stored: {history:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        history.extend(rig.runner.poll(&mut from_start).unwrap());
+    }
+    let history = control_frames(&history);
+    let start = history
+        .iter()
+        .find(|(_, event)| event["type"] == "tool_started")
+        .unwrap()
+        .1
+        .clone();
+    let holder = start["mid"].as_str().unwrap().to_owned();
+    let call = start["tool_call_id"].as_str().unwrap().to_owned();
+    let reply_start = history
+        .iter()
+        .position(|(_, event)| {
+            event["type"] == "message_started" && event["mid"] == holder.as_str()
+        })
+        .unwrap_or_else(|| panic!("no message_started for {holder}: {history:?}"));
+    // The step's controls as stored: from its reply's start to now.
+    let step = &history[reply_start..];
+
+    let mut live = rig
+        .runner
+        .subscribe(&binding, &json!({"from": "live"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let attached = rig.runner.poll(&mut live).unwrap();
+    let snapshot = attached
+        .iter()
+        .position(|frame| frame["kind"] == "display")
+        .unwrap_or_else(|| panic!("no display snapshot while the call runs: {attached:?}"));
+    assert_eq!(
+        attached[snapshot]["event"]["type"], "display_reset",
+        "{attached:?}"
+    );
+    let replayed = control_frames(&attached[..snapshot]);
+    // Anything stored since the history was read follows the step's controls read there.
+    assert!(
+        replayed.starts_with(step),
+        "a live attach mid-call replays the step's stored controls, with their cursors, \
+         before the display snapshot; expected {step:?}: {attached:?}"
+    );
+    assert!(
+        control_frames(&attached[snapshot..]).is_empty(),
+        "{attached:?}"
+    );
+    let replayed_start = replayed
+        .iter()
+        .find(|(_, event)| {
+            event["type"] == "tool_started" && event["tool_call_id"] == call.as_str()
+        })
+        .unwrap_or_else(|| panic!("the running call's start wasn't replayed: {attached:?}"))
+        .1
+        .clone();
+    assert_eq!(replayed_start["name"], "bash", "{replayed_start}");
+    assert_eq!(
+        replayed_start["call_key"],
+        json!(format!("{holder}/{call}")),
+        "{replayed_start}"
+    );
+    assert_eq!(
+        replayed_start["arguments"], start["arguments"],
+        "{replayed_start}"
+    );
+    assert!(
+        serde_json::from_str::<Value>(replayed_start["arguments"].as_str().unwrap_or_default())
+            .is_ok_and(|arguments| arguments.is_object()),
+        "{replayed_start}"
+    );
+
+    // The call returns: the live events follow the replay, the call's finish among them.
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let mut events: Vec<Value> = replayed.iter().map(|(_, event)| event.clone()).collect();
+    for _ in 0..80 {
+        typed_events(&rig.runner, &mut live, &mut events);
+        if events.iter().any(|e| e["type"] == "run_finished") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+    let of_call = |kind: &str| {
+        events
+            .iter()
+            .filter(|e| e["type"] == kind && e["tool_call_id"] == call.as_str())
+            .count()
+    };
+    assert_eq!(of_call("tool_started"), 1, "{kinds:?}");
+    assert_eq!(of_call("tool_finished"), 1, "{kinds:?}");
+    let of_reply = |kind: &str| {
+        events
+            .iter()
+            .filter(|e| e["type"] == kind && e["mid"] == holder.as_str())
+            .count()
+    };
+    assert_eq!(of_reply("message_started"), 1, "{kinds:?}");
+    assert_eq!(of_reply("message_finished"), 1, "{kinds:?}");
+    let finished = events
+        .iter()
+        .find(|e| e["type"] == "tool_finished" && e["tool_call_id"] == call.as_str())
+        .unwrap();
+    assert_eq!(finished["outcome"], "ok", "{finished}");
+    assert_eq!(
+        finished["call_key"], replayed_start["call_key"],
+        "{finished}"
+    );
+
+    // With the run over, nothing is in flight: a live attach replays no control.
+    let mut idle = rig
+        .runner
+        .subscribe(&binding, &json!({"from": "live"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let frames = rig.runner.poll(&mut idle).unwrap();
+    assert!(control_frames(&frames).is_empty(), "{frames:?}");
+    rig.running.shutdown().await;
+}
+
 /// The replies apps read from an OpenCode 2 session, recorded from a real 2.2.3 server:
 /// a turn with one plan tool call and a plain turn, then the reads Occipital makes. With
 /// `THALAMUS_RECORD_DIR` set (a folder relative to the repository root), each reply is

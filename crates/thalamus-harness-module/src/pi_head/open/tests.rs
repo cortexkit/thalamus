@@ -4381,6 +4381,227 @@ async fn real_pi_head_serves_call_keys_times_and_ride_notices() {
     );
 }
 
+/// Real Pi: a reader that opens a session while one of its calls runs attaches `"live"`,
+/// as an app does, and first gets the running step's controls, under the cursors they
+/// were stored with, then the display snapshot: the call's start, with its name,
+/// arguments and key, and the reply's start if it went out. Without them the reader
+/// would show nothing running until the call returned. Pi runs a reply's calls before
+/// the runner stores the reply, and the reply's start waits for that, so the step's
+/// first control is the call's start. The call's finish and the reply's start follow
+/// live, nothing starts twice, and with the run over a live attach replays nothing. Set
+/// `PI_BIN` to the `pi` binary (Pi 1.5.0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
+    let control_frames = |frames: &[Value]| -> Vec<(Value, Value)> {
+        frames
+            .iter()
+            .filter(|frame| frame["kind"] == "control")
+            .map(|frame| (frame["cursor"].clone(), frame["event"].clone()))
+            .collect()
+    };
+    let f = fixture();
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    // The call runs until the test lets it return.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *f.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let mut pi = start_real_pi(&f).await;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let mark = pi.events.len();
+    call_as(
+        &runner,
+        &core,
+        "session.send",
+        json!({"send_id": "mid-call", "prompt": "TOOL_TURN go"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the turn was refused: {refusal:?}"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !f
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the call never reached its provider"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The session's history so far, once it holds the running call's start.
+    let mut from_start = runner
+        .subscribe(&core, &json!({"from": "start"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let mut history: Vec<Value> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (holder, call) = loop {
+        history.extend(runner.poll(&mut from_start).unwrap());
+        if let Some((_, started)) = control_frames(&history)
+            .into_iter()
+            .find(|(_, event)| event["type"] == "tool_started")
+        {
+            break (
+                started["mid"].as_str().unwrap().to_owned(),
+                started["tool_call_id"].as_str().unwrap().to_owned(),
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the running call never started: {history:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let history = control_frames(&history);
+    let start = history
+        .iter()
+        .find(|(_, event)| {
+            event["type"] == "tool_started" && event["tool_call_id"] == call.as_str()
+        })
+        .unwrap()
+        .1
+        .clone();
+    // The step's controls as stored: from the first control of its reply to now.
+    let first = history
+        .iter()
+        .position(|(_, event)| {
+            event["mid"] == holder.as_str()
+                && matches!(
+                    event["type"].as_str(),
+                    Some("message_started" | "tool_started")
+                )
+        })
+        .unwrap();
+    let step = &history[first..];
+
+    let mut live = runner
+        .subscribe(&core, &json!({"from": "live"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let attached = runner.poll(&mut live).unwrap();
+    let snapshot = attached
+        .iter()
+        .position(|frame| frame["kind"] == "display")
+        .unwrap_or_else(|| panic!("no display snapshot while the call runs: {attached:?}"));
+    assert_eq!(
+        attached[snapshot]["event"]["type"], "display_reset",
+        "{attached:?}"
+    );
+    let replayed = control_frames(&attached[..snapshot]);
+    // Anything stored since the history was read follows the step's controls read there.
+    assert!(
+        replayed.starts_with(step),
+        "a live attach mid-call replays the step's stored controls, with their cursors, \
+         before the display snapshot; expected {step:?}: {attached:?}"
+    );
+    assert!(
+        control_frames(&attached[snapshot..]).is_empty(),
+        "{attached:?}"
+    );
+    let replayed_start = replayed
+        .iter()
+        .find(|(_, event)| {
+            event["type"] == "tool_started" && event["tool_call_id"] == call.as_str()
+        })
+        .unwrap_or_else(|| panic!("the running call's start wasn't replayed: {attached:?}"))
+        .1
+        .clone();
+    assert_eq!(replayed_start["name"], "bash", "{replayed_start}");
+    assert_eq!(
+        replayed_start["call_key"],
+        json!(format!("{session}/{holder}/{call}")),
+        "{replayed_start}"
+    );
+    assert_eq!(
+        replayed_start["arguments"], start["arguments"],
+        "{replayed_start}"
+    );
+    assert!(
+        serde_json::from_str::<Value>(replayed_start["arguments"].as_str().unwrap_or_default())
+            .is_ok_and(|arguments| arguments.is_object()),
+        "{replayed_start}"
+    );
+
+    // The call returns: the live events follow the replay, the call's finish among them.
+    gate.add_permits(1);
+    wait(
+        &mut pi.events,
+        &pi.rx,
+        |e| e["type"] == "agent_settled",
+        "the turn",
+        mark,
+    );
+    let mut events: Vec<Value> = replayed.iter().map(|(_, event)| event.clone()).collect();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !events.iter().any(|e| e["type"] == "run_finished") {
+        assert!(
+            Instant::now() < deadline,
+            "the run never finished: {events:?}"
+        );
+        events.extend(
+            runner
+                .poll(&mut live)
+                .unwrap()
+                .into_iter()
+                .map(|frame| frame["event"].clone())
+                .filter(|event| event["type"].is_string()),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let kinds: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+    let of_call = |kind: &str| {
+        events
+            .iter()
+            .filter(|e| e["type"] == kind && e["tool_call_id"] == call.as_str())
+            .count()
+    };
+    assert_eq!(of_call("tool_started"), 1, "{kinds:?}");
+    assert_eq!(of_call("tool_finished"), 1, "{kinds:?}");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "message_started" && e["mid"] == holder.as_str())
+            .count(),
+        1,
+        "{kinds:?}"
+    );
+    let finished = events
+        .iter()
+        .find(|e| e["type"] == "tool_finished" && e["tool_call_id"] == call.as_str())
+        .unwrap();
+    assert_eq!(finished["outcome"], "ok", "{finished}");
+    assert_eq!(
+        finished["call_key"], replayed_start["call_key"],
+        "{finished}"
+    );
+
+    // With the run over, nothing is in flight: a live attach replays no control.
+    let mut idle = runner
+        .subscribe(&core, &json!({"from": "live"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let frames = runner.poll(&mut idle).unwrap();
+    assert!(control_frames(&frames).is_empty(), "{frames:?}");
+}
+
 /// Process CPU time used so far, every thread, user and system, in microseconds.
 fn process_cpu_us() -> u64 {
     let at = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);

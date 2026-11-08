@@ -4,6 +4,13 @@ use super::{decode, encode, params, OptionalExtension, Tx};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
+/// How many of a session's newest events [`Tx::controls_start`] looks through. The
+/// message it looks for is the one a run is writing now, whose controls are a few per
+/// call, so they lie far nearer the head than this. The bound keeps a live attach from
+/// reading a long session's whole log when the start isn't there (one older than the
+/// events kept, say).
+const STEP_START_SCAN: i64 = 10_000;
+
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
     Send = 0,
@@ -390,6 +397,58 @@ impl Tx<'_> {
         call: &str,
     ) -> rusqlite::Result<Option<cortexkit_role_llm_runner::tool_calls::RunToolCall>> {
         self.tx.query_row("SELECT record FROM harness_runner_live_call WHERE session_ref=?1 AND native_mid=?2 AND tool_call_id=?3 LIMIT 1", params![self.session_ref,mid,call], |row| row.get::<_,String>(0)).optional()?.map(|raw| parse(&raw,Kind::Call)).transpose()
+    }
+
+    /// Where the controls of message `mid` begin in the session's event log, as
+    /// `(wal_seq, sub_index)`: the earliest of its newest `message_started`, when
+    /// `announced` (its start went out), and the newest `tool_started` of each call in
+    /// `calls`. A call's start is looked for too because a host can report a call running
+    /// before the runner has stored, and so announced, the message holding it: Pi runs a
+    /// reply's calls before the runner takes the reply in, so their starts come first.
+    ///
+    /// `None` when the controls looked for aren't among the session's newest
+    /// [`STEP_START_SCAN`] events: an announced message's start, or for a message not
+    /// announced yet, any call's.
+    pub(crate) fn controls_start(
+        &self,
+        mid: &str,
+        announced: bool,
+        calls: &[String],
+    ) -> rusqlite::Result<Option<(u64, u64)>> {
+        let mut query = self.tx.prepare(
+            "SELECT wal_seq, sub_index, json_extract(event,'$.event.type'), json_extract(event,'$.event.tool_call_id') \
+             FROM (SELECT wal_seq, sub_index, event FROM harness_runner_event WHERE session_ref=?1 \
+                   ORDER BY wal_seq DESC, sub_index DESC LIMIT ?3) \
+             WHERE json_valid(event) AND json_extract(event,'$.event.mid')=?2 \
+               AND json_extract(event,'$.event.type') IN ('message_started','tool_started') \
+             ORDER BY wal_seq DESC, sub_index DESC",
+        )?;
+        let mut rows = query.query(params![self.session_ref, mid, STEP_START_SCAN])?;
+        let mut wanted: Vec<&String> = calls.iter().collect();
+        // A message not announced has no start to look for.
+        let mut message = !announced;
+        let mut start = None;
+        // Newest first, so every control taken is older than the one before it.
+        while let Some(row) = rows.next()? {
+            let kind: Option<String> = row.get(2)?;
+            let call: Option<String> = row.get(3)?;
+            let take = match kind.as_deref() {
+                Some("message_started") => !std::mem::replace(&mut message, true),
+                Some("tool_started") => {
+                    let before = wanted.len();
+                    wanted.retain(|wanted| Some(wanted.as_str()) != call.as_deref());
+                    wanted.len() != before
+                }
+                _ => false,
+            };
+            if take {
+                start = Some((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64));
+            }
+            if message && wanted.is_empty() {
+                break;
+            }
+        }
+        Ok(start.filter(|_| message))
     }
 
     pub(crate) fn pending_call_mids(&self) -> rusqlite::Result<Vec<String>> {

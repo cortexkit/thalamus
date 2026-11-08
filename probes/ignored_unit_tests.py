@@ -88,6 +88,10 @@ LOCAL_HOST_BINARY = {
     # The same Pi: each tool call is served with its key and the times Pi stored its reply
     # and its result, and a ride is a notice on the result entry that carried it.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_serves_call_keys_times_and_ride_notices",
+    # The same Pi: a live attach while a call runs first replays the running step's
+    # controls (the reply's start and the call's start) before the display snapshot, and
+    # a live attach with the run over replays nothing.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_live_attach_mid_call_replays_the_steps_controls",
     # The same Pi, beside a stand-in for the Anthropic auth plugin: a template reminder
     # listing turn_system first rides its tool result while the model takes no turn notes,
     # then lands as a note listed with the same anchor and text on every later request.
@@ -198,6 +202,10 @@ LOCAL_HOST_BINARY = {
     # The same server: a running tool call's start reaches a subscriber while the call
     # runs, before its finish, and a replay from the start taken mid-call carries it.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs",
+    # The same server: a live attach while a call runs first replays the running step's
+    # controls (its reply's start and the call's start) before the display snapshot, and
+    # a live attach with the run over replays nothing.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_live_attach_mid_call_replays_the_steps_controls",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_survives_a_module_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_honours_run_limits",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_send_rides_the_next_tool_result",

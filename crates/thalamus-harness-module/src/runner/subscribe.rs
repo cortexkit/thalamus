@@ -17,6 +17,84 @@ fn cursor_expired() -> Refusal {
     )
 }
 
+/// The position just before `cursor`, so that a subscription after it reads `cursor`'s
+/// event first. An event's position is its write's `wal_seq` and its index within that
+/// write, so the one before a write's first event is past every index of the write
+/// before it.
+fn just_before(cursor: &Cursor) -> Cursor {
+    Cursor {
+        epoch: cursor.epoch.clone(),
+        wal_seq: if cursor.sub_index == 0 {
+            cursor.wal_seq.saturating_sub(1)
+        } else {
+            cursor.wal_seq
+        },
+        sub_index: if cursor.sub_index == 0 {
+            i64::MAX as u64
+        } else {
+            cursor.sub_index - 1
+        },
+        session: cursor.session.clone(),
+    }
+}
+
+/// Where the step a run is in the middle of began in the event log, as
+/// `(wal_seq, sub_index)`: the first control of the reply being written now. `None`
+/// between steps, and while the step has sent no control yet.
+///
+/// A reply is in flight from its first control until it is stored with every call it
+/// started finished. On OpenCode 2 a reply reaches the store only once finished, so an
+/// announced reply is in flight while unstored. Pi runs a reply's calls before the
+/// runner stores the reply, and holds the reply's start back until then, so a Pi reply
+/// is in flight while any of its calls runs, and its first control may be a call's
+/// start. A reply whose calls belong to a run no longer active is left from an earlier
+/// run, not a step of this one.
+fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
+    let active: Vec<String> = tx
+        .live_runs::<RunRecord>()?
+        .into_iter()
+        .filter(|run| run.state == "active")
+        .map(|run| run.run_id)
+        .collect();
+    if active.is_empty() {
+        return Ok(None);
+    }
+    let (_, state) = tx.transport()?;
+    let Some(controls) = state["canonical_controls"].as_object() else {
+        return Ok(None);
+    };
+    let mut newest = None;
+    for (mid, recorded) in controls {
+        if recorded["started"] != true {
+            continue;
+        }
+        // A start held back for the message's stored row hasn't gone out yet.
+        let announced = !recorded["held"].is_object();
+        let started: Vec<(&String, &Value)> = recorded["tools"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, tool)| tool["started"] == true)
+            .collect();
+        if started.iter().any(|(_, tool)| {
+            tool["run_id"]
+                .as_str()
+                .is_some_and(|run| !active.iter().any(|active| active == run))
+        }) {
+            continue;
+        }
+        let running = started.iter().any(|(_, tool)| tool["finished"] != true);
+        let writing = announced && tx.message_assignment(mid)?.is_none();
+        if !running && !writing {
+            continue;
+        }
+        let calls: Vec<String> = started.iter().map(|(call, _)| (*call).clone()).collect();
+        // Of two replies in flight, the newer one's start is where this step began.
+        newest = newest.max(tx.controls_start(mid, announced, &calls)?);
+    }
+    Ok(newest)
+}
+
 /// One open subscription, its durable position, and its change signal.
 #[derive(Debug)]
 pub struct Subscription {
@@ -111,26 +189,31 @@ impl Runner {
             None => (String::new(), 0),
         };
         let first = self.store.lineage_cursor(&session_ref, &lineage)?;
-        let before_first = first.as_ref().map(|first| Cursor {
-            epoch: first.epoch.clone(),
-            wal_seq: if first.sub_index == 0 {
-                first.wal_seq.saturating_sub(1)
-            } else {
-                first.wal_seq
-            },
-            sub_index: if first.sub_index == 0 {
-                i64::MAX as u64
-            } else {
-                first.sub_index - 1
-            },
-            session: first.session.clone(),
-        });
+        let before_first = first.as_ref().map(just_before);
         // Register before reading the position so an intervening commit still wakes us.
         let changes = self.store.changes(&session_ref);
+        // Read before the head, so the head is at or past every control of the step.
+        let step = if matches!(from, SubscribeFrom::Live) {
+            self.store.snapshot(&session_ref, step_in_flight)?
+        } else {
+            None
+        };
         let last = self.store.last_cursor(&session_ref)?;
         let after = match (from, resume) {
             (SubscribeFrom::Start, _) => before_first,
-            (SubscribeFrom::Live, _) => last.clone(),
+            // A live attach made while a step is in flight first replays that step's
+            // controls, up to the head (runner contract §7, attach replay): a reader that
+            // opens a session mid-step learns of the reply being written and of the calls
+            // already running, which no later event repeats until each call finishes.
+            (SubscribeFrom::Live, _) => match step {
+                Some((wal_seq, sub_index)) => Some(just_before(&Cursor {
+                    epoch: self.store.epoch(),
+                    wal_seq,
+                    sub_index,
+                    session: Some(Cursor::session_of(&session_ref)),
+                })),
+                None => last.clone(),
+            },
             (SubscribeFrom::After(_), Some(mut cursor)) => {
                 // A well-formed cursor the runner no longer holds: one issued for another
                 // session, from before a restore of its store (the epoch changes on
@@ -161,7 +244,12 @@ impl Runner {
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         let state = states.entry(session_ref.clone()).or_default();
         let display = state.sender.subscribe();
-        let attach = state.replay(live_ids);
+        let mut attach = state.replay(live_ids);
+        // The step in flight as it stands follows its replayed controls, opened by a
+        // reset even when it has no live words yet (a reply whose calls are running, say).
+        if step.is_some() && attach.is_empty() {
+            attach.push(json!({"type":"display_reset"}));
+        }
         let attach_order = state.order;
         Ok(Subscription {
             session_ref,
@@ -2243,6 +2331,145 @@ mod display_state_tests {
             }
             assert_eq!(finished["call_key"], "m_reply/call_1", "{finished}");
         }
+    }
+
+    /// A reader that attaches `"live"` while a reply's call runs first gets the reply's
+    /// start and the call's start, with the call's name, arguments and key, then the
+    /// live display opened by a reset (runner contract §7, attach replay). Without them
+    /// it would show nothing running until the call finished. A live attach with no
+    /// reply in flight, before the reply starts or after it is stored, replays nothing.
+    #[tokio::test]
+    async fn a_live_attach_mid_step_replays_the_steps_controls_first() {
+        let f = super::super::stand_in::fixture();
+        let owner = super::super::stand_in::owner();
+        f.call(
+            &owner,
+            "session.send",
+            json!({"prompt":"hello","send_id":"live",
+            "model":{"provider":"anthropic","model":"claude-opus-5"}}),
+        )
+        .await
+        .unwrap();
+        let reference = owner.session_ref().unwrap();
+        // The prompt lands and its run starts; no reply is being written yet.
+        f.observe(&reference).await;
+        let frames = |subscription: &mut Subscription| -> Vec<Value> {
+            f.runner
+                .poll(subscription)
+                .unwrap()
+                .into_iter()
+                .map(|frame| json!([frame["kind"], frame["event"]]))
+                .collect()
+        };
+        let controls = |frames: &[Value]| -> Vec<Value> {
+            frames
+                .iter()
+                .filter(|frame| frame[0] == kinds::CONTROL)
+                .map(|frame| frame[1].clone())
+                .collect()
+        };
+        let mut before = f
+            .runner
+            .subscribe(&owner, &json!({"from": "live"}))
+            .await
+            .unwrap();
+        let early = frames(&mut before);
+        assert_eq!(controls(&early), Vec::<Value>::new(), "{early:?}");
+        let control = |event: Value| json!({"kind":"control","role":"assistant","event":event});
+        let batch = vec![
+            control(json!({"type":"message_started","mid":"m_reply","unless_stored":true})),
+            control(
+                json!({"type":"tool_started","mid":"m_reply","tool_call_id":"call_1",
+                "name":"read","arguments":{"filePath":"/x"},"started_at":1234,
+                "unless_stored":true}),
+            ),
+        ];
+        f.runner
+            .events(
+                &reference,
+                crate::bridge::shim_v4::EventBatch { batch, gap: false },
+            )
+            .await
+            .unwrap();
+        // The reader that followed from before the reply gets each start once.
+        let followed = frames(&mut before);
+        let kinds_of = |events: &[Value]| -> Vec<String> {
+            events
+                .iter()
+                .map(|event| event["type"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            kinds_of(&controls(&followed)),
+            ["message_started", "tool_started"],
+            "{followed:?}"
+        );
+
+        let mut mid_step = f
+            .runner
+            .subscribe(&owner, &json!({"from": "live"}))
+            .await
+            .unwrap();
+        let attached = frames(&mut mid_step);
+        let first_display = attached
+            .iter()
+            .position(|frame| frame[0] == kinds::DISPLAY)
+            .unwrap_or_else(|| panic!("no display snapshot after the replay: {attached:?}"));
+        assert_eq!(
+            attached[first_display][1],
+            json!({"type":"display_reset"}),
+            "{attached:?}"
+        );
+        let replayed = controls(&attached[..first_display]);
+        assert_eq!(
+            kinds_of(&replayed),
+            ["message_started", "tool_started"],
+            "the step's controls come first: {attached:?}"
+        );
+        assert_eq!(replayed[0]["mid"], "m_reply", "{replayed:?}");
+        assert_eq!(replayed[1]["tool_call_id"], "call_1", "{replayed:?}");
+        assert_eq!(replayed[1]["name"], "read", "{replayed:?}");
+        assert_eq!(
+            replayed[1]["arguments"], r#"{"filePath":"/x"}"#,
+            "{replayed:?}"
+        );
+        assert_eq!(replayed[1]["call_key"], "m_reply/call_1", "{replayed:?}");
+        assert_eq!(
+            controls(&attached[first_display..]),
+            Vec::<Value>::new(),
+            "{attached:?}"
+        );
+
+        // The reply is stored once its call returns: the call finishes, and nothing
+        // starts it again.
+        f.host.push(json!({"id":"m_reply","type":"assistant",
+            "time":{"created":1230,"completed":1240},"finish":"stop","content":[
+                {"type":"tool","id":"call_1","name":"read",
+                    "time":{"created":1231,"ran":1234,"completed":1239},
+                    "state":{"status":"completed","input":{"filePath":"/x"},
+                        "content":[{"type":"text","text":"ok"}]}},
+                {"type":"text","text":"done"}]}));
+        f.observe(&reference).await;
+        let mut seen = controls(&attached);
+        seen.extend(controls(&frames(&mut mid_step)));
+        let count = |kind: &str| {
+            seen.iter()
+                .filter(|event| event["type"] == kind && event["mid"] == "m_reply")
+                .count()
+        };
+        assert_eq!(count("message_started"), 1, "{seen:?}");
+        assert_eq!(count("tool_started"), 1, "{seen:?}");
+        assert_eq!(count("tool_finished"), 1, "{seen:?}");
+        assert_eq!(count("message_finished"), 1, "{seen:?}");
+
+        // With the reply stored, no reply is in flight: a live attach replays nothing.
+        let mut after = f
+            .runner
+            .subscribe(&owner, &json!({"from": "live"}))
+            .await
+            .unwrap();
+        let late = frames(&mut after);
+        assert_eq!(controls(&late), Vec::<Value>::new(), "{late:?}");
     }
 
     /// A source change resets the live display only when the old source left something
