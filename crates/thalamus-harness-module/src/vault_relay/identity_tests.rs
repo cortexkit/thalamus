@@ -211,6 +211,11 @@ async fn opencode2_module() {
     let plugin = root.join("plugin");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(plugin.join("server.mjs"), "export default {};").unwrap();
+    // With the relay on, the server also loads the vault accessor plugin from its own
+    // folder inside the plugin directory, as the staged plugin carries it.
+    let accessor = plugin.join(crate::opencode2::VAULT_ACCESSOR_PLUGIN);
+    std::fs::create_dir_all(&accessor).unwrap();
+    std::fs::write(accessor.join("index.mjs"), "export default {};").unwrap();
     let (_, ledger) = crate::tests::open(&root.join("store.db"));
     let host = crate::opencode2::Opencode2Host::new(
         ledger,
