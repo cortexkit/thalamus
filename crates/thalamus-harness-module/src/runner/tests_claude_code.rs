@@ -8,6 +8,7 @@ use super::*;
 use crate::claude_code::journal::Journal;
 use thalamus_harness::contract::SessionId;
 
+mod kit;
 mod tool_calls;
 
 const SESSION: &str = include_str!("../claude_code/fixtures/session-2.1.318.jsonl");

@@ -11,7 +11,7 @@ use store::tool_call_records::{CallState, ToolCallRecord};
 /// row of its own with its permission decision, and each model request as a journal line
 /// carrying the messages the request sent.
 #[derive(Default)]
-struct Script {
+pub(super) struct Script {
     lines: Vec<String>,
     /// The last request's id, and how many messages it sent.
     request: Option<String>,
@@ -24,9 +24,15 @@ struct Script {
 /// What one reply cost, as the provider reported it: input, cache reads, cache writes,
 /// output, and the thinking tokens among the output when it says.
 #[derive(Clone, Copy)]
-struct Spent(u64, u64, u64, u64, Option<u64>);
+pub(super) struct Spent(
+    pub(super) u64,
+    pub(super) u64,
+    pub(super) u64,
+    pub(super) u64,
+    pub(super) Option<u64>,
+);
 
-const SPENT: Spent = Spent(10, 0, 0, 2, None);
+pub(super) const SPENT: Spent = Spent(10, 0, 0, 2, None);
 
 impl Script {
     fn tick(&mut self) -> String {
@@ -46,7 +52,7 @@ impl Script {
     }
 
     /// A person's prompt, and the request that sends it.
-    fn prompt(&mut self, user: &Value) -> &mut Self {
+    pub(super) fn prompt(&mut self, user: &Value) -> &mut Self {
         let at = self.tick();
         self.lines
             .push(json!({"type":"user","timestamp":at,"message":user}).to_string());
@@ -57,7 +63,7 @@ impl Script {
 
     /// A reply `mid` of `blocks`; when it calls tools, the `results` (each `tool_result`
     /// block with the permission decision its row names) and the request carrying them.
-    fn reply(
+    pub(super) fn reply(
         &mut self,
         mid: &str,
         blocks: Vec<Value>,
@@ -101,16 +107,16 @@ impl Script {
         self
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         self.lines.join("\n") + "\n"
     }
 }
 
-fn call(id: &str, input: Value) -> Value {
+pub(super) fn call(id: &str, input: Value) -> Value {
     json!({"type":"tool_use","id":id,"name":"echo","input":input})
 }
 
-fn result(id: &str, content: &str, error: bool) -> Value {
+pub(super) fn result(id: &str, content: &str, error: bool) -> Value {
     let mut block = json!({"type":"tool_result","tool_use_id":id,"content":content});
     if error {
         block["is_error"] = json!(true);
@@ -118,15 +124,15 @@ fn result(id: &str, content: &str, error: bool) -> Value {
     block
 }
 
-fn accepted() -> Option<Value> {
+pub(super) fn accepted() -> Option<Value> {
     Some(json!({"decision":"accept","source":"config","reasonType":"rule","ruleSource":"cliArg"}))
 }
 
-fn denied() -> Option<Value> {
+pub(super) fn denied() -> Option<Value> {
     Some(json!({"decision":"deny","source":"config","reasonType":"rule","ruleSource":"cliArg"}))
 }
 
-fn ok(id: &str, content: &str) -> (Value, Option<Value>) {
+pub(super) fn ok(id: &str, content: &str) -> (Value, Option<Value>) {
     (result(id, content, false), accepted())
 }
 

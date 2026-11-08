@@ -418,6 +418,9 @@ LOCAL_HOST_BINARY = {
     # alive by the server's progress, and its long description and result arrive whole.
     "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_runs_a_plan_tool_and_its_requests_carry_only_the_plan",
     "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_waits_out_a_held_call_and_reads_its_whole_result",
+    # How 2.1.318 stores a call refused under `--permission-mode dontAsk` (its row's
+    # permission decision) and the calls the module's gate refuses (its fixed texts).
+    "thalamus-harness-module claude_code::mcp::tests::real::real_claude_code_marks_a_refused_calls_result_row",
 }
 
 # Tests that print release-mode timing and write-volume samples, not pass/fail
