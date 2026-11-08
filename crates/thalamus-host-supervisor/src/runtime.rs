@@ -10,7 +10,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub(crate) fn pipe(nonblocking: bool) -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1; 2];
@@ -183,16 +183,22 @@ impl UnreapedChild {
         }
         Ok(self.status)
     }
-    fn stop(&mut self) -> io::Result<i32> {
+    fn stop(&mut self, mut report: Option<&mut StopReport>) -> io::Result<i32> {
+        if let Some(report) = report.as_mut() {
+            report.record("before_sigterm");
+        }
         #[cfg(feature = "test-support")]
         crate::test_support::owner_event(&format!("SIGTERM child={}", self.pid));
         self.signal(libc::SIGTERM);
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + crate::KEEPER_GRACE;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             let timeout = remaining.as_millis().max(1).min(i32::MAX as u128) as i32;
             unsafe {
                 libc::poll(std::ptr::null_mut(), 0, timeout);
             }
+        }
+        if let Some(report) = report {
+            report.record("before_sigkill");
         }
         #[cfg(feature = "test-support")]
         crate::test_support::owner_event(&format!("SIGKILL child={}", self.pid));
@@ -201,11 +207,26 @@ impl UnreapedChild {
     }
 }
 
+/// The stop report a launch asked for, written before each signal of a stop
+/// ([`crate::stop_report`]).
+struct StopReport {
+    path: std::path::PathBuf,
+    report: crate::stop_report::Report,
+}
+
+impl StopReport {
+    fn record(&mut self, phase: &'static str) {
+        self.report.record(&self.path, phase);
+    }
+}
+
 struct Config {
     owner: RawFd,
     exit: RawFd,
     module_pid: libc::pid_t,
     inherited: Vec<RawFd>,
+    stop_report: Option<std::path::PathBuf>,
+    keeper: bool,
     command: Command,
 }
 
@@ -223,7 +244,7 @@ impl Config {
                     )
                 })
         };
-        if args.len() < 5 {
+        if args.len() < 7 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "host_supervisor_missing_command",
@@ -255,13 +276,26 @@ impl Config {
                 "host_supervisor_descriptor_collision",
             ));
         }
-        let mut command = Command::new(&args[4]);
-        command.args(&args[5..]);
+        let stop_report = (!args[4].is_empty()).then(|| std::path::PathBuf::from(&args[4]));
+        let keeper = match args[5].to_str() {
+            Some("owner") => false,
+            Some("keeper") => true,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "host_supervisor_invalid_mode",
+                ))
+            }
+        };
+        let mut command = Command::new(&args[6]);
+        command.args(&args[7..]);
         Ok(Self {
             owner,
             exit,
             module_pid,
             inherited,
+            stop_report,
+            keeper,
             command,
         })
     }
@@ -288,6 +322,21 @@ pub(super) fn entry(args: Vec<OsString>) -> i32 {
                 libc::close(gate);
             }
             config.inherited.retain(|fd| *fd != gate);
+        }
+        // A keeper's parent is its holder, which launched it from its main thread. On Linux
+        // the kernel signals the keeper when that thread ends, beside the PID watch below;
+        // either one runs the stop ladder. Set before the watch registers, so a holder that
+        // ends in between is caught by the parent check that follows it.
+        #[cfg(target_os = "linux")]
+        if config.keeper
+            && unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, crate::control::PARENT_DEATH) } < 0
+        {
+            let error = diagnostic::last(Call::ParentDeathSignal);
+            report_failure(config.exit, &error);
+            let _ = word(config.owner, crate::OWNER_WATCH_UNAVAILABLE);
+            return Err(io::Error::other(format!(
+                "host_supervisor_owner_watch_unavailable: {error}"
+            )));
         }
         let module_death = match ModuleDeath::register(config.module_pid) {
             Ok(watch) => watch,
@@ -431,6 +480,10 @@ fn run_inner(mut config: Config, module_death: ModuleDeath, exit: RawFd) -> io::
         }
     }
     let mut child = UnreapedChild::new(pid);
+    let mut report = config.stop_report.take().map(|path| StopReport {
+        path,
+        report: crate::stop_report::Report::new(pid),
+    });
     drop(setup_write);
     drop(gate_read);
     for fd in config.inherited.iter().copied().chain(0..3) {
@@ -450,17 +503,20 @@ fn run_inner(mut config: Config, module_death: ModuleDeath, exit: RawFd) -> io::
         setup_read.as_raw_fd(),
         gate_write,
         &module_death,
+        &mut report,
+        config.keeper,
     );
     if !child.reaped {
         #[cfg(feature = "test-support")]
         crate::test_support::owner_event(&format!(
             "stop reason=supervisor return without reap result={result:?}"
         ));
-        let _ = child.stop();
+        let _ = child.stop(report.as_mut());
     }
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn supervise(
     mut owner: Option<UnixStream>,
     exit: RawFd,
@@ -469,6 +525,8 @@ fn supervise(
     setup: RawFd,
     gate: OwnedFd,
     module_death: &ModuleDeath,
+    report: &mut Option<StopReport>,
+    keeper: bool,
 ) -> io::Result<()> {
     let mut gate = Some(gate);
     let mut setup_fd = setup;
@@ -511,7 +569,7 @@ fn supervise(
             crate::test_support::owner_event("kernel module-death event");
             #[cfg(feature = "test-support")]
             crate::test_support::owner_event("stop reason=kernel module death");
-            let status = child.stop()?;
+            let status = child.stop(report.as_mut())?;
             completed(exit, status);
             return Ok(());
         }
@@ -528,7 +586,7 @@ fn supervise(
                         crate::test_support::owner_event("owner EOF");
                         #[cfg(feature = "test-support")]
                         crate::test_support::owner_event("stop reason=startup connection closed");
-                        let status = child.stop()?;
+                        let status = child.stop(report.as_mut())?;
                         completed(exit, status);
                         return Ok(());
                     }
@@ -595,7 +653,19 @@ fn supervise(
                     // the host stopped before its setup report, an 8-second alarm stops
                     // it here. The alarm bounds this stopped host even if the kernel
                     // module-death handling is deliberately disabled.
-                    let status = child.stop()?;
+                    let status = child.stop(report.as_mut())?;
+                    completed(exit, status);
+                    return Ok(());
+                }
+                if keeper && event.signal == control::PARENT_DEATH {
+                    // The kernel's parent-death signal names no sender. It counts only once
+                    // the holder really is gone: this keeper's parent is no longer it.
+                    if unsafe { libc::getppid() } == module_death.pid() {
+                        continue;
+                    }
+                    #[cfg(feature = "test-support")]
+                    crate::test_support::owner_event("stop reason=keeper parent death signal");
+                    let status = child.stop(report.as_mut())?;
                     completed(exit, status);
                     return Ok(());
                 }
@@ -605,7 +675,7 @@ fn supervise(
                 if event.signal == control::STOP {
                     #[cfg(feature = "test-support")]
                     crate::test_support::owner_event("stop reason=module STOP command");
-                    let status = child.stop()?;
+                    let status = child.stop(report.as_mut())?;
                     completed(exit, status);
                     return Ok(());
                 }
@@ -675,7 +745,7 @@ fn supervise(
                         exit,
                         &io::Error::new(io::Error::from_raw_os_error(-stage).kind(), failure),
                     );
-                    let status = child.stop()?;
+                    let status = child.stop(report.as_mut())?;
                     completed(exit, status);
                     word(owner_fd, stage)?;
                     return Ok(());
@@ -711,7 +781,7 @@ fn supervise(
                     libc::_exit(73);
                 }
             }
-            child.stop()?;
+            child.stop(None)?;
             let _ = frame(exit, control::DONE, 0);
             if owner.is_some() {
                 let _ = word(owner_fd, -libc::ECHILD);

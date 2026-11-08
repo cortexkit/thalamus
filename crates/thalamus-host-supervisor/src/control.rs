@@ -14,6 +14,10 @@ pub(crate) const TERM: i32 = libc::SIGUSR1;
 pub(crate) const KILL: i32 = libc::SIGUSR2;
 pub(crate) const PAUSE: i32 = libc::SIGURG;
 pub(crate) const KILL_HOST: i32 = libc::SIGWINCH;
+// A keeper asks the kernel for this signal when its holder's main thread ends (Linux
+// `PR_SET_PDEATHSIG`). It carries no sender, so the keeper acts on it only once its parent
+// is no longer the holder.
+pub(crate) const PARENT_DEATH: i32 = libc::SIGHUP;
 pub(crate) const EXIT: i32 = 0;
 pub(crate) const DONE: i32 = -1;
 pub(crate) const DIAGNOSTIC: i32 = -2;
@@ -27,13 +31,22 @@ pub(crate) fn signals() -> &'static [i32] {
             KILL,
             PAUSE,
             KILL_HOST,
+            PARENT_DEATH,
             libc::SIGCHLD,
             libc::SIGALRM,
         ]
     }
     #[cfg(not(feature = "test-support"))]
     {
-        &[STOP, TERM, KILL, PAUSE, KILL_HOST, libc::SIGCHLD]
+        &[
+            STOP,
+            TERM,
+            KILL,
+            PAUSE,
+            KILL_HOST,
+            PARENT_DEATH,
+            libc::SIGCHLD,
+        ]
     }
 }
 

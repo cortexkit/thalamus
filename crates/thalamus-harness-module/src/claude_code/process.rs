@@ -336,7 +336,11 @@ impl StderrTail {
 }
 
 /// Start Claude Code as `spec` says, in the module's process group, watched so it stops when
-/// the module does.
+/// the module does. Its pid and start time are written to [`launch_record_file`] once its
+/// identity is captured and before it is let go to run Claude Code, so a later launch of the
+/// session, by this module or the next one, knows which process it must outlast
+/// ([`earlier_launch`]). If the module dies before the record is written, the process never
+/// runs Claude Code: its supervisor stops it.
 pub fn start(spec: &Spec) -> Result<Started, String> {
     prepare_folder(&spec.folder).map_err(|error| format!("Claude Code's folder: {error}"))?;
     spec.write_launch_files()
@@ -350,9 +354,27 @@ pub fn start(spec: &Spec) -> Result<Started, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child =
-        OwnedAsyncChild::spawn_watched_with(&mut command, &[], identity::HostEnvironment::Clear)
-            .map_err(|error| format!("starting Claude Code: {error}"))?;
+    let options = identity::WatchOptions {
+        // When the supervisor stops Claude Code itself (the module died), it lists what
+        // Claude Code started here; those processes are never signalled.
+        stop_report: Some(stop_report_file(&spec.folder)),
+        keeper: false,
+    };
+    let mut child = OwnedAsyncChild::spawn_watched_recorded(
+        &mut command,
+        &[],
+        identity::HostEnvironment::Clear,
+        &options,
+        |launched| {
+            #[cfg(test)]
+            tests::launch_point("before_record", launched);
+            record_launch(&spec.folder, launched)?;
+            #[cfg(test)]
+            tests::launch_point("after_record", launched);
+            Ok(())
+        },
+    )
+    .map_err(|error| format!("starting Claude Code: {error}"))?;
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
@@ -371,6 +393,133 @@ pub fn start(spec: &Spec) -> Result<Started, String> {
 /// How long a stop waits after each step: closing stdin (Claude Code ends a headless
 /// session when its input ends), then a polite signal, then a forced one.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// The file naming the session's last launched Claude Code: its pid and start time, written
+/// before that process was let go to run ([`start`]).
+pub fn launch_record_file(folder: &Path) -> PathBuf {
+    folder.join("launch-identity.json")
+}
+
+/// What the last stop of the session's Claude Code found it had started: its direct
+/// children before each signal, which no stop signals.
+pub fn stop_report_file(folder: &Path) -> PathBuf {
+    folder.join("stop-report.json")
+}
+
+/// The launch record's shape. `version` lets a later build read an earlier build's record.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchRecord {
+    version: u32,
+    process: identity::ProcessIdentity,
+}
+
+/// Write `launched` as the session's last launch, durably: under a temporary name, synced,
+/// renamed into place and the folder synced, readable by this user alone.
+pub(crate) fn record_launch(
+    folder: &Path,
+    launched: &identity::ProcessIdentity,
+) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(&LaunchRecord {
+        version: 1,
+        process: launched.clone(),
+    })?;
+    let path = launch_record_file(folder);
+    let partial = folder.join(format!(".launch-identity.json.{}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&partial)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&partial, &path)?;
+    std::fs::File::open(folder)?.sync_all()
+}
+
+/// The session's last launched Claude Code, as [`start`] recorded it: `None` when no
+/// launch was ever recorded. A record that can't be read is an error, never taken for none:
+/// the process it named may still run.
+pub fn earlier_launch(folder: &Path) -> Result<Option<identity::ProcessIdentity>, String> {
+    let path = launch_record_file(folder);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let record: LaunchRecord =
+        serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    if record.version != 1 {
+        return Err(format!(
+            "{}: launch record version {} is not one this build reads",
+            path.display(),
+            record.version
+        ));
+    }
+    Ok(Some(record.process))
+}
+
+/// The stop report the module writes when it stops Claude Code itself, in the shape the
+/// supervisor writes its own (`thalamus-host-supervisor`'s `stop_report`): Claude Code's
+/// direct children before each signal, which are only reported.
+pub struct StopReport {
+    path: PathBuf,
+    host: u32,
+    phases: Vec<Value>,
+}
+
+impl StopReport {
+    pub fn new(folder: &Path, host: u32) -> Self {
+        Self {
+            path: stop_report_file(folder),
+            host,
+            phases: Vec::new(),
+        }
+    }
+
+    /// List `host`'s direct children as `phase` and rewrite the report. Answers what was
+    /// found, so the caller can log it; a scan or write that fails is logged, never fatal.
+    pub fn record(
+        &mut self,
+        host: &identity::ProcessIdentity,
+        phase: &str,
+    ) -> Vec<identity::ProcessIdentity> {
+        let children = identity::direct_children(host).unwrap_or_else(|error| {
+            tracing::warn!(target: "claude_code", pid = host.pid, %error, "Claude Code's children couldn't be listed");
+            Vec::new()
+        });
+        self.phases.push(serde_json::json!({
+            "phase": phase,
+            "children": children.iter().map(|child| serde_json::json!({
+                "pid": child.pid,
+                "start": child.start,
+                "group": child.group,
+                "uid": child.uid,
+                "leads_group": child.group == child.pid,
+            })).collect::<Vec<_>>(),
+        }));
+        let report = serde_json::json!({
+            "version": 1,
+            "host": {"pid": self.host},
+            "phases": self.phases,
+        });
+        let partial = self
+            .path
+            .with_file_name(format!(".stop-report.json.{}", std::process::id()));
+        let written = write_private(&partial, format!("{report}\n").as_bytes())
+            .and_then(|()| std::fs::rename(&partial, &self.path));
+        if let Err(error) = written {
+            tracing::warn!(target: "claude_code", path = %self.path.display(), %error, "Claude Code's stop report wasn't written");
+        }
+        children
+    }
+}
 
 /// Signal Claude Code's own process (never its group) with `signal`, reporting only whether
 /// something received it.
@@ -539,6 +688,242 @@ pub(crate) mod tests {
             "CLAUDE_CODE_OAUTH_TOKEN",
         ] {
             assert!(!env.contains_key(name), "{name}");
+        }
+    }
+
+    /// A stand-in module process sets this to stop at a named point of [`start`]: before
+    /// the launch record is written, or after it and before the process is let go to run.
+    type LaunchHook = Box<dyn Fn(&str, &identity::ProcessIdentity) + Send>;
+    static LAUNCH_HOOK: std::sync::Mutex<Option<LaunchHook>> = std::sync::Mutex::new(None);
+
+    pub(crate) fn launch_point(point: &str, launched: &identity::ProcessIdentity) {
+        if let Some(hook) = LAUNCH_HOOK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            hook(point, launched);
+        }
+    }
+
+    /// A process's group and session, as `/proc/<pid>/stat` names them.
+    #[cfg(target_os = "linux")]
+    fn group_and_session(pid: u32) -> (u32, u32) {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let fields: Vec<&str> = stat
+            .rsplit_once(") ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .collect();
+        (fields[2].parse().unwrap(), fields[3].parse().unwrap())
+    }
+
+    /// The device and inode each of `pid`'s standard descriptors names.
+    #[cfg(target_os = "linux")]
+    fn standard_files(pid: u32) -> Vec<Option<(u64, u64)>> {
+        use std::os::unix::fs::MetadataExt;
+        (0..3)
+            .map(|fd| {
+                std::fs::metadata(format!("/proc/{pid}/fd/{fd}"))
+                    .ok()
+                    .map(|meta| (meta.dev(), meta.ino()))
+            })
+            .collect()
+    }
+
+    /// Claude Code stays in the module's process group and session, the containment the
+    /// daemon keeps and ends, and holds neither the module's stdout nor its stderr. Its
+    /// launch is recorded under its own identity, which is proven gone once it is reaped.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn claude_code_stays_in_the_modules_group_and_session_and_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = script(dir.path(), "claude", "exec sleep 30");
+        let spec = script_spec(dir.path(), executable);
+        let mut started = start_script(&spec).await;
+        let me = std::process::id();
+        let pid = started.process.identity().pid;
+        assert_eq!(group_and_session(pid), group_and_session(me));
+        let module_stdio = standard_files(me);
+        for (fd, file) in standard_files(pid).into_iter().enumerate() {
+            if let Some(file) = file {
+                assert!(
+                    !module_stdio[1..].contains(&Some(file)),
+                    "Claude Code's fd {fd} is the module's stdout or stderr"
+                );
+            }
+        }
+        assert_eq!(
+            earlier_launch(&spec.folder).unwrap().as_ref(),
+            Some(started.process.identity())
+        );
+        let _ = started.child.start_kill();
+        let _ = started.child.wait().await;
+        assert!(identity::proven_gone(
+            &earlier_launch(&spec.folder).unwrap().unwrap()
+        ));
+    }
+
+    /// The record is whole or absent, and a record this build can't read is an error, never
+    /// taken for "no earlier launch".
+    #[test]
+    fn a_launch_record_reads_back_and_an_unreadable_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(earlier_launch(dir.path()).unwrap(), None);
+        let recorded = identity::ProcessIdentity {
+            pid: 4100,
+            start: "boot:77".into(),
+            group: 4000,
+            uid: 501,
+        };
+        record_launch(dir.path(), &recorded).unwrap();
+        assert_eq!(earlier_launch(dir.path()).unwrap(), Some(recorded));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(launch_record_file(dir.path()))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::write(launch_record_file(dir.path()), b"{\"version\":1").unwrap();
+        assert!(earlier_launch(dir.path()).is_err());
+        std::fs::write(
+            launch_record_file(dir.path()),
+            br#"{"version":2,"process":{"pid":4100,"start":"boot:77","group":4000,"uid":501}}"#,
+        )
+        .unwrap();
+        assert!(earlier_launch(dir.path()).is_err());
+    }
+
+    /// A module killed at `point` of a launch: after Claude Code's identity is captured and
+    /// before its launch record is written, or after the record and before Claude Code is let
+    /// go to run. The supervisor stops the waiting process, so no Claude Code ever ran; when
+    /// the record was written it names that process, now proven gone. A launch that recorded
+    /// only after letting Claude Code run would show in the stand-in's marker.
+    #[cfg(target_os = "linux")]
+    fn kill_mid_launch(test: &str, label: &str, point: &'static str) {
+        use thalamus_harness::test_support::owner_death;
+        let scratch = crate::tests::scratch::scratch(label);
+        // The stand-in works in the parent's scratch folder, the one its ready file is in.
+        let body =
+            |base: &Path| format!("echo ran > '{}'\nexec sleep 30", base.join("ran").display());
+        if let Some(ready) = owner_death::run(test, &scratch) {
+            let base = ready.parent().unwrap().to_path_buf();
+            let executable = script(&base, "claude", &body(&base));
+            let spec = Spec {
+                folder: base.join("session"),
+                ..script_spec(&base, executable)
+            };
+            *LAUNCH_HOOK.lock().unwrap() = Some(Box::new(move |at, launched| {
+                if at == point {
+                    owner_death::publish_and_park(&ready, std::slice::from_ref(launched));
+                }
+            }));
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let _ = start(&spec);
+            });
+            panic!("the launch passed {point} without parking");
+        }
+        assert!(
+            !scratch.join("ran").exists(),
+            "Claude Code ran although the module died at {point}"
+        );
+        let recorded = earlier_launch(&scratch.join("session")).unwrap();
+        match point {
+            "before_record" => assert_eq!(recorded, None),
+            _ => assert!(identity::proven_gone(
+                &recorded.expect("the record was written")
+            )),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_module_killed_before_the_launch_record_leaves_no_claude_code() {
+        kill_mid_launch(
+            "claude_code::process::tests::a_module_killed_before_the_launch_record_leaves_no_claude_code",
+            "claude-killed-before-record",
+            "before_record",
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_module_killed_after_the_launch_record_leaves_its_claude_code_recorded_and_gone() {
+        kill_mid_launch(
+            "claude_code::process::tests::a_module_killed_after_the_launch_record_leaves_its_claude_code_recorded_and_gone",
+            "claude-killed-after-record",
+            "after_record",
+        );
+    }
+
+    /// A module that dies while Claude Code runs: the supervisor stops Claude Code by its own
+    /// pid with its ladder, and lists in its stop report what Claude Code started, which it
+    /// never signals. The child here outlives the stop and finishes on its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_module_death_stops_claude_code_by_its_pid_and_reports_what_it_started() {
+        use thalamus_harness::test_support::owner_death;
+        const TEST: &str = "claude_code::process::tests::a_module_death_stops_claude_code_by_its_pid_and_reports_what_it_started";
+        let scratch = crate::tests::scratch::scratch("claude-module-death");
+        let done = scratch.join("child-done");
+        let folder = scratch.join("session");
+        if let Some(ready) = owner_death::run(TEST, &scratch) {
+            // The stand-in works in the parent's scratch folder, the one its ready file is in.
+            let base = ready.parent().unwrap().to_path_buf();
+            // The child Claude Code starts finishes on its own after 3 s; a signal to it, or
+            // to the group it shares, would end it before it writes its marker.
+            let body = format!(
+                "(sleep 3; echo done > '{}') &\nexec sleep 30",
+                base.join("child-done").display()
+            );
+            let executable = script(&base, "claude", &body);
+            let spec = Spec {
+                folder: base.join("session"),
+                ..script_spec(&base, executable)
+            };
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let started = start(&spec).unwrap();
+                // The background child exists once the shell has forked it.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while identity::direct_children(started.process.identity())
+                    .unwrap()
+                    .is_empty()
+                {
+                    assert!(std::time::Instant::now() < deadline, "no child started");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                owner_death::publish_and_park(&ready, &[started.process.identity().clone()]);
+            });
+        }
+        let report: Value =
+            serde_json::from_slice(&std::fs::read(stop_report_file(&folder)).unwrap()).unwrap();
+        let phases = report["phases"].as_array().unwrap();
+        assert_eq!(phases.len(), 2, "{report}");
+        assert_eq!(phases[0]["phase"], "before_sigterm");
+        assert_eq!(phases[1]["phase"], "before_sigkill");
+        // Before SIGTERM the child is listed, in Claude Code's (the module's) group. By the
+        // SIGKILL step Claude Code has exited and the child is no longer its own, so that
+        // phase lists nothing new.
+        let first = phases[0]["children"].as_array().unwrap();
+        assert_eq!(first.len(), 1, "{report}");
+        assert_eq!(first[0]["leads_group"], false, "{report}");
+        for child in phases[1]["children"].as_array().unwrap() {
+            assert!(first.contains(child), "{report}");
+        }
+        // The supervisor stopped Claude Code alone: its child finishes its own work.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child Claude Code started never finished: it was signalled"
+            );
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 

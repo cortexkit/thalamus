@@ -54,6 +54,7 @@ mod recovery;
 pub use owned::{OwnedAsyncChild, OwnedChild, OwnedProcess, ProcessEvent};
 pub use recovery::{recovery_snapshot, report_recovery, RecoveryReport};
 pub use thalamus_host_supervisor::Environment as HostEnvironment;
+pub use thalamus_host_supervisor::{WatchOptions, KEEPER_GRACE, REAP_MARGIN};
 
 /// Why an identity could not be read or does not grant signalling authority. Each host maps
 /// these onto its own error type's variants of the same names.
@@ -316,6 +317,49 @@ fn started_after(child: &str, parent: &str) -> bool {
     } else {
         child_head == parent_head && child_tail >= parent_tail
     }
+}
+
+/// Whether the process `recorded` names is proven gone: an identity read succeeded and found
+/// no process at its PID (a zombie reads as gone), or one whose start time differs, which is
+/// another process that reused the PID. A failed read is never proof, and neither is a live
+/// process with the same PID and start time whose other fields differ. A process proven gone
+/// this way was never signalled for it: a reused PID grants nothing.
+pub fn proven_gone(recorded: &ProcessIdentity) -> bool {
+    proven_gone_with(recorded, read_identity)
+}
+
+/// [`proven_gone`] with the identity read passed in, so tests can make it fail.
+pub fn proven_gone_with(
+    recorded: &ProcessIdentity,
+    read: impl FnOnce(u32) -> Result<Option<ProcessIdentity>, IdentityError>,
+) -> bool {
+    match read(recorded.pid) {
+        Ok(None) => true,
+        Ok(Some(current)) => current.start != recorded.start,
+        Err(_) => false,
+    }
+}
+
+/// The parent's live direct children that started after it and belong to this user, each
+/// with its identity (`group == pid` when it leads a group of its own). A stop that signals
+/// the parent's PID alone leaves them running; they were found by scanning the process
+/// table, not created by us, so they are only ever reported, never signalled.
+pub fn direct_children(parent: &ProcessIdentity) -> Result<Vec<ProcessIdentity>, IdentityError> {
+    let uid = current_uid()?;
+    let mut children = Vec::new();
+    for pid in candidate_children(parent.pid)? {
+        let Ok(Some((child, parent_pid))) = read_process(pid) else {
+            continue;
+        };
+        if parent_pid == parent.pid
+            && child.uid == uid
+            && started_after(&child.start, &parent.start)
+        {
+            children.push(child);
+        }
+    }
+    children.sort_by_key(|child| child.pid);
+    Ok(children)
 }
 
 /// The parent's direct children that lead their own process group. A host whose tools run

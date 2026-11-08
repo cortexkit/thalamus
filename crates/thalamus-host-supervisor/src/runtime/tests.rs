@@ -34,7 +34,7 @@ fn stop_ladder_signals_the_host_pid_and_never_the_module_group() {
         "the host did not join the stand-in module's group"
     );
     let mut child = UnreapedChild::new(host.id() as i32);
-    let status = child.stop().unwrap();
+    let status = child.stop(None).unwrap();
     let module_alive = module.try_wait().unwrap().is_none();
     if module_alive {
         module.kill().unwrap();

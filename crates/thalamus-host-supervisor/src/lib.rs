@@ -2,8 +2,35 @@
 //! hidden entry; tests build only this libc-only crate's small fixture binary.
 
 pub const SUPERVISOR_ARGUMENT: &str = "--internal-thalamus-host-supervisor";
-pub const SUPERVISOR_PROTOCOL: &str = "thalamus-host-supervisor/2";
+/// Version 3 adds two launch arguments: the stop report's path and the watch mode
+/// ([`WatchOptions`]).
+pub const SUPERVISOR_PROTOCOL: &str = "thalamus-host-supervisor/3";
 pub const VERSION_SKEW_EXIT_CODE: i32 = 78;
+
+/// The supervisor's stop ladder: SIGTERM to the host's PID, then SIGKILL this long after,
+/// then reap. The grace is when SIGKILL is sent, not a bound on the host's disappearance.
+/// A keeper stops its host with the same ladder.
+pub const KEEPER_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long a process may take, after the SIGKILL of a stop ladder, until an identity read
+/// proves it gone. A killed process still has to be torn down and reaped (a zombie reads as
+/// gone). Every ladder (the supervisor's and a keeper's, a holder's after its keeper died, and
+/// Claude Code's own stop) counts on this margin when it bounds how long a stop takes.
+pub const REAP_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a supervisor launch does beyond starting the host and stopping it with its ladder.
+#[derive(Clone, Debug, Default)]
+pub struct WatchOptions {
+    /// Where to write the stop report: the host's direct children, listed before SIGTERM
+    /// and again before SIGKILL whenever the supervisor stops the host. None writes no
+    /// report.
+    pub stop_report: Option<std::path::PathBuf>,
+    /// Launched as a keeper: the process that launches the supervisor is a holder that
+    /// must launch it from its main thread, and on Linux the supervisor also asks the
+    /// kernel for a signal when that thread ends (`PR_SET_PDEATHSIG`), beside the watch on
+    /// its PID every supervisor keeps.
+    pub keeper: bool,
+}
 static MODULE_BUILD_IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 #[derive(Clone, Copy)]
@@ -171,6 +198,8 @@ mod launch;
 mod notice;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod runtime;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod stop_report;
 
 #[cfg(all(
     feature = "test-support",
@@ -235,6 +264,17 @@ pub(crate) fn errno() -> i32 {
         {
             *libc::__error()
         }
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    /// The production values of the ladder's bounds: a 500 ms grace before SIGKILL, and a
+    /// two-second margin from SIGKILL to the process being proven gone.
+    #[test]
+    fn the_ladder_bounds_keep_their_production_values() {
+        assert_eq!(super::KEEPER_GRACE, std::time::Duration::from_millis(500));
+        assert_eq!(super::REAP_MARGIN, std::time::Duration::from_secs(2));
     }
 }
 

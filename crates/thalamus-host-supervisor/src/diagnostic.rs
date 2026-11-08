@@ -47,6 +47,7 @@ calls! {
     SignalRead = 32 => "read (signal records)",
     ReadTimeout = 33 => "setsockopt SO_RCVTIMEO (startup timeout)",
     SocketNonblocking = 35 => "UnixStream::set_nonblocking (startup socket)",
+    ParentDeathSignal = 36 => "prctl PR_SET_PDEATHSIG (keeper)",
 }
 
 /// A call label carried separately from the unchanged numeric errno reply.

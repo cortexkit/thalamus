@@ -388,3 +388,51 @@ fn exited_process_eperm_is_not_an_error() {
     });
     assert!(!sent.expect("an exited process is not a signal error"));
 }
+
+/// Proven gone means a successful read that finds no process at the recorded PID, or one
+/// with another start time (a reused PID). A failed read is never proof, and neither is the
+/// same PID and start time with another field changed.
+#[test]
+fn only_a_successful_read_proves_a_process_gone() {
+    let recorded = ProcessIdentity {
+        pid: 4100,
+        start: "boot:77".into(),
+        group: 4000,
+        uid: 501,
+    };
+    assert!(proven_gone_with(&recorded, |_| Ok(None)));
+    let reused = ProcessIdentity {
+        start: "boot:78".into(),
+        ..recorded.clone()
+    };
+    assert!(proven_gone_with(&recorded, |_| Ok(Some(reused))));
+    assert!(!proven_gone_with(&recorded, |_| Ok(Some(recorded.clone()))));
+    let regrouped = ProcessIdentity {
+        group: 4001,
+        ..recorded.clone()
+    };
+    assert!(!proven_gone_with(&recorded, |_| Ok(Some(regrouped))));
+    assert!(!proven_gone_with(&recorded, |_| Err(IdentityError::Io(
+        io::Error::other("unreadable")
+    ))));
+}
+
+/// A direct child of ours is listed with its identity; a child that left our group would
+/// show it leads one of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_children_lists_a_child_with_its_identity() {
+    let me = read_identity(std::process::id()).unwrap().unwrap();
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let children = direct_children(&me).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    let found = children
+        .iter()
+        .find(|entry| entry.pid == child.id())
+        .expect("the child is listed");
+    assert_eq!(found.group, me.group);
+}

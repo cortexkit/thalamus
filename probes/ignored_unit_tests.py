@@ -331,6 +331,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_takes_a_steer_into_the_running_turn",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_stops_a_running_turn",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_resumes_after_a_module_restart",
+    # The same rig: after a restart, the next --resume waits until the Claude Code launched
+    # before it is proven gone, held with health Degraded past the barrier's bound.
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_resume_waits_for_the_earlier_process_and_launches_once",
     # The same rig: a head started with harness.host_start stays idle with no Claude Code
     # until its first send, is adopted on its plan only (another plan is plan_drift), and
     # takes its first message from a plan-named sender as an ordered delivery list, read

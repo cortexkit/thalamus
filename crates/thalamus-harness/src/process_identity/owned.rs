@@ -303,15 +303,38 @@ impl OwnedChild {
         inherited_fds: &[i32],
         environment: super::HostEnvironment,
     ) -> Result<Self, IdentityError> {
+        Self::spawn_watched_recorded(
+            command,
+            inherited_fds,
+            environment,
+            &super::WatchOptions::default(),
+            |_| Ok(()),
+        )
+    }
+
+    /// [`Self::spawn_watched_with`], with `options` for the supervisor, and `record` called
+    /// with the child's identity once it is captured and before START lets the child exec.
+    /// A launch that must survive the module's death in a record (so the next instance
+    /// knows which process to wait for) writes it there: a kill at any point leaves either
+    /// no host running or a record of it. When `record` fails, the child is killed before
+    /// it ever execs and the launch fails.
+    pub fn spawn_watched_recorded(
+        command: &mut std::process::Command,
+        inherited_fds: &[i32],
+        environment: super::HostEnvironment,
+        options: &super::WatchOptions,
+        record: impl FnOnce(&ProcessIdentity) -> io::Result<()>,
+    ) -> Result<Self, IdentityError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let target = crate::owner_watch::supervisor_target()?;
-            let watch = crate::owner_watch::PreparedWatch::install(
+            let watch = crate::owner_watch::PreparedWatch::install_with(
                 command,
                 &target.executable,
                 &target.identity,
                 inherited_fds,
                 environment,
+                options,
             )?;
             let mut supervisor = command.spawn()?;
             let stdin = supervisor.stdin.take();
@@ -325,6 +348,10 @@ impl OwnedChild {
                     return Err(error);
                 }
             };
+            if let Err(error) = record(&identity) {
+                let _ = watch.kill_host();
+                return Err(error.into());
+            }
             watch.start()?;
             Ok(Self {
                 process: OwnedProcess::new(identity, Child::Watched(watch)),
@@ -335,7 +362,7 @@ impl OwnedChild {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (command, inherited_fds, environment);
+            let _ = (command, inherited_fds, environment, options, record);
             Err(IdentityError::UnsupportedPlatform)
         }
     }
@@ -448,8 +475,30 @@ impl OwnedAsyncChild {
         inherited_fds: &[i32],
         environment: super::HostEnvironment,
     ) -> Result<Self, IdentityError> {
-        let mut child =
-            OwnedChild::spawn_watched_with(command.as_std_mut(), inherited_fds, environment)?;
+        Self::spawn_watched_recorded(
+            command,
+            inherited_fds,
+            environment,
+            &super::WatchOptions::default(),
+            |_| Ok(()),
+        )
+    }
+
+    /// Tokio pipes with [`OwnedChild::spawn_watched_recorded`].
+    pub fn spawn_watched_recorded(
+        command: &mut tokio::process::Command,
+        inherited_fds: &[i32],
+        environment: super::HostEnvironment,
+        options: &super::WatchOptions,
+        record: impl FnOnce(&ProcessIdentity) -> io::Result<()>,
+    ) -> Result<Self, IdentityError> {
+        let mut child = OwnedChild::spawn_watched_recorded(
+            command.as_std_mut(),
+            inherited_fds,
+            environment,
+            options,
+            record,
+        )?;
         Ok(Self {
             process: child.process(),
             stdin: child

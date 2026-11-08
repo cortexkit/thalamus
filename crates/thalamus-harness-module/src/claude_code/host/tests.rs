@@ -117,6 +117,7 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         syncing: tokio::sync::Mutex::new(()),
         wake: tokio::sync::Notify::new(),
         closed: AtomicBool::new(false),
+        barrier_since: Mutex::new(None),
     });
     host.sessions
         .lock()
@@ -224,10 +225,14 @@ async fn an_unregistered_session_asks_for_a_relaunch_and_a_process_needs_its_wir
         HostState::Idle
     );
     // Without the gateway no process starts, so nothing is accepted or handed over.
-    let error = host.ensure_running(&session).await.unwrap_err();
+    let Err(StartError::Failed(error)) = host.ensure_running(&session).await else {
+        panic!("a process started without the gateway");
+    };
     assert!(error.contains("gateway"), "{error}");
     host.set_gateway("http://127.0.0.1:9");
-    let error = host.ensure_running(&session).await.unwrap_err();
+    let Err(StartError::Failed(error)) = host.ensure_running(&session).await else {
+        panic!("a process started without the MCP server");
+    };
     assert!(error.contains("MCP"), "{error}");
 }
 
@@ -554,6 +559,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         syncing: tokio::sync::Mutex::new(()),
         wake: tokio::sync::Notify::new(),
         closed: AtomicBool::new(false),
+        barrier_since: Mutex::new(None),
     });
     host.sessions
         .lock()
@@ -765,4 +771,187 @@ async fn deleting_a_session_waits_for_astrocytes_acknowledgement_and_an_hour() {
             .await
     );
     assert!(unknown_folder.exists());
+}
+
+/// A delivery for `session` that starts a run.
+fn starting_delivery(session: &SessionId, id: &str) -> DeliveryRequest {
+    use thalamus_harness::{
+        contract::{DeliveryClass, DeliveryOrigin},
+        ledger::DeliveryCaller,
+    };
+    DeliveryRequest {
+        delivery_id: DeliveryId(id.into()),
+        session: session.clone(),
+        class: DeliveryClass::Queue,
+        origin: DeliveryOrigin::Person,
+        text: "hello".into(),
+        template: None,
+        caller: DeliveryCaller::Core,
+        hold_limit: None,
+        model: None,
+    }
+}
+
+/// Whether the module's health names `text` anywhere in its report.
+fn health_names(health: &crate::health::Health, text: &str) -> bool {
+    format!("{:?}", health.report()).contains(text)
+}
+
+/// The resume barrier's bound covers every step of the module's own stop of Claude Code
+/// and the margin for the killed process to be reaped: 3 × 5 s + 2 s.
+#[test]
+fn the_resume_barrier_is_three_stop_graces_and_the_reap_margin() {
+    assert_eq!(
+        CLAUDE_CODE_BARRIER,
+        process::STOP_GRACE * 3 + thalamus_harness::process_identity::REAP_MARGIN
+    );
+    assert_eq!(CLAUDE_CODE_BARRIER, Duration::from_secs(17));
+}
+
+/// A session's next launch waits until the Claude Code launched before it is proven gone.
+/// While it isn't, a delivery is held: accepted and handed nothing, nothing started, so the
+/// runner offers it again later. Past the barrier's bound health is Degraded naming the
+/// wait. Once the earlier process is gone the barrier lifts and health with it. A launch
+/// that skipped the barrier would go on to start a process here, which fails for want of
+/// the gateway, and the delivery would be refused rather than held.
+#[tokio::test]
+async fn a_delivery_is_held_until_the_earlier_claude_code_is_proven_gone() {
+    let (dir, host) = host();
+    let health = Arc::new(crate::health::Health::default());
+    host.set_health(health.clone());
+    host.set_barrier_bound(Duration::from_millis(200));
+    let session = session(&host, dir.path());
+    process::prepare_folder(&session.folder).unwrap();
+    // The earlier launch, still running: a process this test started, recorded as the
+    // session's last Claude Code.
+    let mut earlier = thalamus_harness::process_identity::OwnedChild::spawn(
+        std::process::Command::new("/bin/sleep").arg("30"),
+    )
+    .unwrap();
+    let recorded = earlier.process().identity().clone();
+    process::record_launch(&session.folder, &recorded).unwrap();
+
+    let receipt = host
+        .deliver("key", starting_delivery(&session.handle(), "llmr:held"))
+        .await
+        .expect("a held delivery is accepted, not refused");
+    assert_eq!(receipt.state, ReceiptState::Accepted);
+    assert!(session.running().is_none(), "nothing started");
+    let waiting = format!("earlier process {}", recorded.pid);
+    assert!(health_names(&health, &waiting), "{:?}", health.report());
+    // Offered again while the earlier process still runs, it stays held.
+    assert!(matches!(
+        host.ensure_running(&session).await,
+        Err(StartError::Held)
+    ));
+
+    earlier.kill().unwrap();
+    earlier.wait().unwrap();
+    // Proven gone: the barrier lifts, so the launch goes on to the wiring it lacks here.
+    assert!(matches!(
+        host.ensure_running(&session).await,
+        Err(StartError::Failed(error)) if error.contains("gateway")
+    ));
+    assert!(!health_names(&health, &waiting), "{:?}", health.report());
+}
+
+/// A record whose pid now names another process (its start time differs) is proven gone;
+/// a record that can't be read is not, and holds the launch.
+#[tokio::test]
+async fn a_reused_pid_lifts_the_barrier_and_an_unreadable_record_holds_it() {
+    let (dir, host) = host();
+    host.set_barrier_bound(Duration::from_millis(0));
+    let session = session(&host, dir.path());
+    process::prepare_folder(&session.folder).unwrap();
+    let mut reused = thalamus_harness::process_identity::read_identity(std::process::id())
+        .unwrap()
+        .unwrap();
+    reused.start.push('0');
+    process::record_launch(&session.folder, &reused).unwrap();
+    assert!(host.earlier_launch_gone(&session).await);
+    std::fs::write(process::launch_record_file(&session.folder), b"{").unwrap();
+    assert!(!host.earlier_launch_gone(&session).await);
+}
+
+/// The module's stop of Claude Code signals Claude Code's own pid and nothing else: neither
+/// the module's process group, which Claude Code shares, nor what Claude Code started,
+/// which the stop report lists. A stand-in module, leading its own group, runs the stop,
+/// so a stop that signalled the group would end the stand-in, not this test.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_signals_only_claude_code_and_reports_what_it_started() {
+    use crate::claude_code::process::tests::{script, script_spec};
+    const TEST: &str =
+        "claude_code::host::tests::a_stop_signals_only_claude_code_and_reports_what_it_started";
+    const STANDIN: &str = "THALAMUS_TEST_CLAUDE_STOP_STANDIN";
+    if let Some(base) = std::env::var_os(STANDIN) {
+        let base = std::path::PathBuf::from(base);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let (_dir, host) = host();
+            let session = session(&host, &base);
+            // Claude Code's stand-in ignores its input closing and ends at SIGTERM, after
+            // the stop's first grace; its child outlives that and finishes on its own after
+            // 8 s unless something signals it.
+            let body = format!(
+                "(sleep 8; echo done > '{}') &\nexec sleep 30",
+                base.join("child-done").display()
+            );
+            let executable = script(&base, "claude", &body);
+            let spec = process::Spec {
+                folder: session.folder.clone(),
+                ..script_spec(&base, executable)
+            };
+            let started = process::start(&spec).unwrap();
+            let pid = started.process.identity().clone();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while thalamus_harness::process_identity::direct_children(&pid)
+                .unwrap()
+                .is_empty()
+            {
+                assert!(Instant::now() < deadline, "no child started");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            install(&session, started, crate::claude_code::mcp::Server::new());
+            ClaudeCodeHost::stop_process(&session).await;
+            assert!(thalamus_harness::process_identity::proven_gone(&pid));
+            std::fs::write(
+                base.join("stopped"),
+                std::fs::read(process::stop_report_file(&session.folder)).unwrap(),
+            )
+            .unwrap();
+        });
+        return;
+    }
+    let base = crate::tests::scratch::scratch("claude-stop-pid-only");
+    let log = std::fs::File::create(base.join("standin.log")).unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", TEST, "--nocapture"])
+        .env(STANDIN, &base)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    let mut standin =
+        thalamus_harness::process_identity::OwnedChild::spawn_in_new_session(&mut command).unwrap();
+    let status = standin.wait().unwrap();
+    let log = std::fs::read_to_string(base.join("standin.log")).unwrap_or_default();
+    assert!(
+        status.success(),
+        "the module stand-in didn't finish its stop ({status}): {log}"
+    );
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(base.join("stopped")).unwrap()).unwrap();
+    let phases = report["phases"].as_array().unwrap();
+    assert_eq!(phases[0]["phase"], "before_sigterm", "{report}");
+    let children = phases[0]["children"].as_array().unwrap();
+    assert_eq!(children.len(), 1, "{report}");
+    assert_eq!(children[0]["leads_group"], false, "{report}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !base.join("child-done").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the child Claude Code started never finished: the stop signalled it"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

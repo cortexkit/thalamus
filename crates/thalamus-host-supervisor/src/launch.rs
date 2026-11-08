@@ -1,5 +1,5 @@
 use crate::diagnostic::{self, Call};
-use crate::{control, Environment, ExitNotice, START, SUPERVISOR_ARGUMENT};
+use crate::{control, Environment, ExitNotice, WatchOptions, START, SUPERVISOR_ARGUMENT};
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
 use std::io::{self, Read, Write};
@@ -25,6 +25,7 @@ unsafe impl Send for ExecImage {}
 unsafe impl Sync for ExecImage {}
 
 impl ExecImage {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         command: &Command,
         executable: &Path,
@@ -33,6 +34,7 @@ impl ExecImage {
         exit: RawFd,
         inherited: &[RawFd],
         environment: Environment,
+        options: &WatchOptions,
     ) -> io::Result<Self> {
         let cstring = |value: &std::ffi::OsStr| {
             CString::new(value.as_bytes()).map_err(|_| {
@@ -63,6 +65,13 @@ impl ExecImage {
                     .join(","),
             )
             .unwrap(),
+            cstring(
+                options
+                    .stop_report
+                    .as_deref()
+                    .map_or(std::ffi::OsStr::new(""), |path| path.as_os_str()),
+            )?,
+            CString::new(if options.keeper { "keeper" } else { "owner" }).unwrap(),
             cstring(command.get_program())?,
         ];
         for argument in command.get_args() {
@@ -164,6 +173,26 @@ impl PreparedWatch {
         inherited: &[RawFd],
         environment: Environment,
     ) -> io::Result<Self> {
+        Self::install_with(
+            command,
+            executable,
+            build_identity,
+            inherited,
+            environment,
+            &WatchOptions::default(),
+        )
+    }
+
+    /// [`Self::install`] with what the supervisor does beyond its stop ladder: write a stop
+    /// report, or run as a holder's keeper.
+    pub fn install_with(
+        command: &mut Command,
+        executable: &Path,
+        build_identity: &str,
+        inherited: &[RawFd],
+        environment: Environment,
+        options: &WatchOptions,
+    ) -> io::Result<Self> {
         if inherited.iter().any(|fd| *fd < 3) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -224,6 +253,7 @@ impl PreparedWatch {
             exit_fd,
             inherited,
             environment,
+            options,
         )?;
         unsafe {
             command.pre_exec(move || {
@@ -419,6 +449,14 @@ impl OwnerWatch {
         self.wait_supervisor()?;
         self.exit.after_supervisor_exit()?;
         Ok(Some(status))
+    }
+
+    /// Tests only: close the module's end of the startup socket and nothing else, as a
+    /// module that lost the socket without dying would, so the supervisor sees startup EOF
+    /// alone, with no STOP signal and no module death.
+    #[cfg(feature = "test-support")]
+    pub fn close_startup_only_for_test(&mut self) {
+        crate::close_startup(&mut self.socket);
     }
 
     #[cfg(feature = "test-support")]

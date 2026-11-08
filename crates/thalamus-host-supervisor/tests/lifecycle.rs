@@ -676,6 +676,35 @@ fn startup_socket_is_closed_on_both_sides_before_running() {
     watch.wait_supervisor().unwrap();
 }
 
+/// The startup socket closing before START, with the module alive and no STOP sent, stops
+/// the waiting host: a module that lost its end mid-launch never lets a host it can no
+/// longer command run. The supervisor's startup-EOF stop alone makes that happen here.
+#[test]
+fn startup_eof_before_start_stops_the_waiting_host() {
+    let mut command = host_command();
+    let prepared = PreparedWatch::install(
+        &mut command,
+        Path::new(BINARY),
+        &thalamus_host_supervisor::fixture_build_identity(),
+        &[],
+        Environment::Inherit,
+    )
+    .unwrap();
+    let (mut watch, host) = prepared.finish(command.spawn().unwrap()).unwrap();
+    assert!(alive(host), "the waiting host isn't there");
+    watch.close_startup_only_for_test();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watch.peek_exit().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "startup EOF left the waiting host running"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    watch.wait_supervisor().unwrap();
+    assert!(!alive(host), "the host outlived its supervisor's stop");
+}
+
 fn signal_ack(signal: i32) {
     let (mut watch, _) = launch(&mut host_command());
     assert!(

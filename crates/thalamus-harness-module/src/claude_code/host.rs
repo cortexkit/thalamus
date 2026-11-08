@@ -177,6 +177,45 @@ const WRITE_GRACE: Duration = Duration::from_secs(30);
 /// How long the end of a process's stderr is waited for once it exited.
 const STDERR_GRACE: Duration = Duration::from_secs(1);
 
+/// How long a session's next launch waits for the Claude Code launched before it to be
+/// proven gone before the send is held with health Degraded naming the wait. It covers every
+/// step of the module's own stop (closing stdin, SIGTERM, SIGKILL, each followed by
+/// [`process::STOP_GRACE`]) and the margin for the killed process to be reaped; the
+/// supervisor's shorter ladder, which stops Claude Code when the module dies, fits in it too.
+/// It starts when a send first asks for the launch.
+pub const CLAUDE_CODE_BARRIER: Duration = Duration::from_millis(
+    3 * process::STOP_GRACE.as_millis() as u64
+        + thalamus_harness::process_identity::REAP_MARGIN.as_millis() as u64,
+);
+
+/// How often a held launch reads the earlier process's identity again.
+const BARRIER_POLL: Duration = Duration::from_millis(50);
+
+/// How long one delivery waits for the earlier process before it is held and offered again
+/// at the runner's next pass, so a held session never holds up the pass for the others.
+const BARRIER_INLINE_WAIT: Duration = Duration::from_secs(1);
+
+/// Why a session's process didn't start for a delivery.
+#[derive(Debug)]
+enum StartError {
+    /// The Claude Code launched before for the session isn't proven gone yet; nothing was
+    /// started, and the delivery is held until it is.
+    Held,
+    Failed(String),
+}
+
+impl From<String> for StartError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<&str> for StartError {
+    fn from(error: &str) -> Self {
+        Self::Failed(error.to_owned())
+    }
+}
+
 #[derive(Default)]
 struct State {
     busy: bool,
@@ -276,6 +315,9 @@ struct Session {
     syncing: tokio::sync::Mutex<()>,
     wake: tokio::sync::Notify,
     closed: AtomicBool,
+    /// When a delivery first found the session's earlier Claude Code not yet proven gone;
+    /// cleared once it is.
+    barrier_since: Mutex<Option<Instant>>,
 }
 
 impl Session {
@@ -389,6 +431,8 @@ pub struct ClaudeCodeHost {
     runner: OnceLock<Weak<Runner>>,
     version_checked: tokio::sync::Mutex<bool>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// [`CLAUDE_CODE_BARRIER`], which tests shorten.
+    barrier_bound: Mutex<Duration>,
     me: Weak<Self>,
 }
 
@@ -408,8 +452,69 @@ impl ClaudeCodeHost {
             runner: OnceLock::new(),
             version_checked: tokio::sync::Mutex::new(false),
             sessions: Mutex::new(HashMap::new()),
+            barrier_bound: Mutex::new(CLAUDE_CODE_BARRIER),
             me: me.clone(),
         })
+    }
+
+    /// Tests only: hold a launch with health Degraded after `bound` rather than
+    /// [`CLAUDE_CODE_BARRIER`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_barrier_bound(&self, bound: Duration) {
+        *self.barrier_bound.lock().unwrap_or_else(|p| p.into_inner()) = bound;
+    }
+
+    /// Whether the Claude Code last launched for `session` is proven gone, so a new one may
+    /// start: no launch was ever recorded, or an identity read finds no process with the
+    /// recorded pid and start time. A failed read, or a record that can't be read, is not
+    /// proof. Until proof comes this waits at most [`BARRIER_INLINE_WAIT`] and answers false;
+    /// once the session has waited [`CLAUDE_CODE_BARRIER`] from its first ask, health is
+    /// Degraded naming it, until a later ask finds the proof. Nothing here signals the
+    /// earlier process: it is the module's or its supervisor's to stop.
+    async fn earlier_launch_gone(&self, session: &Session) -> bool {
+        let health_key = format!("claude_code_barrier:{}", session.reference);
+        let since = *session
+            .barrier_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(Instant::now);
+        let bound = *self.barrier_bound.lock().unwrap_or_else(|p| p.into_inner());
+        let inline_until = Instant::now() + BARRIER_INLINE_WAIT;
+        loop {
+            let waiting = match process::earlier_launch(&session.folder) {
+                Ok(None) => None,
+                Ok(Some(earlier)) if thalamus_harness::process_identity::proven_gone(&earlier) => {
+                    None
+                }
+                Ok(Some(earlier)) => Some(format!(
+                    "Claude Code session {} waits for its earlier process {} (started {}) to be proven gone before it starts again",
+                    session.reference, earlier.pid, earlier.start
+                )),
+                Err(error) => Some(format!(
+                    "Claude Code session {} can't read its launch record, so its earlier process isn't proven gone: {error}",
+                    session.reference
+                )),
+            };
+            let Some(waiting) = waiting else {
+                *session
+                    .barrier_since
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = None;
+                if let Some(health) = self.health.get() {
+                    health.host_for(&health_key, None);
+                }
+                return true;
+            };
+            if since.elapsed() >= bound {
+                if let Some(health) = self.health.get() {
+                    health.host_for(&health_key, Some(waiting));
+                }
+            }
+            if Instant::now() >= inline_until {
+                return false;
+            }
+            tokio::time::sleep(BARRIER_POLL).await;
+        }
     }
 
     /// The runner this host reports to.
@@ -610,11 +715,16 @@ impl ClaudeCodeHost {
 
     /// Start `session`'s process unless one runs, answering the running process's start
     /// count. A process that exited is replaced, with `--resume` once Claude Code has
-    /// written the session file.
-    async fn ensure_running(&self, session: &Arc<Session>) -> Result<u64, String> {
+    /// written the session file, and only once the process launched before it is proven
+    /// gone ([`Self::earlier_launch_gone`]); until then nothing starts and the answer is
+    /// [`StartError::Held`].
+    async fn ensure_running(&self, session: &Arc<Session>) -> Result<u64, StartError> {
         let _start = session.starting.lock().await;
         if let Some(live) = session.running() {
             return Ok(live.generation);
+        }
+        if !self.earlier_launch_gone(session).await {
+            return Err(StartError::Held);
         }
         let gateway = self
             .gateway
@@ -629,7 +739,7 @@ impl ClaudeCodeHost {
             .clone()
             .ok_or("the MCP server isn't running")?;
         if let Some(problem) = self.config.plugin_problem() {
-            return Err(problem);
+            return Err(problem.into());
         }
         let host: Arc<dyn Host> = self.me.upgrade().ok_or("the host is shutting down")?;
         self.checked_version().await?;
@@ -697,7 +807,7 @@ impl ClaudeCodeHost {
             Ok(started) => started,
             Err(error) => {
                 tools.server.release(&session.id.to_string());
-                return Err(error);
+                return Err(error.into());
             }
         };
         let generation = install(session, started, tools.server.clone());
@@ -742,8 +852,21 @@ impl ClaudeCodeHost {
         if closed {
             signals.insert(0, None);
         }
+        // Claude Code shares the module's process group, so it is signalled by its own pid
+        // alone. Whatever it started is listed before each signal and left running: it ends
+        // with the daemon's containment, never with a signal from here.
+        let mut report = process::StopReport::new(&session.folder, live.owned.identity().pid);
         for signal in signals {
             if let Some(signal) = signal {
+                let phase = if signal == libc::SIGTERM {
+                    "before_sigterm"
+                } else {
+                    "before_sigkill"
+                };
+                let children = report.record(live.owned.identity(), phase);
+                if !children.is_empty() {
+                    tracing::warn!(target: "claude_code", session = %session.reference, pid = live.owned.identity().pid, ?children, "Claude Code started processes its stop leaves running; they are reported, never signalled");
+                }
                 process::signal(&live.owned, signal);
             }
             let gone = tokio::time::timeout(process::STOP_GRACE, exited.wait_for(|done| *done));
@@ -1478,6 +1601,7 @@ impl Host for ClaudeCodeHost {
             syncing: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
+            barrier_since: Mutex::new(None),
         });
         let replaced = self
             .sessions
@@ -1535,7 +1659,20 @@ impl Host for ClaudeCodeHost {
             .ok_or(DeliverError::SessionGone)?;
         let generation = match self.ensure_running(&session).await {
             Ok(generation) => generation,
-            Err(error) => {
+            Err(StartError::Held) => {
+                // Held, not refused: the delivery is accepted and handed nothing, so the
+                // runner offers it again on its next pass while the session is idle, and it
+                // starts the process then, once the earlier one is proven gone.
+                tracing::info!(target: "claude_code", session = %session.reference, "a delivery waits for the session's earlier Claude Code to be proven gone");
+                return self
+                    .ledger
+                    .lock()
+                    .map_err(|_| DeliverError::TransportUnavailable)?
+                    .accept(request, crate::now())
+                    .map(|admission| admission.receipt)
+                    .map_err(|_| DeliverError::TransportUnavailable);
+            }
+            Err(StartError::Failed(error)) => {
                 tracing::warn!(target: "claude_code", session = %session.reference, %error, "Claude Code couldn't be started for a delivery; it waits");
                 return Err(DeliverError::TransportUnavailable);
             }

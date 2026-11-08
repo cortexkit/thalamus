@@ -577,6 +577,108 @@ async fn real_claude_code_resumes_after_a_module_restart() {
     );
 }
 
+/// After a restart, the session's next `--resume` waits until the Claude Code launched
+/// before it is proven gone. Here that earlier process stays alive past the barrier's
+/// (shortened) bound: the send is held, nothing reaches the model, and health is Degraded
+/// naming the wait. Once the earlier process is gone the send launches Claude Code once and
+/// its turn completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_resume_waits_for_the_earlier_process_and_launches_once() {
+    let mut rig = Rig::start("real-claude-code-barrier").await;
+    let binding = rig.binding("cc-barrier");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:plain]] first turn", "send_id": "cc-b1", "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    rig.restart().await;
+    let health = Arc::new(crate::health::Health::default());
+    rig.host.set_health(health.clone());
+    rig.host
+        .set_barrier_bound(std::time::Duration::from_millis(500));
+    // The session's folder holds the one launch record so far: the first turn's Claude Code,
+    // which the restart stopped. In its place the record now names a process this test
+    // started and keeps alive, standing in for an earlier Claude Code whose exit is paused.
+    let sessions = rig.root.join("claude-code/sessions");
+    let folders: Vec<PathBuf> = std::fs::read_dir(&sessions)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| crate::claude_code::process::launch_record_file(path).exists())
+        .collect();
+    let [folder] = folders.as_slice() else {
+        panic!(
+            "one launched session folder in {}: {folders:?}",
+            sessions.display()
+        );
+    };
+    let first_launch = crate::claude_code::process::earlier_launch(folder)
+        .unwrap()
+        .unwrap();
+    assert!(thalamus_harness::process_identity::proven_gone(
+        &first_launch
+    ));
+    let mut paused = thalamus_harness::process_identity::OwnedChild::spawn(
+        std::process::Command::new("/bin/sleep").arg("120"),
+    )
+    .unwrap();
+    let paused_identity = paused.process().identity().clone();
+    crate::claude_code::process::record_launch(folder, &paused_identity).unwrap();
+    let requests_before = rig.requests().len();
+
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:plain]] held turn", "send_id": "cc-b2", "model": model()}),
+        )
+        .await;
+    let waiting = format!("earlier process {}", paused_identity.pid);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !format!("{:?}", health.report()).contains(&waiting) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "health never named the held launch: {:?}",
+            health.report()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert_eq!(
+        rig.requests().len(),
+        requests_before,
+        "a model request went out while the earlier process lived"
+    );
+    assert_eq!(
+        crate::claude_code::process::earlier_launch(folder).unwrap(),
+        Some(paused_identity.clone()),
+        "a Claude Code launched while the earlier process lived"
+    );
+
+    paused.kill().unwrap();
+    paused.wait().unwrap();
+    let ended = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    let launched = crate::claude_code::process::earlier_launch(folder)
+        .unwrap()
+        .unwrap();
+    assert_ne!(launched.pid, paused_identity.pid);
+    assert_eq!(
+        rig.requests()
+            .iter()
+            .filter(|body| body["messages"].to_string().contains("held turn"))
+            .count(),
+        1,
+        "the held send launched once"
+    );
+    assert!(
+        !format!("{:?}", health.report()).contains(&waiting),
+        "{:?}",
+        health.report()
+    );
+}
+
 /// A session is declared to Astrocyte before Claude Code sends its first request: once its
 /// turn completed, `roots.json` lists it, active, with its config folder's exact path and
 /// its owner, and the file was last written before the stand-in model received anything.
