@@ -155,9 +155,9 @@ pub struct HostChild {
     pub stdout: ChildStdout,
     pub exit: ExitFuture,
     pub record: ProcessRecord,
-    /// The only authority to signal Claude Code's process group; it lapses when the child is
+    /// The only authority to signal Claude Code's own process; it lapses when the child is
     /// reaped, which happens only at the end of [`stop`] or [`stop_process`].
-    pub group: identity::OwnedProcess,
+    pub owned: identity::OwnedProcess,
 }
 
 struct Prepared {
@@ -481,9 +481,9 @@ async fn spawn(prepared: Prepared) -> Result<HostChild, HostError> {
     };
     // The waiter is independent of the exit future: dropping a caller's stream still removes
     // the record once the child exits. It only observes the exit; the stop reaps the child
-    // after its last group signal. An owner crash leaves the durable record for the next
+    // after its last signal. An owner crash leaves the durable record for the next
     // startup sweep to report.
-    let group = child.process();
+    let owned = child.process();
     let waiter = tokio::spawn(async move {
         let status = child.wait_for_exit().await?;
         remove_record(&path).map_err(io::Error::other)?;
@@ -495,35 +495,35 @@ async fn spawn(prepared: Prepared) -> Result<HostChild, HostError> {
         stdout,
         exit,
         record,
-        group,
+        owned,
     })
 }
 
-/// Stops a child that was never admitted: stdin close, TERM, then KILL to its group, and only
-/// then the reap. The child is still unreaped throughout, so its group number is still ours
-/// even if the initial kernel identity read failed.
+/// Stops a child that was never admitted: stdin close, TERM, then KILL to its own PID, and only
+/// then the reap. The child is still unreaped throughout, so its PID is still ours even if the
+/// initial kernel identity read failed.
 async fn abandon(mut child: identity::OwnedAsyncChild, error: HostError) -> HostError {
-    let group = child.process();
+    let owned = child.process();
     drop(child.stdin.take());
     if tokio::time::timeout(STDIN_GRACE, child.wait_for_exit())
         .await
         .is_err()
     {
-        let _ = signal_group(&group, identity::TERM);
+        let _ = signal_host(&owned, identity::TERM);
         if tokio::time::timeout(TERM_GRACE, child.wait_for_exit())
             .await
             .is_err()
         {
-            let _ = signal_group(&group, identity::KILL);
+            let _ = signal_host(&owned, identity::KILL);
         }
     }
-    let _ = signal_group(&group, identity::KILL);
+    let _ = signal_host(&owned, identity::KILL);
     let _ = child.wait().await;
     error
 }
 
-fn signal_group(group: &identity::OwnedProcess, signal: i32) -> Result<bool, HostError> {
-    Ok(identity::signal_owned_process(group, signal)?)
+fn signal_host(owned: &identity::OwnedProcess, signal: i32) -> Result<bool, HostError> {
+    Ok(identity::signal_owned_process(owned, signal)?)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -535,53 +535,54 @@ pub enum StopStep {
 }
 
 /// Closing stdin gives Claude Code a chance to clean up its tool groups. SIGKILL is last:
-/// shell tools have separate groups and cannot be recovered by killing only the CLI group.
+/// shell tools have separate groups, and the stop signals only the CLI's own PID.
 pub async fn stop(child: HostChild) -> Result<StopStep, HostError> {
     let HostChild {
         stdin,
         stdout,
         exit,
         record,
-        group,
+        owned,
     } = child;
     drop(stdin);
     drop(stdout);
-    let step = tokio::task::spawn_blocking(move || stop_recorded(&group, &record, true))
+    let step = tokio::task::spawn_blocking(move || stop_recorded(&owned, &record, true))
         .await
         .map_err(|e| HostError::Worker(e.to_string()))??;
     exit.await?;
     Ok(step)
 }
 
-/// The ladder for this module's own child: every group signal goes through the launch's
-/// authority, which re-checks the leader's identity and lapses once the leader is reaped. The
-/// last step KILLs whatever is left of the group, and only then is the leader reaped.
+/// The ladder for this module's own child: every signal goes through the launch's authority,
+/// which re-checks the child's identity and lapses once the child is reaped. The last step
+/// KILLs the child's own PID, and only then is it reaped. Claude Code stays in the module's
+/// process group, so nothing here signals a group.
 fn stop_recorded(
-    group: &identity::OwnedProcess,
+    owned: &identity::OwnedProcess,
     record: &ProcessRecord,
     stdin_closed: bool,
 ) -> Result<StopStep, HostError> {
     let step = stop_ladder(
         record.process.pid,
         stdin_closed,
-        || Ok(group.peek_exit()?.is_none()),
-        |signal| signal_group(group, signal),
+        || Ok(owned.peek_exit()?.is_none()),
+        |signal| signal_host(owned, signal),
         STDIN_GRACE,
         TERM_GRACE,
     )?;
-    signal_group(group, identity::KILL)?;
-    group.reap()?;
+    signal_host(owned, identity::KILL)?;
+    owned.reap()?;
     Ok(step)
 }
 
 /// The session actor owns standard input and output. After cancelling that actor, stop the
-/// child with EOF, then TERM, then KILL, through the launch's group authority.
+/// child with EOF, then TERM, then KILL, through the launch's authority.
 pub async fn stop_process(
-    group: identity::OwnedProcess,
+    owned: identity::OwnedProcess,
     record: ProcessRecord,
     stdin_closed: bool,
 ) -> Result<StopStep, HostError> {
-    tokio::task::spawn_blocking(move || stop_recorded(&group, &record, stdin_closed))
+    tokio::task::spawn_blocking(move || stop_recorded(&owned, &record, stdin_closed))
         .await
         .map_err(|e| HostError::Worker(e.to_string()))?
 }
@@ -655,7 +656,6 @@ fn is_our_record(path: &Path, record: &ProcessRecord) -> bool {
         && record.process.uid == current_uid().unwrap_or(u32::MAX)
         && record.owner.uid == record.process.uid
         && record.process.pid > 1
-        && record.process.pid == record.process.group
         && record.executable.is_absolute()
         && record.working_dir.is_absolute()
         && record.config_dir.is_absolute()
@@ -726,7 +726,7 @@ fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {
             _ => {}
         }
         // The owner is gone, and with it the unreaped child that was the only authority to
-        // signal this host's group. Report it; a person can stop it from the kept record.
+        // signal this host. Report it; a person can stop it from the kept record.
         report
             .orphans
             .push(identity::report_recovery(MODULE, &path, &record.process));

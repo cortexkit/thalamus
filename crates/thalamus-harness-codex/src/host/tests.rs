@@ -67,17 +67,23 @@ fn fixture_executable_is_not_busy_while_an_unrelated_child_waits_to_exec() {
     });
 }
 
+/// The host shares the module's process group, so its stop signals only the host's own PID.
+/// A TERM-immune descendant is left running for the module's containment to end, and the stop
+/// still signals before it reaps, even when the host itself exited first.
 #[cfg(unix)]
 #[test]
-fn stop_kills_descendants_after_leader_exit() {
+fn stop_leaves_descendants_to_the_containment_after_host_exit() {
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", "trap '' TERM; sleep 30 & echo $!; sleep 0.2"])
         .stdout(Stdio::piped());
-    let mut owner = GroupOwner::spawn(&mut cmd).unwrap();
+    let mut owner = ProcessOwner::spawn(&mut cmd).unwrap();
     let mut stdout = BufReader::new(owner.child.stdout.take().unwrap());
     let mut line = String::new();
     stdout.read_line(&mut line).unwrap();
     let child: u32 = line.trim().parse().unwrap();
+    // Read while the host that started it is still its parent, so this is the test's own.
+    let descendant = identity::read_identity(child).unwrap().unwrap();
+    assert_eq!(descendant.group, owner.identity.group);
     let deadline = Instant::now() + Duration::from_secs(3);
     while identity::read_identity(owner.identity.pid)
         .unwrap()
@@ -90,13 +96,17 @@ fn stop_kills_descendants_after_leader_exit() {
         identity::read_identity(owner.identity.pid)
             .unwrap()
             .is_none(),
-        "leader did not exit"
+        "host did not exit"
     );
-    // Noticing the exit must not reap the leader: the stop still needs its group.
+    // Noticing the exit must not reap the host: the stop still signals it first.
     let _ = owner.exit_reason();
-    let group = owner.child.process();
+    let owned = owner.child.process();
     owner.stop().unwrap();
-    let journal = group.journal();
+    let journal = owned.journal();
+    let left = identity::read_identity(child).unwrap();
+    if left.is_some() {
+        identity::signal_process(&descendant, identity::KILL).unwrap();
+    }
     assert_eq!(
         journal,
         [
@@ -104,24 +114,21 @@ fn stop_kills_descendants_after_leader_exit() {
             identity::ProcessEvent::Signalled(identity::KILL),
             identity::ProcessEvent::Reaped
         ],
-        "every group signal must come before the reap"
+        "every signal must come before the reap"
     );
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while identity::read_identity(child).unwrap().is_some() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        identity::read_identity(child).unwrap().is_none(),
-        "TERM-immune descendant survived group stop"
+    assert_eq!(
+        left,
+        Some(descendant),
+        "the host's stop signalled a descendant in the module's group"
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn owner_drop_kills_a_live_group() {
+fn owner_drop_kills_a_live_host() {
     let mut cmd = Command::new("/bin/sleep");
     cmd.arg("30");
-    let owner = GroupOwner::spawn(&mut cmd).unwrap();
+    let owner = ProcessOwner::spawn(&mut cmd).unwrap();
     let id = owner.identity.clone();
     drop(owner);
     assert!(identity::read_identity(id.pid).unwrap().is_none());
@@ -129,7 +136,7 @@ fn owner_drop_kills_a_live_group() {
 
 #[cfg(unix)]
 #[test]
-fn failed_initialize_and_deadline_clean_up_groups() {
+fn failed_initialize_and_deadline_stop_the_host() {
     for malformed in [true, false] {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let root = temp.path().join("sealed");
@@ -146,7 +153,7 @@ fn failed_initialize_and_deadline_clean_up_groups() {
         } else {
             ":"
         };
-        write_fixture_executable(&script, &format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.144.0'; sleep 0.02; exit; fi\necho $$ > '{}'\nread line\n{reply}\nsleep 30\n", pid_file.display()), || {});
+        write_fixture_executable(&script, &format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.144.0'; sleep 0.02; exit; fi\necho $$ > '{}'\nread line\n{reply}\nexec sleep 30\n", pid_file.display()), || {});
         let result = Host::launch(
             &script,
             config,
@@ -378,12 +385,6 @@ fn real_codex_private_host() {
     provider.hold.store(false, Ordering::SeqCst);
     host.stop().unwrap();
     assert!(identity::read_identity(id.pid).unwrap().is_none());
-    #[cfg(unix)]
-    assert_eq!(
-        unsafe { libc::kill(-(id.group as i32), 0) },
-        -1,
-        "owned process group survived"
-    );
 }
 
 #[cfg(unix)]
@@ -532,11 +533,11 @@ if {owner_death}: time.sleep(8)
 
 #[cfg(target_os = "linux")]
 #[test]
-fn owner_sigkill_stops_the_private_codex_group() {
+fn owner_sigkill_stops_the_codex_host() {
     use thalamus_harness::test_support::owner_death;
     let scratch = tempfile::tempdir().unwrap();
     let Some(ready) = owner_death::run(
-        "host::tests::owner_sigkill_stops_the_private_codex_group",
+        "host::tests::owner_sigkill_stops_the_codex_host",
         scratch.path(),
     ) else {
         return;
@@ -622,7 +623,7 @@ fn rejected_reply_and_event_deadline_keep_the_host_running() {
         t,
     )
     .unwrap();
-    let group = host.identity().group;
+    let pid = host.identity().pid;
     assert!(matches!(
         host.call(
             Method::TurnInterrupt,
@@ -640,7 +641,7 @@ fn rejected_reply_and_event_deadline_keep_the_host_running() {
         ),
         Err(HostError::Stopped)
     );
-    assert_eq!(unsafe { libc::kill(-(group as i32), 0) }, -1);
+    assert!(identity::read_identity(pid).unwrap().is_none());
 }
 
 /// The runtime sandbox codex-cli 0.144.0 reported in a live `thread/start` reply for the

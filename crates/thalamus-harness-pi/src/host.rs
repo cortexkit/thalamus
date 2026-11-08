@@ -17,7 +17,7 @@
 //! verifies that the owner is gone and the child identity still matches, then stops the child
 //! and removes the record; this both reaps orphans and avoids signalling a reused PID. Every
 //! signal is identity-checked. The stop ladder closes stdin and sends SIGTERM before SIGKILL:
-//! Pi kills its shell tools on stdin EOF and SIGTERM, but SIGKILL leaves them running outside
+//! Pi kills its shell tools on stdin EOF and SIGTERM, but SIGKILL leaves them running in
 //! the module's process group. These shutdown findings are recorded in
 //! `.cortexkit/internal-docs/investigations/harness-step3-pi.md` §2.1 and
 //! `.cortexkit/internal-docs/investigations/harness-pi-1.3.0.md`.
@@ -386,8 +386,8 @@ impl Drop for PiStdin {
 /// Owns one Pi child: its durable record, the stop ladder and the exit status.
 pub struct PiHost {
     record: HostRecord,
-    /// The only authority to signal Pi's process group; it lapses when Pi is reaped.
-    group: identity::OwnedProcess,
+    /// The only authority to signal Pi's own process; it lapses when Pi is reaped.
+    owned: identity::OwnedProcess,
     record_path: PathBuf,
     stdin: StdinSlot,
     exit: watch::Receiver<Option<HostExit>>,
@@ -419,7 +419,7 @@ impl PiHost {
     }
 
     /// The exit status, once the child has exited. It is reaped only after the stop ladder's
-    /// final group signal.
+    /// final signal.
     pub fn exited(&self) -> Option<HostExit> {
         *self.exit.borrow()
     }
@@ -453,13 +453,13 @@ impl PiHost {
         self.stopped = true;
         self.mark_stop_requested();
         let record = self.record.clone();
-        let group = self.group.clone();
+        let owned = self.owned.clone();
         let record_path = self.record_path.clone();
         let stdin = self.stdin.clone();
         let ownership = self.ownership.take();
         let step = tokio::task::spawn_blocking(move || {
             let _ownership = ownership;
-            let step = stop_recorded(&group, &record, Some(&stdin))?;
+            let step = stop_recorded(&owned, &record, Some(&stdin))?;
             remove_record(&record_path)?;
             Ok::<_, HostError>(step)
         })
@@ -484,7 +484,7 @@ impl Drop for PiHost {
         }
         self.mark_stop_requested();
         let record = self.record.clone();
-        let group = self.group.clone();
+        let owned = self.owned.clone();
         let record_path = self.record_path.clone();
         let stdin = self.stdin.clone();
         let ownership = self.ownership.take();
@@ -495,7 +495,7 @@ impl Drop for PiHost {
             .name("pi-host-stop".into())
             .spawn(move || {
                 let _ownership = ownership;
-                if stop_recorded(&group, &record, Some(&stdin)).is_ok() {
+                if stop_recorded(&owned, &record, Some(&stdin)).is_ok() {
                     let _ = remove_record(&record_path);
                 }
             });
@@ -1167,7 +1167,7 @@ async fn check_version(
 fn spawn(prepared: Prepared, version: Option<String>) -> Result<(PiHost, PiStdio), HostError> {
     // The waiter and stderr threads exist before the child does, so a failed thread start
     // can never leave a child whose exit nobody reports. The waiter only observes the exit;
-    // the stop ladder reaps the child after its last group signal.
+    // the stop ladder reaps the child after its last signal.
     let (child_tx, child_rx) = mpsc::channel::<identity::OwnedChild>();
     let (exit_tx, exit_rx) = watch::channel(None);
     std::thread::Builder::new()
@@ -1288,7 +1288,7 @@ fn spawn(prepared: Prepared, version: Option<String>) -> Result<(PiHost, PiStdio
         Ok(stdout) => stdout,
         Err(error) => return Err(abandon(child, Some(Box::new(stdin)), error.into())),
     };
-    let group = child.process();
+    let owned = child.process();
     let record = HostRecord {
         module: MODULE.into(),
         schema: 1,
@@ -1312,12 +1312,12 @@ fn spawn(prepared: Prepared, version: Option<String>) -> Result<(PiHost, PiStdio
         return Err(abandon(child, Some(Box::new(stdin)), error));
     }
     // The waiter refuses the child only if its thread panicked. The child is recorded and the
-    // host keeps the group authority, so the ladder still stops and reaps it.
+    // host keeps the launch's authority, so the ladder still stops and reaps it.
     let _ = child_tx.send(child);
     let mut exit = exit_rx.clone();
     let host = PiHost {
         record,
-        group,
+        owned,
         record_path,
         stdin: stdin.clone(),
         exit: exit_rx,
@@ -1345,16 +1345,16 @@ trait StdinHandle: Send {}
 impl StdinHandle for std::process::ChildStdin {}
 impl StdinHandle for StdinSlot {}
 
-/// Stops a child that has no durable record. Until it is reaped, its PID and private group
-/// number cannot be reused, so the launch's group authority suffices; the same ladder applies,
-/// stdin first, and the reap comes only after the final group KILL.
+/// Stops a child that has no durable record. Until it is reaped, its PID cannot be reused, so
+/// the launch's authority suffices; the same ladder applies, stdin first, and the reap comes
+/// only after the final KILL.
 fn abandon(
     child: identity::OwnedChild,
     stdin: Option<Box<dyn StdinHandle>>,
     cause: HostError,
 ) -> HostError {
     let pid = child.id();
-    let group = child.process();
+    let owned = child.process();
     let mut stdin = stdin;
     let had_stdin = stdin.is_some();
     let mut close = || {
@@ -1366,25 +1366,25 @@ fn abandon(
     let stopped = stop_ladder(
         pid,
         close,
-        || Ok(group.peek_exit()?.is_none()),
-        |signal| signal_group(&group, signal),
+        || Ok(owned.peek_exit()?.is_none()),
+        |signal| signal_host(&owned, signal),
     );
     if stopped.is_ok() {
-        let _ = kill_and_reap(&group);
+        let _ = kill_and_reap(&owned);
     }
     drop(child);
     cause
 }
 
-fn signal_group(group: &identity::OwnedProcess, signal: i32) -> Result<bool, HostError> {
-    Ok(identity::signal_owned_process(group, signal)?)
+fn signal_host(owned: &identity::OwnedProcess, signal: i32) -> Result<bool, HostError> {
+    Ok(identity::signal_owned_process(owned, signal)?)
 }
 
-/// The end of every stop: KILL whatever is left of the group while the exited leader still
-/// reserves its number, and only then reap the leader.
-fn kill_and_reap(group: &identity::OwnedProcess) -> Result<(), HostError> {
-    signal_group(group, identity::KILL)?;
-    group.reap()?;
+/// The end of every stop: KILL Pi's own process while its PID is still reserved, and only then
+/// reap it. Pi stays in the module's process group, so nothing here signals a group.
+fn kill_and_reap(owned: &identity::OwnedProcess) -> Result<(), HostError> {
+    signal_host(owned, identity::KILL)?;
+    owned.reap()?;
     Ok(())
 }
 
@@ -1494,10 +1494,10 @@ fn wait_gone(
     }
 }
 
-/// The ladder for this module's own child: every group signal goes through the launch's
-/// authority, which re-checks the leader's identity and lapses once the leader is reaped.
+/// The ladder for this module's own child: every signal goes through the launch's authority,
+/// which re-checks Pi's identity and lapses once Pi is reaped.
 fn stop_recorded(
-    group: &identity::OwnedProcess,
+    owned: &identity::OwnedProcess,
     record: &HostRecord,
     stdin: Option<&StdinSlot>,
 ) -> Result<StopStep, HostError> {
@@ -1514,10 +1514,10 @@ fn stop_recorded(
     let step = stop_ladder(
         record.process.pid,
         close,
-        || Ok(group.peek_exit()?.is_none()),
-        |signal| signal_group(group, signal),
+        || Ok(owned.peek_exit()?.is_none()),
+        |signal| signal_host(owned, signal),
     )?;
-    kill_and_reap(group)?;
+    kill_and_reap(owned)?;
     Ok(step)
 }
 
@@ -1773,7 +1773,7 @@ fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {
             _ => {}
         }
         // The owner is gone, and with it the unreaped child that was the only authority to
-        // signal this Pi's group. Report it; a person can stop it from the kept record.
+        // signal this Pi. Report it; a person can stop it from the kept record.
         report
             .orphans
             .push(identity::report_recovery(MODULE, &path, &record.process));

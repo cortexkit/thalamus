@@ -206,7 +206,7 @@ struct State {
 struct Live {
     /// `None` once closed: by a stop, or after a write that didn't finish.
     stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
-    group: thalamus_harness::process_identity::OwnedProcess,
+    owned: thalamus_harness::process_identity::OwnedProcess,
     exited: tokio::sync::watch::Receiver<bool>,
     /// The process's start count.
     generation: u64,
@@ -706,7 +706,7 @@ impl ClaudeCodeHost {
     }
 
     /// Stop `session`'s process: close its input, which ends a headless Claude Code, then
-    /// signal its group politely and at last by force. A write blocked on a process that
+    /// signal its own process politely and at last by force. A write blocked on a process that
     /// stopped reading holds the input, and gives it back only once the process is gone,
     /// so then the signals go out at once, without waiting for the writer.
     async fn stop_process(session: &Session) {
@@ -744,7 +744,7 @@ impl ClaudeCodeHost {
         }
         for signal in signals {
             if let Some(signal) = signal {
-                process::signal(&live.group, signal);
+                process::signal(&live.owned, signal);
             }
             let gone = tokio::time::timeout(process::STOP_GRACE, exited.wait_for(|done| *done));
             if gone.await.is_ok() {
@@ -1124,7 +1124,7 @@ fn install(
     ));
     *session.process.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(Live {
         stdin: tokio::sync::Mutex::new(Some(started.stdin)),
-        group: started.group,
+        owned: started.process,
         exited,
         generation,
     }));

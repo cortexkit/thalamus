@@ -40,11 +40,11 @@ async fn owner_sigkill_stops_a_hung_version_probe() {
 }
 
 #[tokio::test]
-async fn owner_sigkill_stops_the_private_claude_group() {
+async fn owner_sigkill_stops_the_claude_host() {
     use thalamus_harness::test_support::owner_death;
     let fixture = Fixture::new();
     let Some(ready) = owner_death::run(
-        "host::tests::owner_sigkill_stops_the_private_claude_group",
+        "host::tests::owner_sigkill_stops_the_claude_host",
         &fixture.root,
     ) else {
         return;
@@ -58,12 +58,12 @@ async fn signal_ack(signal: i32) {
     let fixture = Fixture::new();
     fixture.fake("2.1.291 (Claude Code)", "trap '' TERM; exec sleep 8");
     let host = start(fixture.plan.clone()).await.unwrap();
-    let group = host.group.clone();
+    let owned = host.owned.clone();
     thalamus_harness::test_support::assert_supervisor_signal_ack(
         signal,
-        |signal| signal_group(&group, signal),
+        |signal| signal_host(&owned, signal),
         || {
-            group.reap().unwrap();
+            owned.reap().unwrap();
         },
     );
     stop(host).await.unwrap();
@@ -501,18 +501,18 @@ fn stop_ladder_closes_stdin_then_terms_then_kills() {
 async fn idle_stdin_eof_stops_without_signals() {
     let f = Fixture::new();
     let child = start(f.plan.clone()).await.unwrap();
-    let group = child.group.clone();
+    let owned = child.owned.clone();
     assert!(matches!(
         stop(child).await.unwrap(),
         StopStep::StdinClosed | StopStep::AlreadyGone
     ));
-    assert_group_signals_precede_reap(&group);
+    assert_signals_precede_reap(&owned);
 }
 
-/// Every group signal reached the kernel while the child was still unreaped, and the stop
+/// Every signal reached the kernel while the child was still unreaped, and the stop
 /// ended with the reap: a signal attempted after the reap shows up as `RefusedAfterReap`.
-fn assert_group_signals_precede_reap(group: &identity::OwnedProcess) {
-    let journal = group.journal();
+fn assert_signals_precede_reap(owned: &identity::OwnedProcess) {
+    let journal = owned.journal();
     assert_eq!(
         journal.last(),
         Some(&identity::ProcessEvent::Reaped),
@@ -522,11 +522,11 @@ fn assert_group_signals_precede_reap(group: &identity::OwnedProcess) {
         journal[..journal.len() - 1]
             .iter()
             .all(|event| matches!(event, identity::ProcessEvent::Signalled(_))),
-        "every group signal must come before the reap: {journal:?}"
+        "every signal must come before the reap: {journal:?}"
     );
     assert!(
         journal.contains(&identity::ProcessEvent::Signalled(identity::KILL)),
-        "the stop must end the group with KILL: {journal:?}"
+        "the stop must end with KILL: {journal:?}"
     );
 }
 

@@ -216,8 +216,8 @@ fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostError> {
 fn signal_checked(recorded: &ProcessIdentity, signal: i32) -> Result<bool, HostError> {
     Ok(identity::signal_process(recorded, signal)?)
 }
-fn signal_group(group: &identity::OwnedProcess, signal: i32) -> Result<bool, HostError> {
-    Ok(identity::signal_owned_process(group, signal)?)
+fn signal_host(owned: &identity::OwnedProcess, signal: i32) -> Result<bool, HostError> {
+    Ok(identity::signal_owned_process(owned, signal)?)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -341,13 +341,13 @@ impl Drop for HostHandle {
 }
 
 impl OwnedProcess {
-    /// TERM, wait, KILL, and only then reap: the group may be signalled only while its
-    /// leader is still our unreaped child, so no group signal can follow the reap.
+    /// TERM, wait, KILL, and only then reap: the server may be signalled only while it is
+    /// still our unreaped child, so no signal can follow the reap.
     fn stop(mut self) -> Result<(), HostError> {
-        let group = self.child.process();
-        terminate(&group, &self.record)?;
-        // The leader may have exited on TERM while other members of its group did not.
-        signal_group(&group, identity::KILL)?;
+        let owned = self.child.process();
+        terminate(&owned, &self.record)?;
+        // The server may have ignored TERM; its own PID is all this stop signals.
+        signal_host(&owned, identity::KILL)?;
         self.child.wait()?;
         remove_record(&self.record_path)
     }
@@ -546,7 +546,7 @@ async fn admit(
             .log_path()
             .expect("a spawned host has a private log path");
         #[cfg(test)]
-        let group = handle
+        let owned = handle
             .process
             .as_ref()
             .map(|process| process.child.process());
@@ -554,7 +554,7 @@ async fn admit(
         #[cfg(test)]
         eprintln!(
             "private host readiness failed: {cause}; exit={:?}; stderr={}",
-            group.map(|group| group.peek_exit()),
+            owned.map(|owned| owned.peek_exit()),
             fs::read_to_string(&log_path).unwrap_or_default()
         );
         return Err(HostError::ReadinessFailed {
@@ -568,7 +568,7 @@ async fn admit(
 async fn wait_ready(handle: &mut HostHandle) -> Result<(), HostError> {
     loop {
         let process = handle.process.as_mut().ok_or(HostError::ChildExited)?;
-        // Observe the exit without reaping, so shutdown can still signal the group.
+        // Observe the exit without reaping, so shutdown can still signal the server.
         if process.child.peek_exit()?.is_some() {
             return Err(HostError::ChildExited);
         }
@@ -1370,9 +1370,9 @@ fn prepare_spawn_mode(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reap_uninventoried_child(child: &mut identity::OwnedChild) -> Result<(), HostError> {
-    // The unreaped child reserves its PID and its private group number, even if the
-    // initial kernel identity read failed. Kill the group before the reap gives them up.
-    signal_group(&child.process(), identity::KILL)?;
+    // The unreaped child reserves its PID, even if the initial kernel identity read failed.
+    // Kill it before the reap gives the PID up.
+    signal_host(&child.process(), identity::KILL)?;
     child.wait()?;
     Ok(())
 }
@@ -1444,19 +1444,19 @@ fn remove_record(path: &Path) -> Result<(), HostError> {
     }
 }
 
-/// Stops the server's group without reaping its leader: TERM, a grace period, then STOP and
-/// KILL. Returns the detached tool groups found under the server, which this host did not
-/// create and therefore only reports.
+/// Stops the server without reaping it: TERM, a grace period, then STOP and KILL, each to the
+/// server's own PID, never to its group, which is the module's. Returns the detached tool
+/// groups found under the server, which this host did not create and therefore only reports.
 fn terminate(
-    group: &identity::OwnedProcess,
+    owned: &identity::OwnedProcess,
     record: &HostRecord,
 ) -> Result<Vec<ProcessIdentity>, HostError> {
-    if !signal_group(group, identity::TERM)? {
+    if !signal_host(owned, identity::TERM)? {
         return Ok(Vec::new());
     }
     let deadline = Instant::now() + SHUTDOWN_GRACE;
     loop {
-        if group.peek_exit()?.is_some() {
+        if owned.peek_exit()?.is_some() {
             return Ok(Vec::new());
         }
         if Instant::now() >= deadline {
@@ -1464,17 +1464,17 @@ fn terminate(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    // Freeze the server group first so it cannot start another tool between the snapshot of
-    // its detached tool groups and the kill.
-    let tools = if signal_group(group, identity::STOP)? {
+    // Freeze the server first so it cannot start another tool between the snapshot of its
+    // detached tool groups and the kill.
+    let tools = if signal_host(owned, identity::STOP)? {
         identity::child_group_leaders(&record.process).unwrap_or_default()
     } else {
         Vec::new()
     };
-    signal_group(group, identity::KILL)?;
+    signal_host(owned, identity::KILL)?;
     for tool in &tools {
-        // OpenCode 2 starts each shell tool in a new group of its own. That group escaped the
-        // server's group and was found by scanning, not created here, so it is left running.
+        // OpenCode 2 starts each shell tool in a new group of its own. That group left the
+        // module's group and was found by scanning, not created here, so it is left running.
         eprintln!(
             "opencode host {}: detached tool group {tool:?} left running; it was not started \
              by this module, so it is not signalled",
@@ -1483,7 +1483,7 @@ fn terminate(
     }
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        if group.peek_exit()?.is_some() {
+        if owned.peek_exit()?.is_some() {
             return Ok(tools);
         }
         if Instant::now() >= deadline {
@@ -1602,7 +1602,7 @@ fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {
             _ => {}
         }
         // The owner is gone, and with it the unreaped child that was the only authority to
-        // signal this host's group. Report it; a person can stop it from the kept record.
+        // signal this host. Report it; a person can stop it from the kept record.
         report
             .orphans
             .push(identity::report_recovery(MODULE, &path, &record.process));

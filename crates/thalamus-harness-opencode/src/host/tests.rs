@@ -4,11 +4,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 
 #[tokio::test]
-async fn owner_sigkill_stops_the_private_opencode_group() {
+async fn owner_sigkill_stops_the_opencode_host() {
     use thalamus_harness::test_support::owner_death;
     let fixture = Fixture::new(serde_json::json!({"ignore_term": true}));
     let Some(ready) = owner_death::run(
-        "host::tests::owner_sigkill_stops_the_private_opencode_group",
+        "host::tests::owner_sigkill_stops_the_opencode_host",
         fixture.scratch.path(),
     ) else {
         return;
@@ -21,12 +21,12 @@ async fn owner_sigkill_stops_the_private_opencode_group() {
 async fn signal_ack(signal: i32) {
     let fixture = Fixture::new(serde_json::json!({"ignore_term":true}));
     let mut host = start(fixture.config.clone()).await.unwrap();
-    let group = host.process.as_ref().unwrap().child.process();
+    let owned = host.process.as_ref().unwrap().child.process();
     thalamus_harness::test_support::assert_supervisor_signal_ack(
         signal,
-        |signal| signal_group(&group, signal),
+        |signal| signal_host(&owned, signal),
         || {
-            group.reap().unwrap();
+            owned.reap().unwrap();
         },
     );
     host.shutdown().await.unwrap();
@@ -279,7 +279,9 @@ async fn readiness_inventory_and_password() {
     assert_eq!(persisted.schema, 2);
     assert_eq!(persisted.lane, Some(HostLane::V2));
     assert_eq!(host.version(), "2.0.26");
-    assert_eq!(persisted.process.group, persisted.process.pid);
+    // The server stays in the module's process group: nothing the module launches leaves it.
+    assert_eq!(persisted.process.group, persisted.owner.group);
+    assert_ne!(persisted.process.group, persisted.process.pid);
     assert_eq!(
         persisted.executable,
         fs::canonicalize(&fixture.config.executable).unwrap()
@@ -416,19 +418,19 @@ async fn shutdown_escalates_after_term_grace() {
     let fixture = Fixture::new(serde_json::json!({"ignore_term": true}));
     let mut host = start(fixture.config.clone()).await.unwrap();
     let pid = host.record().unwrap().process.pid;
-    let group = host.process.as_ref().unwrap().child.process();
+    let owned = host.process.as_ref().unwrap().child.process();
     let started = Instant::now();
     host.shutdown().await.unwrap();
     assert!(started.elapsed() >= SHUTDOWN_GRACE);
     assert!(read_identity(pid).unwrap().is_none());
     assert!(fixture.records().is_empty());
-    assert_group_signals_precede_reap(&group);
+    assert_signals_precede_reap(&owned);
 }
 
-/// Every group signal reached the kernel while the leader was still unreaped, and the stop
+/// Every signal reached the kernel while the server was still unreaped, and the stop
 /// ended with the reap: a signal attempted after the reap shows up as `RefusedAfterReap`.
-fn assert_group_signals_precede_reap(group: &identity::OwnedProcess) {
-    let journal = group.journal();
+fn assert_signals_precede_reap(owned: &identity::OwnedProcess) {
+    let journal = owned.journal();
     assert_eq!(
         journal.last(),
         Some(&identity::ProcessEvent::Reaped),
@@ -438,11 +440,11 @@ fn assert_group_signals_precede_reap(group: &identity::OwnedProcess) {
         journal[..journal.len() - 1]
             .iter()
             .all(|event| matches!(event, identity::ProcessEvent::Signalled(_))),
-        "every group signal must come before the reap: {journal:?}"
+        "every signal must come before the reap: {journal:?}"
     );
     assert!(
         journal.contains(&identity::ProcessEvent::Signalled(identity::KILL)),
-        "the stop must end the group with KILL: {journal:?}"
+        "the stop must end with KILL: {journal:?}"
     );
 }
 
@@ -1022,14 +1024,14 @@ async fn bridge_token_reaches_bridge_only_through_inherited_fd() {
     }
 }
 
-/// A tool OpenCode 2 starts in a new group of its own escapes the server's group. The host
+/// A tool OpenCode 2 starts in a new group of its own leaves the module's group. The host
 /// found it by scanning the process table and did not create it, so the KILL escalation reports
 /// it and leaves it running; the fixture tool ends by itself.
 #[tokio::test]
 async fn kill_escalation_reports_detached_tool_groups_without_signalling_them() {
     let fixture = Fixture::new(serde_json::json!({"ignore_term": true, "tool_group": true}));
     let mut host = start(fixture.config.clone()).await.unwrap();
-    let group = host.process.as_ref().unwrap().child.process();
+    let owned = host.process.as_ref().unwrap().child.process();
     let pid_file = fixture.state_file("tool.pid");
     let tool: u32 = fs::read_to_string(&pid_file)
         .unwrap()
@@ -1044,7 +1046,7 @@ async fn kill_escalation_reports_detached_tool_groups_without_signalling_them() 
         Some(identity),
         "the server's stop signalled a detached tool group it did not create"
     );
-    assert_group_signals_precede_reap(&group);
+    assert_signals_precede_reap(&owned);
 }
 
 /// Only schema 2 records of OpenCode 2 hosts are this module's. A record of an OpenCode 1
@@ -1605,7 +1607,7 @@ async fn real_opencode2_kill_escalation_reports_tool_groups() {
     assert!(identity::signal_process(&server, libc::SIGSTOP).unwrap());
     host.shutdown().await.unwrap();
     assert!(read_identity(server.pid).unwrap().is_none());
-    // The tools escaped the server's group and were not created by this module, so the KILL
+    // The tools left the module's group and were not created by this module, so the KILL
     // escalation reports them and leaves them running; the scripted sleep ends by itself.
     let left = marker_processes();
     eprintln!("KILL_ESCALATION tools={tools:?} left_after={left:?}");

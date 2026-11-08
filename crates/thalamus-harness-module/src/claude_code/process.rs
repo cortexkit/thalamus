@@ -284,12 +284,12 @@ pub async fn check_version(executable: &Path, folder: &Path) -> Result<(), Strin
     }
 }
 
-/// A started Claude Code: its stdin and stdout, the authority to signal its group, and
+/// A started Claude Code: its stdin and stdout, the authority to signal its process, and
 /// what it writes to stderr.
 pub struct Started {
     pub stdin: tokio::process::ChildStdin,
     pub stdout: tokio::process::ChildStdout,
-    pub group: OwnedProcess,
+    pub process: OwnedProcess,
     /// Waits for the process to exit and reaps it.
     pub child: OwnedAsyncChild,
     pub stderr: StderrTail,
@@ -335,7 +335,7 @@ impl StderrTail {
     }
 }
 
-/// Start Claude Code as `spec` says, in its own process group, watched so it stops when
+/// Start Claude Code as `spec` says, in the module's process group, watched so it stops when
 /// the module does.
 pub fn start(spec: &Spec) -> Result<Started, String> {
     prepare_folder(&spec.folder).map_err(|error| format!("Claude Code's folder: {error}"))?;
@@ -362,7 +362,7 @@ pub fn start(spec: &Spec) -> Result<Started, String> {
     Ok(Started {
         stdin,
         stdout,
-        group: child.process(),
+        process: child.process(),
         child,
         stderr: StderrTail::follow(stderr),
     })
@@ -372,9 +372,10 @@ pub fn start(spec: &Spec) -> Result<Started, String> {
 /// session when its input ends), then a polite signal, then a forced one.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
 
-/// Signal `group` with `signal`, reporting only whether something received it.
-pub fn signal(group: &OwnedProcess, signal: i32) -> bool {
-    group.signal(signal).unwrap_or(false)
+/// Signal Claude Code's own process (never its group) with `signal`, reporting only whether
+/// something received it.
+pub fn signal(process: &OwnedProcess, signal: i32) -> bool {
+    process.signal(signal).unwrap_or(false)
 }
 
 #[cfg(test)]
