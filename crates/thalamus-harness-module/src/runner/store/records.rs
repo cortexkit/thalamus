@@ -874,7 +874,13 @@ impl Tx<'_> {
         let mut statement = self.tx.prepare_cached(DELIVERED_MESSAGE)?;
         for mid in mids {
             let rows = statement.query_map(params![self.session_ref, mid], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })?;
             for row in rows {
                 out.push(row?);

@@ -1711,7 +1711,10 @@ mod notice_tests {
             delivered("turn", owner, None, false, false),
         ];
         let notices = super::notice_origins(owner, delivered);
-        assert_eq!(notices.get("inbox"), Some(&NoticeOrigin::new("prefrontal-core")));
+        assert_eq!(
+            notices.get("inbox"),
+            Some(&NoticeOrigin::new("prefrontal-core"))
+        );
         assert_eq!(
             notices.get("inbox_template"),
             Some(&NoticeOrigin::new("prefrontal-core").with_template("inbox"))

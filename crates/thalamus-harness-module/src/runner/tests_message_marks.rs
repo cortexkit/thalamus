@@ -301,8 +301,7 @@ async fn an_owners_notice_maps_with_an_origin_and_an_older_record_keeps_its_dige
     // notice mark counted: the older record's and the unmarked send's entries are the
     // same bytes under the same digest; the bundle's names the owner as its sender.
     let mapped = |row: &Value, known: &crate::neutral::Known| {
-        crate::neutral::opencode2::entries(std::slice::from_ref(row), 1, known).unwrap()[0]
-            .clone()
+        crate::neutral::opencode2::entries(std::slice::from_ref(row), 1, known).unwrap()[0].clone()
     };
     let before = crate::neutral::Known::default();
     assert_eq!(mapped(older, &known), mapped(older, &before));
