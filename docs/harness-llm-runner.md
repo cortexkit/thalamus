@@ -26,7 +26,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.export`, `session.stop_all`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.export`, `session.stop_all` |
-| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `history_intake`, `call_yield`, `stop_all`, `fork_answer` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `finish_reason`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `notices`, `message_marks`, `head_selection`, `call_yield`, `stop_all` |
+| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `fork_answer` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `finish_reason`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `notices`, `message_marks`, `head_selection`, `call_yield`, `notice_yield`, `stop_all` |
 | `delivery_order_modes` | `tool_result`, `turn_system`, `steer`, `idle_start` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
@@ -188,6 +188,19 @@ prompt.
   session as a notice from that provider naming the call, and a restarted module still
   delivers it. A queued message, a notice, a relayed peer message or a message from an
   unmarked sender never hands a call back. Stop still reaches the provider as a cancel.
+- **Urgent hand-back** (`notice_yield`, both hosts). The session's scope owner, which
+  composes the plan, may mark its own sender entry `yields: true`; the mark on any other
+  entry is refused `invalid_params` naming `plan.senders[i].yields`, whether the plan comes
+  with the session's first send, a `session.refresh` or a Pi head's start, before the
+  plan's providers are asked for anything. A send carrying `yield: true` from that sender,
+  steering first (`"steer"`, or a list starting with it), hands back the session's waiting
+  calls exactly as the person's steer does, with `tool.yield` reason `urgent_notice`; it
+  may also carry `notice: true` or `speaks_for`. From any other sender, or with any other
+  delivery, `yield: true` is refused `invalid_params` naming `yield` before anything is
+  written. A call already asked to hand back, for either reason, is never asked again.
+  With no call waiting, the send is an ordinary steer. A handed-back call's late result
+  reaches the model as the same notice for either reason, which says the call was handed
+  back so a new message could go in.
 - **Stop everything** (`stop_all`, both hosts). `session.stop_all {request_id, run_id?}`,
   from the owner or a plan sender granted `interrupt`, ends the addressed run (or the
   running one) as an immediate `run.cancel` does. Once that run's end is stored, it asks

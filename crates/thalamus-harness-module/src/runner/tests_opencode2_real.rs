@@ -1533,6 +1533,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "message_marks",
         "history_intake",
         "call_yield",
+        "notice_yield",
         "stop_all",
     ] {
         assert!(

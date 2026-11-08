@@ -1,5 +1,6 @@
-//! Handing waiting calls back on the person's steer (llm-runner `call_yield`) and
-//! stopping everything a session runs (`stop_all`), on OpenCode 2 and Pi heads.
+//! Handing waiting calls back on the person's steer (llm-runner `call_yield`) or the scope
+//! owner's urgent message (`notice_yield`), and stopping everything a session runs
+//! (`stop_all`), on OpenCode 2 and Pi heads.
 use super::*;
 use crate::runner::stand_in::{binding_as, fixture, owner, Fixture};
 use cortexkit_role_llm_runner::delivery_order::PlanSender;
@@ -200,6 +201,354 @@ async fn a_stored_person_steer_asks_the_waiting_calls_to_hand_back() {
             "arguments": {"call_key": "msg_1/call_1", "reason": "person_message"}})
     );
     listed.take();
+}
+
+/// [`person_plan`] with the owner's own sender entry, prefrontal-core's, marked `yields`
+/// (llm-runner `notice_yield`): its urgent messages may hand the waiting calls back.
+fn urgent_plan() -> Value {
+    let mut plan = person_plan();
+    plan["senders"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(PlanSender::new("prefrontal-core").with_yields()));
+    plan
+}
+
+/// A plan's `yields` mark belongs to `notice_yield`, and only on the sender entry of the
+/// scope's owner, which composes the plan: OpenCode 2 and Pi heads take it there, and
+/// refuse it on any other entry or under no scope owner, even `false`. A runner without
+/// the group refuses it on every entry. Each refusal names the entry's member.
+#[test]
+fn only_the_scope_owners_own_sender_entry_takes_the_yields_mark() {
+    let owner = Principal::Reserved {
+        module_id: "prefrontal-core".into(),
+    };
+    let refused_at = |field: &str| Some(json!({ "field": field }));
+    let marked = json!({"senders": [{"module": "peer"},
+        {"module": "prefrontal-core", "yields": true}]});
+    let marked = marked.as_object().unwrap();
+    for groups in [GROUPS_OPENCODE2, GROUPS_PI] {
+        delivery::check_yields_owner(marked, groups, Some(&owner)).unwrap();
+        let senders = delivery::validate_senders(marked, groups).unwrap();
+        assert!(!senders[0].yields && senders[1].yields);
+        for yields in [true, false] {
+            let other = json!({"senders": [{"module": "prefrontal-core"},
+                {"module": "peer", "yields": yields}]});
+            let refusal =
+                delivery::check_yields_owner(other.as_object().unwrap(), groups, Some(&owner))
+                    .unwrap_err();
+            assert_eq!(refusal.code, errors::INVALID_PARAMS);
+            assert_eq!(refusal.detail, refused_at("plan.senders[1].yields"));
+        }
+        let unscoped = delivery::check_yields_owner(marked, groups, None).unwrap_err();
+        assert_eq!(unscoped.detail, refused_at("plan.senders[1].yields"));
+    }
+    for yields in [true, false] {
+        let plan = json!({"senders": [{"module": "prefrontal-core", "yields": yields}]});
+        let refusal =
+            delivery::validate_senders(plan.as_object().unwrap(), GROUPS_CLAUDE_CODE).unwrap_err();
+        assert_eq!(refusal.code, errors::INVALID_PARAMS);
+        assert_eq!(refusal.detail, refused_at("plan.senders[0].yields"));
+    }
+}
+
+/// A session's first send whose plan marks another sender's entry `yields` is refused
+/// naming that entry, before the plan's providers are asked for anything or anything is
+/// written.
+#[tokio::test]
+async fn a_first_send_whose_plan_marks_another_senders_yields_is_refused_before_anything_is_written(
+) {
+    let f = fixture();
+    let mut plan = person_plan();
+    plan["senders"][1]["yields"] = json!(true);
+    let before = writes(&f);
+    let refusal = f
+        .call(
+            &owner(),
+            "session.send",
+            json!({"prompt": "work on it", "send_id": "first", "plan": plan}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::INVALID_PARAMS);
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"field": "plan.senders[1].yields"}))
+    );
+    assert_eq!(writes(&f), before, "the refused send wrote");
+    assert!(
+        f.provider.requests.lock().unwrap().is_empty(),
+        "the refused plan was fetched"
+    );
+    assert!(f
+        .runner
+        .session(&owner().session_ref().unwrap())
+        .unwrap()
+        .is_none());
+}
+
+/// A head started from its host (`harness.host_start`) applies its plan as a first send
+/// does: a plan marking another sender's entry `yields` is refused naming that entry,
+/// before the plan is fetched or anything is written.
+#[tokio::test]
+async fn a_host_started_head_whose_plan_marks_another_senders_yields_is_refused() {
+    let f = fixture();
+    let mut plan = person_plan();
+    plan["senders"][1]["yields"] = json!(true);
+    let before = writes(&f);
+    let refusal = f
+        .call(
+            &owner(),
+            HOST_START_EXTENSION,
+            json!({"send_id": "start", "plan": plan,
+                "model": {"provider": "anthropic", "model": "claude-opus-5-5"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::INVALID_PARAMS);
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"field": "plan.senders[1].yields"}))
+    );
+    assert_eq!(writes(&f), before, "the refused start wrote");
+    assert!(
+        f.provider.requests.lock().unwrap().is_empty(),
+        "the refused plan was fetched"
+    );
+}
+
+/// A plan change marking another sender's entry `yields` is refused naming that entry,
+/// before the plan is fetched or anything is written. The owner's own mark is taken.
+#[tokio::test]
+async fn a_refresh_whose_plan_marks_another_senders_yields_is_refused_before_it_is_fetched() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    started(&f).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&reference).await;
+    let mut plan = urgent_plan();
+    plan["senders"][1]["yields"] = json!(true);
+    let fetched = f.provider.requests.lock().unwrap().len();
+    let before = writes(&f);
+    let refusal = f
+        .call(
+            &owner(),
+            "session.refresh",
+            json!({"plan": plan, "policy": "immediately", "generation": 1}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::INVALID_PARAMS);
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"field": "plan.senders[1].yields"}))
+    );
+    assert_eq!(writes(&f), before, "the refused change wrote");
+    assert_eq!(
+        f.provider.requests.lock().unwrap().len(),
+        fetched,
+        "the refused plan was fetched"
+    );
+    let accepted = f
+        .call(
+            &owner(),
+            "session.refresh",
+            json!({"plan": urgent_plan(), "policy": "immediately", "generation": 1}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted["accepted_generation"], 1, "{accepted}");
+}
+
+/// Send `send` as `sender` and check it is refused naming `yield`, with nothing written.
+async fn refused_yield(f: &Fixture, sender: &str, send: Value) {
+    let before = writes(f);
+    let refusal = f
+        .call(&binding_as(sender), "session.send", send.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::INVALID_PARAMS, "{sender}: {send}");
+    assert_eq!(
+        refusal.detail,
+        Some(json!({"field": "yield"})),
+        "{sender}: {send}"
+    );
+    assert_eq!(writes(f), before, "{sender}: {send}");
+}
+
+/// An urgent send (`yield: true`) delivered as `delivery`, or with no delivery when it is
+/// null.
+fn urgent(delivery: Value) -> Value {
+    let mut send = json!({"prompt": "urgent", "send_id": "urgent", "yield": true});
+    if !delivery.is_null() {
+        send["delivery"] = delivery;
+    }
+    send
+}
+
+/// `yield: true` is taken only from the sender entry the plan marks `yields`, steering
+/// first. From an unmarked sender (a peer, the person's own sender, or the owner under a
+/// plan that doesn't mark it), with any other delivery, or not a boolean, it is refused
+/// naming `yield` before anything is written.
+#[tokio::test]
+async fn only_the_marked_owners_steer_may_carry_yield() {
+    // Under a plan marking nobody, not even the owner may.
+    let unmarked = fixture();
+    started(&unmarked).await;
+    refused_yield(&unmarked, "prefrontal-core", urgent(json!("steer"))).await;
+    let f = fixture();
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt": "work on it", "send_id": "first", "plan": urgent_plan()}),
+    )
+    .await
+    .unwrap();
+    refused_yield(&f, "peer", urgent(json!("steer"))).await;
+    refused_yield(&f, "app", urgent(json!("steer"))).await;
+    for delivery in [
+        Value::Null,
+        json!("queue"),
+        json!("interrupt"),
+        json!(["tool_result", "steer"]),
+        json!(["idle_start", "steer"]),
+    ] {
+        refused_yield(&f, "prefrontal-core", urgent(delivery)).await;
+    }
+    let mut malformed = urgent(json!("steer"));
+    malformed["yield"] = json!("true");
+    refused_yield(&f, "prefrontal-core", malformed).await;
+}
+
+/// The owner's urgent steer, once stored, asks the provider of each call the session waits
+/// on to hand it back with reason `urgent_notice`, also when it is marked a notice or
+/// carries words spoken for an agent. A call already asked is never asked again, by a
+/// later urgent message or by the person's steer.
+#[tokio::test]
+async fn the_owners_urgent_steer_hands_back_the_waiting_calls_whatever_its_marks() {
+    let f = fixture();
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt": "work on it", "send_id": "first", "plan": urgent_plan()}),
+    )
+    .await
+    .unwrap();
+    f.provider
+        .call_yield
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into());
+    let session = f
+        .runner
+        .session(&owner().session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    let host = session.host.as_ref().unwrap().id.0.clone();
+    let provider = f.runner.plan_provider().unwrap();
+    let route = Arc::new(Yields::default());
+    let asked = || route.0.lock().unwrap().clone();
+    let mut listed = Vec::new();
+    for (n, marks) in [
+        json!({}),
+        json!({"notice": true}),
+        json!({"speaks_for": {"agent_id": "agent"}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("msg_1/call_{n}");
+        listed.push(crate::native_tools::list_waiting_for_test(
+            &provider,
+            &host,
+            "prefrontal-core",
+            &key,
+            route.clone(),
+        ));
+        let mut send = json!({"prompt": format!("urgent {n}"), "send_id": format!("urgent-{n}"),
+            "delivery": "steer", "yield": true});
+        send.as_object_mut()
+            .unwrap()
+            .extend(marks.as_object().unwrap().clone());
+        f.call(&owner(), "session.send", send).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while asked().len() <= n {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the urgent steer marked {marks} asked nothing"));
+        assert_eq!(
+            asked()[n],
+            json!({"name": "tool.yield",
+                "arguments": {"call_key": key, "reason": "urgent_notice"}}),
+            "{marks}"
+        );
+    }
+    f.call(
+        &binding_as("app"),
+        "session.send",
+        json!({"prompt": "and look at this", "send_id": "person", "delivery": "steer"}),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(asked().len(), 3, "a call was asked again: {:?}", asked());
+    drop(listed);
+}
+
+/// With no run going, the owner's urgent steer is an ordinary steer: it starts a run as a
+/// steer to an idle session does, and asks no provider to hand anything back.
+#[tokio::test]
+async fn with_no_run_the_owners_urgent_steer_is_an_ordinary_steer() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    let first = f
+        .call(
+            &owner(),
+            "session.send",
+            json!({"prompt": "work on it", "send_id": "first", "plan": urgent_plan()}),
+        )
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&reference).await;
+    f.provider
+        .call_yield
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into());
+    let reply = f
+        .call(
+            &owner(),
+            "session.send",
+            json!({"prompt": "urgent while idle", "send_id": "urgent",
+                "delivery": "steer", "yield": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["state"], "active", "{reply}");
+    assert!(
+        !reply["run_id"].is_null() && reply["run_id"] != first["run_id"],
+        "{reply}"
+    );
+    assert!(
+        f.host.session(|s| s
+            .rows
+            .iter()
+            .any(|row| row.to_string().contains("urgent while idle"))),
+        "the host holds no message with the steer"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !f.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["name"] == "tool.yield"),
+        "an idle session's urgent steer asked for a hand-back"
+    );
 }
 
 /// What each tool provider of the plan answers `tool.stop_session`: AFT stopped a
@@ -795,20 +1144,29 @@ async fn bash_call_key(provider: &FakeProvider) -> String {
 
 /// Wait until the provider was asked to hand call `key` back for the person's message.
 async fn handed_back(provider: &FakeProvider, key: &str) {
-    until("the waiting call was never asked to hand back", 30, || {
-        provider
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(module, body)| {
-                module == "aft"
-                    && *body
-                        == json!({"name": "tool.yield",
-                            "arguments": {"call_key": key, "reason": "person_message"}})
-            })
-            .then_some(())
-    })
+    asked_to_hand_back(provider, key, "person_message", 30).await;
+}
+
+/// Wait up to `seconds` until the provider was asked to hand call `key` back for `reason`.
+async fn asked_to_hand_back(provider: &FakeProvider, key: &str, reason: &str, seconds: u64) {
+    until(
+        "the waiting call was never asked to hand back",
+        seconds,
+        || {
+            provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(module, body)| {
+                    module == "aft"
+                        && *body
+                            == json!({"name": "tool.yield",
+                            "arguments": {"call_key": key, "reason": reason}})
+                })
+                .then_some(())
+        },
+    )
     .await
 }
 
@@ -856,17 +1214,17 @@ fn requests_text(captures: &[Value]) -> Vec<String> {
 }
 
 /// Check that the step after the handed-back call carried its interim result and the
-/// person's message together, and that the call's real result later came as a notice
-/// naming the call.
-async fn check_handed_back_turn(captures: impl Fn() -> Vec<Value>, key: &str) {
+/// message containing `message` together, and that the call's real result later came as a
+/// notice naming the call.
+async fn check_handed_back_turn(captures: impl Fn() -> Vec<Value>, key: &str, message: &str) {
     let texts = requests_text(&captures());
     let after = texts
         .iter()
         .find(|text| text.contains("HANDED_BACK_INTERIM"))
         .unwrap_or_else(|| panic!("no request carried the interim result: {texts:#?}"));
     assert!(
-        after.contains("PERSON_STEER"),
-        "the person's message didn't go in beside the interim result: {after}"
+        after.contains(message),
+        "the message didn't go in beside the interim result: {after}"
     );
     assert!(
         !texts.iter().any(|text| text.contains("BASH_FINISHED")),
@@ -928,7 +1286,66 @@ async fn real_opencode2_the_persons_steer_hands_back_a_waiting_call() {
         "{status}"
     );
     finish(&rig.provider, &key, "LATE_WORK_DONE");
-    check_handed_back_turn(|| rig.captures(), &key).await;
+    check_handed_back_turn(|| rig.captures(), &key, "PERSON_STEER").await;
+    gate.add_permits(16);
+}
+
+/// `plan` with the owner's own sender entry, `owner`'s, marked `yields` (llm-runner
+/// `notice_yield`), so its urgent messages may hand the waiting calls back.
+fn with_urgent_owner(mut plan: Value, owner: &str) -> Value {
+    plan["senders"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(PlanSender::new(owner).with_yields()));
+    plan
+}
+
+/// How long after the owner's urgent message its provider must have been asked to hand
+/// the waiting call back: the yield goes out as soon as the message is stored, never
+/// behind it, and well inside the five seconds the provider then has to answer.
+const URGENT_ASK_SECONDS: u64 = cortexkit_role_tool_provider::CALL_YIELD_DEADLINE_MS / 1000;
+
+/// On a real OpenCode 2 server: while a waiting call is out, the scope owner's urgent
+/// message (`yield: true`, here also marked a notice) asks its provider to hand the call
+/// back with reason `urgent_notice` within five seconds. The call ends on its interim
+/// content without the run pausing, the message goes in at the next step boundary beside
+/// it, the run completes, and when the work finishes its result reaches the model as a
+/// notice from the provider naming the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_the_owners_urgent_message_hands_back_a_waiting_call() {
+    use super::tests_opencode2_real::{model, plan, Rig};
+    let rig = Rig::start("real-opencode2-notice-yield").await;
+    let gate = waiting_bash(&rig.provider);
+    let binding = rig.binding("ses_urgent");
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN, then wait on the worker.", "send_id": "urgent-start",
+                "model": model(), "plan": with_urgent_owner(
+                    yielding(plan(&["aft", "prefrontal-core"])), "prefrontal-core")}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    let key = bash_call_key(&rig.provider).await;
+    rig.call(
+        &binding,
+        "session.send",
+        json!({"prompt": "URGENT_NOTICE: a worker asks which branch to use.",
+            "send_id": "urgent-1", "delivery": "steer", "yield": true, "notice": true}),
+    )
+    .await;
+    asked_to_hand_back(&rig.provider, &key, "urgent_notice", URGENT_ASK_SECONDS).await;
+    let status = super::tests::settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(
+        status["held_calls"].as_array().is_none_or(Vec::is_empty),
+        "{status}"
+    );
+    finish(&rig.provider, &key, "LATE_WORK_DONE");
+    check_handed_back_turn(|| rig.captures(), &key, "URGENT_NOTICE").await;
     gate.add_permits(16);
 }
 
@@ -1020,6 +1437,18 @@ async fn pi_head_with_person_plan() -> (
     crate::pi_head::open::tests::RealPi,
     Binding,
 ) {
+    pi_head_with_plan(yielding).await
+}
+
+/// A real Pi head, adopted by core, whose plan core then changes to `change` of the plan it
+/// was adopted with, to apply from the next run.
+async fn pi_head_with_plan(
+    change: impl FnOnce(Value) -> Value,
+) -> (
+    crate::pi_head::open::tests::Fixture,
+    crate::pi_head::open::tests::RealPi,
+    Binding,
+) {
     use crate::pi_head::open::tests as pi;
     let f = pi::fixture();
     waiting_bash(&pi::provider(&f));
@@ -1040,7 +1469,7 @@ async fn pi_head_with_person_plan() -> (
         &runner,
         &core,
         "session.refresh",
-        json!({"plan": yielding(plan), "policy": "immediately", "generation": 1}),
+        json!({"plan": change(plan), "policy": "immediately", "generation": 1}),
     )
     .await
     .unwrap();
@@ -1080,7 +1509,44 @@ async fn real_pi_the_persons_steer_hands_back_a_waiting_call() {
     assert_eq!(status["state"], "completed", "{status}");
     finish(&provider, &key, "LATE_WORK_DONE");
     let port = real.port;
-    check_handed_back_turn(|| pi::captures(port), &key).await;
+    check_handed_back_turn(|| pi::captures(port), &key, "PERSON_STEER").await;
+    drop(real);
+}
+
+/// On real Pi: the scope owner's urgent message hands back the waiting call with reason
+/// `urgent_notice`, as on OpenCode 2. A Pi head's scope belongs to `core`, whose sender
+/// entry the plan marks `yields`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_the_owners_urgent_message_hands_back_a_waiting_call() {
+    use crate::pi_head::open::tests as pi;
+    let (f, real, core) = pi_head_with_plan(|plan| with_urgent_owner(yielding(plan), "core")).await;
+    let runner = pi::runner(&f);
+    let provider = pi::provider(&f);
+    let started = pi::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "urgent-start", "prompt": "TOOL_TURN, then wait on the worker."}),
+    )
+    .await;
+    let key = bash_call_key(&provider).await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    pi::call_as(
+        &runner,
+        &pi::head_binding(&real.session, "core"),
+        "session.send",
+        json!({"send_id": "urgent-1", "prompt": "URGENT_NOTICE: a worker asks which branch to use.",
+            "delivery": "steer", "yield": true, "notice": true}),
+    )
+    .await
+    .unwrap();
+    asked_to_hand_back(&provider, &key, "urgent_notice", URGENT_ASK_SECONDS).await;
+    let status = super::tests::settle(&runner, &core, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    finish(&provider, &key, "LATE_WORK_DONE");
+    let port = real.port;
+    check_handed_back_turn(|| pi::captures(port), &key, "URGENT_NOTICE").await;
     drop(real);
 }
 

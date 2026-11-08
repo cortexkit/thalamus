@@ -183,6 +183,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_stop_all_ends_the_turn_and_stops_every_provider",
     "thalamus-harness-module runner::tests_call_yield::real_pi_the_persons_steer_hands_back_a_waiting_call",
     "thalamus-harness-module runner::tests_call_yield::real_pi_stop_all_ends_the_turn_and_stops_every_provider",
+    # The same hosts: the scope owner's urgent message (`yield: true`) hands back a waiting
+    # call with reason `urgent_notice`, whose late result then comes as a notice.
+    "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_owners_urgent_message_hands_back_a_waiting_call",
+    "thalamus-harness-module runner::tests_call_yield::real_pi_the_owners_urgent_message_hands_back_a_waiting_call",
     # PI_BIN (Pi 1.5.0) and python3: a Stop while a plan tool call is out answers within
     # seconds, rather than waiting on Pi's next model step until its deadline.
     "thalamus-harness-module runner::tests_call_yield::real_pi_stop_with_a_tool_call_out_ends_the_turn_promptly",

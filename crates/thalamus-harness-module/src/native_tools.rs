@@ -336,7 +336,9 @@ impl Provider for SubcProvider {
 mod bash_notices;
 pub use bash_notices::ProviderNotice;
 mod call_yield;
-pub(crate) use call_yield::{deliver_late_notice, hand_back, HandedBack, NoticeDone};
+pub(crate) use call_yield::{
+    deliver_late_notice, hand_back, HandedBack, NoticeDone, PERSON_MESSAGE, URGENT_NOTICE,
+};
 
 /// List call `call_key` of session `session`, sent to `module_id` on `route`, as a waiting
 /// call that can be handed back, as a running call of a tagged tool is: for tests of what

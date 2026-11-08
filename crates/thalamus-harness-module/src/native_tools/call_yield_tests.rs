@@ -1,5 +1,5 @@
-//! Handing a waiting call back on the person's steer, and the notice its later result
-//! becomes ([`super::call_yield`]).
+//! Handing a waiting call back on the person's steer or the scope owner's urgent message,
+//! and the notice its later result becomes ([`super::call_yield`]).
 use super::*;
 use cortexkit_role_tool_provider::late_results::{Cursor, LateEntry, LateResultsReply};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -280,9 +280,13 @@ impl Rig {
     }
 
     async fn hand_back(&self) {
+        self.hand_back_for(PERSON_MESSAGE).await;
+    }
+
+    async fn hand_back_for(&self, reason: &'static str) {
         tokio::time::timeout(
             Duration::from_secs(10),
-            hand_back(&self.provider, &self.session.id.0),
+            hand_back(&self.provider, &self.session.id.0, reason),
         )
         .await
         .expect("the hand-back never finished")
@@ -376,6 +380,57 @@ async fn a_handed_back_call_ends_on_its_interim_content_and_its_result_comes_as_
     );
 }
 
+/// The scope owner's urgent message asks with reason `urgent_notice` and ends the call the
+/// same way. A call asked for either reason is never asked again for either: neither a
+/// second urgent message nor the person's steer asks it again, and a call first asked for
+/// the person's steer isn't asked again for an urgent message.
+#[tokio::test]
+async fn an_urgent_message_asks_with_its_own_reason_and_no_call_is_asked_twice() {
+    let rig = rig(Yielding::new(Answer::Accepted)).await;
+    let call = rig.start("msg_1/call_1").await;
+    rig.hand_back_for(URGENT_NOTICE).await;
+    assert_eq!(
+        rig.yielding.named("tool.yield"),
+        vec![json!({"name": "tool.yield",
+            "arguments": {"call_key": "msg_1/call_1", "reason": "urgent_notice"}})]
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the handed-back call didn't end")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Completed {
+            result: json!({"content": [{"type": "text", "text": "Still waiting on the worker."}]}),
+        },
+        "the call ends on the held reply's content"
+    );
+    assert!(rig.log.yielded.lock().unwrap().is_some());
+    rig.hand_back_for(URGENT_NOTICE).await;
+    rig.hand_back_for(PERSON_MESSAGE).await;
+    assert_eq!(
+        rig.yielding.named("tool.yield").len(),
+        1,
+        "a call was asked again"
+    );
+
+    let rig = self::rig(Yielding::new(Answer::NotYieldable)).await;
+    let call = rig.start("msg_1/call_1").await;
+    rig.hand_back_for(PERSON_MESSAGE).await;
+    rig.hand_back_for(URGENT_NOTICE).await;
+    assert_eq!(
+        rig.yielding.named("tool.yield"),
+        vec![json!({"name": "tool.yield",
+            "arguments": {"call_key": "msg_1/call_1", "reason": "person_message"}})],
+        "a call asked for the person's steer was asked again for an urgent message"
+    );
+    rig.yielding.end.send_replace(Some(false));
+    tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// A provider that won't hand the call back leaves it waiting under its ordinary limits:
 /// it ends with its real result, nothing is recorded as handed back, and a later steer
 /// doesn't ask again.
@@ -466,7 +521,7 @@ fn the_notice_text_is_pinned() {
     assert_eq!(
         call_yield::notice_text("work", "msg_1/call_1", &finished),
         "<system-reminder>\n[HANDED-BACK CALL FINISHED]\nThe `work` call msg_1/call_1 was handed \
-         back early so the person's message could go in. It kept running, and has now \
+         back early so a new message could go in. It kept running, and has now \
          finished; this is its result:\n\nline one\n[image content omitted]\nline two\n\
          </system-reminder>"
     );
@@ -477,7 +532,50 @@ fn the_notice_text_is_pinned() {
     assert_eq!(
         call_yield::notice_text("room_wait", "e1/call_2", &failed),
         "<system-reminder>\n[HANDED-BACK CALL FINISHED]\nThe `room_wait` call e1/call_2 was \
-         handed back early so the person's message could go in. It kept running, and has now \
+         handed back early so a new message could go in. It kept running, and has now \
          ended with an error:\n\nThe call never ran.\n</system-reminder>"
     );
+}
+
+/// What prefrontal-core needs before it treats a call as one it may hand back: the route
+/// the call goes out on declares `call-yield/v1` as a consumer capability, beside
+/// `tool-result/v1` and `held-reply/v1`, and the call itself names its `call_key`. Both
+/// hold for a call to prefrontal-core's own tools, as for any provider's, so neither is why
+/// a provider would refuse to hand such a call back.
+#[tokio::test]
+async fn a_call_to_core_goes_out_on_a_route_declaring_hand_backs_and_names_its_key() {
+    let body = subc_route::open_body(
+        "prefrontal-core",
+        Some(&subc_protocol::BindIdentity::new(
+            tool_harness(),
+            "ses_native",
+        )),
+        Some(&tests::scope()),
+        ConsumerIdentity {
+            module_id: crate::MODULE_ID.into(),
+            launch_nonce: "test".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(body["target"]["module_id"], "prefrontal-core");
+    assert!(
+        body["consumer_capabilities"]
+            .as_array()
+            .is_some_and(|declared| declared.contains(&json!("call-yield/v1"))),
+        "the route to core doesn't declare hand-backs: {body}"
+    );
+    let rig = rig(Yielding::new(Answer::NotYieldable)).await;
+    let call = rig.start("msg_1/call_1").await;
+    let sent = rig.yielding.named("work");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0]["call_key"], "msg_1/call_1",
+        "the call to core names no key: {}",
+        sent[0]
+    );
+    rig.yielding.end.send_replace(Some(false));
+    tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap()
+        .unwrap();
 }
