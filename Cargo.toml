@@ -180,7 +180,9 @@ tokio-stream = "0.1"
 # `carry_containment` setting (`crates/thalamus-harness-module/src/drain.rs`) mirrors
 # that daemon setting, so the tests need a daemon at least this new. `subc-daemon`
 # below records that version beside the commit; move both together. The same commit
-# also has SUBC's `place-module.sh --terminal`.
+# also has SUBC's `place-module.sh --terminal`, which stops a module and everything in
+# its containment before it places a new build: the way a rollback to a build from
+# before the containment change is placed.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
 rev = "27bc1154d94edf681bade0d868fed5ccd92d086a"
