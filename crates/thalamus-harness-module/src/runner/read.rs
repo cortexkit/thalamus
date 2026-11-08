@@ -422,7 +422,7 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
 /// (`include_display_facts`). `senders` serves the sender and display marks of the send
 /// that wrote an entry without the other display facts, as raw `session.history` entries
 /// carry them. `marks` serves those display marks alone, for a runner that declares
-/// `message_marks` but not `message_senders` (Claude Code's). `display_rows` says the
+/// `message_marks` but not `message_senders`. `display_rows` says the
 /// entries feed `session.history` display rows, which describe media by refs projected
 /// from the stored message.
 #[derive(Clone, Copy, Debug, Default)]

@@ -114,8 +114,8 @@ pub enum LiveFrame {
         text: String,
     },
     /// The response ended: `complete` when its whole stream reached Claude Code (through
-    /// `message_stop`). An incomplete one (cut, failed, or no longer read) is never stored
-    /// as it streamed, so what it showed is withdrawn.
+    /// `message_stop`). Claude Code may store an incomplete one (cut, failed, or no longer
+    /// read) as far as it got, or never, in which case what it showed is withdrawn.
     Ended { message: String, complete: bool },
 }
 

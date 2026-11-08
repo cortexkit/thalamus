@@ -21,6 +21,7 @@ use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
 mod groups;
+mod live;
 
 struct Kill(std::process::Child);
 impl Drop for Kill {

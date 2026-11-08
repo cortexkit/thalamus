@@ -465,6 +465,14 @@ impl Runner {
             .entries)
     }
 
+    /// Whether `session_ref`'s history holds message `mid`, read from the index alone.
+    pub(crate) fn holds_message(&self, session_ref: &str, mid: &str) -> Result<bool, crate::Error> {
+        Ok(self
+            .store
+            .snapshot(session_ref, |tx| tx.message_assignment(mid))?
+            .is_some())
+    }
+
     /// The id of the newest host message the runner holds in `session_ref`'s history,
     /// read from the index alone: the message itself may already be gone from the host.
     /// An entry the runner wrote itself (a send delivered with a tool result) is never

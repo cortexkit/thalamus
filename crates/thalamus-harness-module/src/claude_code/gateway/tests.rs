@@ -367,11 +367,28 @@ fn default_reply() -> Reply {
     }
 }
 
-/// A stand-in for Anthropic's API: records each request and answers from a queue.
+/// A stand-in for Anthropic's API: records each request and answers from a queue. With
+/// `pace` set, an answer streams one server-sent event at a time, that long apart, as a
+/// model writing its answer does; otherwise it is sent whole at once.
 pub(crate) struct Provider {
     pub(crate) authority: String,
     pub(crate) received: Arc<Mutex<Vec<Received>>>,
     pub(crate) replies: Arc<Mutex<VecDeque<Reply>>>,
+    pub(crate) pace: Arc<Mutex<Option<std::time::Duration>>>,
+}
+
+/// `body` cut after each server-sent event (each blank line), for a paced answer.
+fn events_of(body: Vec<u8>) -> Vec<Bytes> {
+    let mut events = Vec::new();
+    let mut rest = body.as_slice();
+    while let Some(at) = rest.windows(2).position(|pair| pair == b"\n\n") {
+        events.push(Bytes::copy_from_slice(&rest[..at + 2]));
+        rest = &rest[at + 2..];
+    }
+    if !rest.is_empty() {
+        events.push(Bytes::copy_from_slice(rest));
+    }
+    events
 }
 
 pub(crate) async fn provider() -> Provider {
@@ -379,13 +396,14 @@ pub(crate) async fn provider() -> Provider {
     let authority = listener.local_addr().unwrap().to_string();
     let received: Arc<Mutex<Vec<Received>>> = Arc::default();
     let replies: Arc<Mutex<VecDeque<Reply>>> = Arc::default();
-    let (record, queue) = (received.clone(), replies.clone());
+    let pace: Arc<Mutex<Option<std::time::Duration>>> = Arc::default();
+    let (record, queue, paced) = (received.clone(), replies.clone(), pace.clone());
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (record, queue) = (record.clone(), queue.clone());
+            let (record, queue, paced) = (record.clone(), queue.clone(), paced.clone());
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |request: Request<Incoming>| {
-                    let (record, queue) = (record.clone(), queue.clone());
+                    let (record, queue, paced) = (record.clone(), queue.clone(), paced.clone());
                     async move {
                         let (parts, body) = request.into_parts();
                         let body = body.collect().await.unwrap().to_bytes().to_vec();
@@ -399,7 +417,20 @@ pub(crate) async fn provider() -> Provider {
                             .unwrap()
                             .pop_front()
                             .unwrap_or_else(default_reply);
-                        let mut response = Response::new(Full::new(Bytes::from(reply.body)));
+                        let pause = *paced.lock().unwrap();
+                        let body = match pause {
+                            None => Full::new(Bytes::from(reply.body)).boxed_unsync(),
+                            Some(pause) => {
+                                use futures_util::StreamExt;
+                                let frames = futures_util::stream::iter(events_of(reply.body))
+                                    .then(move |event| async move {
+                                        tokio::time::sleep(pause).await;
+                                        Ok::<_, Infallible>(hyper::body::Frame::data(event))
+                                    });
+                                http_body_util::StreamBody::new(frames).boxed_unsync()
+                            }
+                        };
+                        let mut response = Response::new(body);
                         *response.status_mut() = StatusCode::from_u16(reply.status).unwrap();
                         for (name, value) in reply.headers {
                             response
@@ -419,6 +450,7 @@ pub(crate) async fn provider() -> Provider {
         authority,
         received,
         replies,
+        pace,
     }
 }
 

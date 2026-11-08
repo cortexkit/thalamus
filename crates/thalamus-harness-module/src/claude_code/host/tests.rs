@@ -613,6 +613,14 @@ async fn a_prompt_the_process_never_took_ends_when_it_exits() {
         let handle = handle.clone();
         async move { host.turn_ending("key", &handle, &ids, None).await }
     };
+    // The exit's ending is told once the follower has stored the rows the process wrote,
+    // after the exit's settle window: seconds, not the backstop's minutes.
+    assert_eq!(ending(vec![running.clone()]).await, None);
+    {
+        let mut state = session.state.lock().unwrap();
+        let turns = state.turns;
+        assert!(state.stored(turns, true, Instant::now() + SETTLE));
+    }
     assert_eq!(
         ending(vec![running.clone(), waiting.clone()]).await,
         Some(TurnEnding::Interrupted)

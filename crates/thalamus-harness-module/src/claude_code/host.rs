@@ -1093,15 +1093,16 @@ impl ClaudeCodeHost {
     }
 
     /// A main-thread response of `session` began streaming: bring the runner up to date
-    /// with the session file before any of the response's words go out. Claude Code
-    /// journals a request as it sends it, so a pass now lands the prompt the request
-    /// carried, which starts its run, and stores the messages before it: a reader then
-    /// sees a run's start ahead of its words, and an earlier step's message and its calls
-    /// ahead of the next step's words. While a prompt the running process holds, its turn
-    /// not ended, hasn't landed, a journal line written a moment late is waited for, for
-    /// at most [`JOURNAL_WAIT`]: a steer still waiting for a request to carry it never
-    /// holds the words longer than that.
-    async fn before_response(&self, session: &Arc<Session>) {
+    /// with the session file before any of the response's words go out, so a reader sees
+    /// a run's start ahead of its words, and an earlier step's message and its calls ahead
+    /// of the next step's words. Claude Code journals each request just after sending it
+    /// (within [`JOURNAL_WAIT`]), and a pass that reads the request lands the prompt it
+    /// carried, which starts its run, and stores the messages before it. So passes are
+    /// made until no prompt the running process holds (its turn not ended) is still to
+    /// land, and `previous`, the answer the session's last whole response wrote, is
+    /// stored, for at most [`JOURNAL_WAIT`]: a steer still waiting for a request to carry
+    /// it, or an answer Claude Code never stores, holds the words no longer than that.
+    async fn before_response(&self, session: &Arc<Session>, previous: Option<&str>) {
         let deadline = Instant::now() + JOURNAL_WAIT;
         loop {
             self.sync(session).await;
@@ -1115,7 +1116,7 @@ impl ClaudeCodeHost {
                 .filter(|receipt| receipt.state == ReceiptState::HandedToHost)
                 .map(|receipt| delivery_uuid(&receipt.request.delivery_id))
                 .collect();
-            let waiting = {
+            let landing = {
                 let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
                 handed.iter().any(|uuid| {
                     state
@@ -1124,7 +1125,17 @@ impl ClaudeCodeHost {
                         .is_some_and(|prompt| prompt.ending.is_none())
                 })
             };
-            if !waiting || Instant::now() >= deadline || session.closed.load(Ordering::SeqCst) {
+            let storing = previous.is_some_and(|mid| {
+                self.runner().is_some_and(|runner| {
+                    !runner
+                        .holds_message(&session.reference, mid)
+                        .unwrap_or(true)
+                })
+            });
+            if !(landing || storing)
+                || Instant::now() >= deadline
+                || session.closed.load(Ordering::SeqCst)
+            {
                 return;
             }
             tokio::time::sleep(KEY_POLL).await;
@@ -1532,6 +1543,21 @@ impl ClaudeCodeHost {
             state.exited(generation);
         });
     }
+
+    /// Kill the Claude Code process of the session the runner names `session_ref`, as a
+    /// crash of Claude Code would end it.
+    pub(crate) fn kill_process(&self, session_ref: &str) {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|session| session.reference == session_ref)
+            .cloned()
+            .expect("the session is hosted");
+        let live = session.running().expect("Claude Code runs");
+        process::signal(&live.group, libc::SIGKILL);
+    }
 }
 
 /// Read `session`'s file whenever something may have changed it, and at a steady pace,
@@ -1575,8 +1601,10 @@ async fn follow(host: Weak<ClaudeCodeHost>, session: Arc<Session>) {
 /// Before the first words of a response go, the runner is brought up to date with the
 /// session file ([`ClaudeCodeHost::before_response`]), so the run the response belongs
 /// to has started, and the messages before it are stored, ahead of its words. A response
-/// that ended without reaching its end (cut, failed or interrupted) is never stored as it
-/// streamed: once any of its words went out, a display reset withdraws them.
+/// that ended without reaching its end (cut, failed or interrupted) may be stored as far
+/// as Claude Code got it, with the next request, or never: once any of its words went
+/// out, they wait for the session file, and a display reset withdraws them if its message
+/// isn't stored by then.
 async fn forward_live(
     host: Weak<ClaudeCodeHost>,
     session: Weak<Session>,
@@ -1585,6 +1613,9 @@ async fn forward_live(
     use super::gateway::LiveFrame;
     // The responses whose words went out and whose end hasn't come yet.
     let mut shown = std::collections::BTreeSet::new();
+    // The answer the last response that reached its end wrote: the next response's
+    // words wait for it to be stored.
+    let mut previous: Option<String> = None;
     while let Some(first) = frames.recv().await {
         let mut taken = vec![first];
         while let Ok(more) = frames.try_recv() {
@@ -1602,7 +1633,7 @@ async fn forward_live(
                 LiveFrame::Started { .. } => {
                     // The words of an earlier response go out first.
                     send_live(&runner, &session, std::mem::take(&mut batch)).await;
-                    host.before_response(&session).await;
+                    host.before_response(&session, previous.as_deref()).await;
                 }
                 LiveFrame::Delta {
                     message,
@@ -1632,7 +1663,23 @@ async fn forward_live(
                 }
                 LiveFrame::Ended { message, complete } => {
                     if shown.remove(&message) && !complete {
-                        batch.push(json!({"kind": "display", "event": {"type": "display_reset"}}));
+                        // Claude Code may still store what it got of the response, with the
+                        // next request; until it does, or if it never does, its words stay
+                        // or go. So the words wait for the file, and are withdrawn only if
+                        // the response's message isn't stored by then.
+                        send_live(&runner, &session, std::mem::take(&mut batch)).await;
+                        host.before_response(&session, Some(&message)).await;
+                        if !runner
+                            .holds_message(&session.reference, &message)
+                            .unwrap_or(true)
+                        {
+                            batch.push(
+                                json!({"kind": "display", "event": {"type": "display_reset"}}),
+                            );
+                        }
+                    }
+                    if complete {
+                        previous = Some(message);
                     }
                 }
             }
