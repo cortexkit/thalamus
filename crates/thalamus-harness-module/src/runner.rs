@@ -143,10 +143,10 @@ pub const DELIVERY_RECONCILE_WAIT_MS: u64 = 120_000;
 /// retention a send may ask for, and how soon after expiry deletion completes.
 pub const RETENTION_MAX_SECONDS: u64 = 365 * 24 * 60 * 60;
 pub const RETENTION_DELETE_WITHIN_MS: u64 = 5 * 60 * 1000;
-/// The runner extension that starts a head instance for an existing native OpenCode
-/// session seeded into the module's head folder, applying the head's plan at host start.
-/// `session.adopt` then confirms that plan. It is not part of `llm-runner/v1`.
-pub const HOST_START_EXTENSION: &str = "harness.host_start";
+/// The harness operation that starts a head with its plan and model before any message
+/// (llm-runner §9.5.1); `session.adopt` then confirms that plan. It is not one of the
+/// role's ops: a runner advertises it only by listing it in `role.describe.extensions`.
+pub const HOST_START_EXTENSION: &str = cortexkit_role_llm_runner::ops::HARNESS_HOST_START;
 /// How long `session.adopt` waits for the host to report its changes before it answers
 /// with the history committed so far. A host with nothing new reports in milliseconds, so
 /// most adoptions still answer with the whole history; a head moved in with tens of
@@ -752,11 +752,7 @@ pub fn describe_opencode2() -> Value {
 
 /// [`describe_opencode2`] with turn notes named as `cleared` says ([`TURN_SYSTEM_CLEARED`]).
 fn describe_opencode2_with(cleared: bool) -> Value {
-    let mut value =
-        serde_json::to_value(describe_opencode2_contract(cleared)).expect("role.describe is JSON");
-    value["extensions"] = json!([HOST_START_EXTENSION]);
-    value["step_hooks"] = json!(STEP_HOOKS);
-    value
+    serde_json::to_value(describe_opencode2_contract(cleared)).expect("role.describe is JSON")
 }
 
 fn describe_opencode2_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::RoleDescribe {
@@ -775,6 +771,8 @@ fn describe_opencode2_contract(cleared: bool) -> cortexkit_role_llm_runner::desc
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
     .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_step_events(step_events::policy())
+    .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
+    .with_step_hooks(STEP_HOOKS.iter().copied())
 }
 
 pub fn describe_pi() -> Value {
@@ -783,12 +781,7 @@ pub fn describe_pi() -> Value {
 
 /// [`describe_pi`] with turn notes named as `cleared` says ([`TURN_SYSTEM_CLEARED`]).
 fn describe_pi_with(cleared: bool) -> Value {
-    let mut value =
-        serde_json::to_value(describe_pi_contract(cleared)).expect("Pi role.describe is JSON");
-    // `pre_user` runs on every prompt the runner writes and every message the person
-    // types into Pi (the extension's input hook), as on OpenCode.
-    value["step_hooks"] = json!(STEP_HOOKS);
-    value
+    serde_json::to_value(describe_pi_contract(cleared)).expect("Pi role.describe is JSON")
 }
 
 fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::RoleDescribe {
@@ -805,15 +798,16 @@ fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::R
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
     .with_step_events(step_events::policy())
+    // `pre_user` runs on every prompt the runner writes and every message the person
+    // types into Pi (the extension's input hook), as on OpenCode. Pi heads are started by
+    // their own Pi attaching, never by `harness.host_start`, so they list no extension.
+    .with_step_hooks(STEP_HOOKS.iter().copied())
 }
 
 /// The `role.describe` of the module serving Claude Code sessions. It calls no step hook:
 /// a prompt reaches Claude Code as written. A head is started with `harness.host_start`.
 pub fn describe_claude_code() -> Value {
-    let mut value =
-        serde_json::to_value(describe_claude_code_contract()).expect("role.describe is JSON");
-    value["extensions"] = json!([HOST_START_EXTENSION]);
-    value
+    serde_json::to_value(describe_claude_code_contract()).expect("role.describe is JSON")
 }
 
 fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
@@ -834,6 +828,7 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
             .map(|m| (*m).to_owned())
             .collect(),
     )
+    .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
 }
 
 /// The description send admission checks a delivery list against for a session on
@@ -880,13 +875,7 @@ pub fn describe() -> Value {
 /// the `no_tools`, `max_output_tokens` and `max_steps` groups is declared only while the
 /// host enforces it, so an owner never sends a limit that would be refused.
 pub fn describe_with(limits: host::RunLimitSupport) -> Value {
-    let mut value = serde_json::to_value(describe_contract(limits)).expect("role.describe is JSON");
-    value["extensions"] = json!([HOST_START_EXTENSION]);
-    // The step-transform hooks this runner calls for every session: `pre_user`, on every
-    // prompt it writes and every message a person types into its host. A planner adds
-    // a step item only when each hook it subscribes is listed here.
-    value["step_hooks"] = json!(STEP_HOOKS);
-    value
+    serde_json::to_value(describe_contract(limits)).expect("role.describe is JSON")
 }
 
 fn describe_contract(
@@ -920,6 +909,11 @@ fn describe_contract(
         "idle_start".into(),
     ])
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
+    .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
+    // The step-transform hooks this runner calls for every session: `pre_user`, on every
+    // prompt it writes and every message a person types into its host. A planner adds
+    // a step item only when each hook it subscribes is listed here.
+    .with_step_hooks(STEP_HOOKS.iter().copied())
 }
 
 /// A refusal: the `{code, message, detail?}` body of an ERROR frame.

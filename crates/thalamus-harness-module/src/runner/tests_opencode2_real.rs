@@ -1688,6 +1688,66 @@ async fn real_opencode2_head_starts_without_a_turn_and_takes_its_first_send() {
     rig.running.shutdown().await;
 }
 
+/// A start refused after the shared server created the head's session (a refusal decided
+/// once host work began) deletes that session: neither the runner nor the server holds
+/// it, and the next start of the same session creates it afresh. A session the server
+/// already held when the start came (a head moved in with its history) is left as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_start_refused_after_launch_leaves_no_session_it_created() {
+    let rig = Rig::start("real-opencode2-refused-start").await;
+    let start = json!({"send_id": "start-1", "plan": plan(&["prefrontal-core"]), "model": model()});
+    let refused_start = |binding: &super::Binding| {
+        let body = json!({"method": "harness.host_start", "params": start}).to_string();
+        let runner = rig.runner.clone();
+        let binding = binding.clone();
+        async move {
+            super::send::refuse_after_launch(&binding.session_ref().unwrap());
+            runner
+                .dispatch(&binding, body.as_bytes())
+                .await
+                .expect_err("the start is refused after its launch")
+        }
+    };
+    let on_server =
+        |id: &str| server_api(&rig, "GET", &format!("/api/session/{id}"), None)["data"].clone();
+
+    let fresh = rig.binding("ses_refusedstartfresh1");
+    let refused = refused_start(&fresh).await;
+    assert_eq!(refused.code, "transient", "{refused:?}");
+    assert!(rig
+        .runner
+        .session(&fresh.session_ref().unwrap())
+        .unwrap()
+        .is_none());
+    let left = on_server("ses_refusedstartfresh1");
+    assert!(
+        left.is_null(),
+        "the refused start's session is still on the server: {left}"
+    );
+    let started = rig.call(&fresh, "harness.host_start", start.clone()).await;
+    assert_eq!(started["started"], true, "{started}");
+    assert_eq!(on_server("ses_refusedstartfresh1")["id"], "ses_refusedstartfresh1");
+
+    let moved = rig.binding("ses_refusedstartmoved1");
+    let directory = moved.project_root().unwrap().to_string_lossy().into_owned();
+    server_api(
+        &rig,
+        "POST",
+        "/api/session",
+        Some(&json!({"id": "ses_refusedstartmoved1", "location": {"directory": directory}})),
+    );
+    assert_eq!(on_server("ses_refusedstartmoved1")["id"], "ses_refusedstartmoved1");
+    let refused = refused_start(&moved).await;
+    assert_eq!(refused.code, "transient", "{refused:?}");
+    assert_eq!(
+        on_server("ses_refusedstartmoved1")["id"],
+        "ses_refusedstartmoved1",
+        "a session the server held before the start was deleted"
+    );
+    rig.running.shutdown().await;
+}
+
 /// OpenCode 2 sessions are described by what their host, plugin and the shared runner
 /// serve for them: the description is valid under the contract, and it leaves out every
 /// group whose OpenCode 2 path isn't built.

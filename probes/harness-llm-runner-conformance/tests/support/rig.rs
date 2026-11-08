@@ -1246,6 +1246,16 @@ impl LlmRunnerSubject for Subject {
         }
         plan.as_object().cloned()
     }
+    /// The scripted model a head starts on, as `start_host_session` names it.
+    fn host_start_model(
+        &self,
+        session: &str,
+    ) -> Option<cortexkit_role_llm_runner::host_start::HostStartModel> {
+        Some(cortexkit_role_llm_runner::host_start::HostStartModel::new(
+            "conformance",
+            self.model(session),
+        ))
+    }
     /// Starts the session the way core starts a head: `harness.host_start` creates it on
     /// the shared OpenCode 2 server with `plan`, and the person's turn, if any, goes
     /// straight to the server, not through the role.

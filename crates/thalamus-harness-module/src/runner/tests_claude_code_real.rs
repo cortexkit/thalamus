@@ -1281,3 +1281,45 @@ async fn real_claude_code_reports_each_steps_model_and_usage() {
         }
     }
 }
+
+/// A start refused after Claude Code's host took the head's session (a refusal decided
+/// once host work began) leaves nothing of it: no runner record, no session hosted, and
+/// no folder, since Astrocyte was never told of it. The next start takes the head afresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_start_refused_after_launch_leaves_no_session() {
+    let rig = Rig::start("real-claude-code-refused-start").await;
+    let binding = rig.binding("cctest-refused-start");
+    let reference = binding.session_ref().unwrap();
+    let start = json!({"send_id": "start-1", "plan": head_plan(), "model": model()});
+    super::send::refuse_after_launch(&reference);
+    let refused = rig
+        .runner
+        .dispatch(
+            &binding,
+            json!({"method": super::HOST_START_EXTENSION, "params": start})
+                .to_string()
+                .as_bytes(),
+        )
+        .await
+        .expect_err("the start is refused after its launch");
+    assert_eq!(refused.code, "transient", "{refused:?}");
+    assert!(rig.runner.session(&reference).unwrap().is_none());
+    let id = crate::claude_code::host::session_uuid("cctest-refused-start");
+    let folder = rig.root.join("claude-code/sessions").join(id.to_string());
+    assert!(
+        !folder.exists(),
+        "the refused start's folder was left behind"
+    );
+    assert!(rig.host.hosted(&id.to_string()).is_none());
+
+    let started = rig
+        .call(&binding, super::HOST_START_EXTENSION, start)
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    assert!(folder.is_dir(), "the next start took the head");
+    assert_eq!(
+        rig.host.hosted(&id.to_string()).as_deref(),
+        Some(reference.as_str())
+    );
+}

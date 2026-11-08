@@ -1445,16 +1445,12 @@ impl Host for ClaudeCodeHost {
             .model
             .as_ref()
             .map(|model| model.id.clone())
-            .ok_or_else(|| {
-                refusal(
-                    "host_configuration_invalid",
-                    "a Claude Code session needs a model",
-                )
-            })?;
+            .ok_or_else(|| refusal("model_required", "a Claude Code session needs a model"))?;
         let project = std::fs::canonicalize(&launch.project_root)
             .map_err(|error| refusal("project_root_missing", error))?;
         let folder = self.folder.join("sessions").join(id.to_string());
-        if !folder.exists() {
+        let created = !folder.exists();
+        if created {
             self.checked_version()
                 .await
                 .map_err(|error| refusal("host_version_unsupported", error))?;
@@ -1507,6 +1503,7 @@ impl Host for ClaudeCodeHost {
                 file,
                 session: id.to_string(),
             }),
+            created,
         })
     }
 
@@ -1682,6 +1679,44 @@ impl Host for ClaudeCodeHost {
         let deleted = self.retire_and_delete(key, id, self.now_ms());
         self.report_billing();
         deleted
+    }
+
+    /// Undo a launch the runner refused to record: the session is no longer hosted here,
+    /// and a folder the launch made is removed while Astrocyte has never been told of it.
+    /// Once the folder is declared (the refusal came after the session was declared for
+    /// billing), it stays for Astrocyte, and the next start of the same session takes it
+    /// up again under the same id.
+    async fn abandon(&self, key: &str, launched: &Launched) {
+        let session = &launched.session.id;
+        if let Some(found) = self.detach(key, session) {
+            Self::stop_process(&found).await;
+        }
+        if !launched.created {
+            return;
+        }
+        let Ok(id) = session.0.parse::<uuid::Uuid>() else {
+            return;
+        };
+        let declared = self
+            .billing
+            .roots()
+            .map(|roots| roots.iter().any(|root| root.session == session.0));
+        match declared {
+            Ok(false) => {
+                let folder = self.folder.join("sessions").join(id.to_string());
+                if let Err(error) = std::fs::remove_dir_all(&folder) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(target: "claude_code", session = %id, %error,
+                            "a refused start's folder could not be removed");
+                    }
+                }
+            }
+            Ok(true) => {}
+            Err(error) => {
+                tracing::warn!(target: "claude_code", session = %id, %error,
+                    "a refused start's folder is kept: the roots file can't be read");
+            }
+        }
     }
 }
 

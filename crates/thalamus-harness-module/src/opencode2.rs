@@ -864,6 +864,26 @@ fn refusal(code: &str, message: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": code, "message": message.to_string()})
 }
 
+/// The host code a failed server start answers with, decided from the launcher's own
+/// error. A fault only an operator can fix has a code of its own, the one Claude Code uses
+/// for the same fault, so the runner refuses the start `host_unavailable` and its restart
+/// recovery stops retrying. Every other failure is `host_unavailable`, which may pass by
+/// itself, so the runner answers it `transient`. A missing file counts as a missing
+/// executable only when the configured executable is in fact gone.
+fn start_failure(error: &launcher::HostError, executable: &std::path::Path) -> &'static str {
+    use launcher::HostError as E;
+    match error {
+        E::VersionRefused(_) => "host_version_unsupported",
+        E::UnsupportedPlatform => "host_platform_unsupported",
+        E::InvalidLaunch(_) | E::BridgeInactive(_) => "host_configuration_invalid",
+        E::Io(io) if io.kind() == std::io::ErrorKind::NotFound && !executable.exists() => {
+            "host_executable_missing"
+        }
+        E::ReadinessFailed { cause, .. } => start_failure(cause, executable),
+        _ => "host_unavailable",
+    }
+}
+
 impl Opencode2Host {
     /// The key this host's server is known by in content locators: its state folder,
     /// which stays the same across server and module restarts.
@@ -1476,7 +1496,7 @@ impl Opencode2Host {
         }
         .map_err(|error| {
             tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server did not start");
-            refusal("host_unavailable", error)
+            refusal(start_failure(&error, &self.config.executable), error)
         })?;
         let endpoint = ServerEndpoint {
             base_url: handle.endpoint().base_url.clone(),
@@ -2046,6 +2066,7 @@ impl Host for Opencode2Host {
             .await
             .map_err(|error| refusal("host_unavailable", error))?;
         let model = model_ref(launch.model.as_ref(), launch.variant.as_deref());
+        let created = existing.is_none();
         match existing {
             None => {
                 client
@@ -2095,6 +2116,7 @@ impl Host for Opencode2Host {
                 session: native.0,
                 server: self.server_key(),
             }),
+            created,
         })
     }
 
@@ -3036,5 +3058,120 @@ mod tests {
             grown as f64 / (encoded * COPIES) as f64,
             grown as f64 / estimated as f64,
         );
+    }
+}
+
+/// Which host code each way the OpenCode 2 server can fail to start answers with: an
+/// operator fault its own code, everything else `host_unavailable`.
+#[cfg(test)]
+mod start_failure_tests {
+    use super::{launcher::HostError, start_failure};
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn each_start_failure_answers_its_own_code() {
+        let present = std::env::current_exe().unwrap();
+        let missing = std::path::Path::new("/nonexistent/opencode-for-a-test");
+        let readiness = |cause: HostError| HostError::ReadinessFailed {
+            cause: Box::new(cause),
+            log_path: "/tmp/startup.log".into(),
+        };
+        for (error, executable, code) in [
+            (
+                HostError::VersionRefused("9.9.9".into()),
+                present.as_path(),
+                "host_version_unsupported",
+            ),
+            (
+                HostError::UnsupportedPlatform,
+                present.as_path(),
+                "host_platform_unsupported",
+            ),
+            (
+                HostError::InvalidLaunch("a launch rule".into()),
+                present.as_path(),
+                "host_configuration_invalid",
+            ),
+            (
+                HostError::BridgeInactive("not loaded".into()),
+                present.as_path(),
+                "host_configuration_invalid",
+            ),
+            (
+                HostError::Io(Error::from(ErrorKind::NotFound)),
+                missing,
+                "host_executable_missing",
+            ),
+            // A missing file while the executable is there is some other file, which may
+            // come back.
+            (
+                HostError::Io(Error::from(ErrorKind::NotFound)),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::Io(Error::from(ErrorKind::PermissionDenied)),
+                missing,
+                "host_unavailable",
+            ),
+            (
+                readiness(HostError::VersionRefused("9.9.9".into())),
+                present.as_path(),
+                "host_version_unsupported",
+            ),
+            (
+                readiness(HostError::StartupTimeout),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (HostError::StartupTimeout, present.as_path(), "host_unavailable"),
+            (HostError::ChildExited, present.as_path(), "host_unavailable"),
+            (
+                HostError::AuthenticationRejected,
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::Health("no answer".into()),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::IdentityMismatch(1),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::InvalidRecord("torn".into()),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::ShutdownTimeout(1),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::Worker("gone".into()),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::BootstrapUnsupported("system".into()),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::ForeignServer {
+                    port: 1,
+                    launched: 2,
+                    answered: Some(3),
+                },
+                present.as_path(),
+                "host_unavailable",
+            ),
+        ] {
+            assert_eq!(start_failure(&error, executable), code, "{error:?}");
+        }
     }
 }

@@ -1323,6 +1323,9 @@ impl Host for PiHeadHost {
                 registrations: vec![],
                 model: Some(model),
                 content: None,
+                // Pi made the session itself before it attached; this only resumes that
+                // attachment.
+                created: false,
             }),
             None => Err(
                 json!({"ok":false,"error":"resume_unsupported","message":"the Pi head is not attached; it resumes when its Pi attaches"}),

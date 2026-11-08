@@ -741,6 +741,7 @@ impl host::Host for ReportingHost {
             registrations: Vec::new(),
             model: launch.model.clone(),
             content: None,
+            created: true,
         })
     }
     async fn deliver(

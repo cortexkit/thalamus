@@ -160,6 +160,7 @@ LOCAL_HOST_BINARY = {
     # tokenizer that counted them (`token_family`).
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_pages_carry_a_steps_reasoning_estimate",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_starts_without_a_turn_and_takes_its_first_send",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_start_refused_after_launch_leaves_no_session_it_created",
     # A head moved in with a long history is adopted within a few seconds while its
     # history is still being taken in, and the history then arrives whole and in order.
     # The head and a send after adopt answer within a few seconds too, and the send's run
@@ -349,6 +350,7 @@ LOCAL_HOST_BINARY = {
     # takes its first message from a plan-named sender as an ordered delivery list, read
     # back by a plan-named reader.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_head_starts_idle_and_takes_its_first_message_from_a_plan_sender",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_start_refused_after_launch_leaves_no_session",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_head_refuses_another_plan_as_plan_drift",
     # The same rig with the module's gateway between Claude Code and an in-process stand-in
     # model, a stand-in vault and a stand-in router, as a module start wires them: a run's
