@@ -318,6 +318,25 @@ impl Rig {
 
 impl Drop for Rig {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // What the case's own processes wrote, for a failure that happened in them.
+            let tail = |path: PathBuf| {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let start = text.len().saturating_sub(4096);
+                let start = (start..=text.len())
+                    .find(|at| text.is_char_boundary(*at))
+                    .unwrap_or(text.len());
+                format!("--- {}:\n{}", path.display(), &text[start..])
+            };
+            eprintln!(
+                "{}\n{}\n{}\nrecord: {:?}\nprocesses: {:?}",
+                tail(record::holder_log_path(&self.dir(), HOST_ID)),
+                tail(record::host_log_path(&self.dir(), HOST_ID)),
+                tail(self.root.join("standin.log")),
+                self.record(),
+                self.ours()
+            );
+        }
         self.kill_module();
         for (identity, _, _) in self.ours() {
             let _ = signal_process(&identity, KILL);
@@ -346,6 +365,12 @@ fn copy_executable(from: &std::path::Path, to: &std::path::Path) {
         }
     }
     panic!("{} stayed busy", to.display());
+}
+
+/// Print how long the case has run at `what`. The test harness shows a test's output only
+/// when it fails, so a failure under load says how long each step took.
+fn step(start: Instant, what: &str) {
+    eprintln!("{:>8.3}s {what}", start.elapsed().as_secs_f64());
 }
 
 pub fn wait_until(bound: Duration, what: &str, mut done: impl FnMut() -> bool) {
@@ -898,6 +923,11 @@ fn a_paused_keeper_leaves_its_host_running_and_unreplaced() {
     let record = wait_for_host(&rig);
     let keeper = record.keeper.clone().unwrap().identity;
     let host = record.host.clone().unwrap().identity;
+    // The host is recorded before the keeper lets it run: wait until it runs the host's
+    // program, so the keeper is paused with its host running, not still waiting to start.
+    wait_until(Duration::from_secs(10), "the host to run", || {
+        std::fs::read_link(format!("/proc/{}/exe", host.pid)).is_ok_and(|exe| exe == rig.host)
+    });
     assert!(signal_process(&keeper, thalamus_harness::process_identity::STOP).unwrap());
     rig.kill(&record.holder.identity);
     std::thread::sleep(stop_bound());
@@ -914,7 +944,7 @@ fn a_paused_keeper_leaves_its_host_running_and_unreplaced() {
         rig.launch(&rig.spec(600)),
         Err(LaunchError::Held(_))
     ));
-    assert_eq!(rig.hosts().len(), 1);
+    assert_eq!(rig.hosts().len(), 1, "{:?}", rig.ours());
     assert!(signal_process(&keeper, libc::SIGCONT).unwrap());
     wait_until(stop_bound(), "the resumed keeper's stop", || {
         record::absence(&rig.record().unwrap()) == Absence::Gone
@@ -1081,26 +1111,35 @@ fn a_host_that_exits_ends_its_holder_with_host_exited() {
 /// itself keeps `host_exited`, and its holder leaves at the bound.
 #[test]
 fn an_orphaned_holder_stops_its_host_and_records_orphan_stop() {
+    let t0 = Instant::now();
     let mut rig = Rig::new("holder-orphan");
+    step(t0, "rig");
     rig.standin_with(Some(json!({"orphan_ms": 1500})), &["600"], None);
+    step(t0, "standin");
     let record = wait_for_host(&rig);
+    step(t0, "host recorded");
     let host = record.host.clone().unwrap().identity;
     wait_until(Duration::from_secs(10), "the orphan stop", || {
         rig.record()
             .is_some_and(|record| record.exit_reason == Some(ExitReason::OrphanStop))
     });
+    step(t0, "orphan stop recorded");
     wait_until(stop_bound(), "holder, keeper and host gone", || {
         record::absence(&rig.record().unwrap()) == Absence::Gone
     });
     assert!(thalamus_harness::process_identity::proven_gone(&host));
+    step(t0, "first part done");
 
     let mut exited = Rig::new("holder-orphan-exited");
+    step(t0, "rig 2");
     exited.standin_with(Some(json!({"orphan_ms": 3000})), &["1"], None);
+    step(t0, "standin 2");
     wait_until(Duration::from_secs(10), "the recorded exit", || {
         exited
             .record()
             .is_some_and(|record| record.exit_reason == Some(ExitReason::HostExited))
     });
+    step(t0, "host exit recorded");
     wait_until(
         Duration::from_secs(10),
         "the holder's exit at the bound",
@@ -1332,7 +1371,12 @@ async fn next_message(attachment: &mut Attachment) -> FromHolder {
 async fn stream_of(attachment: &mut Attachment, count: usize) -> Vec<String> {
     let mut seen = Vec::new();
     while seen.len() < count {
-        match next_message(attachment).await {
+        let message = tokio::time::timeout(Duration::from_secs(10), attachment.next())
+            .await
+            .unwrap_or_else(|_| panic!("no message from the holder after {seen:?}"))
+            .unwrap()
+            .expect("the holder closed the connection");
+        match message {
             FromHolder::Event { position, data } => {
                 let data: Value = serde_json::from_str(&data).unwrap();
                 seen.push(format!("{position}:{}", data["n"]));
@@ -1447,13 +1491,19 @@ fn plugin_requests_follow_the_attached_generation() {
 /// first, and so is a break in the holder's own stream of the host's events.
 #[test]
 fn a_subscription_resumes_by_position_and_catches_up_when_it_must() {
+    let t0 = Instant::now();
     let mut rig = Rig::new("holder-events");
+    step(t0, "rig");
     let spec = rig.http_spec();
+    step(t0, "http spec");
     rig.standin_spec(json!({"event_buffer": 4}), &spec);
+    step(t0, "standin");
     wait_for_host(&rig);
+    step(t0, "host recorded");
     wait_until(Duration::from_secs(10), "the holder's event stream", || {
         rig.event_streams() == 1
     });
+    step(t0, "event stream");
     let credentials = rig.credentials();
     runtime().block_on(async {
         let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
@@ -1461,6 +1511,7 @@ fn a_subscription_resumes_by_position_and_catches_up_when_it_must() {
         assert_eq!(stream_of(&mut a, 1).await, ["catch_up fresh 1"]);
         a.mutate(emit(3, "emit-a")).await.unwrap();
         assert_eq!(stream_of(&mut a, 3).await, ["1:1", "2:2", "3:3"]);
+        step(t0, "first instance's events");
 
         let mut b = client::hello(&credentials, "instance-b", 2).await.unwrap();
         b.mutate(emit(2, "emit-b1")).await.unwrap();
@@ -1471,6 +1522,7 @@ fn a_subscription_resumes_by_position_and_catches_up_when_it_must() {
         assert_eq!(stream_of(&mut b, 3).await, ["4:4", "5:5", "6:6"]);
         b.mutate(emit(6, "emit-b3")).await.unwrap();
         assert_eq!(stream_of(&mut b, 6).await.len(), 6);
+        step(t0, "second instance resumed");
 
         let mut c = client::hello(&credentials, "instance-c", 3).await.unwrap();
         c.subscribe(Some(6)).await.unwrap();
@@ -1478,6 +1530,7 @@ fn a_subscription_resumes_by_position_and_catches_up_when_it_must() {
             stream_of(&mut c, 5).await,
             ["catch_up evicted 9", "9:9", "10:10", "11:11", "12:12"]
         );
+        step(t0, "third instance caught up");
         c.mutate(Mutation {
             body: Some(json!({"count": 0, "close": true})),
             ..emit(0, "close")
@@ -1485,6 +1538,7 @@ fn a_subscription_resumes_by_position_and_catches_up_when_it_must() {
         .await
         .unwrap();
         assert_eq!(stream_of(&mut c, 1).await, ["catch_up gap 14"]);
+        step(t0, "gap reported");
         wait_until(
             Duration::from_secs(10),
             "the holder's new event stream",
