@@ -813,7 +813,10 @@ async fn abandoning_a_refused_launch_removes_only_the_folder_it_made() {
     assert!(made.created);
     assert!(folder(&made.session.id.0).exists());
     host.abandon("made", &made).await;
-    assert!(host.session("made").is_none(), "the session is still hosted");
+    assert!(
+        host.session("made").is_none(),
+        "the session is still hosted"
+    );
     assert!(
         !folder(&made.session.id.0).exists(),
         "the folder the launch made was left behind"
@@ -825,7 +828,10 @@ async fn abandoning_a_refused_launch_removes_only_the_folder_it_made() {
     assert!(!found.created);
     host.abandon("found", &found).await;
     assert!(host.session("found").is_none());
-    assert!(folder(&ran_before).exists(), "a folder the launch found was removed");
+    assert!(
+        folder(&ran_before).exists(),
+        "a folder the launch found was removed"
+    );
 
     let declared = launched("declared", "cctest-abandon-declared").await;
     assert!(declared.created);

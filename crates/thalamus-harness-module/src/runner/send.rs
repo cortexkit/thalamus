@@ -1346,7 +1346,9 @@ impl Runner {
             })
             .await;
         let launched = match (launching, outcome) {
-            (Ok(()), Some(launched)) => launched.map_err(|reply| launch_refusal(reply, &offered))?,
+            (Ok(()), Some(launched)) => {
+                launched.map_err(|reply| launch_refusal(reply, &offered))?
+            }
             (Err(error), Some(Ok(launched))) => {
                 self.abandon_launch(session_ref, guard, selected_host, &key, &launched)
                     .await;
@@ -3000,7 +3002,10 @@ mod launch_refusal_tests {
             Some(json!({"host_error": "a_code_no_runner_knows"}))
         );
         let silent = launch_refusal(json!({"ok": false}), &[]);
-        assert_eq!((silent.code.as_str(), silent.detail), (errors::TRANSIENT, None));
+        assert_eq!(
+            (silent.code.as_str(), silent.detail),
+            (errors::TRANSIENT, None)
+        );
     }
 
     #[test]
@@ -3012,7 +3017,9 @@ mod launch_refusal_tests {
         assert_eq!(refusal.code, errors::TRANSIENT);
         assert_eq!(
             refusal.detail,
-            Some(json!({"host_error": "host_supervisor_startup_failed", "supervisor_detail": "exec"}))
+            Some(
+                json!({"host_error": "host_supervisor_startup_failed", "supervisor_detail": "exec"})
+            )
         );
     }
 

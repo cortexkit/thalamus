@@ -1313,9 +1313,7 @@ async fn real_claude_code_start_refused_after_launch_leaves_no_session() {
     );
     assert!(rig.host.hosted(&id.to_string()).is_none());
 
-    let started = rig
-        .call(&binding, super::HOST_START_EXTENSION, start)
-        .await;
+    let started = rig.call(&binding, super::HOST_START_EXTENSION, start).await;
     assert_eq!(started["started"], true, "{started}");
     assert!(folder.is_dir(), "the next start took the head");
     assert_eq!(

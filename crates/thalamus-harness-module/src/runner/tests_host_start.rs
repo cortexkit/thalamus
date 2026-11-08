@@ -63,7 +63,10 @@ async fn every_role_describe_serves_the_bytes_it_served_before_its_extensions_we
     for (name, now) in [
         ("opencode2-served", served),
         ("opencode2", describe_opencode2_with(false).to_string()),
-        ("opencode2-cleared", describe_opencode2_with(true).to_string()),
+        (
+            "opencode2-cleared",
+            describe_opencode2_with(true).to_string(),
+        ),
         ("pi", describe_pi_with(false).to_string()),
         ("pi-cleared", describe_pi_with(true).to_string()),
         ("claude-code", describe_claude_code().to_string()),
@@ -188,7 +191,11 @@ async fn a_start_refused_after_its_host_launched_deletes_the_session_it_created(
         .await
         .unwrap_err();
     assert_eq!(refusal.code, errors::TRANSIENT);
-    assert_eq!(f.host.launches.lock().unwrap().len(), 1, "the host launched");
+    assert_eq!(
+        f.host.launches.lock().unwrap().len(),
+        1,
+        "the host launched"
+    );
     assert!(
         f.host.session(|session| session.deleted),
         "the launched host session was left behind"
@@ -202,7 +209,14 @@ async fn a_start_refused_after_its_host_launched_deletes_the_session_it_created(
     assert_eq!(started["started"], true);
     assert!(!f.host.session(|session| session.deleted));
     assert_eq!(
-        f.runner.session(&reference).unwrap().unwrap().host.unwrap().id.0,
+        f.runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .host
+            .unwrap()
+            .id
+            .0,
         f.host.only()
     );
 }
@@ -218,7 +232,11 @@ async fn a_start_refused_after_launch_leaves_a_session_its_host_found() {
     f.call(&binding, HOST_START_EXTENSION, start("start"))
         .await
         .unwrap_err();
-    assert_eq!(f.host.launches.lock().unwrap().len(), 1, "the host launched");
+    assert_eq!(
+        f.host.launches.lock().unwrap().len(),
+        1,
+        "the host launched"
+    );
     assert!(
         !f.host.session(|session| session.deleted),
         "a session the host found was deleted"
@@ -265,7 +283,9 @@ async fn two_identical_starts_racing_converge_on_one_head() {
     let first = first.expect("the first start");
     let second = second.expect("the second start");
     assert_eq!(first["started"], true, "{first}");
-    assert!(first["applied_plan_digest"].as_str().is_some_and(|d| !d.is_empty()));
+    assert!(first["applied_plan_digest"]
+        .as_str()
+        .is_some_and(|d| !d.is_empty()));
     assert_eq!(second, first, "the racing starts answered differently");
     assert_eq!(
         f.host.launches.lock().unwrap().len(),

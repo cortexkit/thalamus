@@ -3124,8 +3124,16 @@ mod start_failure_tests {
                 present.as_path(),
                 "host_unavailable",
             ),
-            (HostError::StartupTimeout, present.as_path(), "host_unavailable"),
-            (HostError::ChildExited, present.as_path(), "host_unavailable"),
+            (
+                HostError::StartupTimeout,
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::ChildExited,
+                present.as_path(),
+                "host_unavailable",
+            ),
             (
                 HostError::AuthenticationRejected,
                 present.as_path(),

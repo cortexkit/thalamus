@@ -1727,7 +1727,10 @@ async fn real_opencode2_start_refused_after_launch_leaves_no_session_it_created(
     );
     let started = rig.call(&fresh, "harness.host_start", start.clone()).await;
     assert_eq!(started["started"], true, "{started}");
-    assert_eq!(on_server("ses_refusedstartfresh1")["id"], "ses_refusedstartfresh1");
+    assert_eq!(
+        on_server("ses_refusedstartfresh1")["id"],
+        "ses_refusedstartfresh1"
+    );
 
     let moved = rig.binding("ses_refusedstartmoved1");
     let directory = moved.project_root().unwrap().to_string_lossy().into_owned();
@@ -1737,7 +1740,10 @@ async fn real_opencode2_start_refused_after_launch_leaves_no_session_it_created(
         "/api/session",
         Some(&json!({"id": "ses_refusedstartmoved1", "location": {"directory": directory}})),
     );
-    assert_eq!(on_server("ses_refusedstartmoved1")["id"], "ses_refusedstartmoved1");
+    assert_eq!(
+        on_server("ses_refusedstartmoved1")["id"],
+        "ses_refusedstartmoved1"
+    );
     let refused = refused_start(&moved).await;
     assert_eq!(refused.code, "transient", "{refused:?}");
     assert_eq!(
