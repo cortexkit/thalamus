@@ -1012,7 +1012,7 @@ impl LlmRunnerSubject for Subject {
             Ok(Reply::Response(value)) => value,
             other => return Err(error(format!("baseline before the route switch: {other:?}"))),
         };
-        let generation = baseline["accepted_generation"]
+        let generation = baseline["baseline"]["accepted_generation"]
             .as_u64()
             .ok_or_else(|| error(format!("no accepted_generation: {baseline}")))?;
         let (model, plan) = {
