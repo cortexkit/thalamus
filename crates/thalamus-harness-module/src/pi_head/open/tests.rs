@@ -5953,7 +5953,13 @@ async fn real_pi_tag_read_answers_a_person_message() {
     assert_eq!(status["state"], "completed", "{status}");
     {
         let RealPi { rx, events, .. } = &mut pi;
-        wait(events, rx, |e| e["type"] == "agent_settled", "PERSON_WORDS", mark);
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "PERSON_WORDS",
+            mark,
+        );
     }
     core_turn(&runner, &core, &mut pi, "tool", "TOOL_TURN cite").await;
 
@@ -5969,7 +5975,9 @@ async fn real_pi_tag_read_answers_a_person_message() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["role"] == "user" && entry["message"].to_string().contains("PERSON_WORDS"))
+        .find(|entry| {
+            entry["role"] == "user" && entry["message"].to_string().contains("PERSON_WORDS")
+        })
         .cloned()
         .unwrap_or_else(|| panic!("no person entry: {facts}"));
     let person_mid = person["mid"].as_str().unwrap().to_owned();
@@ -5986,7 +5994,11 @@ async fn real_pi_tag_read_answers_a_person_message() {
     let requests = captures(port);
     let citing = requests
         .iter()
-        .find(|request| request["body"]["messages"].to_string().contains("TOOL_TURN cite"))
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("TOOL_TURN cite")
+        })
         .unwrap_or_else(|| panic!("no request carried the citing turn: {requests:?}"));
     assert!(
         citing["body"]["messages"]

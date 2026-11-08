@@ -150,7 +150,10 @@ async fn a_calls_tag_resolves_to_the_message_its_request_showed() {
     s.numbered(1_000, TAG, s.mid(), "text");
     s.rendered(1_000, vec![TAG], TAG);
     s.called("msg_citing/call_1", 1_500);
-    let answer = s.tag_read(&owner(), TAG, "msg_citing/call_1").await.unwrap();
+    let answer = s
+        .tag_read(&owner(), TAG, "msg_citing/call_1")
+        .await
+        .unwrap();
     assert_eq!(answer["entry"], s.person, "{answer}");
     assert_eq!(answer["entry"]["client_message_id"], "app-message-7");
     assert_eq!(answer["entry"]["sender"], "prefrontal-core");
@@ -184,11 +187,17 @@ async fn a_later_numbering_never_changes_an_earlier_calls_answer() {
     s.rendered(2_000, vec![TAG, TAG + 1], TAG + 1);
     // A number the call's request never showed, given to a message after the call.
     s.numbered(2_500, TAG + 2, "msg_later", "text");
-    assert_eq!(code(s.tag_read(&owner(), TAG + 2, &key).await), errors::UNKNOWN_TAG);
+    assert_eq!(
+        code(s.tag_read(&owner(), TAG + 2, &key).await),
+        errors::UNKNOWN_TAG
+    );
     // The later message is undone and its number given to another part.
     s.numbered(3_000, TAG + 2, "msg_replacement", "text");
     s.rendered(3_000, vec![TAG, TAG + 1, TAG + 2], TAG + 2);
-    assert_eq!(code(s.tag_read(&owner(), TAG + 2, &key).await), errors::UNKNOWN_TAG);
+    assert_eq!(
+        code(s.tag_read(&owner(), TAG + 2, &key).await),
+        errors::UNKNOWN_TAG
+    );
     // The call made before the undo still names the person's message under its number,
     // even when a later request gave that number to another part.
     s.numbered(3_500, TAG, "msg_reused", "text");
@@ -226,7 +235,10 @@ async fn a_tag_from_before_a_cut_resolves_for_the_call_that_saw_it() {
     // Later requests cut the person's message: they show only numbers above it.
     s.rendered(2_000, Vec::new(), TAG + 10);
     s.called("msg_after/call_2", 2_500);
-    let answer = s.tag_read(&owner(), TAG, "msg_before/call_1").await.unwrap();
+    let answer = s
+        .tag_read(&owner(), TAG, "msg_before/call_1")
+        .await
+        .unwrap();
     assert_eq!(answer["entry"], s.person, "{answer}");
     assert_eq!(
         code(s.tag_read(&owner(), TAG, "msg_after/call_2").await),
@@ -344,25 +356,33 @@ async fn the_selector_is_strict_and_needs_the_group() {
         (json!({"tag": -1, "call_key": "k"}), "tag"),
         (json!({"tag": "7", "call_key": "k"}), "tag"),
         (json!({"tag": 7, "call_key": null}), "call_key"),
-        (json!({"tag": 7, "call_key": "k", "from_ordinal": 1}), "from_ordinal"),
+        (
+            json!({"tag": 7, "call_key": "k", "from_ordinal": 1}),
+            "from_ordinal",
+        ),
         (
             json!({"tag": 7, "call_key": "k", "include_display_facts": true}),
             "include_display_facts",
         ),
-        (json!({"tag": 7, "call_key": "k", "session": "other"}), "session"),
+        (
+            json!({"tag": 7, "call_key": "k", "session": "other"}),
+            "session",
+        ),
     ] {
-        let refused = s.f.call(&owner(), "session.read", params.clone()).await.unwrap_err();
+        let refused =
+            s.f.call(&owner(), "session.read", params.clone())
+                .await
+                .unwrap_err();
         assert_eq!(refused.code, errors::INVALID_PARAMS, "{params}");
         assert_eq!(refused.detail.unwrap()["field"], field, "{params}");
     }
     let mut undeclared = owner();
     undeclared.identity.harness = crate::claude_code::HARNESS.into();
-    let refused = s
-        .f
-        .runner
-        .tag_read(&undeclared, &json!({"tag": 7, "call_key": "k"}))
-        .await
-        .unwrap_err();
+    let refused =
+        s.f.runner
+            .tag_read(&undeclared, &json!({"tag": 7, "call_key": "k"}))
+            .await
+            .unwrap_err();
     assert_eq!(refused.detail.unwrap()["field"], "tag");
 }
 
@@ -374,7 +394,11 @@ fn opencode2_and_pi_declare_tag_read_and_notice_keep() {
         cortexkit_role_llm_runner::describe::check_describe(&describe).unwrap();
         let capabilities: Vec<String> =
             serde_json::from_value(describe["capabilities"].clone()).unwrap();
-        for group in [groups::TAG_READ, groups::NOTICE_KEEP, groups::CLIENT_MESSAGE_ID] {
+        for group in [
+            groups::TAG_READ,
+            groups::NOTICE_KEEP,
+            groups::CLIENT_MESSAGE_ID,
+        ] {
             assert!(capabilities.iter().any(|c| c == group), "lacks {group}");
         }
     }

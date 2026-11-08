@@ -292,7 +292,10 @@ mod notice_keep {
             .store
             .read(&owner().session_ref().unwrap(), |tx| tx.sends())
             .unwrap();
-        assert!(sends.iter().all(|send| send.get("marks").is_none()), "{sends:?}");
+        assert!(
+            sends.iter().all(|send| send.get("marks").is_none()),
+            "{sends:?}"
+        );
     }
 
     #[tokio::test]
@@ -349,7 +352,11 @@ mod notice_keep {
             (owner(), json!({"notice": true, "keep": "yes"}), "keep"),
         ] {
             let refused = f
-                .call(&binding, "session.send", marked("words", "refused", marks.clone()))
+                .call(
+                    &binding,
+                    "session.send",
+                    marked("words", "refused", marks.clone()),
+                )
                 .await
                 .unwrap_err();
             assert_eq!(refused.code, errors::INVALID_PARAMS, "{marks}");
@@ -366,13 +373,13 @@ mod notice_keep {
             .copied()
             .filter(|group| *group != groups::NOTICE_KEEP)
             .collect();
-        for marks in [json!({"keep": false}), json!({"notice": true, "keep": true})] {
-            let refused = super::super::send::message_marks(
-                &owner(),
-                &groups,
-                marks.as_object().unwrap(),
-            )
-            .unwrap_err();
+        for marks in [
+            json!({"keep": false}),
+            json!({"notice": true, "keep": true}),
+        ] {
+            let refused =
+                super::super::send::message_marks(&owner(), &groups, marks.as_object().unwrap())
+                    .unwrap_err();
             assert_eq!(refused.detail.unwrap()["field"], "keep", "{marks}");
         }
         let kept = super::super::send::message_marks(
@@ -444,14 +451,12 @@ mod notice_keep {
             .notices
             .insert(mid(&kept), NoticeOrigin::new("prefrontal-core"));
         let unkept_entry = mapped(&kept, &unkept);
-        assert_eq!(kept_entry.notice.as_ref().unwrap().keep, true);
+        assert!(kept_entry.notice.as_ref().unwrap().keep);
         assert_ne!(kept_entry.digest, unkept_entry.digest);
-        assert!(
-            serde_json::to_value(unkept_entry.notice.as_ref().unwrap())
-                .unwrap()
-                .get("keep")
-                .is_none()
-        );
+        assert!(serde_json::to_value(unkept_entry.notice.as_ref().unwrap())
+            .unwrap()
+            .get("keep")
+            .is_none());
     }
 }
 
@@ -490,7 +495,10 @@ mod mark_retries {
             (json!({"notice": false}), json!({})),
             (json!({}), json!({"notice": false})),
             (json!({"keep": false}), json!({})),
-            (json!({"notice": true}), json!({"notice": true, "keep": false})),
+            (
+                json!({"notice": true}),
+                json!({"notice": true, "keep": false}),
+            ),
         ] {
             let f = fixture();
             let answer = f

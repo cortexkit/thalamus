@@ -10861,7 +10861,9 @@ async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
     let entries = facts["messages"].as_array().unwrap().clone();
     let person = entries
         .iter()
-        .find(|entry| entry["role"] == "user" && entry["message"].to_string().contains("PERSON_WORDS"))
+        .find(|entry| {
+            entry["role"] == "user" && entry["message"].to_string().contains("PERSON_WORDS")
+        })
         .cloned()
         .unwrap_or_else(|| panic!("no person entry: {facts}"));
     let person_mid = person["mid"].as_str().unwrap().to_owned();
@@ -10879,7 +10881,11 @@ async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
     let shown = rig
         .captures()
         .into_iter()
-        .find(|request| request["body"]["messages"].to_string().contains("TOOL_TURN cite the person."))
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("TOOL_TURN cite the person.")
+        })
         .expect("the citing turn's request");
     assert!(
         shown["body"]["messages"]
@@ -10962,7 +10968,11 @@ async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
     let cut_request = rig
         .captures()
         .into_iter()
-        .find(|request| request["body"]["messages"].to_string().contains("EACH_TOOL after the cut."))
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("EACH_TOOL after the cut.")
+        })
         .expect("the turn after the cut");
     let carried = cut_request["body"]["messages"].to_string();
     assert!(

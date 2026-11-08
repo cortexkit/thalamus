@@ -52,7 +52,8 @@ fn unknown_tag() -> Refusal {
 /// gave one of the session's calls.
 fn call_message<'a>(session: &SessionRecord, key: &'a str) -> Option<(&'a str, &'a str)> {
     let rest = if session.harness == crate::pi_head::HARNESS {
-        key.strip_prefix(session.session.as_str())?.strip_prefix('/')?
+        key.strip_prefix(session.session.as_str())?
+            .strip_prefix('/')?
     } else {
         key
     };
@@ -105,9 +106,7 @@ impl Runner {
         let recorded_at = self
             .store
             .snapshot(&session_ref, |tx| {
-                Ok(tx
-                    .tool_call_record(key)?
-                    .and(tx.tool_call_changed_at(key)?))
+                Ok(tx.tool_call_record(key)?.and(tx.tool_call_changed_at(key)?))
             })?
             .ok_or_else(unknown_call)?;
         let (call_mid, call_id) = call_message(&session, key).ok_or_else(unknown_call)?;
