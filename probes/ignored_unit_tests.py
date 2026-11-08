@@ -280,6 +280,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_the_vault_accessor_plugin_changes_no_model_request",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_marks_are_served_and_refused_before_any_write",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it",
+    # The same server with the stand-in compaction provider: the session owner's sends
+    # marked notice (core's inbox bundles), steered in, started on an idle session or
+    # ridden on a tool result, reach session.entries as notices naming the owner.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_the_owners_notices_reach_compaction_as_notices",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",
     # Each module-sent message names its send's own key beside its sender on opted-in
     # reads and raw history, and an unkeyed send from a plan-named sender is refused.

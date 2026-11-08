@@ -4521,6 +4521,132 @@ async fn real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it() {
     rig.running.shutdown().await;
 }
 
+/// Core's inbox bundles are the session owner's own sends marked `notice: true`
+/// (llm-runner `message_marks`). The compaction provider's `session.entries` serves each
+/// as a notice naming the owner, however it went out: steered into the running turn or
+/// started on the idle session, as a user entry whose notice origin names the owner;
+/// ridden on a tool result, as the carrying tool part's `delivered` item naming the
+/// owner, with no entry of its own. The owner's unmarked prompt stays a turn, with no
+/// origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_the_owners_notices_reach_compaction_as_notices() {
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-owner-notices", Some(mc.clone())).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_ownernotices1");
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN before the inbox.", "send_id": "owner-turn",
+                "model": model(), "plan": managed}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // While the call is held, one bundle rides its result and one is steered into the
+    // running turn.
+    for (prompt, send_id, delivery) in [
+        ("INBOX_RIDE", "inbox-ride", json!(["tool_result"])),
+        ("INBOX_STEER", "inbox-steer", json!(["steer"])),
+    ] {
+        let accepted = rig
+            .call(
+                &binding,
+                "session.send",
+                json!({"prompt": prompt, "send_id": send_id, "delivery": delivery,
+                    "notice": true}),
+            )
+            .await;
+        assert!(accepted.get("code").is_none(), "{accepted}");
+    }
+    // About twice a second, the runner decides again how a waiting send goes out: the
+    // steer goes in at the first of those checks, while the call is still held.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // Idle now: the next bundle starts a run of its own.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "INBOX_IDLE", "send_id": "inbox-idle",
+                "delivery": ["idle_start"], "notice": true}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let mut provider = binding.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    let page = rig
+        .call(
+            &provider,
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        )
+        .await;
+    let entries = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"));
+    let user = |text: &str| -> Vec<&Value> {
+        entries
+            .iter()
+            .filter(|entry| entry["role"] == "user" && entry["parts"].to_string().contains(text))
+            .collect()
+    };
+    for text in ["INBOX_STEER", "INBOX_IDLE"] {
+        let found = user(text);
+        assert_eq!(found.len(), 1, "{text}: {page}");
+        assert_eq!(
+            found[0]["notice"],
+            json!({"sender": "prefrontal-core"}),
+            "{text}: {page}"
+        );
+    }
+    let turn = user("TOOL_TURN before the inbox.");
+    assert_eq!(turn.len(), 1, "{page}");
+    assert!(turn[0].get("notice").is_none(), "{page}");
+    // The ride is an item of the carrying tool part, and no entry of its own.
+    assert!(user("INBOX_RIDE").is_empty(), "{page}");
+    let ridden: Vec<&Value> = entries
+        .iter()
+        .flat_map(|entry| entry["parts"].as_array().into_iter().flatten())
+        .flat_map(|part| part["delivered"].as_array().into_iter().flatten())
+        .collect();
+    assert_eq!(ridden.len(), 1, "{page}");
+    assert_eq!(ridden[0]["sender"], "prefrontal-core", "{page}");
+    assert_eq!(ridden[0]["text"], "INBOX_RIDE", "{page}");
+    rig.running.shutdown().await;
+}
 /// A tool call its provider holds, as Basal's codemode holds a call until a person
 /// consents, completes on OpenCode 2 once the provider settles it: the module keeps the
 /// call open, collects the provider's late result, and the model's next request carries

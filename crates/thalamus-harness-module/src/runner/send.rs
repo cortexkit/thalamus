@@ -1997,6 +1997,7 @@ impl Runner {
             client_message_id,
             route_decision_id: route_decision_id.clone(),
             model: (!joins).then(|| run_model.clone()).flatten(),
+            notice_maps: marks.notice,
             marks,
         };
         let interrupting = delivery == "interrupt" && active.is_some();
