@@ -1047,6 +1047,99 @@ async fn kill_escalation_reports_detached_tool_groups_without_signalling_them() 
     assert_group_signals_precede_reap(&group);
 }
 
+/// Wait up to a minute for the fake server to create `name` in its state folder.
+async fn state_file_appears(fixture: &Fixture, name: &str) -> PathBuf {
+    let path = fixture.config.state_dir.join(name);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the fake server never wrote {name}"));
+    path
+}
+
+/// Between being launched and binding its port, the server can't keep any other process
+/// from taking the port it was told to use. Here a listener takes that port in that moment,
+/// as a test or any other process on the machine could. The server is told to bind port 0
+/// and announces the port it got, so the start still succeeds, on a port of its own. When
+/// the module chose the port and released it for the server to bind, this listener took it:
+/// the server failed to bind (`Address already in use`) and the start failed.
+#[tokio::test]
+async fn a_port_taken_before_the_server_binds_never_stops_the_start() {
+    let fixture = Fixture::new(serde_json::json!({"bind_gate": true}));
+    let config = fixture.config.clone();
+    let starting = tokio::spawn(async move { start(config).await });
+    let told: u16 = fs::read_to_string(state_file_appears(&fixture, "told_port").await)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let other = std::net::TcpListener::bind(("127.0.0.1", told)).unwrap();
+    fs::write(fixture.config.state_dir.join("bind_gate"), b"").unwrap();
+    let mut host = starting.await.unwrap().unwrap();
+    let record = host.record().unwrap().clone();
+    assert_ne!(record.port, other.local_addr().unwrap().port());
+    assert_eq!(
+        host.endpoint().base_url,
+        format!("http://127.0.0.1:{}", record.port)
+    );
+    assert_eq!(host.endpoint().health_version().await.unwrap(), "2.0.26");
+    host.shutdown().await.unwrap();
+}
+
+/// Readiness admits only the launched process. A server that answers on the announced port
+/// and names another process is reported by its process id, never taken for ours or for a
+/// server that refused the password. The stand-in here accepts any password and names this
+/// test process; the fake server announces the stand-in's port instead of its own.
+#[tokio::test]
+async fn readiness_names_another_server_answering_on_the_announced_port() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let other = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = other.local_addr().unwrap().port();
+    let answering = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = other.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..n]);
+            }
+            let body =
+                serde_json::json!({"version": "2.0.26", "pid": std::process::id()}).to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+    let fixture = Fixture::new(serde_json::json!({"announce_port": port}));
+    let error = start(fixture.config.clone()).await.err().unwrap();
+    answering.abort();
+    match error_cause(&error) {
+        HostError::ForeignServer {
+            port: answered_port,
+            launched,
+            answered,
+        } => {
+            assert_eq!(*answered_port, port);
+            assert_eq!(*answered, Some(std::process::id()));
+            assert_ne!(*launched, std::process::id());
+        }
+        other => panic!("readiness took another server for its own: {other}"),
+    }
+    assert!(error
+        .to_string()
+        .contains(&format!("served by process {}", std::process::id())));
+    assert!(fixture.records().is_empty());
+}
 /// Only schema 2 records of OpenCode 2 hosts are this module's. A record of an OpenCode 1
 /// host, which an older build wrote (schema 1 without a lane, or lane `v1`), is refused like
 /// any record that isn't ours: reported, kept on disk, and its process never signalled.

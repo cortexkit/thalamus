@@ -4314,6 +4314,21 @@ async fn real_opencode2_held_tool_call_survives_a_module_restart() {
     rig.running.stop_serving();
     rig.restart().await;
 
+    // The plugin's request for the call failed as the old server stopped, and OpenCode
+    // stored the call as failed in its reply. The new start takes that reply in before
+    // the provider settles the call: a read brings the host's changes in first, as every
+    // operation on the session does. A host-stored result ends a call's record once the
+    // call is done (`call_records::results_stored`), so with the two the other way round
+    // the record went from done to a tombstone before this test could see it done. Which
+    // came first was left to timing in this in-process restart, where the first start's
+    // runner keeps running beside the new one.
+    rig.call(&binding, "session.read", json!({"from_ordinal": 1}))
+        .await;
+    let reply = call_key.split('/').next().unwrap().to_owned();
+    assert!(
+        rig.runner.stored_mids(&reference).unwrap().contains(&reply),
+        "the read didn't take the call's reply in"
+    );
     // The provider settles the call after the restart, for the scope it was sent under.
     let owner = match &scope.owner {
         subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
@@ -8669,6 +8684,40 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
         "no withdrawn prompt reached the model"
     );
     rig.running.shutdown().await;
+}
+
+/// A module that has stopped its shared server starts no other, even for an operation still
+/// in flight from before the stop, such as a delivery its runner hadn't sent yet. Such a
+/// server held the record of the server's folder, and the module started next refused to
+/// resume the folder ("resume host still inventoried"). The late operation here comes
+/// between the old module's stop and the next start, where a restart's in-flight work can
+/// land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_stopped_module_starts_no_server_for_a_late_operation() {
+    let rig = Rig::start("real-opencode2-late-operation").await;
+    assert!(rig.running.server_pid().await.is_some());
+    rig.running.shutdown().await;
+    let late = rig.running.reach_server().await;
+    let late_server = rig.running.server_pid().await;
+    // The next module start over the same store and folder, as `Rig::restart` brings up
+    // after its own stop.
+    let (_runner, running, watcher) = Rig::open(
+        &rig.store,
+        &rig.ledger,
+        &rig.config,
+        &rig.root,
+        &rig.provider,
+        &rig.pushes,
+        rig.mc.as_ref(),
+    )
+    .await;
+    assert!(!late, "the stopped module handed out a server");
+    assert_eq!(late_server, None, "the stopped module started a server");
+    assert!(running.server_pid().await.is_some());
+    running.shutdown().await;
+    watcher.abort();
+    rig._watcher.abort();
 }
 
 /// Head selection (llm-runner `head_selection`) on a real OpenCode 2 server. The plan's

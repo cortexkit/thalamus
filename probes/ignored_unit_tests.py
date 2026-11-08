@@ -190,6 +190,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_persons_steer_hands_back_a_waiting_call",
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_stop_all_ends_the_turn_and_stops_every_provider",
     "thalamus-harness-module runner::tests_call_yield::real_pi_the_persons_steer_hands_back_a_waiting_call",
+    "thalamus-harness-module runner::tests_call_yield::real_pi_a_steer_hands_back_a_waiting_call_only_once_pi_has_claimed_it",
     "thalamus-harness-module runner::tests_call_yield::real_pi_stop_all_ends_the_turn_and_stops_every_provider",
     # The same hosts: the scope owner's urgent message (`yield: true`) hands back a waiting
     # call with reason `urgent_notice`, whose late result then comes as a notice.
@@ -284,6 +285,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_model_switch_starts_no_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_selection",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_foreign_agent_is_refused_then_replaced",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_stopped_module_starts_no_server_for_a_late_operation",
     # The same server: an undo is confirmed by reading the runner's newest message by id
     # before history is rewritten, and a reply's streamed text starts no driver pass while
     # every event type a turn publishes is one the driver lists.
