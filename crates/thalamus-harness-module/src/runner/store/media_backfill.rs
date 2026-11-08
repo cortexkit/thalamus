@@ -90,9 +90,9 @@ pub(crate) const CANDIDATE_ENTRIES: &str =
 /// row's record listing nothing, or a user row's listing only its files. Some such
 /// records are right (a model switch has no parts, an empty prompt none for its text);
 /// the pass reads them back and leaves them as they are. A record stored with spacing
-/// this test doesn't expect is named too, which costs one needless read back, never a
-/// missed record. The runner's own index of entries by role finds the rows, so a
-/// session's assistant rows are never visited.
+/// the `instr` test below doesn't expect is named too, which costs one needless read
+/// back, never a missed record. The runner's own index of entries by role finds the
+/// rows, so a session's assistant rows are never visited.
 pub(crate) const PART_DIGEST_CANDIDATES: &str =
     "INSERT OR IGNORE INTO harness_runner_media_backfill_candidate(session_ref, mid)
      SELECT e.session_ref, e.mid
