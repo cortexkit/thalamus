@@ -378,8 +378,11 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
 /// `check_describe` (each declared group has its operations and dependencies), names
 /// `harness.host_start` for starting a head, and declares what a head needs: adoption,
 /// plan-named senders with their grants on `session.head`, ordered delivery lists of the
-/// two modes Claude Code takes, and plan-named readers. `message_senders` isn't declared:
-/// it requires `live_events`, which Claude Code sessions don't serve.
+/// two modes Claude Code takes, and plan-named readers. It also declares the read groups
+/// served from Claude Code's session file and the MCP gate's call records (finish,
+/// display facts, run and session usage, call keys and pins, and `run.tool_calls`).
+/// `message_senders` isn't declared: it requires `live_events`, which Claude Code
+/// sessions don't serve.
 #[test]
 fn the_claude_code_describe_declares_what_a_head_needs() {
     use cortexkit_role_llm_runner::capabilities as groups;
@@ -395,6 +398,12 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::APP_READERS,
         groups::STEER,
         groups::QUEUE,
+        groups::FINISH_REASON,
+        groups::READ_DISPLAY_FACTS,
+        groups::RUN_USAGE,
+        groups::SESSION_USAGE,
+        groups::CALL_IDENTITY,
+        groups::RUN_TOOL_CALLS,
     ] {
         assert!(decoded.declares(group), "{group}");
     }
@@ -406,6 +415,7 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
     );
     assert_eq!(value["extensions"], json!([HOST_START_EXTENSION]));
     assert!(OPS_CLAUDE_CODE.contains(&ops::SESSION_ADOPT));
+    assert!(OPS_CLAUDE_CODE.contains(&ops::RUN_TOOL_CALLS));
 }
 
 /// After an interrupt Claude Code merges the stopped prompt with the record of the
