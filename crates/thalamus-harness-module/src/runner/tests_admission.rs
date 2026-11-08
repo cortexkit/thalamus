@@ -167,6 +167,31 @@ async fn every_run_cancel_logs_the_run_it_named_and_the_answer() {
     );
 }
 
+/// A plan that offers `apply_patch` and `write` but no `edit`, as AFT's catalog does for
+/// GPT models, is admitted on every host. No host checks those tools under an `edit`
+/// permission: OpenCode 2 removes its own built-ins as plugins, and Pi and Claude Code run
+/// only the plan's tools.
+#[test]
+fn a_plan_with_apply_patch_and_write_but_no_edit_is_admitted() {
+    let mut plan = worker_plan();
+    plan["composition"]["providers"][0]["tools"] = json!([
+        {"name": "apply_patch", "capabilities": ["code.edit/v1"]},
+        {"name": "bash", "capabilities": ["shell.exec/v1"]},
+        {"name": "read", "capabilities": ["code.read/v1"]},
+        {"name": "write", "capabilities": ["code.edit/v1"]},
+    ]);
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    let plan = plan.as_object().unwrap();
+    for groups in [GROUPS, GROUPS_OPENCODE2, GROUPS_PI, GROUPS_CLAUDE_CODE] {
+        if let Err(refused) = plan::PlanSpec::decode(plan, false, groups) {
+            panic!("the plan was refused: {refused:?}");
+        }
+    }
+}
+
 /// llm-runner `notice_keep`: the scope owner may mark its notice as carrying the person's
 /// own words (`keep`). The mark is refused, naming `keep`, without `notice: true`, from
 /// anyone but the owner of the route's scope, and on a runner that doesn't declare the

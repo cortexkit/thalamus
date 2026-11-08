@@ -152,7 +152,9 @@ impl Rig {
     /// A rig whose server also offers the stand-in as an Anthropic Messages provider,
     /// `claude`, under Claude model ids: `claude-opus-5-5`, which OpenCode 2.2.3 sends
     /// system messages to inside the conversation, and `claude-sonnet-4-5`, whose system
-    /// messages it folds into the user turn before them.
+    /// messages it folds into the user turn before them. It also lists `gpt-5.5`, a GPT
+    /// model id served over the same Anthropic Messages stand-in, which can call any tool
+    /// by name: OpenCode 2.2.3 decides from a model's id alone whether it is a GPT model.
     async fn start_claude(label: &str) -> Self {
         Self::start_full(label, None, Default::default(), true).await
     }
@@ -209,6 +211,7 @@ impl Rig {
                     "claude-opus-5-5": {"name": "Opus 5.5", "limit": {"context": 32768, "output": 1024}},
                     "claude-sonnet-4-5": {"name": "Sonnet 4.5", "limit": {"context": 32768, "output": 1024}},
                     "claude-sonnet-4-6": {"name": "Sonnet 4.6", "limit": {"context": 32768, "output": 1024}},
+                    "gpt-5.5": {"name": "GPT 5.5", "limit": {"context": 32768, "output": 1024}},
                 },
             });
         }
@@ -633,6 +636,104 @@ async fn real_opencode2_sessions_each_get_their_own_plan_tools() {
     assert!(
         last.contains("PROBE_TOOL"),
         "the module's tool result never reached the model: {last}"
+    );
+    rig.running.shutdown().await;
+}
+
+/// A plan that offers `apply_patch` and `write` but no `edit`, as AFT's catalog does for
+/// GPT models, is admitted, and the model's `apply_patch` call runs in the module. The
+/// session runs on a GPT model id: OpenCode 2.2.3's own patch plugin drops a GPT session's
+/// `edit` and `write`, so the plan's `write` staying on offer shows that plugin is gone.
+/// OpenCode asks no permission for the call: the plugin answers any prompt no, and the
+/// call would then fail with that answer instead of the tool's result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_plan_without_edit_runs_its_apply_patch() {
+    let rig = Rig::start_claude("real-opencode2-apply-patch").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "apply_patch".into()),
+        json!({"content": [{"type": "text", "text": "PATCH_APPLIED"}]}),
+    );
+    let mut plan = plan(&["aft", "prefrontal-core"]);
+    assert_eq!(plan["composition"]["providers"][0]["provider"], "aft");
+    plan["composition"]["providers"][0]["tools"] = json!([
+        {"name": "apply_patch", "capabilities": ["code.edit/v1"]},
+        {"name": "bash", "capabilities": ["shell.exec/v1"]},
+        {"name": "read", "capabilities": ["code.read/v1"]},
+        {"name": "write", "capabilities": ["code.edit/v1"]},
+    ]);
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    let binding = rig.binding("ses_patch");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Patch the file. CALL_TOOL:apply_patch", "send_id": "patch-1",
+                "model": {"provider": "claude", "model": "gpt-5.5"}, "plan": plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let requests: Vec<Value> = claude_requests(&rig)
+        .into_iter()
+        .filter(|request| request.to_string().contains("Patch the file."))
+        .collect();
+    let offering: Vec<&Value> = requests
+        .iter()
+        .filter(|request| !claude_tools(request).is_empty())
+        .collect();
+    assert!(
+        !offering.is_empty(),
+        "no request offered tools: {requests:?}"
+    );
+    for request in &offering {
+        assert_eq!(request["model"], "gpt-5.5", "{request}");
+        let tools = claude_tools(request);
+        for name in ["apply_patch", "write"] {
+            assert!(
+                tools.iter().any(|tool| tool == name),
+                "the plan's {name} was not offered: {tools:?}"
+            );
+        }
+        for name in ["edit", "patch"] {
+            assert!(
+                !tools.iter().any(|tool| tool == name),
+                "{name}, which the plan doesn't name, was offered: {tools:?}"
+            );
+        }
+    }
+    let ran = rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(module, body)| module == "aft" && body["name"] == "apply_patch")
+        .count();
+    assert_eq!(ran, 1, "apply_patch didn't run once in the module");
+    let last = requests.last().unwrap();
+    let results: Vec<String> = last["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .map(|block| block["content"].to_string())
+        .collect();
+    assert_eq!(results.len(), 1, "{last}");
+    assert!(
+        results[0].contains("PATCH_APPLIED"),
+        "the module's apply_patch result never reached the model: {}",
+        results[0]
+    );
+    assert!(
+        !last
+            .to_string()
+            .contains("Thalamus answers permission prompts"),
+        "OpenCode asked a permission for the call: {last}"
     );
     rig.running.shutdown().await;
 }
