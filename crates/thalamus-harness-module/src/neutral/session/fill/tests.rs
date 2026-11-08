@@ -166,7 +166,8 @@ fn mapped(rows: &[Value]) -> Vec<Entry> {
 /// The `last_prompt_tokens` a notice or ride over `rows` carries, the steps' fills read
 /// as the runner reads them.
 fn last_prompt_tokens(rows: &[Value]) -> Value {
-    let conditions = facts(opencode2::fills(rows)).conditions(&mapped(rows), None);
+    let conditions =
+        facts(opencode2::fills(rows)).conditions(&mapped(rows), None, &Default::default());
     serde_json::to_value(conditions).unwrap()["last_prompt_tokens"].clone()
 }
 
@@ -375,7 +376,7 @@ fn pi_steps_read_their_usage() {
         Some(HANDOFF_BILLED)
     );
     assert_eq!(StepFills::default().reading(step), Some(HANDOFF_BILLED));
-    let conditions = facts(StepFills::default()).conditions(&entries, None);
+    let conditions = facts(StepFills::default()).conditions(&entries, None, &Default::default());
     assert_eq!(
         serde_json::to_value(conditions).unwrap()["last_prompt_tokens"],
         HANDOFF_BILLED
