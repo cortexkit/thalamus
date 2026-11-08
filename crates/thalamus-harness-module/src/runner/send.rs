@@ -783,14 +783,18 @@ impl Runner {
             });
             super::cache_policy::check_send(&object, creating)?;
         }
-        let mut prepared =
-            delivery::prepare(binding, record.as_ref(), &request, || numbering.clone())?;
+        let describe = self.delivery_describe(binding.harness());
+        let mut prepared = delivery::prepare(binding, record.as_ref(), &request, &describe, || {
+            numbering.clone()
+        })?;
         if record
             .as_ref()
             .is_some_and(|session| session.parked || session.parked_recovery)
         {
             record = self.awaken_guarded(&session_ref, &mut _guard).await?;
-            prepared = delivery::prepare(binding, record.as_ref(), &request, || numbering.clone())?;
+            prepared = delivery::prepare(binding, record.as_ref(), &request, &describe, || {
+                numbering.clone()
+            })?;
         }
         let (prompt, delivery, ordered, urgent) = prepared;
         super::directives::requested(&object)?;

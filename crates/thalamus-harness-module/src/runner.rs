@@ -328,12 +328,13 @@ pub const GROUPS_PI: &[&str] = &[
     groups::RUN_CANCEL,
     groups::RUN_CANCEL_BY_INTERRUPT,
     // Plan-named senders, plan templates and ordered delivery lists, narrowed to
-    // `tool_result`, `turn_system`, `steer` and `idle_start` (`PI_DELIVERY_MODES`): a
-    // `tool_result` send lands when the extension asks before the request that first
-    // sends a tool result, which then carries it after that result
-    // (`Runner::land_request_rides`). A `turn_system` send lands at the same request as a
-    // turn note, which the session's Anthropic auth plugin places after that result, once
-    // it has reported that the request's model takes notes (`runner::turn_notes`).
+    // `tool_result`, the turn-note mode, `steer` and `idle_start`
+    // (`note_taking_delivery_modes`): a `tool_result` send lands when the extension asks
+    // before the request that first sends a tool result, which then carries it after that
+    // result (`Runner::land_request_rides`). A turn-note send (`turn_system`, or
+    // `turn_system_cleared` once `TURN_SYSTEM_CLEARED` is on) lands at the same request as
+    // a turn note, which the session's Anthropic auth plugin places after that result,
+    // once it has reported that the request's model takes notes (`runner::turn_notes`).
     groups::DELIVERY_ORDER,
     // Mid-session plan changes. Pi is the person's own process and can't be restarted,
     // but its extension can register tools, choose the offered set and replace the
@@ -395,8 +396,58 @@ pub const GROUPS_PI: &[&str] = &[
     // `credential_refused` for a refused API key.
     groups::ADMISSION_REPORTS,
 ];
-/// The delivery list modes Pi heads take (runner contract `delivery_order_modes`).
-const PI_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
+/// Whether OpenCode 2 and Pi sessions name their turn notes `turn_system_cleared`, the
+/// llm-runner contract's name since 0.8.29 for a template reminder sent as a system
+/// message the provider clears at the next user message (`runner::turn_notes`).
+///
+/// Off for now. On, these sessions' `delivery_order_modes` list `turn_system_cleared`
+/// where they list `turn_system` today, so a note lands, and is served, under the new
+/// name, and a send listing `turn_system` falls through to its next mode as on a model
+/// that takes no notes. Off, they list and land `turn_system` exactly as before.
+/// Occipital (llm-runner 0.8.22) and core (0.8.28) refuse a runner's whole
+/// `role.describe` when `delivery_order_modes` names a mode they don't know, which would
+/// cost every head its photos, notices, hand-back and riding. Turn it on once both run
+/// llm-runner 0.8.29 or later. The build that turns it on stores the new name in send
+/// records, so the build it may roll back to must be one with these 0.8.29 decoders
+/// (this one or later), never one before it.
+pub(crate) const TURN_SYSTEM_CLEARED: bool = false;
+
+/// The environment variable a test build (the `test-support` feature) reads to turn
+/// [`TURN_SYSTEM_CLEARED`] on: the llm-runner conformance probe sets it to `1` to run the
+/// kit's cleared-ride cases against a module running as its own process. A shipped build
+/// has no such feature and never reads it.
+#[cfg(feature = "test-support")]
+pub const TEST_TURN_SYSTEM_CLEARED_ENV: &str = "THALAMUS_TEST_TURN_SYSTEM_CLEARED";
+
+/// [`TURN_SYSTEM_CLEARED`] as a runner starts with it: on in a test build whose
+/// environment sets [`TEST_TURN_SYSTEM_CLEARED_ENV`] to `1`, otherwise the constant.
+fn turn_system_cleared_at_start() -> bool {
+    #[cfg(feature = "test-support")]
+    if std::env::var_os(TEST_TURN_SYSTEM_CLEARED_ENV).is_some_and(|value| value == "1") {
+        return true;
+    }
+    TURN_SYSTEM_CLEARED
+}
+
+/// The delivery list mode OpenCode 2 and Pi turn notes land as: `turn_system_cleared`
+/// when `cleared` (the switch [`TURN_SYSTEM_CLEARED`]), `turn_system` otherwise.
+fn turn_note_mode(cleared: bool) -> &'static str {
+    if cleared {
+        cortexkit_role_llm_runner::delivery_order::modes::TURN_SYSTEM_CLEARED
+    } else {
+        cortexkit_role_llm_runner::delivery_order::modes::TURN_SYSTEM
+    }
+}
+
+/// The delivery list modes Pi heads and OpenCode 2 sessions take (runner contract
+/// `delivery_order_modes`), with turn notes named as `cleared` says. Both hosts' plugins
+/// append a `tool_result` send to the tool result it rode, and hand a turn note to the
+/// session's Anthropic auth plugin, which places it after that result.
+fn note_taking_delivery_modes(cleared: bool) -> Vec<String> {
+    ["tool_result", turn_note_mode(cleared), "steer", "idle_start"]
+        .map(str::to_owned)
+        .to_vec()
+}
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
     ops::SESSION_BASELINE,
@@ -445,10 +496,12 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::STEP_EVENTS,
     groups::RUN_CANCEL,
     groups::RUN_CANCEL_BY_INTERRUPT,
-    // Plan-named senders and ordered delivery lists, narrowed to `tool_result`,
-    // `turn_system`, `steer` and `idle_start` (`OPENCODE2_DELIVERY_MODES`): a `tool_result`
-    // send rides the next tool result a model request sends (`land_request_rides`), and a
-    // `turn_system` send goes out with it as a turn note (`runner::turn_notes`).
+    // Plan-named senders and ordered delivery lists, narrowed to `tool_result`, the
+    // turn-note mode, `steer` and `idle_start` (`note_taking_delivery_modes`): a
+    // `tool_result` send rides the next tool result a model request sends
+    // (`land_request_rides`), and a turn-note send (`turn_system`, or `turn_system_cleared`
+    // once `TURN_SYSTEM_CLEARED` is on) goes out with it as a turn note
+    // (`runner::turn_notes`).
     groups::DELIVERY_ORDER,
     groups::HEAD_SENDER,
     groups::SENDER_SUCCESSION,
@@ -604,10 +657,6 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_FORK_ASK,
     ops::SESSION_FORK_END,
 ];
-/// The delivery list modes OpenCode 2 sessions take. Its plugin appends a `tool_result`
-/// send to the tool result it rode, and hands a `turn_system` send to the session's
-/// Anthropic auth plugin, which places it as a turn note after that result.
-const OPENCODE2_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
 
 /// Claude Code's groups: what its host serves end to end for a session it starts as its
 /// own headless `claude` process. Plan tools run through the module's MCP server and the
@@ -692,14 +741,19 @@ pub(crate) fn declares_group(harness: &str, group: &str) -> bool {
 
 /// The `role.describe` of the module serving OpenCode 2 sessions.
 pub fn describe_opencode2() -> Value {
-    let mut value =
-        serde_json::to_value(describe_opencode2_contract()).expect("role.describe is JSON");
+    describe_opencode2_with(TURN_SYSTEM_CLEARED)
+}
+
+/// [`describe_opencode2`] with turn notes named as `cleared` says ([`TURN_SYSTEM_CLEARED`]).
+fn describe_opencode2_with(cleared: bool) -> Value {
+    let mut value = serde_json::to_value(describe_opencode2_contract(cleared))
+        .expect("role.describe is JSON");
     value["extensions"] = json!([HOST_START_EXTENSION]);
     value["step_hooks"] = json!(STEP_HOOKS);
     value
 }
 
-fn describe_opencode2_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
+fn describe_opencode2_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::RoleDescribe {
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
@@ -711,26 +765,27 @@ fn describe_opencode2_contract() -> cortexkit_role_llm_runner::describe::RoleDes
     .with_capabilities(GROUPS_OPENCODE2.iter().map(|g| (*g).to_owned()).collect())
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
-    .with_delivery_order_modes(
-        OPENCODE2_DELIVERY_MODES
-            .iter()
-            .map(|m| (*m).to_owned())
-            .collect(),
-    )
+    .with_delivery_order_modes(note_taking_delivery_modes(cleared))
     .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
     .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_step_events(step_events::policy())
 }
 
 pub fn describe_pi() -> Value {
-    let mut value = serde_json::to_value(describe_pi_contract()).expect("Pi role.describe is JSON");
+    describe_pi_with(TURN_SYSTEM_CLEARED)
+}
+
+/// [`describe_pi`] with turn notes named as `cleared` says ([`TURN_SYSTEM_CLEARED`]).
+fn describe_pi_with(cleared: bool) -> Value {
+    let mut value =
+        serde_json::to_value(describe_pi_contract(cleared)).expect("Pi role.describe is JSON");
     // `pre_user` runs on every prompt the runner writes and every message the person
     // types into Pi (the extension's input hook), as on OpenCode.
     value["step_hooks"] = json!(STEP_HOOKS);
     value
 }
 
-fn describe_pi_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
+fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::RoleDescribe {
     cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
@@ -742,7 +797,7 @@ fn describe_pi_contract() -> cortexkit_role_llm_runner::describe::RoleDescribe {
     .with_capabilities(GROUPS_PI.iter().map(|g| (*g).to_owned()).collect())
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
-    .with_delivery_order_modes(PI_DELIVERY_MODES.iter().map(|m| (*m).to_owned()).collect())
+    .with_delivery_order_modes(note_taking_delivery_modes(cleared))
     .with_step_events(step_events::policy())
 }
 
@@ -776,14 +831,16 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
 }
 
 /// The description send admission checks a delivery list against for a session on
-/// `harness`: which delivery modes the runner takes.
-pub(crate) fn delivery_describe(
+/// `harness`: which delivery modes the runner takes, with turn notes named as `cleared`
+/// says ([`TURN_SYSTEM_CLEARED`], which [`Runner::delivery_describe`] passes).
+pub(crate) fn delivery_describe_for(
     harness: &str,
+    cleared: bool,
 ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
     if harness == crate::pi_head::HARNESS {
-        describe_pi_contract()
+        describe_pi_contract(cleared)
     } else if harness == crate::opencode2::HARNESS {
-        describe_opencode2_contract()
+        describe_opencode2_contract(cleared)
     } else if harness == crate::claude_code::HARNESS {
         describe_claude_code_contract()
     } else {
@@ -1419,6 +1476,9 @@ pub struct Runner {
     late_landing_proofs: std::sync::atomic::AtomicU64,
     history_read_retries: std::sync::atomic::AtomicU64,
     history_changing_refusals: std::sync::atomic::AtomicU64,
+    /// [`TURN_SYSTEM_CLEARED`] as this runner applies it: the constant, unless a test build
+    /// turned it on ([`turn_system_cleared_at_start`]).
+    turn_system_cleared: std::sync::atomic::AtomicBool,
     /// How many times compaction read a session's transcript from its host, for tests
     /// that check a path doesn't read it.
     #[cfg(test)]
@@ -1678,9 +1738,35 @@ impl Runner {
             late_landing_proofs: std::sync::atomic::AtomicU64::new(0),
             history_read_retries: std::sync::atomic::AtomicU64::new(0),
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
+            turn_system_cleared: std::sync::atomic::AtomicBool::new(turn_system_cleared_at_start()),
             #[cfg(test)]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
         }))
+    }
+
+    /// Whether this runner's OpenCode 2 and Pi sessions name their turn notes
+    /// `turn_system_cleared` ([`TURN_SYSTEM_CLEARED`]).
+    pub(crate) fn turn_system_cleared(&self) -> bool {
+        self.turn_system_cleared
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Turns [`TURN_SYSTEM_CLEARED`] on or off for this runner alone, so one test build
+    /// can check both settings.
+    #[cfg(test)]
+    pub(crate) fn set_turn_system_cleared(&self, on: bool) {
+        self.turn_system_cleared
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The description send admission and delivery check a delivery list against for a
+    /// session on `harness` ([`delivery_describe_for`]), as this runner's switch names its
+    /// turn notes.
+    pub(crate) fn delivery_describe(
+        &self,
+        harness: &str,
+    ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
+        delivery_describe_for(harness, self.turn_system_cleared())
     }
     /// Host a compaction provider for sessions whose plan names one.
     pub(crate) fn set_compaction(&self, compaction: Arc<Compacting>) {
@@ -2079,7 +2165,7 @@ impl Runner {
                 if binding.harness() == crate::pi_head::HARNESS
                     && self.hosts.contains_key(crate::pi_head::HARNESS)
                 {
-                    return text(describe_pi());
+                    return text(describe_pi_with(self.turn_system_cleared()));
                 }
                 // A Claude Code session's caller is told what Claude Code sessions get,
                 // whatever other harness this module also hosts.
@@ -2090,7 +2176,9 @@ impl Runner {
                 }
                 // The module serving OpenCode 2 sessions describes what they get.
                 if self.hosts.contains_key(crate::opencode2::HARNESS) {
-                    return text(self.describe_cache_policy(describe_opencode2()));
+                    return text(self.describe_cache_policy(describe_opencode2_with(
+                        self.turn_system_cleared(),
+                    )));
                 }
                 // Advertised limits must be enforced by every registered host.
                 let limits = self
