@@ -144,6 +144,13 @@ pub enum HostError {
     InvalidLaunch(String),
     /// OpenCode 2 did not load the bridge plugin as `active`.
     BridgeInactive(String),
+    /// The server that answered readiness on the announced port is not the launched one:
+    /// its `/api/info` names another process, or none.
+    ForeignServer {
+        port: u16,
+        launched: u32,
+        answered: Option<u32>,
+    },
     ReadinessFailed {
         cause: Box<HostError>,
         log_path: PathBuf,
@@ -173,6 +180,22 @@ impl fmt::Display for HostError {
             Self::Worker(e) => write!(f, "OpenCode lifecycle worker: {e}"),
             Self::InvalidLaunch(e) => write!(f, "invalid OpenCode bridge launch: {e}"),
             Self::BridgeInactive(e) => write!(f, "OpenCode bridge plugin is not active: {e}"),
+            Self::ForeignServer {
+                port,
+                launched,
+                answered: Some(answered),
+            } => write!(
+                f,
+                "port {port} is served by process {answered}, not by the launched OpenCode (process {launched})"
+            ),
+            Self::ForeignServer {
+                port,
+                launched,
+                answered: None,
+            } => write!(
+                f,
+                "port {port} is served by a server that names no process, not by the launched OpenCode (process {launched})"
+            ),
             Self::ReadinessFailed { cause, log_path } => {
                 write!(f, "{cause}; startup diagnostics: {}", log_path.display())
             }
@@ -260,10 +283,12 @@ impl Drop for Paused {
 
 struct OwnedProcess {
     child: identity::OwnedChild,
+    /// Port 0 until the server has announced the port it bound, then written to
+    /// `record_path` ([`Self::listening`]).
     record: HostRecord,
     record_path: PathBuf,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    _log: logging::StartupLog,
+    log: logging::StartupLog,
 }
 
 impl HostHandle {
@@ -350,6 +375,32 @@ impl OwnedProcess {
         signal_group(&group, identity::KILL)?;
         self.child.wait()?;
         remove_record(&self.record_path)
+    }
+
+    /// The port the server announced it is listening on, if it has yet.
+    fn announced_port(&self) -> Option<u16> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return self.log.announced_port();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        None
+    }
+
+    /// The server announced that it listens on `port`: complete the record with it and
+    /// write it, before readiness can admit the host. The record lists `--port <port>`
+    /// among its arguments, although the server was started with `--port 0`: that is the
+    /// form every build reads, so a build rolled back to still knows the record as its own
+    /// and can resume this server's folder after it.
+    fn listening(&mut self, port: u16) -> Result<(), HostError> {
+        if port == 9999 {
+            return Err(HostError::Health(
+                "the server bound the operator's port 9999".into(),
+            ));
+        }
+        self.record.port = port;
+        self.record.arguments = serve_arguments(port);
+        // Written here, not on a blocking task: a start cancelled meanwhile could otherwise
+        // have the write land after the stop that removes the record.
+        persist_record(&self.record_path, &self.record)
     }
 }
 
@@ -569,11 +620,32 @@ async fn wait_ready(handle: &mut HostHandle) -> Result<(), HostError> {
         if process.child.peek_exit()?.is_some() {
             return Err(HostError::ChildExited);
         }
-        match handle.endpoint.health_version().await {
-            Ok(version) => {
+        if process.record.port == 0 {
+            let Some(port) = process.announced_port() else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            process.listening(port)?;
+            handle.endpoint.base_url = format!("http://127.0.0.1:{port}");
+            continue;
+        }
+        let launched = process.record.process.pid;
+        let port = process.record.port;
+        match handle.endpoint.server_info().await {
+            Ok(info) => {
+                // The answer must come from the launched process itself. With the port the
+                // server bound and announced, nothing else should answer there; if anything
+                // does, it is named here rather than used as if it were ours.
+                if info.pid != Some(launched) {
+                    return Err(HostError::ForeignServer {
+                        port,
+                        launched,
+                        answered: info.pid,
+                    });
+                }
                 // The server must report exactly the accepted version its executable printed.
-                if version != handle.version {
-                    return Err(HostError::VersionRefused(version));
+                if info.version != handle.version {
+                    return Err(HostError::VersionRefused(info.version));
                 }
                 if handle
                     .process
@@ -594,6 +666,15 @@ async fn wait_ready(handle: &mut HostHandle) -> Result<(), HostError> {
     }
 }
 
+/// What authenticated `/api/info` says about the server: OpenCode 2 reports its version
+/// and its own process id.
+#[derive(Deserialize)]
+struct ServerInfo {
+    version: String,
+    #[serde(default)]
+    pid: Option<u32>,
+}
+
 /// The plugin id the bridge entry declares in its `{id, setup}` default export.
 pub const V2_BRIDGE_PLUGIN_ID: &str = "thalamus";
 
@@ -602,19 +683,18 @@ impl ServerEndpoint {
     /// `/global/health` is the unauthenticated web app on OpenCode 2, so the version comes
     /// from authenticated `/api/info`.
     pub async fn health_version(&self) -> Result<String, HostError> {
+        Ok(self.server_info().await?.version)
+    }
+
+    async fn server_info(&self) -> Result<ServerInfo, HostError> {
         tokio::time::timeout(Duration::from_secs(5), self.read_health())
             .await
             .unwrap_or_else(|_| Err(HostError::Health("health request timed out".into())))
     }
 
-    async fn read_health(&self) -> Result<String, HostError> {
-        #[derive(Deserialize)]
-        struct Info {
-            version: String,
-        }
-        let info: Info = serde_json::from_slice(&self.get("/api/info").await?)
-            .map_err(|e| HostError::Health(e.to_string()))?;
-        Ok(info.version)
+    async fn read_health(&self) -> Result<ServerInfo, HostError> {
+        serde_json::from_slice(&self.get("/api/info").await?)
+            .map_err(|e| HostError::Health(e.to_string()))
     }
 
     /// Polls `GET /api/plugin` until the one plugin loaded from `bridge_dir` is the bridge
@@ -1175,12 +1255,11 @@ fn prepare_spawn_mode(
             .as_ref()
             .map(|launch| token_pipe(&launch.token))
             .transpose()?;
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-        let port = listener.local_addr()?.port();
-        if port == 9999 {
-            return Err(HostError::Health("reserved operator port".into()));
-        }
-        let arguments = serve_arguments(port);
+        // The server binds a port of its own choosing and announces it once it listens
+        // ([`OwnedProcess::listening`]). A port chosen here and released for the server to
+        // bind could be taken by any other process in between: the server then fails to
+        // start, or readiness reaches the other process's server.
+        let arguments = serve_arguments(0);
         let password = random_token();
         let launch = random_token();
         let log_path = state_dir.join(STARTUP_LOG_FILE);
@@ -1288,10 +1367,6 @@ fn prepare_spawn_mode(
                     "a provider login failed; that provider is unusable until a later start's login succeeds");
             }
         }
-        // OpenCode cannot inherit our temporary listening socket, so release its chosen port
-        // before spawn. If another listener claims the port, it cannot pass authenticated
-        // readiness without this launch's unpredictable password.
-        drop(listener);
         let inherited_fds: Vec<_> = token_fd.iter().map(AsRawFd::as_raw_fd).collect();
         let spawned = identity::OwnedChild::spawn_watched_with(
             &mut command,
@@ -1334,13 +1409,18 @@ fn prepare_spawn_mode(
             owner,
             executable,
             arguments,
-            port,
+            // Learned from the server's announcement; the record is written only then.
+            port: 0,
             state_dir,
         };
         let record_path = inventory_dir.join(format!("{RECORD_PREFIX}{}.json", record.launch));
-        let mut handle = HostHandle {
+        // The handle owns the process from here: a launch interrupted before admission
+        // still stops it when the handle drops, and the host's supervisor stops it if this
+        // module dies. The record is written once the server has announced its port, before
+        // readiness can admit the host ([`OwnedProcess::listening`]).
+        Ok(HostHandle {
             endpoint: ServerEndpoint {
-                base_url: format!("http://127.0.0.1:{port}"),
+                base_url: String::new(),
                 password,
             },
             version,
@@ -1348,20 +1428,9 @@ fn prepare_spawn_mode(
                 child,
                 record,
                 record_path,
-                _log: log,
+                log,
             }),
-        };
-        let process = handle.process.as_ref().unwrap();
-        // The record is written before readiness can admit the host. A launch interrupted
-        // here still stops its process: the handle owns it and stops it when dropped.
-        if let Err(error) = persist_record(&process.record_path, &process.record) {
-            // An inventory write failure must never admit an untracked host.
-            if let Some(process) = handle.process.take() {
-                process.stop()?;
-            }
-            return Err(error);
-        }
-        Ok(handle)
+        })
     }
 }
 
