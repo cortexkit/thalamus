@@ -617,11 +617,10 @@ impl Tx<'_> {
                 .map_err(unreadable)?;
             let cleaned =
                 super::harness_content::served_message(profile, true, &body).map_err(unreadable)?;
-            let cleaned_digest = super::transcript::digest(&cleaned);
-            if cleaned_digest == digest || cleaned == stripped {
+            if super::harness_content::is_digest_of(&cleaned, &digest) || cleaned == stripped {
                 continue;
             }
-            if super::transcript::digest(&stripped) != digest {
+            if !super::harness_content::is_digest_of(&stripped, &digest) {
                 kept += 1;
                 continue;
             }
@@ -633,7 +632,13 @@ impl Tx<'_> {
             self.tx.execute(
                 "UPDATE harness_runner_entry SET entry_digest=?4, raw=COALESCE(?5, raw)
                  WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
-                params![self.session_ref, lineage, ordinal, cleaned_digest, held],
+                params![
+                    self.session_ref,
+                    lineage,
+                    ordinal,
+                    super::harness_content::entry_digest(&cleaned),
+                    held
+                ],
             )?;
             self.tx.execute(
                 "DELETE FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
@@ -777,7 +782,8 @@ impl Tx<'_> {
             let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(e))
             })?;
-            if codec.decode(&value).native && super::transcript::digest(&value) == digest {
+            if codec.decode(&value).native && super::harness_content::is_digest_of(&value, &digest)
+            {
                 candidates.push((lineage, ordinal, mid, digest, value));
             }
         }
@@ -965,12 +971,15 @@ impl Tx<'_> {
             self.rebuild_projections(lineage, start)?;
         }
         // A message the harness stores is kept only as an index row once the session's
-        // harness store is known, so a read can always get its body back. A harness that
-        // may report a message before storing it (Pi, see `stored_before_report`) keeps
-        // its bodies held until the release pass finds the same message there.
-        let readable = self
-            .content_locator()?
-            .is_some_and(|locator| locator.stored_before_report());
+        // harness store is known, so a read can always get its body back. Every host
+        // stores a message before the runner hears of it: OpenCode 2 writes its rows
+        // before the plugin sees it finished, Claude Code's journal holds it before it is
+        // handed over, and Pi 1.5 writes an entry to its journal in the same call that
+        // adds it to the session (buffering only until the session's first user or
+        // assistant message), while the extension hands entries over only at a model
+        // request or a turn's end, after that message. A body is kept only while the
+        // session's harness store isn't known yet.
+        let readable = self.content_locator()?.is_some();
         let mut host_count = catalog.host_count;
         let mut assistant = catalog.last_assistant_ordinal;
         let mut run = catalog.latest_attributed_run.as_deref();
@@ -1008,7 +1017,9 @@ impl Tx<'_> {
                 None => std::borrow::Cow::Borrowed(input.raw),
             };
             let entry_digest = match &stripped {
-                Some(served) => std::borrow::Cow::Owned(super::transcript::digest(served)),
+                Some(served) => {
+                    std::borrow::Cow::Owned(super::harness_content::entry_digest(served))
+                }
                 None => std::borrow::Cow::Borrowed(input.entry_digest),
             };
             let stored_raw = if readable && decoded[offset].native {

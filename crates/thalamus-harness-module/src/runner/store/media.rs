@@ -319,7 +319,7 @@ impl Tx<'_> {
             serde_json::from_str(&entry.raw).map_err(|e| corrupt(0, e))?;
         // The body read back is the cleaned one; an entry still on its uncleaned digest
         // hasn't been moved, so describe the body served now.
-        if unmoved && super::transcript::digest(&message) != entry.entry_digest {
+        if unmoved && !super::harness_content::is_digest_of(&message, &entry.entry_digest) {
             let (described, parts, _media) =
                 codec
                     .describe(&message, entry.tag_rendered)

@@ -1821,8 +1821,29 @@ struct Handed {
     run: String,
 }
 
+/// Opens `session` on a journal of its own in `f`'s folder, holding only the session
+/// header Pi writes for a new session. The module reads every body it serves from that
+/// journal, so a test whose entries are read back puts them there first
+/// ([`store_entries`]).
+async fn open_on_journal(f: &Fixture, session: &str) -> Value {
+    let file = f._dir.path().join(format!("{session}.jsonl"));
+    let header = json!({"type": "session", "version": 3, "id": session,
+        "timestamp": "2026-11-07T10:00:00.000Z", "cwd": "/project"});
+    std::fs::write(&file, format!("{header}\n")).unwrap();
+    let mut body = payload(session);
+    body["session_file"] = json!(file);
+    body["launch"] = json!(launch_for_file(f, &file));
+    let (status, reply) = f
+        .endpoint
+        .exchange(&f.endpoint.boot, shim_v4::PI_OPEN, body)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(reply["accepted"], false, "{reply}");
+    reply
+}
+
 async fn handed_send(f: &Fixture) -> Handed {
-    let opened = open(f, "pi-one").await;
+    let opened = open_on_journal(f, "pi-one").await;
     let token = opened["session_token"].as_str().unwrap().to_owned();
     let runner = f.endpoint.runner.clone();
     let core = head_binding("pi-one", "prefrontal-core");
@@ -1914,10 +1935,35 @@ fn pi_reply(id: &str, after_ms: u64) -> Value {
     )
 }
 
-/// The extension's batch of the journal `entries` Pi stored.
+/// The extension's batch of the journal `entries` Pi stored. Pi writes an entry to the
+/// session's journal before the extension can hand it over, so each is appended there
+/// first, as the child of the journal's newest entry.
 async fn store_entries(f: &Fixture, key: &str, entries: &[Value]) {
     use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
-    let lineage = f.endpoint.runner.session(key).unwrap().unwrap().lineage;
+    use crate::runner::store::harness_content::ContentLocator;
+    let record = f.endpoint.runner.session(key).unwrap().unwrap();
+    let Some(ContentLocator::Pi { file, .. }) = record.content.clone() else {
+        panic!("{key} has no journal: open it with open_on_journal");
+    };
+    let journal = std::fs::read_to_string(&file).unwrap();
+    let mut parent: Value = journal
+        .lines()
+        .last()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["id"].clone())
+        .unwrap_or(Value::Null);
+    let mut lines = String::new();
+    let entries: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            let mut entry = entry.clone();
+            entry["parentId"] = parent.clone();
+            parent = entry["id"].clone();
+            lines.push_str(&format!("{entry}\n"));
+            entry
+        })
+        .collect();
+    std::fs::write(&file, journal + &lines).unwrap();
+    let lineage = record.lineage;
     f.endpoint
         .runner
         .batch(
@@ -5232,4 +5278,123 @@ async fn a_runs_steps_are_sized_by_the_model_it_runs_on() {
         params["model"].to_string().contains("other-model"),
         "{params}"
     );
+}
+
+/// Pi writes an entry to its journal before the extension hands it over, so the module
+/// keeps no body for it: it records the entry's id, number and digest, and serves the
+/// body read back from the journal. A reply carrying a small cost figure is the case that
+/// broke: its stored digest is the contract's content digest, which writes 6.8e-6 as
+/// `0.0000068`, and reads checked it against the runner's own printing (`6.8e-6`), so
+/// the reply could never be read back, and a held copy of it was never released.
+#[tokio::test]
+async fn a_pi_entry_is_indexed_without_its_body_and_read_back_from_the_journal() {
+    let f = fixture();
+    let session = "no-copies".to_owned();
+    let opened = open_on_journal(&f, &session).await;
+    let token = opened["session_token"].as_str().unwrap().to_owned();
+    let core = head_binding(&session, "prefrontal-core");
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    // Lines as Pi writes them.
+    let user = r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-11-07T10:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"hi"}],"timestamp":1}}"#;
+    let reply = r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-11-07T10:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop","provider":"test","model":"pi-model","timestamp":2,"usage":{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":15,"cost":{"input":0.00005,"output":0.0000068,"total":0.0000568}}}}"#;
+    let file = f._dir.path().join(format!("{session}.jsonl"));
+    let header = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{header}{user}\n{reply}\n")).unwrap();
+    let key = reference(&session);
+    let lineage = f.endpoint.runner.session(&key).unwrap().unwrap().lineage;
+    let messages: Vec<Value> = [user, reply]
+        .iter()
+        .map(|line| {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            json!({"mid": entry["id"], "tags": [], "tag_rendered": false,
+                "digest": crate::runner::store::transcript::digest(&entry), "message": entry})
+        })
+        .collect();
+    let (_, handed) = f
+        .endpoint
+        .exchange(
+            &token,
+            shim_v4::BATCH,
+            json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
+                "session_id": session, "lineage": lineage, "base": null, "steps": [],
+                "messages": messages}),
+        )
+        .await;
+    assert_eq!(handed["accepted"], true, "{handed}");
+    let store = || {
+        rusqlite::Connection::open_with_flags(
+            f._dir.path().join("store.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+    };
+    let held: i64 = store()
+        .query_row(
+            "SELECT count(*) FROM harness_runner_entry WHERE session_ref=?1 AND raw IS NOT NULL",
+            [&key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(held, 0, "the module kept a body Pi's journal holds");
+    // Read cold, as a later process does: nothing the intake left in memory answers it.
+    f.endpoint.runner.forget_cached_bodies(&key);
+    let page = call_as(&f.endpoint.runner, &core, "session.read", json!({}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.read refused: {refusal:?}"));
+    let text = page.to_string();
+    assert!(text.contains("\"hi\""), "{text}");
+    assert!(text.contains("\"done\""), "{text}");
+
+    // A reply an earlier build held, because its digest never matched: the next process's
+    // release pass finds the journal holding the same message and drops the body.
+    let served = serde_json::from_str::<Value>(reply).unwrap();
+    let write = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    write
+        .execute(
+            "UPDATE harness_runner_entry SET raw=?2 WHERE session_ref=?1 AND mid='a1'",
+            rusqlite::params![key, served.to_string()],
+        )
+        .unwrap();
+    let restarted = restarted(&f);
+    restarted.runner.sweep().await;
+    let raw: Option<String> = store()
+        .query_row(
+            "SELECT raw FROM harness_runner_entry WHERE session_ref=?1 AND mid='a1'",
+            [&key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw, None, "the held reply was kept");
+    restarted.runner.forget_cached_bodies(&key);
+    let page = call_as(&restarted.runner, &core, "session.read", json!({}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.read refused after the release: {refusal:?}"));
+    let text = page.to_string();
+    assert!(text.contains("\"hi\""), "{text}");
+    assert!(text.contains("\"done\""), "{text}");
+
+    // A row an earlier build stored under the runner's own JSON printing of the message
+    // still reads.
+    write
+        .execute(
+            "UPDATE harness_runner_entry SET entry_digest=?2 WHERE session_ref=?1 AND mid='a1'",
+            rusqlite::params![key, crate::runner::store::transcript::digest(&served)],
+        )
+        .unwrap();
+    restarted.runner.forget_cached_bodies(&key);
+    let page = call_as(&restarted.runner, &core, "session.read", json!({}))
+        .await
+        .unwrap_or_else(|refusal| {
+            panic!("session.read refused an earlier build's row: {refusal:?}")
+        });
+    assert!(page.to_string().contains("\"done\""), "{page}");
 }

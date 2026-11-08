@@ -1843,6 +1843,13 @@ impl Runner {
         gate.lock_owned().await
     }
 
+    /// Drop the bodies this process holds in memory for `session_ref`, so the next read
+    /// fetches them from the harness's store as a newly started module would.
+    #[cfg(test)]
+    pub(crate) fn forget_cached_bodies(&self, session_ref: &str) {
+        self.store.content.forget(session_ref);
+    }
+
     #[cfg(test)]
     #[track_caller]
     fn try_lock(&self, session_ref: &str) -> Option<session_lock::SessionGuard> {
