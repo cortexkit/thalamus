@@ -42,7 +42,9 @@ const RENDERED_KEPT: usize = 16;
 /// How long the runner waits for a marker it asked its host for before asking again.
 const MARKER_RETRY_MS: u64 = 10 * 60_000;
 
-use super::views::{checkpoint_through, cut_through, Fit, InstallRefusal, Moved, WindowBase};
+use super::views::{
+    checkpoint_through, cut_before_move, cut_through, Fit, InstallRefusal, Moved, WindowBase,
+};
 
 pub mod fill;
 pub mod mapped;
@@ -220,6 +222,19 @@ pub struct StepPlan {
     pub estimate: u64,
 }
 
+/// What a host's own compaction writes when it runs ([`Compaction::marker_to_write`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarkerWrite {
+    /// The runner asked for no marker: the host's compaction is refused.
+    None,
+    /// The marker the runner asked for, at the applied view's cut.
+    Write(Marker),
+    /// The marker the runner asked for, whose cut the applied view no longer has: the
+    /// host's compaction is refused, and the marker forgotten
+    /// ([`Compaction::forget_marker`]).
+    Stale(Marker),
+}
+
 pub struct Compaction {
     store: CompactionStore,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -343,6 +358,20 @@ impl Compaction {
         self.store.put(session_ref, &Stored::default()).unwrap();
     }
 
+    /// Stop rendering with the session's applied view, as a step does when the view stops
+    /// fitting the transcript (an undo removed what it names), for tests that need it to
+    /// happen at a moment no step can: while a turn holds a tool call, say.
+    #[cfg(test)]
+    pub async fn drop_applied_view_for_test(&self, session_ref: &str) {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref).unwrap();
+        stored
+            .views
+            .take_applied()
+            .expect("the session has an applied view");
+        self.save(session_ref, &mut stored).unwrap();
+    }
+
     /// Erase the session's provider state, raising its history-version floor past
     /// `served`, the newest version its record served.
     pub fn erase(&self, session_ref: &str, served: u64) -> Result<(), String> {
@@ -450,7 +479,13 @@ impl Compaction {
     /// it. Returns the marker to ask the host for now: when the applied view has a cut no
     /// marker stands for yet, or when one asked for more than `MARKER_RETRY_MS` ago still
     /// isn't there. A marker still awaited takes the newest cut, since the host asks for
-    /// its text only when it writes it. `new_id` mints the id of the host's marker message.
+    /// its text only when it writes it ([`Self::marker_to_write`]). `new_id` mints the id
+    /// of the host's marker message.
+    ///
+    /// No marker is asked for, or moved, to a cut before a moved session's own cut: the
+    /// numbers after the move's cut continue above the provider's checkpoint, which no
+    /// checkpoint at an earlier cut can lead to (rule MV7 refuses such views; one applied
+    /// by an earlier build may still be in force).
     pub async fn marker_due(
         &self,
         session_ref: &str,
@@ -475,6 +510,12 @@ impl Compaction {
         let moved = stored.views.moved.clone();
         let cut = stored.views.applied.as_ref().and_then(|view| {
             let through = cut_through(view)?;
+            if moved
+                .as_ref()
+                .is_some_and(|moved| cut_before_move(entries, window, through, moved))
+            {
+                return None;
+            }
             Some((
                 view.version,
                 through.clone(),
@@ -697,14 +738,49 @@ impl Compaction {
             .map_err(|error| error.to_string())
     }
 
-    /// The marker the host was asked for and hasn't written yet: what its compaction
-    /// stores when it runs.
+    /// The marker the host was asked for and hasn't written yet.
     pub fn awaited_marker(&self, session_ref: &str) -> Result<Option<Marker>, String> {
         Ok(self
             .read(session_ref)?
             .views
             .marker
             .filter(|marker| !marker.written))
+    }
+
+    /// What the host's own compaction stores when it runs, asked when it does: the marker
+    /// the host was asked for, while the applied view still cuts where that marker stands.
+    /// A marker is asked for at the applied view's cut, but the host may run its compaction
+    /// much later (OpenCode 2 waits until the session is idle); a marker whose view was
+    /// dropped or replaced by one cutting elsewhere since then is [`MarkerWrite::Stale`],
+    /// and its host writes none.
+    pub fn marker_to_write(&self, session_ref: &str) -> Result<MarkerWrite, String> {
+        let views = self.read(session_ref)?.views;
+        let Some(marker) = views.marker.filter(|marker| !marker.written) else {
+            return Ok(MarkerWrite::None);
+        };
+        if views.applied.as_ref().and_then(cut_through) == Some(&marker.through) {
+            Ok(MarkerWrite::Write(marker))
+        } else {
+            Ok(MarkerWrite::Stale(marker))
+        }
+    }
+
+    /// Forget marker `id`, which the host was asked for and was then refused
+    /// ([`MarkerWrite::Stale`]), unless it has been written or replaced since. The next
+    /// notice then asks for a marker at the cut applied by then, under a new id.
+    pub async fn forget_marker(&self, session_ref: &str, id: &str) -> Result<(), String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        if stored
+            .views
+            .marker
+            .as_ref()
+            .is_some_and(|marker| marker.id == id && !marker.written)
+        {
+            stored.views.marker = None;
+            self.save(session_ref, &mut stored)?;
+        }
+        Ok(())
     }
 
     /// The id of the last message the applied view's cut leaves out, if it has a cut.
@@ -936,8 +1012,22 @@ impl Compaction {
         let ridden = match &ride {
             Some(ride) => {
                 let _span = span("ride");
+                // Which plan the estimate came from: the window's, the whole transcript's,
+                // or the whole transcript's again after the window's plan failed; and the
+                // view it was made under (none when the applied view didn't plan).
+                let pass = match (before.replanned, window.is_some()) {
+                    (true, _) => "whole transcript, after the window's plan failed",
+                    (false, true) => "window",
+                    (false, false) => "whole transcript",
+                };
+                let estimate_view = planned
+                    .as_ref()
+                    .ok()
+                    .and(applied_view.as_ref())
+                    .map(|view| view.version);
                 tracing::info!(target: "compaction", session = session_ref, causes = ?ride.causes,
                     request_tokens = before.request_tokens, usable_tokens = before.usable_tokens,
+                    pass, estimate_view = ?estimate_view,
                     "asked the compaction provider for a view before a step");
                 let mut request = RideRequest::new(
                     ride.causes.clone(),

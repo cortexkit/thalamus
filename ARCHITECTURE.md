@@ -190,9 +190,15 @@ each such session the runner:
   library the provider uses (`cortexkit-compaction-view`, its view-aware `plan_view`),
   and applies it at the next step boundary. A new view that no longer fits by then is
   dropped, and the applied one is kept. An applied view that stops fitting (a revert
-  removed what it names) is dropped too, and the step renders without it. Either way the
-  provider is told (`view_refused`). `session.applied_view` reads the applied view back
-  with `applied_by`, the module that handed it over;
+  removed what it names) is dropped too. Either way the provider is told
+  (`view_refused`). `session.applied_view` reads the applied view back with
+  `applied_by`, the module that handed it over;
+- on a session moved here from another host, takes only views that cut through the
+  move's own cut or a later message (rule MV7): the moved history is numbered by
+  position, and the messages after the move's cut from above the checkpoint the provider
+  gave at the move, so an earlier cut would number them a second way. A view with no
+  cut, or with an earlier one, is refused when it is handed over, when a ride brings it
+  and at each step boundary, and the view in force stays;
 - renders every model request from the applied view. A view that says
   `new_signed: "strip"` may leave out signed reasoning its edits invalidate in replies
   newer than its `built_through` message (a reply that landed mid tool loop after the
@@ -200,13 +206,27 @@ each such session the runner:
 - has the host write its own compaction **marker** where an applied view cuts history:
   OpenCode 2 through its compact operation, with the plugin's `compaction` hook taking
   the summary from the module, and Pi through a `compaction` entry the extension
-  appends. The hosts' own compaction is switched off.
+  appends. The hosts' own compaction is switched off. A host may write the marker long
+  after it was asked for (OpenCode 2 waits until the session's turn is over), so the
+  module hands it over only while the applied view still cuts where it was asked for;
+  otherwise it refuses that compaction and asks for a marker at the cut applied by then.
+  No marker is asked for at a cut before a moved session's own.
 
 Contract entries are mapped from the host's messages whenever they are needed, never
-stored. A turn whose plan names a compaction provider that doesn't manage the session
-(its Setup was refused or went unanswered, and no view is applied) ends
-`compaction_unavailable` before any model call: the host's whole history is never sent
-unmanaged. Once Setup answers `ready`, a session with no view yet renders its history
+stored. A step whose plan names a compaction provider never sends a history no view
+manages: such a turn ends `compaction_unavailable` before any model call when
+
+- the provider doesn't manage the session: its Setup was refused or went unanswered, and
+  no view is applied;
+- no view is applied and the session moved here from another host, or its host wrote a
+  compaction marker: the moved history is the old host's whole session, and a host
+  past its marker loads only the messages after it. The provider is told why its view
+  was dropped, and the next step that brings a view goes out;
+- the request is over the model's usable window and the ride before it brought no view.
+  A view the ride brings is the provider's judgment of what fits, so that request goes
+  out.
+
+Otherwise, once Setup answers `ready`, a session with no view yet renders its history
 unreduced until the provider's first view applies.
 
 ## Storage and rollback

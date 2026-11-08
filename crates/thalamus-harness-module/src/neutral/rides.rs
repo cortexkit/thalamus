@@ -70,6 +70,11 @@ pub struct Before<'a> {
     /// (`context_window - output_reserve`).
     pub request_tokens: u64,
     pub usable_tokens: u64,
+    /// The step is being planned a second time, over the whole transcript: its first
+    /// plan, over the window after the applied view's cut, couldn't be used (the view
+    /// stopped fitting, or a pending first view didn't apply). Only the log of a ride
+    /// reads it, to say which plan its estimate came from.
+    pub replanned: bool,
 }
 
 /// The ride a step makes, or `None` when the request neither rewrites the cache nor
