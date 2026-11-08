@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use thalamus_harness::process_identity::{self as identity, OwnedAsyncChild, OwnedProcessGroup};
+use thalamus_harness::process_identity::{self as identity, OwnedAsyncChild, OwnedProcess};
 use tokio::io::AsyncReadExt;
 
 /// The one Claude Code version the host runs: the session file's request journal and the
@@ -289,7 +289,7 @@ pub async fn check_version(executable: &Path, folder: &Path) -> Result<(), Strin
 pub struct Started {
     pub stdin: tokio::process::ChildStdin,
     pub stdout: tokio::process::ChildStdout,
-    pub group: OwnedProcessGroup,
+    pub group: OwnedProcess,
     /// Waits for the process to exit and reaps it.
     pub child: OwnedAsyncChild,
     pub stderr: StderrTail,
@@ -362,7 +362,7 @@ pub fn start(spec: &Spec) -> Result<Started, String> {
     Ok(Started {
         stdin,
         stdout,
-        group: child.group(),
+        group: child.process(),
         child,
         stderr: StderrTail::follow(stderr),
     })
@@ -373,7 +373,7 @@ pub fn start(spec: &Spec) -> Result<Started, String> {
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Signal `group` with `signal`, reporting only whether something received it.
-pub fn signal(group: &OwnedProcessGroup, signal: i32) -> bool {
+pub fn signal(group: &OwnedProcess, signal: i32) -> bool {
     group.signal(signal).unwrap_or(false)
 }
 

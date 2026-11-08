@@ -387,7 +387,7 @@ impl Drop for PiStdin {
 pub struct PiHost {
     record: HostRecord,
     /// The only authority to signal Pi's process group; it lapses when Pi is reaped.
-    group: identity::OwnedProcessGroup,
+    group: identity::OwnedProcess,
     record_path: PathBuf,
     stdin: StdinSlot,
     exit: watch::Receiver<Option<HostExit>>,
@@ -1273,12 +1273,10 @@ fn spawn(prepared: Prepared, version: Option<String>) -> Result<(PiHost, PiStdio
             HostError::Worker("Pi stdio was not piped".into()),
         ));
     };
+    // Pi stays in the module's process group, so it does not lead a group of its own; every
+    // later signal re-checks it against the identity its launch captured.
     let process = match read_identity(child.id()) {
-        Ok(Some(process)) if process.group == process.pid => process,
-        Ok(Some(process)) => {
-            let error = HostError::IdentityMismatch(process.pid);
-            return Err(abandon(child, Some(Box::new(stdin)), error));
-        }
+        Ok(Some(process)) => process,
         Ok(None) => return Err(abandon(child, None, HostError::ChildExited)),
         Err(error) => return Err(abandon(child, Some(Box::new(stdin)), error)),
     };
@@ -1290,7 +1288,7 @@ fn spawn(prepared: Prepared, version: Option<String>) -> Result<(PiHost, PiStdio
         Ok(stdout) => stdout,
         Err(error) => return Err(abandon(child, Some(Box::new(stdin)), error.into())),
     };
-    let group = child.group();
+    let group = child.process();
     let record = HostRecord {
         module: MODULE.into(),
         schema: 1,
@@ -1356,7 +1354,7 @@ fn abandon(
     cause: HostError,
 ) -> HostError {
     let pid = child.id();
-    let group = child.group();
+    let group = child.process();
     let mut stdin = stdin;
     let had_stdin = stdin.is_some();
     let mut close = || {
@@ -1378,13 +1376,13 @@ fn abandon(
     cause
 }
 
-fn signal_group(group: &identity::OwnedProcessGroup, signal: i32) -> Result<bool, HostError> {
-    Ok(identity::signal_owned_group(group, signal)?)
+fn signal_group(group: &identity::OwnedProcess, signal: i32) -> Result<bool, HostError> {
+    Ok(identity::signal_owned_process(group, signal)?)
 }
 
 /// The end of every stop: KILL whatever is left of the group while the exited leader still
 /// reserves its number, and only then reap the leader.
-fn kill_and_reap(group: &identity::OwnedProcessGroup) -> Result<(), HostError> {
+fn kill_and_reap(group: &identity::OwnedProcess) -> Result<(), HostError> {
     signal_group(group, identity::KILL)?;
     group.reap()?;
     Ok(())
@@ -1499,7 +1497,7 @@ fn wait_gone(
 /// The ladder for this module's own child: every group signal goes through the launch's
 /// authority, which re-checks the leader's identity and lapses once the leader is reaped.
 fn stop_recorded(
-    group: &identity::OwnedProcessGroup,
+    group: &identity::OwnedProcess,
     record: &HostRecord,
     stdin: Option<&StdinSlot>,
 ) -> Result<StopStep, HostError> {
@@ -1701,7 +1699,6 @@ fn is_our_record(path: &Path, record: &HostRecord) -> bool {
         && record.process.uid == current_uid().unwrap_or(u32::MAX)
         && record.owner.uid == record.process.uid
         && record.process.pid > 1
-        && record.process.group == record.process.pid
         && record.executable.is_absolute()
         && record.working_dir.is_absolute()
         && record.launch_dir.is_absolute()

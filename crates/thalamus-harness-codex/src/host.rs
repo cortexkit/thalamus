@@ -493,7 +493,7 @@ impl GroupOwner {
         let child =
             identity::OwnedChild::spawn_watched_with(cmd, &[], identity::HostEnvironment::Clear)
                 .map_err(|e| format!("could not capture private process identity: {e}"))?;
-        let identity = child.group().identity().clone();
+        let identity = child.process().identity().clone();
         Ok(Self {
             child,
             identity,
@@ -507,12 +507,12 @@ impl GroupOwner {
         // TERM, a grace period, KILL, and only then the reap. An unreaped leader reserves
         // its PID, so its group number cannot be reused after the leader exits; the launch's
         // group authority refuses any signal once the leader has been reaped.
-        let group = self.child.group();
-        let term = identity::signal_owned_group(&group, identity::TERM)
+        let group = self.child.process();
+        let term = identity::signal_owned_process(&group, identity::TERM)
             .map(|_| ())
             .map_err(|e| e.to_string());
         thread::sleep(Duration::from_millis(50));
-        identity::signal_owned_group(&group, identity::KILL).map_err(|e| e.to_string())?;
+        identity::signal_owned_process(&group, identity::KILL).map_err(|e| e.to_string())?;
         self.stopped = true;
         self.child.wait().map_err(|e| e.to_string())?;
         term

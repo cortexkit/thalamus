@@ -94,15 +94,15 @@ fn stop_kills_descendants_after_leader_exit() {
     );
     // Noticing the exit must not reap the leader: the stop still needs its group.
     let _ = owner.exit_reason();
-    let group = owner.child.group();
+    let group = owner.child.process();
     owner.stop().unwrap();
     let journal = group.journal();
     assert_eq!(
         journal,
         [
-            identity::GroupEvent::Signalled(identity::TERM),
-            identity::GroupEvent::Signalled(identity::KILL),
-            identity::GroupEvent::Reaped
+            identity::ProcessEvent::Signalled(identity::TERM),
+            identity::ProcessEvent::Signalled(identity::KILL),
+            identity::ProcessEvent::Reaped
         ],
         "every group signal must come before the reap"
     );
@@ -549,7 +549,7 @@ fn owner_sigkill_stops_the_private_codex_group() {
 fn signal_ack(signal: i32) {
     let scratch = tempfile::tempdir().unwrap();
     let mut host = scripted_host_mode(scratch.path(), json!({}), json!({}), "", true);
-    let group = host.owner.child.group();
+    let group = host.owner.child.process();
     thalamus_harness::test_support::assert_supervisor_signal_ack(
         signal,
         |signal| group.signal(signal),

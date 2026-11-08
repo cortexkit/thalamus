@@ -1,4 +1,4 @@
-//! A kernel watch on the module process's PID and a private supervisor own host-group cleanup.
+//! A kernel watch on the module process's PID and a private supervisor own each host's cleanup.
 //!
 //! The module re-execs its hidden entry before supervising a host. Its listeners,
 //! store handles, allocator state and runtime do not survive into the supervisor.

@@ -68,7 +68,7 @@ pub(crate) fn spawn(command: &mut Command, token: &[u8]) -> Result<Group> {
         identity::HostEnvironment::Clear,
     )
     .map_err(Error::Identity)?;
-    let record = child.group().identity().clone();
+    let record = child.process().identity().clone();
     let mut group = Group {
         child,
         identity: record,
@@ -129,23 +129,23 @@ impl Group {
     /// TERM and KILL to the group, then the reap once the supervisor has exited. A group
     /// signal is only safe while the supervisor is unreaped, so nothing reaps it earlier.
     pub fn stop(&mut self) -> Result<()> {
-        let group = self.child.group();
+        let group = self.child.process();
         if group.is_reaped() {
             return Ok(());
         }
         if self.child.peek_exit()?.is_some() {
-            identity::signal_owned_group(&group, identity::KILL).map_err(Error::Identity)?;
+            identity::signal_owned_process(&group, identity::KILL).map_err(Error::Identity)?;
             self.child.wait()?;
             return Ok(());
         }
         self.child.stdin.take();
         stop_ladder(|signal| {
-            identity::signal_owned_group(&group, signal).map_err(Error::Identity)
+            identity::signal_owned_process(&group, signal).map_err(Error::Identity)
         })?;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             if self.child.peek_exit()?.is_some() {
-                identity::signal_owned_group(&group, identity::KILL).map_err(Error::Identity)?;
+                identity::signal_owned_process(&group, identity::KILL).map_err(Error::Identity)?;
                 self.child.wait()?;
                 return Ok(());
             }
@@ -206,18 +206,18 @@ mod tests {
             identity::read_identity(group.identity.pid).unwrap(),
             Some(group.identity.clone())
         );
-        let authority = group.child.group();
+        let authority = group.child.process();
         group.stop().unwrap();
         let journal = authority.journal();
         assert_eq!(
             journal.last(),
-            Some(&identity::GroupEvent::Reaped),
+            Some(&identity::ProcessEvent::Reaped),
             "the stop must end with the reap: {journal:?}"
         );
         assert!(
             journal[..journal.len() - 1]
                 .iter()
-                .all(|event| matches!(event, identity::GroupEvent::Signalled(_))),
+                .all(|event| matches!(event, identity::ProcessEvent::Signalled(_))),
             "every group signal must come before the reap: {journal:?}"
         );
         assert!(identity::read_identity(child_pid).unwrap().is_none());

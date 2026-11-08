@@ -216,8 +216,8 @@ fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostError> {
 fn signal_checked(recorded: &ProcessIdentity, signal: i32) -> Result<bool, HostError> {
     Ok(identity::signal_process(recorded, signal)?)
 }
-fn signal_group(group: &identity::OwnedProcessGroup, signal: i32) -> Result<bool, HostError> {
-    Ok(identity::signal_owned_group(group, signal)?)
+fn signal_group(group: &identity::OwnedProcess, signal: i32) -> Result<bool, HostError> {
+    Ok(identity::signal_owned_process(group, signal)?)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -344,7 +344,7 @@ impl OwnedProcess {
     /// TERM, wait, KILL, and only then reap: the group may be signalled only while its
     /// leader is still our unreaped child, so no group signal can follow the reap.
     fn stop(mut self) -> Result<(), HostError> {
-        let group = self.child.group();
+        let group = self.child.process();
         terminate(&group, &self.record)?;
         // The leader may have exited on TERM while other members of its group did not.
         signal_group(&group, identity::KILL)?;
@@ -546,7 +546,10 @@ async fn admit(
             .log_path()
             .expect("a spawned host has a private log path");
         #[cfg(test)]
-        let group = handle.process.as_ref().map(|process| process.child.group());
+        let group = handle
+            .process
+            .as_ref()
+            .map(|process| process.child.process());
         let cause = handle.shutdown().await.err().unwrap_or(error);
         #[cfg(test)]
         eprintln!(
@@ -1369,7 +1372,7 @@ fn prepare_spawn_mode(
 fn reap_uninventoried_child(child: &mut identity::OwnedChild) -> Result<(), HostError> {
     // The unreaped child reserves its PID and its private group number, even if the
     // initial kernel identity read failed. Kill the group before the reap gives them up.
-    signal_group(&child.group(), identity::KILL)?;
+    signal_group(&child.process(), identity::KILL)?;
     child.wait()?;
     Ok(())
 }
@@ -1445,7 +1448,7 @@ fn remove_record(path: &Path) -> Result<(), HostError> {
 /// KILL. Returns the detached tool groups found under the server, which this host did not
 /// create and therefore only reports.
 fn terminate(
-    group: &identity::OwnedProcessGroup,
+    group: &identity::OwnedProcess,
     record: &HostRecord,
 ) -> Result<Vec<ProcessIdentity>, HostError> {
     if !signal_group(group, identity::TERM)? {
@@ -1521,7 +1524,6 @@ fn is_our_record(path: &Path, record: &HostRecord) -> bool {
         && record.process.uid == current_uid().unwrap_or(u32::MAX)
         && record.owner.uid == record.process.uid
         && record.process.pid > 1
-        && record.process.group == record.process.pid
         && record.port != 0
         && record.port != 9999
         && record.executable.is_absolute()

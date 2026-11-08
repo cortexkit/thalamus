@@ -25,7 +25,7 @@ async fn signal_ack(signal: i32) {
     let mut host = OmpHost::start(fake(scratch.path(), "owner-death"))
         .await
         .unwrap();
-    let group = host.group.child.group();
+    let group = host.group.child.process();
     thalamus_harness::test_support::assert_supervisor_signal_ack(
         signal,
         |signal| group.signal(signal),

@@ -28,14 +28,14 @@ pub fn write_fixture_executable(path: &std::path::Path, script: &str, before_wri
 }
 
 /// Assert that sending `signal` through the adapter reports true while the host
-/// group is live, and false after the group has been killed and reaped.
+/// is live, and false after the host has been killed and reaped.
 pub fn assert_supervisor_signal_ack<E: std::fmt::Debug>(
     signal: i32,
     mut send: impl FnMut(i32) -> Result<bool, E>,
     reap: impl FnOnce(),
 ) {
-    assert!(send(signal).unwrap(), "live group signal ACK changed");
+    assert!(send(signal).unwrap(), "live host signal ACK changed");
     let _ = send(crate::process_identity::KILL).unwrap();
     reap();
-    assert!(!send(signal).unwrap(), "reaped group signal ACK changed");
+    assert!(!send(signal).unwrap(), "reaped host signal ACK changed");
 }

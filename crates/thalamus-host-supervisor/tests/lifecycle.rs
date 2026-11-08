@@ -112,7 +112,7 @@ fn module(name: &str, ready: &Path, startup: bool) -> Module {
         .stderr(log);
     if startup {
         command
-            .env("THALAMUS_TEST_STOP_BEFORE_SESSION", "1")
+            .env("THALAMUS_TEST_STOP_BEFORE_SETUP", "1")
             .env("THALAMUS_TEST_STARTUP_RECORD", ready);
     }
     Module(command.spawn().unwrap())
@@ -254,8 +254,8 @@ fn high_numbered_cloexec_descriptor_does_not_reach_supervisor_or_host() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn owner_death_during_pre_session_startup_stops_everything() {
-    let name = "owner_death_during_pre_session_startup_stops_everything";
+fn owner_death_during_startup_before_exec_stops_everything() {
+    let name = "owner_death_during_startup_before_exec_stops_everything";
     if role(name) {
         let _ = launch(&mut host_command());
         panic!("stopped child unexpectedly completed startup");
@@ -272,7 +272,7 @@ fn owner_death_during_pre_session_startup_stops_everything() {
         }
         assert!(
             Instant::now() < deadline,
-            "child never stopped before setsid"
+            "child never stopped before its setup report"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -280,8 +280,114 @@ fn owner_death_during_pre_session_startup_stops_everything() {
     let survived = stop_module(&mut module, &ids[..2]);
     assert!(
         !survived,
-        "owner death during startup was not observed before setsid"
+        "owner death during startup was not observed before exec"
     );
+}
+
+/// `/proc/<pid>/stat`'s process group and session.
+#[cfg(target_os = "linux")]
+fn group_and_session(pid: u32) -> (u32, u32) {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let fields = stat
+        .rsplit_once(") ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .map(|field| field.parse().unwrap_or(0))
+        .collect::<Vec<u32>>();
+    (fields[2], fields[3])
+}
+
+/// The device and inode of every file `pid` holds open, with the descriptor that holds it.
+#[cfg(target_os = "linux")]
+fn open_files(pid: u32) -> Vec<(String, (u64, u64))> {
+    use std::os::unix::fs::MetadataExt;
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let metadata = fs::metadata(entry.path()).ok()?;
+            let link = fs::read_link(entry.path()).ok()?;
+            Some((
+                format!("{} -> {}", entry.path().display(), link.display()),
+                (metadata.dev(), metadata.ino()),
+            ))
+        })
+        .collect()
+}
+
+/// Nothing a launch starts may leave the module's containment or keep its standard streams. The
+/// host's command leaves stdin, stdout and stderr inherited, the case where the module's own
+/// streams would otherwise pass straight through. The stand-in module leads its own session, as
+/// a daemon-launched module does, so the group and session compared are the module's alone.
+#[test]
+#[cfg(target_os = "linux")]
+fn supervisor_and_host_stay_in_the_module_group_and_hold_no_module_stdio() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+    let name = "supervisor_and_host_stay_in_the_module_group_and_hold_no_module_stdio";
+    if role(name) {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "trap '' TERM; exec sleep 8"]);
+        let (watch, pid) = launch(&mut command);
+        publish(watch.supervisor_id(), pid, 0);
+    }
+    let scratch = Scratch::new();
+    let ready = scratch.0.join("ready");
+    let log = fs::File::create(ready.with_extension("log")).unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", name, "--nocapture"])
+        .env(ROLE, name)
+        .env(READY, &ready)
+        .stdin(Stdio::piped())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log.try_clone().unwrap());
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut module = Module(command.spawn().unwrap());
+    let owner = module.0.id();
+    let input = module.0.stdin.as_ref().unwrap().as_raw_fd();
+    let input = fs::metadata(format!("/proc/self/fd/{input}")).unwrap();
+    let log = log.metadata().unwrap();
+    let streams = [(input.dev(), input.ino()), (log.dev(), log.ino())];
+    let ids = read_ready(&mut module, &ready);
+    let topology = ids[..2]
+        .iter()
+        .map(|pid| (*pid, group_and_session(*pid)))
+        .collect::<Vec<_>>();
+    let held = ids[..2]
+        .iter()
+        .flat_map(|pid| open_files(*pid))
+        .filter(|(_, file)| streams.contains(file))
+        .map(|(path, _)| path)
+        .collect::<Vec<_>>();
+    // The control: the stand-in itself holds those streams, so the check above can see them.
+    let control = open_files(owner)
+        .into_iter()
+        .filter(|(_, file)| streams.contains(file))
+        .count();
+    let survived = stop_module(&mut module, &ids[..2]);
+    assert_eq!(
+        topology,
+        [(ids[0], (owner, owner)), (ids[1], (owner, owner))],
+        "supervisor or host left the module's process group or session"
+    );
+    assert!(
+        control >= 3,
+        "the stand-in module's own streams were not found"
+    );
+    assert!(
+        held.is_empty(),
+        "supervisor or host kept the module's standard streams: {held:?}"
+    );
+    assert!(!survived, "owner death left a host alive");
 }
 
 fn held_foreign_fork(gate: i32) -> u32 {

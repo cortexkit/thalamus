@@ -157,7 +157,7 @@ pub struct HostChild {
     pub record: ProcessRecord,
     /// The only authority to signal Claude Code's process group; it lapses when the child is
     /// reaped, which happens only at the end of [`stop`] or [`stop_process`].
-    pub group: identity::OwnedProcessGroup,
+    pub group: identity::OwnedProcess,
 }
 
 struct Prepared {
@@ -451,8 +451,10 @@ async fn spawn(prepared: Prepared) -> Result<HostChild, HostError> {
         identity::HostEnvironment::Clear,
     )?;
     let pid = child.id().ok_or(HostError::ChildExited)?;
+    // Claude Code stays in the module's process group, so it does not lead a group of its own;
+    // every later signal re-checks it against the identity its launch captured.
     let process = match read_identity(pid) {
-        Ok(Some(process)) if process.group == process.pid => process,
+        Ok(Some(process)) => process,
         result => {
             return Err(abandon(child, result.err().unwrap_or(HostError::ChildExited)).await);
         }
@@ -481,7 +483,7 @@ async fn spawn(prepared: Prepared) -> Result<HostChild, HostError> {
     // the record once the child exits. It only observes the exit; the stop reaps the child
     // after its last group signal. An owner crash leaves the durable record for the next
     // startup sweep to report.
-    let group = child.group();
+    let group = child.process();
     let waiter = tokio::spawn(async move {
         let status = child.wait_for_exit().await?;
         remove_record(&path).map_err(io::Error::other)?;
@@ -501,7 +503,7 @@ async fn spawn(prepared: Prepared) -> Result<HostChild, HostError> {
 /// then the reap. The child is still unreaped throughout, so its group number is still ours
 /// even if the initial kernel identity read failed.
 async fn abandon(mut child: identity::OwnedAsyncChild, error: HostError) -> HostError {
-    let group = child.group();
+    let group = child.process();
     drop(child.stdin.take());
     if tokio::time::timeout(STDIN_GRACE, child.wait_for_exit())
         .await
@@ -520,8 +522,8 @@ async fn abandon(mut child: identity::OwnedAsyncChild, error: HostError) -> Host
     error
 }
 
-fn signal_group(group: &identity::OwnedProcessGroup, signal: i32) -> Result<bool, HostError> {
-    Ok(identity::signal_owned_group(group, signal)?)
+fn signal_group(group: &identity::OwnedProcess, signal: i32) -> Result<bool, HostError> {
+    Ok(identity::signal_owned_process(group, signal)?)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -555,7 +557,7 @@ pub async fn stop(child: HostChild) -> Result<StopStep, HostError> {
 /// authority, which re-checks the leader's identity and lapses once the leader is reaped. The
 /// last step KILLs whatever is left of the group, and only then is the leader reaped.
 fn stop_recorded(
-    group: &identity::OwnedProcessGroup,
+    group: &identity::OwnedProcess,
     record: &ProcessRecord,
     stdin_closed: bool,
 ) -> Result<StopStep, HostError> {
@@ -575,7 +577,7 @@ fn stop_recorded(
 /// The session actor owns standard input and output. After cancelling that actor, stop the
 /// child with EOF, then TERM, then KILL, through the launch's group authority.
 pub async fn stop_process(
-    group: identity::OwnedProcessGroup,
+    group: identity::OwnedProcess,
     record: ProcessRecord,
     stdin_closed: bool,
 ) -> Result<StopStep, HostError> {

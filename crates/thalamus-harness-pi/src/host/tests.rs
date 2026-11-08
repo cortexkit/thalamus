@@ -705,21 +705,21 @@ async fn stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child() 
 
 /// Every group signal reached the kernel while Pi was still unreaped, and the stop ended
 /// with the reap: a signal attempted after the reap shows up as `RefusedAfterReap`.
-fn assert_group_signals_precede_reap(group: &identity::OwnedProcessGroup) {
+fn assert_group_signals_precede_reap(group: &identity::OwnedProcess) {
     let journal = group.journal();
     assert_eq!(
         journal.last(),
-        Some(&identity::GroupEvent::Reaped),
+        Some(&identity::ProcessEvent::Reaped),
         "the stop must end with the reap: {journal:?}"
     );
     assert!(
         journal[..journal.len() - 1]
             .iter()
-            .all(|event| matches!(event, identity::GroupEvent::Signalled(_))),
+            .all(|event| matches!(event, identity::ProcessEvent::Signalled(_))),
         "every group signal must come before the reap: {journal:?}"
     );
     assert!(
-        journal.contains(&identity::GroupEvent::Signalled(identity::KILL)),
+        journal.contains(&identity::ProcessEvent::Signalled(identity::KILL)),
         "the stop must end the group with KILL: {journal:?}"
     );
 }
@@ -767,10 +767,10 @@ async fn stop_ladder_kills_only_after_stdin_and_sigterm_are_ignored() {
     assert_eq!(
         group.journal(),
         [
-            identity::GroupEvent::Signalled(identity::TERM),
-            identity::GroupEvent::Signalled(identity::KILL),
-            identity::GroupEvent::Signalled(identity::KILL),
-            identity::GroupEvent::Reaped
+            identity::ProcessEvent::Signalled(identity::TERM),
+            identity::ProcessEvent::Signalled(identity::KILL),
+            identity::ProcessEvent::Signalled(identity::KILL),
+            identity::ProcessEvent::Reaped
         ]
     );
     assert!(started.elapsed() >= STDIN_GRACE + TERM_GRACE);

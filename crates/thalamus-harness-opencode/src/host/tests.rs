@@ -21,7 +21,7 @@ async fn owner_sigkill_stops_the_private_opencode_group() {
 async fn signal_ack(signal: i32) {
     let fixture = Fixture::new(serde_json::json!({"ignore_term":true}));
     let mut host = start(fixture.config.clone()).await.unwrap();
-    let group = host.process.as_ref().unwrap().child.group();
+    let group = host.process.as_ref().unwrap().child.process();
     thalamus_harness::test_support::assert_supervisor_signal_ack(
         signal,
         |signal| signal_group(&group, signal),
@@ -416,7 +416,7 @@ async fn shutdown_escalates_after_term_grace() {
     let fixture = Fixture::new(serde_json::json!({"ignore_term": true}));
     let mut host = start(fixture.config.clone()).await.unwrap();
     let pid = host.record().unwrap().process.pid;
-    let group = host.process.as_ref().unwrap().child.group();
+    let group = host.process.as_ref().unwrap().child.process();
     let started = Instant::now();
     host.shutdown().await.unwrap();
     assert!(started.elapsed() >= SHUTDOWN_GRACE);
@@ -427,21 +427,21 @@ async fn shutdown_escalates_after_term_grace() {
 
 /// Every group signal reached the kernel while the leader was still unreaped, and the stop
 /// ended with the reap: a signal attempted after the reap shows up as `RefusedAfterReap`.
-fn assert_group_signals_precede_reap(group: &identity::OwnedProcessGroup) {
+fn assert_group_signals_precede_reap(group: &identity::OwnedProcess) {
     let journal = group.journal();
     assert_eq!(
         journal.last(),
-        Some(&identity::GroupEvent::Reaped),
+        Some(&identity::ProcessEvent::Reaped),
         "the stop must end with the reap: {journal:?}"
     );
     assert!(
         journal[..journal.len() - 1]
             .iter()
-            .all(|event| matches!(event, identity::GroupEvent::Signalled(_))),
+            .all(|event| matches!(event, identity::ProcessEvent::Signalled(_))),
         "every group signal must come before the reap: {journal:?}"
     );
     assert!(
-        journal.contains(&identity::GroupEvent::Signalled(identity::KILL)),
+        journal.contains(&identity::ProcessEvent::Signalled(identity::KILL)),
         "the stop must end the group with KILL: {journal:?}"
     );
 }
@@ -1029,7 +1029,7 @@ async fn bridge_token_reaches_bridge_only_through_inherited_fd() {
 async fn kill_escalation_reports_detached_tool_groups_without_signalling_them() {
     let fixture = Fixture::new(serde_json::json!({"ignore_term": true, "tool_group": true}));
     let mut host = start(fixture.config.clone()).await.unwrap();
-    let group = host.process.as_ref().unwrap().child.group();
+    let group = host.process.as_ref().unwrap().child.process();
     let pid_file = fixture.state_file("tool.pid");
     let tool: u32 = fs::read_to_string(&pid_file)
         .unwrap()

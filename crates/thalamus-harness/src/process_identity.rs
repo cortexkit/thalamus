@@ -1,14 +1,17 @@
 //! Kernel process identity and identity-checked signalling, shared by every host adapter.
 //!
-//! Signalling follows one rule: signal only what you can prove you created. A host signals its
-//! own process group only through [`OwnedProcessGroup`], which only a launch creates and which
-//! stops granting anything once the leader is reaped. A test that recorded a process's identity
-//! (PID, kernel start stamp, process group and owning user) when it created that process may
-//! signal that one process through [`signal_process`], which re-reads the identity immediately
-//! before the signal, so a PID the kernel has handed to a different process never inherits
-//! authority from a stale record. Records read back after a restart are reported, never
-//! signalled (see `recovery`). Every signal passes one sink that refuses the special targets 0,
-//! 1 and -1.
+//! Signalling follows one rule: signal only what you can prove you created, and only that one
+//! process, never a process group. A host signals its own child only through [`OwnedProcess`],
+//! which only a launch creates and which stops granting anything once the child is reaped.
+//! Launched children stay in the module's process group and session, the containment the daemon
+//! keeps and ends, so a group signal would reach the module itself. A test that recorded a
+//! process's identity (PID, kernel start stamp, process group and owning user) when it created
+//! that process may signal that one process through [`signal_process`], which re-reads the
+//! identity immediately before the signal, so a PID the kernel has handed to a different process
+//! never inherits authority from a stale record. Records read back after a restart are reported,
+//! never signalled (see `recovery`). Every signal passes one sink that accepts only a single
+//! process above init: 0, 1 and every negative target (a group, or at -1 every process this user
+//! may signal) are refused.
 //!
 //! On Linux the owner is the task's effective uid from `/proc/<pid>/status`, never the owner of
 //! the `/proc/<pid>/stat` file, because Linux reports root as that file's owner while a task is
@@ -48,7 +51,7 @@ pub struct ProcessIdentity {
 
 mod owned;
 mod recovery;
-pub use owned::{GroupEvent, OwnedAsyncChild, OwnedChild, OwnedProcessGroup};
+pub use owned::{OwnedAsyncChild, OwnedChild, OwnedProcess, ProcessEvent};
 pub use recovery::{recovery_snapshot, report_recovery, RecoveryReport};
 pub use thalamus_host_supervisor::Environment as HostEnvironment;
 
@@ -160,17 +163,11 @@ fn read_process(pid: u32) -> Result<Option<(ProcessIdentity, u32)>, IdentityErro
     }
 }
 
-/// Signals the process group `group` leads, through the launch-only capability. `Ok(false)`
-/// means nothing was left to signal: the leader was already reaped, or no group member can still
-/// receive a signal.
-///
-/// Besides ESRCH (the group no longer exists), macOS answers EPERM when every member of the
-/// group has exited but the leader is not yet reaped, which is exactly the state an owner
-/// keeps on purpose so the PID and group number can't be reused. A group of our own processes
-/// can't otherwise refuse us, so on macOS EPERM also means nothing is left. Linux signals a
-/// zombie-only group successfully, so it never takes that branch.
-pub fn signal_owned_group(group: &OwnedProcessGroup, signal: i32) -> Result<bool, IdentityError> {
-    group.signal(signal)
+/// Signals the one process `process` names, through the launch-only capability. `Ok(false)`
+/// means nothing was left to signal: the process was already reaped, or it has exited and only
+/// its zombie remains.
+pub fn signal_owned_process(process: &OwnedProcess, signal: i32) -> Result<bool, IdentityError> {
+    process.signal(signal)
 }
 
 /// Signals one process, never its group, and only while the process at the recorded PID still
@@ -192,8 +189,8 @@ pub fn signal_process(recorded: &ProcessIdentity, signal: i32) -> Result<bool, I
     }
 }
 
-/// The single-process decision of [`signal_process`], with the identity read and the kernel
-/// call passed in so tests can drive it with recording fakes.
+/// The single-process decision of [`signal_process`] and [`OwnedProcess::signal`], with the
+/// identity read and the kernel call passed in so tests can drive it with recording fakes.
 fn signal_process_with(
     recorded: &ProcessIdentity,
     signal: i32,
@@ -205,9 +202,7 @@ fn signal_process_with(
     let Some(current) = read(recorded.pid)? else {
         return Ok(false);
     };
-    if *recorded != current || recorded.uid != uid {
-        return Err(IdentityError::Mismatch(recorded.pid));
-    }
+    verify_recorded(recorded, &current, uid)?;
     Ok(send(target, signal)?)
 }
 
@@ -258,12 +253,17 @@ fn dispatch(target: i32, signal: i32) -> io::Result<bool> {
     })
 }
 
-/// The one place a signal reaches the kernel. It refuses every target that is not one process
-/// or one group: 0 (the caller's own group), 1 and -1 (init, and every process the caller may
-/// signal), and `i32::MIN`, whose negation overflows.
+/// The one place a signal reaches the kernel. It accepts only a single process above init and
+/// refuses 0 (the caller's own group), 1 (init) and every negative target: a negative number
+/// names a whole process group, which for a launched child is the module's own, and -1 names
+/// every process the caller may signal.
+///
+/// Besides ESRCH (no such process), macOS can answer EPERM for a process that has exited and
+/// not yet been reaped. Callers have just proven the target is a process of this user, which
+/// can't otherwise refuse us, so on macOS EPERM also means nothing is left to signal.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn dispatch_with(target: i32, signal: i32, send: impl FnOnce(i32, i32) -> i32) -> io::Result<bool> {
-    if target.unsigned_abs() <= 1 || target == i32::MIN {
+    if target <= 1 {
         return Err(io::Error::other(format!("refused signal target {target}")));
     }
     if send(target, signal) == 0 {
@@ -278,23 +278,18 @@ fn dispatch_with(target: i32, signal: i32, send: impl FnOnce(i32, i32) -> i32) -
     }
 }
 
-/// The compare a group leader must pass: the live identity must equal the record in every field
-/// (a different start stamp at the same PID is a reused PID), the record must name a group
-/// leader above PID 1 that fits a signed PID, and the process must belong to the user doing
-/// the signalling.
+/// The compare every signal must pass: the live identity must equal the record in every field
+/// (a different start stamp at the same PID is a reused PID, and a different group means the
+/// process is no longer where it was launched), the record must name a PID above init that fits
+/// a signed PID, and the process must belong to the user doing the signalling. It does not ask
+/// the process to lead a group: launched children share the module's.
 fn verify_recorded(
     recorded: &ProcessIdentity,
     current: &ProcessIdentity,
     uid: u32,
 ) -> Result<(), IdentityError> {
-    if recorded.pid <= 1
-        || recorded.pid > i32::MAX as u32
-        || recorded.group <= 1
-        || recorded.group > i32::MAX as u32
-        || *current != *recorded
-        || recorded.group != recorded.pid
-        || recorded.uid != uid
-    {
+    positive_target(recorded.pid)?;
+    if *current != *recorded || recorded.uid != uid {
         return Err(IdentityError::Mismatch(recorded.pid));
     }
     Ok(())
@@ -325,7 +320,7 @@ fn started_after(child: &str, parent: &str) -> bool {
 
 /// The parent's direct children that lead their own process group. A host whose tools run
 /// detached in new groups (OpenCode 2 starts each shell tool that way) leaves those tools
-/// running when its own group is killed. They were found by scanning the process table, not
+/// running when the host itself is stopped. They were found by scanning the process table, not
 /// created by us, so they are only ever reported, never signalled. A candidate qualifies when
 /// its parent PID is the parent's, it started after the parent, it belongs to this user and it
 /// leads a group other than the parent's; the parent's own live identity is not re-read here.

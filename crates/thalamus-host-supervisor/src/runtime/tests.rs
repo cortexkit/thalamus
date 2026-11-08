@@ -10,44 +10,51 @@ fn ready(child: &mut Child) {
     assert_eq!(line, "ready\n");
 }
 
+/// A supervised host stays in the module's process group, so a signal to the host's group is a
+/// signal to the module. Here a stand-in module leads a fresh group and the host joins it, as a
+/// supervised host does. The stand-in dies on either TERM or KILL, so if the stop ladder signalled
+/// the group instead of the host's own PID, the stand-in would not survive the stop.
 #[test]
-fn final_group_signal_precedes_reap_even_when_term_exits_the_leader() {
-    let mut leader = Command::new("/bin/sh")
-        .args(["-c", "trap 'exit 0' TERM; echo ready; while :; do :; done"])
+fn stop_ladder_signals_the_host_pid_and_never_the_module_group() {
+    let mut module = Command::new("sleep")
+        .arg("8")
         .process_group(0)
-        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    ready(&mut leader);
-    let mut member = Command::new("/bin/sh")
+    let mut host = Command::new("/bin/sh")
         .args(["-c", "trap '' TERM; echo ready; exec sleep 8"])
-        .process_group(leader.id() as i32)
+        .process_group(module.id() as i32)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    ready(&mut member);
-    let mut child = UnreapedChild::new(leader.id() as i32);
-    child.grouped = true;
-    child.stop().unwrap();
-    let _ = leader.wait();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while member.try_wait().unwrap().is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
+    ready(&mut host);
+    assert_eq!(
+        unsafe { libc::getpgid(host.id() as i32) },
+        module.id() as i32,
+        "the host did not join the stand-in module's group"
+    );
+    let mut child = UnreapedChild::new(host.id() as i32);
+    let status = child.stop().unwrap();
+    let module_alive = module.try_wait().unwrap().is_none();
+    if module_alive {
+        module.kill().unwrap();
+        module.wait().unwrap();
     }
-    let survived = member.try_wait().unwrap().is_none();
-    if survived {
-        member.kill().unwrap();
-        member.wait().unwrap();
-    }
-    assert!(!survived, "TERM-resistant member survived final group stop");
     assert!(child.reaped);
+    assert!(
+        libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL,
+        "the TERM-resistant host did not end by the ladder's SIGKILL: status {status}"
+    );
+    assert!(
+        module_alive,
+        "the host's stop ladder signalled the module's process group"
+    );
 }
 
 #[test]
 fn reaped_child_cannot_signal_a_reused_pid() {
-    let mut child = Command::new("/bin/true").process_group(0).spawn().unwrap();
+    let mut child = Command::new("/bin/true").spawn().unwrap();
     let mut owned = UnreapedChild::new(child.id() as i32);
-    owned.grouped = true;
     owned.reap().unwrap();
     let _ = child.wait();
     let mut unrelated = Command::new("sleep")

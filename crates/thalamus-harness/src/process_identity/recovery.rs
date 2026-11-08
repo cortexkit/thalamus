@@ -1,10 +1,10 @@
 //! What a starting module found of hosts launched by an earlier instance.
 //!
 //! A host's inventory record outlives the module that launched it, but the record is only
-//! evidence. Group-signal authority exists only while the launching module still holds the
-//! unreaped child (see [`super::OwnedProcessGroup`]); after a restart there is no child, only an
-//! identity read back from a file, and a PID or group number read from a file may already belong
-//! to someone else. So recovery never signals. It reports each recorded host, whether a process
+//! evidence. Signal authority exists only while the launching module still holds the unreaped
+//! child (see [`super::OwnedProcess`]); after a restart there is no child, only an identity read
+//! back from a file, and a PID read from a file may already belong to someone else. So recovery
+//! never signals. It reports each recorded host, whether a process
 //! with the recorded kernel start time and user is still running at that PID, and how old the
 //! record is, and it keeps the record so a person can stop that host by hand.
 

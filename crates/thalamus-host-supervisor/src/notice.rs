@@ -48,7 +48,7 @@ impl State {
                                 self.finished = true;
                             }
                             tag if crate::control::host_signal(tag).is_some()
-                                || tag == crate::control::KILL_LEADER =>
+                                || tag == crate::control::KILL_HOST =>
                             {
                                 self.acknowledgements.push_back((tag, value));
                             }
@@ -226,7 +226,7 @@ mod tests {
     fn failed_call_context_keeps_the_command_errno() {
         let (input, mut output) = UnixStream::pair().unwrap();
         let notice = ExitNotice::new(input).unwrap();
-        let failure = crate::CallFailure::new(crate::diagnostic::Call::GroupSignal, libc::EPERM);
+        let failure = crate::CallFailure::new(crate::diagnostic::Call::HostSignal, libc::EPERM);
         for (tag, value) in [
             (crate::control::DIAGNOSTIC, failure.encode()),
             (crate::control::TERM, -libc::EPERM),

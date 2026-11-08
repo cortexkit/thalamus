@@ -206,7 +206,7 @@ struct State {
 struct Live {
     /// `None` once closed: by a stop, or after a write that didn't finish.
     stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
-    group: thalamus_harness::process_identity::OwnedProcessGroup,
+    group: thalamus_harness::process_identity::OwnedProcess,
     exited: tokio::sync::watch::Receiver<bool>,
     /// The process's start count.
     generation: u64,
