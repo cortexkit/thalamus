@@ -34,6 +34,9 @@ pub(crate) const KEY_CONFLICT: &str = "call_key_conflict";
 /// instead.
 const LATE_CHECK: Duration = Duration::from_secs(5);
 
+/// A failed outcome write leaves callers pending; retry the write, never the provider.
+const OUTCOME_COMMIT_RETRY: Duration = Duration::from_millis(250);
+
 /// How many times one request reads a call's record before it answers `pending`. A
 /// request reads it again only when the record moved on while it waited.
 const LOOKS: usize = 4;
@@ -643,6 +646,7 @@ impl HeadTools {
         runner.plan_call_dispatched(&sending.reference, &sending.key);
         tokio::spawn(async move {
             let sent = &sending;
+            let prior_outcome = Mutex::new(None);
             let dispatch = |module: &str, pin: &str| -> Result<(), ()> {
                 if let Some((prior_key, scope)) = &sent.prior {
                     if let Some(result) =
@@ -650,14 +654,8 @@ impl HeadTools {
                     {
                         // The provider kept the earlier sending's result after all: it is
                         // the call's outcome, and the call isn't sent again.
-                        let outcome = bounded_late(Outcome::Completed { result });
-                        let _ = runner.settle_tool_call(
-                            &sent.reference,
-                            &sent.key,
-                            &sent.incarnation,
-                            sent.dispatches,
-                            &outcome_json(&outcome),
-                        );
+                        *prior_outcome.lock().unwrap() =
+                            Some(bounded_late(Outcome::Completed { result }));
                         return Err(());
                     }
                 }
@@ -687,17 +685,30 @@ impl HeadTools {
                 )
                 .await;
             drop(calling);
-            if let Err(error) = runner.settle_tool_call(
-                &sent.reference,
-                &sent.key,
-                &sent.incarnation,
-                sent.dispatches,
-                &outcome_json(&outcome),
-            ) {
-                tracing::warn!(target: "head_tools", key = %sent.key, %error, "a call's outcome was not recorded");
+            // A stored result found just before dispatch replaces the lane's refusal.
+            // Keep it until recording the outcome and taking the provider's stored
+            // late result can commit together.
+            let outcome = prior_outcome.into_inner().unwrap().unwrap_or(outcome);
+            loop {
+                match runner.settle_tool_call(
+                    &sent.reference,
+                    &sent.key,
+                    &sent.incarnation,
+                    sent.dispatches,
+                    &outcome_json(&outcome),
+                ) {
+                    Ok(_) => break,
+                    Err(error) => {
+                        tracing::warn!(target: "head_tools", key = %sent.key, %error, "a call's outcome was not recorded; retrying");
+                        tokio::time::sleep(OUTCOME_COMMIT_RETRY).await;
+                    }
+                }
             }
-            let answer = recorded_answer(&runner, &sent.reference, &sent.key)
-                .unwrap_or_else(|| json!({"result": outcome}));
+            // The incarnation/dispatch check may reject a write after a newer dispatch.
+            // Only the record can supply an answer, never the uncommitted outcome.
+            let Some(answer) = recorded_answer(&runner, &sent.reference, &sent.key) else {
+                return;
+            };
             if answer["result"]["outcome"] == "cancelled" {
                 runner.plan_call_cancelled(&sent.reference, &sent.key);
             }
@@ -1145,5 +1156,261 @@ async fn await_late(
     }
     if let Some(answer) = recorded_answer(&runner, &reference, &record.call_key) {
         let _ = settled.send(Some(answer));
+    }
+}
+
+#[cfg(test)]
+mod outcome_commit_tests {
+    use super::*;
+    use crate::runner::plan::{HeadPlan, HeadPlanSource};
+    use crate::runner::test_fakes::{FakeProvider, ProviderHandle};
+
+    const SESSION: &str = "outcome-commit-session";
+    const KEY: &str = "message/call";
+
+    struct Source;
+
+    #[async_trait::async_trait]
+    impl HeadPlanSource for Source {
+        async fn plan(
+            &self,
+            _request: &crate::pi_head::OpenRequest,
+        ) -> Result<HeadPlan, crate::runner::Refusal> {
+            let plan = crate::pi_head::open::tests::head_plan(false, false, false);
+            Ok(HeadPlan {
+                plan: plan.as_object().unwrap().clone(),
+                scope: SessionScope {
+                    owner: subc_protocol::Principal::Reserved {
+                        module_id: "core".into(),
+                    },
+                    scope_ref: "outcome-commit-test".into(),
+                    epoch: 1,
+                    project_id: None,
+                },
+            })
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        store: Arc<cortexkit_store::SqliteStore>,
+        runner: Arc<Runner>,
+        ledger: SharedLedger,
+        host: Arc<dyn crate::runner::host::Host>,
+        transport: Arc<Transport>,
+        provider: Arc<FakeProvider>,
+        reference: String,
+        session_key: String,
+    }
+
+    impl Fixture {
+        async fn new(mode: ExecutionMode) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+            let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone()).unwrap());
+            let provider = FakeProvider::with_modules(&["aft", "prefrontal-core"]);
+            *provider.execution_modes.lock().unwrap() = vec![("aft".into(), "bash".into(), mode)];
+            provider.tool_replies.lock().unwrap().insert(
+                ("aft".into(), "bash".into()),
+                json!({"content": [{"type": "text", "text": "provider outcome"}]}),
+            );
+            let runner = Runner::pi_heads_with(
+                store.clone(),
+                crate::high_water::test_handle(&store),
+                ledger.clone(),
+                host.clone(),
+                Some(Arc::new(ProviderHandle(provider.clone()))),
+            )
+            .unwrap();
+            let request = serde_json::from_value(json!({
+                "session_id": SESSION, "session_file": "/unused/session.jsonl",
+                "cwd": "/project", "pi_version": "1.4.0",
+                "model": {"provider": "test", "id": "test-model", "context_window": 1000,
+                    "max_output_tokens": 200}
+            }))
+            .unwrap();
+            let (reference, _) = runner.open_pi_head(&host, &Source, &request).await.unwrap();
+            let session_key = runner.session(&reference).unwrap().unwrap().key;
+            let transport = Arc::new(Transport::default());
+            transport.set_ingest(runner.clone());
+            Self {
+                _dir: dir,
+                store,
+                runner,
+                ledger,
+                host,
+                transport,
+                provider,
+                reference,
+                session_key,
+            }
+        }
+
+        fn tools(&self) -> Arc<HeadTools> {
+            HeadTools::new(
+                self.runner.clone(),
+                self.transport.clone(),
+                self.ledger.clone(),
+                Some(self.host.clone()),
+            )
+        }
+
+        async fn call(&self, tools: &HeadTools, op: ToolOp) -> Value {
+            tools
+                .call(
+                    NoticeTarget::Host(self.host.clone(), self.session_key.clone()),
+                    &self.reference,
+                    SESSION,
+                    op,
+                    &json!({"call_id": "call", "call_key": KEY, "tool": "bash",
+                        "args": {"command": "echo example"}}),
+                )
+                .await
+                .unwrap()
+        }
+
+        fn record(&self) -> ToolCallRecord {
+            self.runner
+                .tool_call_record(&self.reference, KEY)
+                .unwrap()
+                .unwrap()
+        }
+
+        fn sent_keys(&self) -> Vec<String> {
+            self.provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, body)| body["name"] == "bash")
+                .map(|(_, body)| body["call_key"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        fn reject_outcome(&self) {
+            self.store.with_conn_fenced(|tx| tx.execute_batch(
+                "CREATE TRIGGER reject_outcome BEFORE UPDATE ON harness_runner_tool_call \
+                 WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'injected outcome commit failure'); END"
+            )).unwrap();
+        }
+
+        fn allow_outcome(&self) {
+            self.store
+                .with_conn_fenced(|tx| tx.execute_batch("DROP TRIGGER reject_outcome"))
+                .unwrap();
+        }
+
+        fn assert_completed(&self, answer: &Value, dispatches: u64) {
+            assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+            assert_eq!(
+                answer["result"]["result"]["content"][0]["text"],
+                "provider outcome"
+            );
+            let record = self.record();
+            assert_eq!(
+                (record.state, record.dispatches),
+                (CallState::Done, dispatches)
+            );
+            assert_eq!(record.outcome.as_ref(), Some(&answer["result"]));
+        }
+
+        // A separate runtime owns every task of the earlier module instance. Dropping
+        // it after a pending reply loses the in-memory outcome and its commit retry.
+        fn stop_with_uncommitted_outcome(&self) {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .start_paused(true)
+                            .build()
+                            .unwrap();
+                        runtime.block_on(async {
+                            let tools = self.tools();
+                            assert_eq!(
+                                self.call(&tools, ToolOp::Execute).await,
+                                json!({"pending": true})
+                            );
+                            assert_eq!(self.record().state, CallState::Dispatched);
+                            assert_eq!(self.sent_keys(), vec![KEY]);
+                        });
+                        drop(runtime);
+                    })
+                    .join()
+                    .unwrap();
+            });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_outcome_commit_stays_pending_until_retry_commits() {
+        let f = Fixture::new(ExecutionMode::Mutating).await;
+        f.reject_outcome();
+        let tools = f.tools();
+        assert_eq!(
+            f.call(&tools, ToolOp::Execute).await,
+            json!({"pending": true})
+        );
+        assert_eq!(f.call(&tools, ToolOp::Wait).await, json!({"pending": true}));
+        assert_eq!(
+            f.call(&tools, ToolOp::Execute).await,
+            json!({"pending": true})
+        );
+        assert_eq!(f.record().state, CallState::Dispatched);
+        assert!(f.record().outcome.is_none());
+        assert_eq!(f.sent_keys(), vec![KEY]);
+        f.allow_outcome();
+        let answer = f.call(&tools, ToolOp::Wait).await;
+        f.assert_completed(&answer, 1);
+        assert_eq!(f.call(&f.tools(), ToolOp::Execute).await, answer);
+        assert_eq!(f.sent_keys(), vec![KEY]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_outcome_commit_then_stop_never_redispatches_mutating_call() {
+        let f = Fixture::new(ExecutionMode::Mutating).await;
+        f.reject_outcome();
+        f.stop_with_uncommitted_outcome();
+        f.allow_outcome();
+        f.runner
+            .set_tool_call_deadline_for_test(&f.reference, KEY, 0);
+        // Recovery uses the original mode even if the provider changes its catalog.
+        *f.provider.execution_modes.lock().unwrap() =
+            vec![("aft".into(), "bash".into(), ExecutionMode::Pure)];
+        let answer = f.call(&f.tools(), ToolOp::Execute).await;
+        assert_eq!(answer["result"]["outcome"], "outcome_unknown", "{answer}");
+        assert_eq!(answer["result"]["message"], LOST);
+        assert_eq!(
+            (f.record().state, f.record().dispatches),
+            (CallState::Unknown, 1)
+        );
+        assert_eq!(f.call(&f.tools(), ToolOp::Execute).await, answer);
+        assert_eq!(f.sent_keys(), vec![KEY]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_outcome_commit_then_stop_reruns_read_only_and_commits_before_answer() {
+        let f = Fixture::new(ExecutionMode::Pure).await;
+        f.reject_outcome();
+        f.stop_with_uncommitted_outcome();
+        let tools = f.tools();
+        assert_eq!(
+            f.call(&tools, ToolOp::Execute).await,
+            json!({"pending": true})
+        );
+        assert_eq!(f.call(&tools, ToolOp::Wait).await, json!({"pending": true}));
+        assert_eq!(
+            (f.record().state, f.record().dispatches),
+            (CallState::Dispatched, 2)
+        );
+        assert_eq!(
+            f.sent_keys(),
+            vec![KEY.to_owned(), format!("{KEY}#rerun-1")]
+        );
+        f.allow_outcome();
+        let answer = f.call(&tools, ToolOp::Wait).await;
+        f.assert_completed(&answer, 2);
+        assert_eq!(f.call(&f.tools(), ToolOp::Execute).await, answer);
+        assert_eq!(f.sent_keys().len(), 2);
     }
 }
