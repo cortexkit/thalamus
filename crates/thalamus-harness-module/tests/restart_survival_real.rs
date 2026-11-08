@@ -349,7 +349,7 @@ fn pinned_daemon_exe() -> PathBuf {
         "{} is not at the daemon pin in Cargo.toml",
         checkout.display()
     );
-    ckdev_binary(&pinned_daemon::build_ck_subc())
+    ckdev_binary(pinned_daemon::build_ck_subc())
 }
 
 /// Every live process whose executable is `exe`, with its parent's pid. A zombie has no
