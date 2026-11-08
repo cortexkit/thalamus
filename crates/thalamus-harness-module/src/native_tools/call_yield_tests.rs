@@ -481,6 +481,64 @@ async fn only_a_tagged_tool_of_a_provider_serving_yields_is_asked() {
     }
 }
 
+/// A stop (the turn ended) that reaches a call a message has asked to hand back, before
+/// its provider answered, doesn't give the call up: the provider's handed-back reply
+/// still ends it on its interim content, it is recorded as handed back and never
+/// withdrawn, and its later result still reaches the session as a notice.
+#[tokio::test]
+async fn a_stop_after_the_ask_still_ends_the_call_handed_back() {
+    let rig = rig(Yielding::new(Answer::Accepted)).await;
+    let call = rig.start("msg_1/call_1").await;
+    // The ask goes out on a task of its own, which hasn't run when the stop comes.
+    let asking = hand_back(&rig.provider, &rig.session.id.0, PERSON_MESSAGE);
+    rig.lane.cancel("msg_1/call_1").await;
+    asking.await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the stopped call didn't end")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Completed {
+            result: json!({"content": [{"type": "text", "text": "Still waiting on the worker."}]}),
+        },
+        "the stop gave up a call its provider handed back"
+    );
+    assert!(rig.log.yielded.lock().unwrap().is_some());
+    assert!(rig.yielding.named("tool.withdraw").is_empty());
+    rig.yielding
+        .finish("msg_1/call_1", "Finished after the stop.");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !rig.log.noticed.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the late result never reached the session");
+    let notices = rig.notices.0.lock().unwrap().clone();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].1.text.contains("Finished after the stop."));
+}
+
+/// A stop that reaches a call whose provider refuses the yield ends the call at once, as
+/// any stop does, without waiting out the yield's five seconds; nothing is recorded as
+/// handed back.
+#[tokio::test]
+async fn a_stop_after_a_refused_ask_ends_the_call_at_once() {
+    let rig = rig(Yielding::new(Answer::NotYieldable)).await;
+    let call = rig.start("msg_1/call_1").await;
+    let asking = hand_back(&rig.provider, &rig.session.id.0, PERSON_MESSAGE);
+    rig.lane.cancel("msg_1/call_1").await;
+    asking.await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .expect("the stop waited on a refused yield")
+        .unwrap();
+    assert_eq!(outcome, Outcome::Cancelled);
+    assert!(rig.log.yielded.lock().unwrap().is_none());
+    assert_eq!(rig.yielding.named("tool.yield").len(), 1);
+}
+
 /// A held reply marked `yielded` that answers no yield of this runner's is an ordinary
 /// held reply: the call is held, and waits for its late result.
 #[tokio::test]

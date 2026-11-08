@@ -376,15 +376,42 @@ pub fn turn_index(state: &State, model: &str, fork: bool, request: &Value) -> Op
     Some(messages.iter().filter(|m| m["role"] == "assistant").count())
 }
 
+/// The id each part of `turn` that is a tool call goes out under, by part index (`None`
+/// for any other part). The kit's call ids are display only, and a case may mint several
+/// calls of one answer under one label; but the calls of one model answer need ids of
+/// their own: OpenCode refuses an answer whose calls share an id ("Duplicate tool input
+/// start") and runs none of them. So a repeat within the turn goes out as the first
+/// unused `<id>-<n>`, from `n` = 2. A call's first use of an id keeps it, and ids are
+/// never changed across turns, which cases reuse on purpose.
+pub fn wire_call_ids(turn: &ScriptedTurn) -> Vec<Option<String>> {
+    let mut used = std::collections::BTreeSet::new();
+    turn.parts
+        .iter()
+        .map(|part| match part {
+            ScriptedPart::ToolCall(call) => {
+                let mut id = call.tool_call_id.clone();
+                let mut n = 2;
+                while !used.insert(id.clone()) {
+                    id = format!("{}-{n}", call.tool_call_id);
+                    n += 1;
+                }
+                Some(id)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn chunks(turn: &ScriptedTurn, cut: bool) -> Vec<Value> {
     let mut chunks = Vec::new();
     let mut tool_index = 0;
-    for part in &turn.parts {
+    let ids = wire_call_ids(turn);
+    for (part, id) in turn.parts.iter().zip(&ids) {
         let delta = match part {
             ScriptedPart::Text(text) => json!({"content":text}),
             ScriptedPart::Reasoning(text) => json!({"reasoning_content":text}),
             ScriptedPart::ToolCall(call) => {
-                let value = json!({"tool_calls":[{"index":tool_index,"id":call.tool_call_id,"type":"function","function":{"name":call.tool,"arguments":call.arguments.to_string()}}]});
+                let value = json!({"tool_calls":[{"index":tool_index,"id":id,"type":"function","function":{"name":call.tool,"arguments":call.arguments.to_string()}}]});
                 tool_index += 1;
                 value
             }
@@ -453,6 +480,7 @@ pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Va
         json!({"type":"message_start","message":{"id":"msg_conformance","type":"message","role":"assistant","model":"conformance","content":[],"stop_reason":null,"stop_sequence":null,"usage":usage}}),
     )];
     let mut tools = false;
+    let ids = wire_call_ids(turn);
     for (index, part) in turn.parts.iter().enumerate() {
         let (block, deltas) = match part {
             ScriptedPart::Text(text) => (
@@ -469,7 +497,7 @@ pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Va
             ScriptedPart::ToolCall(call) => {
                 tools = true;
                 (
-                    json!({"type":"tool_use","id":call.tool_call_id,"name":call.tool,"input":{}}),
+                    json!({"type":"tool_use","id":ids[index],"name":call.tool,"input":{}}),
                     vec![
                         json!({"type":"input_json_delta","partial_json":call.arguments.to_string()}),
                     ],
@@ -881,6 +909,54 @@ fn codec_preserves_text_reasoning_tool_ids_arguments_and_missing_usage() {
         "{\"x\":\"é\"}"
     );
     assert!(encoded.last().unwrap().get("usage").is_none());
+}
+
+/// Calls of one answer sharing a kit id go out under distinct ids, both in the OpenAI
+/// chat stream and in the Anthropic messages stream, the first keeping the kit's id; a
+/// lone call keeps its id unchanged.
+#[test]
+fn calls_of_one_answer_sharing_an_id_go_out_under_distinct_ids() {
+    let call = |id: &str, marker: &str| {
+        ScriptedPart::ToolCall(ScriptedToolCall {
+            tool_call_id: id.into(),
+            tool: "conformance_echo".into(),
+            arguments: json!({"marker": marker}),
+            result: json!("unused"),
+            hold: true,
+        })
+    };
+    let turn = ScriptedTurn::new(vec![
+        call("same", "a"),
+        ScriptedPart::Text("between".into()),
+        call("same", "b"),
+        call("same-2", "c"),
+    ]);
+    let expected = [
+        Some("same".to_owned()),
+        None,
+        Some("same-2".to_owned()),
+        Some("same-2-2".to_owned()),
+    ];
+    assert_eq!(wire_call_ids(&turn), expected);
+    let openai: Vec<Value> = chunks(&turn, false)
+        .iter()
+        .filter_map(|chunk| {
+            chunk["choices"][0]["delta"]["tool_calls"][0]
+                .get("id")
+                .cloned()
+        })
+        .collect();
+    assert_eq!(openai, [json!("same"), json!("same-2"), json!("same-2-2")]);
+    let anthropic: Vec<Value> = anthropic_events(&turn, false)
+        .iter()
+        .filter(|(event, data)| {
+            *event == "content_block_start" && data["content_block"]["type"] == "tool_use"
+        })
+        .map(|(_, data)| data["content_block"]["id"].clone())
+        .collect();
+    assert_eq!(anthropic, openai);
+    let lone = ScriptedTurn::new(vec![call("same", "d")]);
+    assert_eq!(wire_call_ids(&lone), [Some("same".to_owned())]);
 }
 
 #[test]
