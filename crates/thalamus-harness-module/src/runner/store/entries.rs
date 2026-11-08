@@ -738,9 +738,8 @@ impl Tx<'_> {
     /// after `after` (a lineage and ordinal), in key order. A body is dropped only when
     /// the harness holds the same message: its served form there, under the strip rule
     /// for that message, has the digest taken at intake. A message served with members
-    /// its strip list now leaves out stays held, as do bodies the harness never stores,
-    /// bodies whose copy there differs and bodies their codec keeps for good
-    /// (`EntryCodec::keeps_body`). Returns the key
+    /// its strip list now leaves out stays held, as do bodies the harness never stores
+    /// and bodies whose copy there differs. Returns the key
     /// to continue after, or `None` once every held row was visited, with counts.
     pub(crate) fn release_held(
         &self,
@@ -783,9 +782,7 @@ impl Tx<'_> {
             let value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(e))
             })?;
-            if codec.decode(&value).native
-                && !codec.keeps_body(&value)
-                && super::harness_content::is_digest_of(&value, &digest)
+            if codec.decode(&value).native && super::harness_content::is_digest_of(&value, &digest)
             {
                 candidates.push((lineage, ordinal, mid, digest, value));
             }
@@ -981,8 +978,7 @@ impl Tx<'_> {
         // adds it to the session (buffering only until the session's first user or
         // assistant message), while the extension hands entries over only at a model
         // request or a turn's end, after that message. A body is kept only while the
-        // session's harness store isn't known yet, or when its codec keeps it for good
-        // (`EntryCodec::keeps_body`: a Claude Code message holding media).
+        // session's harness store isn't known yet.
         let readable = self.content_locator()?.is_some();
         let mut host_count = catalog.host_count;
         let mut assistant = catalog.last_assistant_ordinal;
@@ -1026,15 +1022,14 @@ impl Tx<'_> {
                 }
                 None => std::borrow::Cow::Borrowed(input.entry_digest),
             };
-            let stored_raw =
-                if readable && decoded[offset].native && !codec.keeps_body(decoded[offset].value) {
-                    self.fresh
-                        .borrow_mut()
-                        .insert(input.mid.to_owned(), served_raw.to_string());
-                    None
-                } else {
-                    Some(served_raw.as_ref())
-                };
+            let stored_raw = if readable && decoded[offset].native {
+                self.fresh
+                    .borrow_mut()
+                    .insert(input.mid.to_owned(), served_raw.to_string());
+                None
+            } else {
+                Some(served_raw.as_ref())
+            };
             self.tx.execute(
                 "INSERT INTO harness_runner_entry
                 (session_ref,lineage,ordinal,mid,raw,written_at,role,parent_mid,origin,

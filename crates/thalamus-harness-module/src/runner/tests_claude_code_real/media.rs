@@ -2,10 +2,10 @@
 //! `attachments`, `media_only_send` and `media_refs`): a send's uploads reach the model as
 //! image and document blocks of its stdin prompt with their bytes as uploaded, a send of
 //! files alone lands where Claude Code first sent them, reads serve each file as a marker or
-//! a `media_ref`, and `session.media_read` serves the bytes from the runner's store, also
-//! after a module restart and once Claude Code's session file is gone. A file of a type
-//! Claude Code isn't sent is refused before anything is sent. They use the parent module's
-//! rig.
+//! a `media_ref`, and `session.media_read` reads the bytes from Claude Code's session file,
+//! also after a module restart, and refuses them as every read is refused once the file is
+//! gone. A file of a type Claude Code isn't sent is refused before anything is sent. They
+//! use the parent module's rig.
 use super::groups::reply_as;
 use super::*;
 use base64::Engine as _;
@@ -445,12 +445,13 @@ async fn real_claude_code_lands_a_send_of_files_alone() {
     );
 }
 
-/// A photo's bytes are served from the runner's store, never from Claude Code's session
-/// file: `session.media_read` of the digest a `media_refs` read names returns them, also
-/// after a module restart and once the session file is deleted.
+/// A photo's bytes are read from Claude Code's session file, as every read of its message
+/// is: `session.media_read` of the digest a `media_refs` read names returns them, also
+/// after a module restart. Once the session file is deleted, the photo is refused with the
+/// same reading error as the session's text; the runner keeps no copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
-async fn real_claude_code_serves_media_from_the_store_after_restart_and_without_the_session_file() {
+async fn real_claude_code_reads_media_from_the_session_file_and_refuses_it_once_the_file_is_gone() {
     let mut rig = Rig::start("real-claude-code-media-kept").await;
     let _routed = routed(&rig).await;
     let binding = rig.binding("cc-media-kept");
@@ -486,20 +487,38 @@ async fn real_claude_code_serves_media_from_the_store_after_restart_and_without_
     assert_eq!(media_read(&rig, &binding, &digest, png.len()).await, bytes);
 
     rig.restart().await;
-    // A sweep hands back to Claude Code's file every body the runner holds that the file
-    // holds too; one holding media stays.
     rig.runner.sweep().await;
     assert_eq!(
         media_read(&rig, &binding, &digest, png.len()).await,
         bytes,
         "after a restart"
     );
+    // Once the session file is gone, the photo is unreadable exactly as the session's text
+    // is: both reads are refused with the same reading error.
     let reference_key = binding.session_ref().unwrap();
     std::fs::remove_file(session_file(&rig, &reference_key)).unwrap();
+    let refused = |method: &str, params: Value| {
+        let body = json!({"method": method, "params": params}).to_string();
+        let runner = rig.runner.clone();
+        let binding = binding.clone();
+        let method = method.to_owned();
+        async move {
+            runner
+                .dispatch(&binding, body.as_bytes())
+                .await
+                .expect_err(&format!("{method} was answered without the session file"))
+        }
+    };
+    let media = refused(
+        "session.media_read",
+        json!({"sha256": digest, "offset": 0, "length": png.len()}),
+    )
+    .await;
+    let text = refused("session.read", json!({"from_ordinal": 1, "limit": 50})).await;
     assert_eq!(
-        media_read(&rig, &binding, &digest, png.len()).await,
-        bytes,
-        "once the session file is gone"
+        (&media.code, &media.message),
+        (&text.code, &text.message),
+        "the photo and the session's text are refused alike"
     );
 }
 

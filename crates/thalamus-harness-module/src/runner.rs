@@ -683,9 +683,10 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // carry uploads and no prompt; the first message of the request that carries its
     // files is where it landed (`claude_code::journal`). Reads serve a message's media as
     // Claude Code stored it: a marker in its place on a default read, the `media_ref` of
-    // the record made when the message was stored on a `media_refs` read. The runner keeps
-    // the body of every message holding media in its own store, so `session.media_read`
-    // serves the bytes after a restart and once Claude Code's session file is gone.
+    // the record made when the message was stored on a `media_refs` read. Like every read
+    // of the message, `session.media_read` takes the bytes from Claude Code's session file
+    // (the image Claude Code sent, after any downscale of its own), checked against the
+    // digest taken when the message was stored; the runner keeps no copy.
     groups::ATTACHMENTS,
     groups::MEDIA_ONLY_SEND,
     groups::MEDIA_REFS,

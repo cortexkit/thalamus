@@ -401,11 +401,11 @@ LOCAL_HOST_BINARY = {
     # Photos and files on Claude Code: a send's uploads reach the model as stdin image
     # and document blocks with their bytes (an unsupported type refused before sending),
     # a send of files alone lands where Claude Code first sent it, media bytes are read
-    # from the runner's store after a restart and without the session file, and a steered
-    # photo reaches the running turn.
+    # from Claude Code's session file after a restart and refused like the session's text
+    # once the file is gone, and a steered photo reaches the running turn.
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_sends_photos_and_a_document_as_stdin_blocks_with_their_bytes",
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_lands_a_send_of_files_alone",
-    "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_serves_media_from_the_store_after_restart_and_without_the_session_file",
+    "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_reads_media_from_the_session_file_and_refuses_it_once_the_file_is_gone",
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_takes_a_steered_photo_into_the_running_turn",
     # Sends delivered with a tool result: a ride and a turn note after their result, a
     # note on a model with no note form taking its list's next mode (and a system-text

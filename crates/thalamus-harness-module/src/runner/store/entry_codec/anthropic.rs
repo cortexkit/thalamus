@@ -117,14 +117,6 @@ impl EntryCodec for Anthropic {
         value.clone()
     }
 
-    /// A message holding a photo or a file with its bytes inline (an `image` or `document`
-    /// block with a base64 source, among its blocks or in a tool result's) is kept in the
-    /// runner's store. `session.media_read` serves media from there, never from Claude
-    /// Code's session file, so a media reference still resolves once the file is deleted.
-    fn keeps_body(&self, value: &Value) -> bool {
-        holds_inline_media(&blocks(value))
-    }
-
     fn describe(&self, value: &Value, _tag_rendered: bool) -> super::Description {
         let parts = parts(value);
         let payloads = payloads(value);
@@ -164,18 +156,6 @@ fn tool_ref(block: &Value) -> Option<super::ToolCallRef> {
         name: block["name"].as_str()?.to_owned(),
         input: block.get("input")?.clone(),
         call_key: None,
-    })
-}
-
-/// Whether `blocks`, or a tool result among them, hold an image or document with its
-/// bytes inline.
-fn holds_inline_media(blocks: &[&Value]) -> bool {
-    blocks.iter().any(|block| match block["type"].as_str() {
-        Some("image" | "document") => block["source"]["type"] == "base64",
-        Some("tool_result") => block["content"]
-            .as_array()
-            .is_some_and(|nested| holds_inline_media(&nested.iter().collect::<Vec<_>>())),
-        _ => false,
     })
 }
 

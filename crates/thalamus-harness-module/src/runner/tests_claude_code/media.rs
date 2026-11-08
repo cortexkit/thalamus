@@ -1,8 +1,8 @@
 //! A Claude Code message holding a photo, through the runner with the test playing Claude
-//! Code's session file: the runner keeps that message's body in its own store when it
-//! takes the message in, and keeps it there when its sweep hands every other body back to
-//! the session file, so `session.media_read` serves the photo by the digest a
-//! `media_refs` read names after a module restart and once the session file is gone.
+//! Code's session file. The runner keeps no copy of the message: `session.media_read`
+//! takes the photo's bytes from the session file, as every read of the message does, also
+//! after a module restart. Once the file is gone the photo is unreadable exactly as the
+//! session's text is, refused with the same reading error.
 use super::*;
 use base64::Engine as _;
 
@@ -10,9 +10,10 @@ use base64::Engine as _;
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGM8ISfHwMDAxAAGAA0EAQijE05aAAAAAElFTkSuQmCC";
 
 #[tokio::test]
-async fn a_photo_is_read_from_the_store_after_a_restart_and_once_the_session_file_is_gone() {
+async fn a_photo_is_read_from_the_session_file_and_refused_like_any_read_once_it_is_gone() {
     let mut rig = Rig::new("").await;
-    // The session names where its messages live, as a launch through the runner records.
+    // The session names where its messages live, as a launch through the runner records,
+    // so the runner's sweep treats its bodies as it does in a running module.
     let reference = rig.reference();
     let mut session = rig.runner.session(&reference).unwrap().unwrap();
     session.content = rig
@@ -46,52 +47,57 @@ async fn a_photo_is_read_from_the_store_after_a_restart_and_once_the_session_fil
             json!({"from_ordinal": 1, "limit": 10, "media": "media_refs"}),
         )
         .await;
-    let entry = &page["messages"][2];
-    let reference_block = &entry["message"]["content"][1]["source"]["data"];
+    let reference_block = &page["messages"][2]["message"]["content"][1]["source"]["data"];
     let png = base64::engine::general_purpose::STANDARD
         .decode(PNG)
         .unwrap();
     let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(&png);
     assert_eq!(reference_block["type"], "media_ref", "{page}");
     assert_eq!(reference_block["sha256"], sha256, "{page}");
-    // Only the message holding the photo is kept in the runner's store.
+    // The runner holds none of the session's message bodies, the photo's included.
     let lineage = session.lineage.clone();
-    let held = |runner: &Arc<Runner>, mid: &str, path: &str| {
-        runner
-            .store
-            .snapshot(&reference, |tx| tx.held_entry_value(&lineage, mid, path))
-            .unwrap()
-    };
-    let kept = Some(Some(PNG.to_owned()));
     let mids = mids(&page);
-    assert_eq!(
-        held(&rig.runner, &mids[2], "$.content[1].source.data"),
-        kept
-    );
-    assert_eq!(held(&rig.runner, &mids[0], "$.content"), None);
+    let none_held = |runner: &Arc<Runner>, when: &str| {
+        for mid in &mids {
+            let held = runner
+                .store
+                .snapshot(&reference, |tx| tx.held_entry_value(&lineage, mid, "$"))
+                .unwrap();
+            assert_eq!(held, None, "{when}: the runner holds {mid}'s body");
+        }
+    };
+    none_held(&rig.runner, "once taken in");
 
     let read = json!({"sha256": sha256, "offset": 0, "length": png.len()});
     let bytes = json!({"size": png.len(), "mime": "image/png", "data": PNG});
     assert_eq!(rig.call("session.media_read", read.clone()).await, bytes);
     rig.restart().await;
     rig.catch_up().await;
-    // The sweep hands back to the session file every body it holds the same way; the
-    // photo's stays.
     rig.runner.sweep().await;
-    assert_eq!(
-        held(&rig.runner, &mids[2], "$.content[1].source.data"),
-        kept,
-        "after the sweep"
-    );
+    none_held(&rig.runner, "after a restart and a sweep");
     assert_eq!(
         rig.call("session.media_read", read.clone()).await,
         bytes,
         "after a restart"
     );
+
     std::fs::remove_file(&rig.file).unwrap();
+    let refused = |method: &'static str, params: Value| {
+        let runner = rig.runner.clone();
+        let binding = rig.binding.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            runner
+                .dispatch(&binding, &body)
+                .await
+                .expect_err(&format!("{method} was answered without the session file"))
+        }
+    };
+    let media = refused("session.media_read", read).await;
+    let text = refused("session.read", json!({"from_ordinal": 1, "limit": 10})).await;
     assert_eq!(
-        rig.call("session.media_read", read).await,
-        bytes,
-        "once the session file is gone"
+        (&media.code, &media.message),
+        (&text.code, &text.message),
+        "the photo and the session's text are refused alike"
     );
 }
