@@ -1,12 +1,15 @@
 //! The request the model sees, rendered from the plan last applied (llm-runner
 //! `session_change`, `plan_notes`).
 //!
-//! Claude Code is launched with the plan's system text in `--system-prompt-file`, and on
-//! 2.1.318 every main-thread request carries that text as exactly one block of its
-//! `system` array, byte for byte (the rendering's first real test proves it). The text
-//! the session's plan holds can change while Claude Code keeps running, so each request
-//! is rendered here from the plan last applied:
-//! - the one `system` block whose text equals what the running launch wrote to the file
+//! Claude Code sends the plan's system text as exactly one block of each main-thread
+//! request's `system` array, byte for byte (the rendering's first real test proves it on
+//! 2.1.318). Which text that is, is Claude Code's own record: a fresh launch sends what it
+//! was given in `--system-prompt-file` and records it in the session file's prompt
+//! snapshot, and a `--resume` relaunch sends the snapshot's text, whatever its own file
+//! says (`crate::claude_code::journal::PROMPT_SNAPSHOT`). The text the session's plan
+//! holds can change while the session lives, so each request is rendered here from the
+//! plan last applied:
+//! - the one `system` block whose text equals the text Claude Code sends for the session
 //!   (the plan-text block) carries the plan's system text instead; every other block
 //!   stays as Claude Code sent it, in its order, with its cache markers;
 //! - each plan note follows the user message it names, by the message's entry id (Claude
@@ -44,9 +47,12 @@ pub struct Note {
 /// What a request is rendered from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rendering {
-    /// What the running launch of Claude Code wrote to `--system-prompt-file`: the
-    /// plan-text block is the one `system` block whose text equals it.
-    pub launch_system: String,
+    /// The text Claude Code sends for the session's plan: the plan-text block is the one
+    /// `system` block whose text equals it.
+    pub plan_text: String,
+    /// Where `plan_text` was read from, as a refusal names it: the session file's prompt
+    /// snapshot, or the launch's `--system-prompt-file` before Claude Code wrote one.
+    pub plan_text_from: &'static str,
     /// The system text of the plan last applied, which the plan-text block carries.
     pub system: String,
     /// The plan notes the request lists, oldest first.
@@ -86,12 +92,11 @@ pub(super) fn render(
     let top = scan::object(body, &scan::root(body).map_err(walk)?).map_err(walk)?;
     let mut edits = Edits::default();
 
-    let block =
-        plan_text_block(body, &top, &rendering.launch_system).map_err(|error| match error {
-            Located::Malformed(at) => walk(at),
-            Located::Not(why) => Unrendered::PlanText(why),
-        })?;
-    if rendering.system != rendering.launch_system {
+    let block = plan_text_block(body, &top, rendering).map_err(|error| match error {
+        Located::Malformed(at) => walk(at),
+        Located::Not(why) => Unrendered::PlanText(why),
+    })?;
+    if rendering.system != rendering.plan_text {
         edits.replace(block, encoded(&rendering.system));
     }
 
@@ -156,8 +161,13 @@ enum Located {
 }
 
 /// The span of the string literal holding the plan-text block's text: the one `system`
-/// block whose text equals `launch`.
-fn plan_text_block(body: &[u8], top: &[scan::Member], launch: &str) -> Result<Span, Located> {
+/// block whose text equals `rendering`'s plan text.
+fn plan_text_block(
+    body: &[u8],
+    top: &[scan::Member],
+    rendering: &Rendering,
+) -> Result<Span, Located> {
+    let launch = rendering.plan_text.as_str();
     let system = scan::member(top, "system")
         .ok_or_else(|| Located::Not("the request has no system text".to_owned()))?;
     let mut matching = Vec::new();
@@ -178,11 +188,13 @@ fn plan_text_block(body: &[u8], top: &[scan::Member], launch: &str) -> Result<Sp
     }
     match matching.len() {
         1 => Ok(matching.remove(0)),
-        0 => Err(Located::Not(
-            "no system block of the request equals the system text Claude Code was launched with".to_owned(),
-        )),
+        0 => Err(Located::Not(format!(
+            "no system block of the request equals the plan text of {}",
+            rendering.plan_text_from
+        ))),
         count => Err(Located::Not(format!(
-            "{count} system blocks of the request equal the system text Claude Code was launched with"
+            "{count} system blocks of the request equal the plan text of {}",
+            rendering.plan_text_from
         ))),
     }
 }
@@ -312,7 +324,8 @@ mod tests {
 
     fn rendering(system: &str, notes: Vec<Note>) -> Rendering {
         Rendering {
-            launch_system: LAUNCH.to_owned(),
+            plan_text: LAUNCH.to_owned(),
+            plan_text_from: "the test",
             system: system.to_owned(),
             notes,
         }

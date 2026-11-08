@@ -223,7 +223,17 @@ pub struct Journal {
     /// The newest request's messages, by hash.
     latest: Result<Vec<Hash>, JournalError>,
     latest_mids: Vec<String>,
+    /// The system texts of the newest prompt snapshot ([`PROMPT_SNAPSHOT`]), once the file
+    /// holds one: `Some(None)` when its `systemPrompt` isn't a list of texts.
+    snapshot: Option<Option<Vec<String>>>,
 }
+
+/// The `attachment` row type Claude Code records the system prompt it sends under, as
+/// measured on 2.1.318: `{"attachment": {"type": "prompt_snapshot", "systemPrompt":
+/// [<text>, ...], "tools": [...], ...}}`. Claude Code writes it when the session first
+/// launches, and a `--resume` relaunch sends the texts the snapshot holds as its `system`
+/// blocks, whatever that relaunch's `--system-prompt-file` says.
+pub const PROMPT_SNAPSHOT: &str = "prompt_snapshot";
 
 fn hex(hash: &Hash) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -411,11 +421,19 @@ impl Journal {
             unjournalled: HashMap::new(),
             latest: Ok(Vec::new()),
             latest_mids: Vec::new(),
+            snapshot: None,
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The system texts of the newest prompt snapshot the file holds
+    /// ([`PROMPT_SNAPSHOT`]): `None` before Claude Code wrote one, `Some(None)` when its
+    /// `systemPrompt` isn't a list of texts.
+    pub fn prompt_snapshot(&self) -> Option<Option<&[String]>> {
+        self.snapshot.as_ref().map(Option::as_deref)
     }
 
     /// Read the lines appended since the last refresh. A line still being written (no
@@ -523,6 +541,19 @@ impl Journal {
                     if let Some(source) = attachment["source_uuid"].as_str() {
                         self.deliveries.entry(source.to_owned()).or_insert(line);
                     }
+                }
+                if attachment["type"] == PROMPT_SNAPSHOT {
+                    self.snapshot = Some(
+                        attachment["systemPrompt"]
+                            .as_array()
+                            .map(|texts| {
+                                texts
+                                    .iter()
+                                    .map(|text| text.as_str().map(str::to_owned))
+                                    .collect::<Option<Vec<_>>>()
+                            })
+                            .unwrap_or_default(),
+                    );
                 }
             }
             Some(kind @ ("user" | "assistant")) => {

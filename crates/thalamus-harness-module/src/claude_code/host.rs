@@ -1687,10 +1687,10 @@ pub(crate) static INDEX_READS: Mutex<std::collections::BTreeMap<uuid::Uuid, u64>
 pub(crate) static AS_WRITTEN: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
 
-/// For tests: the system text the gateway takes a session's launch to have written to
-/// `--system-prompt-file`, by session reference, in place of what it did write.
+/// For tests: the text the gateway takes Claude Code to send for a session's plan, by
+/// session reference, in place of the one it reads.
 #[cfg(test)]
-pub(crate) static LAUNCH_TEXTS: Mutex<std::collections::BTreeMap<String, String>> =
+pub(crate) static PLAN_TEXTS: Mutex<std::collections::BTreeMap<String, String>> =
     Mutex::new(std::collections::BTreeMap::new());
 
 /// For tests: sessions whose follower keys every entry by its content hash
@@ -2019,18 +2019,38 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             Ok(notes) => notes,
             Err(refusal) => return unavailable(&refusal.message),
         };
-        #[cfg(test)]
-        let launched = LaunchedPlan {
-            system: LAUNCH_TEXTS
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(session_ref)
-                .cloned()
-                .unwrap_or(launched.system),
-            ..launched
+        // The text Claude Code sends for the plan: its own record of it, the session
+        // file's prompt snapshot, once it wrote one, and before that what this launch
+        // was given.
+        let (plan_text, plan_text_from) = {
+            let mut journal = session.journal.lock().await;
+            if let Err(error) = journal.refresh() {
+                return unavailable(&error.to_string());
+            }
+            match journal.prompt_snapshot() {
+                None => (launched.system, "the launch's --system-prompt-file"),
+                Some(Some([text])) => (text.clone(), "the session file's prompt snapshot"),
+                Some(texts) => {
+                    tracing::warn!(target: "claude_code", session = %session_ref,
+                        texts = texts.map_or(0, <[String]>::len),
+                        "the session file's prompt snapshot doesn't hold one system text");
+                    return RenderPlan::Held(format!(
+                        "the session file's prompt snapshot holds {} system texts, not one",
+                        texts.map_or(0, <[String]>::len)
+                    ));
+                }
+            }
         };
+        #[cfg(test)]
+        let plan_text = PLAN_TEXTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+            .cloned()
+            .unwrap_or(plan_text);
         RenderPlan::Render(Rendering {
-            launch_system: launched.system,
+            plan_text,
+            plan_text_from,
             system: surface["system_text"]
                 .as_str()
                 .unwrap_or_default()

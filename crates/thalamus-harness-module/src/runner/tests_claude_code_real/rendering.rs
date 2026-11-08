@@ -60,8 +60,10 @@ const DEFAULT_TEXT: &str = "A provider's default plan text.\n\nIt has two paragr
 /// module restart stops Claude Code, and the next send resumes it), with the plan's own
 /// system text and with a provider's default text, every main-thread request 2.1.318
 /// sends carries exactly one `system` block whose text equals, byte for byte, what that
-/// launch wrote to `--system-prompt-file`. The gateway finds the plan text by that
-/// equality, so this is what it rests on.
+/// launch wrote to `--system-prompt-file`. The plan here never changes, so every launch
+/// writes the first launch's text; after a change, a resume still sends that first text
+/// ([`real_claude_code_resumes_with_its_first_launchs_system_text`]). The gateway finds
+/// the plan text by that equality, so this is what it rests on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_sends_its_launch_system_text_as_exactly_one_system_block() {
@@ -520,10 +522,11 @@ async fn real_claude_code_applies_system_text_and_tools_together_at_the_reconcil
     drop(gateway);
 }
 
-/// A model request with no `system` block equal to the text the session's launch wrote
-/// (here the gateway is told the launch wrote another text) is held: nothing reaches the
-/// model, the host stops the turn, and the run ends `error` naming the missing plan text.
-/// Its send is not delivered again, and a subscriber sees the run's end once, last.
+/// A model request with no `system` block equal to the text Claude Code sends for the
+/// session's plan (here the gateway is told that text is another one) is held: nothing
+/// reaches the model, the host stops the turn, and the run ends `error` naming the
+/// missing plan text. Its send is not delivered again, and a subscriber sees the run's
+/// end once, last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_holds_a_request_without_its_plan_text() {
@@ -539,7 +542,7 @@ async fn real_claude_code_holds_a_request_without_its_plan_text() {
     assert_eq!(status["state"], "completed", "{status}");
     let reference = binding.session_ref().unwrap();
     let sent_before = rig.requests().len();
-    crate::claude_code::host::LAUNCH_TEXTS
+    crate::claude_code::host::PLAN_TEXTS
         .lock()
         .unwrap()
         .insert(reference.clone(), "A text this launch never wrote".into());
@@ -554,7 +557,7 @@ async fn real_claude_code_holds_a_request_without_its_plan_text() {
     let status = rig
         .call(&binding, "run.status", json!({"run_id": run}))
         .await;
-    crate::claude_code::host::LAUNCH_TEXTS
+    crate::claude_code::host::PLAN_TEXTS
         .lock()
         .unwrap()
         .remove(&reference);
@@ -647,12 +650,14 @@ async fn real_claude_code_renders_the_first_run_after_the_deploy_as_before() {
     drop(gateway);
 }
 
-/// A record, not a check: what system text 2.1.318 sends after a `--resume` relaunch
-/// whose `--system-prompt-file` holds another text than the session's earlier launches
-/// wrote, and where the session file keeps the earlier text.
+/// First test of the rendering, its `--resume` half on a changed plan: 2.1.318 sends the
+/// session's first launch's system text after every `--resume` relaunch, whatever that
+/// relaunch's `--system-prompt-file` holds (the plan's text changed twice, each change
+/// applied, each followed by two module restarts), and the session file records that text
+/// in its prompt snapshot, where the gateway reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
-async fn real_claude_code_records_the_system_text_a_resume_sends() {
+async fn real_claude_code_resumes_with_its_first_launchs_system_text() {
     let mut rig = Rig::start("real-claude-code-resume-system").await;
     let binding = rig.binding("cc-resume-system");
     let reference = binding.session_ref().unwrap();
@@ -710,19 +715,39 @@ async fn real_claude_code_records_the_system_text_a_resume_sends() {
     for (when, launched, sent) in &seen {
         eprintln!("{when}: launch file {launched:?}; sent {sent:?}");
     }
-    let folder = session_folder(&rig, &reference);
-    let file = std::fs::read_dir(folder.join("config/projects"))
-        .unwrap()
-        .flatten()
-        .flat_map(|dir| std::fs::read_dir(dir.path()).unwrap().flatten())
-        .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
-        .unwrap();
-    for line in std::fs::read_to_string(file).unwrap().lines() {
-        if texts.iter().any(|text| line.contains(text)) {
-            let value: Value = serde_json::from_str(line).unwrap_or_default();
-            let shown: String = line.chars().take(400).collect();
-            eprintln!("session file line type {:?}: {shown}", value["type"]);
-        }
+    // Every launch, the fresh one and each `--resume`, sends the first launch's text as
+    // its one plan-text block, whatever the relaunch's own file says.
+    for (when, launched, sent) in &seen {
+        let sent = sent.as_ref().expect("a request reached the model");
+        assert_eq!(
+            sent.iter().filter(|text| *text == texts[0]).count(),
+            1,
+            "{when} (file {launched:?}): {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|text| texts[1..].contains(&text.as_str())),
+            "{when}: {sent:?}"
+        );
     }
+    // That text is the session file's own record, its prompt snapshot, which the
+    // module's session-file reader finds.
+    let file = session_folder(&rig, &reference);
+    let Some(super::super::store::harness_content::ContentLocator::ClaudeCode {
+        file: path, ..
+    }) = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.content_locator())
+        .unwrap()
+    else {
+        panic!("a Claude Code session names its session file");
+    };
+    assert!(path.starts_with(&file));
+    let mut journal = crate::claude_code::journal::Journal::new(&path);
+    journal.refresh().unwrap();
+    assert_eq!(
+        journal.prompt_snapshot(),
+        Some(Some(&[texts[0].to_owned()][..])),
+        "the prompt snapshot the session file holds"
+    );
 }

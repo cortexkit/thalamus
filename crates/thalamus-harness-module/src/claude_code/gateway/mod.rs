@@ -153,6 +153,9 @@ pub enum RenderPlan {
     /// The session's plan can't be read now; the reason says why. The request is refused
     /// with an error Claude Code retries after its backoff.
     Unavailable(String),
+    /// The text Claude Code sends for the session's plan can't be told; the reason says
+    /// why. The request is held like one without its plan-text block.
+    Held(String),
 }
 
 /// What the gateway asks the module about the sessions it serves.
@@ -414,6 +417,13 @@ async fn serve(
             Err(render::Unrendered::Malformed(why)) => return Err(Refusal::invalid(&why)),
         },
         RenderPlan::Unavailable(why) => return Err(Refusal::plan_unavailable(&why)),
+        RenderPlan::Held(why) => {
+            #[cfg(test)]
+            HELD.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((hosted.session_ref.clone(), request.body.clone()));
+            return Err(hold(state, hosted, &why).await);
+        }
     };
     outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
     #[cfg(test)]

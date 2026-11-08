@@ -49,6 +49,30 @@ fn whole(dir: &tempfile::TempDir, text: &str) -> Journal {
     journal
 }
 
+/// The captured session file records the system text it was launched with in its prompt
+/// snapshots, which the reader takes, the newest last. A file with none yet has none, and
+/// a snapshot whose system prompt isn't a list of texts is read as such.
+#[test]
+fn the_prompt_snapshot_gives_the_system_text_claude_code_sends() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(&dir, SESSION);
+    assert_eq!(
+        journal.prompt_snapshot(),
+        Some(Some(&["You are the plan runner.".to_owned()][..]))
+    );
+    let first = SESSION
+        .lines()
+        .take_while(|line| !line.contains(PROMPT_SNAPSHOT))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    assert_eq!(whole(&dir, &first).prompt_snapshot(), None);
+    let odd = format!(
+        "{first}{}\n",
+        json!({"type": "attachment", "attachment": {"type": PROMPT_SNAPSHOT, "systemPrompt": "text"}})
+    );
+    assert_eq!(whole(&dir, &odd).prompt_snapshot(), Some(None));
+}
+
 #[test]
 fn every_request_is_rebuilt_as_the_wire_carried_it() {
     let dir = tempfile::tempdir().unwrap();
