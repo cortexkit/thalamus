@@ -655,6 +655,54 @@ async fn an_unlisted_providers_session_never_detects_cache_expiry() {
     }
 }
 
+/// A prompt cache belongs to one model, so a touch dates only the cache of the model that
+/// served the session when it arrived. After the serving model changes, the clock proves
+/// nothing until a touch on the model now serving (compaction contract RD3).
+#[tokio::test]
+async fn a_touch_on_another_model_proves_no_expiry() {
+    let f = declared();
+    let reference = session_ref();
+    f.call(&owner(), "session.send", send("hello", "first"))
+        .await
+        .unwrap();
+    f.observe(&reference).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&reference).await;
+    let now = f.runner.now();
+    report(
+        &f,
+        json!({"kind": "cache_touch", "at": 300, "ttl_ms": 1_000, "source": "response"}),
+    )
+    .await;
+    assert!(
+        f.runner.cache_expired(&reference, now),
+        "the touch's lifetime passed"
+    );
+    // Another model now serves the session.
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    session.head_selection.current = Some(crate::runner::head_selection::Choice {
+        provider: "anthropic".into(),
+        model: "another-model".into(),
+        variant: None,
+        at_ms: now,
+    });
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, now))
+        .unwrap();
+    assert!(
+        !f.runner.cache_expired(&reference, now),
+        "a touch on the earlier model dated the new model's cache"
+    );
+    // A touch on the model now serving dates its cache again.
+    report(
+        &f,
+        json!({"kind": "cache_touch", "at": 400, "ttl_ms": 1_000, "source": "response"}),
+    )
+    .await;
+    assert!(f.runner.cache_expired(&reference, now));
+}
+
 /// A session that expires drops its cache facts, so the map holds only sessions that may
 /// still run; another session's facts stay.
 #[tokio::test]

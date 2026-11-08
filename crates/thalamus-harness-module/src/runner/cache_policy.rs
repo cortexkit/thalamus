@@ -77,7 +77,8 @@ pub(crate) struct Facts {
 impl Facts {
     /// When the session's cache expires by the newest touch: `None` while that is unknown
     /// (no touch since this module started) or the provider caches without a stated
-    /// lifetime.
+    /// lifetime. Which model's cache that is decides [`Runner::cache_expired`].
+    #[cfg(test)]
     pub(crate) fn expires_at(&self) -> Option<u64> {
         self.touch.as_ref().and_then(Touch::expires_at)
     }
@@ -90,6 +91,9 @@ pub(crate) struct Touch {
     pub at: u64,
     pub lifetime: Lifetime,
     pub source: Source,
+    /// The model serving the session when the touch arrived ([`Runner::serving_model`]).
+    /// A prompt cache belongs to one model, so the touch dates only that model's cache.
+    pub model: Option<thalamus_harness::ledger::RunModel>,
 }
 
 impl Touch {
@@ -227,10 +231,12 @@ fn touch_of(report: &Value) -> Option<Touch> {
         "warm" => Source::Warm,
         _ => return None,
     };
+    // The serving model is the runner's to fill in when it takes the report.
     Some(Touch {
         at,
         lifetime,
         source,
+        model: None,
     })
 }
 
@@ -289,13 +295,42 @@ impl Runner {
 
     /// Whether the session's clock proves its prompt cache expired by `now_ms` (rule RD3
     /// of the compaction contract): a touch arrived since this module started, the newest
-    /// one states its lifetime, and that lifetime has passed. An unknown clock and an
-    /// `implicit` lifetime prove nothing. Warming that stopped leaves the expiry at the
-    /// last touch plus its lifetime, which is where the clock already stands.
+    /// one states its lifetime, that lifetime has passed, and the model serving the
+    /// session now is the one it touched. An unknown clock, an `implicit` lifetime, and a
+    /// touch on another model prove nothing: after a model change the clock reads as
+    /// unknown until a touch on the model now serving. Warming that stopped leaves the
+    /// expiry at the last touch plus its lifetime, which is where the clock already stands.
     pub(crate) fn cache_expired(&self, session_ref: &str, now_ms: u64) -> bool {
-        self.cache_facts(session_ref)
-            .and_then(|facts| facts.expires_at())
-            .is_some_and(|expires_at| now_ms > expires_at)
+        let Some(touch) = self.cache_facts(session_ref).and_then(|facts| facts.touch) else {
+            return false;
+        };
+        touch.model == self.serving_model(session_ref)
+            && touch
+                .expires_at()
+                .is_some_and(|expires_at| now_ms > expires_at)
+    }
+
+    /// The model serving the session's model requests now: its active run's, else the
+    /// session's head selection, `None` when neither names one.
+    fn serving_model(&self, session_ref: &str) -> Option<thalamus_harness::ledger::RunModel> {
+        let runs: Vec<RunRecord> = self.store.snapshot(session_ref, |tx| tx.live_runs()).ok()?;
+        if let Some(model) = runs
+            .into_iter()
+            .rev()
+            .find(|run| run.state == "active")
+            .and_then(|run| run.model)
+        {
+            return Some(model);
+        }
+        self.session(session_ref)
+            .ok()
+            .flatten()
+            .and_then(|session| {
+                session
+                    .head_selection
+                    .current
+                    .map(|choice| choice.run_model())
+            })
     }
 
     /// Drops the session's cache facts, once it ended or expired: no later request can
@@ -382,11 +417,12 @@ impl Runner {
     pub(crate) fn take_cache_report(&self, session_ref: &str, report: &Value) -> bool {
         match report["kind"].as_str() {
             Some(kinds::TOUCH) => {
-                let Some(touch) = touch_of(report) else {
+                let Some(mut touch) = touch_of(report) else {
                     tracing::debug!(target: "runner", session = %session_ref,
                         "a malformed cache_touch report was dropped");
                     return true;
                 };
+                touch.model = self.serving_model(session_ref);
                 let mut sessions = self
                     .cache
                     .sessions
