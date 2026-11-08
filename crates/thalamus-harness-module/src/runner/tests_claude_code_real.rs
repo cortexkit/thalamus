@@ -22,6 +22,7 @@ use subc_protocol::BindIdentity;
 
 mod groups;
 mod live;
+mod rendering;
 
 struct Kill(std::process::Child);
 impl Drop for Kill {
