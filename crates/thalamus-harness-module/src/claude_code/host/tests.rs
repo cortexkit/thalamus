@@ -118,6 +118,7 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         wake: tokio::sync::Notify::new(),
         closed: AtomicBool::new(false),
         tool_uses: Mutex::default(),
+        live: Mutex::default(),
     });
     host.sessions
         .lock()
@@ -170,11 +171,16 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
         async move { host.turn_ending("key", &handle, &ids, None).await }
     };
     assert_eq!(ending(vec![prompt_id.clone()]).await, None);
-    apply(
-        &mut session.state.lock().unwrap(),
-        1,
-        Event::TurnEnded(TurnEnding::Completed),
-    );
+    // Each ending below is told once the runner holds the turn's rows.
+    let rows_stored = |state: &mut State| {
+        let turns = state.turns;
+        assert!(state.stored(turns, true, Instant::now()));
+    };
+    {
+        let mut state = session.state.lock().unwrap();
+        apply(&mut state, 1, Event::TurnEnded(TurnEnding::Completed));
+        rows_stored(&mut state);
+    }
     // The steer was still queued when the first turn ended: it runs as the next turn,
     // and the run waits for it.
     assert_eq!(
@@ -197,6 +203,7 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
             },
         );
         apply(&mut state, 1, Event::TurnEnded(TurnEnding::Interrupted));
+        rows_stored(&mut state);
     }
     // The run ends as its last turn ended; a delivery the host never had says nothing.
     assert_eq!(
@@ -210,6 +217,92 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
             .await,
         None
     );
+}
+
+/// A turn's ending is told only once the runner holds the turn's rows, so a run never
+/// ends ahead of its last messages. A turn that completed waits for a pass that took in
+/// its answer, which Claude Code can write after its `result`, or, when none comes, for
+/// the settle window to pass; a turn its process's exit ended waits for that exit's
+/// settle window; any other ending needs only one pass. A `result` told twice ends
+/// nothing twice: the prompt keeps the ending of the turn that took it.
+#[tokio::test]
+async fn a_turns_ending_is_told_once_its_rows_are_stored() {
+    let ended = |make: fn(&mut State)| async move {
+        let (dir, host) = host();
+        let session = session(&host, dir.path());
+        let id = DeliveryId("llmr:rows".into());
+        {
+            let mut state = session.state.lock().unwrap();
+            state.alive = true;
+            state
+                .prompts
+                .insert(delivery_uuid(&id), prompt(Progress::Started));
+            make(&mut state);
+        }
+        (dir, host, session, id)
+    };
+    let told = |host: Arc<ClaudeCodeHost>, session: Arc<Session>, id: DeliveryId| async move {
+        host.turn_ending("key", &session.handle(), &[id], None)
+            .await
+    };
+    // `result` came before the answer's row: a pass that finds no answer stores nothing.
+    let (_dir, host, session, id) = ended(|state| {
+        apply(state, 1, Event::TurnEnded(TurnEnding::Completed));
+    })
+    .await;
+    assert!(!session
+        .state
+        .lock()
+        .unwrap()
+        .stored(1, false, Instant::now()));
+    assert_eq!(told(host.clone(), session.clone(), id.clone()).await, None);
+    {
+        // The same `result` again, then a pass that took in the answer.
+        let mut state = session.state.lock().unwrap();
+        apply(&mut state, 1, Event::TurnEnded(TurnEnding::Completed));
+        assert_eq!(state.turns, 2);
+        assert!(!state.stored(2, false, Instant::now()));
+        assert!(state.stored(2, true, Instant::now()));
+        assert!(!state.stored(2, true, Instant::now()), "stored once");
+    }
+    assert_eq!(told(host, session, id).await, Some(TurnEnding::Completed));
+    // An answer that never comes holds the ending no longer than the settle window.
+    let (_dir, host, session, id) = ended(|state| {
+        apply(state, 1, Event::TurnEnded(TurnEnding::Completed));
+    })
+    .await;
+    assert!(session
+        .state
+        .lock()
+        .unwrap()
+        .stored(1, false, Instant::now() + SETTLE));
+    assert_eq!(told(host, session, id).await, Some(TurnEnding::Completed));
+    // An exit's rows are taken once its settle window has passed.
+    let (_dir, host, session, id) = ended(|state| state.exited(1)).await;
+    assert!(!session
+        .state
+        .lock()
+        .unwrap()
+        .stored(1, true, Instant::now()));
+    assert_eq!(told(host.clone(), session.clone(), id.clone()).await, None);
+    assert!(session
+        .state
+        .lock()
+        .unwrap()
+        .stored(1, true, Instant::now() + SETTLE));
+    assert_eq!(told(host, session, id).await, Some(TurnEnding::Interrupted));
+    // A turn stopped by an interrupt needs no answer.
+    let (_dir, host, session, id) = ended(|state| {
+        apply(state, 1, Event::TurnEnded(TurnEnding::Interrupted));
+    })
+    .await;
+    assert_eq!(told(host.clone(), session.clone(), id.clone()).await, None);
+    assert!(session
+        .state
+        .lock()
+        .unwrap()
+        .stored(1, false, Instant::now()));
+    assert_eq!(told(host, session, id).await, Some(TurnEnding::Interrupted));
 }
 
 /// A prompt whose turn ended with no model request carrying it is answered for with that
@@ -625,6 +718,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         wake: tokio::sync::Notify::new(),
         closed: AtomicBool::new(false),
         tool_uses: Mutex::default(),
+        live: Mutex::default(),
     });
     host.sessions
         .lock()

@@ -461,6 +461,7 @@ impl Runner {
                     }
                 }
                 let pi = harness == crate::pi_head::HARNESS;
+                let claude_code = harness == crate::claude_code::HARNESS;
                 let mid = event["event"]["mid"]
                     .as_str()
                     .unwrap_or_default()
@@ -482,7 +483,16 @@ impl Runner {
                     let Some(keyed) = keyed else {
                         return Ok(None);
                     };
-                    let pin = super::call_identity::dispatch_of(tx, &keyed, &call, pi)?;
+                    let pin = match super::call_identity::dispatch_of(tx, &keyed, &call, pi)? {
+                        // A Claude Code call's pin is the one its MCP gate dispatched it
+                        // under, kept on the gate's record of the call while that is kept,
+                        // as its display row serves it.
+                        None if claude_code => tx
+                            .tool_call_record(&keyed.key)?
+                            .filter(|record| !record.schema_pin.is_empty())
+                            .map(|record| (record.provider, record.schema_pin)),
+                        found => found,
+                    };
                     Ok(Some((keyed, pin)))
                 })?;
                 if let Some((keyed, pin)) = served {
@@ -1490,13 +1500,185 @@ fn canonical_live_id(event: &Value) -> Option<&str> {
         .filter(|id| cortexkit_role_llm_runner::live::validate_live_id(id).is_ok())
 }
 
+/// What a stored entry of a Claude Code session (an `anthropic-messages` body, `{role,
+/// content}`, which names no id, run or time) needs beside its body to have its
+/// lifecycle recorded ([`record_message`]).
+pub(super) struct AnthropicEntry<'a> {
+    /// The id the entry is stored under: its provider message id, or its content hash.
+    pub mid: &'a str,
+    /// The run that owns it.
+    pub owner: Option<&'a str>,
+    /// Its place among the session's live frames ([`DisplayState::next_order`]): taken
+    /// when it was stored, so the words its answer streamed go out ahead of it.
+    pub order: Option<u64>,
+    /// The facts Claude Code's rows give for it: its calls' start and finish times, and
+    /// a result row's permission decision.
+    pub facts: Option<&'a crate::bridge::shim_v4::StepFacts>,
+}
+
+/// The calls of Claude Code answers stored and started, whose results aren't stored yet:
+/// by `tool_use` id, each call's key, the answer holding it and its run.
+const ANTHROPIC_CALLS: &str = "anthropic_calls";
+
+/// Record the lifecycle of a Claude Code entry the runner just stored, keyed by the
+/// entry's id, since its body names none. Claude Code stores an answer only once the
+/// request after it is sent, after its calls ran, so everything about the entry is known
+/// now and goes out at once, after the words its answer streamed live:
+///
+/// - a user message holding call results first finishes the calls it answers
+///   (`tool_finished`): what became of each call, from its record while one is kept,
+///   else from the result Claude Code stored ([`super::tool_calls::anthropic_outcome`]);
+/// - then the message starts (`message_started`);
+/// - an answer's calls start, keyed `<message id>/<tool_use id>` (`tool_started`);
+/// - and the message finishes (`message_finished`), with its number and role.
+///
+/// An entry stored for a run that already ended, its end published (a run a module
+/// shutdown sealed, or one sealed at the next start after a crash, whose rows a later
+/// module took in), is served on reads but publishes nothing: no event of a run follows
+/// its end.
+fn record_anthropic(
+    tx: &mut store::Tx<'_>,
+    message: &Value,
+    entry: &AnthropicEntry<'_>,
+) -> rusqlite::Result<()> {
+    let mid = entry.mid;
+    if tx.source_retired(mid)? {
+        return Ok(());
+    }
+    let run = entry
+        .owner
+        .map(|owner| tx.run_state::<RunRecord>(owner))
+        .transpose()?
+        .flatten();
+    let ended = run.as_ref().is_some_and(RunRecord::terminal);
+    let control = |tx: &mut store::Tx<'_>, event: Value| {
+        let mut control = json!({"event": event});
+        if let Some(order) = entry.order {
+            control["_order"] = json!(order);
+        }
+        tx.event(control);
+    };
+    let facts = |call: &str| {
+        entry
+            .facts
+            .and_then(|facts| facts.tool_calls.iter().find(|facts| facts.call_id == call))
+    };
+    let blocks = message["content"].as_array().cloned().unwrap_or_default();
+    let (_, mut state) = tx.transport()?;
+    let mut changed = false;
+    if message["role"] == "user" {
+        for block in blocks.iter().filter(|block| block["type"] == "tool_result") {
+            let Some(id) = block["tool_use_id"].as_str() else {
+                continue;
+            };
+            let Some(call) = state
+                .get_mut(ANTHROPIC_CALLS)
+                .and_then(Value::as_object_mut)
+                .and_then(|calls| calls.remove(id))
+            else {
+                continue;
+            };
+            changed = true;
+            if ended {
+                continue;
+            }
+            let key = call["key"].as_str().unwrap_or_default();
+            let record = tx.tool_call_record(key)?;
+            let facts = facts(id);
+            let (outcome, output_bytes) = anthropic_live_outcome(
+                record.as_ref(),
+                block,
+                facts.and_then(|facts| facts.permission_decision.as_ref()),
+                run.as_ref(),
+            );
+            let mut finished = json!({"type": "tool_finished", "mid": call["mid"],
+                "tool_call_id": id, "outcome": outcome, "output_bytes": output_bytes,
+                "call_key": key});
+            if let Some(at) = facts.and_then(|facts| facts.finished_at_ms) {
+                finished["finished_at"] = json!(at);
+            }
+            control(tx, finished);
+        }
+    }
+    if !ended {
+        control(tx, json!({"type": "message_started", "mid": mid}));
+        if message["role"] == "assistant" {
+            for block in blocks.iter().filter(|block| block["type"] == "tool_use") {
+                let Some(id) = block["id"].as_str() else {
+                    continue;
+                };
+                let key = format!("{mid}/{id}");
+                let mut started = json!({"type": "tool_started", "mid": mid,
+                    "tool_call_id": id, "call_key": key});
+                if let Some(at) = facts(id).and_then(|facts| facts.started_at_ms) {
+                    started["started_at"] = json!(at);
+                }
+                control(tx, started);
+                if !state[ANTHROPIC_CALLS].is_object() {
+                    state[ANTHROPIC_CALLS] = json!({});
+                }
+                state[ANTHROPIC_CALLS][id] = json!({"key": key, "mid": mid, "run": entry.owner});
+                changed = true;
+            }
+        }
+        let assigned = tx.message_assignment(mid)?;
+        let mut finished = json!({"event": {"type": "message_finished", "mid": mid},
+            "runner_event": "message", "mid": mid, "ordinal": assigned.map(|a| a.ordinal),
+            "role": message["role"]});
+        if let Some(order) = entry.order {
+            finished["_order"] = json!(order);
+        }
+        tx.event(finished);
+    }
+    if changed {
+        tx.put_transport(&state)?;
+    }
+    Ok(())
+}
+
+/// What became of a Claude Code call as a live `tool_finished` tells it, and the size
+/// of the result that says so: the outcome `run.tool_calls` lists for it
+/// ([`super::tool_calls::anthropic_outcome`]) in the live event's terms. A call its
+/// record still holds open (Claude Code stopped waiting for it) is told by the result
+/// Claude Code stored for it. A failure of a call that was stopped (its record holds a
+/// withdrawal, or its run was cancelled) is `cancelled`.
+fn anthropic_live_outcome(
+    record: Option<&store::tool_call_records::ToolCallRecord>,
+    stored: &Value,
+    permission: Option<&crate::bridge::shim_v4::PermissionDecisionFacts>,
+    run: Option<&RunRecord>,
+) -> (&'static str, u64) {
+    use cortexkit_role_llm_runner::live::tool_outcomes as live;
+    use cortexkit_role_llm_runner::tool_calls::outcomes;
+    use store::tool_call_records::CallState;
+    let settled =
+        record.filter(|record| matches!(record.state, CallState::Done | CallState::Tombstone));
+    let (outcome, bytes) = super::tool_calls::anthropic_outcome(settled, Some(stored), permission);
+    let stopped = record.is_some_and(|record| record.withdrawal.is_some())
+        || run.is_some_and(|run| run.cancel_requested || run.state == "cancelled");
+    let outcome = match outcome {
+        outcomes::SUCCEEDED => live::OK,
+        outcomes::NOT_EXECUTED => live::DENIED,
+        _ if stopped => live::CANCELLED,
+        outcomes::FAILED => live::ERROR,
+        _ => live::INTERRUPTED,
+    };
+    (outcome, bytes.unwrap_or(0))
+}
+
 /// Reconstruct lifecycle controls from the same native message used by window ingest.
 /// The small pending map deduplicates hook retries until the finished entry replaces it.
+/// A Claude Code entry, whose body names no id, is recorded by the id it is stored under
+/// (`entry`, [`record_anthropic`]).
 pub(super) fn record_message(
     tx: &mut store::Tx<'_>,
     message: &Value,
     finished: bool,
+    entry: Option<&AnthropicEntry<'_>>,
 ) -> rusqlite::Result<()> {
+    if let Some(entry) = entry {
+        return record_anthropic(tx, message, entry);
+    }
     let Some(mid) = message["info"]["id"].as_str() else {
         return Ok(());
     };
@@ -1812,7 +1994,7 @@ impl Runner {
                                 continue;
                             };
                             if tx.message_assignment(mid)?.is_none() {
-                                record_message(tx, &json!({"info":info,"parts":[]}), false)?;
+                                record_message(tx, &json!({"info":info,"parts":[]}), false, None)?;
                             }
                         }
                         "message.part.updated" => {
@@ -1825,6 +2007,7 @@ impl Runner {
                                     tx,
                                     &json!({"info":{"id":mid},"parts":[part]}),
                                     false,
+                                    None,
                                 )?;
                             }
                         }
@@ -2043,10 +2226,36 @@ pub(super) fn record_run_end(tx: &mut store::Tx<'_>, endings: &[Value]) -> rusql
             continue;
         };
         let outcome = match ending["state"].as_str().unwrap_or("") {
-            "cancelled" => "cancelled",
-            "interrupted" => "interrupted",
-            "error" => "error",
-            _ => continue,
+            "cancelled" => Some("cancelled"),
+            "interrupted" => Some("interrupted"),
+            "error" => Some("error"),
+            _ => None,
+        };
+        // A Claude Code call of the run whose result was never stored (the process exited
+        // while it ran, say) finishes with the run: no event of the run follows its end.
+        if let Some(calls) = state
+            .get_mut(ANTHROPIC_CALLS)
+            .and_then(Value::as_object_mut)
+        {
+            let open: Vec<String> = calls
+                .iter()
+                .filter(|(_, call)| call["run"] == run)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in open {
+                let call = calls.remove(&id).unwrap_or_default();
+                changed = true;
+                if let Some(outcome) = outcome {
+                    message_control(
+                        tx,
+                        json!({"type": "tool_finished", "mid": call["mid"], "tool_call_id": id,
+                            "outcome": outcome, "output_bytes": 0, "call_key": call["key"]}),
+                    );
+                }
+            }
+        }
+        let Some(outcome) = outcome else {
+            continue;
         };
         for (mid, call) in tx.live_tool_ids(run)? {
             let key = tx.live_tool(&mid, &call)?.and_then(|call| call.call_key);

@@ -856,6 +856,12 @@ impl Journal {
         self.requests.last().map(|request| request.id.as_str())
     }
 
+    /// Whether the file holds the newest request's answer.
+    pub fn latest_answered(&self) -> bool {
+        self.latest_request()
+            .is_some_and(|request| self.replies.contains_key(request))
+    }
+
     /// The provider message ids of the answers the file holds that carry a `tool_use`
     /// block with id `tool_use`, in id order: more than one when two responses used the
     /// same id.

@@ -9,6 +9,7 @@ use crate::claude_code::journal::Journal;
 use thalamus_harness::contract::SessionId;
 
 mod kit;
+mod live;
 mod tool_calls;
 
 const SESSION: &str = include_str!("../claude_code/fixtures/session-2.1.318.jsonl");
@@ -383,8 +384,8 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
 /// display facts, run and session usage, call keys and pins, and `run.tool_calls`), and
 /// the send-side groups the shared runner serves (retract, sender succession, client
 /// message ids, message marks, wake directives, the rich UI stamp, interrupt and its
-/// reason, user commands) with their ops. `message_senders` isn't declared: it requires
-/// `live_events`, which Claude Code sessions don't serve.
+/// reason, user commands) with their ops, and the live groups: `session.subscribe` with
+/// typed live events, and the sender of a module's send on its stored user message.
 #[test]
 fn the_claude_code_describe_declares_what_a_head_needs() {
     use cortexkit_role_llm_runner::capabilities as groups;
@@ -415,11 +416,12 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::INTERRUPT,
         groups::INTERRUPT_REASON,
         groups::USER_COMMANDS,
+        groups::STREAMING,
+        groups::LIVE_EVENTS,
+        groups::MESSAGE_SENDERS,
     ] {
         assert!(decoded.declares(group), "{group}");
     }
-    assert!(!decoded.declares(groups::MESSAGE_SENDERS));
-    assert!(!decoded.declares(groups::LIVE_EVENTS));
     assert_eq!(
         decoded.delivery_order_modes,
         Some(vec!["steer".into(), "idle_start".into()])
@@ -431,6 +433,7 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         ops::SESSION_RETRACT,
         ops::SESSION_USER_COMMAND,
         ops::SESSION_USER_COMMAND_STATUS,
+        ops::SESSION_SUBSCRIBE,
     ] {
         assert!(OPS_CLAUDE_CODE.contains(&op), "{op}");
     }

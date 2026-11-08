@@ -1,0 +1,728 @@
+//! A Claude Code session's live events on `session.subscribe`, through the module's
+//! host with the test playing Claude Code: its stdout events, its session file and the
+//! frames the gateway sees its responses stream.
+use super::*;
+use crate::claude_code::gateway::{GatewaySessions, LiveFrame};
+use crate::claude_code::host::PLAYED_PROCESSES;
+
+/// A rig whose session's Claude Code process the test plays, named `name`.
+async fn played(name: &str) -> Rig {
+    let rig = Rig::named("", Some(name)).await;
+    PLAYED_PROCESSES.lock().unwrap().insert(rig.reference());
+    rig
+}
+
+impl Rig {
+    /// The played process wrote `line` to its stdout.
+    fn stdout(&self, line: Value) {
+        self.host.played_stdout(&self.key, &line.to_string());
+    }
+
+    /// The gateway saw `frame` of one of the session's responses stream.
+    fn streamed(&self, frame: LiveFrame) {
+        GatewaySessions::live(self.host.as_ref(), &self.reference(), frame);
+    }
+
+    /// Send `prompt` as `send_id`, and answer the stdin `uuid` its delivery went under. A
+    /// send that first starts the session's host again is refused `transient` once, as a
+    /// caller is told to send again.
+    async fn send(&self, prompt: &str, send_id: &str) -> String {
+        let body = serde_json::to_vec(&json!({"method": "session.send",
+            "params": {"prompt": prompt, "send_id": send_id}}))
+        .unwrap();
+        let mut tries = 0;
+        let sent = loop {
+            match self.runner.dispatch(&self.binding, &body).await {
+                Ok(sent) => break sent,
+                Err(refusal) if refusal.code == "transient" && tries < 5 => tries += 1,
+                Err(refusal) => panic!("session.send: {refusal:?}"),
+            }
+        };
+        let receipts = self
+            ._f
+            .ledger
+            .lock()
+            .unwrap()
+            .session_receipts(&self.handle)
+            .unwrap();
+        let receipt = receipts
+            .iter()
+            .find(|receipt| receipt.request.text == prompt)
+            .unwrap_or_else(|| panic!("the send wasn't delivered: {sent}"));
+        crate::claude_code::host::delivery_uuid(&receipt.request.delivery_id)
+    }
+
+    /// The played process took the prompt delivered under `uuid` and started a turn with
+    /// it, and wrote its row and the journal line of the model request carrying it,
+    /// request `id`.
+    fn took(&self, uuid: &str, prompt: &Value, id: &str) {
+        self.stdout(json!({"type": "system", "subtype": "init"}));
+        self.stdout(json!({"type": "command_lifecycle", "state": "started", "command_uuid": uuid}));
+        self.append(&[
+            json!({"type": "user", "uuid": uuid, "message": prompt}).to_string(),
+            request(id, None, 0, &[prompt]),
+        ]);
+    }
+}
+
+/// The typed event of each frame a subscription has sent so far, after `seen`.
+async fn follow(rig: &Rig, subscription: &mut Subscription, seen: &mut Vec<Value>) {
+    for frame in rig.runner.poll_later(subscription).await.unwrap() {
+        seen.push(frame["event"].clone());
+    }
+}
+
+/// Follow `subscription` until `done` holds for what it has sent.
+async fn until(
+    rig: &Rig,
+    subscription: &mut Subscription,
+    seen: &mut Vec<Value>,
+    what: &str,
+    done: impl Fn(&[Value]) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        follow(rig, subscription, seen).await;
+        if done(seen) {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{what}: {seen:#?}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+fn has(kind: &'static str, mid: &'static str) -> impl Fn(&[Value]) -> bool {
+    move |seen| {
+        seen.iter()
+            .any(|event| event["type"] == kind && event["mid"] == mid)
+    }
+}
+
+/// Where the first event of `kind` for message `mid` (any message for `None`) is, by
+/// `tool_call_id` too when given.
+fn at(seen: &[Value], kind: &str, mid: Option<&str>, call: Option<&str>) -> usize {
+    seen.iter()
+        .position(|event| {
+            event["type"] == kind
+                && mid.is_none_or(|mid| event["mid"] == mid)
+                && call.is_none_or(|call| event["tool_call_id"] == call)
+        })
+        .unwrap_or_else(|| panic!("no {kind} for {mid:?}/{call:?}: {seen:#?}"))
+}
+
+/// The positions of every event of `kind` for message `mid`.
+fn all(seen: &[Value], kind: &str, mid: &str) -> Vec<usize> {
+    seen.iter()
+        .enumerate()
+        .filter(|(_, event)| event["type"] == kind && event["mid"] == mid)
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// A turn whose parts reach the module in the most awkward order still reaches a
+/// subscriber in the order the turn happened, each event once. The gate starts and
+/// finishes the call before the follower takes in the answer that made it; Claude Code
+/// reports the turn's end (`result`) before it writes the turn's last answer; the
+/// follower takes that answer in while its response is still streaming; and the
+/// response's last words, its end and the turn's `result` all come twice.
+///
+/// The subscriber sees the run start, then each answer's words under its provider
+/// message id before that message is stored; the answer that made the call stored with
+/// the call's start inside it, the call's end (its key and pin, and the outcome its
+/// record gives) before the message holding its result; and the run's end last, once,
+/// after the turn's last message. Words that come after their message was stored are
+/// dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_reaches_a_subscriber_in_order_whatever_order_its_parts_come_in() {
+    use store::tool_call_records::{CallState, ToolCallRecord};
+    let rig = played("cc-live-order").await;
+    let reference = rig.reference();
+    let mut subscription = rig
+        .runner
+        .subscribe(&rig.binding, &json!({"from": "start"}))
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    let prompt = says("user", "order please");
+    let uuid = rig.send("order please", "order-1").await;
+    rig.took(&uuid, &prompt, "order-1");
+    // The first response streams: its run starts ahead of its words.
+    rig.streamed(LiveFrame::Started {
+        message: "msg_order_call".into(),
+    });
+    for text in ["Calling ", "echo."] {
+        rig.streamed(LiveFrame::Delta {
+            message: "msg_order_call".into(),
+            index: 0,
+            reasoning: false,
+            text: text.into(),
+        });
+    }
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the first answer's words",
+        has("text_delta", "msg_order_call"),
+    )
+    .await;
+    // The gate ran the call to its end before the follower took in the answer.
+    let key = "msg_order_call/toolu_order";
+    let record = ToolCallRecord {
+        call_key: key.into(),
+        tool_call_id: "toolu_order".into(),
+        incarnation: "this".into(),
+        provider: "prefrontal-core".into(),
+        tool: "echo".into(),
+        schema_pin: "pin-order".into(),
+        args_digest: "digest".into(),
+        args: None,
+        execution_mode: None,
+        scope: "{}".into(),
+        deadline_at: 1,
+        state: CallState::Dispatched,
+        outcome: None,
+        provider_key: key.into(),
+        dispatches: 1,
+        withdrawal: None,
+    };
+    assert!(rig.runner.record_tool_call(&reference, &record).unwrap());
+    assert!(rig
+        .runner
+        .settle_tool_call(
+            &reference,
+            key,
+            "this",
+            1,
+            &json!({"outcome": "completed", "result": "echo: hi"}),
+        )
+        .unwrap());
+    rig.streamed(LiveFrame::Ended {
+        message: "msg_order_call".into(),
+        complete: true,
+    });
+    let call = json!({"type":"tool_use","id":"toolu_order","name":"echo","input":{"text":"hi"}});
+    let answer =
+        json!({"role":"assistant","content":[{"type":"text","text":"Calling echo."},call]});
+    let result = json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"toolu_order","content":"echo: hi"}]});
+    let result_mid = crate::claude_code::journal::message_hash(&result);
+    rig.append(&[
+        facts_row(
+            "msg_order_call",
+            json!([{"type":"text","text":"Calling echo."}]),
+            1,
+            "tool_use",
+            10,
+            2,
+        ),
+        facts_row("msg_order_call", json!([call]), 2, "tool_use", 10, 2),
+        json!({"type":"user","timestamp":"2026-01-01T00:00:03.000Z","message":result}).to_string(),
+        request("order-2", Some("order-1"), 1, &[&answer, &result]),
+    ]);
+    // The second response streams: the step before it is stored ahead of its words.
+    rig.streamed(LiveFrame::Started {
+        message: "msg_order_final".into(),
+    });
+    rig.streamed(LiveFrame::Delta {
+        message: "msg_order_final".into(),
+        index: 0,
+        reasoning: false,
+        text: "Echo said hi.".into(),
+    });
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the last answer's words",
+        has("text_delta", "msg_order_final"),
+    )
+    .await;
+    // Claude Code reports the turn's end before it writes the turn's last answer: the
+    // run doesn't end yet.
+    let ended = json!({"type": "result", "subtype": "success", "is_error": false});
+    rig.stdout(ended.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    rig.catch_up().await;
+    follow(&rig, &mut subscription, &mut seen).await;
+    assert!(
+        !seen.iter().any(|event| event["type"] == "run_finished"),
+        "the run ended ahead of its last answer: {seen:#?}"
+    );
+    // The follower takes the answer in while its response is still streaming.
+    let mut last: Value = serde_json::from_str(&facts_row(
+        "msg_order_final",
+        json!([{"type":"text","text":"Echo said hi."}]),
+        4,
+        "end_turn",
+        20,
+        4,
+    ))
+    .unwrap();
+    last["requestRef"] = json!("order-2");
+    rig.append(&[last.to_string()]);
+    rig.catch_up().await;
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the run's end",
+        |seen| seen.iter().any(|event| event["type"] == "run_finished"),
+    )
+    .await;
+    // The rest of the stream comes late, and its end, the turn's `result` and the
+    // prompt's progress come twice.
+    for _ in 0..2 {
+        rig.streamed(LiveFrame::Started {
+            message: "msg_order_final".into(),
+        });
+        rig.streamed(LiveFrame::Delta {
+            message: "msg_order_final".into(),
+            index: 0,
+            reasoning: false,
+            text: " Late.".into(),
+        });
+        rig.streamed(LiveFrame::Ended {
+            message: "msg_order_final".into(),
+            complete: true,
+        });
+        rig.stdout(ended.clone());
+        rig.stdout(
+            json!({"type": "command_lifecycle", "state": "completed", "command_uuid": uuid}),
+        );
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    rig.catch_up().await;
+    follow(&rig, &mut subscription, &mut seen).await;
+
+    let started = at(&seen, "run_started", None, None);
+    let run = seen[started]["run_id"].clone();
+    // The run's start comes before every word and message of its turn.
+    assert!(
+        started < at(&seen, "text_delta", Some("msg_order_call"), None),
+        "{seen:#?}"
+    );
+    // Each answer's words go out before it is stored.
+    for mid in ["msg_order_call", "msg_order_final"] {
+        let words = all(&seen, "text_delta", mid);
+        assert!(
+            words
+                .iter()
+                .all(|word| *word < at(&seen, "message_started", Some(mid), None)),
+            "{mid}: {seen:#?}"
+        );
+    }
+    // The answer is stored with its call's start inside it; the call ends before the
+    // message holding its result, which comes before the next answer's words.
+    let order = [
+        at(&seen, "message_started", Some("msg_order_call"), None),
+        at(
+            &seen,
+            "tool_started",
+            Some("msg_order_call"),
+            Some("toolu_order"),
+        ),
+        at(&seen, "message_finished", Some("msg_order_call"), None),
+        at(
+            &seen,
+            "tool_finished",
+            Some("msg_order_call"),
+            Some("toolu_order"),
+        ),
+        at(&seen, "message_started", Some(&result_mid), None),
+        at(&seen, "message_finished", Some(&result_mid), None),
+        at(&seen, "text_delta", Some("msg_order_final"), None),
+        at(&seen, "message_started", Some("msg_order_final"), None),
+        at(&seen, "message_finished", Some("msg_order_final"), None),
+        at(&seen, "run_finished", None, None),
+    ];
+    assert!(
+        order.windows(2).all(|pair| pair[0] < pair[1]),
+        "{order:?}: {seen:#?}"
+    );
+    let tool_started = &seen[order[1]];
+    assert_eq!(tool_started["call_key"], key, "{tool_started}");
+    assert_eq!(tool_started["schema_pin"], "pin-order", "{tool_started}");
+    assert_eq!(tool_started["name"], "echo", "{tool_started}");
+    assert_eq!(
+        tool_started["arguments"], r#"{"text":"hi"}"#,
+        "{tool_started}"
+    );
+    assert_eq!(
+        tool_started["started_at"], 1_767_225_602_000u64,
+        "{tool_started}"
+    );
+    let tool_finished = &seen[order[3]];
+    assert_eq!(tool_finished["call_key"], key, "{tool_finished}");
+    assert_eq!(tool_finished["schema_pin"], "pin-order", "{tool_finished}");
+    assert_eq!(tool_finished["outcome"], "ok", "{tool_finished}");
+    assert_eq!(
+        tool_finished["finished_at"], 1_767_225_603_000u64,
+        "{tool_finished}"
+    );
+    assert_eq!(seen[order[9]]["run_id"], run);
+    assert_eq!(seen[order[9]]["reason"], "completed");
+    // The run's end is the last control, and nothing is told twice; the late words
+    // never went out. (The runner's own untyped records, a send's delivery say, carry no
+    // typed event.)
+    let typed = |event: &&Value| {
+        event["type"].is_string()
+            && !matches!(
+                event["type"].as_str(),
+                Some("text_delta" | "reasoning_delta" | "display_reset")
+            )
+    };
+    let controls: Vec<&Value> = seen.iter().filter(typed).collect();
+    assert_eq!(
+        controls.last().unwrap()["type"],
+        "run_finished",
+        "{seen:#?}"
+    );
+    let prompt_mid = crate::claude_code::journal::message_hash(&prompt);
+    assert!(
+        at(&seen, "message_started", Some(&prompt_mid), None)
+            < at(&seen, "message_finished", Some(&prompt_mid), None)
+    );
+    let mut told = std::collections::BTreeSet::new();
+    for event in &controls {
+        assert!(
+            told.insert((
+                event["type"].to_string(),
+                event["mid"].to_string(),
+                event["tool_call_id"].to_string(),
+                event["run_id"].to_string(),
+            )),
+            "told twice: {event}: {seen:#?}"
+        );
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|event| event["delta"].as_str().is_some_and(|d| d.contains("Late"))),
+        "{seen:#?}"
+    );
+    // A subscriber attaching from the start later gets the same controls in the same
+    // order.
+    let mut replay = rig
+        .runner
+        .subscribe(&rig.binding, &json!({"from": "start"}))
+        .await
+        .unwrap();
+    let mut replayed = Vec::new();
+    follow(&rig, &mut replay, &mut replayed).await;
+    let replayed: Vec<&Value> = replayed.iter().filter(typed).collect();
+    let types = |events: &[&Value]| -> Vec<(Value, Value)> {
+        events
+            .iter()
+            .map(|event| (event["type"].clone(), event["mid"].clone()))
+            .collect()
+    };
+    assert_eq!(types(&replayed), types(&controls));
+}
+
+/// A response cut before its end (Claude Code then sends its request again) is never
+/// stored: once its words went out, a display reset withdraws them, and the retried
+/// response's words follow. No message or call event names the cut response, so a
+/// subscriber is left holding only the stored answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_response_leaves_a_subscriber_only_the_stored_answer() {
+    let rig = played("cc-live-cut").await;
+    let mut subscription = rig
+        .runner
+        .subscribe(&rig.binding, &json!({"from": "start"}))
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    let prompt = says("user", "cut please");
+    let uuid = rig.send("cut please", "cut-1").await;
+    rig.took(&uuid, &prompt, "cut-1");
+    for (message, text, complete) in [
+        ("msg_cut", "Half an an", false),
+        ("msg_whole", "Whole answer.", true),
+    ] {
+        rig.streamed(LiveFrame::Started {
+            message: message.into(),
+        });
+        rig.streamed(LiveFrame::Delta {
+            message: message.into(),
+            index: 0,
+            reasoning: false,
+            text: text.into(),
+        });
+        rig.streamed(LiveFrame::Ended {
+            message: message.into(),
+            complete,
+        });
+    }
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the retried answer's words",
+        has("text_delta", "msg_whole"),
+    )
+    .await;
+    rig.stdout(json!({"type": "result", "subtype": "success", "is_error": false}));
+    let mut answer: Value = serde_json::from_str(&facts_row(
+        "msg_whole",
+        json!([{"type":"text","text":"Whole answer."}]),
+        1,
+        "end_turn",
+        10,
+        2,
+    ))
+    .unwrap();
+    answer["requestRef"] = json!("cut-1");
+    rig.append(&[answer.to_string()]);
+    rig.catch_up().await;
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the run's end",
+        |seen| seen.iter().any(|event| event["type"] == "run_finished"),
+    )
+    .await;
+    let reset = at(&seen, "display_reset", None, None);
+    assert!(
+        at(&seen, "text_delta", Some("msg_cut"), None) < reset,
+        "{seen:#?}"
+    );
+    assert!(
+        reset < at(&seen, "text_delta", Some("msg_whole"), None),
+        "{seen:#?}"
+    );
+    assert!(
+        seen.iter()
+            .filter(|event| event["type"] != "text_delta")
+            .all(|event| event["mid"] != "msg_cut"),
+        "{seen:#?}"
+    );
+    assert!(
+        at(&seen, "text_delta", Some("msg_whole"), None)
+            < at(&seen, "message_started", Some("msg_whole"), None)
+    );
+    assert!(
+        at(&seen, "message_finished", Some("msg_whole"), None)
+            < at(&seen, "run_finished", None, None)
+    );
+    let read = rig
+        .call("session.read", json!({"from_ordinal": 1, "limit": 50}))
+        .await;
+    assert!(!mids(&read).contains(&"msg_cut".to_owned()), "{read}");
+}
+
+/// A run whose Claude Code process exits mid-turn ends once its rows are stored, after
+/// the exit's settle window: its answer, stored before the run's end, and the call the
+/// answer made, which never got a result, finished with the run. The run's end is told
+/// once, and last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_its_process_exit_ended_ends_once_after_its_rows() {
+    let rig = played("cc-live-exit").await;
+    let mut subscription = rig
+        .runner
+        .subscribe(&rig.binding, &json!({"from": "start"}))
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    let prompt = says("user", "exit please");
+    let uuid = rig.send("exit please", "exit-1").await;
+    rig.took(&uuid, &prompt, "exit-1");
+    rig.streamed(LiveFrame::Started {
+        message: "msg_exit".into(),
+    });
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the run's start",
+        |seen| seen.iter().any(|event| event["type"] == "run_started"),
+    )
+    .await;
+    let call = json!({"type":"tool_use","id":"toolu_exit","name":"echo","input":{"text":"hi"}});
+    let mut answer: Value =
+        serde_json::from_str(&facts_row("msg_exit", json!([call]), 1, "tool_use", 10, 2)).unwrap();
+    answer["requestRef"] = json!("exit-1");
+    rig.append(&[answer.to_string()]);
+    let exited = std::time::Instant::now();
+    rig.host.played_exit(&rig.key);
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the answer stored",
+        has("message_finished", "msg_exit"),
+    )
+    .await;
+    until(
+        &rig,
+        &mut subscription,
+        &mut seen,
+        "the run's end",
+        |seen| seen.iter().any(|event| event["type"] == "run_finished"),
+    )
+    .await;
+    assert!(
+        exited.elapsed() >= std::time::Duration::from_secs(4),
+        "the run ended inside the exit's settle window"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    rig.catch_up().await;
+    follow(&rig, &mut subscription, &mut seen).await;
+    let ends: Vec<&Value> = seen
+        .iter()
+        .filter(|event| event["type"] == "run_finished")
+        .collect();
+    assert_eq!(ends.len(), 1, "{seen:#?}");
+    let status = rig
+        .call("run.status", json!({"run_id": ends[0]["run_id"]}))
+        .await;
+    assert_eq!(status["state"], "interrupted", "{status}");
+    let finished = at(&seen, "tool_finished", Some("msg_exit"), Some("toolu_exit"));
+    assert_eq!(seen[finished]["outcome"], "interrupted");
+    assert_eq!(seen[finished]["call_key"], "msg_exit/toolu_exit");
+    let last = seen
+        .iter()
+        .rposition(|event| event["type"].is_string() && event["type"] != "display_reset")
+        .unwrap();
+    assert_eq!(seen[last]["type"], "run_finished", "{seen:#?}");
+    assert!(at(&seen, "message_finished", Some("msg_exit"), None) < finished);
+}
+
+/// A run a module shutdown sealed, and one a crash cut, which the next start seals, each
+/// publish their end once, from the seal, and nothing after it. The rows the run's Claude
+/// Code wrote, which the next module takes in, are stored and served on reads as the
+/// run's, while no message or call event of theirs reaches a subscriber.
+///
+/// This rig starts no Claude Code, so what needs one is done by hand: after the shutdown,
+/// the next module's wake of the session the shutdown parked (which starts Claude Code
+/// again); after the crash, the seal startup recovery writes once the run's host is
+/// started again, written here as recovery writes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sealed_runs_later_rows_are_served_and_publish_nothing() {
+    for (name, crash, reason) in [
+        ("cc-live-shutdown", false, "runner_shutdown"),
+        ("cc-live-crash", true, "runner_crash"),
+    ] {
+        let mut rig = played(name).await;
+        let reference = rig.reference();
+        let prompt = says("user", "seal please");
+        let uuid = rig.send("seal please", "seal-1").await;
+        rig.took(&uuid, &prompt, "seal-1");
+        rig.streamed(LiveFrame::Started {
+            message: "msg_sealed".into(),
+        });
+        let mut subscription = rig
+            .runner
+            .subscribe(&rig.binding, &json!({"from": "start"}))
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        until(
+            &rig,
+            &mut subscription,
+            &mut seen,
+            "the run's start",
+            |seen| seen.iter().any(|event| event["type"] == "run_started"),
+        )
+        .await;
+        let run = seen[at(&seen, "run_started", None, None)]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if crash {
+            rig.restart().await;
+            let now = rig.runner.now();
+            rig.runner
+                .store
+                .write(&reference, |tx| {
+                    let mut sealed = tx.run_state::<RunRecord>(&run)?.unwrap();
+                    sealed.state = "interrupted".into();
+                    sealed.reason = Some(RUNNER_CRASH.into());
+                    sealed.ended_at = Some(now);
+                    tx.put_run(&run, &sealed)?;
+                    tx.event(json!({"event": "run_ended", "run_id": run,
+                        "state": sealed.state, "reason": sealed.reason}));
+                    Ok(())
+                })
+                .unwrap();
+        } else {
+            let _ = rig.runner.shutdown().await;
+            rig.restart().await;
+            rig.runner
+                .store
+                .write(&reference, |tx| tx.set_parking_flags(false, false))
+                .unwrap();
+        }
+        let status = rig.call("run.status", json!({"run_id": run})).await;
+        assert_eq!(status["state"], "interrupted", "{name}: {status}");
+        assert_eq!(status["reason"], reason, "{name}: {status}");
+        // The sealed run's process wrote its answer, a call and its result, and a last
+        // answer; the next module takes them in.
+        let call = json!({"type":"tool_use","id":"toolu_sealed","name":"echo","input":{}});
+        let answer = json!({"role":"assistant","content":[call]});
+        let result = json!({"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_sealed","content":"echo"}]});
+        let mut last: Value = serde_json::from_str(&facts_row(
+            "msg_sealed_final",
+            json!([{"type":"text","text":"Sealed."}]),
+            4,
+            "end_turn",
+            20,
+            4,
+        ))
+        .unwrap();
+        last["requestRef"] = json!("seal-2");
+        rig.append(&[
+            facts_row("msg_sealed", json!([call]), 2, "tool_use", 10, 2),
+            json!({"type":"user","timestamp":"2026-01-01T00:00:03.000Z","message":result})
+                .to_string(),
+            request("seal-2", Some("seal-1"), 1, &[&answer, &result]),
+            last.to_string(),
+        ]);
+        rig.catch_up().await;
+        let read = rig
+            .call("session.read", json!({"from_ordinal": 1, "limit": 50}))
+            .await;
+        let result_mid = crate::claude_code::journal::message_hash(&result);
+        for mid in ["msg_sealed", &result_mid, "msg_sealed_final"] {
+            let entry = read["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["mid"] == mid)
+                .unwrap_or_else(|| panic!("{name}: {mid} isn't served: {read}"));
+            assert_eq!(entry["run"]["run_id"], run.as_str(), "{name}: {entry}");
+        }
+        let mut replay = rig
+            .runner
+            .subscribe(&rig.binding, &json!({"from": "start"}))
+            .await
+            .unwrap();
+        let mut replayed = Vec::new();
+        follow(&rig, &mut replay, &mut replayed).await;
+        let ends: Vec<usize> = replayed
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event["type"] == "run_finished")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(ends.len(), 1, "{name}: {replayed:#?}");
+        assert_eq!(replayed[ends[0]]["run_id"], run.as_str());
+        assert_eq!(replayed[ends[0]]["reason"], reason);
+        assert!(
+            replayed[ends[0] + 1..]
+                .iter()
+                .all(|event| !event["type"].is_string()),
+            "{name}: an event followed the run's end: {replayed:#?}"
+        );
+        assert!(
+            !replayed.iter().any(|event| {
+                event["mid"] == "msg_sealed"
+                    || event["mid"] == "msg_sealed_final"
+                    || event["mid"] == result_mid.as_str()
+            }),
+            "{name}: {replayed:#?}"
+        );
+    }
+}

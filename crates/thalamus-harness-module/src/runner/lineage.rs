@@ -400,7 +400,7 @@ impl Runner {
                 tx.event(json!({"event":"lineage_changed","lineage_id":session.lineage}));
                 for (fresh, value) in &fresh {
                     if *fresh {
-                        super::subscribe::record_message(tx, value, true)?;
+                        super::subscribe::record_message(tx, value, true, None)?;
                     }
                 }
                 for value in &surviving_live {
@@ -410,7 +410,7 @@ impl Runner {
                     if value["info"]["role"] == "user" && tx.message_assignment(mid)?.is_none() {
                         tx.defer_native_input(mid, value, true)?;
                     } else {
-                        super::subscribe::record_message(tx, value, false)?;
+                        super::subscribe::record_message(tx, value, false, None)?;
                     }
                 }
                 snapshot

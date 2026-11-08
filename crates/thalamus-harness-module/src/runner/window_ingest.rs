@@ -518,15 +518,19 @@ impl Runner {
         let mut reply_stored = false;
         // OpenCode 2 messages stored now get their control events in production order
         // with the live text the session's replies streamed, so a reader sees a reply's
-        // words before the message finishes (`subscribe::record_stored_opencode2`).
-        let stored_order = (session.harness == crate::opencode2::HARNESS).then(|| {
-            self.live_events
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .entry(session_ref.to_owned())
-                .or_default()
-                .next_order()
-        });
+        // words before the message finishes (`subscribe::record_stored_opencode2`). So do
+        // Claude Code's, whose answers stream through the module's gateway
+        // (`subscribe::record_message`).
+        let claude_code = session.harness == crate::claude_code::HARNESS;
+        let stored_order =
+            (session.harness == crate::opencode2::HARNESS || claude_code).then(|| {
+                self.live_events
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(session_ref.to_owned())
+                    .or_default()
+                    .next_order()
+            });
         let (assigned, commit_seq, cut_ready) = self
             .store
             .write(session_ref, |tx| {
@@ -720,7 +724,7 @@ impl Runner {
                     }
                     tx.put_transport(&state)?;
                 }
-                for (message, fresh) in batch.messages.iter().zip(&fresh) {
+                for ((message, fresh), owner) in batch.messages.iter().zip(&fresh).zip(&owners) {
                     if *fresh {
                         super::call_records::results_stored(tx, codec, &message.message, now)?;
                         if message.message["info"]["role"] == "assistant"
@@ -756,7 +760,24 @@ impl Runner {
                                 stored_order,
                             )?;
                         } else {
-                            super::subscribe::record_message(tx, &message.message, true)?;
+                            // A Claude Code body names no id: its lifecycle is recorded
+                            // under the id it is stored as, with the facts its rows gave.
+                            let entry = claude_code.then(|| super::subscribe::AnthropicEntry {
+                                mid: &message.mid,
+                                owner: owner.as_deref(),
+                                order: stored_order,
+                                facts: batch
+                                    .steps
+                                    .iter()
+                                    .flat_map(|step| &step.step_facts)
+                                    .find(|facts| facts.mid == message.mid),
+                            });
+                            super::subscribe::record_message(
+                                tx,
+                                &message.message,
+                                true,
+                                entry.as_ref(),
+                            )?;
                         }
                     }
                 }
@@ -778,7 +799,7 @@ impl Runner {
                     if tx.message_assignment(mid)?.is_some() {
                         continue;
                     }
-                    super::subscribe::record_message(tx, live, false)?;
+                    super::subscribe::record_message(tx, live, false, None)?;
                     let owner = match live["info"]["parentID"].as_str() {
                         Some(parent) => messages
                             .get(parent)

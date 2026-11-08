@@ -568,8 +568,7 @@ const OPENCODE2_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer
 /// senders and ordered delivery lists (`delivery_order`, narrowed to `steer` and
 /// `idle_start`) are admitted by the shared runner, and each sender's grant is served on
 /// `session.head` (`head_sender`); its named readers are admitted to reads
-/// (`app_readers`). `message_senders` isn't declared: it requires `live_events`, and
-/// Claude Code sessions serve no `session.subscribe`.
+/// (`app_readers`).
 pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::PLANS,
     groups::ADOPT,
@@ -621,6 +620,20 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::INTERRUPT,
     groups::INTERRUPT_REASON,
     groups::USER_COMMANDS,
+    // `session.subscribe` carries typed run, message and tool control events, and an
+    // answer's text and reasoning as display deltas while the model writes them, read
+    // from each response as it streams through the module's gateway, under the provider
+    // message id the stored answer carries (`claude_code::host`). Claude Code stores an
+    // answer only once the next request is sent, after its calls ran, so its message and
+    // call events go out together when it is stored (`runner::subscribe`), and a run's
+    // end only once its last rows are stored. A response that is never stored (cut and
+    // retried, say) has its words withdrawn by a display reset.
+    groups::STREAMING,
+    groups::LIVE_EVENTS,
+    // A user message stored from a module's send names that module on its display row:
+    // the host lands each delivery before handing its message to the runner, so the row
+    // is readable with its sender when `message_started` arrives.
+    groups::MESSAGE_SENDERS,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -639,6 +652,7 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::SESSION_RETRACT,
     ops::SESSION_USER_COMMAND,
     ops::SESSION_USER_COMMAND_STATUS,
+    ops::SESSION_SUBSCRIBE,
 ];
 /// The delivery modes Claude Code sessions take: a prompt that starts a turn, and a steer
 /// into the running one. Claude Code has no way to carry a send with a tool result.

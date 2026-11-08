@@ -839,8 +839,7 @@ fn stamps_of(entries: &[Value], at: &str) -> Vec<(String, Value)> {
 /// shows none anywhere (`_absent_on_unstamped_run`); and a plan whose answers declare two
 /// different stamps is refused `plan_stale` naming both, with nothing written
 /// (`_conflict_refused`). `_head_follows_last_run` replans through `session.refresh`, which
-/// Claude Code sessions don't declare yet; its `run_started` checks need
-/// `session.subscribe`, which they don't serve.
+/// Claude Code sessions don't declare yet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_serves_the_plans_rich_ui_stamp_on_its_runs_replies() {

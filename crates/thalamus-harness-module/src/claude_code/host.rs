@@ -175,6 +175,29 @@ struct State {
     /// same status takes the wait from here. A later answer replaces it, and a turn's end
     /// clears it.
     refusal: Option<(u16, Option<f64>)>,
+    /// The newest turn whose rows the runner holds: a whole pass over the file, begun with
+    /// the session idle once that turn had ended, handed the runner every row the file
+    /// held ([`State::stored`]). A turn's ending is told only from then on
+    /// ([`ClaudeCodeHost::turn_ending`]), so a run never ends ahead of its last messages.
+    stored_through: u64,
+    /// The newest whole pass begun with the session idle, while nothing changed since: the
+    /// turn count it began at, and whether the file held the newest request's answer. A
+    /// later pass that finds nothing new stands on it.
+    idle_pass: Option<(u64, bool)>,
+    /// How the newest turn ended, which says what its rows wait for.
+    last_end: Option<TurnEnd>,
+}
+
+/// How a session's newest turn ended ([`State::last_end`]).
+#[derive(Clone, Copy)]
+struct TurnEnd {
+    turn: u64,
+    at: Instant,
+    /// The turn completed: its answer is the last row it writes, and Claude Code can write
+    /// it a moment after reporting the turn's `result`.
+    completed: bool,
+    /// The process exited: its rows are taken once its settle window has passed.
+    exited: bool,
 }
 
 /// The running process: its input, and the authority to signal it. The input has a lock
@@ -257,6 +280,9 @@ struct Session {
     /// its tool ([`SessionKeys`]). Kept in memory only; the session file holds the same
     /// once Claude Code wrote the response.
     tool_uses: Mutex<HashMap<String, std::collections::BTreeSet<String>>>,
+    /// Where the gateway's live frames of the session's responses go: the task passing
+    /// them on to the runner ([`forward_live`]), started with the first frame.
+    live: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::gateway::LiveFrame>>>,
 }
 
 impl Session {
@@ -335,7 +361,33 @@ impl State {
                 prompt.end(turn, TurnEnding::Interrupted);
             }
         }
+        self.last_end = Some(TurnEnd {
+            turn,
+            at: Instant::now(),
+            completed: false,
+            exited: true,
+        });
         self.settle_until = Some(Instant::now() + SETTLE);
+    }
+
+    /// A whole pass begun with the session idle, after `turns` turns had ended, handed the
+    /// runner every row the file held, the newest request's answer among them when
+    /// `answered`. The rows of those turns now count as stored, unless the newest one's
+    /// rows may still be coming: a completed turn's answer the file doesn't hold yet, or
+    /// the rows of a process that exited less than [`SETTLE`] ago. Neither waits longer
+    /// than [`SETTLE`]. True when the stored turns grew.
+    fn stored(&mut self, turns: u64, answered: bool, now: Instant) -> bool {
+        if turns <= self.stored_through {
+            return false;
+        }
+        if let Some(end) = self.last_end.filter(|end| end.turn == turns) {
+            let settled = now.saturating_duration_since(end.at) >= SETTLE;
+            if !settled && ((end.completed && !answered) || end.exited) {
+                return false;
+            }
+        }
+        self.stored_through = turns;
+        true
     }
 }
 
@@ -611,6 +663,19 @@ impl ClaudeCodeHost {
     /// written the session file.
     async fn ensure_running(&self, session: &Arc<Session>) -> Result<u64, String> {
         let _start = session.starting.lock().await;
+        #[cfg(test)]
+        if PLAYED_PROCESSES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&session.reference)
+        {
+            let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !state.alive {
+                state.generation += 1;
+                state.alive = true;
+            }
+            return Ok(state.generation);
+        }
         if let Some(live) = session.running() {
             return Ok(live.generation);
         }
@@ -784,9 +849,9 @@ impl ClaudeCodeHost {
             return;
         };
         let _pass = session.syncing.lock().await;
-        let (busy, dirty) = {
+        let (busy, dirty, turns) = {
             let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
-            (state.busy, std::mem::take(&mut state.dirty))
+            (state.busy, std::mem::take(&mut state.dirty), state.turns)
         };
         let mut journal = session.journal.lock().await;
         let grew = match journal.refresh() {
@@ -804,8 +869,30 @@ impl ClaudeCodeHost {
             );
         }
         if !grew && !dirty {
+            drop(journal);
+            // Nothing changed since the last whole pass. If that pass began with the
+            // session idle at this same turn, it still says the runner holds every row,
+            // and a turn whose rows waited (for its answer, or for its exit to settle)
+            // may count as stored now that time has passed.
+            let advanced = !busy && {
+                let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+                match state.idle_pass {
+                    Some((at, answered)) if at == turns => {
+                        state.stored(turns, answered, Instant::now())
+                    }
+                    _ => false,
+                }
+            };
+            if advanced {
+                runner.host_reported(&session.reference).await;
+            }
             return;
         }
+        session
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .idle_pass = None;
         let entries = match journal.entries(!busy) {
             Ok(entries) => entries,
             Err(JournalError::Unresolved(detail)) if busy => {
@@ -930,6 +1017,7 @@ impl ClaudeCodeHost {
             .filter(|block| block["type"] == "tool_result")
             .filter_map(|block| block["tool_use_id"].as_str().map(str::to_owned))
             .collect();
+        let answered = journal.latest_answered();
         drop(journal);
         if rewritten {
             tracing::info!(target: "claude_code", session = %session.reference, kept = common, held = stored, "Claude Code rewrote the newest messages; keeping the ones before");
@@ -951,6 +1039,13 @@ impl ClaudeCodeHost {
         // journal names (then the next pass reads its index again).
         if held <= entries.len() {
             *session.handed.lock().unwrap_or_else(|p| p.into_inner()) = Some(Handed::of(&entries));
+        }
+        // A pass begun with the session idle took in every row the file held, the ended
+        // turns' last rows among them: their endings may now be told.
+        if !busy {
+            let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.idle_pass = Some((turns, answered));
+            state.stored(turns, answered, Instant::now());
         }
         self.release(&runner, session);
         runner.host_reported(&session.reference).await;
@@ -994,6 +1089,45 @@ impl ClaudeCodeHost {
         if let Err(error) = runner.tombstone_tool_calls(&session.reference, &keys) {
             tracing::warn!(target: "claude_code", session = %session.reference, %error,
                 "stored calls' records were kept whole");
+        }
+    }
+
+    /// A main-thread response of `session` began streaming: bring the runner up to date
+    /// with the session file before any of the response's words go out. Claude Code
+    /// journals a request as it sends it, so a pass now lands the prompt the request
+    /// carried, which starts its run, and stores the messages before it: a reader then
+    /// sees a run's start ahead of its words, and an earlier step's message and its calls
+    /// ahead of the next step's words. While a prompt the running process holds, its turn
+    /// not ended, hasn't landed, a journal line written a moment late is waited for, for
+    /// at most [`JOURNAL_WAIT`]: a steer still waiting for a request to carry it never
+    /// holds the words longer than that.
+    async fn before_response(&self, session: &Arc<Session>) {
+        let deadline = Instant::now() + JOURNAL_WAIT;
+        loop {
+            self.sync(session).await;
+            let handed: Vec<String> = self
+                .ledger
+                .lock()
+                .ok()
+                .and_then(|ledger| ledger.session_receipts(&session.handle()).ok())
+                .into_iter()
+                .flatten()
+                .filter(|receipt| receipt.state == ReceiptState::HandedToHost)
+                .map(|receipt| delivery_uuid(&receipt.request.delivery_id))
+                .collect();
+            let waiting = {
+                let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+                handed.iter().any(|uuid| {
+                    state
+                        .prompts
+                        .get(uuid)
+                        .is_some_and(|prompt| prompt.ending.is_none())
+                })
+            };
+            if !waiting || Instant::now() >= deadline || session.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(KEY_POLL).await;
         }
     }
 
@@ -1265,6 +1399,12 @@ fn apply(state: &mut State, generation: u64, event: Event) {
             state.refusal = None;
             state.turns += 1;
             let turn = state.turns;
+            state.last_end = Some(TurnEnd {
+                turn,
+                at: Instant::now(),
+                completed: matches!(ending, TurnEnding::Completed),
+                exited: false,
+            });
             // Every prompt the turn took (folded in as a steer or not) ended with it.
             for prompt in state.prompts.values_mut() {
                 if prompt.progress != Progress::Queued && prompt.ending.is_none() {
@@ -1360,6 +1500,40 @@ pub(crate) struct DeliverPause {
 pub(crate) static DELIVER_PAUSES: Mutex<std::collections::BTreeMap<String, Arc<DeliverPause>>> =
     Mutex::new(std::collections::BTreeMap::new());
 
+/// For tests: sessions, by reference, whose Claude Code process the test plays. A delivery
+/// takes the session's process to be running without starting one (its stdin line goes
+/// nowhere), and the test tells the host what that process wrote to its stdout
+/// ([`ClaudeCodeHost::played_stdout`]) and to its session file.
+#[cfg(test)]
+pub(crate) static PLAYED_PROCESSES: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(test)]
+impl ClaudeCodeHost {
+    /// The played process of the session hosted under `key` wrote stdout `line`
+    /// ([`PLAYED_PROCESSES`]).
+    pub(crate) fn played_stdout(&self, key: &str, line: &str) {
+        let session = self.session(key).expect("the session is hosted");
+        let generation = session
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .generation;
+        if let Some(event) = stream::event(line) {
+            session.mark(|state| apply(state, generation, event));
+        }
+    }
+
+    /// The played process of the session hosted under `key` exited.
+    pub(crate) fn played_exit(&self, key: &str) {
+        let session = self.session(key).expect("the session is hosted");
+        session.mark(|state| {
+            let generation = state.generation;
+            state.exited(generation);
+        });
+    }
+}
+
 /// Read `session`'s file whenever something may have changed it, and at a steady pace,
 /// until the session is detached.
 async fn follow(host: Weak<ClaudeCodeHost>, session: Arc<Session>) {
@@ -1389,6 +1563,94 @@ async fn follow(host: Weak<ClaudeCodeHost>, session: Arc<Session>) {
         // A timed pass needs no mark: `sync` reads what the file grew by, and does the
         // whole pass only when it grew or something marked the session.
         host.sync(&session).await;
+    }
+}
+
+/// Pass the live frames of `session`'s responses, as the gateway saw them stream
+/// ([`super::gateway::LiveFrame`]), on to the runner, in order, as the display deltas
+/// readers follow an answer by: its text and reasoning, by content block, under the
+/// provider message id its stored answer carries. Frames that arrived together go in one
+/// batch, with a block's consecutive words joined.
+///
+/// Before the first words of a response go, the runner is brought up to date with the
+/// session file ([`ClaudeCodeHost::before_response`]), so the run the response belongs
+/// to has started, and the messages before it are stored, ahead of its words. A response
+/// that ended without reaching its end (cut, failed or interrupted) is never stored as it
+/// streamed: once any of its words went out, a display reset withdraws them.
+async fn forward_live(
+    host: Weak<ClaudeCodeHost>,
+    session: Weak<Session>,
+    mut frames: tokio::sync::mpsc::UnboundedReceiver<super::gateway::LiveFrame>,
+) {
+    use super::gateway::LiveFrame;
+    // The responses whose words went out and whose end hasn't come yet.
+    let mut shown = std::collections::BTreeSet::new();
+    while let Some(first) = frames.recv().await {
+        let mut taken = vec![first];
+        while let Ok(more) = frames.try_recv() {
+            taken.push(more);
+        }
+        let (Some(host), Some(session)) = (host.upgrade(), session.upgrade()) else {
+            return;
+        };
+        let Some(runner) = host.runner() else {
+            continue;
+        };
+        let mut batch: Vec<Value> = Vec::new();
+        for frame in taken {
+            match frame {
+                LiveFrame::Started { .. } => {
+                    // The words of an earlier response go out first.
+                    send_live(&runner, &session, std::mem::take(&mut batch)).await;
+                    host.before_response(&session).await;
+                }
+                LiveFrame::Delta {
+                    message,
+                    index,
+                    reasoning,
+                    text,
+                } => {
+                    shown.insert(message.clone());
+                    let kind = if reasoning {
+                        "reasoning_delta"
+                    } else {
+                        "text_delta"
+                    };
+                    let part = index.to_string();
+                    if let Some(last) = batch.last_mut().filter(|last| {
+                        last["event"]["type"] == kind
+                            && last["event"]["mid"] == message.as_str()
+                            && last["event"]["part"] == part.as_str()
+                    }) {
+                        let joined =
+                            format!("{}{text}", last["event"]["delta"].as_str().unwrap_or(""));
+                        last["event"]["delta"] = json!(joined);
+                    } else {
+                        batch.push(json!({"kind": "display", "event": {"type": kind,
+                            "mid": message, "part": part, "delta": text}}));
+                    }
+                }
+                LiveFrame::Ended { message, complete } => {
+                    if shown.remove(&message) && !complete {
+                        batch.push(json!({"kind": "display", "event": {"type": "display_reset"}}));
+                    }
+                }
+            }
+        }
+        send_live(&runner, &session, batch).await;
+    }
+}
+
+/// Hand `batch`, a session's live frames, to the runner. Live words are best-effort: a
+/// batch the runner can't take is dropped, and the stored answer still reaches readers.
+async fn send_live(runner: &Runner, session: &Session, batch: Vec<Value>) {
+    if batch.is_empty() {
+        return;
+    }
+    let batch = crate::bridge::shim_v4::EventBatch { batch, gap: false };
+    if let Err(error) = runner.ingest_events(&session.reference, batch).await {
+        tracing::debug!(target: "claude_code", session = %session.reference, error,
+            "a response's live words weren't taken");
     }
 }
 
@@ -1489,6 +1751,35 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 .entry(tool_use.to_owned())
                 .or_default()
                 .insert(message.to_owned());
+        }
+    }
+
+    /// Pass the frame on, in order, to the session's forwarder ([`forward_live`]),
+    /// starting it with the session's first frame.
+    fn live(&self, session_ref: &str, frame: super::gateway::LiveFrame) {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|session| session.reference == session_ref)
+            .cloned();
+        let Some(session) = session else {
+            return;
+        };
+        let mut live = session.live.lock().unwrap_or_else(|p| p.into_inner());
+        let forwarder = live.get_or_insert_with(|| {
+            let (frames, taken) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(forward_live(
+                self.me.clone(),
+                Arc::downgrade(&session),
+                taken,
+            ));
+            frames
+        });
+        if forwarder.send(frame).is_err() {
+            // The forwarder is gone: the next frame starts another.
+            *live = None;
         }
     }
 }
@@ -1647,11 +1938,13 @@ impl Host for ClaudeCodeHost {
         if known.is_empty() || known.iter().any(|prompt| prompt.ending.is_none()) {
             return None;
         }
-        known
+        let (turn, ending) = known
             .into_iter()
             .filter_map(|prompt| prompt.ending.as_ref())
-            .max_by_key(|(turn, _)| *turn)
-            .map(|(_, ending)| ending.clone())
+            .max_by_key(|(turn, _)| *turn)?;
+        // The run ends once the runner holds its rows: its end is published after its
+        // last messages, never ahead of them ([`State::stored`]).
+        (*turn <= state.stored_through).then(|| ending.clone())
     }
 
     /// A prompt whose turn ended with no model request carrying it: Claude Code reported
@@ -1747,6 +2040,7 @@ impl Host for ClaudeCodeHost {
             wake: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
             tool_uses: Mutex::default(),
+            live: Mutex::default(),
         });
         let replaced = self
             .sessions

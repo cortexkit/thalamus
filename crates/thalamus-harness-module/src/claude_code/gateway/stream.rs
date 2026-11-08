@@ -9,6 +9,10 @@
 //!
 //! A non-streamed response (Claude Code falls back to one when a stream fails) is held
 //! until it is complete, because its tool calls can only be renamed in the whole message.
+//!
+//! A streamed response's text and reasoning are also told as they pass ([`LiveFrame`]),
+//! under the provider message id the stored answer will carry, so readers can follow the
+//! answer while the model writes it.
 
 use super::{
     request::encoded,
@@ -95,6 +99,29 @@ pub(super) type Finish = Box<dyn FnOnce(ResponseOutcome) + Send + Sync>;
 /// tool call the response makes, before any byte of that call reaches Claude Code.
 pub(super) type Calls = Box<dyn Fn(&str, &str) + Send + Sync>;
 
+/// What a streamed response shows of itself while it passes, in the order it passes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveFrame {
+    /// The response began (`message_start`): `message` is its provider message id, the
+    /// id the answer is stored under once Claude Code writes it.
+    Started { message: String },
+    /// Text the model wrote into content block `index` of response `message`: an answer's
+    /// text (`text_delta`), or its reasoning (`thinking_delta`) when `reasoning`.
+    Delta {
+        message: String,
+        index: u64,
+        reasoning: bool,
+        text: String,
+    },
+    /// The response ended: `complete` when its whole stream reached Claude Code (through
+    /// `message_stop`). An incomplete one (cut, failed, or no longer read) is never stored
+    /// as it streamed, so what it showed is withdrawn.
+    Ended { message: String, complete: bool },
+}
+
+/// Called with each [`LiveFrame`] of a streamed response.
+pub(super) type Live = Box<dyn Fn(LiveFrame) + Send + Sync>;
+
 /// The response body Claude Code reads.
 pub(super) struct Tee<B> {
     inner: B,
@@ -104,6 +131,7 @@ pub(super) struct Tee<B> {
     finish: Option<Finish>,
     ended: bool,
     calls: Option<Calls>,
+    live: Option<Live>,
     /// The provider message id from the stream's `message_start`.
     message_id: Option<String>,
 }
@@ -139,7 +167,20 @@ impl<B> Tee<B> {
             finish: Some(finish),
             ended: false,
             calls: None,
+            live: None,
             message_id: None,
+        }
+    }
+
+    /// Tell `live` of what a streamed response shows as it passes ([`LiveFrame`]).
+    pub(super) fn with_live(mut self, live: Live) -> Self {
+        self.live = Some(live);
+        self
+    }
+
+    fn tell(&self, frame: LiveFrame) {
+        if let Some(live) = &self.live {
+            live(frame);
         }
     }
 
@@ -242,17 +283,22 @@ impl<B> Tee<B> {
 
     /// Read one event's data; the data renamed, when it names a plan tool.
     fn event(&mut self, data: &[u8]) -> Option<Vec<u8>> {
-        // Only the few event types read here are parsed; text and input deltas, the bulk
-        // of a stream, pass without it.
+        // Only the few event types read here are parsed; input deltas, and text deltas
+        // when nothing follows the response live, pass without it.
         let wanted = [
             &b"message_start"[..],
             b"message_delta",
             b"message_stop",
             b"content_block_start",
         ];
-        if !wanted
-            .iter()
-            .any(|kind| data.windows(kind.len()).any(|w| w == *kind))
+        let delta = self.live.is_some()
+            && data
+                .windows(b"content_block_delta".len())
+                .any(|w| w == b"content_block_delta");
+        if !delta
+            && !wanted
+                .iter()
+                .any(|kind| data.windows(kind.len()).any(|w| w == *kind))
         {
             return None;
         }
@@ -266,6 +312,32 @@ impl<B> Tee<B> {
                     .pointer("/message/id")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                if let Some(message) = self.message_id.clone() {
+                    self.tell(LiveFrame::Started { message });
+                }
+                None
+            }
+            "content_block_delta" => {
+                let (Some(message), Some(index)) = (
+                    self.message_id.clone(),
+                    value.get("index").and_then(Value::as_u64),
+                ) else {
+                    return None;
+                };
+                let delta = value.get("delta")?;
+                let (reasoning, text) = match delta.get("type").and_then(Value::as_str)? {
+                    "text_delta" => (false, delta.get("text")),
+                    "thinking_delta" => (true, delta.get("thinking")),
+                    _ => return None,
+                };
+                if let Some(text) = text.and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                    self.tell(LiveFrame::Delta {
+                        message,
+                        index,
+                        reasoning,
+                        text: text.to_owned(),
+                    });
+                }
                 None
             }
             "message_delta" => {
@@ -328,6 +400,12 @@ impl<B> Tee<B> {
 
     fn finish(&mut self) {
         if let Some(finish) = self.finish.take() {
+            if let Some(message) = self.message_id.clone() {
+                self.tell(LiveFrame::Ended {
+                    message,
+                    complete: self.outcome.complete,
+                });
+            }
             finish(std::mem::take(&mut self.outcome));
         }
     }
@@ -590,5 +668,90 @@ mod tests {
                 .collect();
             assert_eq!(told, calls);
         }
+    }
+
+    /// What a stream told live, frame by frame, with the bytes it passed on.
+    async fn live_through(body: &str, chunk: usize) -> (Vec<super::LiveFrame>, String) {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let tell = told.clone();
+        let frames: Vec<Result<_, std::convert::Infallible>> = body
+            .as_bytes()
+            .chunks(chunk)
+            .map(|chunk| Ok(hyper::body::Frame::data(Bytes::copy_from_slice(chunk))))
+            .collect();
+        let tee = Tee::new(
+            http_body_util::StreamBody::new(futures_util::stream::iter(frames)),
+            200,
+            "text/event-stream",
+            Arc::new(BTreeSet::from(["echo".to_owned()])),
+            Box::new(|_| {}),
+        )
+        .with_live(Box::new(move |frame| tell.lock().unwrap().push(frame)));
+        let out = tee.collect().await.unwrap().to_bytes().to_vec();
+        let told = told.lock().unwrap().clone();
+        (told, String::from_utf8(out).unwrap())
+    }
+
+    /// A streamed answer's reasoning and text are told as they pass, under the response's
+    /// message id and each block's index, between the response's start and its end, and
+    /// every byte still goes on as it came. Input deltas and empty deltas tell nothing.
+    #[tokio::test]
+    async fn a_streams_text_and_reasoning_are_told_under_its_message_id() {
+        use super::LiveFrame;
+        let stream = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_live\",\"content\":[],\"usage\":{\"input_tokens\":3}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Hmm\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\": \"content_block_delta\", \"index\": 1, \"delta\": {\"type\": \"text_delta\", \"text\": \", world\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let delta = |index: u64, reasoning: bool, text: &str| LiveFrame::Delta {
+            message: "msg_live".into(),
+            index,
+            reasoning,
+            text: text.into(),
+        };
+        for size in [1, 5, stream.len()] {
+            let (told, out) = live_through(stream, size).await;
+            assert_eq!(out, stream, "chunks of {size}");
+            assert_eq!(
+                told,
+                vec![
+                    LiveFrame::Started {
+                        message: "msg_live".into()
+                    },
+                    delta(0, true, "Hmm"),
+                    delta(1, false, "Hello"),
+                    delta(1, false, ", world"),
+                    LiveFrame::Ended {
+                        message: "msg_live".into(),
+                        complete: true
+                    },
+                ],
+                "chunks of {size}"
+            );
+        }
+        // A stream cut before its end is told so, and the words it showed with it.
+        let cut = stream.find("event: message_stop").unwrap();
+        let (told, _) = live_through(&stream[..cut], 7).await;
+        assert_eq!(
+            told.last(),
+            Some(&LiveFrame::Ended {
+                message: "msg_live".into(),
+                complete: false
+            })
+        );
+        assert_eq!(told.len(), 5, "{told:?}");
     }
 }

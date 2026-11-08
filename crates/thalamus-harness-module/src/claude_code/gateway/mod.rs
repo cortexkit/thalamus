@@ -28,7 +28,7 @@ pub(crate) mod tests;
 
 pub use credential::Vault;
 pub use forward::Upstream;
-pub use stream::{ResponseOutcome, Usage};
+pub use stream::{LiveFrame, ResponseOutcome, Usage};
 
 use crate::routing::{Admission, RateLimited};
 use async_trait::async_trait;
@@ -181,6 +181,11 @@ pub trait GatewaySessions: Send + Sync {
     /// Claude Code, so before Claude Code can run its tool: the call's key is
     /// `<message>/<tool_use>`.
     fn tool_use(&self, _session_ref: &str, _message: &str, _tool_use: &str) {}
+
+    /// What a main-thread response of the session shows while it streams, in order
+    /// ([`LiveFrame`]): its start, the text and reasoning the model writes, and its end.
+    /// Called as the bytes pass, so it must not wait.
+    fn live(&self, _session_ref: &str, _frame: LiveFrame) {}
 }
 
 /// What the gateway is started with.
@@ -421,6 +426,7 @@ async fn serve(
     let sessions = state.sessions.clone();
     let session_ref = hosted.session_ref.clone();
     let (calls_to, calls_of) = (state.sessions.clone(), hosted.session_ref.clone());
+    let (live_to, live_of) = (state.sessions.clone(), hosted.session_ref.clone());
     let tee = stream::Tee::new(
         response.into_body(),
         status.as_u16(),
@@ -430,7 +436,8 @@ async fn serve(
     )
     .with_calls(Box::new(move |message, tool_use| {
         calls_to.tool_use(&calls_of, message, tool_use)
-    }));
+    }))
+    .with_live(Box::new(move |frame| live_to.live(&live_of, frame)));
     let mut answer = Response::new(UnsyncBoxBody::new(tee));
     *answer.status_mut() = status;
     *answer.headers_mut() = headers;
