@@ -246,6 +246,56 @@ sending a new optional field only after consumers run a decoder that knows it. A
 new version with its own subjects ending in `.v2`, published alongside `.v1` while consumers
 move.
 
+## Step hints (`step.finished.v1`)
+
+Beside the four session events, the module publishes a content-free hint for each finished
+model step of an OpenCode 2 session or a Pi head, as llm-runner's `step_events` group defines
+it (llm-runner contract §14.3; the body is `cortexkit_role_llm_runner::step_events::StepFinished`).
+Both runners declare `step_events: {granularity: "per_completed_step", history_key: "harness"}`
+in `role.describe`. Claude Code sessions publish none yet and don't declare the group.
+
+```
+ck.{acct}.live.thalamus-harness.step.finished.v1
+```
+
+- The hint is a plain NATS message that no stream keeps. Unlike the session events it carries
+  its JSON body and no headers; `cortexkit_role_llm_runner::step_events::decode_step_finished`
+  decodes it. It is a hint for a live view, never billing or authority: durable reads
+  (`run.status` usage, `session.history`) stay the source of truth.
+- A step's hint is built in the store write that first records the step's finished message
+  under its run, and queued only after that write commits. Its body is stored before it is
+  queued, as a turn event's is, so a hint the bus couldn't take goes out once the bus is back
+  or after the next module start. A hint whose run ended in the same write goes out just
+  before that run's `turn_ended`.
+- Each step is announced once: the hint is staged the first time the runner counts the step
+  toward the session's usage, which happens once per message id. When the runner starts a
+  new history line for the session (after a compaction cut, say) and stores the messages it
+  keeps again there, those messages are not announced again. A hint older than one already
+  sent for the same history line is dropped.
+- A step the host recorded as failed or stopped is announced too, with `terminal_status`
+  `failed`, `cancelled` (a caller cancelled its run) or `interrupted`. A step the host never
+  finished, such as a turn that ended before the host wrote a finished reply, has no hint.
+
+| Member | Value |
+|---|---|
+| `runner` | `thalamus-harness` |
+| `session_ref`, `harness`, `session` | the session as the runner was bound to it: the llm-runner session reference over `thalamus-harness`, the harness (`opencode2` or `pi`) and the session id the caller named. This is the reference every llm-runner op uses, not the session events' `session_ref` above, which is over the host's native session id. |
+| `log_incarnation`, `seq` | the session's history line and the step's message's position in it |
+| `run_id` | the run the step belongs to |
+| `step_id`, `harness_step_ref` | the host's id for the step's message (OpenCode 2's `msg_…`, Pi's journal entry id) |
+| `attempt` | `1`: a retry the host made inside one step is not visible |
+| `provider`, `model` | as the host recorded them on the message |
+| `input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens`, `reasoning_tokens` | the counts the host stored for the step, which `run.status` usage sums: uncached input, cache reads, cache writes, output including reasoning, and reasoning. A zero is left out, because both hosts write zero for a count their provider didn't report. |
+| `reasoning_included_in_output` | `true` when `reasoning_tokens` is present |
+| `finish_reason` | the step's finish reason, normalized as `run.result`'s is |
+| `started_at_ms`, `finished_at_ms` | OpenCode 2: the message's `time.created` and `time.completed`. Pi: the reply's `timestamp`, stamped as its model call starts, and its journal entry's `timestamp`, written as the reply ends. |
+
+Every other member is left out: the runner doesn't know a provider request id, an attempt id,
+a work class, the cache-write split by lifetime, cache facts, request size, the context limit
+or content timings. `route_decision_id` is held back by llm-runner's readers-first rule until
+every reader of these hints decodes with llm-runner 0.8.7 or later (`SEND_ROUTE_DECISION_ID` in
+`runner/step_events.rs`).
+
 ## Module publication and retrieval
 
 The live publisher takes `cortexkit-bus-naming =0.2.0` and `cortexkit-bus-nats =0.3.0` from

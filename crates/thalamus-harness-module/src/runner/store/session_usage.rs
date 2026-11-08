@@ -11,6 +11,7 @@
 //! Its own namespace, so an older build that doesn't know these tables still opens the
 //! store.
 use super::*;
+use crate::runner::step_events::RecordedStep;
 use cortexkit_role_llm_runner::usage::SessionUsage;
 
 pub(crate) const NAMESPACE: &str = "runner_session_usage";
@@ -35,33 +36,45 @@ pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
 
 impl Tx<'_> {
     /// Count the step `raw` records, if it is one, under run `run_id`: once per message
-    /// id for the session's lifetime.
-    pub(crate) fn count_step(&self, mid: &str, run_id: &str, raw: &str) -> rusqlite::Result<()> {
+    /// id for the session's lifetime. The message is stored at `ordinal` of `lineage`.
+    pub(crate) fn count_step(
+        &self,
+        lineage: &str,
+        ordinal: u64,
+        mid: &str,
+        run_id: &str,
+        raw: &str,
+    ) -> rusqlite::Result<()> {
         let value: serde_json::Value = serde_json::from_str(raw)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         let facts = crate::runner::usage::facts(&value);
-        self.count_step_facts(mid, run_id, &facts)
+        self.count_step_facts(&RecordedStep {
+            lineage,
+            ordinal,
+            mid,
+            run_id,
+            row: &value,
+            facts: &facts,
+        })
     }
 
-    pub(super) fn count_step_facts(
-        &self,
-        mid: &str,
-        run_id: &str,
-        facts: &crate::runner::usage::EntryFacts,
-    ) -> rusqlite::Result<()> {
+    /// Count `step`, if it is a finished model step, the first time it is stored under a
+    /// run, and stage its live hint with this write.
+    pub(super) fn count_step_facts(&self, step: &RecordedStep<'_>) -> rusqlite::Result<()> {
+        let facts = step.facts;
         if !facts.step {
             return Ok(());
         }
         self.tx.execute(
             "INSERT OR IGNORE INTO harness_runner_usage_step(session_ref,mid) VALUES (?1,?2)",
-            params![self.session_ref, mid],
+            params![self.session_ref, step.mid],
         )?;
         if self.tx.changes() == 0 {
             return Ok(());
         }
         let mut usage = self
             .session_usage()?
-            .unwrap_or_else(|| SessionUsage::new(run_id));
+            .unwrap_or_else(|| SessionUsage::new(step.run_id));
         usage.record_step(
             &facts.provider,
             &facts.model,
@@ -73,7 +86,27 @@ impl Tx<'_> {
              ON CONFLICT(session_ref) DO UPDATE SET usage=excluded.usage",
             params![self.session_ref, super::encode(&usage)?],
         )?;
+        self.stage_step_hint(step);
         Ok(())
+    }
+
+    /// Stage `step`'s live hint (`step.finished.v1`) for the publisher to queue once this
+    /// write commits (`Store::transact`); a write with no publisher stages nothing. A
+    /// session or run record that can't be read costs the hint, never the step's record.
+    fn stage_step_hint(&self, step: &RecordedStep<'_>) {
+        let Some(hints) = &self.step_hints else {
+            return;
+        };
+        let Ok(Some(session)) = self.session::<crate::runner::SessionRecord>() else {
+            return;
+        };
+        let run = self
+            .run_state::<crate::runner::RunRecord>(step.run_id)
+            .ok()
+            .flatten();
+        if let Some(notice) = crate::runner::step_events::notice(&session, run.as_ref(), step) {
+            hints.borrow_mut().push(notice);
+        }
     }
 
     /// The index row of the newest user message the lineage holds (one row, never
