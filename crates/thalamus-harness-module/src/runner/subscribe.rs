@@ -1214,8 +1214,11 @@ fn record_canonical(
             // A call reported running has been handed to execution, so it has its key.
             // On Pi: the session, the assistant entry holding it and its call id
             // (`call_identity::CallKeys::pi`). On OpenCode 2: the message holding it and its
-            // call id (`call_identity::opencode2_key`). The schema pin and the carrier are
-            // added when the event is served.
+            // call id (`call_identity::opencode2_key`). Two more facts are added when the
+            // event is served, because they come from the call's dispatch record:
+            // `schema_pin`, the digest of the tool definition the call was dispatched
+            // against, and, only on a call a moved session imported, `call_carrier`, naming
+            // the runner whose key the call keeps.
             let opencode2 = harness == crate::opencode2::HARNESS;
             let call_key = if call.is_empty() {
                 None
