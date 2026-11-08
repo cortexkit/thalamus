@@ -3918,6 +3918,218 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
     }
 }
 
+/// Ask the runner for a notice of session `reference` until one that `mc`, the session's
+/// compaction provider, received passes `wanted`; answers its params. A notice the
+/// session's own writes started may be in flight meanwhile.
+async fn notice_where(
+    runner: &crate::runner::Runner,
+    mc: &crate::runner::test_providers::Mc,
+    reference: &str,
+    wanted: &dyn Fn(&Value) -> bool,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        runner.compaction_notify(reference).await.unwrap();
+        if let Some(notice) = mc
+            .calls_to("compaction.notice")
+            .into_iter()
+            .rev()
+            .map(|call| call["params"].clone())
+            .find(|params| wanted(params))
+        {
+            return notice;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no such notice: {:?}",
+            mc.calls_to("compaction.notice")
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Real Pi under a compaction provider: the prompt-size reading a notice carries names the
+/// view its model request was rendered with, 0 for a request rendered with none, else the
+/// view applied at it. A newer view, applied at a request the stand-in model holds in
+/// flight, doesn't change that: a notice built meanwhile still reports the previous
+/// reply's reading and names the older view it was measured under, so the provider doesn't
+/// take it as measured under the newer one and build another view for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_a_reading_names_the_view_its_request_rendered_with() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let mut pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let reference = core.session_ref().unwrap();
+    let runner = f.endpoint.runner.clone();
+    let call = |binding: crate::runner::Binding, method: &'static str, params: Value| {
+        let runner = runner.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            let reply = runner
+                .dispatch(&binding, &body)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+            serde_json::from_str::<Value>(&reply).unwrap()
+        }
+    };
+    let plan = head_plan(true, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call(
+        core.clone(),
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await;
+    // The provider's own route, which reads the session and hands views over.
+    let mut provider = core.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    // A view that only puts a summary first, so it cuts nothing and asks for no marker.
+    let hand_over = |version: u64| {
+        let view = View::seal(
+            version,
+            vec![Edit::new(
+                version,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec![format!("SUMMARY_{version} of what came before.")],
+                    ),
+                },
+            )],
+        );
+        let accepted = call(
+            provider.clone(),
+            "session.apply_view",
+            json!({"view": view}),
+        );
+        async move {
+            let accepted = accepted.await;
+            assert_eq!(accepted["answer"], "accepted", "{accepted}");
+        }
+    };
+    // The session's newest entry as the provider reads it.
+    let newest_entry = || {
+        let page = call(
+            provider.clone(),
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        );
+        async move {
+            let page = page.await;
+            page["entries"]
+                .as_array()
+                .and_then(|entries| entries.last())
+                .cloned()
+                .unwrap_or_else(|| panic!("{page}"))
+        }
+    };
+
+    // A request rendered with no view applied.
+    core_turn(&runner, &core, &mut pi, "first", "FIRST_TURN").await;
+    let first = newest_entry().await;
+    assert_eq!(first["role"], "assistant", "{first}");
+    let notice = notice_where(&runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == first["ordinal"]
+    })
+    .await;
+    assert!(
+        notice["conditions"]["last_prompt_tokens"].as_u64() > Some(0),
+        "{notice}"
+    );
+    assert_eq!(notice["conditions"]["last_prompt_view"], 0, "{notice}");
+
+    // A request rendered with view 1.
+    hand_over(1).await;
+    core_turn(&runner, &core, &mut pi, "second", "SECOND_TURN").await;
+    let second = newest_entry().await;
+    assert_eq!(second["role"], "assistant", "{second}");
+    let measured = notice_where(&runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == second["ordinal"]
+    })
+    .await;
+    assert_eq!(measured["applied_view"]["version"], 1, "{measured}");
+    assert_eq!(measured["conditions"]["last_prompt_view"], 1, "{measured}");
+
+    // View 2 applies at the next request, whose reply the stand-in model holds until it
+    // is released: that reply isn't in while the notice below is built.
+    hand_over(2).await;
+    let mark = pi.events.len();
+    call(
+        core.clone(),
+        "session.send",
+        json!({"send_id": "third", "prompt": "THIRD_TURN HOLD_TURN"}),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !captures(port)
+        .iter()
+        .any(|request| request["body"].to_string().contains("HOLD_TURN"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the third request never reached the model"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let applied = call(provider.clone(), "session.applied_view", json!({})).await;
+    assert_eq!(applied["view"]["version"], 2, "{applied}");
+    let stale = notice_where(&runner, &mc, &reference, &|params| {
+        params["applied_view"]["version"] == 2
+    })
+    .await;
+    let prompt = newest_entry().await;
+    assert_eq!(
+        (prompt["role"].as_str(), &stale["newest"]["ordinal"]),
+        (Some("user"), &prompt["ordinal"]),
+        "the held request's reply is in: {prompt} {stale}"
+    );
+    assert_eq!(
+        stale["conditions"]["last_prompt_tokens"], measured["conditions"]["last_prompt_tokens"],
+        "{stale}"
+    );
+    assert_eq!(
+        stale["conditions"]["last_prompt_view"], 1,
+        "the reading was taken on the request rendered with view 1: {stale}"
+    );
+
+    // Once the held reply is in, its reading names view 2.
+    release_held_reply(port);
+    {
+        let RealPi { rx, events, .. } = &mut pi;
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "THIRD_TURN",
+            mark,
+        );
+    }
+    let third = newest_entry().await;
+    assert_eq!(third["role"], "assistant", "{third}");
+    let current = notice_where(&runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == third["ordinal"]
+    })
+    .await;
+    assert_eq!(current["conditions"]["last_prompt_view"], 2, "{current}");
+}
+
 /// Real Pi under a compaction provider: a step that thinks before it answers, its
 /// thinking billed only inside its output tokens as Anthropic reports it
 /// (`THINK_USAGE`), so Pi stores no reasoning count. The provider's page carries the

@@ -74,6 +74,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_deferred_plan_change_when_the_model_changes",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_renders_its_compaction_view_and_writes_a_marker",
+    # The same Pi: the prompt-size reading a notice carries names the view its request was
+    # rendered with, and still names the older view while a request rendered under a
+    # newer one is held in flight (`Conditions.last_prompt_view`).
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_a_reading_names_the_view_its_request_rendered_with",
     # The same Pi: a head adopted without a compaction provider gains one by a plan
     # change; the next run's first request asks the module again, Setup reaches the new
     # provider for the history already there, and the provider's view renders after.
@@ -153,6 +157,10 @@ LOCAL_HOST_BINARY = {
     # the module with no permission prompt and its result reaching the model.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
+    # The prompt-size reading a notice carries names the view its request was rendered
+    # with, and still names the older view while a request rendered under a newer one is
+    # in flight (`Conditions.last_prompt_view`).
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_reading_names_the_view_its_request_rendered_with",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_every_row_kind_reads_a_part_digest_per_part_and_old_records_are_replaced",
     # A step whose thinking is billed only inside its output tokens (OpenCode 2 stores
     # `reasoning: 0`) reads on the provider's page with a reasoning estimate, the output
