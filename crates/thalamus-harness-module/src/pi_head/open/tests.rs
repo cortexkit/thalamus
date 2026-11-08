@@ -4427,8 +4427,9 @@ async fn core_turn(
 
 /// Real Pi 1.5.0: a turn of two model steps (a `bash` call, then the answer) publishes
 /// one step hint per step (`step.finished.v1`, `runner::step_events`), each a body a
-/// reader decodes from the live subject, naming the step's journal entry and the
-/// nonzero token counts Pi stored for it, all ahead of the turn's end.
+/// reader decodes from the live subject, naming the step's journal entry, keyed as the
+/// usage feed records it (`pi_step_ref`), and the nonzero token counts Pi stored for it,
+/// all ahead of the turn's end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
@@ -4513,6 +4514,11 @@ async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
             .unwrap()
         })
         .collect();
+    let journal: Vec<Value> = std::fs::read_to_string(session_file(pi.root.path()))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     for hint in &hints {
         assert_eq!(hint.run_id, sent["run_id"].as_str().unwrap(), "{hint:?}");
         assert_eq!(hint.session_ref, core.session_ref().unwrap(), "{hint:?}");
@@ -4521,11 +4527,34 @@ async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
             ("pi", session.as_str())
         );
         assert_eq!(hint.terminal_status, "completed", "{hint:?}");
-        assert_eq!(
-            hint.harness_step_ref.as_ref(),
-            Some(&hint.step_id),
-            "{hint:?}"
+        // The hint names its step by the key the usage feed records the step under, the
+        // shared derivation over the journal entry Pi wrote, never the bare entry id,
+        // which is unique only within one session file.
+        let entry = journal
+            .iter()
+            .find(|entry| entry["id"] == hint.step_id.as_str())
+            .unwrap_or_else(|| panic!("no journal entry {}: {journal:?}", hint.step_id));
+        let message = &entry["message"];
+        let usage = &message["usage"];
+        let mut recorded =
+            cortexkit_usage_steps::PiEntry::new(message["provider"].as_str().unwrap());
+        recorded.id = entry["id"].as_str();
+        recorded.timestamp = entry["timestamp"].as_str();
+        recorded.is_assistant_message = true;
+        recorded.response_id = message["responseId"].as_str();
+        recorded.model = message["model"].as_str();
+        recorded.input = usage["input"].as_u64();
+        recorded.output = usage["output"].as_u64();
+        recorded.cache_read = usage["cacheRead"].as_u64();
+        recorded.cache_write = usage["cacheWrite"].as_u64();
+        recorded.reasoning = usage["reasoning"].as_u64();
+        let key = cortexkit_usage_steps::pi_step_ref(&recorded);
+        assert!(
+            key.as_ref().is_some_and(|key| key.starts_with("pi:")),
+            "{entry}"
         );
+        assert_eq!(hint.harness_step_ref, key, "{hint:?}");
+        assert_ne!(hint.harness_step_ref.as_ref(), Some(&hint.step_id));
         assert_eq!(
             (hint.provider.as_str(), hint.model.as_str()),
             ("probe", "probe")
