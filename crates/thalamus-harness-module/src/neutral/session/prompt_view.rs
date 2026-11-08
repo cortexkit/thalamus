@@ -42,7 +42,7 @@ impl RenderedSteps {
     /// `after`, rendering under the applied view `view` (`None` when none was applied).
     /// A step answered again with nothing new stored replaces the one before it: only
     /// the later answer's request goes out, as when a run's first request is planned
-    /// again on a changed surface.
+    /// again because a pending plan change replaced its system text and tools.
     pub fn record(&self, session_ref: &str, after: u64, view: Option<u64>) {
         let step = RenderedStep {
             after,
