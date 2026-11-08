@@ -764,12 +764,13 @@ async fn real_claude_code_head_starts_idle_and_takes_its_first_message_from_a_pl
         .await;
     assert!(entries(&read).is_empty(), "{read}");
 
-    // The sender sees its grant, then sends the head's first message.
+    // The sender sees its grant (every delivery mode the runner takes, since the plan
+    // names it with `idle_start`), then sends the head's first message.
     let phone = as_module(&binding, "occipital");
     let grant = rig.call(&phone, "session.head", json!({})).await;
     assert_eq!(
         grant["sender"],
-        json!({"modes": ["steer", "idle_start"], "interrupt": false}),
+        json!({"modes": ["tool_result", "turn_system", "steer", "idle_start"], "interrupt": false}),
         "{grant}"
     );
     let send = json!({"prompt": "[[script:plain]] first words from the phone",
