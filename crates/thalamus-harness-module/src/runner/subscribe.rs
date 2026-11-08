@@ -42,12 +42,13 @@ fn just_before(cursor: &Cursor) -> Cursor {
 /// `(wal_seq, sub_index)`: the first control of the reply being written now. `None`
 /// between steps, and while the step has sent no control yet.
 ///
-/// A reply is in flight once its start went out (a start held back for its stored row
-/// hasn't), and until it is stored with every call it started finished. On OpenCode 2 a
-/// reply reaches the store only once finished, so it is in flight while unstored; Pi
-/// stores a reply before running its calls, so a stored one is in flight while any of
-/// them still runs. A reply whose calls belong to a run no longer active is left from
-/// an earlier run, not a step of this one.
+/// A reply is in flight from its first control until it is stored with every call it
+/// started finished. On OpenCode 2 a reply reaches the store only once finished, so an
+/// announced reply is in flight while unstored. Pi runs a reply's calls before the
+/// runner stores the reply, and holds the reply's start back until then, so a Pi reply
+/// is in flight while any of its calls runs, and its first control may be a call's
+/// start. A reply whose calls belong to a run no longer active is left from an earlier
+/// run, not a step of this one.
 fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
     let active: Vec<String> = tx
         .live_runs::<RunRecord>()?
@@ -64,9 +65,11 @@ fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
     };
     let mut newest = None;
     for (mid, recorded) in controls {
-        if recorded["started"] != true || recorded["held"].is_object() {
+        if recorded["started"] != true {
             continue;
         }
+        // A start held back for the message's stored row hasn't gone out yet.
+        let announced = !recorded["held"].is_object();
         let started: Vec<(&String, &Value)> = recorded["tools"]
             .as_object()
             .into_iter()
@@ -81,12 +84,13 @@ fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
             continue;
         }
         let running = started.iter().any(|(_, tool)| tool["finished"] != true);
-        if !running && tx.message_assignment(mid)?.is_some() {
+        let writing = announced && tx.message_assignment(mid)?.is_none();
+        if !running && !writing {
             continue;
         }
         let calls: Vec<String> = started.iter().map(|(call, _)| (*call).clone()).collect();
         // Of two replies in flight, the newer one's start is where this step began.
-        newest = newest.max(tx.controls_start(mid, &calls)?);
+        newest = newest.max(tx.controls_start(mid, announced, &calls)?);
     }
     Ok(newest)
 }

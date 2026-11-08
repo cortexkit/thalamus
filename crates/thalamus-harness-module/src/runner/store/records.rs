@@ -400,17 +400,19 @@ impl Tx<'_> {
     }
 
     /// Where the controls of message `mid` begin in the session's event log, as
-    /// `(wal_seq, sub_index)`: the earliest of its newest `message_started` and the
-    /// newest `tool_started` of each call in `calls`. A call's start is looked for too
-    /// because a host can report a call running before the runner has stored, and so
-    /// announced, the message holding it, which puts the call's start first.
+    /// `(wal_seq, sub_index)`: the earliest of its newest `message_started`, when
+    /// `announced` (its start went out), and the newest `tool_started` of each call in
+    /// `calls`. A call's start is looked for too because a host can report a call running
+    /// before the runner has stored, and so announced, the message holding it: Pi runs a
+    /// reply's calls before the runner takes the reply in, so their starts come first.
     ///
-    /// `None` when no `message_started` for `mid` is among the session's newest
-    /// [`STEP_START_SCAN`] events: a reader is then never handed a call whose message it
-    /// was never told about.
+    /// `None` when the controls looked for aren't among the session's newest
+    /// [`STEP_START_SCAN`] events: an announced message's start, or for a message not
+    /// announced yet, any call's.
     pub(crate) fn controls_start(
         &self,
         mid: &str,
+        announced: bool,
         calls: &[String],
     ) -> rusqlite::Result<Option<(u64, u64)>> {
         let mut query = self.tx.prepare(
@@ -423,7 +425,8 @@ impl Tx<'_> {
         )?;
         let mut rows = query.query(params![self.session_ref, mid, STEP_START_SCAN])?;
         let mut wanted: Vec<&String> = calls.iter().collect();
-        let mut message = false;
+        // A message not announced has no start to look for.
+        let mut message = !announced;
         let mut start = None;
         // Newest first, so every control taken is older than the one before it.
         while let Some(row) = rows.next()? {

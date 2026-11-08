@@ -4382,13 +4382,14 @@ async fn real_pi_head_serves_call_keys_times_and_ride_notices() {
 }
 
 /// Real Pi: a reader that opens a session while one of its calls runs attaches `"live"`,
-/// as an app does, and first gets the running step's controls: the reply's start and
-/// the call's start, with the call's name, arguments and key, under the cursors they
-/// were stored with, then the display snapshot. Without them the reader would show
-/// nothing running until the call returned. Pi stores a reply before it runs the
-/// reply's calls, so the step is in flight for as long as a call runs. The call's finish
-/// follows live, nothing starts twice, and with the run over a live attach replays
-/// nothing. Set `PI_BIN` to the `pi` binary (Pi 1.5.0).
+/// as an app does, and first gets the running step's controls, under the cursors they
+/// were stored with, then the display snapshot: the call's start, with its name,
+/// arguments and key, and the reply's start if it went out. Without them the reader
+/// would show nothing running until the call returned. Pi runs a reply's calls before
+/// the runner stores the reply, and the reply's start waits for that, so the step's
+/// first control is the call's start. The call's finish and the reply's start follow
+/// live, nothing starts twice, and with the run over a live attach replays nothing. Set
+/// `PI_BIN` to the `pi` binary (Pi 1.5.0).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
@@ -4445,7 +4446,7 @@ async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // The session's history so far, once it holds the reply's start and the call's.
+    // The session's history so far, once it holds the running call's start.
     let mut from_start = runner
         .subscribe(&core, &json!({"from": "start"}))
         .await
@@ -4454,16 +4455,10 @@ async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let (holder, call) = loop {
         history.extend(runner.poll(&mut from_start).unwrap());
-        let controls = control_frames(&history);
-        let started = controls
-            .iter()
-            .map(|(_, event)| event)
-            .find(|event| event["type"] == "tool_started");
-        if let Some(started) = started.filter(|started| {
-            controls.iter().any(|(_, event)| {
-                event["type"] == "message_started" && event["mid"] == started["mid"]
-            })
-        }) {
+        if let Some((_, started)) = control_frames(&history)
+            .into_iter()
+            .find(|(_, event)| event["type"] == "tool_started")
+        {
             break (
                 started["mid"].as_str().unwrap().to_owned(),
                 started["tool_call_id"].as_str().unwrap().to_owned(),
@@ -4471,7 +4466,7 @@ async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
         }
         assert!(
             Instant::now() < deadline,
-            "the reply and its running call never started: {history:?}"
+            "the running call never started: {history:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
@@ -4519,12 +4514,6 @@ async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
     );
     assert!(
         control_frames(&attached[snapshot..]).is_empty(),
-        "{attached:?}"
-    );
-    assert!(
-        replayed
-            .iter()
-            .any(|(_, event)| event["type"] == "message_started" && event["mid"] == holder.as_str()),
         "{attached:?}"
     );
     let replayed_start = replayed
