@@ -112,9 +112,10 @@ fn notice(send_id: &str, text: &str, delivered_as: &str) -> Value {
         "text": text, "delivered_as": delivered_as})
 }
 
-/// Kit cases `notices_display_fact`, `notices_live_event`, `notices_no_transcript_entry`,
-/// `notices_stored_output_unchanged` and `notices_tool_result_only_never_system`, with the
-/// carrying call named by the host from the request.
+/// The llm-runner conformance kit's `notices` cases `notices_display_fact`,
+/// `notices_live_event`, `notices_no_transcript_entry`, `notices_stored_output_unchanged`
+/// and `notices_tool_result_only_never_system`, repeated here with the carrying call
+/// named by the host from the request.
 ///
 /// The request that first sends a call's result carries the sends waiting for it: a
 /// `tool_result` send and, on a model that takes system messages after a result, a

@@ -897,9 +897,10 @@ mod tests {
     }
 
     /// A `tool_result` send's text reaches the model as the llm-runner contract's shared
-    /// `rides` helper appends it, so with the bytes OpenCode 2 and Pi send: on the
-    /// helper's own vectors, for a result given as a string and as a content list, the
-    /// request carries exactly the expected result, and every other byte as it came.
+    /// `rides` helper appends it, so with the bytes OpenCode 2 and Pi send (the conformance
+    /// kit's `notices_append_bytes` case): on the helper's own vectors, for a result given
+    /// as a string and as a content list, the request carries exactly the expected result,
+    /// and every other byte as it came.
     #[test]
     fn a_ride_is_appended_to_its_result_as_the_shared_helper_appends_it() {
         let vectors: Value =
