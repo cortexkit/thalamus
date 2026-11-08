@@ -46,10 +46,13 @@ fn unversioned(text: &str) -> String {
 }
 
 /// Moving `extensions` and `step_hooks` into the contract's typed description changes
-/// no byte any host's `role.describe` serves, with turn notes named either way.
+/// no byte any host's `role.describe` serves, with turn notes named either way. The
+/// dispatched recording was made with the note switch off, so the runner serving it here
+/// has the switch off; the switch-on bytes are the `-cleared` recordings.
 #[tokio::test]
 async fn every_role_describe_serves_the_bytes_it_served_before_its_extensions_were_typed() {
     let f = fixture();
+    f.runner.set_turn_system_cleared(false);
     let served = f
         .runner
         .dispatch(&owner(), br#"{"method":"role.describe","params":{}}"#)
