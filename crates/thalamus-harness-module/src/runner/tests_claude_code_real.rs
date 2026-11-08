@@ -628,19 +628,20 @@ async fn real_claude_code_resume_waits_for_the_earlier_process_and_launches_once
     crate::claude_code::process::record_launch(folder, &paused_identity).unwrap();
     let requests_before = rig.requests().len();
 
-    let run = rig
-        .start_run(
-            &binding,
-            json!({"prompt": "[[script:plain]] held turn", "send_id": "cc-b2", "model": model()}),
-        )
-        .await;
+    // Sent once: while the launch is held the send stays pending, and the runner offers its
+    // delivery again on every pass by itself.
+    let send =
+        json!({"prompt": "[[script:plain]] held turn", "send_id": "cc-b2", "model": model()});
+    rig.call(&binding, "session.send", send.clone()).await;
     let waiting = format!("earlier process {}", paused_identity.pid);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     while !format!("{:?}", health.report()).contains(&waiting) {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "health never named the held launch: {:?}",
-            health.report()
+            "health never named the held launch: {:?}; model requests {} (before {requests_before}); launch record {:?}",
+            health.report(),
+            rig.requests().len(),
+            crate::claude_code::process::earlier_launch(folder),
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
@@ -658,6 +659,7 @@ async fn real_claude_code_resume_waits_for_the_earlier_process_and_launches_once
 
     paused.kill().unwrap();
     paused.wait().unwrap();
+    let run = rig.start_run(&binding, send).await;
     let ended = settle(&rig.runner, &binding, &run, 120).await;
     assert_eq!(ended["state"], "completed", "{ended}");
     let launched = crate::claude_code::process::earlier_launch(folder)
