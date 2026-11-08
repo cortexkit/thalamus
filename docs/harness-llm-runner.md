@@ -120,7 +120,8 @@ provider is refused on its route as `compaction_not_permitted` with reason
 `params`, or no item) is refused `invalid_params {field: "plan.compaction_item"}`. A
 change to whether the session is interactive is refused on its own, as
 `invalid_params {field: "plan", problem: "fixed_member_changed"}`. On Claude Code, whose
-host renders no view, an added item is refused as admission refuses one.
+host renders no view, a plan naming a compaction provider is refused
+`invalid_params {field: "plan.compaction_item"}`, at admission and in a change alike.
 
 On OpenCode 2 the owner may also choose `notes_until_rebuild` (`plan_notes`), with a
 short `system_note` when the system text changes. The change waits for the reconcile
@@ -313,10 +314,11 @@ ends `error` with `compaction_unavailable` before any model call.
 A session that gains a provider by a plan change sends it Setup at its first model
 request after the change applies, naming the history already there. On OpenCode 2 that
 is the run's first request, which renders under the change it is offered; the provider
-is set up again at the next request, since its calls were refused until the install was
-confirmed. Once Setup answers `ready`, requests render the existing history unreduced
-until the provider applies its first view, and a request that wouldn't fit asks the
-provider for a view first (an `over_limit` ride). The flow is described in the
+is set up again at the next request, since its calls were refused until the plugin
+confirmed it had installed the change's tools and system text for that request. Once
+Setup answers `ready`, requests render the existing history unreduced until the
+provider applies its first view, and a request that wouldn't fit asks the provider for a
+view first (an `over_limit` ride). The flow is described in the
 [architecture](../ARCHITECTURE.md#compaction).
 
 ## Retention
