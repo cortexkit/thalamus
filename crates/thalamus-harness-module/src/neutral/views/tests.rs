@@ -748,7 +748,7 @@ fn a_moved_window_keeps_the_whole_transcripts_numbers_and_marker_checkpoint() {
 
 /// Rule MV7: a session moved here from another host takes only views that cut through
 /// its move's own cut or a later entry. A view with no cut, or with a cut before the
-/// move's, is refused as `CUT_BEFORE_MOVE_REFUSAL` builds it, whether handed over or
+/// move's, is refused as `cut_before_move`, whether handed over or
 /// checked at the step boundary, and the view in force stays applied. Over a window after
 /// the move's cut, an earlier cut is checked over the whole transcript. A session that
 /// didn't move takes a view with no cut.
@@ -779,25 +779,21 @@ fn a_moved_session_refuses_a_view_that_cuts_before_its_move_and_keeps_its_own() 
 
     let no_cut = View::seal(2, vec![drop(2, "u2", "text")]);
     let earlier = View::seal(2, vec![cut(2, "u1")]);
+    let refusal = ViewRefusal::CutBeforeMove {
+        moved_through: "a1".into(),
+    };
+    assert_eq!(super::CUT_BEFORE_MOVE_REFUSAL(&moved), refusal);
     for view in [&no_cut, &earlier] {
         assert_eq!(
             views.accept(view.clone(), &entries, None, &rules),
-            Err(Fit::Refused(super::CUT_BEFORE_MOVE_REFUSAL(view, &moved))),
+            Err(Fit::Refused(refusal.clone())),
             "{view:?}"
         );
         assert_eq!(views, in_force, "a refused view changed the views");
     }
     assert_eq!(
-        super::CUT_BEFORE_MOVE_REFUSAL(&no_cut, &moved),
-        ViewRefusal::UnsupportedEdit { index: 1 }
-    );
-    assert_eq!(
-        super::CUT_BEFORE_MOVE_REFUSAL(&earlier, &moved),
-        ViewRefusal::UnsupportedEdit { index: 0 }
-    );
-    assert_eq!(
         views.accept_unchecked_from(Some("magic-context"), no_cut.clone()),
-        Err(super::CUT_BEFORE_MOVE_REFUSAL(&no_cut, &moved))
+        Err(refusal.clone())
     );
 
     // A view whose cut couldn't be placed when it arrived is refused at the boundary.
@@ -806,7 +802,7 @@ fn a_moved_session_refuses_a_view_that_cuts_before_its_move_and_keeps_its_own() 
         .unwrap();
     assert_eq!(
         views.at_step_boundary(&entries, None, &rules),
-        Some((2, super::CUT_BEFORE_MOVE_REFUSAL(&earlier, &moved)))
+        Some((2, refusal))
     );
     assert_eq!(views.applied, in_force.applied, "the view in force stays");
     assert_eq!(views.pending, None);

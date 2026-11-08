@@ -352,7 +352,7 @@ impl Views {
         // A moved session's view always cuts (MV7); where its cut lies needs the
         // transcript ([`Self::reaches_the_move`]).
         if let Some(moved) = self.moved.as_ref().filter(|_| cut_through(view).is_none()) {
-            return Err(CUT_BEFORE_MOVE_REFUSAL(view, moved));
+            return Err(CUT_BEFORE_MOVE_REFUSAL(moved));
         }
         check_carried(self.applied.as_ref(), view)
     }
@@ -374,7 +374,7 @@ impl Views {
         let Some(moved) = &self.moved else {
             return Ok(());
         };
-        let refused = || Fit::Refused(CUT_BEFORE_MOVE_REFUSAL(view, moved));
+        let refused = || Fit::Refused(CUT_BEFORE_MOVE_REFUSAL(moved));
         let Some(through) = cut_through(view) else {
             return Err(refused());
         };
@@ -598,22 +598,10 @@ pub fn cut_through(view: &View) -> Option<&String> {
 
 /// The refusal of a view that breaks rule MV7 on a session moved here ([`Moved`]): it has
 /// no cut, or its cut lies before the move's own ([`Views::reaches_the_move`]). This is the
-/// one place it is built.
-///
-/// The compaction contract names it `cut_before_move` (W6.5), with one field,
-/// `moved_through`: the message the move's cut goes through, `moved.through`. That code
-/// comes with cortexkit-role-compaction 0.3.2; until this build takes that version, the
-/// refusal is the nearest code it has, `unsupported_edit`, naming the cut's edit, or one
-/// past the last edit when the view has no cut.
-pub const CUT_BEFORE_MOVE_REFUSAL: fn(&View, &Moved) -> ViewRefusal = |view, _moved| {
-    let index = view
-        .edits
-        .iter()
-        .position(|edit| matches!(edit.op, EditOp::Cut { .. }))
-        .unwrap_or(view.edits.len());
-    ViewRefusal::UnsupportedEdit {
-        index: index as u64,
-    }
+/// one place it is built: `cut_before_move` (compaction contract W6.5), naming the message
+/// the move's cut goes through.
+pub const CUT_BEFORE_MOVE_REFUSAL: fn(&Moved) -> ViewRefusal = |moved| ViewRefusal::CutBeforeMove {
+    moved_through: moved.through.clone(),
 };
 
 /// The ordinal of message `mid` in `entries`, read as `window` says: the window's own

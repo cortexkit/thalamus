@@ -1454,16 +1454,13 @@ fn moved_through_a1(compaction: &Compaction) {
 /// Rule MV7 through the session: on a moved session a ride's view with no cut, or with a
 /// cut before the move's, is refused, the step renders with the view in force, and the
 /// next notice tells the provider why; `session.apply_view` answers the refusal itself.
-/// The refusal is the one `CUT_BEFORE_MOVE_REFUSAL` builds.
+/// The refusal is `cut_before_move`, naming the move's cut.
 #[tokio::test]
 async fn a_moved_session_refuses_a_ride_view_or_a_handed_view_that_cuts_before_its_move() {
     let model = opus();
     let mut riding = warm(&model);
     riding.previous_surface = Some("older");
-    let moved = crate::neutral::views::Moved {
-        through: "a1".into(),
-        checkpoint: 100,
-    };
+    let refusal = json!({"code": "cut_before_move", "moved_through": "a1"});
     for build in [dropping as fn(u64, &str) -> View, cutting] {
         let view = build(2, "u1");
         let (_dir, compaction) = compaction();
@@ -1475,10 +1472,6 @@ async fn a_moved_session_refuses_a_ride_view_or_a_handed_view_that_cuts_before_i
                 "compaction.ride",
                 vec![json!({"answer": "view", "view": view.clone()})],
             );
-        let refusal = serde_json::to_value(crate::neutral::views::CUT_BEFORE_MOVE_REFUSAL(
-            &view, &moved,
-        ))
-        .unwrap();
         assert_eq!(
             step_over(&compaction, &provider, &riding, &entries()).await,
             Some(1),
@@ -1507,10 +1500,6 @@ async fn a_moved_session_refuses_a_ride_view_or_a_handed_view_that_cuts_before_i
             .await
             .unwrap()
             .unwrap();
-        let refusal = serde_json::to_value(crate::neutral::views::CUT_BEFORE_MOVE_REFUSAL(
-            &next, &moved,
-        ))
-        .unwrap();
         assert_eq!(
             answer,
             json!({"answer": "refused", "refusal": refusal}),

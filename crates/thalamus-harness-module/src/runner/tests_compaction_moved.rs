@@ -354,7 +354,7 @@ async fn real_opencode2_a_request_over_the_window_a_ride_brought_no_view_for_sen
 
 /// Rule MV7 on a real head moved in from another host: its provider hands over a view
 /// with no cut, then one cutting through a reply before the move's cut. Both are refused,
-/// with the refusal `CUT_BEFORE_MOVE_REFUSAL` builds, and the move's own view stays in
+/// as `cut_before_move` naming the move's cut, and the move's own view stays in
 /// force: the next turn renders from it, and no moved message before its cut reaches the
 /// model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -394,13 +394,10 @@ async fn real_opencode2_a_moved_head_refuses_views_that_cut_before_its_move() {
         let answer = rig
             .call(&provider, "session.apply_view", json!({"view": view}))
             .await;
-        let refusal = serde_json::to_value(crate::neutral::views::CUT_BEFORE_MOVE_REFUSAL(
-            &view, &moved,
-        ))
-        .unwrap();
         assert_eq!(
             answer,
-            json!({"answer": "refused", "refusal": refusal}),
+            json!({"answer": "refused", "refusal":
+                {"code": "cut_before_move", "moved_through": moved.through}}),
             "{view:?}"
         );
     }
