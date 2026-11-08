@@ -14,11 +14,13 @@ fn error(e: impl std::fmt::Display) -> HarnessError {
     HarnessError::new(e.to_string())
 }
 /// The session a kit session's route is bound to. The adopt cases start their sessions
-/// the way a person's own OpenCode does, and a head's route is bound to a native-style
-/// session id, which OpenCode requires to start with `ses`. Those sessions are bound as
-/// `ses_<kit name>`; every other session keeps the kit's name.
+/// the way a person's own OpenCode does, and the host-start cases start theirs with
+/// `harness.host_start`: either way the route is bound to a head's native-style session
+/// id, the id OpenCode creates the session under, which OpenCode requires to start with
+/// `ses`. Those sessions are bound as `ses_<kit name>`; every other session keeps the
+/// kit's name.
 pub fn bound_name(session: &str) -> String {
-    if session.starts_with("cf-adopt-") {
+    if session.starts_with("cf-adopt-") || session.starts_with("cf-host-start-") {
         format!("ses_{session}")
     } else {
         session.to_owned()

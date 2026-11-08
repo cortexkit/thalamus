@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.8.30` in `Cargo.toml`), for OpenCode 2
+`cortexkit-role-llm-runner` (pinned at `=0.8.31` in `Cargo.toml`), for OpenCode 2
 sessions and Pi heads alike. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
@@ -56,10 +56,19 @@ auth plugin reads the policy, which none does by default (see
 - **OpenCode 2 workers.** The first `session.send` admits the session: the runner checks
   and fetches the plan (below), creates the native session on the shared server and
   freezes the plan in the session record.
-- **OpenCode 2 heads.** `harness.host_start {send_id, plan, model}`, an extension outside
-  the role, starts the head for the native session the route is bound to and applies
-  its plan. It records the caller as owner, writes no message and starts no run;
-  `session.adopt` then confirms the same plan. An exact repeat replays the first reply.
+- **OpenCode 2 heads.** `harness.host_start {send_id, plan, model}` (llm-runner §9.5.1),
+  a harness operation outside the role's ops that `role.describe` advertises in its
+  `extensions`, starts the head for the native session the route is bound to and
+  applies its plan. It records the caller as owner, writes no message and starts no
+  run; `session.adopt` then confirms the same plan. An exact repeat replays the first
+  reply, and an identical start sent while the first is still under way waits for it
+  and replays its reply too: starts and sends of one session are taken one at a time.
+  Claude Code heads start the same way; Pi heads never do (their Pi attaches itself).
+- **Refused starts.** A refused start records nothing. When the refusal comes after the
+  host launched the session (Claude Code couldn't declare it for billing, say), the
+  launch is undone: a host session the launch created is deleted, and one the host
+  already held (a head moved in with its history) is left as it was, for the next start
+  to take up.
 - **Pi heads.** The module runs each listed head's Pi headless, and the Thalamus
   extension in it opens the session (see the
   [architecture](../ARCHITECTURE.md#a-pi-head)); the module asks core for its plan then.
@@ -541,4 +550,5 @@ The codes are the contract's. The ones this runner gives most often:
 | `unknown_fork`, `fork_ended`, `fork_busy`, `ask_id_reuse` | A fork that isn't the caller's (or expired, or revoked), an ended fork, a question already in flight on the fork, or an `ask_id` reused with another question. |
 | `fork_base_unavailable` | No served request to fork from, or a head request that can no longer be rebuilt exactly. |
 | `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. |
-| `transient` | The host is unavailable or its transport failed; retrying may succeed. |
+| `transient` | The host is unavailable or its transport failed; retrying may succeed. When the host's launch failed, `detail.host_error` names the host's own code, including one this runner doesn't know. |
+| `host_unavailable` | The host can't start sessions until an operator fixes it: its configuration is invalid, its version or platform is unsupported, or its executable is missing. `detail.host_error` names the host's code (`host_configuration_invalid`, `host_version_unsupported`, `host_platform_unsupported`, `host_executable_missing`). Not retried; the same faults met when a session's host is relaunched after a restart park the session, and its next send tries again. |
