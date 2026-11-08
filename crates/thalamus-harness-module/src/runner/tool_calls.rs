@@ -107,7 +107,206 @@ pub(super) fn unfinished_calls(
         .collect()
 }
 
+/// The result message of Pi journal entry `entry` when it is the `toolResult` Pi stored
+/// for call `id`.
+fn pi_result<'a>(entry: &'a Value, id: &str) -> Option<&'a Value> {
+    let message = &entry["message"];
+    (message["role"] == "toolResult" && message["toolCallId"] == id).then_some(message)
+}
+
+/// What became of a Pi call, from what Pi stored for it. `keyed` says whether Pi handed
+/// the call to execution: Pi runs every call of a reply that stopped to use tools, and no
+/// other reply's (`call_identity::CallKeys::pi`). `result` is the `toolResult` message Pi
+/// stored for the call, if any.
+/// - A call Pi never handed to execution never ran: `not_executed`, whatever Pi stored.
+/// - Otherwise its stored result decides: `failed` when Pi marked it an error, else
+///   `succeeded`.
+/// - A call handed to execution with no stored result is still out, or its turn ended
+///   without one: it may or may not have run, so it is `indeterminate`. The module's own
+///   record of the call may already hold its outcome, but until Pi stores the result the
+///   call stays open, as an OpenCode 2 call does until its reply is stored.
+pub(super) fn pi_outcome(keyed: bool, result: Option<&Value>) -> &'static str {
+    match result {
+        _ if !keyed => outcomes::NOT_EXECUTED,
+        Some(result) if result["isError"] == true => outcomes::FAILED,
+        Some(_) => outcomes::SUCCEEDED,
+        None => outcomes::INDETERMINATE,
+    }
+}
+
+/// One stored entry of a run's window, its body read back.
+struct WindowEntry {
+    ordinal: u64,
+    role: String,
+    /// Whether the run wrote it.
+    ours: bool,
+    /// `None` when the harness no longer holds it as it was served.
+    message: Option<Value>,
+}
+
 impl Runner {
+    /// Run `run`'s stored entries, the entries between them and the one after its last
+    /// ([`store::Tx::run_entry_window`]), each with its body read back from the harness.
+    /// A reply of the run that can't be read as served may hold calls a list built from
+    /// the window would leave out, so the whole read is refused `served_bytes_changed`,
+    /// naming it.
+    async fn run_window(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        run: &RunRecord,
+    ) -> Result<Vec<WindowEntry>, Refusal> {
+        let (window, read) = self.store.snapshot(session_ref, |tx| {
+            let mut window = tx.run_entry_window(&session.lineage, &run.run_id)?;
+            let read = tx.body_read(&mut window)?;
+            Ok((window, read))
+        })?;
+        let places: Vec<(u64, String, String, bool)> = window
+            .iter()
+            .map(|entry| {
+                (
+                    entry.ordinal,
+                    entry.mid.clone(),
+                    entry.role.clone(),
+                    entry.run_id.as_deref() == Some(run.run_id.as_str()),
+                )
+            })
+            .collect();
+        let filled = store::entries::fill_each_later(window, read)
+            .await
+            .map_err(|error| Refusal::from(Box::new(error) as Error))?;
+        let mut held = Vec::with_capacity(places.len());
+        for ((ordinal, mid, role, ours), entry) in places.into_iter().zip(filled) {
+            let message = match entry {
+                Some(entry) => Some(
+                    serde_json::from_str::<Value>(&entry.raw)
+                        .map_err(|_| Refusal::transient("a stored message is not JSON"))?,
+                ),
+                None if ours && role == "assistant" => {
+                    tracing::warn!(target: "runner", session = %session_ref, mid = %mid,
+                        "a call's message is gone or changed in the harness's store; refusing its run's calls");
+                    return Err(Refusal::new(
+                        "served_bytes_changed",
+                        "the harness no longer holds the message as served",
+                        Some(json!({"mid": mid})),
+                    ));
+                }
+                None => None,
+            };
+            held.push(WindowEntry {
+                ordinal,
+                role,
+                ours,
+                message,
+            });
+        }
+        Ok(held)
+    }
+
+    /// A Pi run's calls, rebuilt at each read from what Pi's journal and the runner hold,
+    /// never copied: Pi keeps a call's result in a `toolResult` entry of its own, stored
+    /// after the reply making the call, so the reply alone can't say what became of it.
+    ///
+    /// Every `toolCall` block of the run's stored replies is listed once, in stored order
+    /// (reply order, then block order), at its reply's ordinal and its position among the
+    /// reply's calls, with the key `session.read` serves for it, what became of it
+    /// ([`pi_outcome`]) and, from the `toolResult` entry Pi stored for it before its next
+    /// reply, that result's size and ordinal. A call is dispatched to the module its
+    /// dispatch record names, as `session.read` serves it: the module records where it
+    /// sends each plan call, and a call of one of Pi's own tools went to no module.
+    ///
+    /// Pi runs a reply's calls before the runner stores the reply. The calls Pi reported
+    /// running from a reply not stored yet follow, `indeterminate`, at the ordinal that
+    /// reply will take, as the runner kept them from Pi's tool events.
+    async fn pi_calls(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        run: &RunRecord,
+    ) -> Result<Vec<RunToolCall>, Refusal> {
+        let held = self.run_window(session_ref, session, run).await?;
+        let mut stored = Vec::new();
+        for (index, entry) in held.iter().enumerate() {
+            if !entry.ours || entry.role != "assistant" {
+                continue;
+            }
+            let Some(message) = &entry.message else {
+                continue;
+            };
+            for (position, block) in super::call_identity::pi_calls(message).enumerate() {
+                let id = block["id"].as_str().unwrap_or_default();
+                // Pi stores a reply's results right after it, before its next reply.
+                let result = held[index + 1..]
+                    .iter()
+                    .take_while(|later| later.role != "assistant")
+                    .find_map(|later| {
+                        Some((later.ordinal, pi_result(later.message.as_ref()?, id)?))
+                    });
+                stored.push((entry.ordinal, message, position as u32, block, result));
+            }
+        }
+        let keys = super::call_identity::CallKeys::of(session);
+        Ok(self.store.snapshot(session_ref, |tx| {
+            let index = super::call_identity::index_of(tx);
+            let mut calls = Vec::with_capacity(stored.len());
+            for (ordinal, message, position, block, result) in &stored {
+                let id = block["id"].as_str().unwrap_or_default();
+                let name = block["name"].as_str().unwrap_or_default();
+                let keyed = keys.pi(&index, message, id)?;
+                let outcome = pi_outcome(keyed.is_some(), result.map(|(_, result)| result));
+                let mut call = RunToolCall::new(
+                    id,
+                    name,
+                    block.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                    outcome,
+                    *ordinal,
+                )
+                .with_position(*position);
+                if let Some((at, result)) = result {
+                    call.result_bytes = Some(
+                        serde_json::to_vec(&result["content"])
+                            .expect("a stored result is JSON")
+                            .len() as u64,
+                    );
+                    call.result_ordinal = Some(*at);
+                }
+                let recorded = match &keyed {
+                    Some(keyed) => super::call_identity::dispatch_of(tx, keyed, id, true)?
+                        .map(|(module, _)| module),
+                    None => None,
+                };
+                call.dispatched_to = recorded;
+                call.call_key = keyed.map(|keyed| keyed.key);
+                calls.push(call);
+            }
+            let mut live = Vec::new();
+            for (mid, mut call) in tx.live_calls(&run.run_id)? {
+                // A stored reply's calls are listed from the reply.
+                if tx.entry_ordinal(&session.lineage, &mid)?.is_some() {
+                    continue;
+                }
+                call.outcome = outcomes::INDETERMINATE.into();
+                call.result_bytes = None;
+                call.result_ordinal = None;
+                call.dispatched_to = None;
+                call.call_key = None;
+                if !call.tool_call_id.is_empty() {
+                    let keyed = keys.pi_named(&index, &mid, &call.tool_call_id)?;
+                    call.dispatched_to =
+                        super::call_identity::dispatch_of(tx, &keyed, &call.tool_call_id, true)?
+                            .map(|(module, _)| module);
+                    call.call_key = Some(keyed.key);
+                }
+                live.push((mid, call));
+            }
+            live.sort_by(|(a_mid, a), (b_mid, b)| {
+                (a.ordinal, a_mid, a.position).cmp(&(b.ordinal, b_mid, b.position))
+            });
+            calls.extend(live.into_iter().map(|(_, call)| call));
+            Ok(calls)
+        })?)
+    }
+
     pub(super) async fn tool_calls(
         &self,
         binding: &Binding,
@@ -153,6 +352,12 @@ impl Runner {
             .limit
             .unwrap_or(super::read::DEFAULT_LIMIT)
             .min(super::read::MAX_LIMIT) as usize;
+        // A Pi run's calls are rebuilt from what Pi's journal and the runner hold at each
+        // read, never kept with the run; only the cursors handed out are kept.
+        let rebuilt = session.harness == crate::pi_head::HARNESS;
+        if rebuilt {
+            run.calls = self.pi_calls(&session_ref, &session, &run).await?;
+        }
         // A call in a numbered message keeps no arguments in its record: they are rebuilt
         // from that message in the harness's store, under the same digest check as a read
         // of it, by the call's position among the message's tool calls, never by the
@@ -275,6 +480,9 @@ impl Runner {
         if let Some((cursor, end)) = next {
             run.call_cursors.insert(cursor, end);
         }
+        if rebuilt {
+            run.calls.clear();
+        }
         self.store
             .write(&session_ref, |tx| tx.put_run(&run.run_id, &run))?;
         Ok(value)
@@ -350,5 +558,25 @@ mod tests {
         // row holds no calls.
         let user = json!({"id": "msg_u", "type": "user", "text": "hi", "time": {"created": 1}});
         assert!(calls(codec, &user, 8, &registrations).is_empty());
+    }
+
+    /// A Pi call's outcome comes from what Pi stored for it: a call Pi never handed to
+    /// execution (its reply stopped for another reason than to use tools) never ran, even
+    /// when an error result was stored for it; a handed call's stored result says whether
+    /// it failed; a handed call with no stored result may or may not have run.
+    #[test]
+    fn a_pi_calls_outcome_is_what_pi_stored_for_it() {
+        let ok = json!({"role": "toolResult", "content": [], "isError": false});
+        let error = json!({"role": "toolResult", "content": [], "isError": true});
+        assert_eq!(pi_outcome(true, Some(&ok)), outcomes::SUCCEEDED);
+        assert_eq!(pi_outcome(true, Some(&error)), outcomes::FAILED);
+        assert_eq!(pi_outcome(true, None), outcomes::INDETERMINATE);
+        for result in [None, Some(&ok), Some(&error)] {
+            assert_eq!(pi_outcome(false, result), outcomes::NOT_EXECUTED);
+        }
+        let entry = json!({"type": "message", "id": "e2", "message": {"role": "toolResult",
+            "toolCallId": "call_1", "content": [], "isError": false}});
+        assert!(pi_result(&entry, "call_1").is_some());
+        assert!(pi_result(&entry, "call_2").is_none());
     }
 }

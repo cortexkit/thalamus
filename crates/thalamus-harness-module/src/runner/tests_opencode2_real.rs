@@ -1553,6 +1553,8 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         // The runner holds every routing admission of its runs and reports what blocks
         // them itself (`crate::routing::Relay`).
         "admission_reports",
+        // A run's calls listed with their keys, outcomes and stored result sizes.
+        "run_tool_calls",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
@@ -1563,7 +1565,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         value["step_events"],
         json!({"granularity": "per_completed_step", "history_key": "harness"})
     );
-    for absent in ["held_calls", "run_tool_calls", "structured_output"] {
+    for absent in ["held_calls", "structured_output"] {
         assert!(
             !capabilities.iter().any(|c| c == absent),
             "declares {absent}"
