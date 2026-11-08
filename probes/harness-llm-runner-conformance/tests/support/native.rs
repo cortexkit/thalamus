@@ -527,6 +527,110 @@ async fn observe_revert_with_budget<R: RunnerRoute + ?Sized>(
     );
 }
 
+/// The module store's reference for kit session `name`.
+fn session_reference(name: &str) -> Result<String, HarnessError> {
+    let binding = thalamus_harness_module::runner::Binding {
+        identity: subc_protocol::BindIdentity::new("opencode2", bound_name(name)),
+        principal: None,
+        stamp: None,
+        role_versions: None,
+    };
+    binding.session_ref().map_err(|r| error(r.message))
+}
+
+/// Every send the module's store holds for kit session `name`, in the order the module
+/// numbered them: the send's id and its record as stored. A send is there once the module
+/// accepted it, before anything reaches the host. A store not yet created holds none.
+pub fn sends(root: &Path, name: &str) -> Result<Vec<(String, Value)>, HarnessError> {
+    let reference = session_reference(name)?;
+    let path = root.join("data/cortexkit/thalamus-harness/store.db");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(error)?;
+    let created: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runner_send')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(error)?;
+    if !created {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn
+        .prepare("SELECT send_id, record FROM harness_runner_send WHERE session_ref=?1 ORDER BY seq")
+        .map_err(error)?;
+    let rows: Vec<(String, String)> = statement
+        .query_map([&reference], |row| Ok((row.get(0)?, row.get(1)?)))
+        .and_then(|rows| rows.collect())
+        .map_err(error)?;
+    rows.into_iter()
+        .map(|(send_id, record)| Ok((send_id, serde_json::from_str(&record).map_err(error)?)))
+        .collect()
+}
+
+/// The metadata member under which the Thalamus plugin names, on each message it hands
+/// OpenCode 2, the module's delivery that message came from (the module's
+/// `entry_codec::opencode2::DELIVERY_KEY`, which is private to the module).
+const DELIVERY_KEY: &str = "cortexkit_delivery";
+
+/// The text a stored OpenCode 2 message shows: a user message's `text`, or the text items
+/// of its `content`.
+fn message_text(message: &Value) -> String {
+    if let Some(text) = message["text"].as_str() {
+        return text.to_owned();
+    }
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Every notice a module sent into kit session `name`, as the stores keep it: each send
+/// in the module's store whose record names its sender and carries the `notice` mark, with
+/// that sender and the notice's text. The text is the send's prompt while the module still
+/// keeps it (until the host holds the message), else the text of the messages OpenCode 2
+/// stored for that send's delivery. Nothing here is read from a runner reply.
+pub async fn provider_notices(root: &Path, name: &str) -> Result<Vec<Value>, HarnessError> {
+    let notices: Vec<(String, Value)> = sends(root, name)?
+        .into_iter()
+        .filter(|(_, record)| record["sender"].is_string() && record["marks"]["notice"] == true)
+        .collect();
+    if notices.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A session the host doesn't hold yet has no stored messages to read.
+    let stored = match host(root, name) {
+        Ok((client, native)) => messages(&client, &native).await?,
+        Err(_) => Vec::new(),
+    };
+    Ok(notices
+        .into_iter()
+        .map(|(send_id, record)| {
+            let text = match record["prompt"].as_str() {
+                Some(prompt) => prompt.to_owned(),
+                None => stored
+                    .iter()
+                    .filter(|message| {
+                        record["delivery_id"].is_string()
+                            && message["metadata"][DELIVERY_KEY]["delivery_id"]
+                                == record["delivery_id"]
+                    })
+                    .map(message_text)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
+            json!({"send_id": send_id, "sender": record["sender"],
+                "notice": record["marks"]["notice"], "text": text})
+        })
+        .collect())
+}
+
 /// The person types `prompt` into the session on the shared server, as their attached
 /// app would; OpenCode starts the turn itself. Returns once OpenCode holds the message.
 pub async fn person_turn(root: &Path, name: &str, prompt: &str) -> Result<(), HarnessError> {

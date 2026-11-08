@@ -12,6 +12,8 @@ mod user_commands;
 pub use user_commands::UserCommandScript;
 #[path = "held.rs"]
 pub mod held;
+#[path = "call_yield.rs"]
+pub mod call_yield;
 
 #[derive(Default)]
 pub struct State {
@@ -41,6 +43,14 @@ pub struct State {
     pub raw: Vec<RawRequest>,
     /// Per scripted model id, the highest turn index any request was answered from.
     pub answered: BTreeMap<String, usize>,
+    /// Held calls that can be handed back, by the arguments each is made with
+    /// ([`call_yield::Fixture`]).
+    pub call_yields: BTreeMap<String, call_yield::Fixture>,
+    /// The adapter's one observation log of yield answers and stored sends
+    /// ([`call_yield::Log`]).
+    pub observed: call_yield::Log,
+    /// How many `tool.catalog` requests (the plan fetches) the tools provider received.
+    pub catalog_requests: u64,
 }
 
 /// One model request as it arrived (`raw_model_requests`).
@@ -624,10 +634,20 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     } else if request.url().starts_with("/user-command/") {
         user_commands::serve(request.url(), &body, &mut shared.0.lock().unwrap())
             .map(|answer| (answer.to_string(), "application/json"))
+    } else if request.url() == "/tool-yield" {
+        Ok((
+            call_yield::answer(&shared, &body["request"]).to_string(),
+            "application/json",
+        ))
+    } else if request.url() == "/tool-withdraw" {
+        call_yield::withdrawn(&shared, &body["request"]);
+        Ok(("{}".to_owned(), "application/json"))
     } else if request.url() == "/tool-definition" {
         use cortexkit_role_llm_runner_conformance::call_identity::{
             CHANGED_DEFINITION, DISPATCHED_DEFINITION,
         };
+        // The tools provider asks for the definition once per `tool.catalog` request.
+        shared.0.lock().unwrap().catalog_requests += 1;
         let definition = if shared.0.lock().unwrap().changed_tool_definition {
             CHANGED_DEFINITION
         } else {
@@ -654,6 +674,7 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                 .map(str::to_owned),
         );
         *state.counts.entry(key.clone()).or_default() += 1;
+        call_yield::received(&mut state, &key, &body);
         shared.1.notify_all();
         if let Some(answer) = held::first(&mut state, &body) {
             Ok((answer.to_string(), "application/json"))
@@ -661,18 +682,24 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             match state.calls.get(&key).cloned() {
                 None => Err(format!("unconfigured conformance tool arguments: {body}")),
                 Some(call) => {
+                    // A held call ends when the kit releases it or, for a call that can
+                    // hand back, once its yield is answered (`call_yield::ending`).
                     let deadline = std::time::Instant::now() + Duration::from_secs(120);
-                    while call.hold
-                        && !state.released.contains(&key)
-                        && std::time::Instant::now() < deadline
-                    {
+                    let waits = |state: &State| {
+                        call.hold
+                            && !state.released.contains(&key)
+                            && call_yield::ending(state, &key).is_none()
+                    };
+                    while waits(&state) && std::time::Instant::now() < deadline {
                         state = shared
                             .1
                             .wait_timeout(state, Duration::from_millis(100))
                             .unwrap()
                             .0;
                     }
-                    if call.hold && !state.released.contains(&key) {
+                    if call_yield::ending(&state, &key) == Some(true) {
+                        Ok((call_yield::interim().to_string(), "application/json"))
+                    } else if waits(&state) {
                         Err("held tool timed out without release".into())
                     } else {
                         Ok((call.result.to_string(), "application/json"))
