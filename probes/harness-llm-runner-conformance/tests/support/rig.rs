@@ -601,6 +601,14 @@ impl Subject {
             &json!({"opencode2":{"executable":self.opencode,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}}}),
         )?;
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
+        let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
+        // The daemon starts modules with only the environment its config names, so a
+        // run that needs the harness module's finer log levels (say `debug` while a
+        // case is investigated) names them in `KIT_MODULE_CK_LOG`, which the module
+        // gets as `CK_LOG`, the level filter of its log files (`RUST_LOG`'s grammar).
+        if let Ok(filter) = std::env::var("KIT_MODULE_CK_LOG") {
+            harness_env["CK_LOG"] = json!(filter);
+        }
         json_file(
             &root.join("config/cortexkit/subc.jsonc"),
             &json!({"version":1,"scope_authority_owners":SCOPE_OWNERS,"storage":{"backend":"sqlite","data_home":root.join("data")},"modules":{
@@ -610,7 +618,7 @@ impl Subject {
                 "conformance-sender-b":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender-b")},
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
                 "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views"),"CONFORMANCE_IDENTITY":root.join(format!("{COMPACTION_PROVIDER}.json"))}},
-                "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)}}
+                "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":harness_env}
             }}),
         )?;
         // A restart reuses the root: files the previous daemon and its scope owners

@@ -1640,3 +1640,61 @@ async fn real_pi_stop_all_ends_the_turn_and_stops_every_provider() {
     assert_eq!(repeat, reply);
     drop(real);
 }
+
+/// A legacy string send's entry carries the mode it went in as, the way a list send's does
+/// (llm-runner §9.7: a string `delivery` stands for its list,
+/// `delivery_order::legacy_equivalent`). Without it, a reader can't tell that the owner's
+/// urgent message (`yield: true`, sent as the string `steer`) was delivered as a steer.
+/// The first prompt, queued, starts its run: `idle_start`. A `steer` that joins the
+/// running turn: `steer`. A `steer` that finds the session idle starts a run:
+/// `idle_start`. An interrupt keeps its own name: `interrupt`.
+#[tokio::test]
+async fn a_legacy_string_sends_entry_carries_the_mode_it_went_in_as() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    started(&f).await;
+    let owner = owner();
+    let send = |prompt: &str, send_id: &str, delivery: &str| {
+        f.call(
+            &owner,
+            "session.send",
+            json!({"prompt": prompt, "send_id": send_id, "delivery": delivery}),
+        )
+    };
+    send("joined while running", "joined", "steer")
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&reference).await;
+    send("steered while idle", "idle", "steer").await.unwrap();
+    send("stop and do this", "interrupting", "interrupt")
+        .await
+        .unwrap();
+    f.host.answer(&f.host.only(), "done again");
+    f.observe(&reference).await;
+    let page = f
+        .call(
+            &owner,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await
+        .unwrap();
+    let delivered = |text: &str| {
+        let entries: Vec<&Value> = page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["message"].to_string().contains(text))
+            .collect();
+        assert_eq!(entries.len(), 1, "{text}: {page}");
+        entries[0]["delivered_as"].clone()
+    };
+    assert_eq!(delivered("work on it"), json!({"mode": "idle_start"}));
+    assert_eq!(delivered("joined while running"), json!({"mode": "steer"}));
+    assert_eq!(
+        delivered("steered while idle"),
+        json!({"mode": "idle_start"})
+    );
+    assert_eq!(delivered("stop and do this"), json!({"mode": "interrupt"}));
+}

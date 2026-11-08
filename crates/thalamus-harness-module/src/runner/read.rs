@@ -789,6 +789,24 @@ fn encoded(delivery: &cortexkit_role_llm_runner::delivery_order::EntryDelivery) 
     serde_json::to_string(delivery).expect("an entry delivery is JSON")
 }
 
+/// How a legacy string send (one without a list) went in, as the contract maps the
+/// string onto its list (`delivery_order::legacy_equivalent`): a steer that joined the
+/// run in progress as `steer`; a queued send, or a steer that found no run and started
+/// one, as `idle_start`. Whether a steer joined is what the runner recorded when it took
+/// the send, in the send's delivery id (ending `:join` or `:start`). An interrupt has no list
+/// form, so it goes in under its own name. `None` for any other send.
+fn legacy_delivery(
+    send: &SendRecord,
+) -> Option<cortexkit_role_llm_runner::delivery_order::EntryDelivery> {
+    use cortexkit_role_llm_runner::delivery_order::{EntryDelivery, Mode};
+    match send.delivery.as_str() {
+        "steer" if send.delivery_id.ends_with(":join") => Some(EntryDelivery::new(Mode::Steer)),
+        "steer" | "queue" => Some(EntryDelivery::new(Mode::IdleStart)),
+        "interrupt" => serde_json::from_value(serde_json::json!({"mode": "interrupt"})).ok(),
+        _ => None,
+    }
+}
+
 /// Looks up the rich UI stamp an entry carries from its run id and role (llm-runner
 /// §9.17), `None` unless the read asked for stamps.
 type EntryStamp<'a> = dyn Fn(
@@ -819,8 +837,10 @@ impl Runner {
 
 impl Runner {
     /// How every delivered send of the session appears on a page, by the message id it
-    /// was written under: a send delivered with a tool result as its own entry, and an
-    /// ordered send the host wrote as the message its receipt names.
+    /// was written under: a send delivered with a tool result as its own entry, and any
+    /// other send, ordered or a legacy string, as the message its receipt names. Read only
+    /// when the host's messages are first stored, which is when an entry's delivery is
+    /// written; an entry already stored keeps the delivery it was stored with.
     pub(super) fn entry_deliveries(
         &self,
         sends: &[SendRecord],
@@ -842,10 +862,14 @@ impl Runner {
                 );
                 continue;
             }
-            if let Some(mode) = send.ordered.as_ref().and_then(|o| o.landed_as) {
+            let delivery = match send.ordered.as_ref() {
+                Some(ordered) => ordered.landed_as.map(EntryDelivery::new),
+                None => legacy_delivery(send),
+            };
+            if let Some(delivery) = delivery {
                 if let Ok(Some(receipt)) = ledger.record(&DeliveryId(send.delivery_id.clone())) {
                     if let Some(meta) = receipt.host_metadata {
-                        deliveries.insert(meta.message_id.0, encoded(&EntryDelivery::new(mode)));
+                        deliveries.insert(meta.message_id.0, encoded(&delivery));
                     }
                 }
             }

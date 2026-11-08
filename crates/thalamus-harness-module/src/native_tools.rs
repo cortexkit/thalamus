@@ -1729,13 +1729,35 @@ impl OwnerLane {
                     route.clone(),
                 )
             });
+            let request = tokio::time::timeout(budget, route.request(body, budget));
+            tokio::pin!(request);
             let reply = tokio::select! {
                 biased;
                 _ = &mut cancelled => None,
-                result = tokio::time::timeout(budget, route.request(body, budget)) => Some(result),
+                result = &mut request => Some(result),
+            };
+            // A stop (the turn ended) takes the call off the list. One a message asked to
+            // hand back first is not given up while its provider may still answer the
+            // yield ([`call_yield::final_frame`]): only a reply that hands it back counts
+            // then, and any other ending is the stop's.
+            let stopped = reply.is_none();
+            let reply = match reply {
+                Some(reply) => Some(reply),
+                None => match listed.as_ref().and_then(call_yield::Listed::stopped) {
+                    Some(ask) => {
+                        let reply = call_yield::final_frame(ask, &mut request).await;
+                        tracing::debug!(target: "native_tools", call_key = call_id,
+                            answered = reply.is_some(),
+                            "a call stopped after it was asked to hand back waited for its provider");
+                        reply
+                    }
+                    None => None,
+                },
             };
             // The request ended, so the call can't be handed back any more.
             let asked = listed.is_some_and(|listed| listed.asked());
+            tracing::debug!(target: "native_tools", call_key = call_id, stopped, asked,
+                ended = reply.is_some(), "a call's request ended");
             match reply {
                 None => Outcome::Cancelled,
                 Some(Ok(Ok(result))) => {
@@ -1753,6 +1775,13 @@ impl OwnerLane {
                             identity.log,
                             &result,
                         )
+                    } else if stopped {
+                        // The provider held the call instead: the held reply ended the
+                        // request, so the stop reaches the call only by withdrawing it.
+                        match held_reason(tool, value) {
+                            Some(_) => self.withdraw(&route, &session, call_id, identity.log).await,
+                            None => Outcome::Cancelled,
+                        }
                     } else if let Some(reason) = held_reason(tool, value) {
                         self.held.lock().unwrap_or_else(|p| p.into_inner()).insert(
                             call_id.into(),
@@ -1787,6 +1816,7 @@ impl OwnerLane {
                         Outcome::Completed { result }
                     }
                 }
+                Some(_) if stopped => Outcome::Cancelled,
                 Some(Ok(Err(outcome))) => outcome,
                 Some(Err(_)) => Outcome::DeadlineExceeded,
             }

@@ -35,6 +35,24 @@ struct Waiting {
     /// again, whichever reason it has, and only a call that was asked may end on a held
     /// reply marked `yielded`.
     asked: AtomicBool,
+    /// What became of the yield sent for the call, for a stop that reaches the call
+    /// while the provider may still hand it back ([`final_frame`]).
+    ask: tokio::sync::watch::Sender<Ask>,
+}
+
+/// What became of the yield sent for a listed call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Ask {
+    /// No yield was sent for the call.
+    Unasked,
+    /// A yield for the call went out at this time; its answer hasn't come.
+    Sent(tokio::time::Instant),
+    /// The provider accepted the yield sent at this time, so the call's final frame is
+    /// due within five seconds of it.
+    Accepted(tokio::time::Instant),
+    /// The yield was refused or went unanswered, or was never sent after all (the
+    /// provider doesn't serve `tool.yield`): the call waits under its ordinary limits.
+    Declined,
 }
 
 /// Listed calls by runner and session, each by call key. A process may run several
@@ -65,6 +83,51 @@ impl Listed {
     /// Whether a yield was sent for the call.
     pub(super) fn asked(&self) -> bool {
         self.call.asked.load(Ordering::Acquire)
+    }
+
+    /// The call was stopped (its turn ended) while its request waits: take it off the
+    /// list, so no later message asks it, and answer where the yield sent for it stands,
+    /// `None` when none was. Both happen under the list's lock, as a message's ask does,
+    /// so an ask either came first and is answered here, or never goes out.
+    pub(super) fn stopped(&self) -> Option<tokio::sync::watch::Receiver<Ask>> {
+        let mut registry = registry();
+        if let Some(calls) = registry.get_mut(&self.key) {
+            if calls
+                .get(&self.call.call_key)
+                .is_some_and(|listed| Arc::ptr_eq(listed, &self.call))
+            {
+                calls.remove(&self.call.call_key);
+            }
+            if calls.is_empty() {
+                registry.remove(&self.key);
+            }
+        }
+        self.asked().then(|| self.call.ask.subscribe())
+    }
+}
+
+/// For a call stopped after a yield was sent for it ([`Listed::stopped`]), the reply that
+/// ends its `request`, if the provider gives one before refusing the yield and within
+/// the five seconds it has from the yield; `None` once the stop may end the call.
+///
+/// A stop ends the turn, never a handed-back call: the provider that accepts carries on
+/// with the work and sends its result later, which must still reach the session as a
+/// notice. Stopped at once, the call would be cancelled at its provider, and the
+/// handed-back reply that answers the yield would find no request to end, so nothing
+/// would be recorded to turn that later result into a notice.
+pub(super) async fn final_frame<F: std::future::Future + Unpin>(
+    mut ask: tokio::sync::watch::Receiver<Ask>,
+    request: &mut F,
+) -> Option<F::Output> {
+    let sent = match *ask.borrow() {
+        Ask::Sent(at) | Ask::Accepted(at) => at,
+        Ask::Unasked | Ask::Declined => return None,
+    };
+    tokio::select! {
+        biased;
+        reply = request => Some(reply),
+        _ = ask.wait_for(|ask| *ask == Ask::Declined) => None,
+        _ = tokio::time::sleep_until(sent + Duration::from_millis(CALL_YIELD_DEADLINE_MS)) => None,
     }
 }
 
@@ -100,6 +163,7 @@ pub(super) fn list(
         call_key: call_key.to_owned(),
         route,
         asked: AtomicBool::new(false),
+        ask: tokio::sync::watch::Sender::new(Ask::Unasked),
     });
     registry()
         .entry(key.clone())
@@ -162,7 +226,14 @@ pub(crate) fn hand_back(
         .get(&(provider_key(provider), session.to_owned()))
         .into_iter()
         .flat_map(|calls| calls.values())
-        .filter(|call| !call.asked.swap(true, Ordering::AcqRel))
+        .filter(|call| {
+            let first = !call.asked.swap(true, Ordering::AcqRel);
+            if first {
+                call.ask
+                    .send_replace(Ask::Sent(tokio::time::Instant::now()));
+            }
+            first
+        })
         .cloned()
         .collect();
     // One line per message that could hand calls back, with how many waiting calls it
@@ -183,16 +254,31 @@ pub(crate) fn hand_back(
             Err(outcome) => {
                 tracing::warn!(target: "native_tools", session, ?outcome,
                     "no call was handed back: the daemon's catalog could not be read");
+                for call in &calls {
+                    call.ask.send_replace(Ask::Declined);
+                }
                 return;
             }
         };
         let asks = calls
             .into_iter()
-            .filter(|call| serving.contains(&call.module_id))
+            .filter(|call| {
+                let serves = serving.contains(&call.module_id);
+                if !serves {
+                    call.ask.send_replace(Ask::Declined);
+                }
+                serves
+            })
             .map(|call| {
                 let session = session.clone();
                 async move {
                     let answer = ask(&call, reason).await;
+                    call.ask.send_modify(|ask| {
+                        *ask = match (*ask, &answer) {
+                            (Ask::Sent(at), Some(YieldAnswer::Accepted)) => Ask::Accepted(at),
+                            _ => Ask::Declined,
+                        }
+                    });
                     tracing::info!(target: "native_tools", session, module_id = %call.module_id,
                         call_key = %call.call_key, reason, ?answer, "a waiting call was asked to hand back");
                 }
