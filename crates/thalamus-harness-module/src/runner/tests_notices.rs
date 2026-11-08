@@ -171,8 +171,9 @@ async fn a_grant_without_idle_start_never_starts_a_run() {
 }
 
 /// A provider the session's plan doesn't name as a sender sends nothing: no send, no
-/// event and no host message, and no raw push in its place.
-#[tokio::test]
+/// event and no host message, and no raw push in its place. Its notice goes nowhere even
+/// after waiting the whole time a notice waits for a plan naming its provider.
+#[tokio::test(start_paused = true)]
 async fn a_provider_the_plan_doesnt_name_sends_nothing() {
     let f = fixture();
     let reference = idle_session(&f, json!([{"module": "magic-context"}])).await;

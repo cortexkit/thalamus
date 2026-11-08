@@ -1173,3 +1173,203 @@ async fn an_ended_sessions_lane_is_let_go_once_its_calls_end() {
         .await;
     assert_eq!(outcome, Outcome::Cancelled);
 }
+
+/// A tool provider's notice for a session whose plan doesn't name the provider as a
+/// sender yet, sent through the runner as the tool lane sends it.
+mod plan_wait {
+    use super::super::notices::{RunnerNotices, PLAN_POLL, PLAN_WAIT};
+    use crate::native_tools::{NoticeSender, ProviderNotice};
+    use crate::runner::stand_in::{fixture, owner, Fixture};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    /// A finished background command's notice, as AFT's template words it.
+    fn completed(task: &str) -> ProviderNotice {
+        ProviderNotice {
+            send_id: format!("bash_completed:{task}"),
+            text: format!(
+                "<system-reminder>\n[BACKGROUND BASH COMPLETED]\n- task {task} (exit 0)\n    ok\n</system-reminder>"
+            ),
+            wakes: true,
+            keys: vec![],
+        }
+    }
+
+    /// Core's worker plan, naming `senders` as the session's senders.
+    fn plan_naming(senders: Value) -> Value {
+        let mut plan = crate::pi_head::open::tests::head_plan(false, false, false);
+        plan["senders"] = senders;
+        plan
+    }
+
+    /// The fixture's session, idle after its first turn, under a plan that names `peer`
+    /// as its only sender, and the send path the tool lane gives its providers' notices.
+    async fn idle_without_aft(f: &Fixture) -> (String, Arc<RunnerNotices>) {
+        let reference = owner().session_ref().unwrap();
+        f.call(
+            &owner(),
+            "session.send",
+            json!({"prompt": "first", "send_id": "first",
+                "plan": plan_naming(json!([{"module": "peer"}]))}),
+        )
+        .await
+        .unwrap();
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&reference).await;
+        assert!(!f.host.session(|s| s.busy), "the first turn still runs");
+        let notices = Arc::new(RunnerNotices {
+            runner: f.runner.clone(),
+            reference: reference.clone(),
+            unnamed: Arc::default(),
+        });
+        (reference, notices)
+    }
+
+    /// The session's plan changes, as core's plan refresh changes it, to one that also
+    /// names `aft` as a sender that may start runs.
+    async fn plan_names_aft(f: &Fixture, reference: &str) {
+        let senders = json!([{"module": "peer"}, {"module": "aft", "idle_start": true}]);
+        let accepted = f
+            .call(
+                &owner(),
+                "session.refresh",
+                json!({"plan": plan_naming(senders), "policy": "immediately", "generation": 1}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted["accepted_generation"], 1, "{accepted}");
+        let record = f.runner.session(reference).unwrap().unwrap();
+        assert!(
+            record.senders.iter().any(|sender| sender.module == "aft"),
+            "the accepted plan's senders aren't the session's yet"
+        );
+    }
+
+    /// Where the host holds a message with `notice`'s text, if it holds one.
+    fn landed(f: &Fixture, notice: &ProviderNotice) -> Option<usize> {
+        f.host.session(|s| {
+            s.rows
+                .iter()
+                .position(|row| row["text"].as_str() == Some(notice.text.as_str()))
+        })
+    }
+
+    /// Send `notices` one after another as `aft`'s, as a route sends its notices, and
+    /// answer whether the runner took each.
+    fn sending(
+        sender: &Arc<RunnerNotices>,
+        notices: Vec<ProviderNotice>,
+    ) -> tokio::task::JoinHandle<Vec<bool>> {
+        let sender = sender.clone();
+        tokio::spawn(async move {
+            let mut taken = Vec::new();
+            for notice in &notices {
+                taken.push(sender.send("aft", notice).await);
+            }
+            taken
+        })
+    }
+
+    /// A notice waits while the session's plan doesn't name its provider, and is sent,
+    /// starting a run on the idle session, once the plan does.
+    #[tokio::test(start_paused = true)]
+    async fn a_notice_waits_until_the_plan_names_its_provider() {
+        let f = fixture();
+        let (reference, sender) = idle_without_aft(&f).await;
+        let notice = completed("bgb-1");
+        let sent = sending(&sender, vec![notice.clone()]);
+        tokio::time::sleep(PLAN_POLL * 12).await;
+        assert!(
+            !sent.is_finished(),
+            "the notice was given up while it waited"
+        );
+        assert_eq!(landed(&f, &notice), None);
+        assert!(!f.host.session(|s| s.busy), "a run started");
+        plan_names_aft(&f, &reference).await;
+        let taken = tokio::time::timeout(PLAN_POLL * 2, sent)
+            .await
+            .expect("the notice wasn't sent soon after the plan named its provider")
+            .unwrap();
+        assert_eq!(taken, [true]);
+        assert!(landed(&f, &notice).is_some(), "the host holds no notice");
+        assert!(f.host.session(|s| s.busy), "the notice started no run");
+    }
+
+    /// A notice no plan of the session names its provider for in [`PLAN_WAIT`] is
+    /// dropped then, not before, and a plan naming the provider later doesn't bring it
+    /// back.
+    #[tokio::test(start_paused = true)]
+    async fn a_notice_is_dropped_once_the_wait_is_over() {
+        let f = fixture();
+        let (reference, sender) = idle_without_aft(&f).await;
+        let notice = completed("bgb-1");
+        let started = tokio::time::Instant::now();
+        let sent = sending(&sender, vec![notice.clone()]);
+        tokio::time::sleep(PLAN_WAIT - PLAN_POLL).await;
+        assert!(
+            !sent.is_finished(),
+            "the notice was dropped before the wait was over"
+        );
+        assert_eq!(sent.await.unwrap(), [false]);
+        let waited = started.elapsed();
+        assert!(
+            waited >= PLAN_WAIT && waited < PLAN_WAIT + PLAN_POLL,
+            "waited {waited:?}"
+        );
+        plan_names_aft(&f, &reference).await;
+        tokio::time::sleep(PLAN_POLL * 2).await;
+        assert_eq!(landed(&f, &notice), None);
+        assert!(!f.host.session(|s| s.busy), "a run started");
+    }
+
+    /// Notices sent one after another, as a route sends them, keep their order across
+    /// the wait: the later one waits behind the first, and both land, the first first.
+    #[tokio::test(start_paused = true)]
+    async fn notices_keep_their_order_across_the_wait() {
+        let f = fixture();
+        let (reference, sender) = idle_without_aft(&f).await;
+        let (first, second) = (completed("bgb-1"), completed("bgb-2"));
+        let sent = sending(&sender, vec![first.clone(), second.clone()]);
+        tokio::time::sleep(PLAN_POLL * 12).await;
+        assert!(
+            !sent.is_finished(),
+            "the notices were given up while they waited"
+        );
+        assert_eq!((landed(&f, &first), landed(&f, &second)), (None, None));
+        plan_names_aft(&f, &reference).await;
+        let taken = tokio::time::timeout(PLAN_POLL * 2, sent)
+            .await
+            .expect("the notices weren't sent soon after the plan named their provider")
+            .unwrap();
+        assert_eq!(taken, [true, true]);
+        f.host.answer(&f.host.only(), "seen");
+        f.observe(&reference).await;
+        let rows = f.host.session(|s| s.rows.clone());
+        match (landed(&f, &first), landed(&f, &second)) {
+            (Some(first), Some(second)) => assert!(first < second, "{rows:?}"),
+            landed => panic!("the host doesn't hold both notices ({landed:?}): {rows:?}"),
+        }
+    }
+
+    /// A session that ends while its notice waits ends the wait at its next look, not
+    /// at the end of the wait: a notice only ever joins the session its command ran in.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_ending_ends_the_wait() {
+        let f = fixture();
+        let (reference, sender) = idle_without_aft(&f).await;
+        let notice = completed("bgb-1");
+        let sent = sending(&sender, vec![notice.clone()]);
+        tokio::time::sleep(PLAN_POLL * 12).await;
+        assert!(
+            !sent.is_finished(),
+            "the notice was given up while it waited"
+        );
+        f.runner.end_session_for_test(&reference);
+        let taken = tokio::time::timeout(PLAN_POLL * 2, sent)
+            .await
+            .expect("the wait outlived the session")
+            .unwrap();
+        assert_eq!(taken, [false]);
+        assert_eq!(landed(&f, &notice), None);
+    }
+}
