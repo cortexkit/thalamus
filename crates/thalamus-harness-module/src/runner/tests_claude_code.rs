@@ -1118,14 +1118,11 @@ async fn a_run_whose_prompt_the_hosts_turn_ended_unsent_ends() {
                 "model": {"provider": "anthropic", "model": "claude-haiku-5-5"}}),
         )
     };
-    let run_of = |send_id: &'static str| {
-        let call = call.clone();
-        async move {
-            call("session.send_status", json!({"send_id": send_id})).await["run_id"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        }
+    let run_of = |send_id: &'static str| async move {
+        call("session.send_status", json!({"send_id": send_id})).await["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     };
     send("/clear", "s-1").await;
     let first = run_of("s-1").await;
