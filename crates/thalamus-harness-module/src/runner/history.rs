@@ -536,7 +536,9 @@ impl Runner {
                 row.model = Some(facts.model);
             }
             for call in row.tool_calls_mut() {
-                call.call_key = Some(format!("{}/{}", entry.mid, call.tool_call_id));
+                let key = format!("{}/{}", entry.mid, call.tool_call_id);
+                call.schema_pin = self.claude_call_pin(reference, &key)?;
+                call.call_key = Some(key);
                 if let Some(facts) = facts
                     .tool_calls
                     .iter()

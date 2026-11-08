@@ -1,5 +1,6 @@
 //! Neutral tool-call pages backed by the runner's ingested host records.
 use super::store::entry_codec::{CallState, EntryCodec, StoredCall};
+use super::store::tool_call_records::ToolCallRecord;
 use super::*;
 use cortexkit_role_llm_runner::tool_calls::{
     outcomes, RunToolCall, ToolCallsPage, ToolCallsRequest,
@@ -107,7 +108,375 @@ pub(super) fn unfinished_calls(
         .collect()
 }
 
+/// The text of a stored `tool_result` block: its `content` when that is a string, or the
+/// text of the one text block its content array holds. `None` for any other content.
+fn result_text(block: &Value) -> Option<&str> {
+    match &block["content"] {
+        Value::String(text) => Some(text),
+        Value::Array(parts) => match parts.as_slice() {
+            [part] if part["type"] == "text" => part["text"].as_str(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Why a Claude Code call never ran, when the `tool_result` Claude Code stored for it is
+/// an error holding one of the fixed texts this module's MCP gate refuses a call with:
+/// `not_executed` for a call past the run's step limit, and `denied` for a call of a tool
+/// the plan doesn't name or whose `tool_use` id the gate couldn't key. The gate answers
+/// with these same constants, so the two can't drift. `None` for any other result, a
+/// tool's own error included, which says nothing about whether it ran.
+pub(crate) fn gate_refusal(block: &Value) -> Option<&'static str> {
+    use crate::claude_code::mcp::{AMBIGUOUS, NOT_FOUND, TOOL_NOT_SELECTED};
+    if block["is_error"] != true {
+        return None;
+    }
+    let text = result_text(block)?;
+    if text == crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT {
+        return Some(outcomes::NOT_EXECUTED);
+    }
+    [TOOL_NOT_SELECTED, AMBIGUOUS, NOT_FOUND]
+        .contains(&text)
+        .then_some(cortexkit_role_llm_runner::live::tool_outcomes::DENIED)
+}
+
+/// The size of what a call's record holds as its answer, in the record's own encoding:
+/// its provider's answer to the call's withdrawal when it was stopped while held, else its
+/// outcome.
+fn record_bytes(record: &ToolCallRecord) -> Option<u64> {
+    record
+        .withdrawal
+        .as_ref()
+        .or(record.outcome.as_ref())
+        .map(|answer| answer.to_string().len() as u64)
+}
+
+/// What became of a Claude Code call, and the size of the result that says so, from the
+/// first of these that tells:
+/// - its record, while the record holds the call's outcome (`succeeded` when its provider
+///   completed it unstopped, else `failed`) or the call is out or may have run
+///   (`indeterminate`, no result);
+/// - otherwise (a tombstoned record, whose outcome Claude Code's own result now carries,
+///   or no record: the call never reached the gate, or ran before calls were recorded, or
+///   its tombstone was pruned) the `tool_result` Claude Code stored for it: `not_executed`
+///   when its permission was refused or the module's gate refused it ([`gate_refusal`]),
+///   `failed` for an error, `succeeded` otherwise;
+/// - `indeterminate`, no result, when nothing is stored for it.
+///
+/// A missing record alone never makes a call `not_executed`. A record the follower kept
+/// because its outcome differs from the stored result (a call stopped, then settled by a
+/// late result) is what this answers, not the stored result the model read.
+pub(super) fn anthropic_outcome(
+    record: Option<&ToolCallRecord>,
+    stored: Option<&Value>,
+    permission: Option<&crate::bridge::shim_v4::PermissionDecisionFacts>,
+) -> (&'static str, Option<u64>) {
+    use super::store::tool_call_records::CallState as Recorded;
+    match record.map(|record| (record, record.state)) {
+        Some((record, Recorded::Done)) => {
+            let succeeded = record.withdrawal.is_none()
+                && record
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|outcome| outcome["outcome"] == "completed");
+            let outcome = if succeeded {
+                outcomes::SUCCEEDED
+            } else {
+                outcomes::FAILED
+            };
+            (outcome, record_bytes(record))
+        }
+        Some((_, Recorded::Dispatched | Recorded::Held | Recorded::Unknown)) => {
+            (outcomes::INDETERMINATE, None)
+        }
+        Some((_, Recorded::Tombstone)) | None => {
+            let Some(stored) = stored else {
+                return (outcomes::INDETERMINATE, None);
+            };
+            let bytes = serde_json::to_vec(&stored["content"])
+                .expect("a stored result is JSON")
+                .len() as u64;
+            let refused = permission.is_some_and(|permission| permission.decision != "accept")
+                || gate_refusal(stored).is_some();
+            let outcome = if refused {
+                outcomes::NOT_EXECUTED
+            } else if stored["is_error"] == true {
+                outcomes::FAILED
+            } else {
+                outcomes::SUCCEEDED
+            };
+            (outcome, Some(bytes))
+        }
+    }
+}
+
+/// The `tool_use` blocks of a stored Anthropic message, in block order.
+fn tool_uses(message: &Value) -> impl Iterator<Item = &Value> {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "tool_use")
+}
+
+/// The `tool_result` block for call `id` that a stored Anthropic message holds.
+fn result_block<'a>(message: &'a Value, id: &str) -> Option<&'a Value> {
+    message["content"]
+        .as_array()?
+        .iter()
+        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == id)
+}
+
+/// One stored entry of a Claude Code run's window, its body read back.
+struct WindowEntry {
+    ordinal: u64,
+    mid: String,
+    role: String,
+    /// Whether the run wrote it.
+    ours: bool,
+    /// `None` when the harness no longer holds it as it was served.
+    message: Option<Value>,
+}
+
+/// One call a Claude Code run's stored replies hold.
+struct StoredUse {
+    ordinal: u64,
+    position: u32,
+    mid: String,
+    id: String,
+    name: String,
+    input: Value,
+    /// The stored result and the ordinal of the message holding it.
+    stored: Option<(u64, Value)>,
+}
+
 impl Runner {
+    /// The schema pin of the tool definition Claude Code call `key` was dispatched under,
+    /// for as long as its record is kept, tombstoned or not. A call never dispatched (one
+    /// refused before the gate sent it, or that never reached the gate) has none, and
+    /// neither has one whose tombstone was pruned: pins are never empty.
+    pub(super) fn claude_call_pin(
+        &self,
+        session_ref: &str,
+        key: &str,
+    ) -> Result<Option<String>, Refusal> {
+        Ok(self
+            .store
+            .snapshot(session_ref, |tx| tx.tool_call_record(key))?
+            .map(|record| record.schema_pin)
+            .filter(|pin| !pin.is_empty()))
+    }
+
+    /// A Claude Code run's calls, rebuilt at each read from what Claude Code and the
+    /// runner hold, never copied: every `tool_use` the run's stored replies hold, once
+    /// each, in stored order (message order, then block order), keyed
+    /// `<message id>/<tool_use id>`, each with what became of it ([`anthropic_outcome`]).
+    /// While the run goes on, the calls already sent to their tools from the reply
+    /// Claude Code is still writing follow, `indeterminate`, at the ordinal that reply
+    /// will take: Claude Code's request journal stores a reply only once the next request
+    /// carries it, after its calls ran.
+    async fn anthropic_calls(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        run: &RunRecord,
+    ) -> Result<Vec<RunToolCall>, Refusal> {
+        let (window, read) = self.store.snapshot(session_ref, |tx| {
+            let mut window = tx.run_entry_window(&session.lineage, &run.run_id)?;
+            let read = tx.body_read(&mut window)?;
+            Ok((window, read))
+        })?;
+        let places: Vec<(u64, String, String, bool)> = window
+            .iter()
+            .map(|entry| {
+                (
+                    entry.ordinal,
+                    entry.mid.clone(),
+                    entry.role.clone(),
+                    entry.run_id.as_deref() == Some(run.run_id.as_str()),
+                )
+            })
+            .collect();
+        let filled = store::entries::fill_each_later(window, read)
+            .await
+            .map_err(|error| Refusal::from(Box::new(error) as Error))?;
+        let mut held = Vec::with_capacity(places.len());
+        for ((ordinal, mid, role, ours), entry) in places.into_iter().zip(filled) {
+            let message = match entry {
+                Some(entry) => Some(
+                    serde_json::from_str::<Value>(&entry.raw)
+                        .map_err(|_| Refusal::transient("a stored message is not JSON"))?,
+                ),
+                // A reply of the run that can't be read as served may hold calls the
+                // list would then leave out: the whole list is refused.
+                None if ours && role == "assistant" => {
+                    tracing::warn!(target: "runner", session = %session_ref, mid = %mid,
+                        "a call's message is gone or changed in the harness's store; refusing its run's calls");
+                    return Err(Refusal::new(
+                        "served_bytes_changed",
+                        "the harness no longer holds the message as served",
+                        Some(json!({"mid": mid})),
+                    ));
+                }
+                None => None,
+            };
+            held.push(WindowEntry {
+                ordinal,
+                mid,
+                role,
+                ours,
+                message,
+            });
+        }
+        let mut uses = Vec::new();
+        for (index, entry) in held.iter().enumerate() {
+            if !entry.ours || entry.role != "assistant" {
+                continue;
+            }
+            let Some(message) = &entry.message else {
+                continue;
+            };
+            for (position, block) in tool_uses(message).enumerate() {
+                let id = block["id"].as_str().unwrap_or_default().to_owned();
+                // The result is in a user message before the next reply.
+                let stored = held[index + 1..]
+                    .iter()
+                    .take_while(|later| later.role != "assistant")
+                    .find_map(|later| {
+                        let found = result_block(later.message.as_ref()?, &id)?;
+                        Some((later.ordinal, found.clone()))
+                    });
+                uses.push(StoredUse {
+                    ordinal: entry.ordinal,
+                    position: position as u32,
+                    mid: entry.mid.clone(),
+                    name: block["name"].as_str().unwrap_or_default().to_owned(),
+                    input: block.get("input").cloned().unwrap_or(Value::Null),
+                    id,
+                    stored,
+                });
+            }
+        }
+        let mids: Vec<&str> = {
+            let mut mids: Vec<&str> = uses.iter().map(|call| call.mid.as_str()).collect();
+            mids.dedup();
+            mids
+        };
+        let running = !run.terminal();
+        let (facts, records, open, end) = self.store.snapshot(session_ref, |tx| {
+            let facts = if mids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                tx.content_reader()?
+                    .entry_facts(&mids)
+                    .map_err(rusqlite::Error::InvalidParameterName)?
+            };
+            let records = uses
+                .iter()
+                .map(|call| tx.tool_call_record(&format!("{}/{}", call.mid, call.id)))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            // The calls out from a reply not stored yet, with that reply as Claude Code's
+            // file holds it so far, which names their arguments and order.
+            let mut open = Vec::new();
+            if running {
+                for record in tx.open_tool_call_records()? {
+                    let Some((mid, _)) = record.call_key.split_once('/') else {
+                        continue;
+                    };
+                    if tx.entry_ordinal(&session.lineage, mid)?.is_some() {
+                        continue;
+                    }
+                    let reply = tx
+                        .content_reader()?
+                        .messages(&[mid])
+                        .map_err(rusqlite::Error::InvalidParameterName)?
+                        .remove(mid);
+                    open.push((record, reply));
+                }
+            }
+            let end = tx.entry_catalog(&session.lineage)?.end;
+            Ok((facts, records, open, end))
+        })?;
+        let mut calls = Vec::with_capacity(uses.len() + open.len());
+        for (call, record) in uses.iter().zip(&records) {
+            let permission = facts
+                .get(&call.mid)
+                .and_then(|facts| {
+                    facts
+                        .tool_calls
+                        .iter()
+                        .find(|facts| facts.call_id == call.id)
+                })
+                .and_then(|facts| facts.permission_decision.as_ref());
+            let (outcome, bytes) = anthropic_outcome(
+                record.as_ref(),
+                call.stored.as_ref().map(|(_, block)| block),
+                permission,
+            );
+            let mut listed = RunToolCall::new(
+                call.id.as_str(),
+                call.name.as_str(),
+                call.input.clone(),
+                outcome,
+                call.ordinal,
+            )
+            .with_position(call.position)
+            .with_call_key(format!("{}/{}", call.mid, call.id));
+            listed.result_bytes = bytes;
+            // A call still out, or that may have run with its result lost, is open: its
+            // result, should Claude Code have stored one, isn't the call's.
+            if outcome != outcomes::INDETERMINATE {
+                listed.result_ordinal = call.stored.as_ref().map(|(ordinal, _)| *ordinal);
+            }
+            listed.dispatched_to = match record {
+                Some(record) => Some(record.provider.clone()),
+                // A call from before calls were recorded, or whose tombstone was pruned,
+                // ran in the module serving its tool.
+                None if matches!(outcome, outcomes::SUCCEEDED | outcomes::FAILED) => {
+                    dispatched_to(&call.name, &session.registrations)
+                }
+                None => None,
+            };
+            calls.push(listed);
+        }
+        let mut out: Vec<(String, u32, RunToolCall)> = Vec::new();
+        for (record, reply) in open {
+            let Some((mid, id)) = record.call_key.split_once('/') else {
+                continue;
+            };
+            let block = reply.as_ref().and_then(|reply| {
+                tool_uses(reply)
+                    .enumerate()
+                    .find(|(_, block)| block["id"] == id)
+                    .map(|(position, block)| (position as u32, block.get("input").cloned()))
+            });
+            // Arguments come from the reply, or from the record for a call that keeps
+            // them; a call with neither can't be listed with its arguments yet.
+            let (position, input) = match block {
+                Some((position, Some(input))) => (position, input),
+                Some((position, None)) => match &record.args {
+                    Some(args) => (position, args.clone()),
+                    None => continue,
+                },
+                None => continue,
+            };
+            let mut listed = RunToolCall::new(
+                id,
+                record.tool.as_str(),
+                input,
+                outcomes::INDETERMINATE,
+                end,
+            )
+            .with_position(position)
+            .with_call_key(record.call_key.as_str());
+            listed.dispatched_to = Some(record.provider.clone());
+            out.push((mid.to_owned(), position, listed));
+        }
+        out.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        calls.extend(out.into_iter().map(|(_, _, call)| call));
+        Ok(calls)
+    }
     pub(super) async fn tool_calls(
         &self,
         binding: &Binding,
@@ -153,6 +522,12 @@ impl Runner {
             .limit
             .unwrap_or(super::read::DEFAULT_LIMIT)
             .min(super::read::MAX_LIMIT) as usize;
+        // A Claude Code run's calls are rebuilt from what Claude Code and the runner hold
+        // at each read, never kept with the run; only the cursors handed out are kept.
+        let rebuilt = session.harness == crate::claude_code::HARNESS;
+        if rebuilt {
+            run.calls = self.anthropic_calls(&session_ref, &session, &run).await?;
+        }
         // A call in a numbered message keeps no arguments in its record: they are rebuilt
         // from that message in the harness's store, under the same digest check as a read
         // of it, by the call's position among the message's tool calls, never by the
@@ -274,6 +649,9 @@ impl Runner {
         };
         if let Some((cursor, end)) = next {
             run.call_cursors.insert(cursor, end);
+        }
+        if rebuilt {
+            run.calls.clear();
         }
         self.store
             .write(&session_ref, |tx| tx.put_run(&run.run_id, &run))?;

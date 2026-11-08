@@ -43,6 +43,11 @@ mod reply;
 
 pub use lane::{CallKeys, ModuleLane, Unkeyed, AMBIGUOUS, NOT_FOUND, NO_LONGER_HELD};
 
+/// The text a call of a tool the session's plan doesn't name is refused with, unrun. The
+/// runner's reader of Claude Code's stored results recognises it
+/// (`runner::tool_calls::gate_refusal`).
+pub const TOOL_NOT_SELECTED: &str = "tool_not_selected";
+
 /// The one path the server answers on.
 pub const PATH: &str = "/mcp";
 
@@ -574,7 +579,7 @@ impl Admitted {
             // A recorded call of a tool the plan no longer offers is still answered from
             // its record, within the bound of a tool that declares none.
             None if keyed.recorded => json!({"name": name}),
-            None => return json_response(&rpc_result(&id, reply::refusal("tool_not_selected"))),
+            None => return json_response(&rpc_result(&id, reply::refusal(TOOL_NOT_SELECTED))),
         };
         let bound = reply::bound(&tool, &args);
         let mut call = json!({"call_id": call_id, "tool": name, "args": args});

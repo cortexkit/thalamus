@@ -1584,8 +1584,12 @@ impl Runner {
                 .iter()
                 .filter(|call| call.started_at_ms.is_some())
                 .map(|call| {
-                    let mut time = cortexkit_role_llm_runner::read::ToolTime::new(&call.call_id)
-                        .with_call_key(format!("{mid}/{}", call.call_id));
+                    let key = format!("{mid}/{}", call.call_id);
+                    let mut time = cortexkit_role_llm_runner::read::ToolTime::new(&call.call_id);
+                    if let Some(pin) = self.claude_call_pin(session_ref, &key)? {
+                        time = time.with_schema_pin(pin);
+                    }
+                    time = time.with_call_key(key);
                     if let Some(at) = call.started_at_ms {
                         time = time.with_started_at(at);
                     }
@@ -1597,9 +1601,9 @@ impl Runner {
                             cortexkit_role_llm_runner::live::tool_outcomes::DENIED,
                         );
                     }
-                    time
+                    Ok(time)
                 })
-                .collect();
+                .collect::<Result<_, Refusal>>()?;
             return Ok(beside);
         }
         let answers = if session.harness == "pi" && role == "assistant" {

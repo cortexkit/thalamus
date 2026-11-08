@@ -1293,6 +1293,28 @@ impl Tx<'_> {
         Ok(found)
     }
 
+    /// The index rows of run `run_id`'s entries on `lineage` and of every entry between
+    /// them, oldest first, followed by the one entry after the run's last: the message
+    /// holding the results of the run's last calls can belong to the next run. Bodies are
+    /// there only where the runner holds them, as [`Self::entry_indexes_by_mid`] gives
+    /// them. Empty for a run that stored no entry.
+    pub(crate) fn run_entry_window(
+        &self,
+        lineage: &str,
+        run_id: &str,
+    ) -> rusqlite::Result<Vec<Entry>> {
+        let mut query = self.tx.prepare(&format!(
+            "SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 \
+             AND ordinal>=(SELECT MIN(ordinal) FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3) \
+             AND ordinal<=(SELECT MAX(ordinal)+1 FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND run_id=?3) \
+             ORDER BY ordinal"
+        ))?;
+        let found = query
+            .query_map(params![self.session_ref, lineage, run_id], extract)?
+            .collect();
+        found
+    }
+
     pub(crate) fn newest_entry(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {
         self.tx.query_row(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal DESC LIMIT 1"),
             params![self.session_ref, lineage], extract).optional().and_then(|e| self.hydrate_one(e))

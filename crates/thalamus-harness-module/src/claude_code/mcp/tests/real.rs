@@ -543,3 +543,166 @@ async fn real_claude_code_waits_out_a_held_call_and_reads_its_whole_result() {
 fn claude_name(name: &str) -> String {
     crate::claude_code::tool_names::claude_name(name)
 }
+
+/// A lane offering four tools to Claude Code, `echo`, `other`, `gone` and `twice`, whose
+/// gate refuses two of them itself: once a call has reached the gate the plan no longer
+/// names `gone`, and the fourth call of a response (`twice`) is keyed as ambiguous.
+#[derive(Default)]
+struct Refusing {
+    /// Set once a call reached the gate: the plan the gate checks lacks `gone` from then on.
+    calling: std::sync::atomic::AtomicBool,
+    ran: Mutex<Vec<Value>>,
+}
+
+impl Refusing {
+    fn tool(name: &str) -> Value {
+        json!({"name": name, "description": format!("The {name} tool."),
+            "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}}})
+    }
+}
+
+#[async_trait::async_trait]
+impl PlanTools for Refusing {
+    async fn list(&self) -> Result<Vec<Value>, &'static str> {
+        let mut tools = vec![Self::tool("echo"), Self::tool("other")];
+        if !self.calling.load(Ordering::SeqCst) {
+            tools.extend([Self::tool("gone"), Self::tool("twice")]);
+        }
+        Ok(tools)
+    }
+    async fn key(&self, tool_use: &str) -> Result<CallKey, &'static str> {
+        // The stand-in numbers a response's calls in order: the fourth is `twice`.
+        if tool_use.ends_with("_3") {
+            return Err(AMBIGUOUS);
+        }
+        self.calling.store(true, Ordering::SeqCst);
+        Ok(CallKey {
+            key: None,
+            recorded: false,
+        })
+    }
+    async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str> {
+        if step == CallStep::Stop {
+            return Ok(json!({"accepted": true}));
+        }
+        self.ran.lock().unwrap().push(call.clone());
+        Ok(completed("ECHO_RAN"))
+    }
+}
+
+/// Claude Code's session file for `session`, under the run's config folder.
+fn session_rows(run: &Run, session: &str) -> Vec<Value> {
+    let projects = run.path("cfg/projects");
+    let file = std::fs::read_dir(&projects)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join(format!("{session}.jsonl")))
+        .find(|file| file.exists())
+        .unwrap_or_else(|| panic!("no session file under {}", projects.display()));
+    std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// How 2.1.318 stores a call that never ran. A call `--permission-mode dontAsk` refuses
+/// (its tool is offered but not in `--allowedTools`) gets a `tool_result` row whose
+/// top-level `permissionDecision` names a decision other than `accept`, while the call that
+/// ran is marked `accept`. A call the module's own gate refuses (a tool the plan no longer
+/// names, an ambiguous `tool_use` id) is stored as an error result holding the gate's
+/// fixed text, which the runner's reader recognises as a refusal. Only the allowed,
+/// offered call runs in the lane.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; stand-in model, no quota"]
+async fn real_claude_code_marks_a_refused_calls_result_row() {
+    let session = uuid::Uuid::new_v4().to_string();
+    let lane = Arc::new(Refusing::default());
+    let served = serve().await;
+    let token = served.server.admit(&session, lane.clone());
+    let [echo, other, gone, twice] = ["echo", "other", "gone", "twice"].map(claude_name);
+    let run = Run::start(json!({"thalamus-refusals": [
+        {"text": "Calling four tools.", "tools": [
+            {"name": echo, "input": {"text": "hi"}},
+            {"name": other, "input": {"text": "no"}},
+            {"name": gone, "input": {"text": "gone"}},
+            {"name": twice, "input": {"text": "twice"}},
+        ]},
+        {"text": "Done."},
+    ]}));
+    // `other` is offered but not allowed: `dontAsk` refuses it without asking.
+    let events = run
+        .claude(
+            &session,
+            "[[script:thalamus-refusals]] call the tools",
+            &config_for(&served.listener.url, &token),
+            &[echo.clone(), gone.clone(), twice.clone()],
+            &[],
+        )
+        .await;
+    assert_eq!(result_event(&events)["subtype"], "success", "{events:?}");
+    let rows = session_rows(&run, &session);
+    let mut names = HashMap::new();
+    let mut results = HashMap::new();
+    for row in &rows {
+        for block in row["message"]["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_use") => {
+                    names.insert(
+                        block["id"].as_str().unwrap().to_owned(),
+                        block["name"].as_str().unwrap().to_owned(),
+                    );
+                }
+                Some("tool_result") => {
+                    results.insert(
+                        block["tool_use_id"].as_str().unwrap().to_owned(),
+                        (row.clone(), block.clone()),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    let result_of = |name: &str| {
+        let (id, _) = names
+            .iter()
+            .find(|(_, called)| called.as_str() == name)
+            .unwrap_or_else(|| panic!("no call of {name}: {rows:?}"));
+        let (row, block) = results
+            .get(id)
+            .unwrap_or_else(|| panic!("no result for {name}: {rows:?}"));
+        eprintln!(
+            "REFUSALS {name}: permissionDecision={} is_error={} content={}",
+            row["permissionDecision"], block["is_error"], block["content"]
+        );
+        (row.clone(), block.clone())
+    };
+    let (refused, _) = result_of(&other);
+    let decision = &refused["permissionDecision"];
+    assert!(
+        decision.is_object() && decision["decision"].is_string(),
+        "2.1.318 left no permission decision on the refused call's result row: {refused}"
+    );
+    assert_ne!(
+        decision["decision"], "accept",
+        "2.1.318 marked the refused call accepted: {refused}"
+    );
+    let (ran, ran_block) = result_of(&echo);
+    assert_eq!(ran["permissionDecision"]["decision"], "accept", "{ran}");
+    assert_eq!(
+        crate::runner::tool_calls::gate_refusal(&ran_block),
+        None,
+        "{ran_block}"
+    );
+    for name in [&gone, &twice] {
+        let (_, block) = result_of(name);
+        assert_eq!(block["is_error"], true, "{block}");
+        assert_eq!(
+            crate::runner::tool_calls::gate_refusal(&block),
+            Some(cortexkit_role_llm_runner::live::tool_outcomes::DENIED),
+            "the gate's refusal of {name} is stored as {block}"
+        );
+    }
+    let ran: Vec<Value> = lane.ran.lock().unwrap().clone();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert_eq!(ran[0]["tool"], "echo", "{ran:?}");
+}

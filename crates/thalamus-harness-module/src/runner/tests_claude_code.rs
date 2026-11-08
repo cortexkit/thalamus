@@ -8,6 +8,8 @@ use super::*;
 use crate::claude_code::journal::Journal;
 use thalamus_harness::contract::SessionId;
 
+mod tool_calls;
+
 const SESSION: &str = include_str!("../claude_code/fixtures/session-2.1.318.jsonl");
 
 /// Where the capture's `--resume` began: the lines before it are the first process's.
@@ -1565,8 +1567,8 @@ fn own_fact_turn(rig: &Rig, user: &Value) {
         .unwrap();
 }
 
-// Public session.read refuses display facts while that capability is undeclared.
-// Test the shared page serializer without changing capability declarations.
+// The shared page serializer with display facts, read directly rather than through
+// `session.read`, so the tests that use it hold whatever the session's declared groups.
 async fn facts_page(runner: &Arc<Runner>, binding: &Binding) -> Value {
     let reference = binding.session_ref().unwrap();
     let session = runner.session(&reference).unwrap().unwrap();

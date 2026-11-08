@@ -173,6 +173,17 @@ impl Tx<'_> {
             .map(|found| found.map(|(_, record)| record))
     }
 
+    /// The session's recorded calls still waiting for their outcomes, by key.
+    pub(crate) fn open_tool_call_records(&self) -> rusqlite::Result<Vec<ToolCallRecord>> {
+        self.tx
+            .prepare(&format!(
+                "SELECT {COLUMNS} FROM harness_runner_tool_call WHERE session_ref=?1 AND state IN ('dispatched','held') ORDER BY call_key"
+            ))?
+            .query_map(params![self.session_ref], ToolCallRecord::from_row)?
+            .map(|found| found.map(|(_, record)| record))
+            .collect()
+    }
+
     /// Record a call about to be sent to its provider, unless its key is already
     /// recorded. Whether it was recorded here decides whether it is sent: a key recorded
     /// first by another request is answered from that record instead.

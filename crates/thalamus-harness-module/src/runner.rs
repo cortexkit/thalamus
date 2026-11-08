@@ -95,7 +95,7 @@ mod tests_pi_identity;
 mod tests_pi_step_cost;
 #[cfg(test)]
 mod tests_turn_notes;
-mod tool_calls;
+pub(crate) mod tool_calls;
 mod tool_result;
 mod turn_notes;
 mod usage;
@@ -584,6 +584,21 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::TRANSCRIPT_READS,
     groups::HOST_HISTORY,
     groups::HISTORY_DISPLAY,
+    // Reads carry what Claude Code's session file records beside each message: a reply's
+    // finish (from its `stop_reason`), its completion time and its calls' start and finish
+    // times on opt-in display facts, and each step's model and usage, counted once per
+    // provider message id for the run and the session.
+    groups::FINISH_REASON,
+    groups::READ_DISPLAY_FACTS,
+    groups::RUN_USAGE,
+    groups::SESSION_USAGE,
+    // Each call carries its key, `<provider message id>/<tool_use id>`, on reads and
+    // display rows, and the schema pin the module's MCP gate dispatched it under while
+    // the gate's record of the call is kept.
+    groups::CALL_IDENTITY,
+    // A run's calls are rebuilt at each read from its stored replies, joined to the
+    // gate's records and to the results Claude Code stored (`runner::tool_calls`).
+    groups::RUN_TOOL_CALLS,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -598,6 +613,7 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::RUN_STATUS,
     ops::RUN_CANCEL,
     ops::SESSION_ADOPT,
+    ops::RUN_TOOL_CALLS,
 ];
 /// The delivery modes Claude Code sessions take: a prompt that starts a turn, and a steer
 /// into the running one. Claude Code has no way to carry a send with a tool result.
