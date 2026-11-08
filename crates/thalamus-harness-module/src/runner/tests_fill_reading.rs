@@ -1,7 +1,8 @@
 //! A step's fill reading through the runner (`crate::neutral::session::fill`): what a
 //! session's compaction provider is told about how full the window is, and what the
 //! session's runs are billed, when a step's usage sums its request's run on the requested
-//! model and its rerun on a fallback model.
+//! model and its rerun on a fallback model; and which view the request behind a reading
+//! was rendered with (`crate::neutral::session::prompt_view`).
 
 use std::sync::atomic::Ordering;
 
@@ -180,4 +181,57 @@ fn a_summed_step_bills_both_runs() {
             .sum();
         assert_eq!(prompt, HANDOFF_BILLED, "{label}: {usage}");
     }
+}
+
+/// On `shape`, through the runner's own step and notice paths: the reading a notice
+/// carries names the view its request was rendered with, 0 for none. Once a newer view
+/// has applied at a later request whose reply isn't in yet, the ride before that request
+/// and the notice after it still name the view the reading's own request rendered with:
+/// a provider taking that reading as measured under its newest view would build another
+/// view for nothing. Taking the view applied now would name the newer one.
+async fn readings_name_the_view_of_their_request(shape: Shape) {
+    let mut rig = Rig::new(shape, shape.turns(0, 3, 2, 1_000)).await;
+    rig.mc.unrecorded.store(false, Ordering::Relaxed);
+    let (system, tools) = surface();
+
+    assert_eq!(rig.step(&system, &tools).await.view_version, None);
+    rig.reply();
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    let after = newest(&rig, "compaction.notice");
+    assert!(
+        after["conditions"]["last_prompt_tokens"].as_u64() > Some(0),
+        "{after}"
+    );
+    assert_eq!(after["conditions"]["last_prompt_view"], 0, "{after}");
+
+    rig.version = 4;
+    rig.hand_over(4).await;
+    assert_eq!(rig.step(&system, &tools).await.view_version, Some(5));
+    rig.reply();
+    rig.hand_over(4).await;
+    // A changed system text makes the request ride.
+    let step = rig.step(&format!("{system} Updated."), &tools).await;
+    assert_eq!(step.view_version, Some(6));
+    let ride = newest(&rig, "compaction.ride");
+    assert_eq!(ride["applied_view"]["version"], 6, "{ride}");
+    assert_eq!(ride["conditions"]["last_prompt_view"], 5, "{ride}");
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    let stale = newest(&rig, "compaction.notice");
+    assert_eq!(stale["applied_view"]["version"], 6, "{stale}");
+    assert_eq!(stale["conditions"]["last_prompt_view"], 5, "{stale}");
+
+    rig.reply();
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    let current = newest(&rig, "compaction.notice");
+    assert_eq!(current["conditions"]["last_prompt_view"], 6, "{current}");
+}
+
+#[tokio::test]
+async fn opencode2_readings_name_the_view_of_their_request() {
+    readings_name_the_view_of_their_request(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_readings_name_the_view_of_their_request() {
+    readings_name_the_view_of_their_request(Shape::Pi).await;
 }
