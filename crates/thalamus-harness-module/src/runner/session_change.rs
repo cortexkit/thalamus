@@ -226,9 +226,7 @@ fn compaction_change(
     match (new, current) {
         (None, None) => CompactionChange::Kept,
         (Some(_), None) => CompactionChange::Added,
-        (Some(new), Some(current)) if !new.fixed_members_differ(current) => {
-            CompactionChange::Kept
-        }
+        (Some(new), Some(current)) if !new.fixed_members_differ(current) => CompactionChange::Kept,
         _ => CompactionChange::Refused,
     }
 }

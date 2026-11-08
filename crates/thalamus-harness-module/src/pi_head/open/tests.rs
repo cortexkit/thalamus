@@ -3683,7 +3683,10 @@ async fn real_pi_head_refresh_adds_a_compaction_provider() {
         .await
         .unwrap_err();
     assert_eq!(refused.code, "compaction_not_permitted", "{refused:?}");
-    assert_eq!(refused.detail, Some(json!({"reason": "no_compaction_item"})));
+    assert_eq!(
+        refused.detail,
+        Some(json!({"reason": "no_compaction_item"}))
+    );
 
     core_turn(&runner, &core, &mut pi, "third", "THIRD_TURN").await;
     let baseline = call_as(&runner, &core, "session.baseline", json!({}))

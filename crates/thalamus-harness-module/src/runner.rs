@@ -1458,8 +1458,8 @@ impl SessionRecord {
     /// Whether this session's model replies are served cleaned of the tag notation the
     /// model echoes: the session's requests render tag numbers (its plan names a
     /// compaction provider, or renders tags), and its runs don't keep their final text
-    /// raw for structured output. A session's plan can't change its compaction item, so
-    /// this holds for the session's whole life.
+    /// raw for structured output. A plan change may add a compaction item to a session
+    /// that had none, which turns this on from the change's apply; it never turns it off.
     pub(crate) fn cleans_replies(&self) -> bool {
         cleans_replies(self.render_tags, self.compaction.is_some(), &self.frozen)
     }

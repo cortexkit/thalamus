@@ -112,6 +112,16 @@ once it confirms the install. A change it cannot install stays pending and
 `session.baseline` reports the failure; a `required` change that fails ends the
 starting run `error` with `host_relaunch_failed`.
 
+A change may add a `compaction_item` to a session that has none. The item waits with
+the rest of the change and applies at the same run start; from then on the session is
+compacted by that provider (see [Compaction](#compaction)). Until it applies, the
+provider is refused on its route as `compaction_not_permitted` with reason
+`no_compaction_item`. Any other change to the item (another provider, preset or
+`params`, or no item) is refused `invalid_params {field: "plan.compaction_item"}`. A
+change to whether the session is interactive is refused on its own, as
+`invalid_params {field: "plan", problem: "fixed_member_changed"}`. On Claude Code, whose
+host renders no view, an added item is refused as admission refuses one.
+
 On OpenCode 2 the owner may also choose `notes_until_rebuild` (`plan_notes`), with a
 short `system_note` when the system text changes. The change waits for the reconcile
 point as above, and the model is told of it meanwhile: the first request of the next
@@ -295,10 +305,19 @@ A plan's `compaction_item` names the session's compaction provider. The runner s
 Setup, a notice after each durable write and a ride before a request that needs a new
 view, and serves it, on the route it opens with `role_versions` naming
 `compaction-runner/v1`, `session.entries`, `session.apply_view` and
-`session.applied_view`, admitting only the provider the session's plan froze. Every
-model request is rendered from the applied view. A turn whose plan names a provider
-that manages no view of the session ends `error` with `compaction_unavailable` before
-any model call. The flow is described in the [architecture](../ARCHITECTURE.md#compaction).
+`session.applied_view`, admitting only the provider the session's applied plan names.
+Every model request is rendered from the applied view. A turn whose provider manages no
+view of the session (its Setup was refused or went unanswered, and no view is applied)
+ends `error` with `compaction_unavailable` before any model call.
+
+A session that gains a provider by a plan change sends it Setup at its first model
+request after the change applies, naming the history already there. On OpenCode 2 that
+is the run's first request, which renders under the change it is offered; the provider
+is set up again at the next request, since its calls were refused until the install was
+confirmed. Once Setup answers `ready`, requests render the existing history unreduced
+until the provider applies its first view, and a request that wouldn't fit asks the
+provider for a view first (an `over_limit` ride). The flow is described in the
+[architecture](../ARCHITECTURE.md#compaction).
 
 ## Retention
 

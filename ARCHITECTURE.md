@@ -173,7 +173,8 @@ A Pi head runs the same runner with a different host:
 Magic Context is the compaction provider a plan names in its `compaction_item`. For
 each such session the runner:
 
-- sends **Setup** when it starts serving the session: the model and its limits, the
+- sends **Setup** when it starts serving the session, including when a plan change
+  gives a session already under way its provider: the model and its limits, the
   route's rules, the newest entry and the applied view, with no content;
 - sends a **notice** after each durable change to the transcript, one at a time;
 - asks the provider for a new view before a model request that would rewrite the
@@ -192,9 +193,11 @@ each such session the runner:
   appends. The hosts' own compaction is switched off.
 
 Contract entries are mapped from the host's messages whenever they are needed, never
-stored. A turn whose plan names a compaction provider that manages no view of the
-session ends `compaction_unavailable` before any model call: the host's whole history is
-never sent unmanaged.
+stored. A turn whose plan names a compaction provider that doesn't manage the session
+(its Setup was refused or went unanswered, and no view is applied) ends
+`compaction_unavailable` before any model call: the host's whole history is never sent
+unmanaged. Once Setup answers `ready`, a session with no view yet renders its history
+unreduced until the provider's first view applies.
 
 ## Storage and rollback
 

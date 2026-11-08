@@ -124,7 +124,9 @@ admits the session, and answers `run_control` and its initial state:
   render plan. The request is rendered from Pi's own journal under that plan, and a
   failure aborts it. An answer with no plan and nothing to add leaves Pi's request as Pi
   built it, and once the module answers that it need not be asked on every request
-  (`per_request: false`), the extension stops asking for that session.
+  (`per_request: false`), the extension stops asking for the rest of that run. Each
+  run's first request asks again, since a plan change applied at a run's start may give
+  the session a compaction provider.
 - **Tools.** The plan's tools are registered with `pi.registerTool` and made the active
   set, so Pi's built-in tools are off. A call runs in the module (`/pi/tools/execute`).
   Pi validates a call against a coerced copy of its arguments and gives the tool that

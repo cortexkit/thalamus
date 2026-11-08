@@ -1680,7 +1680,10 @@ async fn real_opencode2_refresh_adds_a_compaction_provider() {
     // The applied plan still names no provider.
     let refused = call("session.entries", entries.clone()).await.unwrap_err();
     assert_eq!(refused.code, "compaction_not_permitted", "{refused:?}");
-    assert_eq!(refused.detail, Some(json!({"reason": "no_compaction_item"})));
+    assert_eq!(
+        refused.detail,
+        Some(json!({"reason": "no_compaction_item"}))
+    );
 
     let status = rig
         .turn(
@@ -1723,10 +1726,7 @@ async fn real_opencode2_refresh_adds_a_compaction_provider() {
         .as_array()
         .unwrap_or_else(|| panic!("{page}"));
     assert_eq!(listed[0]["ordinal"], 1, "{page}");
-    assert!(
-        listed[0].to_string().contains("UNCOMPACTED_TURN"),
-        "{page}"
-    );
+    assert!(listed[0].to_string().contains("UNCOMPACTED_TURN"), "{page}");
     let view = View::seal(
         1,
         vec![Edit::new(

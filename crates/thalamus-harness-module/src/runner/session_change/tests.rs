@@ -99,7 +99,10 @@ async fn an_added_compaction_item_is_accepted_and_applies_at_the_next_run_bounda
         .await
         .unwrap_err();
     assert_eq!(refused.code, "compaction_not_permitted", "{refused:?}");
-    assert_eq!(refused.detail, Some(json!({"reason": "no_compaction_item"})));
+    assert_eq!(
+        refused.detail,
+        Some(json!({"reason": "no_compaction_item"}))
+    );
 
     // The turn ends: the change applies at that boundary.
     f.host.answer(&f.host.only(), "answer");
@@ -169,7 +172,10 @@ async fn any_other_change_to_the_compaction_item_is_refused_naming_the_item() {
         plan
     };
     for (what, plan) in [
-        ("another provider", changed("provider", json!("other-compactor"))),
+        (
+            "another provider",
+            changed("provider", json!("other-compactor")),
+        ),
         ("another preset", changed("preset", json!("worker"))),
         ("other params", changed("params", json!({"budget": 1}))),
         ("no item", worker_plan()),
@@ -207,8 +213,13 @@ async fn a_request_offered_an_added_item_for_install_renders_under_it() {
     refresh(&f, compacted_plan(), 1).await.unwrap();
     let at = f.clock.load(Ordering::SeqCst);
     let step = |offered: Option<u64>| {
-        f.runner
-            .compaction_step(&reference, "surface", Some(("system", "[]")), Some(at), offered)
+        f.runner.compaction_step(
+            &reference,
+            "surface",
+            Some(("system", "[]")),
+            Some(at),
+            offered,
+        )
     };
     // A request offered no change, or another generation, renders as the plan in effect
     // does: without a provider.
@@ -229,10 +240,7 @@ async fn a_request_offered_an_added_item_for_install_renders_under_it() {
     let session = f.runner.session(&reference).unwrap().unwrap();
     assert!(session.change.pending.is_none());
     assert!(session.compaction.is_some());
-    step(None)
-        .await
-        .unwrap()
-        .expect("the session is compacted");
+    step(None).await.unwrap().expect("the session is compacted");
     assert_eq!(
         mc.calls_to("compaction.setup").len(),
         2,
