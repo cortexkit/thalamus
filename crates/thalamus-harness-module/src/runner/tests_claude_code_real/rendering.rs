@@ -79,7 +79,7 @@ async fn real_claude_code_sends_its_launch_system_text_as_exactly_one_system_blo
     ];
     let mut seen = Vec::new();
     for (session, plan, text) in &cases {
-        // A session's system text is fetched once, at its admission.
+        // A session's system text is fetched once, when its first send admits it.
         rig.provider
             .texts
             .lock()
@@ -170,7 +170,7 @@ fn control_messages(request: &Value) -> (Vec<(usize, Value)>, Value) {
     (system, request["output_config"]["effort"].clone())
 }
 
-/// First test of the rendering, its record half: where 2.1.318 places its per-turn
+/// First test of the rendering, recording where 2.1.318 places its per-turn
 /// `role: system` control message (`{"role":"system","content":[],"output_config":{..}}`)
 /// on a session's first run, on its tool-result steps, and on later runs, when the
 /// `turn.step` hook sets an effort on a later run's first step and on its tool-result
@@ -301,7 +301,7 @@ fn carrying(rig: &Rig, text: &str) -> Vec<Value> {
         .collect()
 }
 
-/// First test of the rendering, its plan-note half: a plan note on a run whose first
+/// First test of the rendering, for plan notes: a plan note on a run whose first
 /// request carries Claude Code's control message (the run's `turn.step` hook set another
 /// effort, so 2.1.318 puts one right after the run's prompt) joins that message: the
 /// request holds one system message after the prompt, with the control message's
@@ -650,7 +650,7 @@ async fn real_claude_code_renders_the_first_run_after_the_deploy_as_before() {
     drop(gateway);
 }
 
-/// First test of the rendering, its `--resume` half on a changed plan: 2.1.318 sends the
+/// First test of the rendering, for a `--resume` on a changed plan: 2.1.318 sends the
 /// session's first launch's system text after every `--resume` relaunch, whatever that
 /// relaunch's `--system-prompt-file` holds (the plan's text changed twice, each change
 /// applied, each followed by two module restarts), and the session file records that text

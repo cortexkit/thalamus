@@ -373,6 +373,17 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_process_exit_ends_its_run_once_after_its_rows",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_senders_message_names_it_when_it_starts",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_cut_and_retried_response_leaves_only_the_stored_answer",
+    # Requests rendered from the plan: the plan-text block a launch and a resume send, where
+    # Claude Code's control message stands, a plan note joined to it, a change applied at
+    # its reconcile point (across a restart and a --resume relaunch), a request without
+    # its plan text held, and the first run after the deploy sent as before.
+    "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_sends_its_launch_system_text_as_exactly_one_system_block",
+    "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_records_where_its_control_message_stands",
+    "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_joins_a_plan_note_to_its_control_message",
+    "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_applies_system_text_and_tools_together_at_the_reconcile_point",
+    "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_holds_a_request_without_its_plan_text",
+    "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_renders_the_first_run_after_the_deploy_as_before",
+    "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_resumes_with_its_first_launchs_system_text",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",

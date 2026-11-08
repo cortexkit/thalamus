@@ -559,8 +559,8 @@ const OPENCODE2_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer
 /// for one of its own commands goes in marked and reaches the model and every reader as
 /// sent (`claude_code::stream::prompt_text`). The host reports each turn's end from
 /// Claude Code's `result` event, and reads serve the messages of Claude Code's own model
-/// requests from its session file. Compaction, notices and rides aren't served yet, so
-/// they aren't declared.
+/// requests from its session file. Compaction and notices (sends delivered with a tool
+/// result, `tool_result` and `turn_system`) aren't served yet, so they aren't declared.
 ///
 /// A head starts as OpenCode 2's does: `harness.host_start` applies the plan and
 /// registers the session with no process and no turn, `session.adopt` makes its first
