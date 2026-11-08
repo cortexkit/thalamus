@@ -586,6 +586,68 @@ impl Runner {
             })
     }
 
+    /// Ask the waiting calls of the host's session `host_session` to hand back for the
+    /// steer `send_id`, once the steer can reach the model request that follows their
+    /// interim results. On OpenCode 2 it can at once: the prompt is in the server's inbox
+    /// before the send is answered. Pi queues a steer only once the extension has claimed
+    /// its push, which moves its receipt past `accepted`, the module's own record of the
+    /// handoff. A call handed back sooner can end on its interim result before then, and
+    /// Pi's next request goes out without the person's message. So on Pi the asks wait
+    /// for the claim, on a task of their own, at most the five seconds a provider has to
+    /// answer a yield. Past that they go out anyway: a yield that finds the steer one step
+    /// late beats a call that is never handed back.
+    fn hand_back_once_the_steer_can_reach(
+        &self,
+        binding: &Binding,
+        session_ref: &str,
+        send_id: &str,
+        provider: Arc<dyn Provider>,
+        host_session: String,
+        reason: &'static str,
+    ) {
+        if binding.harness() != crate::pi_head::HARNESS {
+            crate::native_tools::hand_back(&provider, &host_session, reason);
+            return;
+        }
+        let delivery = self
+            .store
+            .snapshot(session_ref, |tx| tx.send::<SendRecord>(send_id))
+            .ok()
+            .flatten()
+            .map(|send| DeliveryId(send.delivery_id));
+        let receipts = self.receipts.clone();
+        let session_ref = session_ref.to_owned();
+        let send_id = send_id.to_owned();
+        tokio::spawn(async move {
+            let budget = std::time::Duration::from_millis(
+                cortexkit_role_tool_provider::CALL_YIELD_DEADLINE_MS,
+            );
+            let deadline = tokio::time::Instant::now() + budget;
+            loop {
+                let unclaimed = match &delivery {
+                    Some(id) => matches!(
+                        receipts
+                            .record(id)
+                            .map(|receipt| receipt.map(|receipt| receipt.state)),
+                        Ok(None) | Ok(Some(ReceiptState::Accepted))
+                    ),
+                    // The send can't be read: nothing to wait for.
+                    None => false,
+                };
+                if !unclaimed {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(target: "runner", session = %session_ref, send_id, reason,
+                        "steer_unclaimed_at_hand_back: Pi had not claimed the steer within the yield's five seconds; the waiting calls are asked to hand back anyway, and the steer may reach the model a step after their interim results");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            crate::native_tools::hand_back(&provider, &host_session, reason);
+        });
+    }
+
     pub(super) fn delivery_request(
         session: &SessionRecord,
         send: &SendRecord,
@@ -860,7 +922,14 @@ impl Runner {
                 if let (Some((host_session, reason)), Some(provider)) =
                     (hand_back, self.plan_provider())
                 {
-                    crate::native_tools::hand_back(&provider, &host_session, reason);
+                    self.hand_back_once_the_steer_can_reach(
+                        binding,
+                        &session_ref,
+                        &send_id,
+                        provider,
+                        host_session,
+                        reason,
+                    );
                 }
                 self.await_steer_row(&session_ref, &send_id, &mut _guard, send_gate, reply)
                     .await
