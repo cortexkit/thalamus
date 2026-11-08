@@ -2256,3 +2256,133 @@ async fn real_claude_code_runs_a_tool_use_id_two_responses_made_once() {
         .await;
     assert_eq!(next["state"], "completed", "{next}; history: {history}");
 }
+
+/// A run that called a plan tool lists that call on `run.tool_calls`: its key (the answer's
+/// provider message id and the `tool_use` id), its arguments, `succeeded`, its result's
+/// size, the module it ran in, and where the asking message and its result are stored.
+/// Reads with display facts and display rows carry the same key and the schema pin the
+/// tool provider received the call under, and the run's finish is its answer's. All of it
+/// reads the same after a module restart, while the call's record is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_lists_a_runs_tool_calls_with_their_keys_and_pins() {
+    let mut rig = Rig::start("real-claude-code-tool-calls").await;
+    let binding = rig.binding("cc-tool-calls");
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] call echo please", "send_id": "cc-1",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // The answer, and with it the step that called the tool, can be taken in from the
+    // session file after the run's end is reported: wait for the listed call.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let call = loop {
+        let page = rig
+            .call(&binding, "run.tool_calls", json!({"run_id": run}))
+            .await;
+        if let Some(call) = page["calls"]
+            .as_array()
+            .and_then(|calls| calls.first())
+            .filter(|call| call["outcome"] == "succeeded")
+        {
+            assert_eq!(page["calls"].as_array().unwrap().len(), 1, "{page}");
+            break call.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the call was never listed as succeeded: {page}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!(call["name"], "echo", "{call}");
+    assert_eq!(call["args"], json!({"text": "hi"}), "{call}");
+    assert_eq!(call["position"], 0, "{call}");
+    assert_eq!(call["dispatched_to"], "prefrontal-core", "{call}");
+    assert!(
+        call["result_bytes"].as_u64().is_some_and(|n| n > 0),
+        "{call}"
+    );
+    let id = call["tool_call_id"].as_str().unwrap();
+    let key = call["call_key"].as_str().unwrap().to_owned();
+    let (message, tool_use) = key.split_once('/').unwrap();
+    assert!(message.starts_with("msg_"), "{call}");
+    assert_eq!(tool_use, id, "{call}");
+    assert!(
+        call["result_ordinal"].as_u64() > call["ordinal"].as_u64(),
+        "{call}"
+    );
+    // The pin the module dispatched the call under, as its tool provider received it.
+    let provided = rig.provider.requests.lock().unwrap().clone();
+    let (_, sent) = provided
+        .iter()
+        .rev()
+        .find(|(_, body)| body["name"] == "echo")
+        .expect("the tool never ran");
+    let pin = sent["schema_pin"].clone();
+    assert!(
+        pin.as_str().is_some_and(|pin| !pin.is_empty()),
+        "the provider was sent no pin: {sent}"
+    );
+    let finish = rig
+        .call(&binding, "run.result", json!({"run_id": run}))
+        .await["finish"]
+        .clone();
+    let source = super::store::entry_codec::for_harness(crate::claude_code::HARNESS)
+        .unwrap()
+        .finish_source()
+        .unwrap();
+    assert_eq!(
+        finish,
+        serde_json::to_value(
+            cortexkit_role_llm_runner::finish::normalize(source, Some("end_turn"), false).unwrap()
+        )
+        .unwrap()
+    );
+    for when in ["before a restart", "after a restart"] {
+        let page = rig
+            .call(&binding, "run.tool_calls", json!({"run_id": run}))
+            .await;
+        assert_eq!(page["calls"], json!([call]), "{when}");
+        let read = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+            )
+            .await;
+        let times: Vec<Value> = entries(&read)
+            .iter()
+            .flat_map(|entry| entry["tool_times"].as_array().cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(times.len(), 1, "{when}: {read}");
+        assert_eq!(times[0]["call_key"], key, "{when}: {read}");
+        assert_eq!(times[0]["schema_pin"], pin, "{when}: {read}");
+        let display = rig
+            .call(
+                &binding,
+                "session.history",
+                json!({"limit": 50, "form": "display"}),
+            )
+            .await;
+        let parts: Vec<Value> = entries(&display)
+            .iter()
+            .flat_map(|entry| {
+                entry["row"]["parts"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter(|part| part["type"] == "tool_call")
+            .collect();
+        assert_eq!(parts.len(), 1, "{when}: {display}");
+        assert_eq!(parts[0]["call_key"], key, "{when}: {display}");
+        assert_eq!(parts[0]["schema_pin"], pin, "{when}: {display}");
+        if when == "before a restart" {
+            rig.restart().await;
+        }
+    }
+}
