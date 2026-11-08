@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 if [[ $# -lt 2 || $# -gt 3 || $(uname -s) != Linux ]]; then
-    echo "Usage (Linux only): $0 SUBCONSCIOUS_REPOSITORY OPENCODE_BINARY [DAEMON_PIN]" >&2
+    echo "Usage (Linux only): PI_BIN=PI_BINARY $0 SUBCONSCIOUS_REPOSITORY OPENCODE_BINARY [DAEMON_PIN]" >&2
     exit 2
 fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -23,6 +23,21 @@ if [[ ${3:-$pin} != "$pin" ]]; then
 fi
 [[ $(git -C "$repository" rev-parse "$pin^{commit}") == "$pin" ]]
 [[ $("$THALAMUS_OPENCODE2_BIN" --version) == "opencode v2.2.3" ]]
+# The restart-survival step also runs real Pi and Claude Code. Both are checked here, so a
+# missing one stops the script before the kit's long run instead of after it. Claude Code
+# 2.1.318 is staged by its fetch script, which checks the download against its pinned
+# checksums and needs the network only when the binary isn't staged yet.
+if [[ -z ${PI_BIN:-} ]]; then
+    echo "Set PI_BIN to Pi 1.5.0 (pi-extension/thalamus/node_modules/.bin/pi after npm ci)" >&2
+    exit 2
+fi
+PI_BIN="$(realpath "$PI_BIN")"
+export PI_BIN
+[[ $("$PI_BIN" --version) == "1.5.0" ]]
+claude_code_dir="$root/target/claude-code-linux-2.1.318"
+bash "$root/probes/claude-code-linux/fetch.sh" "$claude_code_dir"
+THALAMUS_CLAUDE_CODE_BIN="$claude_code_dir/claude"
+export THALAMUS_CLAUDE_CODE_BIN
 export RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER=''
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/linux-kit}"
 mkdir -p "$CARGO_TARGET_DIR"
@@ -63,6 +78,9 @@ export THALAMUS_SUBCONSCIOUS_ROOT="$sub"
     printf 'Daemon revision: '; git -C "$sub" rev-parse HEAD
     printf 'OpenCode: '; "$THALAMUS_OPENCODE2_BIN" --version
     sha256sum "$THALAMUS_OPENCODE2_BIN"
+    printf 'Pi: '; "$PI_BIN" --version
+    printf 'Claude Code: '; "$THALAMUS_CLAUDE_CODE_BIN" --version
+    sha256sum "$THALAMUS_CLAUDE_CODE_BIN"
     rustc --version
     cargo --version
     python3 --version
@@ -171,10 +189,22 @@ cargo test --locked -p thalamus-harness-module --lib -j "$jobs" -- \
     runner::tests_opencode2_real:: --ignored --nocapture --test-threads=1 \
     2>&1 | tee "$evidence/real-opencode.log"
 real_status=${PIPESTATUS[0]}
+# The restart-survival cases (crates/thalamus-harness-module/tests/restart_survival_real.rs),
+# one at a time: each runs the module under its own daemon, the pin built above, with the
+# real OpenCode 2, Claude Code and Pi checked at the top. Only this step enables the
+# feature the file needs. Its budget covers building the test and every case; past it,
+# timeout stops the run and the step's status is 124.
+restart_budget=${LINUX_KIT_RESTART_SURVIVAL_BUDGET:-60m}
+THALAMUS_SUBCONSCIOUS_BIN="$CK_SUBC_BIN" timeout --kill-after=1m "$restart_budget" \
+    cargo test --locked -p thalamus-harness-module -j "$jobs" \
+    --features restart-survival-real --test restart_survival_real -- \
+    --include-ignored --nocapture --test-threads=1 \
+    2>&1 | tee "$evidence/restart-survival.log"
+restart_status=${PIPESTATUS[0]}
 set -e
-printf 'Exit statuses: kit=%s counts=%s real-OpenCode=%s\n' \
-    "$kit_status" "$counts_status" "$real_status" | tee "$evidence/status.txt"
+printf 'Exit statuses: kit=%s counts=%s real-OpenCode=%s restart-survival=%s\n' \
+    "$kit_status" "$counts_status" "$real_status" "$restart_status" | tee "$evidence/status.txt"
 echo "Evidence retained under $evidence (copy it out before an ephemeral job is removed)."
-if (( kit_status != 0 || counts_status != 0 || real_status != 0 )); then
+if (( kit_status != 0 || counts_status != 0 || real_status != 0 || restart_status != 0 )); then
     exit 1
 fi

@@ -11,6 +11,13 @@ test-support = []
 # the llm-runner conformance probe arms through THALAMUS_RUNNER_CRASH_DIR. Shipped
 # builds never enable it, and without it nothing reads that variable.
 runner-crash-hooks = []
+# Test-only: builds tests/restart_survival_real.rs, the restart-survival cases that run
+# the module under the pinned daemon with real OpenCode 2, Claude Code and Pi. Only the
+# steps that stage those programs enable it: the restart-survival step of
+# probes/harness-llm-runner-conformance/linux-kit.sh runs the file, and scripts/gate.sh
+# lints it without running it. Every other cargo test or nextest run skips the target
+# for want of the feature, so the gate's real-daemon suite never starts those cases.
+restart-survival-real = []
 
 [[bin]]
 name = "ck-thalamus-harness"
@@ -24,6 +31,11 @@ path = "src/main.rs"
 [[bin]]
 name = "harness-native-fixture"
 path = "tests/support/native_fixture.rs"
+
+[[test]]
+name = "restart_survival_real"
+path = "tests/restart_survival_real.rs"
+required-features = ["restart-survival-real"]
 
 [dependencies]
 cortexkit-role-compaction = { workspace = true }

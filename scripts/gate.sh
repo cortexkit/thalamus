@@ -29,6 +29,11 @@ for lock in probes/*/Cargo.lock; do
     || fail "stale lockfile $lock (resolve it without --locked and commit only the added entries)" $T/lock
 done
 cargo clippy --locked --workspace --all-targets -- -D warnings >$T/clippy 2>&1 || fail clippy $T/clippy
+# tests/restart_survival_real.rs builds only with its restart-survival-real feature, so the
+# lint above skips it, as the test steps below do. This lints it without running it:
+# only linux-kit.sh stages the daemon and real hosts its cases need.
+cargo clippy --locked -p thalamus-harness-module --tests --features restart-survival-real -- -D warnings >$T/clippy-restart 2>&1 \
+  || fail "clippy with restart-survival-real" $T/clippy-restart
 step "fmt and clippy passed"
 # Thalamus must also build for Windows. These crates check clean for the GNU target,
 # which the build server has installed; the OpenCode, Pi, Claude Code and Codex host
