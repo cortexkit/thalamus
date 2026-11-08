@@ -605,6 +605,7 @@ struct Beside {
     send_id: Option<String>,
     speaks_for: Option<cortexkit_role_llm_runner::message_marks::SpeaksFor>,
     notice: bool,
+    keep: bool,
     tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
     notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
 }
@@ -640,6 +641,10 @@ pub(super) struct Entry<'a> {
     pub speaks_for: Option<cortexkit_role_llm_runner::message_marks::SpeaksFor>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub notice: bool,
+    /// The owner marked the notice as carrying the person's own words (llm-runner
+    /// `notice_keep`), served beside `notice` wherever it is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep: bool,
     /// The sends that rode this message's tool results, served only when the read asks
     /// for display facts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -876,6 +881,11 @@ impl Runner {
     }
 
     pub(super) async fn read(&self, binding: &Binding, params: &Value) -> Result<String, Refusal> {
+        // A body carrying `tag` is the call-fixed tag selector (llm-runner `tag_read`),
+        // never a page request.
+        if super::tag_read::is_selector(params) {
+            return self.tag_read(binding, params).await;
+        }
         // A caller written for llm-runner 0.7 still names the history line it read from
         // (`lineage_id`); it is ignored, and an `after_mid` without `history_version` is
         // refused like any other stale cursor.
@@ -1165,6 +1175,7 @@ impl Runner {
                 send_id: beside.send_id,
                 speaks_for: beside.speaks_for,
                 notice: beside.notice,
+                keep: beside.keep,
                 notices: beside.notices,
                 tool_times: beside.tool_times,
                 completed_at,
@@ -1564,6 +1575,7 @@ impl Runner {
             beside.send_id = facts.send_id;
             beside.speaks_for = facts.marks.speaks_for;
             beside.notice = facts.marks.notice;
+            beside.keep = facts.marks.keep;
         }
         if !options.display_facts {
             return Ok(beside);
@@ -1706,6 +1718,7 @@ impl Runner {
             send_id: beside.send_id,
             speaks_for: beside.speaks_for,
             notice: beside.notice,
+            keep: beside.keep,
             notices: beside.notices,
             tool_times: beside.tool_times,
             completed_at,
