@@ -204,8 +204,6 @@ fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>
     for (name, value) in object
         .iter()
         .filter(|(k, v)| !matches!(k.as_str(), "send_id" | DEADLINE_FIELD) && !v.is_null())
-        // A false `keep` is the same send as one without it (llm-runner `notice_keep`).
-        .filter(|(k, v)| !(k.as_str() == "keep" && **v == Value::Bool(false)))
     {
         fields.insert(name.clone(), digest(name, value)?);
     }
@@ -215,13 +213,27 @@ fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>
     Ok(fields)
 }
 
-/// The first member, by name, whose digest differs between two sends.
+/// The first member, by name, whose digest differs between two sends. A `notice` or
+/// `keep` mark that is `false` is the same send as one without it (llm-runner
+/// `message_marks`, `notice_keep`), so a retry that flips between the two replays.
+/// Records hold such a mark's digest as it was sent, so it is set aside here, on both
+/// sides, never left out of what is stored: a record kept before this rule still
+/// matches its exact retry.
 fn reused_field(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Option<String> {
+    let unset = composition_digest(&Value::Bool(false)).ok();
+    let member = |fields: &BTreeMap<String, String>, name: &str| -> Option<String> {
+        fields
+            .get(name)
+            .filter(|digest| {
+                !(matches!(name, "notice" | "keep") && Some(*digest) == unset.as_ref())
+            })
+            .cloned()
+    };
     // Records stored before deadlines left the comparison still hold one.
     old.keys()
         .chain(new.keys())
         .filter(|k| k.as_str() != DEADLINE_FIELD)
-        .filter(|k| old.get(*k) != new.get(*k))
+        .filter(|k| member(old, k) != member(new, k))
         .min()
         .cloned()
 }

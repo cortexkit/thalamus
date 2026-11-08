@@ -65,6 +65,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::a_plan_named_sender_stops_a_running_pi_turn",
     # The same on a Pi head: each module-sent message names its send's own key.
     "thalamus-harness-module pi_head::open::tests::real_pi_module_messages_name_their_send_ids",
+    # The same Pi: a plan tool call's tag read answers the person's message its request
+    # showed under that number, with the app's client_message_id.
+    "thalamus-harness-module pi_head::open::tests::real_pi_tag_read_answers_a_person_message",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_plan_change_at_the_next_run",
     # The same Pi: a deferred plan change keeps the old surface on the same model and
     # applies at the run after the person switches Pi to another model.
@@ -245,6 +248,10 @@ LOCAL_HOST_BINARY = {
     # Each module-sent message names its send's own key beside its sender on opted-in
     # reads and raw history, and an unkeyed send from a plan-named sender is refused.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_module_messages_name_their_send_ids",
+    # A plan tool call's tag read answers the person's message its request showed under
+    # that number, with the app's client_message_id, also after a cut took the message
+    # out of later requests; a call made after the cut gets unknown_tag.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tag_read_answers_a_person_message_through_a_cut",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back",
     # A stored photo reads back with media: "media_refs" as the descriptors media_ref, on
     # session.read and raw session.history, and its bytes by that ref's digest.

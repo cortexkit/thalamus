@@ -454,3 +454,69 @@ mod notice_keep {
         );
     }
 }
+
+/// A send's retry identity under its `send_id` takes in its marks, with a false `notice`
+/// or `keep` the same as none: a retry that flips between the two replays the first
+/// answer, one that drops a true mark is refused `send_id_reuse` naming the mark, and
+/// one with identical marks replays.
+mod mark_retries {
+    use super::*;
+
+    fn with(send_id: &str, marks: Value) -> Value {
+        let mut sent = send("marked words", send_id);
+        sent.as_object_mut()
+            .unwrap()
+            .extend(marks.as_object().unwrap().clone());
+        sent
+    }
+
+    #[tokio::test]
+    async fn a_notice_re_sent_without_its_notice_is_refused_naming_notice() {
+        let f = fixture();
+        f.call(&owner(), "session.send", with("n", json!({"notice": true})))
+            .await
+            .unwrap();
+        let refused = f
+            .call(&owner(), "session.send", with("n", json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, errors::SEND_ID_REUSE, "{refused:?}");
+        assert_eq!(refused.detail.unwrap()["field"], "notice");
+    }
+
+    #[tokio::test]
+    async fn a_false_mark_and_no_mark_are_the_same_send() {
+        for (first, retry) in [
+            (json!({"notice": false}), json!({})),
+            (json!({}), json!({"notice": false})),
+            (json!({"keep": false}), json!({})),
+            (json!({"notice": true}), json!({"notice": true, "keep": false})),
+        ] {
+            let f = fixture();
+            let answer = f
+                .call(&owner(), "session.send", with("f", first.clone()))
+                .await
+                .unwrap();
+            let again = f
+                .call(&owner(), "session.send", with("f", retry.clone()))
+                .await
+                .unwrap_or_else(|refusal| panic!("{first} then {retry}: {refusal:?}"));
+            assert_eq!(again["run_id"], answer["run_id"], "{first} then {retry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_marks_replay() {
+        let f = fixture();
+        let marks = json!({"notice": true, "keep": true});
+        let answer = f
+            .call(&owner(), "session.send", with("same", marks.clone()))
+            .await
+            .unwrap();
+        let again = f
+            .call(&owner(), "session.send", with("same", marks))
+            .await
+            .unwrap();
+        assert_eq!(again["run_id"], answer["run_id"]);
+    }
+}
