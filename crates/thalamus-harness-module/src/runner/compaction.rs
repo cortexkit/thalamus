@@ -144,7 +144,7 @@ impl Runner {
         let output_reserve = output_reserve(context_window, output_limit);
         // Only a provider whose auth plugin reports its cache touches gives the runner a
         // clock that can prove the cache expired (`cache_policy`).
-        let detects_cache_expiry = self.lists_cache_provider(&model.provider);
+        let detects_cache_expiry = self.lists_cache_provider(&session.harness, &model.provider);
         Ok(Some(Facts {
             provider: item.provider.clone(),
             preset: item.preset.clone(),

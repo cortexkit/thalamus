@@ -481,13 +481,37 @@ pub(super) fn pi_entry_time(entry: &Value) -> Option<u64> {
         .and_then(|stamp| u64::try_from(stamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok())
 }
 
+/// Finds the schema pin a call ran under (the digest of the tool definition the plan
+/// froze for it), by its served key and its call id.
+type PinOf<'a> = &'a dyn Fn(&super::call_identity::Keyed, &str) -> Result<Option<String>, Refusal>;
+
+/// Each tool call's times in `message`, with its key, carrier and schema pin. `served` is
+/// each call's served key, in the order the message holds its calls
+/// (`call_identity::CallKeys::of_message`); `pin` finds the schema pin a keyed call ran
+/// under.
 fn tool_times(
     harness: &str,
     message: &Value,
-    pin: &dyn Fn(&str) -> Result<Option<String>, Refusal>,
+    served: &[(String, Option<super::call_identity::Keyed>)],
+    pin: PinOf<'_>,
     answers: &BTreeMap<String, u64>,
 ) -> Result<Vec<cortexkit_role_llm_runner::read::ToolTime>, Refusal> {
     use cortexkit_role_llm_runner::read::ToolTime;
+    let keyed = |mut call: ToolTime,
+                 keyed: &Option<super::call_identity::Keyed>,
+                 id: &str|
+     -> Result<ToolTime, Refusal> {
+        if let Some(keyed) = keyed {
+            if let Some(pin) = pin(keyed, id)? {
+                call = call.with_schema_pin(pin);
+            }
+            call = call.with_call_key(&keyed.key);
+            if let Some(carrier) = &keyed.carrier {
+                call = call.with_call_carrier(carrier);
+            }
+        }
+        Ok(call)
+    };
     if harness == crate::opencode2::HARNESS {
         // OpenCode 2 stores a tool's times on its item: `ran` when it started running and
         // `completed` when it ended.
@@ -496,8 +520,9 @@ fn tool_times(
             .into_iter()
             .flatten()
             .filter(|item| item["type"] == "tool")
-            .filter_map(|item| item["id"].as_str().map(|id| (item, id)))
-            .map(|(item, id)| {
+            .zip(served)
+            .filter(|(_, (id, _))| !id.is_empty())
+            .map(|(item, (id, served))| {
                 let time = &item["time"];
                 let mut call = ToolTime::new(id);
                 if let Some(start) = time["ran"].as_u64() {
@@ -509,21 +534,16 @@ fn tool_times(
                 if let Some(why) = opencode2_unanswered(item) {
                     call = call.with_unanswered(why);
                 }
-                if let Some(key) = super::call_identity::opencode2_key(message, item) {
-                    if let Some(pin) = pin(&key)? {
-                        call = call.with_schema_pin(pin);
-                    }
-                    call = call.with_call_key(key);
-                }
-                Ok(call)
+                keyed(call, served, id)
             })
             .collect();
     }
-    if harness == "pi" {
+    if harness == crate::pi_head::HARNESS {
         let made = pi_entry_time(message);
-        return super::call_identity::pi_calls(message)
-            .filter_map(|block| block["id"].as_str())
-            .map(|id| {
+        return served
+            .iter()
+            .filter(|(id, _)| !id.is_empty())
+            .map(|(id, served)| {
                 let mut call = ToolTime::new(id);
                 if let Some(at) = made {
                     call = call.with_started_at(at);
@@ -531,18 +551,7 @@ fn tool_times(
                 if let Some(at) = answers.get(id) {
                     call = call.with_finished_at(*at);
                 }
-                if let Some(key) = super::call_identity::pi_key(message, id) {
-                    // A call an older extension ran was recorded under its call id alone.
-                    let pinned = match pin(&key)? {
-                        Some(pin) => Some(pin),
-                        None => pin(id)?,
-                    };
-                    if let Some(pin) = pinned {
-                        call = call.with_schema_pin(pin);
-                    }
-                    call = call.with_call_key(key);
-                }
-                Ok(call)
+                keyed(call, served, id)
             })
             .collect();
     }
@@ -561,13 +570,9 @@ fn tool_times(
             if let Some(end) = time["end"].as_u64() {
                 call = call.with_finished_at(end);
             }
-            if let Some(key) = super::call_identity::key(part) {
-                if let Some(pin) = pin(key)? {
-                    call = call.with_schema_pin(pin);
-                }
-                call = call.with_call_key(key);
-            }
-            Ok(call)
+            let own = super::call_identity::key(part)
+                .map(|key| super::call_identity::Keyed::own(key.to_owned()));
+            keyed(call, &own, id)
         })
         .collect()
 }
@@ -894,7 +899,7 @@ impl Runner {
                 "include_display_facts",
             ],
         )?;
-        let declared = super::groups_for_harness(self.mode, binding.harness());
+        let declared = super::groups_for_harness(binding.harness());
         request
             .check_display_facts(declared)
             .map_err(Refusal::invalid)?;
@@ -1148,6 +1153,7 @@ impl Runner {
                 tool_calls: self.store.snapshot(session_ref, |tx| {
                     super::call_identity::attribution(
                         tx,
+                        &super::call_identity::CallKeys::of(session),
                         &serde_json::from_str(row.raw.get())
                             .map_err(|_| rusqlite::Error::InvalidQuery)?,
                     )
@@ -1572,13 +1578,21 @@ impl Runner {
         } else {
             BTreeMap::new()
         };
+        let keys = super::call_identity::CallKeys::of(session);
+        let served = self.store.snapshot(session_ref, |tx| {
+            keys.of_message(&super::call_identity::index_of(tx), message)
+        })?;
+        let pi = session.harness == crate::pi_head::HARNESS;
         beside.tool_times = tool_times(
             &session.harness,
             message,
-            &|key| {
+            &served,
+            &|keyed, id| {
                 Ok(self
                     .store
-                    .snapshot(session_ref, |tx| tx.call_dispatch(key))?
+                    .snapshot(session_ref, |tx| {
+                        super::call_identity::dispatch_of(tx, keyed, id, pi)
+                    })?
                     .map(|(_, pin)| pin))
             },
             &answers,
@@ -1679,7 +1693,11 @@ impl Runner {
             written_at: found.written_at,
             delivered_as,
             tool_calls: self.store.snapshot(session_ref, |tx| {
-                super::call_identity::attribution(tx, base)
+                super::call_identity::attribution(
+                    tx,
+                    &super::call_identity::CallKeys::of(session),
+                    base,
+                )
             })?,
             run,
             rich_ui,
@@ -1857,7 +1875,7 @@ impl Runner {
         if let Some(model) = self.head_model(&session_ref, &session).await? {
             meta = meta.with_model(model);
         }
-        let declared = super::delivery_describe(self.mode, &session.harness)
+        let declared = super::delivery_describe(&session.harness)
             .delivery_order_modes
             .unwrap_or_default();
         if let Some(sender) = head_sender(binding, &session, &declared) {
@@ -2250,9 +2268,16 @@ mod loop_tests {
         assert_eq!(completed_at("pi", &stopped, "user", &unfinished), None);
     }
 
+    /// The served keys of `message`'s calls in session `ses`, which imported no calls.
+    fn served_in(message: &Value) -> Vec<(String, Option<super::super::call_identity::Keyed>)> {
+        super::super::call_identity::CallKeys::native("ses")
+            .of_message(&|_| Ok(None), message)
+            .unwrap()
+    }
+
     /// A Pi call's times are the times Pi stored the reply making it and the call's own
-    /// result entry, and its key names the reply. A schema pin recorded under the call id
-    /// alone, by an extension that didn't send the key, is still found.
+    /// result entry, and its key names the session and the reply. A schema pin recorded
+    /// under the call id alone, by an extension that didn't send the key, is still found.
     #[test]
     fn pi_tool_times_come_from_the_reply_and_its_result_entries() {
         let message = json!({"type":"message","id":"e7","parentId":"e6",
@@ -2261,27 +2286,27 @@ mod loop_tests {
                 {"type":"toolCall","id":"call_0","name":"read","arguments":{}},
                 {"type":"toolCall","id":"call_1","name":"read","arguments":{}}]}});
         let answers = BTreeMap::from([("call_0".to_owned(), 1_793_788_542_000)]);
-        let pin = |key: &str| {
-            Ok(match key {
-                "e7/call_0" => Some("pin-keyed".to_owned()),
-                "call_1" => Some("pin-by-id".to_owned()),
+        let pin = |keyed: &super::super::call_identity::Keyed, id: &str| {
+            Ok(match (keyed.key.as_str(), id) {
+                ("ses/e7/call_0", _) => Some("pin-keyed".to_owned()),
+                (_, "call_1") => Some("pin-by-id".to_owned()),
                 _ => None,
             })
         };
-        let times = tool_times("pi", &message, &pin, &answers).unwrap();
+        let times = tool_times("pi", &message, &served_in(&message), &pin, &answers).unwrap();
         assert_eq!(
             serde_json::to_value(&times).unwrap(),
             json!([
                 {"tool_call_id":"call_0","started_at":1_793_788_541_765_u64,
-                    "finished_at":1_793_788_542_000_u64,"call_key":"e7/call_0","schema_pin":"pin-keyed"},
+                    "finished_at":1_793_788_542_000_u64,"call_key":"ses/e7/call_0","schema_pin":"pin-keyed"},
                 {"tool_call_id":"call_1","started_at":1_793_788_541_765_u64,
-                    "call_key":"e7/call_1","schema_pin":"pin-by-id"}
+                    "call_key":"ses/e7/call_1","schema_pin":"pin-by-id"}
             ])
         );
         // A reply cut off before Pi ran its calls: no keys, and no answers.
         let mut cut = message.clone();
         cut["message"]["stopReason"] = json!("aborted");
-        let times = tool_times("pi", &cut, &pin, &BTreeMap::new()).unwrap();
+        let times = tool_times("pi", &cut, &served_in(&cut), &pin, &BTreeMap::new()).unwrap();
         assert!(times.iter().all(|time| time.call_key.is_none()
             && time.schema_pin.is_none()
             && time.finished_at.is_none()));
@@ -2295,9 +2320,16 @@ mod loop_tests {
                 "state":{"status":"completed","input":{},"content":[]}},
             {"type":"tool","id":"call_2","name":"bash","time":{"created":11},
                 "state":{"status":"running","input":{}}}]});
-        let pin = |_: &str| Ok(Some("tp1:read:abc:1".to_owned()));
-        let times =
-            tool_times(crate::opencode2::HARNESS, &message, &pin, &BTreeMap::new()).unwrap();
+        let pin =
+            |_: &super::super::call_identity::Keyed, _: &str| Ok(Some("tp1:read:abc:1".to_owned()));
+        let times = tool_times(
+            crate::opencode2::HARNESS,
+            &message,
+            &served_in(&message),
+            &pin,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         assert_eq!(
             serde_json::to_value(&times).unwrap(),
             json!([
@@ -2323,7 +2355,8 @@ mod loop_tests {
         let times = tool_times(
             crate::opencode2::HARNESS,
             &message,
-            &|_| Ok(None),
+            &served_in(&message),
+            &|_, _| Ok(None),
             &BTreeMap::new(),
         )
         .unwrap();

@@ -1,72 +1,28 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// A process identity chosen by the daemon's command line, never by its environment.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ModuleMode {
-    #[default]
-    OpenCode,
-    PiHeads,
+/// The module's configuration file: the file `THALAMUS_HARNESS_CONFIG` names, or
+/// `config.json` in the data folder `root`. Each section is read where it is used.
+fn config_path(root: &Path) -> PathBuf {
+    std::env::var_os("THALAMUS_HARNESS_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("config.json"))
 }
 
-/// Which identity this process runs as, set once at start before any route opens.
-static RUNNING: std::sync::OnceLock<ModuleMode> = std::sync::OnceLock::new();
-
-impl ModuleMode {
-    /// Record this process's identity. Outgoing routes attest it with the daemon's
-    /// launch nonce, which the daemon issued for exactly this module id.
-    pub fn enter(self) {
-        let _ = RUNNING.set(self);
-    }
-
-    /// The identity this process attests on outgoing routes.
-    pub fn running() -> Self {
-        RUNNING.get().copied().unwrap_or_default()
-    }
-
-    pub const fn module_id(self) -> &'static str {
-        match self {
-            Self::OpenCode => crate::MODULE_ID,
-            Self::PiHeads => crate::PI_MODULE_ID,
-        }
-    }
-
-    pub fn paths(self, cortexkit_data: &Path) -> InstancePaths {
-        let data = cortexkit_data.join(self.module_id());
-        InstancePaths {
-            store: data.join("store.db"),
-            config: data.join("config.json"),
-            pin: data.join("host-supervisor"),
-            data,
-        }
-    }
-
-    pub fn install_logging(self) -> Option<cortexkit_log::Handle> {
-        crate::logging::install_for(self.module_id())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InstancePaths {
-    pub data: PathBuf,
-    pub store: PathBuf,
-    pub config: PathBuf,
-    /// The supervisor pins the build inside this instance-owned directory.
-    pub pin: PathBuf,
-}
-
-/// thalamus-pi's operator configuration, `config.json` in its data folder. A missing file
-/// and `{}` are the same; any field but `hosted_heads` is refused by name, and the OpenCode
-/// mode's settings never apply here.
+/// The `pi` section of the module's configuration file. With it, the module hosts Pi
+/// heads: it registers the Pi host, listens on the Pi attach endpoint and runs the
+/// hosted-head supervisor. Without it, none of those start. `{}` hosts Pi heads that
+/// attach by themselves and starts no listed head; any field but `hosted_heads` is
+/// refused by name.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PiHeadsConfig {
+pub struct PiConfig {
     /// How listed heads are started. Without it no hosted head starts.
     #[serde(default)]
     pub hosted_heads: Option<HostedHeadsConfig>,
 }
 
-/// What thalamus-pi needs to start the Pi heads listed with
+/// What the module needs to start the Pi heads listed with
 /// `ck-thalamus-harness pi-head add`. Each head's Pi gets an environment built from
 /// nothing, so everything it needs from outside its own folders is named here.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
@@ -97,23 +53,33 @@ const HEAD_LAUNCH_ENV: &[&str] = &[
 /// would take that path instead of attaching (`pi-extension/thalamus/index.ts`).
 const EXTENSION_LAUNCH_PREFIXES: &[&str] = &["THALAMUS_BRIDGE_", "THALAMUS_PI_"];
 
-impl PiHeadsConfig {
-    /// Read `path`, refusing a field this build doesn't know, a relative `pi` or `node`,
-    /// and an `env` name the launch sets itself, each by name.
-    pub fn read(path: &Path) -> Result<Self, crate::Error> {
+impl PiConfig {
+    /// The `pi` section of the module's configuration file in `root`, or `None` when the
+    /// file or the section is missing. Other sections are not read here.
+    pub fn configured(root: &Path) -> Result<Option<Self>, crate::Error> {
+        Self::read_file(&config_path(root))
+    }
+
+    /// Read the `pi` section of `path`, refusing a field this build doesn't know, a
+    /// relative `pi` or `node`, and an `env` name the launch sets itself, each by name.
+    pub fn read_file(path: &Path) -> Result<Option<Self>, crate::Error> {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default())
-            }
-            Err(error) => return Err(format!("Pi heads config {}: {error}", path.display()).into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("module config {}: {error}", path.display()).into()),
         };
-        let config: Self = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("Pi heads config {}: {error}", path.display()))?;
+        let file: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("module config {}: {error}", path.display()))?;
+        let section = match file.get("pi") {
+            None | Some(serde_json::Value::Null) => return Ok(None),
+            Some(section) => section,
+        };
+        let config: Self = serde_json::from_value(section.clone())
+            .map_err(|error| format!("module config {}: pi: {error}", path.display()))?;
         if let Some(hosted) = &config.hosted_heads {
             hosted.check()?;
         }
-        Ok(config)
+        Ok(Some(config))
     }
 }
 
@@ -122,7 +88,7 @@ impl HostedHeadsConfig {
         for (field, path) in [("pi", &self.pi), ("node", &self.node)] {
             if !path.is_absolute() {
                 return Err(format!(
-                    "Pi heads config: hosted_heads.{field} must be an absolute path, not {}",
+                    "module config: pi.hosted_heads.{field} must be an absolute path, not {}",
                     path.display()
                 ));
             }
@@ -130,12 +96,12 @@ impl HostedHeadsConfig {
         for name in self.env.keys() {
             if name.is_empty() || name.contains(['=', '\0']) {
                 return Err(format!(
-                    "Pi heads config: hosted_heads.env has {name:?}, which isn't a variable name"
+                    "module config: pi.hosted_heads.env has {name:?}, which isn't a variable name"
                 ));
             }
             if HEAD_LAUNCH_ENV.contains(&name.as_str()) {
                 return Err(format!(
-                    "Pi heads config: hosted_heads.env may not set {name}; the launch sets it"
+                    "module config: pi.hosted_heads.env may not set {name}; the launch sets it"
                 ));
             }
             if EXTENSION_LAUNCH_PREFIXES
@@ -143,7 +109,7 @@ impl HostedHeadsConfig {
                 .any(|prefix| name.starts_with(prefix))
             {
                 return Err(format!(
-                    "Pi heads config: hosted_heads.env may not set {name}; the Thalamus extension would take its module-launched path instead of attaching"
+                    "module config: pi.hosted_heads.env may not set {name}; the Thalamus extension would take its module-launched path instead of attaching"
                 ));
             }
         }
@@ -168,10 +134,7 @@ impl VaultRelayConfig {
     /// `THALAMUS_HARNESS_CONFIG` names, or `config.json` in the data folder `root`, as
     /// the other sections are read. Other sections are not read here.
     pub fn read(root: &Path) -> Result<Self, crate::Error> {
-        let path = std::env::var_os("THALAMUS_HARNESS_CONFIG")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| root.join("config.json"));
-        Self::read_file(&path)
+        Self::read_file(&config_path(root))
     }
 
     fn read_file(path: &Path) -> Result<Self, crate::Error> {
@@ -223,25 +186,33 @@ mod tests {
         assert!(refused.contains("socket"), "{refused}");
     }
 
-    fn read(text: &str) -> Result<PiHeadsConfig, String> {
+    fn read(text: &str) -> Result<Option<PiConfig>, String> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::write(&path, text).unwrap();
-        PiHeadsConfig::read(&path).map_err(|error| error.to_string())
+        PiConfig::read_file(&path).map_err(|error| error.to_string())
     }
 
+    /// Without a `pi` section the module hosts no Pi heads; with one, its `hosted_heads`
+    /// say how listed heads start, and the other sections are not the Pi section's business.
     #[test]
-    fn pi_heads_config_takes_only_the_hosted_heads_section() {
+    fn the_pi_section_takes_only_hosted_heads() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            PiHeadsConfig::read(&dir.path().join("absent.json")).unwrap(),
-            PiHeadsConfig::default()
+            PiConfig::read_file(&dir.path().join("absent.json")).unwrap(),
+            None
         );
-        assert_eq!(read("{}").unwrap(), PiHeadsConfig::default());
+        assert_eq!(read("{}").unwrap(), None);
+        assert_eq!(read(r#"{"opencode2": {}, "pi": null}"#).unwrap(), None);
+        assert_eq!(
+            read(r#"{"opencode2": {}, "pi": {}}"#).unwrap(),
+            Some(PiConfig::default())
+        );
         let config = read(
-            r#"{"hosted_heads": {"pi": "/opt/pi/bin/pi", "node": "/opt/node/bin",
-                "env": {"CLAUSTRUM_SUBC_CONNECTION": "/run/claustrum.json"}}}"#,
+            r#"{"pi": {"hosted_heads": {"pi": "/opt/pi/bin/pi", "node": "/opt/node/bin",
+                "env": {"CLAUSTRUM_SUBC_CONNECTION": "/run/claustrum.json"}}}}"#,
         )
+        .unwrap()
         .unwrap();
         let hosted = config.hosted_heads.unwrap();
         assert_eq!(hosted.pi, Path::new("/opt/pi/bin/pi"));
@@ -251,44 +222,47 @@ mod tests {
             "/run/claustrum.json"
         );
         // `env` may be left out.
-        assert!(read(r#"{"hosted_heads": {"pi": "/p", "node": "/n"}}"#)
-            .unwrap()
-            .hosted_heads
-            .unwrap()
-            .env
-            .is_empty());
+        assert!(
+            read(r#"{"pi": {"hosted_heads": {"pi": "/p", "node": "/n"}}}"#)
+                .unwrap()
+                .unwrap()
+                .hosted_heads
+                .unwrap()
+                .env
+                .is_empty()
+        );
     }
 
     #[test]
-    fn pi_heads_config_refuses_by_name() {
+    fn the_pi_section_refuses_by_name() {
         for (text, named) in [
-            (r#"{"opencode2": {}}"#, "opencode2"),
+            (r#"{"pi": {"opencode2": {}}}"#, "opencode2"),
             (
-                r#"{"hosted_heads": {"pi": "/p", "node": "/n", "extra": 1}}"#,
+                r#"{"pi": {"hosted_heads": {"pi": "/p", "node": "/n", "extra": 1}}}"#,
                 "extra",
             ),
             (
-                r#"{"hosted_heads": {"pi": "bin/pi", "node": "/n"}}"#,
+                r#"{"pi": {"hosted_heads": {"pi": "bin/pi", "node": "/n"}}}"#,
                 "hosted_heads.pi",
             ),
             (
-                r#"{"hosted_heads": {"pi": "/p", "node": "node"}}"#,
+                r#"{"pi": {"hosted_heads": {"pi": "/p", "node": "node"}}}"#,
                 "hosted_heads.node",
             ),
             (
-                r#"{"hosted_heads": {"pi": "/p", "node": "/n", "env": {"HOME": "/x"}}}"#,
+                r#"{"pi": {"hosted_heads": {"pi": "/p", "node": "/n", "env": {"HOME": "/x"}}}}"#,
                 "HOME",
             ),
             (
-                r#"{"hosted_heads": {"pi": "/p", "node": "/n", "env": {"PI_ANTHROPIC_AUTH_FILE": "/x"}}}"#,
+                r#"{"pi": {"hosted_heads": {"pi": "/p", "node": "/n", "env": {"PI_ANTHROPIC_AUTH_FILE": "/x"}}}}"#,
                 "PI_ANTHROPIC_AUTH_FILE",
             ),
             (
-                r#"{"hosted_heads": {"pi": "/p", "node": "/n", "env": {"THALAMUS_BRIDGE_URL": "/x"}}}"#,
+                r#"{"pi": {"hosted_heads": {"pi": "/p", "node": "/n", "env": {"THALAMUS_BRIDGE_URL": "/x"}}}}"#,
                 "THALAMUS_BRIDGE_URL",
             ),
             (
-                r#"{"hosted_heads": {"pi": "/p", "node": "/n", "env": {"THALAMUS_PI_VERSION": "1"}}}"#,
+                r#"{"pi": {"hosted_heads": {"pi": "/p", "node": "/n", "env": {"THALAMUS_PI_VERSION": "1"}}}}"#,
                 "THALAMUS_PI_VERSION",
             ),
         ] {

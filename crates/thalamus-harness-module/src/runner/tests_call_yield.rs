@@ -579,7 +579,7 @@ async fn a_handed_back_calls_result_reaches_the_session_after_a_restart() {
     let scope = session.launch.scope.clone().unwrap();
     // An earlier run of the module sent the call, and its provider handed it back.
     let key = "msg_1/call_1";
-    let carrier = crate::config::ModuleMode::running().module_id();
+    let carrier = crate::MODULE_ID;
     let record = store::tool_call_records::ToolCallRecord {
         call_key: key.into(),
         tool_call_id: "call_1".into(),
@@ -816,7 +816,7 @@ async fn handed_back(provider: &FakeProvider, key: &str) {
 /// the scope its route was opened with, as the provider does once the work finishes. The
 /// custodian is the module this process runs as, which carried the call.
 fn finish(provider: &FakeProvider, key: &str, text: &str) {
-    let carrier = crate::config::ModuleMode::running().module_id();
+    let carrier = crate::MODULE_ID;
     let scope = provider
         .opened
         .lock()

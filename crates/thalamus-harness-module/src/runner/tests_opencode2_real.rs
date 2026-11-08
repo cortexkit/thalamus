@@ -3988,10 +3988,7 @@ async fn real_opencode2_held_tool_call_survives_a_module_restart() {
         &scope.scope_ref,
         scope.epoch,
         // The custodian is the module this process runs as, which carried the call.
-        format!(
-            "reserved:{}",
-            crate::config::ModuleMode::running().module_id()
-        ),
+        format!("reserved:{}", crate::MODULE_ID),
         &call_key,
         "consented-after-restart",
         1_780_000_000_000,

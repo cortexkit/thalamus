@@ -235,7 +235,7 @@ def request_at(index):
 
 class Scratch:
     def __init__(self, pi_binary, provider_port, bridge_port, bridge_token):
-        self.root = Path(tempfile.mkdtemp(prefix="thalamus-pi-probe-"))
+        self.root = Path(tempfile.mkdtemp(prefix="thalamus-harness-pi-probe-"))
         self.pi = pi_binary
         self.home = self.root / "home"
         self.agent = self.root / "agent"

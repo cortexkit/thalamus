@@ -248,14 +248,13 @@ async fn the_compaction_provider_hears_of_the_history_once_it_is_all_in() {
         reference: OnceLock::new(),
         gate,
     });
-    let runner = Runner::with_mode_and_clock(
+    let runner = Runner::with_hosts_and_clock(
         store.clone(),
         crate::high_water::test_handle(&store),
         ledger,
         BTreeMap::from([("pi".into(), host.clone() as Arc<dyn host::Host>)]),
         None,
         Arc::new(|| 1_000_000),
-        crate::config::ModuleMode::PiHeads,
     )
     .unwrap();
     runner
@@ -381,14 +380,13 @@ async fn pi_adopt_during_a_long_journal_handover() {
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("pi.db"));
     let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone()).unwrap());
-    let runner = Runner::with_mode_and_clock(
+    let runner = Runner::with_hosts_and_clock(
         store.clone(),
         crate::high_water::test_handle(&store),
         ledger,
         BTreeMap::from([("pi".into(), host.clone() as Arc<dyn host::Host>)]),
         None,
         Arc::new(|| 1_000_000),
-        crate::config::ModuleMode::PiHeads,
     )
     .unwrap();
     runner

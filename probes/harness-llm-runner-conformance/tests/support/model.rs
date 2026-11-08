@@ -195,6 +195,27 @@ pub fn install(shared: &Shared, session: &str, script: Script) {
     state.scripts.insert(id, script);
 }
 
+/// Adds `turns` after the turns of `session`'s script. The model picks a request's turn by
+/// how many replies the request's history holds, so a session that already ran its script
+/// answers its next requests with these.
+pub fn append(shared: &Shared, session: &str, turns: Vec<ScriptedTurn>) {
+    let mut state = shared.0.lock().unwrap();
+    let id = model_id(&mut state, session);
+    for turn in &turns {
+        for part in &turn.parts {
+            if let ScriptedPart::ToolCall(call) = part {
+                state.calls.insert(call.arguments.to_string(), call.clone());
+            }
+        }
+    }
+    state
+        .scripts
+        .entry(id)
+        .or_insert_with(|| Script { turns: Vec::new() })
+        .turns
+        .extend(turns);
+}
+
 /// The request's output cap, as both OpenAI-compatible and Anthropic requests name it.
 pub fn output_cap(request: &Value) -> Option<u64> {
     request["max_tokens"].as_u64()

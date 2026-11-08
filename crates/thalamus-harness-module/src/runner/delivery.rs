@@ -124,16 +124,15 @@ pub(crate) trait PartNumbers: Send + Sync {
 }
 
 /// `numbering` answers the tag numbers the session's next model request shows; it is
-/// asked only when the send uses a template. `mode` names the runner, whose groups and
-/// delivery modes the send is checked against.
+/// asked only when the send uses a template. The send is checked against the groups and
+/// delivery modes of its session's harness.
 pub(super) fn prepare(
     binding: &Binding,
     session: Option<&SessionRecord>,
     request: &SendRequest,
-    mode: crate::config::ModuleMode,
     numbering: impl FnOnce() -> Result<Option<Arc<dyn PartNumbers>>, Refusal>,
 ) -> Result<(String, String, Option<OrderedSend>), Refusal> {
-    let groups = super::groups_for_harness(mode, binding.harness());
+    let groups = super::groups_for_harness(binding.harness());
     let caller = sender(binding)?;
     let plan_senders = match session {
         Some(session) => (*session.senders).clone(),
@@ -195,7 +194,7 @@ pub(super) fn prepare(
         ..
     }) = list
     {
-        check_declared(&modes, &super::delivery_describe(mode, binding.harness()))?;
+        check_declared(&modes, &super::delivery_describe(binding.harness()))?;
         Some(OrderedSend {
             modes,
             sender: caller,
@@ -233,7 +232,6 @@ pub(super) fn choose(
     busy: bool,
     tool_due: bool,
     turn_system: bool,
-    mode: crate::config::ModuleMode,
     harness: &str,
 ) -> Option<Mode> {
     let mut boundary = if busy {
@@ -248,7 +246,7 @@ pub(super) fn choose(
         boundary = boundary.with_turn_system();
     }
     order::choose(
-        &declared_modes(&ordered.modes, &super::delivery_describe(mode, harness)),
+        &declared_modes(&ordered.modes, &super::delivery_describe(harness)),
         &boundary,
     )
 }

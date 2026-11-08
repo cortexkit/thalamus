@@ -605,8 +605,8 @@ impl Runner {
             return Err(unkeyed(binding, self.session(&session_ref)?.as_ref()));
         }
         super::attachments::upload_ids(&object)?;
-        let media_only_send = super::groups_for_harness(self.mode, binding.harness())
-            .contains(&groups::MEDIA_ONLY_SEND);
+        let media_only_send =
+            super::groups_for_harness(binding.harness()).contains(&groups::MEDIA_ONLY_SEND);
         // A top-level `cache` is checked on its own below, naming its own field
         // (`cache_policy`): decoded with the rest of the send, a malformed one would refuse
         // the whole send under another name.
@@ -620,7 +620,7 @@ impl Runner {
         // Marks are checked first: the session may be awakened below, which writes.
         message_marks(
             binding,
-            super::groups_for_harness(self.mode, binding.harness()),
+            super::groups_for_harness(binding.harness()),
             &object,
         )?;
         let wire_send_id = object
@@ -687,17 +687,13 @@ impl Runner {
             super::cache_policy::check_send(&object, creating)?;
         }
         let mut prepared =
-            delivery::prepare(binding, record.as_ref(), &request, self.mode, || {
-                numbering.clone()
-            })?;
+            delivery::prepare(binding, record.as_ref(), &request, || numbering.clone())?;
         if record
             .as_ref()
             .is_some_and(|session| session.parked || session.parked_recovery)
         {
             record = self.awaken_guarded(&session_ref, &mut _guard).await?;
-            prepared = delivery::prepare(binding, record.as_ref(), &request, self.mode, || {
-                numbering.clone()
-            })?;
+            prepared = delivery::prepare(binding, record.as_ref(), &request, || numbering.clone())?;
         }
         let (prompt, delivery, ordered) = prepared;
         super::directives::requested(&object)?;
@@ -807,7 +803,7 @@ impl Runner {
                     binding,
                     session,
                     &object,
-                    super::groups_for_harness(self.mode, binding.harness()),
+                    super::groups_for_harness(binding.harness()),
                 );
                 let reply = self
                     .follow(
@@ -1039,7 +1035,7 @@ impl Runner {
                 let spec = plan::PlanSpec::decode_with(
                     plan,
                     self.implements_compaction_for(&binding.identity.harness),
-                    super::groups_for_harness(self.mode, &binding.identity.harness),
+                    super::groups_for_harness(&binding.identity.harness),
                     cache_policy,
                 )?;
                 cache = spec.cache.clone();
@@ -1316,7 +1312,7 @@ impl Runner {
             plan_identity,
             senders: delivery::plan_senders(
                 &object,
-                super::groups_for_harness(self.mode, &binding.identity.harness),
+                super::groups_for_harness(&binding.identity.harness),
             )?
             .into(),
             readers: delivery::plan_readers(&object)?,
@@ -1352,6 +1348,7 @@ impl Runner {
                 ..Default::default()
             }),
             step_items,
+            imported_calls: Vec::new(),
         };
         if head.is_some() {
             // A host that declares its sessions elsewhere does so before the record lands,
@@ -1406,7 +1403,7 @@ impl Runner {
             super::attachments::upload_ids(&object)?,
             message_marks(
                 binding,
-                super::groups_for_harness(self.mode, binding.harness()),
+                super::groups_for_harness(binding.harness()),
                 &object,
             )?,
             guard,
@@ -1569,7 +1566,7 @@ impl Runner {
             super::attachments::upload_ids(&object)?,
             message_marks(
                 binding,
-                super::groups_for_harness(self.mode, binding.harness()),
+                super::groups_for_harness(binding.harness()),
                 &object,
             )?,
             guard,

@@ -406,7 +406,7 @@ impl Runner {
         let Some(session) = self.owned(binding)? else {
             return Err(Refusal::not_owner(None));
         };
-        let groups = super::groups_for_harness(self.mode, &session.harness);
+        let groups = super::groups_for_harness(&session.harness);
         super::plan_notes::check_refresh_policy(&request, groups).map_err(Refusal::invalid)?;
         self.live_session(&session_ref, &session)?;
         let identity = plan::identity(&request.plan)?;
@@ -416,7 +416,7 @@ impl Runner {
         let spec = plan::PlanSpec::decode_with(
             &request.plan,
             self.implements_compaction_for(&session.harness),
-            super::groups_for_harness(self.mode, &session.harness),
+            super::groups_for_harness(&session.harness),
             self.declares_cache_policy(&session.harness),
         )?;
         // The plan's model is checked before anything is accepted (`head_selection`).
@@ -476,7 +476,7 @@ impl Runner {
         .await??;
         let senders = super::delivery::validate_senders(
             &request.plan,
-            super::groups_for_harness(self.mode, &session.harness),
+            super::groups_for_harness(&session.harness),
         )?;
         // The fetch ran without the session's guard: start again from its record. Another
         // change may have been accepted meanwhile, so this one is ordered against the
@@ -648,7 +648,7 @@ impl Runner {
         // `notes_until_rebuild` is a policy only a runner declaring `plan_notes` takes.
         cortexkit_role_llm_runner::plan_notes::check_policy(
             &request.policy,
-            super::groups_for_harness(self.mode, &session.harness),
+            super::groups_for_harness(&session.harness),
         )
         .map_err(Refusal::invalid)?;
         self.live_session(&session_ref, &session)?;

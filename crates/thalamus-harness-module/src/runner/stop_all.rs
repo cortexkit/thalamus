@@ -46,7 +46,7 @@ impl Runner {
             tokio::time::Instant::now() + std::time::Duration::from_millis(contract::BUDGET_MS);
         // A session on a runner without the group (a Claude Code session in the same
         // module, say) doesn't have the op.
-        if !groups_for_harness(self.mode, binding.harness()).contains(&groups::STOP_ALL) {
+        if !groups_for_harness(binding.harness()).contains(&groups::STOP_ALL) {
             return Err(Refusal::invalid("method"));
         }
         // The request is checked before anything is read or written.

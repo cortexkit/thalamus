@@ -36,6 +36,10 @@ use thalamus_harness::{
     read_surface::{ReadError, Usage},
 };
 
+/// The harness name of Pi heads: the host's key in the runner and the harness a Pi head's
+/// routes bind with.
+pub const HARNESS: &str = "pi";
+
 /// The encoding recorded with a Pi landing: the receipt's message id is the id of
 /// the Pi session entry that stored the delivery, and there is no part id.
 pub const PI_ENTRY_ENCODING: &str = "pi-entry-v1";
@@ -585,15 +589,30 @@ impl PiHeadHost {
         }
     }
 
+    /// Put `push` in the session `key`'s watch row, where the extension finds it. A
+    /// delivery goes in only while its receipt is still accepted, read in the transaction
+    /// that writes the row. A claim takes its push out of the row and moves the receipt
+    /// past accepted in one transaction ([`Self::confirm_push`]), while [`Host::deliver`]
+    /// reads the receipt when it accepts the delivery and pushes later, after Pi's model
+    /// switch when one is needed. Two offers of one delivery (a send's own, and the
+    /// runner's once Pi is idle) can both read it as accepted. Without the check here,
+    /// the later push, written after the extension claimed the first, would put the
+    /// claimed delivery back in the row, and an extension that starts again (after a
+    /// restart or a move) would hand Pi that message a second time.
     fn enqueue(&self, key: &str, push: Push) -> Result<(), crate::Error> {
-        self.store.write(key, |tx| {
-            let (_, mut state) = tx.transport()?;
+        self.db.with_conn_fenced(|tx| {
+            let transport = Tx::detached(tx, key);
+            let (_, mut state) = transport.transport()?;
             let mut pushes = pending(&state)?;
-            if !pushes.iter().any(|current| current.id() == push.id()) {
+            let offered = match &push {
+                Push::Deliver { id, .. } => receipt_state(tx, id)? == Some(ReceiptState::Accepted),
+                Push::Interrupt { .. } => true,
+            };
+            if offered && !pushes.iter().any(|current| current.id() == push.id()) {
                 pushes.push(push);
             }
             state["pushes"] = serde_json::to_value(pushes).map_err(sql_error)?;
-            tx.put_transport(&state)?;
+            transport.put_transport(&state)?;
             Ok(())
         })?;
         self.offer(key);
@@ -654,7 +673,8 @@ impl PiHeadHost {
     /// This is the extension's claim before it gives Pi the message, so the answer
     /// says who won: [`Claim::Handed`] when this or an earlier claim took the push,
     /// [`Claim::Withdrawn`] when the push left the row first, for example because
-    /// its send was retracted or superseded. Pi must not see a withdrawn message.
+    /// its send was retracted or superseded, or when its delivery already landed (a
+    /// stale push, which leaves the row). Pi must not see a withdrawn message.
     pub fn confirm_push(
         &self,
         key: &str,
@@ -680,6 +700,8 @@ impl PiHeadHost {
         let mut found: Option<Claim> = None;
         // How a steer handed now would wait in Pi's queue.
         let mut queued: Option<Queued> = None;
+        // Whether the push was stale: its delivery had already landed.
+        let mut stale = false;
         let notification = self.db.with_conn_fenced(|tx| {
             let transport = Tx::detached(tx, &reference);
             let (_, mut state) = transport.transport()?;
@@ -710,6 +732,15 @@ impl PiHeadHost {
                                     .map_err(sql_error)?,
                             )
                         }
+                        // A landed receipt says Pi stored the message, so a push for it
+                        // still in the row is stale: it was put back after its claim, or
+                        // left by an older build. The receipt is the authority: the push
+                        // leaves the row and Pi never gets the message again.
+                        Some(ReceiptState::Landed { .. }) => {
+                            stale = true;
+                            found = Some(Claim::Withdrawn);
+                            None
+                        }
                         Some(state) => {
                             found = Some(claim_of(Some(&state)));
                             None
@@ -737,6 +768,10 @@ impl PiHeadHost {
             },
         };
         drop(ledger);
+        if stale {
+            tracing::info!(target: "pi_head", session = %reference, delivery = %id,
+                "a push for a delivery that already landed was still offered; it is withdrawn, not handed to Pi again");
+        }
         if let (Some((at, aborts)), Some(_)) = (stored, &notification) {
             current.handed.insert(
                 id.to_owned(),

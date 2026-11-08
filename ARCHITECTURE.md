@@ -17,18 +17,21 @@ calls and compaction state.
 
 `STRUCTURE.md` maps the folders and says where new code goes.
 
-One binary, `ck-thalamus-harness` (crate `thalamus-harness-module`), runs as two
-modules under the subconscious daemon (`ck-subc`). The command line chooses the
-module, never the environment:
+One binary, `ck-thalamus-harness` (crate `thalamus-harness-module`), runs as one
+module, `thalamus-harness`, under the subconscious daemon (`ck-subc`), started as
+`ck-thalamus-harness --subc <connection file>`. It hosts every harness, each session
+served by the host its harness names:
 
-| Module | Started as | Hosts |
+| Harness | Hosts | Started when |
 |---|---|---|
-| `thalamus-harness` | `ck-thalamus-harness --subc <connection file>` | OpenCode 2 sessions, all on one shared OpenCode 2 server that the module starts, and Claude Code sessions when its configuration has a `claude_code` section. |
-| `thalamus-pi` | `ck-thalamus-harness --pi-heads --subc <connection file>` | Pi heads: Pi sessions that `thalamus-pi` runs headless, each listed with `ck-thalamus-harness pi-head add`. |
+| `opencode2` | OpenCode 2 sessions, all on one shared OpenCode 2 server that the module starts. | The configuration has an `opencode2` section. |
+| `pi` | Pi heads: Pi sessions the module runs headless, each listed with `ck-thalamus-harness pi-head add`. | The configuration has a `pi` section. |
+| `claude-code` | Claude Code sessions (below). | The configuration has a `claude_code` section. |
 
-Each module has its own daemon identity, data folder
-(`<data home>/cortexkit/<module id>/`), store and logs. They share code, not
-processes or stores.
+The module has one daemon identity, data folder
+(`<data home>/cortexkit/thalamus-harness/`), store and logs, shared by every host. What
+it declares to a session (its `role.describe`, ops and capability groups) follows the
+session's harness.
 
 ## Parts
 
@@ -59,11 +62,11 @@ Paths are under `crates/thalamus-harness-module/` unless they name another folde
   through the tool providers that serve them.
 - **Delivery ledger** (`thalamus-harness::ledger`): a receipt for every message handed
   to a host. See the [delivery receipt contract](docs/delivery-receipt-contract.md).
-- **Store**: one SQLite file per module. See the [data model](docs/data-model.md).
+- **Store**: one SQLite file. See the [data model](docs/data-model.md).
 
-## What a module offers and uses
+## What the module offers and uses
 
-Both modules:
+The module:
 
 - serve the `llm-runner/v1` ops on session-bound management routes. The ops and
   capability groups differ by host; see [the llm-runner surface](docs/harness-llm-runner.md);
@@ -76,7 +79,7 @@ Both modules:
 - call tool providers (`tool-provider/v1`) for the plan's catalogs and tool calls, and
   step-transform providers for `pre_user` hooks.
 
-`thalamus-pi` also asks Prefrontal core for a head's plan when the head attaches
+For a Pi head, it also asks Prefrontal core for the head's plan when the head attaches
 (`runner_head.attach`). Flags, configuration and health are in the
 [module surface](docs/module-surface.md).
 
@@ -126,10 +129,10 @@ question. Tools are refused, and nothing is written to the head.
 
 A Pi head runs the same runner with a different host:
 
-- **Start.** `ck-thalamus-harness pi-head add` lists a head. `thalamus-pi` starts each
+- **Start.** `ck-thalamus-harness pi-head add` lists a head. The module starts each
   listed head headless, as `pi --mode rpc` on its session file with the Thalamus
   extension loaded, and starts it again when it exits.
-- **Attach.** The extension reads the discovery file `thalamus-pi` publishes (its
+- **Attach.** The extension reads the discovery file the module publishes (its
   loopback address and a token) and opens the session (`POST /pi/open`) with Pi's
   session file, folder, version and model. The module asks core for the head's plan,
   admits and freezes it, and answers a session-scoped token.
@@ -201,7 +204,7 @@ unreduced until the provider's first view applies.
 
 ## Storage and rollback
 
-Each module keeps its state in one SQLite store whose path the daemon gives in its
+The module keeps its state in one SQLite store whose path the daemon gives in its
 `HELLO_ACK`, opened through `cortexkit-store` under the daemon's single-writer lease.
 The store holds many independent migration chains; `--migration-chains` prints them,
 and a test requires a fresh start to record exactly those. Migrations only go forward,

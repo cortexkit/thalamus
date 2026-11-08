@@ -4,6 +4,7 @@ use crate::runner::test_fakes as fakes;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod export;
+mod moved;
 
 struct Source {
     calls: AtomicUsize,
@@ -105,7 +106,13 @@ pub(crate) fn fixture() -> Fixture {
 fn fixture_with(
     serve: impl FnOnce(fakes::ProviderHandle) -> Arc<dyn crate::native_tools::Provider>,
 ) -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
+    fixture_in(tempfile::tempdir().unwrap(), serve)
+}
+/// [`fixture_with`], on the store `dir` holds as `store.db`, made there if it isn't yet.
+fn fixture_in(
+    dir: tempfile::TempDir,
+    serve: impl FnOnce(fakes::ProviderHandle) -> Arc<dyn crate::native_tools::Provider>,
+) -> Fixture {
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let host = Arc::new(PiHeadHost::new(ledger.clone()).unwrap());
     let pi = crate::pi_hosted::rpc::tests::FakePi::start();
@@ -162,7 +169,7 @@ pub(crate) async fn head_request(
 ) -> Result<Value, &'static str> {
     let reference =
         cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-            runner: "thalamus-pi",
+            runner: "thalamus-harness",
             harness: "pi",
             session,
         });
@@ -244,7 +251,7 @@ fn launch_for_file(f: &Fixture, file: &Path) -> String {
 }
 fn reference(session: &str) -> String {
     cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-        runner: "thalamus-pi",
+        runner: "thalamus-harness",
         harness: "pi",
         session,
     })
@@ -333,7 +340,7 @@ async fn liveness_uses_bare_runner_and_detach_removes_row() {
     open(&f, "pi-one").await;
     assert_eq!(
         f.health.report().2["sessions"]["pi-one"],
-        json!({"runner":"thalamus-pi","session":"pi-one"})
+        json!({"runner":"thalamus-harness","session":"pi-one"})
     );
     let record = f
         .endpoint
@@ -761,6 +768,12 @@ pub(crate) async fn start_real_pi(f: &Fixture) -> RealPi {
 /// [`start_real_pi`], with `extra` added to Pi's arguments, such as `--fork <file>` to
 /// start from a copy of another session's history.
 async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi {
+    start_real_pi_in(f, extra, None).await
+}
+
+/// [`start_real_pi_with`], with Pi run in `cwd` when one is named, such as the folder a
+/// session file it resumes was started in.
+async fn start_real_pi_in(f: &Fixture, extra: &[std::ffi::OsString], cwd: Option<&Path>) -> RealPi {
     let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
     // The module's warnings, such as a refused Pi request, print with the test output.
     let _ = tracing_subscriber::fmt()
@@ -768,7 +781,7 @@ async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi
         .with_test_writer()
         .try_init();
     let root = tempfile::tempdir().unwrap();
-    let discovery = root.path().join("thalamus-pi-heads.json");
+    let discovery = root.path().join("pi-heads.json");
     let listener = listen(f.endpoint.clone(), discovery.clone()).await.unwrap();
     eprintln!("pi head test: listening");
 
@@ -833,7 +846,7 @@ async fn start_real_pi_with(f: &Fixture, extra: &[std::ffi::OsString]) -> RealPi
             "--model",
             "probe",
         ])
-        .current_dir(root.path().join("work"))
+        .current_dir(cwd.map_or_else(|| root.path().join("work"), Path::to_path_buf))
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap())
         .env("HOME", root.path().join("home"))
@@ -4162,10 +4175,11 @@ fn pi_written_at(entry: &Value) -> u64 {
     u64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap()
 }
 
-/// Real Pi: each tool call is served with its key, `<reply entry id>/<call id>`, the
-/// schema pin it ran under, and its two times, when Pi stored the reply making the call
-/// and when it stored the call's result, on read display facts, display rows and live
-/// tool events. A send that rode the call's result is served as a notice on the result
+/// Real Pi: each tool call is served with its key, `<Pi session id>/<reply entry
+/// id>/<call id>`, the schema pin it ran under (the digest of the tool definition the
+/// plan froze for it), and its two times, when Pi stored the
+/// reply making the call and when it stored the call's result, on read display facts,
+/// display rows and live tool events. A send that rode the call's result is served as a notice on the result
 /// entry that carried it, under the same key, and announced live when it landed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
@@ -4217,7 +4231,7 @@ async fn real_pi_head_serves_call_keys_times_and_ride_notices() {
         .find(|block| block["type"] == "toolCall")
         .unwrap();
     let call_id = call["id"].as_str().unwrap();
-    let key = format!("{}/{call_id}", reply["mid"].as_str().unwrap());
+    let key = format!("{session}/{}/{call_id}", reply["mid"].as_str().unwrap());
     let result = entries
         .iter()
         .find(|entry| entry["message"]["message"]["toolCallId"] == call_id)

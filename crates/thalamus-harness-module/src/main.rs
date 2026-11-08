@@ -17,14 +17,15 @@ fn main() -> Result<(), Error> {
             println!("{}", thalamus_harness_module::cli::migration_chains())
         }
         Command::Help => println!(
-            "ck-thalamus-harness [--pi-heads] --subc <connection-file> | --version | --migration-chains\n\
+            "ck-thalamus-harness --subc <connection-file> | --version | --migration-chains\n\
              ck-thalamus-harness restore-install <restored-db> [--into <dir>]\n\
              ck-thalamus-harness session-rows --attach <attach-file> --session <id> [--head]\n\
              ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]\n\
              ck-thalamus-harness install-moved-view --data <module data folder> --session <id> --from <file>\n\
-             ck-thalamus-harness pi-head add --data <thalamus-pi folder> --name <head> --session-file <file>\n\
-             ck-thalamus-harness pi-head remove --data <thalamus-pi folder> --name <head>\n\
-             ck-thalamus-harness pi-head list --data <thalamus-pi folder>"
+             ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>\n\
+             ck-thalamus-harness pi-head remove --data <module data folder> --name <head>\n\
+             ck-thalamus-harness pi-head list --data <module data folder>\n\
+             ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--dry-run]"
         ),
         Command::RestoreInstall(args) => {
             std::process::exit(thalamus_harness_module::restore_install::run(args))
@@ -36,19 +37,17 @@ fn main() -> Result<(), Error> {
             std::process::exit(thalamus_harness_module::moved_view::run(args))
         }
         Command::PiHead(args) => std::process::exit(thalamus_harness_module::pi_hosted::run(args)),
-        command @ (Command::Run(_) | Command::RunPiHeads(_)) => {
-            let (mode, path) = match command {
-                Command::Run(path) => (thalamus_harness_module::config::ModuleMode::OpenCode, path),
-                Command::RunPiHeads(path) => (thalamus_harness_module::config::ModuleMode::PiHeads, path),
-                _ => unreachable!(),
-            };
+        Command::MoveSessions(args) => {
+            std::process::exit(thalamus_harness_module::move_sessions::run(args))
+        }
+        Command::Run(path) => {
             // Keep the writer alive until the frame loop and all shutdown work finish.
-            let _log = mode.install_logging();
+            let _log = thalamus_harness_module::logging::install();
             tracing::info!(target: "lifecycle", reason = "module_start", "harness module starting");
             let result = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(wire::run_mode(path, mode));
+                .block_on(wire::run(path));
             if result.is_err() {
                 tracing::error!(target: "lifecycle", reason = "module_run_failed", "harness module stopped");
             } else {

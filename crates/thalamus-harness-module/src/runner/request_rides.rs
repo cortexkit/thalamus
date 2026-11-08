@@ -283,7 +283,7 @@ impl Runner {
         // A turn note is possible here only for a send whose own text may take system
         // authority, and only on a model the auth plugin said takes notes.
         let notes_supported = session.turn_notes.supports(model);
-        let describe = super::delivery_describe(self.mode, &session.harness);
+        let describe = super::delivery_describe(&session.harness);
         // Only sends still waiting can land.
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
         let waiting: Vec<(usize, Mode)> = sends
@@ -337,6 +337,18 @@ impl Runner {
         let Some((mid, part, call_key)) = carrier(&session.harness, &message) else {
             return Ok(false);
         };
+        // The key, and the carrier when another runner minted it, that the carrying call is
+        // served under: the receipt and the notice name the call by it.
+        let keys = super::call_identity::CallKeys::of(session);
+        let served = self.store.snapshot(session_ref, |tx| {
+            super::notices::served_named(
+                &keys,
+                &super::call_identity::index_of(tx),
+                &session.harness,
+                &mid,
+                &call_key,
+            )
+        })?;
         // An earlier request already carried these results: a later one sends them
         // again, not for the first time.
         if session.tool_result_step.as_deref() == Some(mid.as_str()) {
@@ -377,9 +389,12 @@ impl Runner {
             ordered.tool_result = Some(landing.clone());
             send.delivery = mode.as_str().into();
             // The receipt names the carrying call by the key the call is served under.
-            let delivered = Delivered::new(delivered_as::STEP)
+            let mut delivered = Delivered::new(delivered_as::STEP)
                 .with_ref(&call_key)
-                .with_call_key(super::notices::served_call_key(&session.harness, &landing));
+                .with_call_key(&served.key);
+            if let Some(carrier) = &served.carrier {
+                delivered = delivered.with_call_carrier(carrier);
+            }
             send.delivered = Some(delivered.clone());
             // It joins the run whose request carries it, as a steer does.
             if let Some(run) = carrying {
@@ -429,8 +444,7 @@ impl Runner {
                 .filter_map(|index| {
                     let send = &sends[*index];
                     let landing = send.ordered.as_ref()?.tool_result.as_ref()?;
-                    let key = super::notices::served_call_key(&session.harness, landing);
-                    let fact = super::notices::fact(send, landing, *part, &key);
+                    let fact = super::notices::fact(send, landing, *part, &served);
                     Some(super::notices::delivered_event(&fact, at))
                 })
                 .collect(),

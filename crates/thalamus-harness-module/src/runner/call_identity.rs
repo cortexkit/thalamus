@@ -42,31 +42,258 @@ pub(crate) fn pi_calls(entry: &Value) -> impl Iterator<Item = &Value> {
         .filter(|block| block["type"] == "toolCall")
 }
 
-/// The durable key of a Pi tool call: `<assistant entry id>/<call id>`, the same shape as
-/// OpenCode 2's and for the same reason: the call id is the model's, which a model may
-/// reuse in a later step, and the entry id tells the two apart. Pi hands every call of a
-/// reply that stopped to use tools to execution once that reply is stored, so such a
-/// reply's calls have keys and any other reply's calls (cut off before Pi ran them) have
-/// none.
-pub(crate) fn pi_key(entry: &Value, call: &str) -> Option<String> {
+/// The durable key this module gives a Pi tool call is `<Pi session id>/<assistant entry
+/// id>/<call id>` ([`CallKeys::pi`]). The call id is the model's, which a model may reuse
+/// in a later step, and the entry id tells the two apart, as on OpenCode 2. An entry id is
+/// only an 8-hex id unique within its own session, so the session id makes the key unique
+/// across every session this module hosts. The Pi extension sends the same key when it
+/// runs the call in the module (`callKey` in pi-extension/thalamus/head/tools.ts), so the
+/// dispatch record and every projection agree. Pi hands every call of a reply that stopped
+/// to use tools to execution once that reply is stored, so such a reply's calls have keys
+/// and any other reply's calls (cut off before Pi ran them) have none. This is the entry id
+/// of a Pi reply whose call `call` has a key: a reply that stopped to use tools, and a call
+/// with an id.
+fn pi_keyed_entry<'a>(entry: &'a Value, call: &str) -> Option<&'a str> {
     let entry_id = entry["id"].as_str().filter(|id| !id.is_empty())?;
-    (entry["message"]["stopReason"] == "toolUse" && !call.is_empty())
-        .then(|| format!("{entry_id}/{call}"))
+    (entry["message"]["stopReason"] == "toolUse" && !call.is_empty()).then_some(entry_id)
 }
 
-/// Where a Pi call was dispatched and the schema pin it ran under. The extension names a
-/// plan tool call by its key when it runs it in the module, and the dispatch is recorded
-/// under that key; an older extension named it by the call id alone, so a call it ran is
-/// found under that id.
-pub(crate) fn pi_dispatch(
-    tx: &store::Tx<'_>,
-    key: &str,
-    call: &str,
-) -> rusqlite::Result<Option<(String, String)>> {
-    match tx.call_dispatch(key)? {
-        Some(found) => Ok(Some(found)),
-        None => tx.call_dispatch(call),
+/// The key the runner Pi heads ran on before they moved into this module minted for a Pi
+/// call: `<assistant entry id>/<call id>`, unique only within its session. A call imported
+/// with a moved session keeps it ([`ImportedCalls`]).
+fn pi_imported_key(entry_id: &str, call: &str) -> String {
+    format!("{entry_id}/{call}")
+}
+
+/// Calls of a session whose keys another runner minted (llm-runner §9.16
+/// `call_identity.imported_call_carrier`): the calls a session held when
+/// `ck-thalamus-harness move-sessions` copied it in from that runner's store. Each keeps the
+/// key that runner gave it, and is served naming that runner as its `call_carrier`, so a
+/// reader that stored rows under `(carrier, call_key)` still finds them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ImportedCalls {
+    /// The module id of the runner that minted the keys.
+    pub carrier: String,
+    /// The last entry that runner held. Every call in an entry up to it is the carrier's,
+    /// keyed the way the carrier keyed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<Through>,
+    /// Single calls the carrier keyed differently from how this module derives a key, by
+    /// the key this module derives for the call: the carrier's key, kept as it was.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<String, String>,
+}
+
+/// The last entry the carrying runner held of a moved session: its message id, its
+/// number and when it was stored, from the session's message index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Through {
+    pub mid: String,
+    pub ordinal: u64,
+    pub written_at: u64,
+}
+
+/// A call's key as it is served, the runner that minted it when that is another runner,
+/// and the key this module would give the call itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Keyed {
+    pub key: String,
+    pub carrier: Option<String>,
+    own: String,
+}
+
+impl Keyed {
+    /// A call keyed by this module.
+    pub(crate) fn own(key: String) -> Self {
+        Self {
+            own: key.clone(),
+            key,
+            carrier: None,
+        }
     }
+}
+
+/// Where the session's message index puts message `mid`: its number and the time it was
+/// stored, or `None` for a message it doesn't hold.
+pub(crate) type Index<'a> = &'a dyn Fn(&str) -> rusqlite::Result<Option<(u64, u64)>>;
+
+/// [`Index`] over the session `tx` reads.
+pub(crate) fn index_of<'a>(
+    tx: &'a store::Tx<'_>,
+) -> impl Fn(&str) -> rusqlite::Result<Option<(u64, u64)>> + 'a {
+    move |mid| {
+        Ok(tx
+            .message_assignment(mid)?
+            .map(|assigned| (assigned.ordinal, assigned.written_at)))
+    }
+}
+
+/// How one session's calls are keyed: by this module, or, for calls imported with the
+/// session, by the runner that minted them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CallKeys {
+    session: String,
+    imports: Vec<ImportedCalls>,
+}
+
+impl CallKeys {
+    pub(crate) fn of(session: &SessionRecord) -> Self {
+        Self::new(session.session.clone(), session.imported_calls.clone())
+    }
+
+    /// The keys of host session `session`, which imported `imports`.
+    pub(crate) fn new(session: String, imports: Vec<ImportedCalls>) -> Self {
+        Self { session, imports }
+    }
+
+    /// The keys of a session that imported no calls, whose host session id is `session`.
+    #[cfg(test)]
+    pub(crate) fn native(session: &str) -> Self {
+        Self {
+            session: session.into(),
+            imports: Vec::new(),
+        }
+    }
+
+    /// The served key of Pi call `call` in reply `entry`: this module's own key, or, for a
+    /// call in an entry a moved session's previous runner held, the key that runner gave
+    /// it, with that runner as its carrier.
+    pub(crate) fn pi(
+        &self,
+        index: Index<'_>,
+        entry: &Value,
+        call: &str,
+    ) -> rusqlite::Result<Option<Keyed>> {
+        let Some(entry_id) = pi_keyed_entry(entry, call) else {
+            return Ok(None);
+        };
+        let own = format!("{}/{entry_id}/{call}", self.session);
+        self.served(index, entry_id, own, || pi_imported_key(entry_id, call))
+            .map(Some)
+    }
+
+    /// [`Self::pi`], for a call named by the reply's entry id `mid` and its call id, as
+    /// live events and ride records name it.
+    pub(crate) fn pi_named(
+        &self,
+        index: Index<'_>,
+        mid: &str,
+        call: &str,
+    ) -> rusqlite::Result<Keyed> {
+        let own = format!("{}/{mid}/{call}", self.session);
+        self.served(index, mid, own, || pi_imported_key(mid, call))
+    }
+
+    /// The served key of a call this module keys `own` in message `mid` on a harness whose
+    /// keys don't name the session (OpenCode 2).
+    pub(crate) fn derived(
+        &self,
+        index: Index<'_>,
+        mid: &str,
+        own: String,
+    ) -> rusqlite::Result<Keyed> {
+        let imported = own.clone();
+        self.served(index, mid, own, || imported)
+    }
+
+    fn served(
+        &self,
+        index: Index<'_>,
+        mid: &str,
+        own: String,
+        imported: impl FnOnce() -> String,
+    ) -> rusqlite::Result<Keyed> {
+        if self.imports.is_empty() {
+            return Ok(Keyed::own(own));
+        }
+        for import in &self.imports {
+            if let Some(key) = import.keys.get(&own) {
+                return Ok(Keyed {
+                    key: key.clone(),
+                    carrier: Some(import.carrier.clone()),
+                    own,
+                });
+            }
+        }
+        let Some((ordinal, written_at)) = index(mid)? else {
+            return Ok(Keyed::own(own));
+        };
+        // A message the carrier held has its number and its write time at or before the
+        // last one it held. One stored after the move is newer, even when it takes an
+        // older number (a person went back to an earlier entry of Pi's session tree).
+        let held = self.imports.iter().find(|import| {
+            import.through.as_ref().is_some_and(|through| {
+                ordinal <= through.ordinal && written_at <= through.written_at
+            })
+        });
+        Ok(match held {
+            Some(import) => Keyed {
+                key: imported(),
+                carrier: Some(import.carrier.clone()),
+                own,
+            },
+            None => Keyed::own(own),
+        })
+    }
+
+    /// Each tool call `message` holds, in the order the message holds them, by the model's
+    /// call id (empty when the call has none), with its served key, or `None` for a call
+    /// with no key yet.
+    pub(crate) fn of_message(
+        &self,
+        index: Index<'_>,
+        message: &Value,
+    ) -> rusqlite::Result<Vec<(String, Option<Keyed>)>> {
+        if is_pi_entry(message) {
+            return pi_calls(message)
+                .map(|block| block["id"].as_str().unwrap_or_default())
+                .map(|id| Ok((id.to_owned(), self.pi(index, message, id)?)))
+                .collect();
+        }
+        if message["content"].is_array() {
+            let mid = message["id"].as_str().unwrap_or_default();
+            return opencode2_tools(message)
+                .map(|item| (item, item["id"].as_str().unwrap_or_default()))
+                .map(|(item, id)| {
+                    let keyed = opencode2_key(message, item)
+                        .map(|own| self.derived(index, mid, own))
+                        .transpose()?;
+                    Ok((id.to_owned(), keyed))
+                })
+                .collect();
+        }
+        Ok(message["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|part| part["type"] == "tool")
+            .filter_map(|part| part["callID"].as_str().map(|id| (part, id)))
+            .map(|(part, id)| (id.to_owned(), key(part).map(|key| Keyed::own(key.into()))))
+            .collect())
+    }
+}
+
+/// Where call `keyed` was dispatched and the schema pin it ran under: recorded under its
+/// served key, or under this module's own key for it. On Pi, a call an older extension ran
+/// was recorded under its call id `call` alone.
+pub(crate) fn dispatch_of(
+    tx: &store::Tx<'_>,
+    keyed: &Keyed,
+    call: &str,
+    pi: bool,
+) -> rusqlite::Result<Option<(String, String)>> {
+    if let Some(found) = tx.call_dispatch(&keyed.key)? {
+        return Ok(Some(found));
+    }
+    if keyed.own != keyed.key {
+        if let Some(found) = tx.call_dispatch(&keyed.own)? {
+            return Ok(Some(found));
+        }
+    }
+    if pi {
+        return tx.call_dispatch(call);
+    }
+    Ok(None)
 }
 
 /// Pending arguments are not prepared yet. Once OpenCode hands the durable part
@@ -82,23 +309,27 @@ pub(super) fn key(part: &Value) -> Option<&str> {
 
 pub(super) fn attribution(
     tx: &store::Tx<'_>,
+    keys: &CallKeys,
     message: &Value,
 ) -> rusqlite::Result<Vec<ToolCallAttribution>> {
+    let served = keys.of_message(&index_of(tx), message)?;
     if is_pi_entry(message) {
         let mid = message["id"].as_str().unwrap_or_default();
-        return pi_calls(message)
-            .filter_map(|block| block["id"].as_str())
-            .map(|id| {
-                let mut call = ToolCallAttribution::new(id);
-                if let Some(key) = pi_key(message, id) {
-                    if let Some((module, _)) = pi_dispatch(tx, &key, id)? {
+        return served
+            .into_iter()
+            .filter(|(id, _)| !id.is_empty())
+            .map(|(id, keyed)| {
+                let mut call = ToolCallAttribution::new(&id);
+                if let Some(keyed) = keyed {
+                    if let Some((module, _)) = dispatch_of(tx, &keyed, &id, true)? {
                         call.dispatched_to = Some(module);
                         // Pi stores a call's result as an entry of its own, so the reply
                         // holding the call can't say whether it was answered. A call the
                         // runner still holds as running has no answer yet.
-                        call.indeterminate = tx.live_tool(mid, id)?.is_some();
+                        call.indeterminate = tx.live_tool(mid, &id)?.is_some();
                     }
-                    call.call_key = Some(key);
+                    call.call_key = Some(keyed.key);
+                    call.call_carrier = keyed.carrier;
                 }
                 Ok(call)
             })
@@ -106,15 +337,17 @@ pub(super) fn attribution(
     }
     if message["content"].is_array() {
         return opencode2_tools(message)
-            .filter_map(|item| item["id"].as_str().map(|id| (item, id)))
-            .map(|(item, id)| {
-                let mut call = ToolCallAttribution::new(id);
-                if let Some(key) = opencode2_key(message, item) {
-                    if let Some((module, _)) = tx.call_dispatch(&key)? {
+            .zip(served)
+            .filter(|(_, (id, _))| !id.is_empty())
+            .map(|(item, (id, keyed))| {
+                let mut call = ToolCallAttribution::new(&id);
+                if let Some(keyed) = keyed {
+                    if let Some((module, _)) = dispatch_of(tx, &keyed, &id, false)? {
                         call.dispatched_to = Some(module);
                         call.indeterminate = item["state"]["status"] == "running";
                     }
-                    call.call_key = Some(key);
+                    call.call_key = Some(keyed.key);
+                    call.call_carrier = keyed.carrier;
                 }
                 Ok(call)
             })
@@ -142,40 +375,42 @@ pub(super) fn attribution(
 
 pub(super) fn display(
     tx: &store::Tx<'_>,
+    keys: &CallKeys,
     message: &Value,
     row: &mut cortexkit_role_llm_runner::display::DisplayRow,
 ) -> rusqlite::Result<()> {
     if is_pi_entry(message) {
-        for (block, call) in pi_calls(message).zip(row.tool_calls_mut()) {
-            let Some(id) = block["id"].as_str() else {
+        let served = keys.of_message(&index_of(tx), message)?;
+        for ((id, keyed), call) in served.into_iter().zip(row.tool_calls_mut()) {
+            if id.is_empty() {
                 continue;
-            };
-            call.call_key = pi_key(message, id);
-            call.schema_pin = match &call.call_key {
-                Some(key) => pi_dispatch(tx, key, id)?.map(|(_, pin)| pin),
+            }
+            call.schema_pin = match &keyed {
+                Some(keyed) => dispatch_of(tx, keyed, &id, true)?.map(|(_, pin)| pin),
                 None => None,
             };
+            call.call_carrier = keyed.as_ref().and_then(|keyed| keyed.carrier.clone());
+            call.call_key = keyed.map(|keyed| keyed.key);
         }
         return Ok(());
     }
     if message["content"].is_array() {
+        let served = keys.of_message(&index_of(tx), message)?;
         let shown = row.parts.iter_mut().filter_map(|part| match part {
             cortexkit_role_llm_runner::display::DisplayPart::ToolCall(call) => Some(call),
             _ => None,
         });
-        for (item, call) in opencode2_tools(message).zip(shown) {
+        for ((item, (id, keyed)), call) in opencode2_tools(message).zip(served).zip(shown) {
             // A call no tool answered says why, as its tool time does.
             if let Some(why) = super::read::opencode2_unanswered(item) {
                 call.unanswered = Some(why.to_owned());
             }
-            call.call_key = opencode2_key(message, item);
-            call.schema_pin = call
-                .call_key
-                .as_deref()
-                .map(|key| tx.call_dispatch(key))
-                .transpose()?
-                .flatten()
-                .map(|(_, pin)| pin);
+            call.schema_pin = match &keyed {
+                Some(keyed) => dispatch_of(tx, keyed, &id, false)?.map(|(_, pin)| pin),
+                None => None,
+            };
+            call.call_carrier = keyed.as_ref().and_then(|keyed| keyed.carrier.clone());
+            call.call_key = keyed.map(|keyed| keyed.key);
         }
         return Ok(());
     }
