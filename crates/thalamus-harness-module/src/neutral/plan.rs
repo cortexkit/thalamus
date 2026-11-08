@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use cortexkit_compaction_view::render::{plan, plan_at, plan_view, plan_view_at, PlanItem};
 use cortexkit_role_compaction::read::Entry;
-use cortexkit_role_compaction::rules::{ProviderRules, RuleBreak};
+use cortexkit_role_compaction::rules::ProviderRules;
 use cortexkit_role_compaction::view::{View, ViewRefusal};
 use serde::Serialize;
 
@@ -205,9 +205,11 @@ pub(crate) fn encoded<T: Serialize + ?Sized>(value: &T) -> usize {
 /// planning leaves out the invalidated parts newer than the view's `built_through`, so the
 /// request carries no signature the model provider would reject. It does so the same way at
 /// every step, while the view stays applied. Where that planning can't leave them all out
-/// (the anchor is gone after a revert, or a part is older than it), the view renders from
-/// its edits as a view without the permission does: refusing would drop the applied view
-/// and send the whole history.
+/// (the anchor is gone, or a part is older than it), the view is refused with the library's
+/// reason: rendering it from its edits would send a signature the model provider rejects,
+/// so the caller drops it and the provider builds another. A view that passed this check
+/// when it arrived shouldn't get here, because a revert that removes its anchor also
+/// removes every part newer than the anchor.
 pub fn host_plan(
     entries: &[Entry],
     view: Option<&View>,
@@ -240,11 +242,7 @@ pub fn host_plan(
                 let planning = planning_view(view, edits);
                 let stripped = plan_view_at(plan_version, entries, &planning, rules)
                     .unwrap_or_else(|| plan_view(entries, &planning, rules));
-                match stripped {
-                    Ok(stripped) => stripped.items,
-                    Err(ViewRefusal::Rule(RuleBreak::SignedPartInvalid { .. })) => planned.items,
-                    Err(refusal) => return Err(refusal),
-                }
+                stripped?.items
             }
             _ => planned.items,
         }

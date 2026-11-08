@@ -303,13 +303,12 @@ fn a_view_may_leave_out_newer_signed_thinking_only_when_it_says_strip_and_names_
     assert_eq!(unbound.drop.get("a1"), None);
 }
 
-/// The applied view renders from its edits alone, as it always has, unless it says `strip`
-/// and leaving out the invalidated thinking is allowed. Where it isn't (a revert removed
-/// the view's anchor after it applied), the view still renders, keeping the thinking as a
-/// view without the permission does: refusing would drop the applied view and send the
-/// whole history at once.
+/// A `strip` view whose strip no longer holds (its anchor is gone) is refused with the
+/// library's reason rather than rendered from its edits, which would send a signature the
+/// model provider rejects. A view without the permission still plans from its edits alone,
+/// as it always has; its signed parts were checked when it arrived.
 #[test]
-fn an_applied_view_whose_strip_no_longer_holds_renders_from_its_edits() {
+fn an_applied_view_whose_strip_no_longer_holds_is_refused() {
     let entries = entries();
     let rules = rules(SignedParts::Bound);
     let edits = vec![drop(1, "u1", "text")];
@@ -327,15 +326,20 @@ fn an_applied_view_whose_strip_no_longer_holds_renders_from_its_edits() {
         "a view without the permission"
     );
     let anchorless = View::seal_with_policy(1, edits, Some("gone".into()), Some("strip".into()));
-    let plan = crate::neutral::plan::host_plan(
+    let refused = crate::neutral::plan::host_plan(
         &entries,
         Some(&anchorless),
         cortexkit_compaction_view::PLAN_VERSION,
         None,
         &rules,
-    )
-    .unwrap();
-    assert_eq!(plan, edits_only);
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(ViewRefusal::Rule(RuleBreak::SignedPartInvalid { .. }))
+        ),
+        "{refused:?}"
+    );
 }
 
 /// A view's checksum covers its `built_through` and `new_signed` (W7): one whose policy
