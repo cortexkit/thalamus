@@ -26,7 +26,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.export`, `session.stop_all`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.export`, `session.stop_all` |
-| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `fork_answer` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `notices`, `message_marks`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all` |
+| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `fork_answer`, `admission_reports` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `notices`, `message_marks`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports` |
 | `delivery_order_modes` | `tool_result`, `turn_system`, `steer`, `idle_start` | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
@@ -152,7 +152,9 @@ prompt.
   turn-scoped system message the session's Anthropic auth plugin places after that
   tool result, once the plugin has reported that the request's model takes notes;
   otherwise the list falls through to its next mode. A note is also served as a notice
-  on that message, with `delivered_as: "turn_system"`, and the plugins list every live
+  on that message, with `delivered_as: "turn_system"`, and its live `notice_delivered`
+  event carries the same `delivered_as`; a ride's event leaves the member out, which
+  means `tool_result`. The plugins list every live
   note through the routing accessor's `turn_notes()`.
 - **Hooks.** The plan's `pre_user` hooks run in plan order on every prompt the runner
   writes, and on every message a person types into the host, before it is stored.
@@ -222,7 +224,12 @@ prompt.
   most recent admission. Its `retry_at_ms` is the run's recorded end plus the wait the
   provider asked for, or plus 5 seconds when it named none, read only from the error's
   structured class, status and wait, never from its text. That holds for every sign-in
-  method. A run that ends because the provider refused its credential (class
+  method. A run that ends on a rate limit (an HTTP 429, or OpenCode 2's rate-limit type)
+  sends nothing more when routing already heard of it as `account_limit_exhausted` on
+  that admission. When it didn't, as when an auth plugin reports no limit for a plain
+  rate limit (its `exhausted` report counts only when it names a 5-hour or 7-day
+  window), the run's end sends `transient_backoff` on that admission instead, timed the
+  same way, and the module logs which session, run and provider it was for. A run that ends because the provider refused its credential (class
   `auth_required` with an HTTP 401 or 403, or OpenCode 2's `provider.auth` type) becomes
   `credential_refused` on that same admission, only when routing's `account_for` answer
   named the admitted credential's method as `apikey` (pooled keys included), so routing
@@ -230,6 +237,9 @@ prompt.
   `antigravity`) needs signing in again and sends nothing, and so does an admission whose
   answer named no method, since its kind can't be told. The run's end then releases each
   of its admissions with `run_finished`. A run routing admitted nothing for sends nothing.
+  Since every admission is the runner's own and routing hears each of these from it,
+  OpenCode 2, Pi and Claude Code sessions declare `admission_reports` (llm-runner
+  §9.3.3), so the session's owner need not report them or wall the accounts off itself.
 
 ## Session cache policy (`cache_policy`)
 
@@ -353,7 +363,10 @@ ends `error` with `compaction_unavailable` before any model call.
 
 A Pi session's Setup names `child_harness: "opencode2"`, so the provider creates the
 sessions it runs for the session's work (its summarizers) on OpenCode 2: Pi's host can't
-create sessions. OpenCode 2 sessions name none. `session.applied_view` answers
+create sessions. OpenCode 2 sessions name none. Every Setup sends `view_anchor: true`:
+the runner checks a view's checksum over its `built_through` and `new_signed` and plans
+a `new_signed: "strip"` view through the view library's `plan_view`, so the provider may
+send both members. `session.applied_view` answers
 `applied_by`, the module the daemon attested for the call that handed the applied view
 over, or the session's provider for a view a ride answered; a view applied by an earlier
 build, and a moved session's first view, answer without it. A plan change may add a

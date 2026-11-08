@@ -1550,6 +1550,9 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "stop_all",
         // Each finished step's live hint (`runner::step_events`).
         "step_events",
+        // The runner holds every routing admission of its runs and reports what blocks
+        // them itself (`crate::routing::Relay`).
+        "admission_reports",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
