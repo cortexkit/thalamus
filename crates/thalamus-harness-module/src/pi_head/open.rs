@@ -416,7 +416,7 @@ impl Endpoint {
         }
         // The session's live turn notes, which the extension hands to the auth plugin;
         // their rides leave the plan, so none is appended to its result.
-        if let Err(error) = self.runner.answer_turn_notes(reference, &mut answer) {
+        if let Err(error) = self.runner.answer_turn_notes(reference, &mut answer, model) {
             tracing::warn!(target: "pi_head", session = %reference, %error,
                 "a model step was refused: its turn notes could not be read");
             return Ok(json!({"refused": "tool_result_unrecorded"}));

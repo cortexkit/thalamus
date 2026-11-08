@@ -202,6 +202,21 @@ impl Rig {
         self.send(id).ordered.unwrap().landed_as
     }
 
+    /// The key a send admitted through `session.send` with the caller's `send_id` is
+    /// stored under: the runner keys every send it admits by its sender too.
+    fn stored_key(&self, send_id: &str) -> String {
+        let sends: Vec<SendRecord> = self
+            .runner
+            .store
+            .read(&self.reference, |tx| tx.sends())
+            .unwrap();
+        sends
+            .into_iter()
+            .map(|send| send.send_id)
+            .find(|key| key.ends_with(&format!("\"{send_id}\"]")))
+            .unwrap_or_else(|| panic!("no send {send_id} was admitted"))
+    }
+
     /// The auth plugin's report, as the routing accessor forwards it.
     async fn report(&self, report: Value) {
         let answer = self
@@ -233,7 +248,7 @@ impl Rig {
             answer["ride_plan"] = serde_json::to_value(&rides).unwrap();
         }
         self.runner
-            .answer_turn_notes(&self.reference, &mut answer)
+            .answer_turn_notes(&self.reference, &mut answer, model)
             .unwrap();
         answer
     }
@@ -420,7 +435,10 @@ async fn a_send_goes_out_as_a_note_only_on_a_model_reported_to_take_notes() {
 }
 
 /// The choice between requests (`delivery::choose`): a note is possible only with a tool
-/// result due and a model that takes notes; otherwise the list's next mode wins.
+/// result due and a model that takes notes; otherwise the list's next mode wins. A note
+/// goes out under the one name the runner declares: `turn_system` with
+/// `TURN_SYSTEM_CLEARED` off, `turn_system_cleared` with it on; a list naming the other
+/// falls through as on a model that takes no notes.
 #[test]
 fn the_boundary_choice_takes_turn_system_only_where_a_note_is_possible() {
     let ordered = |modes: Value| -> delivery::OrderedSend {
@@ -430,30 +448,61 @@ fn the_boundary_choice_takes_turn_system_only_where_a_note_is_possible() {
         )
         .unwrap()
     };
-    let harness = crate::opencode2::HARNESS;
+    let off = &delivery_describe_for(crate::opencode2::HARNESS, false);
     let list = ordered(json!(["turn_system", "steer"]));
     assert_eq!(
-        delivery::choose(&list, true, true, true, harness),
+        delivery::choose(&list, true, true, true, off),
         Some(Mode::TurnSystem)
     );
     assert_eq!(
-        delivery::choose(&list, true, true, false, harness),
+        delivery::choose(&list, true, true, false, off),
         Some(Mode::Steer),
         "a model that takes no notes falls through"
     );
     assert_eq!(
-        delivery::choose(&list, true, false, true, harness),
+        delivery::choose(&list, true, false, true, off),
         Some(Mode::Steer),
         "no tool result is due"
     );
     let only = ordered(json!(["turn_system"]));
-    assert_eq!(delivery::choose(&only, false, false, true, harness), None);
-    assert_eq!(delivery::choose(&only, true, true, false, harness), None);
+    assert_eq!(delivery::choose(&only, false, false, true, off), None);
+    assert_eq!(delivery::choose(&only, true, true, false, off), None);
     // A runner that doesn't declare `turn_system` (the OpenCode 1 runner) never chooses it.
     assert_eq!(
-        delivery::choose(&list, true, true, true, "opencode"),
+        delivery::choose(
+            &list,
+            true,
+            true,
+            true,
+            &delivery_describe_for("opencode", false)
+        ),
         Some(Mode::Steer)
     );
+    // Off, the cleared name is never chosen, on any harness.
+    let cleared = ordered(json!(["turn_system_cleared", "steer"]));
+    assert_eq!(
+        delivery::choose(&cleared, true, true, true, off),
+        Some(Mode::Steer)
+    );
+    // On, a note goes out only under the cleared name, and the old name falls through.
+    for harness in [crate::opencode2::HARNESS, crate::pi_head::HARNESS] {
+        let on = &delivery_describe_for(harness, true);
+        assert_eq!(
+            delivery::choose(&cleared, true, true, true, on),
+            Some(Mode::TurnSystemCleared),
+            "{harness}"
+        );
+        assert_eq!(
+            delivery::choose(&cleared, true, true, false, on),
+            Some(Mode::Steer),
+            "{harness}: a model that takes no notes falls through"
+        );
+        assert_eq!(
+            delivery::choose(&list, true, true, true, on),
+            Some(Mode::Steer),
+            "{harness}: turn_system is no longer taken"
+        );
+    }
 }
 
 /// A note lands once, at the request that first sends its call's result, and is kept as
@@ -779,4 +828,302 @@ async fn a_notes_live_event_names_its_form_as_its_fact_does_and_a_rides_leaves_i
             assert_eq!(live[member], fact[member], "{send_id} {member}");
         }
     }
+}
+
+/// The notices the session's read serves on `mid`, with display facts.
+async fn notices_on(rig: &Rig, mid: &str) -> Value {
+    let facts = rig
+        .call(
+            "session.read",
+            json!({"from_ordinal": 1, "include_display_facts": true}),
+        )
+        .await;
+    facts["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == mid)
+        .unwrap_or_else(|| panic!("no {mid}: {facts}"))["notices"]
+        .clone()
+}
+
+/// The ride the rides-only plan lists for `send_id`.
+fn planned_ride(rig: &Rig, send_id: &str) -> Value {
+    let plan = rig
+        .runner
+        .request_ride_plan(&rig.reference)
+        .unwrap()
+        .expect("sends landed");
+    serde_json::to_value(&plan).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|item| item["parts"].as_array().cloned().unwrap_or_default())
+        .flat_map(|part| part["rides"].as_array().cloned().unwrap_or_default())
+        .find(|ride| ride["send_id"] == send_id)
+        .unwrap_or_else(|| panic!("no ride for {send_id}"))
+}
+
+/// The live `notice_delivered` events the session has published, from its start.
+async fn notice_events(rig: &Rig) -> Vec<Value> {
+    let mut live = rig
+        .runner
+        .subscribe(&rig.binding, &json!({"from": "start"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    rig.runner
+        .poll(&mut live)
+        .unwrap()
+        .into_iter()
+        .map(|frame| frame["event"].clone())
+        .filter(|event| event["type"] == "notice_delivered")
+        .collect()
+}
+
+/// The shipped switch is off, and each setting lists exactly its note mode in both hosts'
+/// `delivery_order_modes`: `turn_system` off, as before, and `turn_system_cleared` in its
+/// place on. The shipped describe answers and a runner started without a test override
+/// list the off setting; a runner switched on answers `role.describe` with the other.
+#[tokio::test]
+async fn each_switch_setting_lists_exactly_its_note_mode() {
+    let off = json!(["tool_result", "turn_system", "steer", "idle_start"]);
+    let on = json!(["tool_result", "turn_system_cleared", "steer", "idle_start"]);
+    for (cleared, expected) in [(false, &off), (true, &on)] {
+        for describe in [describe_opencode2_with(cleared), describe_pi_with(cleared)] {
+            cortexkit_role_llm_runner::describe::check_describe(&describe)
+                .expect("describe fails the consumer check");
+            assert_eq!(&describe["delivery_order_modes"], expected, "{cleared}");
+        }
+    }
+    assert_eq!(describe_opencode2()["delivery_order_modes"], off);
+    assert_eq!(describe_pi()["delivery_order_modes"], off);
+    let rig = Rig::new().await;
+    assert_eq!(
+        rig.call("role.describe", json!({})).await["delivery_order_modes"],
+        off
+    );
+    rig.runner.set_turn_system_cleared(true);
+    assert_eq!(
+        rig.call("role.describe", json!({})).await["delivery_order_modes"],
+        on
+    );
+}
+
+/// With the switch off, a send listing `turn_system_cleared` before a mode the runner
+/// takes is admitted and rides as `tool_result`, and neither its stored list nor the ride
+/// forms served for it name `turn_system_cleared`: a build before llm-runner 0.8.29, which
+/// a deploy of this one may roll back to, can't decode that name.
+#[tokio::test]
+async fn off_a_send_naming_turn_system_cleared_rides_and_stores_no_such_name() {
+    let rig = Rig::new().await;
+    rig.supported(MODEL, true).await;
+    rig.call(
+        "session.send",
+        json!({"prompt": "A reminder.", "send_id": "cleared-first",
+            "delivery": ["turn_system_cleared", "tool_result"]}),
+    )
+    .await;
+    let key = rig.stored_key("cleared-first");
+    assert_eq!(rig.send(&key).ordered.unwrap().modes, [Mode::ToolResult]);
+    let answer = rig.request(Some(MODEL)).await;
+    assert_eq!(rig.landed_as(&key), Some(Mode::ToolResult));
+    assert_eq!(rides(&answer), std::slice::from_ref(&key));
+    assert_eq!(answer["turn_notes"], json!([]));
+    assert_eq!(planned_ride(&rig, &key)["forms"], json!(["tool_result"]));
+    let stored: Value = rig
+        .runner
+        .store
+        .read(&rig.reference, |tx| tx.send::<Value>(&key))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !stored.to_string().contains("turn_system_cleared"),
+        "{stored}"
+    );
+}
+
+/// With the switch on, a template reminder listing `turn_system_cleared` first lands as a
+/// note under that name, and every read serves it so: the carrying tool part's ride
+/// (its `delivered` item with the send's forms), the notice fact on the call's result
+/// entry and on its display row, and the live `notice_delivered` event, never a transcript
+/// entry. Free text listing it rides its tool result; a list naming `turn_system` falls
+/// through to its next mode, and one naming only `turn_system` is refused as undeclared.
+#[tokio::test]
+async fn on_a_note_lands_and_reads_as_turn_system_cleared() {
+    let rig = Rig::new().await;
+    rig.runner.set_turn_system_cleared(true);
+    rig.supported(MODEL, true).await;
+    let refused = rig
+        .runner
+        .dispatch(
+            &rig.binding,
+            json!({"method": "session.send", "params": {"prompt": "Old.", "send_id": "old-only",
+                "delivery": ["turn_system"]}})
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, errors::DELIVERY_UNSUPPORTED, "{refused:?}");
+    rig.call(
+        "session.send",
+        json!({"prompt": "Free text.", "send_id": "free",
+            "delivery": ["turn_system_cleared", "tool_result"]}),
+    )
+    .await;
+    let free = rig.stored_key("free");
+    assert_eq!(
+        rig.send(&free).ordered.unwrap().modes,
+        [Mode::TurnSystemCleared, Mode::ToolResult],
+        "a declared mode is kept"
+    );
+    rig.wait(
+        "note-1",
+        &["turn_system_cleared", "tool_result"],
+        true,
+        "First note.",
+    );
+    rig.wait(
+        "old-name",
+        &["turn_system", "tool_result"],
+        true,
+        "Old name.",
+    );
+    let head_before = rig.call("session.head", json!({})).await;
+    let answer = rig.request(Some(MODEL)).await;
+    let listed = json!([{"after_tool_use_id": "toolu_1", "text": "First note."}]);
+    assert_eq!(answer["turn_notes"], listed);
+    assert_eq!(rig.landed_as("note-1"), Some(Mode::TurnSystemCleared));
+    assert_eq!(rig.send("note-1").delivery, "turn_system_cleared");
+    assert_eq!(rig.landed_as(&free), Some(Mode::ToolResult));
+    assert_eq!(rig.landed_as("old-name"), Some(Mode::ToolResult));
+    assert_eq!(rides(&answer), [free.as_str(), "old-name"], "{answer}");
+
+    // The ride record on the carrying tool part.
+    let ride = planned_ride(&rig, "note-1");
+    assert_eq!(ride["forms"], json!(["turn_system_cleared", "tool_result"]));
+    assert_eq!(ride["text"], "First note.");
+    // The notice fact on the call's result entry, and on its display row.
+    let fact = json!({"part": 0, "call_key": "s1/e1/toolu_1", "send_id": "note-1",
+        "sender": "notifier", "text": "First note.", "delivered_as": "turn_system_cleared"});
+    let notices = notices_on(&rig, "e2").await;
+    let note_fact = notices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|fact| fact["send_id"] == "note-1")
+        .unwrap_or_else(|| panic!("no fact for note-1: {notices}"))
+        .clone();
+    assert_eq!(note_fact, fact);
+    let display = rig
+        .call(
+            "session.history",
+            json!({"from_ordinal": 1, "limit": 100, "form": "display"}),
+        )
+        .await;
+    let row = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["mid"] == "e2")
+        .unwrap_or_else(|| panic!("no display row e2: {display}"))
+        .clone();
+    assert!(
+        row["row"]["notices"]
+            .as_array()
+            .is_some_and(|facts| facts.contains(&fact)),
+        "{row}"
+    );
+    // The live event names the same form.
+    let events = notice_events(&rig).await;
+    let event = events
+        .iter()
+        .find(|event| event["send_id"] == "note-1")
+        .unwrap_or_else(|| panic!("no live event for note-1: {events:?}"));
+    assert_eq!(event["delivered_as"], "turn_system_cleared", "{event}");
+    for member in ["part", "call_key", "sender", "text"] {
+        assert_eq!(event[member], fact[member], "{member}");
+    }
+    // No transcript entry, and history doesn't move.
+    let page = rig
+        .call("session.read", json!({"from_ordinal": 1, "limit": 50}))
+        .await;
+    let mids: Vec<&str> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["mid"].as_str().unwrap())
+        .collect();
+    assert_eq!(mids, ["e0", "e1", "e2"]);
+    assert!(!page
+        .to_string()
+        .contains("\"mode\":\"turn_system_cleared\""));
+    let head_after = rig.call("session.head", json!({})).await;
+    assert_eq!(
+        head_after["history_version"],
+        head_before["history_version"]
+    );
+}
+
+/// A note landed as `turn_system_cleared` follows the view library's rule for that form
+/// (`render::cleared_ride`): a request to a model the auth plugin reported takes no notes
+/// leaves it out, never appending it to its result; a request to a model it never
+/// reported lists it, for the auth plugin to place only where it confirms clearing; and a
+/// request back on the note's model lists exactly what it listed before. Its record never
+/// changes.
+#[tokio::test]
+async fn on_a_cleared_note_is_left_out_on_a_model_known_to_take_no_notes() {
+    let mut rig = Rig::new().await;
+    rig.runner.set_turn_system_cleared(true);
+    rig.supported(MODEL, true).await;
+    rig.supported("claude-haiku-4", false).await;
+    rig.wait(
+        "note-1",
+        &["turn_system_cleared", "tool_result"],
+        true,
+        "First note.",
+    );
+    let first = rig.request(Some(MODEL)).await;
+    let listed = json!([{"after_tool_use_id": "toolu_1", "text": "First note."}]);
+    assert_eq!(first["turn_notes"], listed);
+    let record = serde_json::to_string(&rig.send("note-1")).unwrap();
+    rig.tool_step("e3", "toolu_2", "e4");
+    let no_notes = rig.request(Some("claude-haiku-4")).await;
+    assert_eq!(no_notes["turn_notes"], json!([]), "{no_notes}");
+    assert!(rides(&no_notes).is_empty(), "{no_notes}");
+    assert_eq!(rig.request(Some("gpt-5")).await["turn_notes"], listed);
+    assert_eq!(rig.request(None).await["turn_notes"], listed);
+    assert_eq!(rig.request(Some(MODEL)).await["turn_notes"], listed);
+    assert_eq!(serde_json::to_string(&rig.send("note-1")).unwrap(), record);
+}
+
+/// A note that landed as `turn_system` before the switch was turned on keeps the name it
+/// landed under and its listing: every later request carries it exactly as before, on
+/// any model, so no request a model was already sent changes.
+#[tokio::test]
+async fn a_note_landed_before_the_switch_keeps_its_name_and_listing() {
+    let mut rig = Rig::new().await;
+    rig.supported(MODEL, true).await;
+    rig.wait(
+        "note-1",
+        &["turn_system", "tool_result"],
+        true,
+        "First note.",
+    );
+    let before = rig.request(Some(MODEL)).await;
+    assert_eq!(rig.landed_as("note-1"), Some(Mode::TurnSystem));
+    rig.runner.set_turn_system_cleared(true);
+    rig.supported("claude-haiku-4", false).await;
+    rig.tool_step("e3", "toolu_2", "e4");
+    for model in [Some(MODEL), Some("claude-haiku-4"), Some("gpt-5")] {
+        assert_eq!(
+            rig.request(model).await["turn_notes"],
+            before["turn_notes"],
+            "{model:?}"
+        );
+    }
+    assert_eq!(
+        notices_on(&rig, "e2").await[0]["delivered_as"],
+        "turn_system"
+    );
 }

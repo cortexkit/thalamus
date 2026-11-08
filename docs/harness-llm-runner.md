@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.8.19` in `Cargo.toml`), for OpenCode 2
+`cortexkit-role-llm-runner` (pinned at `=0.8.30` in `Cargo.toml`), for OpenCode 2
 sessions and Pi heads alike. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
@@ -27,7 +27,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all` |
 | capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `fork_answer`, `admission_reports` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports` |
-| `delivery_order_modes` | `tool_result`, `turn_system`, `steer`, `idle_start` | the same |
+| `delivery_order_modes` | `tool_result`, `turn_system`, `steer`, `idle_start` (with `TURN_SYSTEM_CLEARED` on, `turn_system_cleared` in place of `turn_system`; see Sends and runs) | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 | not declared |
@@ -156,6 +156,16 @@ prompt.
   event carries the same `delivered_as`; a ride's event leaves the member out, which
   means `tool_result`. The plugins list every live
   note through the routing accessor's `turn_notes()`.
+- **`turn_system_cleared`** (llm-runner 0.8.29's name for the turn note). Built, but
+  switched off (`runner::TURN_SYSTEM_CLEARED`) until the readers of this runner's
+  `role.describe` decode the new mode name. Switched on, OpenCode 2 and Pi list
+  `turn_system_cleared` in `delivery_order_modes` where they list `turn_system` today: a
+  note lands, and is served, as `turn_system_cleared` (its notice's and live event's
+  `delivered_as`, and the ride forms its tool part lists), a list naming `turn_system`
+  falls through to its next mode, and a note is left out of a request to a model the
+  auth plugin reported takes no notes. Notes that landed as `turn_system` keep that name
+  and are listed as before. While it is off, a send naming `turn_system_cleared` before
+  a declared mode is admitted and stored without that name.
 - **Hooks.** The plan's `pre_user` hooks run in plan order on every prompt the runner
   writes, and on every message a person types into the host, before it is stored.
 - **Receipts.** Each send is a delivery in the module's ledger (see the
@@ -486,7 +496,8 @@ may call it, and `session_ref` must be the route's own session.
     sending module's id; `marks` holds only `speaks_for {agent_id}` and `notice`;
     `delivered_as` is `queue` (a plain or interrupting send), `steer`, `idle_start` or
     `tool_result`; `template` names the plan template a send was rendered from. Only
-    messages and calls the history still holds are listed. A turn note (`turn_system`)
+    messages and calls the history still holds are listed. A turn note (`turn_system`, or
+    `turn_system_cleared` once that switch is on)
     has no row: it is shown only until the next user message, and the first request
     after the move starts with one.
 - **Answer.** `{path, sha256, messages, newest_mid, tag_floor}` on OpenCode 2, where

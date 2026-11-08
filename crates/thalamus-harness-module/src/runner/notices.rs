@@ -93,9 +93,11 @@ pub(super) fn fact(
     if let Some(carrier) = &call.carrier {
         fact = fact.with_call_carrier(carrier);
     }
-    // A turn note shows where a ride shows, on its call, but says how it went out.
-    if super::turn_notes::is_note(send) {
-        fact.delivered_as = cortexkit_role_llm_runner::delivery_order::modes::TURN_SYSTEM.into();
+    // A turn note shows where a ride shows, on its call, but says how it went out: under
+    // the mode it landed as (`turn_system`, or `turn_system_cleared` once the runner names
+    // its notes so), recorded once at delivery and never changed.
+    if let Some(mode) = super::turn_notes::note_mode(send) {
+        fact.delivered_as = mode.as_str().into();
     }
     if let Some(speaks_for) = send.marks.speaks_for.clone() {
         fact = fact.with_speaks_for(speaks_for);
@@ -122,10 +124,10 @@ pub(super) fn delivered_event(fact: &NoticeFact, mid: &str) -> Value {
         event = event.with_call_carrier(carrier);
     }
     // The event says how the send went out exactly where its read fact says something
-    // other than a ride's `tool_result` (a turn note's `turn_system`), so a live reader
-    // can tell a note that clears after the next user message from an ordinary notice
-    // without waiting for a read. A ride's event leaves the member out, which means
-    // `tool_result`.
+    // other than a ride's `tool_result` (a turn note's `turn_system` or
+    // `turn_system_cleared`), so a live reader can tell a note that clears after the next
+    // user message from an ordinary notice without waiting for a read. A ride's event
+    // leaves the member out, which means `tool_result`.
     if fact.delivered_as != cortexkit_role_llm_runner::delivery_order::modes::TOOL_RESULT {
         event = event.with_delivered_as(&fact.delivered_as);
     }

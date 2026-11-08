@@ -51,6 +51,41 @@ pub struct State {
     pub observed: call_yield::Log,
     /// How many `tool.catalog` requests (the plan fetches) the tools provider received.
     pub catalog_requests: u64,
+    /// Which scripted models clear a turn note at the next user message, for the
+    /// cleared-note auth stand-in ([`ClearedRoutes`]).
+    pub cleared: ClearedRoutes,
+    /// The plan each session's first send carried, so a route switch can send it again
+    /// with another model (`configure_turn_system_cleared_route`).
+    pub plans: BTreeMap<String, Value>,
+}
+
+/// The clearing marker a provider route puts on a turn-scoped system message it clears
+/// at the next user message, as Anthropic's `clear_at` names it.
+pub const CLEAR_AT_NEXT_USER_MESSAGE: &str = "next_user_message";
+
+/// The scripted models whose route the cleared-note auth stand-in
+/// (`tests/support/cleared-auth`) confirms clears a turn note at the next user message,
+/// kept as the `supported.json` file it reads in `folder`: `{"<model id>": true}` for a
+/// confirmed route, `false` for one that isn't. `pending` is the confirmation the kit
+/// chose for its next fixture: every model id assigned after the choice takes it, until
+/// the next one. Unused, with no folder, unless the run opts into the cleared-ride cases.
+#[derive(Default)]
+pub struct ClearedRoutes {
+    pub folder: Option<std::path::PathBuf>,
+    pub pending: Option<bool>,
+    pub routes: BTreeMap<String, bool>,
+}
+
+impl ClearedRoutes {
+    /// Records `model`'s route as `clears`, in memory and in the stand-in's file.
+    pub fn set(&mut self, model: &str, clears: bool) {
+        self.routes.insert(model.to_owned(), clears);
+        if let Some(folder) = &self.folder {
+            let file = folder.join("supported.json");
+            let written = std::fs::write(&file, serde_json::to_vec(&self.routes).unwrap());
+            written.unwrap_or_else(|e| panic!("writing {}: {e}", file.display()));
+        }
+    }
 }
 
 /// One model request as it arrived (`raw_model_requests`).
@@ -188,6 +223,9 @@ pub fn model_id(state: &mut State, session: &str) -> String {
         format!("script-{n}")
     };
     state.sessions.insert(session.into(), id.clone());
+    if let Some(clears) = state.cleared.pending {
+        state.cleared.set(&id, clears);
+    }
     id
 }
 
@@ -326,8 +364,12 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
             texts(&request["messages"], &mut rendered);
             let mut observation = ModelRequestObservation::new(tools).with_rendered(rendered);
             // The texts the request carried with system authority: Anthropic's `system`,
-            // and system or developer messages on the OpenAI-compatible protocol.
+            // and system or developer messages on the OpenAI-compatible protocol. A system
+            // message carrying the provider's clearing marker (`clear_at:
+            // "next_user_message"`, which the cleared-note auth stand-in puts on the notes
+            // it places) is a cleared one, observed apart from the lasting ones.
             let mut system = Vec::new();
+            let mut cleared = Vec::new();
             texts(&request["system"], &mut system);
             for message in request["messages"]
                 .as_array()
@@ -335,9 +377,14 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
                 .flatten()
                 .filter(|message| matches!(message["role"].as_str(), Some("system" | "developer")))
             {
-                texts(&message["content"], &mut system);
+                if message["clear_at"] == CLEAR_AT_NEXT_USER_MESSAGE {
+                    texts(&message["content"], &mut cleared);
+                } else {
+                    texts(&message["content"], &mut system);
+                }
             }
             observation.system_text = Some(system);
+            observation.cleared_system_text = Some(cleared);
             // The submit_result tool's input schema as the request sent it, in either the
             // OpenAI-compatible (`function.parameters`) or Anthropic (`input_schema`) shape.
             if let Some(schema) =
