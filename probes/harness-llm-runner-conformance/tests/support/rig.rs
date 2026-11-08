@@ -133,6 +133,28 @@ const SCOPE_CARRIER: &str = "conformance-sender";
 /// `compaction_answer`), so those sessions' model requests show part numbers.
 const COMPACTION_PROVIDER: &str = "conformance-compaction";
 
+/// The preset every plan naming [`COMPACTION_PROVIDER`] gives its compaction item.
+const COMPACTION_PRESET: &str = "conformance";
+
+/// The preset of the compaction plan-change switch case's replacement item
+/// ([`compaction_plan`]). Its provider is the same stand-in, which answers Setup `ready`
+/// for every preset, so the replacement is an item the rig can serve; it differs from the
+/// opening plan's item only in its preset, which is enough to change the session's
+/// compaction item.
+const COMPACTION_SWITCH_PRESET: &str = "conformance-switched";
+
+/// `plan` with [`COMPACTION_PROVIDER`] and `preset` as its compaction item. Only the
+/// compaction plan-change cases' plans are built here; every other session's plan keeps
+/// what [`Subject::send_fields`] gives it.
+fn compaction_plan(mut plan: Value, preset: &str) -> Option<Map<String, Value>> {
+    let object = plan.as_object_mut()?;
+    object.insert(
+        "compaction_item".into(),
+        json!({"provider": COMPACTION_PROVIDER, "preset": preset}),
+    );
+    Some(object.clone())
+}
+
 /// The sender the tag-read sessions' plans mark `person: true`: the app that carries a
 /// person's own messages, which the person-message fixture sends through.
 const PERSON_SENDER: &str = "conformance-sender-b";
@@ -391,6 +413,13 @@ const PLAN_NOTES_SYSTEM_TEXT: &str =
 const PLAN_NOTES_NOTE: &str = "Review changes before they land.";
 const PLAN_NOTES_KEPT_TOOL: &str = "conformance_kept";
 
+/// The plan a session's first send carries unless its case needs another: the scripted
+/// tool from `conformance-tools`, and no compaction item.
+fn default_plan() -> Value {
+    let composition = json!({"providers":[{"provider":"conformance-tools","tools":[{"name":"conformance_echo","capabilities":[]}]}],"step_transform_items":[]});
+    json!({"tool_items":[{"provider":"conformance-tools","preset":"conformance","params":{}}],"system_text_items":[],"step_transform_items":[],"composition_digest":cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),"composition":composition})
+}
+
 /// The plan that admits a user-command session.
 ///
 /// The collision plan is what the kit's `user_commands_collision` case needs: two
@@ -576,8 +605,7 @@ impl Subject {
         }
     }
     fn plan(&self) -> Value {
-        let composition = json!({"providers":[{"provider":"conformance-tools","tools":[{"name":"conformance_echo","capabilities":[]}]}],"step_transform_items":[]});
-        json!({"tool_items":[{"provider":"conformance-tools","preset":"conformance","params":{}}],"system_text_items":[],"step_transform_items":[],"composition_digest":cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),"composition":composition})
+        default_plan()
     }
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
         private_dir(root)?;
@@ -1364,7 +1392,7 @@ impl LlmRunnerSubject for Subject {
             // compaction provider, and names the person's app among its senders.
             if tag_read_case(session) {
                 fields["plan"]["compaction_item"] =
-                    json!({"provider": COMPACTION_PROVIDER, "preset": "conformance"});
+                    json!({"provider": COMPACTION_PROVIDER, "preset": COMPACTION_PRESET});
                 fields["plan"]["senders"] =
                     json!([{"module": PERSON_SENDER, "idle_start": true, "person": true}]);
             }
@@ -1403,8 +1431,28 @@ impl LlmRunnerSubject for Subject {
         // Part numbers are shown only to a session with a compaction provider, and the
         // numbered reference cases resolve against them.
         fields["plan"]["compaction_item"] =
-            json!({"provider": COMPACTION_PROVIDER, "preset": "conformance"});
+            json!({"provider": COMPACTION_PROVIDER, "preset": COMPACTION_PRESET});
         Ok(fields)
+    }
+    /// The compaction plan-change cases' opening plan: the first send's plan, which offers
+    /// the scripted tool, with the stand-in compaction provider as its item. The stand-in
+    /// answers Setup `ready`, acknowledges notices and brings no view
+    /// (`src/provider.rs`, `compaction_answer`), so a session that gains this item keeps
+    /// its history as it is.
+    fn compaction_change_plan(&self, session: &str) -> Option<Map<String, Value>> {
+        compaction_plan(
+            self.send_fields(session, true).remove("plan")?,
+            COMPACTION_PRESET,
+        )
+    }
+    /// The switch case's replacement plan: the opening plan with another item of the same
+    /// stand-in ([`COMPACTION_SWITCH_PRESET`]). The runner refuses it, as it refuses any
+    /// change to a session's compaction item's provider, preset or params.
+    fn compaction_switch_plan(&self, session: &str) -> Option<Map<String, Value>> {
+        compaction_plan(
+            self.send_fields(session, true).remove("plan")?,
+            COMPACTION_SWITCH_PRESET,
+        )
     }
     async fn install_output_ref_held(
         &self,
@@ -2474,6 +2522,36 @@ fn user_command_fixture_plans_are_admitted_and_collision_has_two_providers() {
             );
         }
     }
+}
+
+/// The compaction plan-change cases' plans are the default plan, tools unchanged, plus a
+/// compaction item naming the stand-in provider, and the runner admits both. Their items
+/// differ in a member the runner holds fixed for a session's life, so the switch case asks
+/// about a change of item rather than a malformed plan. The default plan names no item, so
+/// no other case's session is enrolled in compaction.
+#[test]
+fn compaction_change_plans_add_two_different_items_of_the_stand_in() {
+    use thalamus_harness_module::runner::{plan::PlanSpec, GROUPS_OPENCODE2};
+    let decode = |plan: &Map<String, Value>| {
+        PlanSpec::decode(plan, true, GROUPS_OPENCODE2)
+            .unwrap()
+            .compaction
+    };
+    let default = default_plan();
+    assert!(decode(default.as_object().unwrap()).is_none());
+    let mut items = Vec::new();
+    for preset in [COMPACTION_PRESET, COMPACTION_SWITCH_PRESET] {
+        let mut plan = compaction_plan(default_plan(), preset).unwrap();
+        let item = decode(&plan).expect("the plan names a compaction item");
+        assert_eq!(
+            (item.provider.as_str(), item.preset.as_str()),
+            (COMPACTION_PROVIDER, preset)
+        );
+        plan.remove("compaction_item");
+        assert_eq!(Value::Object(plan), default, "only the item is added");
+        items.push(item);
+    }
+    assert!(items[0].fixed_members_differ(&items[1]));
 }
 
 /// The status of tool call `tool_call_id` in OpenCode 2 message `message`, and the message
