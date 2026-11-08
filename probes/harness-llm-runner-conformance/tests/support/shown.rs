@@ -85,7 +85,8 @@ pub fn number(requests: &[Value], message: &Value, part: &str) -> Option<u64> {
         }
     } else if part == "text" {
         Target::Text(message["text"].as_str()?)
-    } else if let Some(index) = part.strip_prefix("file:") {
+    } else {
+        let index = part.strip_prefix("file:")?;
         // OpenCode sends a text file as text of its own, a line naming the file and then
         // the file's text, which the number prefix goes in front of.
         use base64::Engine as _;
@@ -97,8 +98,6 @@ pub fn number(requests: &[Value], message: &Value, part: &str) -> Option<u64> {
             .decode(file["data"].as_str()?)
             .ok()?;
         Target::Attached(String::from_utf8(data).ok()?)
-    } else {
-        return None;
     };
     requests.iter().rev().find_map(|request| {
         shown(request)

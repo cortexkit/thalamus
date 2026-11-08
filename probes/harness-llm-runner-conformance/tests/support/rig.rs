@@ -1576,7 +1576,11 @@ impl LlmRunnerSubject for Subject {
                 Some("pending" | "active") if tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(50)).await
                 }
-                _ => return Err(error(format!("the person's turn didn't complete: {status}"))),
+                _ => {
+                    return Err(error(format!(
+                        "the person's turn didn't complete: {status}"
+                    )))
+                }
             }
         }
         let stored = native::stored_messages(&handle.root, session).await?;

@@ -406,8 +406,7 @@ impl Tx<'_> {
     pub(crate) fn live_calls(
         &self,
         run: &str,
-    ) -> rusqlite::Result<Vec<(String, cortexkit_role_llm_runner::tool_calls::RunToolCall)>>
-    {
+    ) -> rusqlite::Result<Vec<(String, cortexkit_role_llm_runner::tool_calls::RunToolCall)>> {
         self.tx
             .prepare("SELECT native_mid,record FROM harness_runner_live_call WHERE session_ref=?1 AND run_id=?2 ORDER BY native_mid,position")?
             .query_map(params![self.session_ref, run], |row| {

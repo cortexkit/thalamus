@@ -677,13 +677,24 @@ mod tests {
         }
         let code = |result: Result<(), Refusal>| result.err().map(|refusal| refusal.code);
         let unsupported = Some(errors::MEDIA_UNSUPPORTED.to_owned());
-        assert_eq!(code(check_model(&text_only, "image/png", opencode2)), unsupported);
+        assert_eq!(
+            code(check_model(&text_only, "image/png", opencode2)),
+            unsupported
+        );
         assert_eq!(code(check_model(&images, "image/png", opencode2)), None);
         for other in ["text/markdown", "text/html", "application/json"] {
-            assert_eq!(code(check_model(&images, other, opencode2)), unsupported, "{other}");
+            assert_eq!(
+                code(check_model(&images, other, opencode2)),
+                unsupported,
+                "{other}"
+            );
         }
         assert_eq!(
-            code(check_model(&text_only, "text/plain", crate::pi_head::HARNESS)),
+            code(check_model(
+                &text_only,
+                "text/plain",
+                crate::pi_head::HARNESS
+            )),
             unsupported
         );
     }

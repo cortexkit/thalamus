@@ -2698,7 +2698,13 @@ async fn real_opencode2_a_stored_photo_reads_as_a_media_ref_whose_bytes_media_re
 async fn real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text() {
     use base64::Engine;
     let mc = Arc::new(super::test_providers::Mc::default());
-    let rig = Rig::start_full("real-opencode2-text-file", Some(mc), Default::default(), true).await;
+    let rig = Rig::start_full(
+        "real-opencode2-text-file",
+        Some(mc),
+        Default::default(),
+        true,
+    )
+    .await;
     for (session, model) in [
         ("ses_textfileprobe01", model()),
         (
@@ -2749,7 +2755,10 @@ async fn real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text()
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         };
         let person_turn = settle(&rig.runner, &binding, &run_id, 120).await;
-        assert_eq!(person_turn["state"], "completed", "{session}: {person_turn}");
+        assert_eq!(
+            person_turn["state"], "completed",
+            "{session}: {person_turn}"
+        );
         let next = rig
             .turn(
                 &binding,
@@ -2809,7 +2818,9 @@ async fn real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text()
         let shown = texts
             .iter()
             .find(|text| text.contains(&note))
-            .unwrap_or_else(|| panic!("{session}: the file's text never reached the model: {request}"));
+            .unwrap_or_else(|| {
+                panic!("{session}: the file's text never reached the model: {request}")
+            });
         // The OpenAI-compatible route joins a user message's texts into one string, the
         // number prefix of each text where that text starts; Anthropic Messages sends each
         // as a block of its own.
@@ -3603,8 +3614,14 @@ async fn real_opencode2_a_runs_tool_calls_are_listed() {
             json!({"from_ordinal": call["ordinal"], "limit": 1}),
         )
         .await;
-    assert_eq!(read["messages"][0]["tool_calls"][0]["call_key"], key, "{read}");
-    assert_eq!(read["messages"][0]["tool_calls"][0]["dispatched_to"], "aft", "{read}");
+    assert_eq!(
+        read["messages"][0]["tool_calls"][0]["call_key"], key,
+        "{read}"
+    );
+    assert_eq!(
+        read["messages"][0]["tool_calls"][0]["dispatched_to"], "aft",
+        "{read}"
+    );
 
     rig.restart().await;
     let after = rig

@@ -2173,14 +2173,21 @@ async fn a_message_named_twice_is_read_back_for_both() {
     store_entries(
         &f,
         &key,
-        &[pi_user("entry-user", 10, "hello"), pi_reply("entry-reply", 20)],
+        &[
+            pi_user("entry-user", 10, "hello"),
+            pi_reply("entry-reply", 20),
+        ],
     )
     .await;
     let runner = f.endpoint.runner.clone();
     runner.forget_cached_bodies(&key);
     let lineage = runner.session(&key).unwrap().unwrap().lineage;
     let messages = runner
-        .messages_by_mid(&key, &lineage, &["entry-reply", "entry-user", "entry-reply"])
+        .messages_by_mid(
+            &key,
+            &lineage,
+            &["entry-reply", "entry-user", "entry-reply"],
+        )
         .await
         .unwrap();
     assert_eq!(messages.len(), 2, "{messages:?}");
@@ -2327,12 +2334,20 @@ async fn a_pi_runs_tool_calls_are_listed_from_its_replies_and_results() {
     assert_eq!(whole["calls"], expected, "{whole}");
     assert!(whole.get("next").is_none(), "{whole}");
     let first = list(runner.clone(), json!({"run_id": handed.run, "limit": 2})).await;
-    assert_eq!(first["calls"], json!(expected.as_array().unwrap()[..2]), "{first}");
+    assert_eq!(
+        first["calls"],
+        json!(expected.as_array().unwrap()[..2]),
+        "{first}"
+    );
     let after = first["next"].clone();
     assert!(after.is_string(), "{first}");
     let rest = json!({"run_id": handed.run, "after": after});
     let second = list(runner.clone(), rest.clone()).await;
-    assert_eq!(second["calls"], json!(expected.as_array().unwrap()[2..]), "{second}");
+    assert_eq!(
+        second["calls"],
+        json!(expected.as_array().unwrap()[2..]),
+        "{second}"
+    );
     assert!(second.get("next").is_none(), "{second}");
 
     // A restarted module reads the same list, and takes the cursor handed out before.

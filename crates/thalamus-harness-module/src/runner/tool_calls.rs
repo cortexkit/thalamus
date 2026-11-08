@@ -648,8 +648,13 @@ mod tests {
             .unwrap_or_else(|| panic!("{page}"))
             .iter()
             .map(|call| {
-                json!([call["tool_call_id"], call["args"], call["outcome"], call["position"],
-                    call["ordinal"]])
+                json!([
+                    call["tool_call_id"],
+                    call["args"],
+                    call["outcome"],
+                    call["position"],
+                    call["ordinal"]
+                ])
             })
             .collect()
     }
