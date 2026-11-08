@@ -164,9 +164,9 @@ fn record_bytes(record: &ToolCallRecord) -> Option<u64> {
 ///   `failed` for an error, `succeeded` otherwise;
 /// - `indeterminate`, no result, when nothing is stored for it.
 ///
-/// A missing record alone never makes a call `not_executed`. A record the follower kept
-/// because its outcome differs from the stored result (a call stopped, then settled by a
-/// late result) is what this answers, not the stored result the model read.
+/// A missing record alone never makes a call `not_executed`. A record that was not
+/// tombstoned because its outcome differs from the stored result (a call stopped, then
+/// settled by a late result) is what this answers, not the stored result the model read.
 pub(super) fn anthropic_outcome(
     record: Option<&ToolCallRecord>,
     stored: Option<&Value>,

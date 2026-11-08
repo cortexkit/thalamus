@@ -413,7 +413,8 @@ async fn a_calls_outcome_comes_from_its_record_then_its_stored_result() {
     rig.catch_up().await;
     let reference = rig.reference();
     let key = |id: &str| format!("msg_calls/{id}");
-    // Recorded once the results were stored, so the follower kept every record whole.
+    // The records are written after the results were stored, so none of them was
+    // tombstoned when the results were taken in.
     for id in RECORDED {
         rig.dispatched(&key(id), &format!("pin-{id}"));
     }

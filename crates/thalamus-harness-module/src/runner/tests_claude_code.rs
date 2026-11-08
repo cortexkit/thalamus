@@ -2128,6 +2128,19 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
         assert_eq!(refused["finished_at"], 1_767_225_608_000u64, "{form}");
         assert_eq!(refused["unanswered"], "denied", "{form}");
     }
+    // On each run's call list, a call from before calls were recorded reads as its
+    // stored result gives: the answered one `succeeded`, the one its permission refused
+    // `not_executed`, never refused for having no record.
+    for (run, key, outcome) in [
+        (runs[0], "msg_ok/toolu_ok", "succeeded"),
+        (runs[1], "msg_deny/toolu_deny", "not_executed"),
+    ] {
+        let page = rig.call("run.tool_calls", json!({"run_id": run})).await;
+        let calls = page["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1, "{page}");
+        assert_eq!(calls[0]["call_key"], key, "{page}");
+        assert_eq!(calls[0]["outcome"], outcome, "{page}");
+    }
     // A further restart compares the runner's whole entry index with the session file
     // again, and finds nothing to change.
     rig.restart().await;

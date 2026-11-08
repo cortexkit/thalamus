@@ -112,8 +112,7 @@ async fn display_facts_come_only_when_asked_and_leave_each_message_as_it_was() {
 
 /// Kit case `read_display_facts_completed_at`: a reply carries when it was completed, a
 /// prompt doesn't. Claude Code keeps no creation time a read could serve beside a
-/// message, so none is served (`created_at`, whose kit case needs a host the test can
-/// seed, is never made up from another clock).
+/// message, so no `created_at` is served rather than one taken from another clock.
 #[tokio::test]
 async fn a_reply_carries_its_completion_time_and_a_prompt_none() {
     let user = says("user", "when was it done");

@@ -1651,12 +1651,16 @@ async fn everything_read(rig: &Rig, binding: &super::Binding, runs: &[Value]) ->
 }
 
 /// `entry` without what a call's result row says beside the call (its finish time and
-/// permission refusal), on each call of a page's tool times or a display row's parts.
+/// permission refusal), and without its schema pin, on each call of a page's tool times or
+/// a display row's parts. While answers are keyed by content hash, a call can't be joined
+/// to the row holding its result, nor to the gate's record of it, which is kept under the
+/// answer's provider message id.
 fn without_result_facts(mut entry: Value) -> Value {
     let strip = |calls: Option<&mut Vec<Value>>| {
         for call in calls.into_iter().flatten().filter_map(Value::as_object_mut) {
             call.remove("finished_at");
             call.remove("unanswered");
+            call.remove("schema_pin");
         }
     };
     strip(entry.get_mut("tool_times").and_then(Value::as_array_mut));
@@ -1889,8 +1893,9 @@ async fn real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write(
         "no entry twice: {ids:?}"
     );
     // Each message reads as it did, under its new id. While answers were keyed by content
-    // hash, a call couldn't be joined to the row holding its result, so the result's
-    // time and permission decision are compared apart.
+    // hash, a call couldn't be joined to the row holding its result or to the gate's
+    // record of it, so the result's time and permission decision, and the call's schema
+    // pin, are compared apart.
     let mut renamed = before.to_string();
     for entry in &entries_now {
         renamed = renamed.replace(&entry.hash_mid, &entry.mid);
@@ -1941,6 +1946,45 @@ async fn real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write(
     assert!(
         calls >= 2,
         "the echo call and the call not offered: {after}"
+    );
+    // Keyed by provider message id, each call joins the gate's record of it: the echo
+    // call the gate dispatched carries the pin it was dispatched under, and the call
+    // Claude Code refused itself, which never reached the gate, carries none.
+    for entry in after["facts"]["messages"].as_array().unwrap() {
+        for call in entry["tool_times"].as_array().into_iter().flatten() {
+            let key = call["call_key"].as_str().unwrap();
+            let gated = rig
+                .runner
+                .tool_call_record(&reference, key)
+                .unwrap()
+                .is_some();
+            assert_eq!(call["schema_pin"].is_string(), gated, "{call}");
+        }
+    }
+    // Each run's call list reads as its calls' stored results give: the echo call
+    // `succeeded`, the call not offered `failed` (an error, with no permission refusal),
+    // and the interrupted turn, cut before its answer, called nothing.
+    let mut listed = Vec::new();
+    for run in &runs {
+        let page = rig
+            .call(&binding, "run.tool_calls", json!({"run_id": run}))
+            .await;
+        eprintln!("PRE_DEPLOY run.tool_calls {run}: {page}");
+        let outcomes: Vec<Value> = page["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| call["outcome"].clone())
+            .collect();
+        listed.push(outcomes);
+    }
+    assert_eq!(
+        listed,
+        [
+            vec![json!("succeeded")],
+            vec![json!("failed")],
+            Vec::<Value>::new()
+        ]
     );
     // A further restart compares the runner's whole entry index with the session file
     // again, and finds nothing to change.
