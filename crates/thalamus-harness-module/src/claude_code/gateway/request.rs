@@ -209,14 +209,15 @@ fn unmark(body: &[u8], role: &str, literal: &Span, edits: &mut Edits) {
 
 /// The start of the system text Claude Code 2.1.318 sends once tools were added through
 /// MCP's `list_changed`: the added tools follow, by Claude Code's names, one per line, then
-/// a blank line and the rest of the text. Measured on 2.1.318 (a request after a re-list,
-/// spike 1 of the parity spikes).
+/// a blank line and the rest of the text. Measured on 2.1.318, in a request sent after
+/// Claude Code listed the module's MCP tools again.
 const TOOLS_ADDED: &str = "The following tools just became available and are ready to use:\n";
 
-/// Rename the plan tools a system text at the string literal `literal` lists as added
-/// ([`TOOLS_ADDED`]): each listed line that is exactly a plan tool's Claude Code name
-/// becomes the name the model sees, and every other byte stays. A system text that names
-/// a plan tool by its Claude Code name in any other shape is left as it is, and logged.
+/// Rename the tools a system text at the string literal `literal` lists as added
+/// ([`TOOLS_ADDED`]): each listed line that is exactly a Claude Code name of one of the
+/// module's MCP tools ([`tool_names::model_name`]) becomes the name the model sees, and
+/// every other byte stays. A system text that names such a tool by its Claude Code name in
+/// any other shape is left as it is, and logged.
 fn rename_added(body: &[u8], literal: &Span, edits: &mut Edits) {
     let header = encoded(TOOLS_ADDED);
     // The literal's opening quote and the header, without the header's closing quote.
