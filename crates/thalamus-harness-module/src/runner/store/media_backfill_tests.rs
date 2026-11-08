@@ -190,7 +190,12 @@ fn put_live_session(store: &Store, reference: &str, harness: &str) {
 /// The bodies the harness stores for `rows`, by message id, as a read back returns them.
 fn bodies(rows: &[Stored]) -> std::collections::HashMap<String, Value> {
     rows.iter()
-        .map(|stored| (stored.row["id"].as_str().unwrap().to_owned(), stored.row.clone()))
+        .map(|stored| {
+            (
+                stored.row["id"].as_str().unwrap().to_owned(),
+                stored.row.clone(),
+            )
+        })
         .collect()
 }
 
@@ -219,7 +224,9 @@ fn run_pass(
                     .snapshot(session_ref, |tx| tx.media_backfill_batch(32))
                     .unwrap();
                 store
-                    .write(session_ref, |tx| tx.stage_media_records(codec, &batch, bodies))
+                    .write(session_ref, |tx| {
+                        tx.stage_media_records(codec, &batch, bodies)
+                    })
                     .map(drop)
                     .unwrap()
             }
@@ -291,16 +298,56 @@ fn short_and_right_rows() -> Vec<Stored> {
     let files_part = json!([{"part": "file:0",
         "digest": cortexkit_role_llm_runner::content_digest::content_digest(&file)}]);
     vec![
-        Stored { row: old_user, parts: files_part.clone(), held: false },
-        Stored { row: synthetic, parts: json!([]), held: true },
-        Stored { row: system, parts: json!([]), held: false },
-        Stored { row: skill, parts: json!([]), held: false },
-        Stored { row: moved, parts: json!([]), held: false },
-        Stored { row: shell, parts: json!([]), held: false },
-        Stored { row: switched.clone(), parts: current_parts(&switched), held: false },
-        Stored { parts: current_parts(&new_user), row: new_user, held: false },
-        Stored { row: files_only, parts: files_part, held: false },
-        Stored { parts: current_parts(&reply), row: reply, held: false },
+        Stored {
+            row: old_user,
+            parts: files_part.clone(),
+            held: false,
+        },
+        Stored {
+            row: synthetic,
+            parts: json!([]),
+            held: true,
+        },
+        Stored {
+            row: system,
+            parts: json!([]),
+            held: false,
+        },
+        Stored {
+            row: skill,
+            parts: json!([]),
+            held: false,
+        },
+        Stored {
+            row: moved,
+            parts: json!([]),
+            held: false,
+        },
+        Stored {
+            row: shell,
+            parts: json!([]),
+            held: false,
+        },
+        Stored {
+            row: switched.clone(),
+            parts: current_parts(&switched),
+            held: false,
+        },
+        Stored {
+            parts: current_parts(&new_user),
+            row: new_user,
+            held: false,
+        },
+        Stored {
+            row: files_only,
+            parts: files_part,
+            held: false,
+        },
+        Stored {
+            parts: current_parts(&reply),
+            row: reply,
+            held: false,
+        },
     ]
 }
 
@@ -328,7 +375,11 @@ fn a_start_names_records_short_of_part_digests_and_the_pass_replaces_them_once()
     // A session whose every record is right; its model switch is still read back once.
     let plain: Vec<Stored> = rows[6..]
         .iter()
-        .map(|stored| Stored { row: stored.row.clone(), parts: stored.parts.clone(), held: false })
+        .map(|stored| Stored {
+            row: stored.row.clone(),
+            parts: stored.parts.clone(),
+            held: false,
+        })
         .collect();
     store_rows(&store, "plain", "lin_plain", &plain);
     // Another harness's empty list is none of this pass's business.
@@ -336,7 +387,11 @@ fn a_start_names_records_short_of_part_digests_and_the_pass_replaces_them_once()
         &store,
         "pi",
         "lin_pi",
-        &[Stored { row: rows[1].row.clone(), parts: json!([]), held: true }],
+        &[Stored {
+            row: rows[1].row.clone(),
+            parts: json!([]),
+            held: true,
+        }],
     );
     store
         .db
@@ -400,10 +455,19 @@ fn a_start_names_records_short_of_part_digests_and_the_pass_replaces_them_once()
         before.0 + 1,
         "the fixed session's history version must rise exactly once"
     );
-    assert_eq!(version(&store, "plain"), before.1, "a session with nothing to fix was raised");
+    assert_eq!(
+        version(&store, "plain"),
+        before.1,
+        "a session with nothing to fix was raised"
+    );
     assert_eq!(
         store.settle_media_backfill().unwrap(),
-        Settled::Finished(Fixed { sessions: 1, messages: 6, media: 0, unread: 0 })
+        Settled::Finished(Fixed {
+            sessions: 1,
+            messages: 6,
+            media: 0,
+            unread: 0
+        })
     );
 
     // A later start names nothing and raises nothing.
@@ -429,14 +493,22 @@ fn a_store_behind_both_rules_scans_for_images_and_names_short_records() {
         .unwrap();
     store.raise_history_for_display_rules(2).unwrap();
     assert_eq!(
-        store.snapshot("oc2", |tx| tx.media_backfill_step()).unwrap(),
+        store
+            .snapshot("oc2", |tx| tx.media_backfill_step())
+            .unwrap(),
         Some(Step::Scan { after: None }),
         "the image scan was skipped"
     );
-    assert_eq!(candidates(&store), [("oc2".to_owned(), "msg_02".to_owned())]);
+    assert_eq!(
+        candidates(&store),
+        [("oc2".to_owned(), "msg_02".to_owned())]
+    );
     let before = version(&store, "oc2");
     run_pass(&store, "oc2", &bodies(&rows));
-    assert_eq!(record_parts(&store, "oc2", "lin_oc2", 1), current_parts(&rows[1].row));
+    assert_eq!(
+        record_parts(&store, "oc2", "lin_oc2", 1),
+        current_parts(&rows[1].row)
+    );
     assert_eq!(version(&store, "oc2"), before + 1);
 }
 
@@ -484,7 +556,11 @@ fn part_digest_backfill_cost_on_100000_messages() {
                             {"type": "tool", "id": format!("call_{index}"), "name": "bash",
                              "state": {"status": "completed", "input": {"command": "ls"},
                                 "content": [{"type": "text", "text": "a\nb\n"}]}}]});
-                    Stored { parts: current_parts(&row), row, held: false }
+                    Stored {
+                        parts: current_parts(&row),
+                        row,
+                        held: false,
+                    }
                 }
             }
         })
@@ -518,30 +594,43 @@ fn part_digest_backfill_cost_on_100000_messages() {
             while !done.load(std::sync::atomic::Ordering::Relaxed) {
                 let at = Instant::now();
                 let found = store
-                    .snapshot("oc2", |tx| tx.described_entry(codec, "lin_oc2", ordinal, false, None))
+                    .snapshot("oc2", |tx| {
+                        tx.described_entry(codec, "lin_oc2", ordinal, false, None)
+                    })
                     .unwrap();
-                assert!(found.is_some(), "ordinal {ordinal} unreadable during the pass");
+                assert!(
+                    found.is_some(),
+                    "ordinal {ordinal} unreadable during the pass"
+                );
                 slowest = slowest.max(at.elapsed());
                 reads += 1;
                 ordinal = ordinal % MESSAGES as u64 + 1;
             }
             (reads, slowest)
         });
-        let codec = crate::runner::store::entry_codec::for_harness(crate::opencode2::HARNESS).unwrap();
+        let codec =
+            crate::runner::store::entry_codec::for_harness(crate::opencode2::HARNESS).unwrap();
         let started = Instant::now();
         let (mut steps, mut slowest) = (0usize, Duration::ZERO);
-        while let Some(step) = store.snapshot("oc2", |tx| tx.media_backfill_step()).unwrap() {
+        while let Some(step) = store
+            .snapshot("oc2", |tx| tx.media_backfill_step())
+            .unwrap()
+        {
             let at = Instant::now();
             match step {
                 Step::Scan { .. } => unreachable!("the image scan ran on a store past rule 4"),
                 Step::Read => {
-                    let batch = store.snapshot("oc2", |tx| tx.media_backfill_batch(32)).unwrap();
+                    let batch = store
+                        .snapshot("oc2", |tx| tx.media_backfill_batch(32))
+                        .unwrap();
                     store
                         .write("oc2", |tx| tx.stage_media_records(codec, &batch, &bodies))
                         .unwrap();
                 }
                 Step::Finish => {
-                    store.write("oc2", |tx| tx.finish_media_backfill(7)).unwrap();
+                    store
+                        .write("oc2", |tx| tx.finish_media_backfill(7))
+                        .unwrap();
                 }
             }
             slowest = slowest.max(at.elapsed());

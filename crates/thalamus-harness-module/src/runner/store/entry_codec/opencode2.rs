@@ -436,12 +436,12 @@ mod described_parts_tests {
             .iter()
             .map(|part| (part.part.clone(), part.digest.clone()))
             .collect();
-        assert_eq!(listed, served, "the record stores other parts than it serves");
-        let mut read = ReadMessage::new(
-            1,
-            row["id"].as_str().unwrap(),
-            described.serve(0).unwrap(),
+        assert_eq!(
+            listed, served,
+            "the record stores other parts than it serves"
         );
+        let mut read =
+            ReadMessage::new(1, row["id"].as_str().unwrap(), described.serve(0).unwrap());
         read.digest = Some(described.digest.clone());
         // The descriptor code's part digests, in the contract's own type: both serialize
         // as `{part, digest}`.

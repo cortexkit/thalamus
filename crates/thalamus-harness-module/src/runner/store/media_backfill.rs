@@ -149,7 +149,10 @@ pub(super) fn queue_part_digests(tx: &rusqlite::Transaction<'_>) -> rusqlite::Re
         [],
     )?;
     if queued > 0 {
-        tx.execute("UPDATE harness_runner_media_backfill_totals SET finished=0", [])?;
+        tx.execute(
+            "UPDATE harness_runner_media_backfill_totals SET finished=0",
+            [],
+        )?;
     }
     Ok(named)
 }
@@ -458,7 +461,8 @@ impl Tx<'_> {
                     codec.profile(),
                     &served,
                 );
-                let listed = serde_json::from_str::<Vec<Value>>(stored_parts).map(|rows| rows.len());
+                let listed =
+                    serde_json::from_str::<Vec<Value>>(stored_parts).map(|rows| rows.len());
                 matches!((counted, listed), (Ok(counted), Ok(listed))
                     if listed != counted && parts.len() == counted)
             });

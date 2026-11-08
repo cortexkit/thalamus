@@ -1984,15 +1984,24 @@ fn opencode2_parts_are_the_units_the_contract_counts_for_every_row_kind() {
             json!({"type": "user", "text": text_ref, "skills": [{"name": "r", "text": text_ref}]}),
             vec!["skill:0", "text"],
         ),
-        (json!({"type": "user", "text": "", "files": [file]}), vec!["file:0"]),
-        (json!({"type": "synthetic", "text": "A notice."}), vec!["text"]),
+        (
+            json!({"type": "user", "text": "", "files": [file]}),
+            vec!["file:0"],
+        ),
+        (
+            json!({"type": "synthetic", "text": "A notice."}),
+            vec!["text"],
+        ),
         (json!({"type": "synthetic", "text": text_ref}), vec!["text"]),
         (
             json!({"type": "system", "text": "<context key=\"k\">\nRules.\n</context>",
                 "metadata": {"notice": "instructions"}}),
             vec!["text"],
         ),
-        (json!({"type": "skill", "skill": "s", "name": "s", "text": ""}), vec!["text"]),
+        (
+            json!({"type": "skill", "skill": "s", "name": "s", "text": ""}),
+            vec!["text"],
+        ),
         (
             json!({"type": "location-switched", "location": {"directory": "/work"}}),
             vec!["text"],
@@ -2005,7 +2014,10 @@ fn opencode2_parts_are_the_units_the_contract_counts_for_every_row_kind() {
             json!({"type": "shell", "command": "echo hi", "metadata": {"background": true}}),
             vec![],
         ),
-        (json!({"type": "model-switched", "model": {"id": "m"}}), vec![]),
+        (
+            json!({"type": "model-switched", "model": {"id": "m"}}),
+            vec![],
+        ),
         (
             json!({"type": "assistant", "content": [{"type": "reasoning", "text": "hm"},
                 {"type": "text", "text": ""}]}),

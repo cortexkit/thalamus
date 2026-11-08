@@ -10040,10 +10040,13 @@ async fn real_opencode2_tool_result_image_stored_without_a_media_record_gets_one
     rig.running.shutdown().await;
 }
 
+/// One entry of a descriptors read page as [`descriptor_rows_checked`] reports it.
+type CheckedEntry = (String, String, Vec<String>, Result<(), String>);
+
 /// Each entry of a descriptors read page as a provider checks it under the OpenCode 2
 /// profile: its message id, its row's type, the part keys it serves and the verdict of
 /// `ReadMessage::check_descriptor_rows`.
-fn descriptor_rows_checked(page: &Value) -> Vec<(String, String, Vec<String>, Result<(), String>)> {
+fn descriptor_rows_checked(page: &Value) -> Vec<CheckedEntry> {
     page["messages"]
         .as_array()
         .unwrap_or_else(|| panic!("no entries read: {page}"))
@@ -10055,15 +10058,19 @@ fn descriptor_rows_checked(page: &Value) -> Vec<(String, String, Vec<String>, Re
                 .flatten()
                 .map(|row| row["part"].as_str().unwrap_or_default().to_owned())
                 .collect();
-            let checked =
-                serde_json::from_value::<cortexkit_role_llm_runner::read::ReadMessage>(entry.clone())
-                    .map_err(|error| format!("decode: {error}"))
-                    .and_then(|read| {
-                        read.check_descriptor_rows(crate::compaction::OPENCODE2_SERIALIZER_PROFILE)
-                    });
+            let checked = serde_json::from_value::<cortexkit_role_llm_runner::read::ReadMessage>(
+                entry.clone(),
+            )
+            .map_err(|error| format!("decode: {error}"))
+            .and_then(|read| {
+                read.check_descriptor_rows(crate::compaction::OPENCODE2_SERIALIZER_PROFILE)
+            });
             (
                 entry["mid"].as_str().unwrap_or_default().to_owned(),
-                entry["message"]["type"].as_str().unwrap_or_default().to_owned(),
+                entry["message"]["type"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
                 keys,
                 checked,
             )
@@ -10149,8 +10156,10 @@ async fn real_opencode2_every_row_kind_reads_a_part_digest_per_part_and_old_reco
     let plain = rig.binding(plain_id);
     import(
         plain_id,
-        vec![json!({"id": mid(2, 0), "type": "user", "text": "PART_DIGESTS_PLAIN",
-            "time": {"created": start_ms + 200}})],
+        vec![
+            json!({"id": mid(2, 0), "type": "user", "text": "PART_DIGESTS_PLAIN",
+            "time": {"created": start_ms + 200}}),
+        ],
     );
     for (n, binding) in [&kinds, &plain].into_iter().enumerate() {
         let started = rig
@@ -10204,7 +10213,9 @@ async fn real_opencode2_every_row_kind_reads_a_part_digest_per_part_and_old_reco
         );
     };
     all_pass(&rig.call(&kinds, "session.read", described.clone()).await);
-    for (_, _, _, verdict) in descriptor_rows_checked(&rig.call(&plain, "session.read", described.clone()).await) {
+    for (_, _, _, verdict) in
+        descriptor_rows_checked(&rig.call(&plain, "session.read", described.clone()).await)
+    {
         assert_eq!(verdict, Ok(()));
     }
 
