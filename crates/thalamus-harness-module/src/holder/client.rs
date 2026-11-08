@@ -151,13 +151,20 @@ pub fn launch(
     // The holder stays in the module's process group (no setsid), and its stdio is its own:
     // the release channel, the announcement pipe and its log, never the module's stdout or
     // stderr.
-    let mut child = std::process::Command::new(holder_exe)
+    let mut command = std::process::Command::new(holder_exe);
+    command
         .arg(super::HOLDER_ARGUMENT)
         .arg(crate::supervisor_build_identity())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(log)
-        .spawn()?;
+        .stderr(log);
+    // A unit test's holders stop their hosts a minute after their test lets go of them,
+    // so a test that fails leaves no host running for the orphan bound's quarter hour.
+    #[cfg(test)]
+    if std::env::var_os(super::overrides::VARIABLE).is_none() {
+        command.env(super::overrides::VARIABLE, r#"{"orphan_ms":60000}"#);
+    }
+    let mut child = command.spawn()?;
     let launched = (|| -> Result<HolderRecord, LaunchError> {
         let holder_spec = HolderSpec {
             host_id: spec.host_id.clone(),
@@ -537,7 +544,98 @@ pub async fn hello(
     }
 }
 
+/// The reading half of a split [`Attachment`]: the holder's messages, in order.
+pub struct AttachmentReader {
+    reader: Reader,
+    inbox: VecDeque<FromHolder>,
+    exit: Option<ExitNotice>,
+}
+
+impl AttachmentReader {
+    /// As [`Attachment::next`]. Not cancel safe: a reader runs it on a task of its own.
+    pub async fn next(&mut self) -> Result<Option<FromHolder>, ClientError> {
+        if let Some(notice) = self.exit.take() {
+            return Ok(Some(FromHolder::Exit(notice)));
+        }
+        if let Some(message) = self.inbox.pop_front() {
+            return Ok(Some(message));
+        }
+        Ok(protocol::receive(&mut self.reader).await?)
+    }
+}
+
+/// The writing half of a split [`Attachment`]. Answers to its requests arrive on the
+/// reading half as `reply` or `refused` carrying the request's id.
+pub struct AttachmentWriter {
+    writer: Writer,
+    pub generation: u64,
+    next_id: u64,
+}
+
+impl AttachmentWriter {
+    /// Ask the holder to stop its host, fenced at this attachment's generation; answers
+    /// the request's id.
+    pub async fn stop(&mut self, reason: &str) -> Result<u64, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        protocol::send(
+            &mut self.writer,
+            &ToHolder::Stop {
+                protocol: None,
+                proof: None,
+                id: Some(id),
+                reason: reason.into(),
+                generation: self.generation,
+            },
+        )
+        .await?;
+        Ok(id)
+    }
+
+    /// As [`Attachment::subscribe`].
+    pub async fn subscribe(&mut self, from: Option<u64>) -> Result<(), ClientError> {
+        Ok(protocol::send(&mut self.writer, &ToHolder::Subscribe { from }).await?)
+    }
+
+    /// Answer plugin request `id` at this attachment's generation.
+    pub async fn plugin_response(
+        &mut self,
+        id: u64,
+        status: u16,
+        body: &[u8],
+    ) -> Result<(), ClientError> {
+        use base64::Engine;
+        let message = ToHolder::PluginResponse {
+            protocol: None,
+            proof: None,
+            id,
+            generation: self.generation,
+            status,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: base64::engine::general_purpose::STANDARD.encode(body),
+        };
+        Ok(protocol::send(&mut self.writer, &message).await?)
+    }
+}
+
 impl Attachment {
+    /// Split into a half that reads the holder's messages and one that writes requests,
+    /// so a reader task never has to stop reading to write.
+    pub fn split(self) -> (AttachmentReader, AttachmentWriter) {
+        (
+            AttachmentReader {
+                reader: self.reader,
+                inbox: self.inbox,
+                exit: self.exit,
+            },
+            AttachmentWriter {
+                writer: self.writer,
+                generation: self.generation,
+                next_id: self.next_id,
+            },
+        )
+    }
+
     fn take_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;

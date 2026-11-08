@@ -210,6 +210,16 @@ impl Health {
         }
         r.host = r.host_errors.values().next().cloned();
     }
+    /// What [`Self::host_for`] names wrong with host `caller` now.
+    #[cfg(test)]
+    pub(crate) fn host_error(&self, caller: &str) -> Option<String> {
+        self.readiness
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .host_errors
+            .get(caller)
+            .cloned()
+    }
     pub fn bridge_for(&self, caller: &str, error: Option<String>) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         log_error_change(

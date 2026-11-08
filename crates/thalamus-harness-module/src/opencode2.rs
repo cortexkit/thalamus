@@ -3,10 +3,13 @@
 //! session in its own project folder, so one server serves them all (measured on 2.2.3:
 //! nine 5,000-message sessions peak under 1 GB).
 //!
-//! The module drives sessions over the server's HTTP API: it creates them, posts each
-//! delivery under a message id it chooses and records before posting, interrupts and reads
-//! them. The plugin it loads into the server attaches each session to the module's head
-//! endpoint, which serves the per-request render, the plan's tools and the pre-user hook.
+//! The server runs under a holder (`crate::holder`, [`held`]), so it outlives a module
+//! restart: the holder alone knows its address and password, and every call to it goes
+//! through the holder. The module drives sessions over the server's HTTP API that way: it
+//! creates them, posts each delivery under a message id it chooses and records before
+//! posting, interrupts and reads them. The plugin it loads into the server reaches the
+//! module through the holder too, at the plugin endpoint, which serves the per-request
+//! render, the plan's tools and the pre-user hook.
 //! The server's own config switches off project config, external skills and every built-in
 //! tool, so a session sees only its plan.
 use crate::runner::store::harness_content::{kept_row_heap, Row, KEPT_WINDOWS_HEAP_BYTES};
@@ -36,10 +39,15 @@ use thalamus_harness::{
     ledger::{DeliveryRequest, HostDeliveryMetadata, LandedEvidence, Receipt, ReceiptState},
     read_surface::{ReadError, Usage},
 };
-use thalamus_harness_opencode::{host as launcher, http::ServerEndpoint, v2::Client};
+use thalamus_harness_opencode::{
+    host as launcher,
+    http::{HolderEndpoint, ServerEndpoint},
+    v2::Client,
+};
 
 pub mod driver;
 pub mod endpoint;
+pub(crate) mod held;
 pub(crate) mod stored_media;
 
 /// The harness name OpenCode 2 sessions carry on the wire and in the store.
@@ -112,16 +120,14 @@ pub fn configured(root: &std::path::Path) -> Result<Option<Config>, crate::Error
     }
 }
 
-/// The running parts of the OpenCode 2 host: its plugin endpoint's listener, the driver
-/// that brings finished messages in, and the watcher that keeps the shared server up.
-/// Dropping it stops all three.
+/// The running parts of the OpenCode 2 host: its plugin endpoint, the driver that brings
+/// finished messages in, and the watcher that keeps the shared server up. Dropping it stops
+/// them; the server itself runs on under its holder until a stop asks the holder to end it.
 pub struct Running {
     host: Arc<Opencode2Host>,
-    _listener: endpoint::Listener,
+    _endpoint: Arc<endpoint::Endpoint>,
     _driver: Arc<driver::Driver>,
     _watcher: Watcher,
-    #[cfg(test)]
-    endpoint: Arc<endpoint::Endpoint>,
 }
 
 impl Running {
@@ -143,16 +149,18 @@ impl Running {
         path: &str,
         value: Value,
     ) -> Result<Value, &'static str> {
-        self.endpoint
+        self._endpoint
             .test_request(key, reference, session, path, value)
             .await
     }
 
     /// Stop serving the plugin, as a module that crashed does: the server and its plugin
-    /// run on, and reach no module.
+    /// run on under the holder, and reach no module.
     #[cfg(test)]
     pub(crate) fn stop_serving(&self) {
-        self._listener.stop();
+        self.host
+            .stopped_serving
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Stop the shared server.
@@ -160,15 +168,21 @@ impl Running {
         self.host.shutdown().await;
     }
 
-    /// Pause the shared server until the guard drops, and its process identity.
+    /// Pause the shared server until the guard drops, and its process id. Its holder runs
+    /// on and answers for it.
     #[cfg(test)]
-    pub(crate) async fn pause_server(
-        &self,
-    ) -> Option<(thalamus_harness_opencode::host::Paused, u32)> {
+    pub(crate) async fn pause_server(&self) -> Option<(PausedServer, u32)> {
         let server = self.host.server.lock().await;
-        let server = server.as_ref()?;
-        let pid = server.handle.record()?.process.pid;
-        Some((server.handle.pause()?, pid))
+        let host = server.as_ref()?.held.record.host.clone()?;
+        let pid = host.identity.pid;
+        assert!(
+            matches!(
+                thalamus_harness::process_identity::signal_process(&host.identity, libc::SIGSTOP),
+                Ok(true)
+            ),
+            "the server could not be paused"
+        );
+        Some((PausedServer(host.identity), pid))
     }
 
     /// Ask for the shared server as every host operation does first, starting or
@@ -182,7 +196,7 @@ impl Running {
     #[cfg(test)]
     pub(crate) async fn server_pid(&self) -> Option<u32> {
         let server = self.host.server.lock().await;
-        Some(server.as_ref()?.handle.record()?.process.pid)
+        Some(server.as_ref()?.held.record.host.as_ref()?.identity.pid)
     }
 
     /// The driver that brings the host's sessions in.
@@ -192,64 +206,79 @@ impl Running {
     }
 }
 
+/// A server paused by [`Running::pause_server`]; it runs again when this drops.
+#[cfg(test)]
+pub(crate) struct PausedServer(thalamus_harness::process_identity::ProcessIdentity);
+
+#[cfg(test)]
+impl Drop for PausedServer {
+    fn drop(&mut self) {
+        assert!(
+            matches!(
+                thalamus_harness::process_identity::signal_process(&self.0, libc::SIGCONT),
+                Ok(true)
+            ),
+            "the paused server could not be resumed"
+        );
+    }
+}
+
 /// Start the plugin endpoint and the driver for `host`. The server itself starts when its
-/// first session needs it.
+/// first session needs it, or is adopted from its holder when an earlier instance left one.
 pub async fn start(
     runner: &Arc<crate::runner::Runner>,
     host: Arc<Opencode2Host>,
 ) -> Result<Running, crate::Error> {
     let endpoint = endpoint::Endpoint::new(runner.clone(), host.clone());
     runner.declare_cache_policy(&host.config.hosts.cache_policy);
-    let token = endpoint.token().to_owned();
-    let listener = endpoint::listen(endpoint.clone()).await?;
-    host.set_link(PluginLink {
-        url: listener.url.clone(),
-        token,
-    });
+    // The plugin reaches the endpoint through the server's holder.
+    let _ = host.plugin.set(Arc::downgrade(&endpoint));
+    let _ = host.this.set(Arc::downgrade(&host));
     let driver = driver::Driver::start(host.clone(), Arc::downgrade(runner));
     let _ = host.driver.set(Arc::downgrade(&driver));
     let _ = host.runner.set(Arc::downgrade(runner));
     let watcher = Watcher(tokio::spawn(watch(Arc::downgrade(&host))));
     // A session's messages are read from the server, so a module that restarts holding
-    // sessions starts the server before serving reads, not when a session next runs.
+    // sessions reaches the server before serving reads, not when a session next runs. A
+    // server an earlier instance left under its holder is adopted, never started again; one
+    // whose holder doesn't answer is Unknown, and no second server starts in its place.
+    let recorded = matches!(
+        crate::holder::record::read_record(&crate::holder::record::record_path(
+            &host.holders_dir,
+            held::HOST_ID
+        )),
+        Ok(Some(_)) | Err(_)
+    );
     match runner.holds_live_session(HARNESS) {
-        Ok(true) => {
+        Ok(live) if live || recorded => {
             if let Err(error) = host.start_server().await {
-                tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server did not start; reads of its sessions are refused until a session starts it");
+                tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server isn't reachable; reads of its sessions are refused until it is");
             }
         }
-        Ok(false) => {}
+        Ok(_) => {}
         Err(error) => {
             tracing::warn!(target: "opencode2", %error, "could not tell whether OpenCode 2 sessions are recorded");
         }
     }
     Ok(Running {
         host,
-        _listener: listener,
+        _endpoint: endpoint,
         _driver: driver,
         _watcher: watcher,
-        #[cfg(test)]
-        endpoint,
     })
 }
 
-/// Where the plugin reaches the module, set once the head endpoint listens.
-pub struct PluginLink {
-    pub url: String,
-    pub token: String,
-}
-
 struct Server {
-    handle: launcher::HostHandle,
-    client: Arc<Client>,
+    held: held::Held,
 }
 
 /// How the watcher keeps the shared server up between operations ([`watch`]). Every
 /// session this module hosts on OpenCode 2 runs on the one server, so a server that went
-/// away is started again without waiting for an operation to ask for it, and one that
-/// stopped answering altogether is replaced. A server that is only slow is kept: it may
-/// be building a large request, and it holds every hosted session's turn in flight, so
-/// stopping it ends them all.
+/// away is started again without waiting for an operation to ask for it, once its holder
+/// has reported its end and exited. A server that stops answering is never stopped or
+/// replaced: it may be building a large request, and it holds every hosted session's turn
+/// in flight. It is named on health as degraded instead; disable then enable is the
+/// operator's remedy.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Watch {
     /// How often the watcher looks whether the server's process exited.
@@ -259,8 +288,8 @@ pub(crate) struct Watch {
     pub(crate) probe_every: std::time::Duration,
     pub(crate) probe_wait: std::time::Duration,
     /// A server whose probes all went unanswered for this long, at least `hung_probes` of
-    /// them in a row, is taken for hung. Far longer than any request takes to build:
-    /// meanwhile every call the module makes to it fails after its own 10 s.
+    /// them in a row, is named on health as not answering. Far longer than any request
+    /// takes to build: meanwhile every call the module makes to it fails after its own 10 s.
     pub(crate) hung_after: std::time::Duration,
     pub(crate) hung_probes: u32,
     /// The wait after a first failed start; each further failure in a row doubles it, up
@@ -372,9 +401,11 @@ enum Seen {
 }
 
 /// Keep `host`'s shared server up for as long as the host lives ([`Watch`]): start a new
-/// one when the one wanted exited or failed to start, retrying at a growing backoff, and
-/// replace one that answers no probe for [`Watch::hung_after`]. Starts and replacements
-/// go through the server's lock, as every operation's start does, so they never overlap.
+/// one, through a new holder, when the one wanted ended or failed to start, retrying at a
+/// growing backoff; ask the holder of an Unknown server again every
+/// [`crate::holder::reask_every`]; and name a server that answers no probe for
+/// [`Watch::hung_after`] on health, never replacing or signalling it. Starts go through the
+/// server's lock, as every operation's start does, so they never overlap.
 async fn watch(host: std::sync::Weak<Opencode2Host>) {
     let mut liveness = Liveness::default();
     let mut retry = Retry::default();
@@ -403,13 +434,20 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
                 }
                 match host.client().await {
                     Ok(_) => {
-                        tracing::info!(target: "opencode2", "a new OpenCode 2 server runs in place of the one that went away");
+                        tracing::info!(target: "opencode2", "the OpenCode 2 server is reachable again");
                         retry = Retry::default();
                     }
                     Err(error) => {
-                        let wait = retry.failed(tokio::time::Instant::now(), &watch);
+                        // An Unknown server's holder is asked again at its own interval.
+                        let wait = if host.unknown().is_some() {
+                            let reask = host.waits().1;
+                            retry.next = Some(tokio::time::Instant::now() + reask);
+                            reask
+                        } else {
+                            retry.failed(tokio::time::Instant::now(), &watch)
+                        };
                         tracing::warn!(target: "opencode2", %error, retry_s = wait.as_secs_f64(),
-                            "the OpenCode 2 server could not be started again; trying again later");
+                            "the OpenCode 2 server isn't reachable; trying again later");
                     }
                 }
                 continue;
@@ -421,9 +459,9 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
             .as_ref()
             .is_some_and(|probed| Arc::ptr_eq(probed, &client))
         {
-            // A server the watcher hasn't probed yet (just started, or replaced by an
-            // operation): its record starts afresh, and its first probe comes a full
-            // period later, once it has settled.
+            // A server the watcher hasn't probed yet (just started or adopted): its record
+            // starts afresh, and its first probe comes a full period later, once it has
+            // settled.
             probed = Some(client.clone());
             liveness = Liveness::default();
             next_probe = now + watch.probe_every;
@@ -441,18 +479,18 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
             Probe::Answered { after: 0 } => {}
             Probe::Answered { after } => {
                 tracing::info!(target: "opencode2", missed = after, "the OpenCode 2 server answers again");
+                host.health_for(None);
             }
             Probe::Missed { missed } => {
-                tracing::warn!(target: "opencode2", missed, hung_after_s = watch.hung_after.as_secs(),
-                    "the OpenCode 2 server didn't answer a liveness probe; it is replaced if it stays silent");
+                tracing::warn!(target: "opencode2", missed, "the OpenCode 2 server didn't answer a liveness probe");
             }
             Probe::Hung { silent, missed } => {
-                liveness = Liveness::default();
-                if let Err(error) = host.replace_hung(&client, silent, missed).await {
-                    let wait = retry.failed(tokio::time::Instant::now(), &watch);
-                    tracing::warn!(target: "opencode2", %error, retry_s = wait.as_secs_f64(),
-                        "the OpenCode 2 server could not be started in place of the hung one; trying again later");
-                }
+                tracing::error!(target: "opencode2", silent_s = silent.as_secs(), missed,
+                    "the OpenCode 2 server answers no liveness probe; it is kept, with every turn on it");
+                host.health_for(Some(format!(
+                    "the OpenCode 2 server has answered no liveness probe for {} s ({missed} in a row); it is kept running, and disable then enable restarts it",
+                    silent.as_secs()
+                )));
             }
         }
     }
@@ -466,46 +504,35 @@ struct Attached {
     directory: String,
 }
 
-/// Each running server's endpoint by the server's state folder, for content reads that
+/// How a content read reaches a running server: through its holder, or, for a test whose
+/// reads go to a stand-in server, directly.
+#[derive(Clone)]
+pub(crate) enum Reach {
+    Held(HolderEndpoint),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Direct(ServerEndpoint),
+}
+
+impl Reach {
+    pub(crate) fn client(&self) -> Result<Client, thalamus_harness_opencode::http::ClientError> {
+        match self {
+            Self::Held(endpoint) => Client::through_holder(endpoint.clone()),
+            Self::Direct(endpoint) => Client::new(endpoint.clone()),
+        }
+    }
+}
+
+/// How to reach each running server, by the server's state folder, for content reads that
 /// run outside any async task. A session's content locator names the server it lives on,
 /// so a read never reaches another server's sessions.
-static ENDPOINTS: OnceLock<RwLock<HashMap<String, ServerEndpoint>>> = OnceLock::new();
+static ENDPOINTS: OnceLock<RwLock<HashMap<String, Reach>>> = OnceLock::new();
 
-/// The endpoint of the running OpenCode 2 server whose state folder is `server`, if it runs.
-pub(crate) fn server_endpoint(server: &str) -> Option<ServerEndpoint> {
+/// How to reach the running OpenCode 2 server whose state folder is `server`, if it runs.
+pub(crate) fn server_endpoint(server: &str) -> Option<Reach> {
     ENDPOINTS.get()?.read().ok()?.get(server).cloned()
 }
 
-/// Write the running server's address and password owner-only to `path`, replacing the
-/// previous server's, so a person can attach a terminal: `OPENCODE_PASSWORD=<password>
-/// <executable> --server <url> --session <session>`. A failure is logged; it never stops
-/// the server.
-fn write_attach(path: &std::path::Path, endpoint: &ServerEndpoint, executable: &std::path::Path) {
-    use std::io::Write;
-    let body = json!({
-        "url": endpoint.base_url,
-        "password": endpoint.password,
-        "executable": executable,
-    });
-    let _ = std::fs::remove_file(path);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    // Owner-only where the system has file modes; on Windows the file takes its folder's
-    // permissions, which the module's private data folder already restricts.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let written = options
-        .open(path)
-        .and_then(|mut file| file.write_all(body.to_string().as_bytes()));
-    if let Err(error) = written {
-        tracing::warn!(target: "opencode2", %error, "the server's attach file was not written");
-    }
-}
-
-pub(crate) fn publish_endpoint(server: &str, endpoint: Option<ServerEndpoint>) {
+pub(crate) fn publish_endpoint(server: &str, endpoint: Option<Reach>) {
     let mut endpoints = ENDPOINTS
         .get_or_init(|| RwLock::new(HashMap::new()))
         .write()
@@ -520,7 +547,7 @@ pub(crate) fn publish_endpoint(server: &str, endpoint: Option<ServerEndpoint>) {
 /// reads go to a stand-in instead.
 #[cfg(test)]
 pub(crate) fn publish_test_endpoint(server: &str, endpoint: Option<ServerEndpoint>) {
-    publish_endpoint(server, endpoint);
+    publish_endpoint(server, endpoint.map(Reach::Direct));
 }
 
 pub struct Opencode2Host {
@@ -529,10 +556,33 @@ pub struct Opencode2Host {
     /// The server's private HOME, XDG roots and database live here.
     state_dir: PathBuf,
     inventory_dir: PathBuf,
-    /// Where the running server's address and password are written, owner-only, so a
-    /// person can attach a terminal to a session on it (`opencode --server`).
-    attach_file: PathBuf,
-    link: OnceLock<PluginLink>,
+    /// The module's data folder, where holders keep their records.
+    data_root: PathBuf,
+    holders_dir: PathBuf,
+    /// The generation this module instance attaches to holders at: its store lease's epoch,
+    /// which every start raises.
+    generation: std::sync::atomic::AtomicU64,
+    /// The plugin endpoint, which answers the plugin's requests the holder passes on.
+    plugin: OnceLock<std::sync::Weak<endpoint::Endpoint>>,
+    /// This host, for the tasks that answer its plugin's requests; set by [`start`].
+    this: OnceLock<std::sync::Weak<Opencode2Host>>,
+    /// Set by a test that stops serving the plugin, as a crashed module does.
+    #[cfg(test)]
+    stopped_serving: std::sync::atomic::AtomicBool,
+    /// The server's events, from the attachment of whichever holder is attached now, for the
+    /// driver ([`Self::take_events`]).
+    events: (
+        tokio::sync::mpsc::UnboundedSender<held::HeldEvent>,
+        Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<held::HeldEvent>>>,
+    ),
+    /// Why the server's state is unknown, while it is: its holder is recorded and not
+    /// proven gone, and didn't answer. No second server starts meanwhile.
+    unknown: Mutex<Option<String>>,
+    /// How long an attach waits for the holder's answer, and how often an Unknown
+    /// server's holder is asked again ([`crate::holder::hello_wait`],
+    /// [`crate::holder::reask_every`]); tests shorten them.
+    waits: Mutex<(std::time::Duration, std::time::Duration)>,
+    health: OnceLock<Arc<crate::health::Health>>,
     /// What the server's auth plugins get instead of a vault connection, while the
     /// vault relay is switched on.
     vault_relay: OnceLock<crate::vault_relay::HostVault>,
@@ -883,8 +933,22 @@ impl Opencode2Host {
             config,
             state_dir: root.join("opencode2-server"),
             inventory_dir: root.join("hosts"),
-            attach_file: root.join("opencode2-attach.json"),
-            link: OnceLock::new(),
+            data_root: root.to_path_buf(),
+            holders_dir: crate::holder::holders_dir(root),
+            // A module start sets its lease epoch here ([`Self::set_generation`]); a
+            // generation must exceed 0, the one a new holder starts from.
+            generation: std::sync::atomic::AtomicU64::new(1),
+            plugin: OnceLock::new(),
+            this: OnceLock::new(),
+            #[cfg(test)]
+            stopped_serving: std::sync::atomic::AtomicBool::new(false),
+            events: {
+                let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+                (sender, Mutex::new(Some(receiver)))
+            },
+            unknown: Mutex::new(None),
+            waits: Mutex::new((crate::holder::hello_wait(), crate::holder::reask_every())),
+            health: OnceLock::new(),
             vault_relay: OnceLock::new(),
             driver: OnceLock::new(),
             server: tokio::sync::Mutex::new(None),
@@ -1267,9 +1331,94 @@ impl Opencode2Host {
             })?
     }
 
-    /// Set where the plugin reaches the module. The server is started only after this.
-    pub fn set_link(&self, link: PluginLink) {
-        let _ = self.link.set(link);
+    /// The generation this instance attaches to holders at: its store lease's epoch, which
+    /// every start raises above the one before.
+    pub fn set_generation(&self, generation: u64) {
+        self.generation
+            .store(generation, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Where an Unknown or silent server is named.
+    pub fn set_health(&self, health: Arc<crate::health::Health>) {
+        let _ = self.health.set(health);
+    }
+
+    /// What health names wrong with the server now, for a test.
+    #[cfg(test)]
+    pub(crate) fn health_reason(&self) -> Option<String> {
+        self.health.get()?.host_error(HARNESS)
+    }
+
+    /// Name the server on health as degraded for `reason`, or clear it.
+    fn health_for(&self, reason: Option<String>) {
+        if let Some(health) = self.health.get() {
+            health.host_for(HARNESS, reason);
+        }
+    }
+
+    /// How long an attach waits for the holder, and how often an Unknown server's holder is
+    /// asked again.
+    fn waits(&self) -> (std::time::Duration, std::time::Duration) {
+        *self.waits.lock().unwrap()
+    }
+
+    /// Shorten [`Self::waits`], for a test.
+    #[cfg(test)]
+    pub(crate) fn set_waits(&self, hello: std::time::Duration, reask: std::time::Duration) {
+        *self.waits.lock().unwrap() = (hello, reask);
+    }
+
+    /// Let the server go for the next module instance, as a stop that keeps the hosts
+    /// does: this instance detaches from the holder and starts nothing more, and the holder
+    /// keeps the server running for the next instance to adopt.
+    #[cfg(test)]
+    pub(crate) async fn release(&self) {
+        let mut server = self.server.lock().await;
+        self.shut_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wanted
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        server.take();
+    }
+
+    /// Why the server's state is unknown, while it is.
+    pub(crate) fn unknown(&self) -> Option<String> {
+        self.unknown.lock().unwrap().clone()
+    }
+
+    /// The server's events, for the driver; `None` once taken.
+    pub(crate) fn take_events(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<held::HeldEvent>> {
+        self.events.1.lock().unwrap().take()
+    }
+
+    /// How the plugin's requests are answered: by the plugin endpoint, while it serves.
+    fn plugin_answerer(&self) -> held::PluginAnswerer {
+        let host = self.this.get().cloned().unwrap_or_default();
+        Arc::new(move |path: String, value: Value| {
+            let host = host.clone();
+            Box::pin(async move {
+                let endpoint = host.upgrade().and_then(|host| {
+                    #[cfg(test)]
+                    if host
+                        .stopped_serving
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return None;
+                    }
+                    host.plugin.get()?.upgrade()
+                });
+                match endpoint {
+                    Some(endpoint) => {
+                        let (status, answer) =
+                            endpoint.exchange(endpoint.token(), &path, value).await;
+                        (status.as_u16(), answer)
+                    }
+                    None => (503, json!({"error": "recovering"})),
+                }
+            })
+        })
     }
 
     /// Have every server this host starts reach the vault as `vault` says: through the
@@ -1312,11 +1461,12 @@ impl Opencode2Host {
         );
     }
 
-    /// The running server's client, starting the server first if none runs or the last
-    /// one exited. An operation never replaces a running server: one may be slow to answer
-    /// while it builds a large request, and it holds every hosted session's turn in
-    /// flight, so stopping it for being slow would end them all. Only the watcher replaces one, once
-    /// it has answered no probe for long ([`watch`]).
+    /// The running server's client: the server attached now, else one an earlier instance
+    /// left under its holder, adopted, else a new one started through a new holder. An
+    /// operation never replaces a server that runs, however slow it answers: it holds every
+    /// hosted session's turn in flight. A server whose holder is recorded and doesn't answer
+    /// is Unknown, and no second server starts while its holder, keeper or server isn't
+    /// proven gone.
     async fn client(&self) -> Result<Arc<Client>, Value> {
         let mut server = self.server.lock().await;
         if self.shut_down.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1327,20 +1477,31 @@ impl Opencode2Host {
         }
         self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(current) = server.as_ref() {
-            if !current.handle.has_exited() {
-                return Ok(current.client.clone());
+            match current.held.ended() {
+                None => return Ok(current.held.client.clone()),
+                Some(end) => {
+                    let holder = current.held.record.holder.identity.pid;
+                    match end {
+                        held::End::Exit(notice) => {
+                            tracing::warn!(target: "opencode2", holder, reason = notice.reason.as_str(),
+                                "the held OpenCode 2 server ended; a new one starts once its holder has exited");
+                        }
+                        held::End::Lost(why) => {
+                            tracing::warn!(target: "opencode2", holder, %why,
+                                "the OpenCode 2 server's holder attachment ended; the server is adopted again or left Unknown");
+                        }
+                    }
+                    self.stop_server(&mut server);
+                }
             }
-            tracing::warn!(target: "opencode2", "the OpenCode 2 server exited; starting a new one");
-            self.stop_server(&mut server).await;
         }
-        self.launch(&mut server).await
+        self.acquire(&mut server).await
     }
 
-    /// Stop the server in `server`, if any, and stop naming its endpoint.
-    async fn stop_server(&self, server: &mut Option<Server>) {
-        if let Some(mut gone) = server.take() {
-            let _ = gone.handle.shutdown().await;
-        }
+    /// Stop naming the server in `server`, if any, and drop its attachment: its holder
+    /// detaches this instance and keeps the server.
+    fn stop_server(&self, server: &mut Option<Server>) {
+        server.take();
         publish_endpoint(&self.server_key(), None);
     }
 
@@ -1358,45 +1519,111 @@ impl Opencode2Host {
     /// What the watcher finds of the server now.
     async fn seen(&self) -> Seen {
         let server = self.server.lock().await;
-        if !self.wanted.load(std::sync::atomic::Ordering::SeqCst) {
+        if !self.wanted.load(std::sync::atomic::Ordering::SeqCst)
+            || self.shut_down.load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Seen::Unwanted;
         }
         match server.as_ref() {
-            Some(current) if !current.handle.has_exited() => Seen::Running(current.client.clone()),
+            Some(current) if current.held.ended().is_none() => {
+                Seen::Running(current.held.client.clone())
+            }
             _ => Seen::Gone,
         }
     }
 
-    /// Stop the server reached through `probed`, which answered no liveness probe for
-    /// `silent` (`missed` probes in a row), and start a new one. Nothing is done when that
-    /// server is no longer the one running (an operation replaced it after it exited) or
-    /// none is wanted.
-    async fn replace_hung(
-        &self,
-        probed: &Arc<Client>,
-        silent: std::time::Duration,
-        missed: u32,
-    ) -> Result<(), Value> {
-        let mut server = self.server.lock().await;
-        if !self.wanted.load(std::sync::atomic::Ordering::SeqCst) {
-            return Ok(());
-        }
-        match server.as_ref() {
-            Some(current) if Arc::ptr_eq(&current.client, probed) => {}
-            _ => return Ok(()),
-        }
-        tracing::error!(target: "opencode2", silent_s = silent.as_secs(), missed,
-            "the OpenCode 2 server answered no liveness probe; stopping it and starting a new one");
-        self.stop_server(&mut server).await;
-        self.launch(&mut server).await.map(drop)
+    /// The server's holder record and secret folder, and its record path.
+    fn record_path(&self) -> PathBuf {
+        crate::holder::record::record_path(&self.holders_dir, held::HOST_ID)
     }
 
-    /// Start a new server into `server`, which holds none.
-    async fn launch(&self, server: &mut Option<Server>) -> Result<Arc<Client>, Value> {
-        let link = self
-            .link
-            .get()
-            .ok_or_else(|| refusal("host_unavailable", "the head endpoint isn't listening yet"))?;
+    /// Mark the server Unknown for `why`: degraded by name on health, refused, and no
+    /// second server started.
+    fn mark_unknown(&self, why: String) -> Value {
+        tracing::warn!(target: "opencode2", %why, "the OpenCode 2 server's state is unknown; no second server starts");
+        self.health_for(Some(format!("OpenCode 2 server unknown: {why}")));
+        *self.unknown.lock().unwrap() = Some(why.clone());
+        refusal("host_unknown", why)
+    }
+
+    fn mark_known(&self) {
+        if self.unknown.lock().unwrap().take().is_some() {
+            self.health_for(None);
+        }
+    }
+
+    /// Reach a server into `server`, which holds none: adopt the one a holder record names
+    /// while any of its processes may still run, or start a new one when there is no
+    /// record, or every process it names is proven gone.
+    async fn acquire(&self, server: &mut Option<Server>) -> Result<Arc<Client>, Value> {
+        use crate::holder::record::{self, Absence};
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        match record::read_record(&self.record_path()) {
+            Err(error) => {
+                return Err(self.mark_unknown(format!("its holder record can't be read: {error}")))
+            }
+            Ok(Some(found)) => {
+                if let Absence::NotProven(alive) = record::absence(&found) {
+                    let attached = held::Held::attach(
+                        &self.holders_dir,
+                        &found,
+                        generation,
+                        self.waits().0,
+                        self.events.0.clone(),
+                        Some(self.plugin_answerer()),
+                    )
+                    .await
+                    .map_err(|why| {
+                        self.mark_unknown(format!(
+                            "its holder ({}) didn't attach: {why}",
+                            alive.join(", ")
+                        ))
+                    })?;
+                    if let Some(held::End::Exit(notice)) =
+                        attached.end(std::time::Duration::from_millis(100)).await
+                    {
+                        // It ended while no instance was attached; its holder exits now, and
+                        // a new server starts once it and its keeper are proven gone.
+                        self.mark_known();
+                        return Err(refusal(
+                            "host_unavailable",
+                            format!(
+                                "the OpenCode 2 server ended ({}) while no module was attached; a new one starts once its holder has exited",
+                                notice.reason.as_str()
+                            ),
+                        ));
+                    }
+                    self.mark_known();
+                    tracing::info!(target: "opencode2", holder = found.holder.identity.pid,
+                        "adopted the OpenCode 2 server an earlier module instance left under its holder");
+                    return Ok(self.attached(server, attached));
+                }
+            }
+            Ok(None) => {}
+        }
+        self.mark_known();
+        self.launch(server, generation).await
+    }
+
+    /// Keep `held` as the attached server.
+    fn attached(&self, server: &mut Option<Server>, held: held::Held) -> Arc<Client> {
+        let client = held.client.clone();
+        publish_endpoint(&self.server_key(), Some(Reach::Held(held.endpoint.clone())));
+        *server = Some(Server { held });
+        client
+    }
+
+    /// Start a new server into `server`, which holds none, through a new holder, and
+    /// attach to it at `generation` once it is ready.
+    async fn launch(
+        &self,
+        server: &mut Option<Server>,
+        generation: u64,
+    ) -> Result<Arc<Client>, Value> {
+        let unavailable = |error: &dyn std::fmt::Display| {
+            tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server did not start");
+            refusal("host_unavailable", error)
+        };
         let mut providers = self.config.providers.clone();
         if !providers.is_object() {
             providers = json!({});
@@ -1417,8 +1644,9 @@ impl Opencode2Host {
             resume_session: None,
             system: None,
             plugin: self.config.plugin.clone(),
-            url: link.url.clone(),
-            token: link.token.clone(),
+            // The holder sets the plugin's link: its own listener and token.
+            url: String::new(),
+            token: String::new(),
             providers,
             native_tools: false,
             disabled_builtins: BUILTINS
@@ -1427,29 +1655,114 @@ impl Opencode2Host {
                 .collect(),
             own_compaction: true,
         };
-        let handle = if resume {
-            launcher::resume_managed(host, bridge).await
-        } else {
-            launcher::start_managed(host, bridge).await
-        }
-        .map_err(|error| {
-            tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server did not start");
-            refusal("host_unavailable", error)
-        })?;
-        let endpoint = ServerEndpoint {
-            base_url: handle.endpoint().base_url.clone(),
-            password: handle.endpoint().password.clone(),
+        let prepared = launcher::prepare_held(host, bridge, resume)
+            .await
+            .map_err(|error| unavailable(&error))?;
+        let spec = crate::holder::LaunchSpec {
+            host_id: held::HOST_ID.into(),
+            kind: HARNESS.into(),
+            program: prepared.executable.clone(),
+            args: prepared.arguments.clone(),
+            env: prepared.env.clone(),
+            env_clear: true,
+            cwd: Some(prepared.cwd.clone()),
+            launch_digest: String::new(),
+            plugin: crate::holder::record::PluginEntry {
+                path: Some(prepared.plugin_dir.clone()),
+                ..Default::default()
+            },
+            pi: None,
+            plugin_link: Some(crate::holder::plugin::PluginLink {
+                url_variable: launcher::BRIDGE_URL_VARIABLE.into(),
+                token_variable: String::new(),
+                token_fd_variable: Some(launcher::BRIDGE_TOKEN_FD_VARIABLE.into()),
+            }),
+            control: Some(crate::holder::host_calls::ControlSpec {
+                username: launcher::SERVER_USERNAME.into(),
+                password_variable: launcher::PASSWORD_VARIABLE.into(),
+                events_path: Some(launcher::EVENTS_PATH.into()),
+            }),
+            inventory: Some(crate::holder::process::InventorySpec {
+                path: prepared.inventory_path.clone(),
+                record: prepared.inventory_record.clone(),
+            }),
         };
-        let client = Arc::new(
-            Client::new(endpoint.clone()).map_err(|error| refusal("host_unavailable", error))?,
-        );
-        write_attach(&self.attach_file, &endpoint, &self.config.executable);
-        publish_endpoint(&self.server_key(), Some(endpoint));
-        *server = Some(Server {
-            handle,
-            client: client.clone(),
-        });
-        Ok(client)
+        let image = crate::holder::image().map_err(|error| unavailable(&error))?;
+        let data = self.data_root.clone();
+        let launched =
+            tokio::task::spawn_blocking(move || crate::holder::launch(&data, &image, &spec))
+                .await
+                .map_err(|error| unavailable(&error))?;
+        let launched = match launched {
+            Ok(launched) => launched,
+            Err(crate::holder::LaunchError::Held(roles)) => {
+                return Err(self.mark_unknown(format!(
+                    "an earlier holder's {} isn't proven gone",
+                    roles.join(", ")
+                )))
+            }
+            Err(error) => return Err(unavailable(&error)),
+        };
+        // The holder is this process's child: reap it whenever it exits.
+        let mut child = launched.child;
+        let _ = std::thread::Builder::new()
+            .name("opencode2-holder-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        // The holder records its server before letting it run.
+        let deadline = tokio::time::Instant::now() + launcher::STARTUP_BUDGET;
+        let record = loop {
+            match crate::holder::record::read_record(&self.record_path()) {
+                Ok(Some(record)) if record.host.is_some() => break record,
+                Ok(Some(record)) if record.stopped => {
+                    return Err(unavailable(
+                        &"the server's holder ended before the server ran",
+                    ))
+                }
+                _ => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(unavailable(
+                    &"the server's holder never recorded the server",
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let attached = held::Held::attach(
+            &self.holders_dir,
+            &record,
+            generation,
+            self.waits().0,
+            self.events.0.clone(),
+            Some(self.plugin_answerer()),
+        )
+        .await
+        .map_err(|error| unavailable(&error))?;
+        let launched_pid = record.host.as_ref().map_or(0, |host| host.identity.pid);
+        let client = attached.client.clone();
+        let ready = launcher::held_ready(
+            |path| {
+                let client = client.clone();
+                async move {
+                    client
+                        .get_bytes(path)
+                        .await
+                        .map_err(|error| launcher::HostError::Health(error.to_string()))
+                }
+            },
+            launched_pid,
+            &prepared.version,
+            &prepared.plugin_dir,
+            deadline,
+        )
+        .await;
+        if let Err(error) = ready {
+            // Never admitted: its holder stops it, and the next start finds its record.
+            let _ = attached.stop("readiness_failed").await;
+            return Err(unavailable(&error));
+        }
+        Ok(self.attached(server, attached))
     }
 
     /// Record that the server stored delivery `id` as message `message`: its receipt
@@ -1459,7 +1772,8 @@ impl Opencode2Host {
         land(&self.ledger, id, message)
     }
 
-    /// Start the server now if it isn't running, answering why when it can't start.
+    /// Reach the server now, adopting it from its holder or starting it, answering why
+    /// when it can't.
     pub async fn start_server(&self) -> Result<(), Value> {
         self.client().await.map(|_| ())
     }
@@ -1505,7 +1819,8 @@ impl Opencode2Host {
             .lock()
             .await
             .as_ref()
-            .map(|server| server.client.clone())
+            .filter(|server| server.held.ended().is_none())
+            .map(|server| server.held.client.clone())
     }
 
     /// Fork answers on this server's sessions.
@@ -1541,17 +1856,45 @@ impl Opencode2Host {
             .map_err(|error| error.to_string())
     }
 
-    /// Stop the server, for module shutdown. Neither the watcher nor an operation still in
-    /// flight starts another.
+    /// Stop the server, for a stop that ends the hosts: its holder is sent a stop fenced at
+    /// this instance's generation, the keeper stops the server by its pid with its ladder,
+    /// and the holder and keeper exit. Neither the watcher nor an operation still in flight
+    /// starts another. A server whose state is Unknown is never signalled: the daemon's end
+    /// of the module's containment ends it.
     pub async fn shutdown(&self) {
         let mut server = self.server.lock().await;
         self.shut_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.wanted
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        self.stop_server(&mut server).await;
+        if let Some(current) = server.take() {
+            if current.held.ended().is_none() {
+                if let Err(error) = current.held.stop("shutdown").await {
+                    tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server's holder refused its stop");
+                }
+                let _ = current.held.end(STOP_WITHIN).await;
+            }
+            // The holder exits once it delivered its notice, and its keeper with it.
+            let path = self.record_path();
+            let deadline = tokio::time::Instant::now() + STOP_WITHIN;
+            while tokio::time::Instant::now() < deadline {
+                match crate::holder::record::read_record(&path) {
+                    Ok(Some(record))
+                        if crate::holder::record::absence(&record)
+                            != crate::holder::record::Absence::Gone => {}
+                    _ => break,
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        publish_endpoint(&self.server_key(), None);
     }
 }
+
+/// How long a stop waits for the server's holder to report the server's end and exit: the
+/// keeper's ladder (SIGTERM, 500 ms, SIGKILL), the margin until the server is proven gone,
+/// and the holder's own exit.
+const STOP_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// OpenCode 2's built-in tools, every one removed from the server: a session is offered
 /// only the tools its plan names, which run in the module.

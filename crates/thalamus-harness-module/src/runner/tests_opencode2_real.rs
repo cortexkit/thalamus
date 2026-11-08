@@ -34,6 +34,10 @@ pub(super) struct Rig {
     mc: Option<Arc<super::test_providers::Mc>>,
     _model: Kill,
     _watcher: tokio::task::JoinHandle<()>,
+    /// The generation the current start attaches to the server's holder at. A real start
+    /// raises the store lease's epoch; these in-process starts share one store, so each
+    /// start that keeps the server takes the next number.
+    generation: u64,
 }
 
 /// The stand-in model: an OpenAI-compatible server on loopback that answers each turn
@@ -225,6 +229,7 @@ impl Rig {
             .unwrap()
             .insert("prefrontal-core".into(), "Frozen OpenCode 2 system".into());
         let pushes = Arc::new(Pushes::default());
+        let generation = store.epoch().max(1);
         let (runner, running, watcher) = Self::open(
             &store,
             &ledger,
@@ -233,8 +238,15 @@ impl Rig {
             &provider,
             &pushes,
             mc.as_ref(),
+            generation,
+            None,
         )
         .await;
+        running
+            .host()
+            .start_server()
+            .await
+            .unwrap_or_else(|error| panic!("the OpenCode 2 server did not start: {error}"));
         Self {
             runner,
             running,
@@ -248,11 +260,13 @@ impl Rig {
             mc,
             _model: model,
             _watcher: watcher,
+            generation,
         }
     }
 
-    /// A runner, its OpenCode 2 host and the shared server over `store`, as a module
-    /// start brings them up.
+    /// A runner and its OpenCode 2 host over `store`, as a module start brings them up,
+    /// attaching to the shared server's holder at `generation`.
+    #[allow(clippy::too_many_arguments)]
     async fn open(
         store: &Arc<cortexkit_store::SqliteStore>,
         ledger: &crate::management::SharedLedger,
@@ -261,6 +275,8 @@ impl Rig {
         provider: &Arc<FakeProvider>,
         pushes: &Arc<Pushes>,
         mc: Option<&Arc<super::test_providers::Mc>>,
+        generation: u64,
+        waits: Option<(std::time::Duration, std::time::Duration)>,
     ) -> (
         Arc<Runner>,
         crate::opencode2::Running,
@@ -271,6 +287,13 @@ impl Rig {
             config.clone(),
             root,
         ));
+        // As a module start does: the server's holder takes this start at the store's
+        // lease epoch, and an Unknown or silent server is named on health.
+        host.set_generation(generation);
+        if let Some((hello, reask)) = waits {
+            host.set_waits(hello, reask);
+        }
+        host.set_health(Arc::new(crate::health::Health::default()));
         let runner = Runner::with_hosts(
             store.clone(),
             crate::high_water::test_handle(store),
@@ -293,9 +316,6 @@ impl Rig {
         let running = crate::opencode2::start(&runner, host.clone())
             .await
             .unwrap();
-        host.start_server()
-            .await
-            .unwrap_or_else(|error| panic!("the OpenCode 2 server did not start: {error}"));
         (runner, running, watcher)
     }
 
@@ -312,12 +332,50 @@ impl Rig {
             &self.provider,
             &self.pushes,
             self.mc.as_ref(),
+            self.generation,
+            None,
         )
         .await;
+        running
+            .host()
+            .start_server()
+            .await
+            .unwrap_or_else(|error| panic!("the OpenCode 2 server did not start: {error}"));
         runner.background_recovery().await;
         self.runner = runner;
         self.running = running;
         self._watcher = watcher;
+    }
+
+    /// Start the module again over the same store as a stop that keeps the hosts leaves it:
+    /// the server runs on under its holder, and the new start attaches at the next
+    /// generation, waiting `waits` (hello, re-ask) when given. Answers what reaching the
+    /// server answered at the start.
+    async fn restart_keeping_hosts(
+        &mut self,
+        waits: Option<(std::time::Duration, std::time::Duration)>,
+    ) -> Result<(), Value> {
+        self.running.host().release().await;
+        self._watcher.abort();
+        self.generation += 1;
+        let (runner, running, watcher) = Self::open(
+            &self.store,
+            &self.ledger,
+            &self.config,
+            &self.root,
+            &self.provider,
+            &self.pushes,
+            self.mc.as_ref(),
+            self.generation,
+            waits,
+        )
+        .await;
+        let reached = running.host().start_server().await;
+        runner.background_recovery().await;
+        self.runner = runner;
+        self.running = running;
+        self._watcher = watcher;
+        reached
     }
 
     /// The owner's binding for OpenCode 2 session `session` in its own project folder.
@@ -6911,24 +6969,30 @@ fn process_cpu_us() -> u64 {
     at.tv_sec as u64 * 1_000_000 + at.tv_nsec as u64 / 1_000
 }
 
-/// One call to the rig's OpenCode 2 server API, with the password from the module's
-/// attach file. A large body goes through a file.
+/// One call to the rig's OpenCode 2 server API, through the server's holder as the module
+/// makes every call (a change carrying an op id of its own). A large body goes through a
+/// file.
 fn server_api(rig: &Rig, method: &str, path: &str, body: Option<&Value>) -> Value {
-    let attach: Value =
-        serde_json::from_slice(&std::fs::read(rig.root.join("opencode2-attach.json")).unwrap())
-            .unwrap();
-    let url = format!(
-        "{}{path}",
-        attach["url"].as_str().unwrap().trim_end_matches('/')
-    );
-    let user = format!("opencode:{}", attach["password"].as_str().unwrap());
+    let Some(crate::opencode2::Reach::Held(endpoint)) =
+        crate::opencode2::server_endpoint(&rig.root.join("opencode2-server").to_string_lossy())
+    else {
+        panic!("the server isn't reached through its holder");
+    };
+    let url = format!("{}{path}", endpoint.base_url.trim_end_matches('/'));
+    let authorization = format!("authorization: Bearer {}", endpoint.token);
+    let generation = format!("x-thalamus-generation: {}", endpoint.generation.unwrap());
+    let op = format!("x-thalamus-op: test-{}", uuid::Uuid::new_v4());
     let mut command = std::process::Command::new("curl");
     command.args([
         "-sS",
         "-X",
         method,
-        "-u",
-        &user,
+        "-H",
+        &authorization,
+        "-H",
+        &generation,
+        "-H",
+        &op,
         "-H",
         "content-type: application/json",
     ]);
@@ -6958,9 +7022,8 @@ fn server_api(rig: &Rig, method: &str, path: &str, body: Option<&Value>) -> Valu
         let logs = std::process::Command::new("sh")
             .arg("-c")
             .arg(format!(
-                "find {} -name '*.log' -newer {} -exec tail -n 40 {{}} + 2>/dev/null | grep -iE 'error|fail|exception|limit' | tail -n 20",
+                "find {} -name '*.log' -exec tail -n 40 {{}} + 2>/dev/null | grep -iE 'error|fail|exception|limit' | tail -n 20",
                 rig.root.display(),
-                rig.root.join("opencode2-attach.json").display()
             ))
             .output()
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
@@ -8710,8 +8773,11 @@ async fn real_opencode2_a_stopped_module_starts_no_server_for_a_late_operation()
         &rig.provider,
         &rig.pushes,
         rig.mc.as_ref(),
+        rig.generation,
+        None,
     )
     .await;
+    running.host().start_server().await.unwrap();
     assert!(!late, "the stopped module handed out a server");
     assert_eq!(late_server, None, "the stopped module started a server");
     assert!(running.server_pid().await.is_some());
@@ -8952,13 +9018,14 @@ async fn real_opencode2_an_exited_server_is_started_again_unasked() {
     rig.running.shutdown().await;
 }
 
-/// A shared server that answers nothing at all for the whole liveness budget is hung:
-/// the module stops it and starts a new one, which carries the head's next turn. Paused
-/// for less than the budget, it is kept. The budget is shortened here; the module's own is
-/// minutes.
+/// A shared server that answers nothing at all for the whole liveness budget is kept: it
+/// holds every head's turn in flight, so it is never stopped, replaced or signalled, and
+/// health names it degraded instead (disable then enable is the operator's remedy). Once it
+/// answers again, the next turn runs on the same process and health clears. The budget is
+/// shortened here; the module's own is minutes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
-async fn real_opencode2_a_hung_server_is_replaced_after_its_probes_fail() {
+async fn real_opencode2_a_hung_server_is_kept_and_named_degraded() {
     use std::time::Duration;
     let rig = Rig::start("real-opencode2-hung-server").await;
     rig.running.host().set_watch(crate::opencode2::Watch {
@@ -8978,21 +9045,52 @@ async fn real_opencode2_a_hung_server_is_replaced_after_its_probes_fail() {
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
-    // Paused for less than the budget: kept.
+    let holder = |rig: &Rig| {
+        crate::holder::record::read_record(&crate::holder::record::record_path(
+            &crate::holder::holders_dir(&rig.root),
+            crate::opencode2::held::HOST_ID,
+        ))
+        .unwrap()
+        .unwrap()
+    };
+    let before = holder(&rig);
     let (paused, pid) = rig.running.pause_server().await.expect("a running server");
+    // Silent past the budget, probes and all. The watcher's first probe under the
+    // shortened budget can come up to its default interval after the server started.
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let reason = rig.running.host().health_reason();
+        if reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("answered no liveness probe"))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "health doesn't name the silent server: {reason:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Kept well past the budget.
     tokio::time::sleep(Duration::from_secs(4)).await;
-    drop(paused);
-    tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
         rig.running.server_pid().await,
         Some(pid),
-        "a briefly paused server was replaced"
+        "the silent server was replaced"
     );
-    // Paused for good: replaced.
-    let (paused, _) = rig.running.pause_server().await.expect("a running server");
-    let new = replaced_server(&rig, pid, 60).await;
-    // The paused process is gone, so there is nothing left to resume.
-    std::mem::forget(paused);
+    let during = holder(&rig);
+    assert_eq!(during.holder, before.holder, "a second holder started");
+    assert_eq!(
+        during.host.as_ref().map(|host| &host.identity),
+        before.host.as_ref().map(|host| &host.identity),
+        "a second server started"
+    );
+    assert!(
+        !thalamus_harness::process_identity::proven_gone(&before.host.unwrap().identity),
+        "the silent server was stopped"
+    );
+    drop(paused);
     let status = rig
         .turn(
             &binding,
@@ -9000,8 +9098,129 @@ async fn real_opencode2_a_hung_server_is_replaced_after_its_probes_fail() {
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
-    assert_eq!(rig.running.server_pid().await, Some(new));
+    assert_eq!(rig.running.server_pid().await, Some(pid));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while rig.running.host().health_reason().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "health still names the server once it answers"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     rig.running.shutdown().await;
+}
+
+/// A module start that finds the shared server running under its holder adopts it and
+/// launches nothing: the same server process carries the next turn. A start whose holder
+/// doesn't answer leaves the server Unknown: health names it, no second holder or server
+/// starts, and nothing is signalled; once the holder answers again, a later ask adopts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_start_adopts_the_held_server_and_starts_none_while_it_is_unknown() {
+    use std::time::Duration;
+    let mut rig = Rig::start("real-opencode2-adopt").await;
+    let binding = rig.binding("ses_adopt");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let root = rig.root.clone();
+    let record = move || {
+        crate::holder::record::read_record(&crate::holder::record::record_path(
+            &crate::holder::holders_dir(&root),
+            crate::opencode2::held::HOST_ID,
+        ))
+        .unwrap()
+        .unwrap()
+    };
+    let first = record();
+    let pid = rig.running.server_pid().await.expect("a running server");
+
+    // A start that keeps the hosts: the next instance adopts the same server.
+    rig.restart_keeping_hosts(None)
+        .await
+        .unwrap_or_else(|error| panic!("the held server wasn't adopted: {error}"));
+    assert_eq!(
+        rig.running.server_pid().await,
+        Some(pid),
+        "a second server started"
+    );
+    let adopted = record();
+    assert_eq!(adopted.holder, first.holder, "a second holder started");
+    assert_eq!(adopted.highest_generation, rig.generation);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Second turn.", "send_id": "second"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rig.running.server_pid().await, Some(pid));
+
+    // A holder that doesn't answer: Unknown, degraded, nothing started or signalled.
+    let holder = first.holder.identity.clone();
+    assert!(matches!(
+        thalamus_harness::process_identity::signal_process(&holder, libc::SIGSTOP),
+        Ok(true)
+    ));
+    let reached = rig
+        .restart_keeping_hosts(Some((Duration::from_secs(1), Duration::from_secs(2))))
+        .await;
+    assert!(
+        reached
+            .as_ref()
+            .is_err_and(|refusal| refusal["error"] == "host_unknown"),
+        "a start reached a server whose holder doesn't answer: {reached:?}"
+    );
+    let reason = rig.running.host().health_reason();
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("unknown")),
+        "health doesn't name the unknown server: {reason:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let unknown = record();
+    assert_eq!(unknown.holder, first.holder, "a second holder started");
+    assert_eq!(
+        unknown.host.as_ref().map(|host| &host.identity),
+        first.host.as_ref().map(|host| &host.identity),
+        "a second server started"
+    );
+    assert_eq!(rig.running.server_pid().await, None);
+    assert!(!thalamus_harness::process_identity::proven_gone(
+        &first.host.as_ref().unwrap().identity
+    ));
+    // The holder answers again: a later ask adopts the server.
+    assert!(matches!(
+        thalamus_harness::process_identity::signal_process(&holder, libc::SIGCONT),
+        Ok(true)
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while rig.running.server_pid().await != Some(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held server wasn't adopted once its holder answered"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(rig.running.host().health_reason(), None);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Third turn.", "send_id": "third"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    rig.running.shutdown().await;
+    assert!(
+        thalamus_harness::process_identity::proven_gone(&first.host.unwrap().identity),
+        "the stop left the server running"
+    );
 }
 
 /// A stand-in Astrocyte answering `watermark.get` with whatever `response` holds, wrapped

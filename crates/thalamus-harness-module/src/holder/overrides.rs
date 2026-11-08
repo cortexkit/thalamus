@@ -16,6 +16,9 @@
 //! - `orphan_ms`: the orphan bound in place of [`super::process::ORPHAN_BOUND`].
 //! - `event_buffer`: how many host events the holder keeps, in place of
 //!   [`super::process::EVENT_BUFFER`].
+//! - `hello_wait_ms` and `reask_ms`: a module start's wait for a holder's answer and its
+//!   interval for asking an Unknown holder again, in place of [`super::HELLO_WAIT`] and
+//!   [`super::REASK_EVERY`] (read by the module, not the holder).
 //!
 //! Only builds with debug assertions or the `test-support` feature read it; a release build
 //! has none of this code, so production never honours the variable.
@@ -37,6 +40,10 @@ pub struct Override {
     pub orphan_ms: Option<u64>,
     #[serde(default)]
     pub event_buffer: Option<usize>,
+    #[serde(default)]
+    pub hello_wait_ms: Option<u64>,
+    #[serde(default)]
+    pub reask_ms: Option<u64>,
 }
 
 /// The override this process runs under, read once.
@@ -57,6 +64,8 @@ pub fn get() -> &'static Override {
         marker_dir: None,
         orphan_ms: None,
         event_buffer: None,
+        hello_wait_ms: None,
+        reask_ms: None,
     };
     &NONE
 }

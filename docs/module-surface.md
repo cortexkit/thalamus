@@ -18,7 +18,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness --migration-chains` | Print every store migration chain this build applies, as `{"<namespace>": <highest version>}`, and exit without opening a store. See [data model](data-model.md). |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
 | `ck-thalamus-harness restore-install <restored-db> [--into <dir>]` | Place a store Engram restored over the stopped module's store; see [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
-| `ck-thalamus-harness session-rows --attach <attach-file> --session <id> [--head]` | Print every row of an OpenCode 2 session on the running module's server, as JSON lines `{"id", "number", "compaction"}`. With `--head`, print one line: the session's model, the facts the runner sends its compaction provider at Setup (context window, output reserve, provider rules) and its newest entry. |
+| `ck-thalamus-harness session-rows --holder <holder-record> --session <id> [--head]` | Print every row of an OpenCode 2 session on the module's server, read through the server's holder (`<holder-record>` is `holders/opencode2.json` in the module's data folder; the holder's secret beside it proves the command, which may only read), as JSON lines `{"id", "number", "compaction"}`. With `--head`, print one line: the session's model, the facts the runner sends its compaction provider at Setup (context window, output reserve, provider rules) and its newest entry. |
 | `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]` | Read a Pi session journal, read-only, and print its active branch as JSON lines `{"mid", "entry", "pi"}`. With `--head`, print the newest entry and the branch's latest model with its provider rules; a journal holds no context window. |
 | `ck-thalamus-harness install-moved-view --data <module data folder> --session <id> --from <file>` | Put the first view of a session moved onto this runner into the module's `moved-views` folder; the runner checks and applies it before the session's next step. |
 | `ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>` | List a Pi head for the module to run headless (§3). |
@@ -83,8 +83,8 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `config.json` | Operator configuration (optional). |
 | `host-supervisor/` | This build's pinned executable, on platforms that need one. |
 | `logs/` | The module's log files. |
-| `opencode2-server/`, `hosts/` | The shared server's private state and its process record. |
-| `opencode2-attach.json` | The running server's address and password, owner-only, so a person can attach a terminal to a session. |
+| `opencode2-server/`, `hosts/` | The shared server's private state and its process record, which names the server's holder as its owner. |
+| `holders/` | Owner-only, one set per held host (`<host id>` is `opencode2` for the shared server): `<host id>.json`, the holder record (the holder, keeper and host identities, the holder's control endpoint, the generation it was last attached at, and how the host ended); `<host id>.secret`, which a module instance proves itself with; `<host id>.stop-report`, the host's direct children before each signal of a stop; `<host id>.holder.log` and `<host id>.host.log`. |
 | `opencode-sessions/roots.json` | The sessions Astrocyte reads for billing. |
 | `moved-views/` | First views placed by `install-moved-view`. |
 | `pi-heads.json` | The Pi attach endpoint's discovery file (§3.1). |

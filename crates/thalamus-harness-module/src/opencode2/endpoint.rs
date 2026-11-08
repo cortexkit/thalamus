@@ -1,7 +1,9 @@
-//! The loopback endpoint the OpenCode 2 server's plugin calls. The module hands the
-//! plugin its address and a 256-bit token at server launch (the token through an
-//! inherited pipe, never the environment). The token admits only sessions the module
-//! hosts on that server; every other session is refused before any work.
+//! The endpoint the OpenCode 2 server's plugin calls. The plugin calls the server's holder
+//! (`crate::holder`) at the address and with the 256-bit token the holder handed it at the
+//! server's launch (the token through an inherited pipe, never the environment); the holder
+//! checks the token and passes each request to the attached module instance, which answers
+//! it here ([`Endpoint::exchange`]). Only sessions the module hosts on that server are
+//! served; every other session is refused before any work.
 //!
 //! Routes, each a POST of JSON naming `session_id` (OpenCode's session id):
 //! - `/oc2/surface`: the system text and tools the session's next model request uses,
@@ -20,9 +22,7 @@
 use super::Opencode2Host;
 use crate::bridge::shim_v4::{self, Transport};
 use crate::runner::Runner;
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{body::Incoming, Request, Response, StatusCode};
+use hyper::StatusCode;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -850,88 +850,6 @@ impl Endpoint {
         });
         Ok(None)
     }
-
-    async fn http(
-        self: Arc<Self>,
-        request: Request<Incoming>,
-    ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
-        let path = request.uri().path().to_owned();
-        let token = request
-            .headers()
-            .get("authorization")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .unwrap_or_default()
-            .to_owned();
-        let post = request.method() == hyper::Method::POST;
-        // The upload is read whatever the answer, so a refusal never resets the
-        // connection with unread data.
-        let body = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            Limited::new(request.into_body(), 4 * 1024 * 1024).collect(),
-        )
-        .await;
-        let result = if !post {
-            (
-                StatusCode::METHOD_NOT_ALLOWED,
-                json!({"error": "method_not_allowed"}),
-            )
-        } else {
-            match body {
-                Ok(Ok(body)) => match serde_json::from_slice(&body.to_bytes()) {
-                    Ok(value) => self.exchange(&token, &path, value).await,
-                    Err(_) => (StatusCode::BAD_REQUEST, json!({"error": "invalid_request"})),
-                },
-                _ => (StatusCode::BAD_REQUEST, json!({"error": "invalid_request"})),
-            }
-        };
-        Ok(Response::builder()
-            .status(result.0)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(result.1.to_string())))
-            .unwrap())
-    }
-}
-
-/// The endpoint's listener; dropping it stops serving.
-pub struct Listener {
-    task: tokio::task::JoinHandle<()>,
-    pub url: String,
-}
-impl Drop for Listener {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-impl Listener {
-    /// Stop accepting the plugin's connections, as the end of the module's process does.
-    #[cfg(test)]
-    pub(crate) fn stop(&self) {
-        self.task.abort();
-    }
-}
-
-pub async fn listen(endpoint: Arc<Endpoint>) -> Result<Listener, crate::Error> {
-    let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let url = format!("http://{}", socket.local_addr()?);
-    let task = tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                result = socket.accept() => {
-                    let Ok((stream, _)) = result else { break; };
-                    let endpoint = endpoint.clone();
-                    connections.spawn(async move {
-                        let service = hyper::service::service_fn(move |request| endpoint.clone().http(request));
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service).await;
-                    });
-                }
-                _ = connections.join_next(), if !connections.is_empty() => {}
-            }
-        }
-    });
-    Ok(Listener { task, url })
 }
 
 #[cfg(test)]

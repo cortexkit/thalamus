@@ -268,7 +268,7 @@ impl HostControl {
                     }
                     connected_before = true;
                     let mut body = response.into_body();
-                    let mut pending = Vec::new();
+                    let mut lines = Lines::default();
                     let mut data: Vec<String> = Vec::new();
                     // A stream that stays silent past the idle bound is taken for dead.
                     while let Ok(Some(frame)) =
@@ -278,11 +278,9 @@ impl HostControl {
                         let Ok(chunk) = frame.into_data() else {
                             continue;
                         };
-                        pending.extend_from_slice(&chunk);
-                        while let Some(end) = pending.iter().position(|b| *b == b'\n') {
-                            let line: Vec<u8> = pending.drain(..=end).collect();
-                            let line = String::from_utf8_lossy(&line);
-                            let line = line.trim_end_matches(['\r', '\n']);
+                        lines.feed(&chunk, |line| {
+                            let line = String::from_utf8_lossy(line);
+                            let line = line.trim_end_matches('\r');
                             if line.is_empty() {
                                 if !data.is_empty() {
                                     event(Some(data.join("\n")));
@@ -291,13 +289,68 @@ impl HostControl {
                             } else if let Some(value) = line.strip_prefix("data:") {
                                 data.push(value.strip_prefix(' ').unwrap_or(value).to_owned());
                             }
-                        }
+                            true
+                        });
                     }
                 }
                 Ok(_) | Err(_) => {}
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+}
+
+/// The lines of a stream that arrives in pieces of any size. One large event (a long
+/// tool result, a replaced reply) can arrive in hundreds of small pieces, and the one task
+/// reading the stream serves every session's events: so each byte is searched for a line
+/// end once, from where the last search stopped, and the lines a piece completes leave
+/// the buffer together. The work then grows with the bytes that arrive, never with the
+/// bytes times the pieces or the lines they carry.
+#[derive(Default)]
+struct Lines {
+    /// The start of a line whose end hasn't arrived yet.
+    pending: Vec<u8>,
+    /// How much of `pending` was already searched for a line end and holds none.
+    searched: usize,
+    /// For tests: the bytes searched and the bytes moved within the buffer so far.
+    #[cfg(test)]
+    work: usize,
+}
+
+impl Lines {
+    /// Take `bytes`, handing each line they complete to `line` without its `\n`, oldest
+    /// first. Answers `false` as soon as `line` does, handing it nothing more.
+    fn feed(&mut self, bytes: &[u8], mut line: impl FnMut(&[u8]) -> bool) -> bool {
+        self.pending.extend_from_slice(bytes);
+        let mut start = 0;
+        let mut from = self.searched;
+        let mut going = true;
+        while going {
+            let Some(end) = self.pending[from..].iter().position(|byte| *byte == b'\n') else {
+                break;
+            };
+            #[cfg(test)]
+            {
+                self.work += end + 1;
+            }
+            let end = from + end;
+            going = line(&self.pending[start..end]);
+            start = end + 1;
+            from = start;
+        }
+        // Past the last line end, the bytes were searched to the end unless `line` stopped
+        // the search first.
+        let searched = if going { self.pending.len() } else { from };
+        #[cfg(test)]
+        {
+            self.work += searched - from;
+            if start > 0 {
+                self.work += self.pending.len() - start;
+            }
+        }
+        self.pending.drain(..start);
+        self.searched = searched - start;
+        going
     }
 }
 
@@ -316,6 +369,61 @@ fn announced(line: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::Lines;
+
+    /// One long event arriving in many small pieces, and many short events arriving in
+    /// one piece, each cost work in proportion to their bytes: each byte is searched for a
+    /// line end once, and the lines a piece completes leave the buffer together. Lines
+    /// split across pieces come out whole, and a handler that stops is handed nothing more.
+    #[test]
+    fn splitting_the_event_stream_into_lines_costs_each_byte_once() {
+        let long = format!("data: {{\"text\":\"{}\"}}\n", "x".repeat(1 << 20));
+        let mut lines = Lines::default();
+        let mut seen = Vec::new();
+        for piece in long.as_bytes().chunks(1024) {
+            assert!(lines.feed(piece, |line| {
+                seen.push(line.len());
+                true
+            }));
+        }
+        assert_eq!(seen, [long.len() - 1]);
+        assert!(
+            lines.work <= 2 * long.len(),
+            "{} bytes of work for one line of {} bytes in 1 KB pieces",
+            lines.work,
+            long.len()
+        );
+
+        let short: String = (0..4000)
+            .map(|n| format!("data: {{\"n\":{n}}}\n"))
+            .collect();
+        let mut lines = Lines::default();
+        let mut count = 0;
+        assert!(lines.feed(short.as_bytes(), |_| {
+            count += 1;
+            true
+        }));
+        assert_eq!(count, 4000);
+        assert!(
+            lines.work <= 2 * short.len(),
+            "{} bytes of work for 4,000 lines of {} bytes in one piece",
+            lines.work,
+            short.len()
+        );
+
+        let mut lines = Lines::default();
+        let mut got: Vec<String> = Vec::new();
+        let mut take = |line: &[u8]| {
+            got.push(String::from_utf8(line.to_vec()).unwrap());
+            line != b"stop"
+        };
+        assert!(lines.feed(b"data: a", &mut take));
+        assert!(lines.feed(b"b\ndata: c\nda", &mut take));
+        assert!(lines.feed(b"ta: d\n", &mut take));
+        assert!(!lines.feed(b"x\nstop\nnever\n", &mut take));
+        assert_eq!(got, ["data: ab", "data: c", "data: d", "x", "stop"]);
+    }
+
     #[test]
     fn a_listener_is_read_from_the_hosts_announcement() {
         assert_eq!(

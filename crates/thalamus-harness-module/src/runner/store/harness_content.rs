@@ -677,15 +677,22 @@ fn reader_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 /// A client per read would close its connections after each read, and each closed
 /// connection holds a local port for a while afterwards (TIME_WAIT), so many reads in a
 /// row, such as a restart catching up every session, could use up the machine's ports.
-/// The client is replaced when the server's address changes (a new server after a
-/// restart).
+/// The client is replaced when the way to the server changes (a new holder or a new
+/// attachment after a restart).
 fn shared_client(
     server: &str,
-    endpoint: thalamus_harness_opencode::http::ServerEndpoint,
+    endpoint: crate::opencode2::Reach,
 ) -> Result<Arc<thalamus_harness_opencode::v2::Client>, String> {
     type Shared = HashMap<String, (String, Arc<thalamus_harness_opencode::v2::Client>)>;
     static CLIENTS: OnceLock<Mutex<Shared>> = OnceLock::new();
-    let address = format!("{}#{}", endpoint.base_url, endpoint.password);
+    let address = match &endpoint {
+        crate::opencode2::Reach::Held(held) => {
+            format!("{}#{}#{:?}", held.base_url, held.token, held.generation)
+        }
+        crate::opencode2::Reach::Direct(direct) => {
+            format!("{}#{}", direct.base_url, direct.password)
+        }
+    };
     let mut clients = CLIENTS
         .get_or_init(Default::default)
         .lock()
@@ -693,10 +700,7 @@ fn shared_client(
     match clients.get(server) {
         Some((known, client)) if *known == address => Ok(client.clone()),
         _ => {
-            let client = Arc::new(
-                thalamus_harness_opencode::v2::Client::new(endpoint)
-                    .map_err(|error| error.to_string())?,
-            );
+            let client = Arc::new(endpoint.client().map_err(|error| error.to_string())?);
             clients.insert(server.to_owned(), (address, client.clone()));
             Ok(client)
         }
@@ -835,7 +839,8 @@ mod tests {
         let mids: Vec<String> = (0..16).map(|n| format!("msg_{n}")).collect();
         let server = format!("shared-reads-{port}");
         for _ in 0..2 {
-            let client = shared_client(&server, endpoint()).unwrap();
+            let client =
+                shared_client(&server, crate::opencode2::Reach::Direct(endpoint())).unwrap();
             let mids = mids.clone();
             let read = reader_runtime()
                 .unwrap()

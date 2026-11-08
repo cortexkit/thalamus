@@ -173,6 +173,15 @@ impl Client {
         Ok(active.contains_key(session))
     }
 
+    /// The answer at `path` (a `GET` answering JSON of at most 1 MiB) exactly as the server
+    /// sent it.
+    pub async fn get_bytes(&self, path: &str) -> Result<bytes::Bytes, ClientError> {
+        self.http
+            .raw_json(path, BUDGET, 1 << 20)
+            .await?
+            .ok_or(ClientError::Gone)
+    }
+
     /// Whether the server answers its authenticated info route.
     pub async fn healthy(&self) -> bool {
         matches!(

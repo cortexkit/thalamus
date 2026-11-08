@@ -12,9 +12,12 @@
 //! number, message id and the entry checksum the runner computes), read from the same
 //! server the runner reads them from.
 //!
-//! `ck-thalamus-harness session-rows --attach <file> --session <id> [--head]` reads the
-//! server's address and password from its owner-only attach file
-//! (`opencode2-attach.json` in the module's data folder), so the module must be running.
+//! `ck-thalamus-harness session-rows --holder <record> --session <id> [--head]` reads
+//! through the server's holder: `<record>` is its holder record
+//! (`holders/opencode2.json` in the module's data folder), and the holder's secret beside it
+//! proves this command to the holder, which grants it reads, never changes, for as long as
+//! the command runs. The command never learns the server's own address or password. The
+//! holder runs while its server does, with the module running or not.
 //!
 //! `ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]`
 //! reads a Pi session's journal read-only instead, best a stopped copy, and lists its
@@ -35,7 +38,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
-use thalamus_harness_opencode::{http::ServerEndpoint, v2::Client};
+use thalamus_harness_opencode::{http::HolderEndpoint, v2::Client};
 
 pub const SUBCOMMAND: &str = "session-rows";
 
@@ -44,7 +47,7 @@ const PAGE: u32 = 200;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Source {
-    /// The module's OpenCode 2 server, through its attach file.
+    /// The module's OpenCode 2 server, through the holder whose record this is.
     Server(PathBuf),
     /// A Pi session's journal file.
     PiJournal(PathBuf),
@@ -71,8 +74,8 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
                 .ok_or(format!("{name} requires a value"))
         };
         match arg.to_str() {
-            Some("--attach") if attach.is_none() => {
-                attach = Some(PathBuf::from(value("--attach", &mut args)?))
+            Some("--holder") if attach.is_none() => {
+                attach = Some(PathBuf::from(value("--holder", &mut args)?))
             }
             Some("--file") if file.is_none() => {
                 file = Some(PathBuf::from(value("--file", &mut args)?))
@@ -99,10 +102,10 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
         (None | Some(crate::opencode2::HARNESS), Some(attach), None) => Source::Server(attach),
         (Some("pi"), None, Some(file)) => Source::PiJournal(file),
         (Some("pi"), _, _) => {
-            return Err("--harness pi reads --file <journal>, not --attach".into())
+            return Err("--harness pi reads --file <journal>, not --holder".into())
         }
         (None | Some(crate::opencode2::HARNESS), _, _) => {
-            return Err("--attach <file> is required, without --file".into())
+            return Err("--holder <record> is required, without --file".into())
         }
         (Some(other), _, _) => return Err(format!("unknown harness: {other}")),
     };
@@ -265,22 +268,27 @@ fn head(info: &Value, models: &[Value], rows: &[Value]) -> Result<Value, String>
     }))
 }
 
-fn client(attach: &std::path::Path) -> Result<Client, String> {
-    let attach: Value = serde_json::from_slice(
-        &std::fs::read(attach).map_err(|error| format!("reading the attach file: {error}"))?,
-    )
-    .map_err(|error| format!("the attach file is not JSON: {error}"))?;
-    let endpoint = ServerEndpoint {
-        base_url: attach["url"]
-            .as_str()
-            .ok_or("the attach file has no url")?
-            .to_owned(),
-        password: attach["password"]
-            .as_str()
-            .ok_or("the attach file has no password")?
-            .to_owned(),
-    };
-    Client::new(endpoint).map_err(|error| error.to_string())
+/// A read-only client of the server whose holder `record` names, and the connection to the
+/// holder its grant lasts for.
+async fn client(
+    record: &std::path::Path,
+) -> Result<(Client, crate::holder::client::ReadGrantConnection), String> {
+    let found = crate::holder::record::read_record(record)
+        .map_err(|error| format!("reading the holder record: {error}"))?
+        .ok_or("there is no holder record there")?;
+    let dir = record.parent().ok_or("the holder record has no folder")?;
+    let credentials = crate::holder::client::Credentials::of(dir, &found)
+        .map_err(|error| format!("reading the holder's secret: {error}"))?;
+    let (grant, connection) = crate::holder::client::read_grant(&credentials)
+        .await
+        .map_err(|error| format!("the holder didn't grant reads: {error}"))?;
+    let client = Client::through_holder(HolderEndpoint {
+        base_url: grant.endpoint,
+        token: grant.token,
+        generation: None,
+    })
+    .map_err(|error| error.to_string())?;
+    Ok((client, connection))
 }
 
 async fn read(args: &Args) -> Result<Vec<Value>, String> {
@@ -295,7 +303,7 @@ async fn read(args: &Args) -> Result<Vec<Value>, String> {
             };
         }
     };
-    let client = client(attach)?;
+    let (client, _grant) = client(attach).await?;
     let rows = rows(&client, &args.session).await?;
     if args.head {
         let info = client
@@ -425,7 +433,7 @@ mod tests {
     fn arguments_are_checked_before_anything_is_read() {
         let parse = |args: &[&str]| parse(args.iter().map(OsString::from).collect());
         assert_eq!(
-            parse(&["--attach", "a.json", "--session", "ses_1", "--head"]).unwrap(),
+            parse(&["--holder", "a.json", "--session", "ses_1", "--head"]).unwrap(),
             Args {
                 source: Source::Server("a.json".into()),
                 session: "ses_1".into(),
@@ -440,11 +448,13 @@ mod tests {
                 head: false,
             }
         );
-        assert!(parse(&["--attach", "a.json"]).is_err());
-        assert!(parse(&["--attach", "a.json", "--session", "s", "--bad"]).is_err());
-        assert!(parse(&["--attach", "a", "--attach", "b", "--session", "s"]).is_err());
+        assert!(parse(&["--holder", "a.json"]).is_err());
+        assert!(parse(&["--holder", "a.json", "--session", "s", "--bad"]).is_err());
+        assert!(parse(&["--holder", "a", "--holder", "b", "--session", "s"]).is_err());
         assert!(parse(&["--session"]).is_err());
-        assert!(parse(&["--harness", "pi", "--attach", "a", "--session", "s"]).is_err());
+        assert!(parse(&["--harness", "pi", "--holder", "a", "--session", "s"]).is_err());
+        // The attach file and its password are gone: the server is read through its holder.
+        assert!(parse(&["--attach", "a.json", "--session", "s"]).is_err());
         assert!(parse(&["--file", "s.jsonl", "--session", "s"]).is_err());
         assert!(parse(&["--harness", "codex", "--file", "f", "--session", "s"]).is_err());
     }

@@ -234,10 +234,6 @@ async fn opencode2_module() {
     .expect("the configuration turns the relay on")
     .relay
     .expect("the relay started");
-    host.set_link(crate::opencode2::PluginLink {
-        url: "http://127.0.0.1:9".into(),
-        token: "plugin-link-token".into(),
-    });
     host.start_server()
         .await
         .unwrap_or_else(|error| panic!("the server did not start: {error}"));

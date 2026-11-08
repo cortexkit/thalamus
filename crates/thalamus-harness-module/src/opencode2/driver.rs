@@ -19,7 +19,6 @@ use super::Opencode2Host;
 use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::runner::store::entry_codec::opencode2::model_role;
 use crate::runner::{Runner, Undo, UndoWitness};
-use http_body_util::BodyExt;
 use schedule::{Activity, Failure, Note, Schedule};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -977,174 +976,79 @@ fn rewritten_message(data: &Value) -> Option<&str> {
         .or_else(|| data["assistantMessageID"].as_str())
 }
 
-/// How long the server's event stream may stay silent before the driver takes the
-/// connection for dead and connects again. OpenCode 2.2.3 sends a `: heartbeat` comment on
-/// an idle stream about every 15 s, so a live connection is never this quiet. A half-open
-/// one is (the machine slept, or a stalled server kept the socket open), and without a
-/// new connection an idle session would get no pass until some operation asked for one.
-const EVENTS_IDLE: std::time::Duration = std::time::Duration::from_secs(180);
-
-/// Follow the running server's event stream for as long as the driver lives, handing each
-/// event to the session it names. Once the stream connects (again), every hosted session
-/// gets a pass, which covers the events missed meanwhile ([`Driver::connected`]).
+/// Take the server's events, which its holder follows, for as long as the driver lives,
+/// handing each event to the session it names. Each catch-up (an attachment to a holder,
+/// events the holder no longer kept, a break in the holder's own stream) gives every hosted
+/// session a pass, which covers the events missed ([`Driver::connected`]).
 async fn follow(driver: Weak<Driver>) {
-    loop {
-        let Some(current) = driver.upgrade() else {
-            return;
-        };
-        #[cfg(test)]
-        let mut down = current.stream_down.subscribe();
-        #[cfg(test)]
-        {
-            drop(current);
-            if down.wait_for(|down| !*down).await.is_err() {
-                return;
-            }
-        }
-        #[cfg(test)]
-        let Some(current) = driver.upgrade() else {
-            return;
-        };
-        let Some(client) = current.host.running_client().await else {
-            drop(current);
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            continue;
-        };
-        let Ok(body) = client.events().await else {
-            drop(current);
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            continue;
-        };
-        current.connected(&client).await;
-        drop(current);
-        let end = read_events(body, EVENTS_IDLE, |event| {
-            let Some(session) = event_session(&event) else {
-                return true;
-            };
-            let Some(current) = driver.upgrade() else {
-                return false;
-            };
-            if current.host.hosted(session).is_some() {
-                current.event(session, &event);
-            }
-            true
-        });
-        #[cfg(test)]
-        let end = tokio::select! {
-            end = end => end,
-            _ = down.wait_for(|down| *down) => StreamEnd::Closed,
-        };
-        #[cfg(not(test))]
-        let end = end.await;
-        match end {
-            StreamEnd::Stopped => return,
-            StreamEnd::Silent => {
-                tracing::warn!(target: "opencode2", idle_s = EVENTS_IDLE.as_secs(),
-                "the server's event stream went silent; connecting again")
-            }
-            StreamEnd::Closed => {}
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-}
-
-/// How [`read_events`] stopped following a stream.
-#[derive(Debug, PartialEq, Eq)]
-enum StreamEnd {
-    /// The stream ended or failed.
-    Closed,
-    /// Nothing arrived for the idle wait, not even a heartbeat.
-    Silent,
-    /// The handler asked to stop: the driver is gone.
-    Stopped,
-}
-
-/// Read the server-sent event stream `body`, handing each `data:` line's JSON to `event`,
-/// until the stream ends, sends nothing at all for `idle`, or `event` answers `false`.
-async fn read_events<B>(
-    mut body: B,
-    idle: std::time::Duration,
-    mut event: impl FnMut(Value) -> bool,
-) -> StreamEnd
-where
-    B: hyper::body::Body<Data = bytes::Bytes> + Unpin,
-{
-    let mut lines = Lines::default();
-    loop {
-        let frame = match tokio::time::timeout(idle, body.frame()).await {
-            Err(_) => return StreamEnd::Silent,
-            Ok(Some(Ok(frame))) => frame,
-            Ok(_) => return StreamEnd::Closed,
-        };
-        let Some(bytes) = frame.data_ref() else {
-            continue;
-        };
-        let going = lines.feed(bytes, |line| {
-            let Some(data) = line.strip_prefix(b"data:") else {
-                return true;
-            };
-            let Ok(value) = serde_json::from_slice::<Value>(data) else {
-                return true;
-            };
-            event(value)
-        });
-        if !going {
-            return StreamEnd::Stopped;
-        }
-    }
-}
-
-/// The lines of a stream that arrives in pieces of any size. One large event (a long
-/// tool result, a replaced reply) can arrive in hundreds of small pieces, and the one task
-/// reading the stream serves every session's events: so each byte is searched for a line
-/// end once, from where the last search stopped, and the lines a piece completes leave
-/// the buffer together. The work then grows with the bytes that arrive, never with the
-/// bytes times the pieces or the lines they carry.
-#[derive(Default)]
-struct Lines {
-    /// The start of a line whose end hasn't arrived yet.
-    pending: Vec<u8>,
-    /// How much of `pending` was already searched for a line end and holds none.
-    searched: usize,
-    /// For tests: the bytes searched and the bytes moved within the buffer so far.
+    let Some(mut events) = driver
+        .upgrade()
+        .and_then(|driver| driver.host.take_events())
+    else {
+        return;
+    };
     #[cfg(test)]
-    work: usize,
+    let mut down = match driver.upgrade() {
+        Some(current) => current.stream_down.subscribe(),
+        None => return,
+    };
+    loop {
+        #[cfg(test)]
+        let event = next_event(&mut events, &mut down).await;
+        #[cfg(not(test))]
+        let event = events.recv().await;
+        let Some(event) = event else {
+            return;
+        };
+        let Some(current) = driver.upgrade() else {
+            return;
+        };
+        match event {
+            super::held::HeldEvent::CatchUp => {
+                if let Some(client) = current.host.running_client().await {
+                    current.connected(&client).await;
+                }
+            }
+            super::held::HeldEvent::Event(data) => {
+                let Ok(event) = serde_json::from_str::<Value>(&data) else {
+                    continue;
+                };
+                let Some(session) = event_session(&event) else {
+                    continue;
+                };
+                if current.host.hosted(session).is_some() {
+                    current.event(session, &event);
+                }
+            }
+        }
+    }
 }
 
-impl Lines {
-    /// Take `bytes`, handing each line they complete to `line` without its `\n`, oldest
-    /// first. Answers `false` as soon as `line` does, handing it nothing more.
-    fn feed(&mut self, bytes: &[u8], mut line: impl FnMut(&[u8]) -> bool) -> bool {
-        self.pending.extend_from_slice(bytes);
-        let mut start = 0;
-        let mut from = self.searched;
-        let mut going = true;
-        while going {
-            let Some(end) = self.pending[from..].iter().position(|byte| *byte == b'\n') else {
-                break;
-            };
-            #[cfg(test)]
-            {
-                self.work += end + 1;
+/// The next of `events`, for a test that can keep the stream down
+/// ([`Driver::keep_stream_down`]): while it is down, events are lost, as a dropped stream
+/// loses them, and once it is up again the driver catches up.
+#[cfg(test)]
+async fn next_event(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<super::held::HeldEvent>,
+    down: &mut tokio::sync::watch::Receiver<bool>,
+) -> Option<super::held::HeldEvent> {
+    loop {
+        if *down.borrow_and_update() {
+            tokio::select! {
+                event = events.recv() => {
+                    event?;
+                }
+                up = down.wait_for(|down| !*down) => {
+                    up.ok()?;
+                    return Some(super::held::HeldEvent::CatchUp);
+                }
             }
-            let end = from + end;
-            going = line(&self.pending[start..end]);
-            start = end + 1;
-            from = start;
+            continue;
         }
-        // Past the last line end, the bytes were searched to the end unless `line` stopped
-        // the search first.
-        let searched = if going { self.pending.len() } else { from };
-        #[cfg(test)]
-        {
-            self.work += searched - from;
-            if start > 0 {
-                self.work += self.pending.len() - start;
-            }
+        tokio::select! {
+            event = events.recv() => return event,
+            changed = down.changed() => changed.ok()?,
         }
-        self.pending.drain(..start);
-        self.searched = searched - start;
-        going
     }
 }
 
@@ -2078,141 +1982,6 @@ mod tests {
         // messages' turn has no row here at all.
         assert_eq!(turn_ends(&[row("msg_new", "user")]), Vec::new());
         assert_eq!(turn_ends(&[]), Vec::new());
-    }
-
-    /// A stream body fed by the test: each string sent is one frame, and the stream ends
-    /// once the sender is dropped. No socket is involved, so the tests below can run on
-    /// paused time.
-    fn fed_stream() -> (
-        tokio::sync::mpsc::Sender<&'static str>,
-        impl hyper::body::Body<Data = bytes::Bytes> + Unpin,
-    ) {
-        let (sender, receiver) = tokio::sync::mpsc::channel::<&'static str>(16);
-        let frames = futures_util::stream::unfold(receiver, |mut receiver| async move {
-            let text = receiver.recv().await?;
-            let frame = hyper::body::Frame::data(bytes::Bytes::from_static(text.as_bytes()));
-            Some((Ok::<_, std::convert::Infallible>(frame), receiver))
-        });
-        (sender, http_body_util::StreamBody::new(Box::pin(frames)))
-    }
-
-    /// A stream that sends nothing at all, not even a heartbeat, for the idle wait is left
-    /// so the driver connects again; heartbeats and events that keep coming keep it
-    /// followed however long it runs.
-    #[tokio::test(start_paused = true)]
-    async fn a_silent_event_stream_is_left_after_the_idle_wait() {
-        let (sender, body) = fed_stream();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let events = seen.clone();
-        let reading = tokio::spawn(read_events(body, EVENTS_IDLE, move |event| {
-            events.lock().unwrap().push(event["type"].clone());
-            true
-        }));
-        sender
-            .send("data: {\"type\":\"server.connected\"}\n\n")
-            .await
-            .unwrap();
-        for _ in 0..20 {
-            tokio::time::sleep(EVENTS_IDLE / 2).await;
-            sender.send(": heartbeat\n\n").await.unwrap();
-        }
-        tokio::time::sleep(EVENTS_IDLE / 2).await;
-        sender
-            .send("data: {\"type\":\"session.idle\"}\n\n")
-            .await
-            .unwrap();
-        let last = tokio::time::Instant::now();
-        let end = tokio::time::timeout(EVENTS_IDLE * 2, reading)
-            .await
-            .expect("a stream silent past the idle wait was still followed")
-            .unwrap();
-        assert_eq!(end, StreamEnd::Silent);
-        assert_eq!(last.elapsed(), EVENTS_IDLE);
-        assert_eq!(
-            *seen.lock().unwrap(),
-            [json!("server.connected"), json!("session.idle")]
-        );
-        drop(sender);
-    }
-
-    /// A stream the server ends is closed at once, and a handler that asks to stop (its
-    /// driver is gone) stops the reading.
-    #[tokio::test(start_paused = true)]
-    async fn an_ended_stream_or_a_stopped_handler_ends_the_reading() {
-        let (sender, body) = fed_stream();
-        sender.send("data: {\"type\":\"a\"}\n").await.unwrap();
-        drop(sender);
-        let started = tokio::time::Instant::now();
-        assert_eq!(
-            read_events(body, EVENTS_IDLE, |_| true).await,
-            StreamEnd::Closed
-        );
-        assert!(started.elapsed() < EVENTS_IDLE);
-        let (sender, body) = fed_stream();
-        sender
-            .send("data: {\"type\":\"a\"}\ndata: {\"type\":\"b\"}\n")
-            .await
-            .unwrap();
-        let mut handled = 0;
-        let end = read_events(body, EVENTS_IDLE, |_| {
-            handled += 1;
-            false
-        })
-        .await;
-        assert_eq!((end, handled), (StreamEnd::Stopped, 1));
-    }
-
-    /// One long event arriving in many small pieces, and many short events arriving in
-    /// one piece, each cost work in proportion to their bytes: each byte is searched for a
-    /// line end once, and the lines a piece completes leave the buffer together. Lines
-    /// split across pieces come out whole, and a handler that stops is handed nothing more.
-    #[test]
-    fn splitting_the_event_stream_into_lines_costs_each_byte_once() {
-        let long = format!("data: {{\"text\":\"{}\"}}\n", "x".repeat(1 << 20));
-        let mut lines = Lines::default();
-        let mut seen = Vec::new();
-        for piece in long.as_bytes().chunks(1024) {
-            assert!(lines.feed(piece, |line| {
-                seen.push(line.len());
-                true
-            }));
-        }
-        assert_eq!(seen, [long.len() - 1]);
-        assert!(
-            lines.work <= 2 * long.len(),
-            "{} bytes of work for one line of {} bytes in 1 KB pieces",
-            lines.work,
-            long.len()
-        );
-
-        let short: String = (0..4000)
-            .map(|n| format!("data: {{\"n\":{n}}}\n"))
-            .collect();
-        let mut lines = Lines::default();
-        let mut count = 0;
-        assert!(lines.feed(short.as_bytes(), |_| {
-            count += 1;
-            true
-        }));
-        assert_eq!(count, 4000);
-        assert!(
-            lines.work <= 2 * short.len(),
-            "{} bytes of work for 4,000 lines of {} bytes in one piece",
-            lines.work,
-            short.len()
-        );
-
-        let mut lines = Lines::default();
-        let mut got: Vec<String> = Vec::new();
-        let mut take = |line: &[u8]| {
-            got.push(String::from_utf8(line.to_vec()).unwrap());
-            line != b"stop"
-        };
-        assert!(lines.feed(b"data: a", &mut take));
-        assert!(lines.feed(b"b\ndata: c\nda", &mut take));
-        assert!(lines.feed(b"ta: d\n", &mut take));
-        assert!(!lines.feed(b"x\nstop\nnever\n", &mut take));
-        assert_eq!(got, ["data: ab", "data: c", "data: d", "x", "stop"]);
     }
 
     /// A session that stops being hosted takes its schedule, live queue and handed rows

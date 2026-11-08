@@ -22,7 +22,7 @@ fn main() -> Result<(), Error> {
         Command::Help => println!(
             "ck-thalamus-harness --subc <connection-file> | --version | --migration-chains\n\
              ck-thalamus-harness restore-install <restored-db> [--into <dir>]\n\
-             ck-thalamus-harness session-rows --attach <attach-file> --session <id> [--head]\n\
+             ck-thalamus-harness session-rows --holder <holder-record> --session <id> [--head]\n\
              ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]\n\
              ck-thalamus-harness install-moved-view --data <module data folder> --session <id> --from <file>\n\
              ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>\n\

@@ -334,11 +334,16 @@ pub(crate) fn open_runner(
     // The shared OpenCode 2 server, when the module's configuration names one. It
     // starts when its first session needs it.
     let opencode2 = crate::opencode2::configured(root)?.map(|config| {
-        Arc::new(crate::opencode2::Opencode2Host::new(
+        let host = Arc::new(crate::opencode2::Opencode2Host::new(
             ledger.clone(),
             config,
             root,
-        ))
+        ));
+        // The server's holder takes this instance at its store lease's epoch, which every
+        // start raises, so a later instance always displaces this one and never the reverse.
+        host.set_generation(store.epoch());
+        host.set_health(health.clone());
+        host
     });
     let mut hosts: std::collections::BTreeMap<String, Arc<dyn crate::runner::host::Host>> =
         std::collections::BTreeMap::new();

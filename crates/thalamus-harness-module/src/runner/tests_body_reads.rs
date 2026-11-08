@@ -86,7 +86,7 @@ async fn hosted(f: &Fixture, turns: usize) -> Served {
     }
     let port = message_server(served.clone()).await;
     let server = format!("body-reads-{port}");
-    crate::opencode2::publish_endpoint(
+    crate::opencode2::publish_test_endpoint(
         &server,
         Some(thalamus_harness_opencode::http::ServerEndpoint {
             base_url: format!("http://127.0.0.1:{port}/"),

@@ -63,6 +63,98 @@ pub const HOLDER_PROTOCOLS: &[&str] = &[protocol::HOLDER_PROTOCOL];
 /// the holder and its keeper share.
 pub const KEEPER_PROTOCOL: &str = thalamus_host_supervisor::SUPERVISOR_PROTOCOL;
 
+/// How long a module start waits for a holder's answer, to `describe` or to `hello`, before
+/// it judges the holder from its record alone and leaves its host Unknown: degraded by name,
+/// no second host, no signal. A start waits on every holder at once, so this bounds each
+/// phase whatever the number of holders.
+pub const HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often a module asks an Unknown holder again; it adopts the host once the holder
+/// answers.
+pub const REASK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// [`HELLO_WAIT`], or the test override's.
+pub fn hello_wait() -> std::time::Duration {
+    overrides::get()
+        .hello_wait_ms
+        .map_or(HELLO_WAIT, std::time::Duration::from_millis)
+}
+
+/// [`REASK_EVERY`], or the test override's.
+pub fn reask_every() -> std::time::Duration {
+    overrides::get()
+        .reask_ms
+        .map_or(REASK_EVERY, std::time::Duration::from_millis)
+}
+
+/// This module process's name on the control protocol: the instance a holder records with
+/// the generation it attached at, so a reconnect of the same instance is told apart from a
+/// stale one.
+pub fn instance() -> &'static str {
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| format!("{}-{}", std::process::id(), secret::random_hex(8)))
+}
+
+/// The executable a holder runs: this module's own image, as a host supervisor launch
+/// re-executes it (`/proc/self/exe` on Linux, this build's pinned file elsewhere). A test
+/// build names it in `THALAMUS_TEST_HOLDER_IMAGE`, since a test binary can't run as a holder.
+pub fn image() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(image) = std::env::var_os("THALAMUS_TEST_HOLDER_IMAGE") {
+        return Ok(image.into());
+    }
+    #[cfg(test)]
+    {
+        test_image()
+    }
+    #[cfg(not(test))]
+    thalamus_host_supervisor::self_executable()
+}
+
+/// The module binary built from this tree, for a unit test with no image named: built once
+/// per test process with the cargo that runs the tests, into the same target folder.
+#[cfg(test)]
+fn test_image() -> std::io::Result<std::path::PathBuf> {
+    static BUILT: std::sync::OnceLock<Result<std::path::PathBuf, String>> =
+        std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let cargo = std::env::var_os("CARGO").ok_or("CARGO is not set")?;
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .ok_or("no workspace root")?
+                .to_path_buf();
+            let status = std::process::Command::new(cargo)
+                .args([
+                    "build",
+                    "-p",
+                    "thalamus-harness-module",
+                    "--bin",
+                    "ck-thalamus-harness",
+                ])
+                .current_dir(&root)
+                .status()
+                .map_err(|error| error.to_string())?;
+            if !status.success() {
+                return Err(format!("building the holder image failed: {status}"));
+            }
+            let target = std::env::var_os("CARGO_TARGET_DIR")
+                .map(std::path::PathBuf::from)
+                .map(|target| {
+                    if target.is_absolute() {
+                        target
+                    } else {
+                        root.join(target)
+                    }
+                })
+                .unwrap_or_else(|| root.join("target"));
+            Ok(target.join("debug").join("ck-thalamus-harness"))
+        })
+        .clone()
+        .map_err(std::io::Error::other)
+}
+
 /// The folder of holder records and secrets inside the module's data folder.
 pub fn holders_dir(data: &std::path::Path) -> std::path::PathBuf {
     data.join("holders")
@@ -81,4 +173,14 @@ pub fn holder_entry() -> Option<i32> {
         return Some(thalamus_host_supervisor::VERSION_SKEW_EXIT_CODE);
     }
     Some(process::run())
+}
+
+#[cfg(test)]
+mod tests {
+    /// A start's wait on a holder and its re-ask interval keep their production values.
+    #[test]
+    fn the_start_waits_keep_their_production_values() {
+        assert_eq!(super::HELLO_WAIT, std::time::Duration::from_secs(10));
+        assert_eq!(super::REASK_EVERY, std::time::Duration::from_secs(30));
+    }
 }

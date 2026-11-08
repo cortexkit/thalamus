@@ -107,6 +107,9 @@ impl Rig {
             &Arc::new(crate::runner::test_providers::Mc::default()),
         );
         let watcher = runner.spawn_watcher();
+        // As a module start does: the server's holder takes this start at the store's
+        // lease epoch.
+        host.set_generation(store.epoch().max(1));
         let running = crate::opencode2::start(&runner, host.clone())
             .await
             .unwrap();
@@ -393,12 +396,20 @@ async fn real_opencode2_head_exports_for_broca() {
     else {
         panic!("no OpenCode 2 locator: {:?}", record.content);
     };
-    let endpoint = crate::opencode2::server_endpoint(server).unwrap();
+    // Through the server's holder, the one way to it: the module never holds the
+    // server's own address or password.
+    let crate::opencode2::Reach::Held(endpoint) =
+        crate::opencode2::server_endpoint(server).unwrap()
+    else {
+        panic!("the server isn't reached through its holder");
+    };
     let body = std::process::Command::new("curl")
         .args([
             "-s",
-            "-u",
-            &format!("opencode:{}", endpoint.password),
+            "-H",
+            &format!("authorization: Bearer {}", endpoint.token),
+            "-H",
+            &format!("x-thalamus-generation: {}", endpoint.generation.unwrap()),
             &format!(
                 "{}/api/experimental/session/{native}/export",
                 endpoint.base_url.trim_end_matches('/')
