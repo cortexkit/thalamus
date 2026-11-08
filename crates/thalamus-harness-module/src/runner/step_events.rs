@@ -23,13 +23,6 @@ use serde_json::Value;
 use std::sync::Arc;
 use thalamus_harness::session_events::SessionBinding;
 
-/// Whether a hint names the routing decision its run was started under
-/// (`route_decision_id`). Off: llm-runner's readers-first rule (§14.3) forbids sending
-/// the member until every reader of these hints decodes with llm-runner 0.8.7 or later,
-/// because the body is closed and an older reader refuses the whole hint. Turn it on once
-/// those readers are confirmed.
-const SEND_ROUTE_DECISION_ID: bool = false;
-
 impl Runner {
     pub(crate) fn set_step_publisher(&self, publisher: Arc<Publisher>) {
         *self
@@ -122,10 +115,12 @@ pub(super) fn notice(
     if let Some(finish) = finish_reason(&session.harness, step.facts) {
         hint = hint.with_finish_reason(finish);
     }
-    if SEND_ROUTE_DECISION_ID {
-        if let Some(decision) = run.and_then(|run| run.route_decision_id.as_deref()) {
-            hint = hint.with_route_decision_id(decision);
-        }
+    // The routing decision the run was started under, so a reader can tie each step's
+    // usage to it. llm-runner's readers-first rule (§14.3) holds this member back until
+    // every reader of these hints decodes llm-runner 0.8.7 or later, because the body is
+    // closed; every reader of this module's hints does.
+    if let Some(decision) = run.and_then(|run| run.route_decision_id.as_deref()) {
+        hint = hint.with_route_decision_id(decision);
     }
     let events_ref = events_session_ref(session).unwrap_or_else(|| hint.session_ref.clone());
     match Notice::step_finished(

@@ -275,6 +275,35 @@ async fn each_finished_step_queues_one_hint_with_its_counts_and_times() {
         .all(|notice| notice.session_ref == queued[0].session_ref));
 }
 
+/// A run started under a routing decision names it on each of its steps' hints, so a
+/// reader can tie each step's usage to that decision.
+#[tokio::test]
+async fn a_runs_routing_decision_is_named_on_its_step_hints() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let key = owner().session_ref().unwrap();
+    let mut params = send("hello", "a");
+    params["route_decision_id"] = json!("rd_step_hints");
+    let sent = f.call(&owner(), "session.send", params).await.unwrap();
+    f.observe(&key).await;
+    assert!(sent["run_id"].is_string(), "{sent}");
+    f.host.push(opencode2_step(
+        "m_step_1",
+        2_000,
+        2_400,
+        "stop",
+        json!({"input": 12, "output": 3, "reasoning": 0, "cache": {"read": 0, "write": 0}}),
+    ));
+    f.host.stop_turn(&f.host.only());
+    f.observe(&key).await;
+    let queued = tokio::time::timeout(Duration::from_secs(5), publisher.pending_for_test(3))
+        .await
+        .expect("the turn's notices did not reach the publisher");
+    let hints = steps(&queued);
+    assert_eq!(hints.len(), 1, "{queued:?}");
+    assert_eq!(hints[0].route_decision_id.as_deref(), Some("rd_step_hints"));
+}
+
 /// A turn that errors before its host stored any answer (here, the runner can't take
 /// the session's messages in, and the host stops the turn) has no recorded step, so it
 /// ends with no hint.
