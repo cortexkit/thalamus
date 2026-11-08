@@ -70,6 +70,9 @@ const ACCEPTED_FIELDS: &[&str] = &[
     // Display marks, refused by `message_marks` unless the runner declares the group.
     "speaks_for",
     "notice",
+    // The scope owner's urgent hand-back, refused by `delivery::prepare` unless the runner
+    // declares `notice_yield` and the sender and delivery qualify.
+    "yield",
 ];
 /// Members frozen at admission that a later send must repeat exactly or omit.
 const FROZEN_FIELDS: &[&str] = &[
@@ -695,7 +698,7 @@ impl Runner {
             record = self.awaken_guarded(&session_ref, &mut _guard).await?;
             prepared = delivery::prepare(binding, record.as_ref(), &request, || numbering.clone())?;
         }
-        let (prompt, delivery, ordered) = prepared;
+        let (prompt, delivery, ordered, urgent) = prepared;
         super::directives::requested(&object)?;
         client_message_id(&object)?;
         // A runner declaring `cache_policy` takes `cache`, checked above.
@@ -795,15 +798,17 @@ impl Runner {
                 .await
             }
             Some(session) => {
-                // The person's own steer asks the session's waiting calls to hand back
-                // (`call_yield`). That goes out only once the send is stored, on a task of
-                // its own: the reply never waits on a provider, and no provider is called
-                // under the session's lock.
+                // The person's own steer, or the scope owner's urgent message, asks the
+                // session's waiting calls to hand back (`call_yield`, `notice_yield`). That
+                // goes out only once the send is stored, on a task of its own: the reply
+                // never waits on a provider, and no provider is called under the session's
+                // lock. With no call waiting (no run, say), the send is an ordinary steer.
                 let (session, hand_back) = delivery::hand_back_target(
                     binding,
                     session,
                     &object,
                     super::groups_for_harness(binding.harness()),
+                    urgent,
                 );
                 let reply = self
                     .follow(
@@ -820,8 +825,10 @@ impl Runner {
                         &mut _guard,
                     )
                     .await?;
-                if let (Some(host_session), Some(provider)) = (hand_back, self.plan_provider()) {
-                    crate::native_tools::hand_back(&provider, &host_session);
+                if let (Some((host_session, reason)), Some(provider)) =
+                    (hand_back, self.plan_provider())
+                {
+                    crate::native_tools::hand_back(&provider, &host_session, reason);
                 }
                 self.await_steer_row(&session_ref, &send_id, &mut _guard, send_gate, reply)
                     .await
@@ -1037,6 +1044,14 @@ impl Runner {
                     self.implements_compaction_for(&binding.identity.harness),
                     super::groups_for_harness(&binding.identity.harness),
                     cache_policy,
+                )?;
+                // A head started from its host (`host_start`) reaches here without a
+                // send's checks, so who may carry `yields` is checked here too, before the
+                // plan's providers are asked for anything.
+                delivery::check_yields_owner(
+                    plan,
+                    super::groups_for_harness(&binding.identity.harness),
+                    binding.stamp.as_ref().map(|stamp| &stamp.owner),
                 )?;
                 cache = spec.cache.clone();
                 compaction_item = spec.compaction.clone();

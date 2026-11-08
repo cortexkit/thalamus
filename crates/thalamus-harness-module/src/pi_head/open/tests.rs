@@ -656,6 +656,90 @@ async fn compaction_plan_without_service_reports_admission_refusal() {
     assert!(f.provider.requests.lock().unwrap().is_empty());
 }
 
+/// Core's plan for a head may mark only its own sender entry `yields` (llm-runner
+/// `notice_yield`), core being the head's scope owner. A plan marking another sender's
+/// entry is refused naming it, before any provider is asked for the plan or the session is
+/// stored; the owner's own mark is taken.
+#[tokio::test]
+async fn a_head_plan_marking_another_senders_yields_is_refused_before_it_is_fetched() {
+    /// The plan [`head_plan`] makes with senders, plus `module`'s entry marked `yields`.
+    struct Marking(&'static str);
+    #[async_trait]
+    impl HeadPlanSource for Marking {
+        async fn plan(
+            &self,
+            _request: &crate::pi_head::OpenRequest,
+        ) -> Result<HeadPlan, crate::runner::Refusal> {
+            use cortexkit_role_llm_runner::delivery_order::PlanSender;
+            let mut plan = head_plan(false, false, true);
+            plan["senders"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(PlanSender::new(self.0).with_yields()));
+            Ok(HeadPlan {
+                plan: plan.as_object().unwrap().clone(),
+                scope: crate::management::SessionScope {
+                    owner: subc_protocol::Principal::Reserved {
+                        module_id: "core".into(),
+                    },
+                    scope_ref: "pi-head-test".into(),
+                    epoch: 1,
+                    project_id: None,
+                },
+            })
+        }
+    }
+    let f = fixture();
+    let marking = |module: &'static str| {
+        Endpoint::new(
+            f.endpoint.runner.clone(),
+            f.endpoint.host.clone(),
+            Arc::new(Marking(module)),
+            Arc::new(HealthLiveness(f.health.clone())),
+        )
+    };
+    let peer = marking("peer");
+    let (_, reply) = peer
+        .exchange(&peer.boot, shim_v4::PI_OPEN, payload("pi-one"))
+        .await;
+    assert_eq!(reply["accepted"], false, "{reply}");
+    assert_eq!(reply["reason"], "invalid_params", "{reply}");
+    assert_eq!(
+        reply["detail"]["field"], "plan.senders[2].yields",
+        "{reply}"
+    );
+    assert!(f
+        .endpoint
+        .runner
+        .session(&reference("pi-one"))
+        .unwrap()
+        .is_none());
+    assert!(f.endpoint.host.attached.lock().unwrap().is_empty());
+    assert!(
+        f.provider.requests.lock().unwrap().is_empty(),
+        "the refused plan was fetched"
+    );
+    let core = marking("core");
+    let (_, reply) = core
+        .exchange(&core.boot, shim_v4::PI_OPEN, payload("pi-one"))
+        .await;
+    assert!(reply["session_token"].as_str().is_some(), "{reply}");
+    let record = f
+        .endpoint
+        .runner
+        .session(&reference("pi-one"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        record
+            .senders
+            .iter()
+            .any(|sender| sender.module == "core" && sender.yields),
+        "{:?}",
+        record.senders
+    );
+}
+
 /// The runner's newest transcript page for the session, or its refusal, for a failure
 /// message.
 async fn runner_read(runner: &crate::runner::Runner, core: &crate::runner::Binding) -> String {

@@ -360,6 +360,9 @@ pub const GROUPS_PI: &[&str] = &[
     // in at the next step boundary, and the call's later result arrives as a notice from
     // the provider naming it.
     groups::CALL_YIELD,
+    // The scope owner's urgent message (`yield: true` from the sender entry its plan
+    // marks `yields`) hands them back the same way, with reason `urgent_notice`.
+    groups::NOTICE_YIELD,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
@@ -503,6 +506,9 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // in at the next step boundary, and the call's later result arrives as a notice from
     // the provider naming it.
     groups::CALL_YIELD,
+    // The scope owner's urgent message (`yield: true` from the sender entry its plan
+    // marks `yields`) hands them back the same way, with reason `urgent_notice`.
+    groups::NOTICE_YIELD,
     // `session.stop_all` ends the turn as an immediate Stop does, then asks every tool
     // provider of the plan to stop what it runs for the session (`runner::stop_all`).
     groups::STOP_ALL,
@@ -1964,10 +1970,15 @@ impl Runner {
             self.fork_check_plan(binding, plan)?;
         }
         // A send's display marks are refused before anything is written, the wake of a
-        // parked session below included.
+        // parked session below included, and so are its urgent hand-back (`yield`) and its
+        // plan's `yields` marks (`notice_yield`).
         if method == ops::SESSION_SEND {
             if let Some(object) = params.as_object() {
                 send::message_marks(binding, groups_for_harness(binding.harness()), object)?;
+                let admission = self
+                    .store
+                    .snapshot(&binding.session_ref()?, |tx| tx.admission())?;
+                delivery::check_notice_yield(binding, object, admission.as_ref())?;
             }
         }
         if method != ops::ROLE_DESCRIBE && !self.reads_as_provider(binding, method) {

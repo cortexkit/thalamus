@@ -125,13 +125,15 @@ pub(crate) trait PartNumbers: Send + Sync {
 
 /// `numbering` answers the tag numbers the session's next model request shows; it is
 /// asked only when the send uses a template. The send is checked against the groups and
-/// delivery modes of its session's harness.
+/// delivery modes of its session's harness. Answers the send's text, its legacy delivery,
+/// its ordered delivery if it has one, and whether it is the scope owner's urgent message
+/// that hands back the session's waiting calls (llm-runner `notice_yield`).
 pub(super) fn prepare(
     binding: &Binding,
     session: Option<&SessionRecord>,
     request: &SendRequest,
     numbering: impl FnOnce() -> Result<Option<Arc<dyn PartNumbers>>, Refusal>,
-) -> Result<(String, String, Option<OrderedSend>), Refusal> {
+) -> Result<(String, String, Option<OrderedSend>, bool), Refusal> {
     let groups = super::groups_for_harness(binding.harness());
     let caller = sender(binding)?;
     let plan_senders = match session {
@@ -143,6 +145,15 @@ pub(super) fn prepare(
             .transpose()?
             .unwrap_or_default(),
     };
+    // The scope owner of the session, or of the session this send creates: only its own
+    // sender entry may carry `yields`, and only a sender so marked may send `yield: true`.
+    // Both checks come from the contract crate, against the route's attested sender, and
+    // refuse before anything is written.
+    let scope_owner = match session {
+        Some(session) => session.launch.scope.as_ref().map(|scope| &scope.owner),
+        None => binding.stamp.as_ref().map(|stamp| &stamp.owner),
+    };
+    let urgent = notice_yield(binding, request, &plan_senders, scope_owner)?;
     let list = DeliveryOrder::decode(request.delivery_order.as_deref(), &request.runner_params)
         .map_err(Refusal::invalid)?;
     if let Some(session) = session.filter(|s| !s.owner.admits(binding)) {
@@ -220,7 +231,103 @@ pub(super) fn prepare(
         Delivery::Steer => "steer",
         Delivery::Interrupt => "interrupt",
     };
-    Ok((text, legacy.into(), ordered))
+    Ok((text, legacy.into(), ordered, urgent))
+}
+
+/// The module a principal names, if it names one. A scope owned by anything else has no
+/// sender entry of its own in a plan.
+fn module_of(principal: &Principal) -> Option<&str> {
+    match principal {
+        Principal::Reserved { module_id } => Some(module_id.as_str()),
+        _ => None,
+    }
+}
+
+/// Whether `request`, from the caller `binding` attests, is the scope owner's urgent
+/// message (llm-runner `notice_yield`), by the contract crate's own check: `yield: true`
+/// is taken only on a runner declaring the group, from a sender that `senders` (the
+/// session's plan senders) marks `yields`, steering first; and a plan the send carries may
+/// mark `yields` only on the entry of `scope_owner`. Anything else is refused naming
+/// `yield`, or the plan's entry.
+fn notice_yield(
+    binding: &Binding,
+    request: &SendRequest,
+    senders: &[PlanSender],
+    scope_owner: Option<&Principal>,
+) -> Result<bool, Refusal> {
+    request
+        .check_notice_yield(
+            super::groups_for_harness(binding.harness()),
+            scope_owner.and_then(module_of),
+            &sender(binding)?,
+            senders,
+        )
+        .map_err(Refusal::invalid)
+}
+
+/// The check [`prepare`] makes of a send's `yield` and its plan's `yields` marks, made
+/// before the request does anything else. Before a send is prepared, the runner catches
+/// the session up with its host and wakes a parked session, and both write; a send refused
+/// for these marks must leave no trace, as one refused for its display marks doesn't.
+/// `admission` is the session's admission record, absent before the session exists. A
+/// send whose other members don't decode is left to the later checks, which name them.
+pub(super) fn check_notice_yield(
+    binding: &Binding,
+    object: &Map<String, Value>,
+    admission: Option<&super::store::Admission>,
+) -> Result<(), Refusal> {
+    let groups = super::groups_for_harness(binding.harness());
+    if sender(binding).is_err() {
+        return Ok(());
+    }
+    let mut object = object.clone();
+    object.remove(super::cache_policy::FIELD);
+    let Ok(request) = request(&object, groups.contains(&groups::MEDIA_ONLY_SEND)) else {
+        return Ok(());
+    };
+    match admission {
+        Some(admission) => notice_yield(
+            binding,
+            &request,
+            &admission.senders,
+            admission.scope.as_ref().map(|scope| &scope.owner),
+        ),
+        None => {
+            let Ok(senders) = request
+                .plan
+                .as_ref()
+                .map(|plan| validate_senders(plan, groups))
+                .transpose()
+            else {
+                return Ok(());
+            };
+            notice_yield(
+                binding,
+                &request,
+                &senders.unwrap_or_default(),
+                binding.stamp.as_ref().map(|stamp| &stamp.owner),
+            )
+        }
+    }
+    .map(|_| ())
+}
+
+/// Refuse a plan whose `yields` mark (llm-runner `notice_yield`) sits on any sender entry
+/// but the one of `scope_owner`, the scope owner that composed the plan, naming the entry
+/// (`plan.senders[i].yields`). A runner without the group refuses every `yields`, even
+/// `false`. Called wherever a plan is admitted (a session's creation, a refresh, a Pi
+/// head's start), before its providers are asked for anything or it is stored.
+pub(super) fn check_yields_owner(
+    plan: &Map<String, Value>,
+    groups: &[&str],
+    scope_owner: Option<&Principal>,
+) -> Result<(), Refusal> {
+    cortexkit_role_llm_runner::call_yield::check_plan_for_owner(
+        plan,
+        groups,
+        scope_owner.and_then(module_of),
+    )
+    .map_err(Refusal::invalid)
 }
 
 /// The first mode of the send's list possible at this boundary. `tool_due` says a tool
@@ -292,6 +399,9 @@ pub(super) fn validate_senders(
     // A sender's `person` mark says it carries the person's own messages, whose steer
     // hands back the session's waiting calls. It belongs to `call_yield`: a runner without
     // that group refuses the member by its indexed name, even `false`, before decoding.
+    // The `yields` mark, which lets the scope owner's urgent messages hand them back too,
+    // belongs to `notice_yield` the same way; who may carry it needs the scope owner,
+    // which [`check_yields_owner`] checks.
     cortexkit_role_llm_runner::call_yield::check_plan(plan, groups).map_err(Refusal::invalid)?;
     // A plan may name senders only on a runner that declares `delivery_order`.
     order::check_plan(plan, groups).map_err(Refusal::invalid)?;
@@ -301,21 +411,34 @@ pub(super) fn validate_senders(
     order::plan_senders(plan).map_err(Refusal::invalid)
 }
 
-/// [`person_steer`] for a send that follows up on `session`, answering the host session
-/// whose waiting calls the send hands back, if it does. The record is taken and given back
-/// by value so that the async send path calling this never borrows it: an async function
-/// keeps a local it once borrowed in its state across every later `.await`, even after
-/// the local is moved, and a session record is large. Borrowed there, it grew the send's
-/// state enough to overflow a debug build's 2 MiB stack on a real Pi test.
+/// For a send that follows up on `session`, the host session whose waiting calls the send
+/// hands back, if it does, and the reason the providers are given: `urgent_notice` for the
+/// scope owner's urgent message (`urgent`, as [`prepare`] admitted it: llm-runner
+/// `notice_yield`), else `person_message` for the person's own steer ([`person_steer`]).
+/// Either asks through the same hand-back. The record is taken and given back by value so
+/// that the async send path calling this never borrows it: an async function keeps a local
+/// it once borrowed in its state across every later `.await`, even after the local is
+/// moved, and a session record is large. Borrowed there, it grew the send's state enough
+/// to overflow a debug build's 2 MiB stack on a real Pi test.
 pub(super) fn hand_back_target(
     binding: &Binding,
     session: SessionRecord,
     object: &Map<String, Value>,
     groups: &[&str],
-) -> (SessionRecord, Option<String>) {
-    let target = person_steer(binding, &session.senders, object, groups)
-        .then(|| session.host.as_ref().map(|host| host.id.0.clone()))
-        .flatten();
+    urgent: bool,
+) -> (SessionRecord, Option<(String, &'static str)>) {
+    let reason = if urgent {
+        Some(crate::native_tools::URGENT_NOTICE)
+    } else {
+        person_steer(binding, &session.senders, object, groups)
+            .then_some(crate::native_tools::PERSON_MESSAGE)
+    };
+    let target = reason.and_then(|reason| {
+        session
+            .host
+            .as_ref()
+            .map(|host| (host.id.0.clone(), reason))
+    });
     (session, target)
 }
 
