@@ -75,6 +75,10 @@ pub(crate) struct StandInHost {
     pub observations: std::sync::atomic::AtomicUsize,
     pub limits: Mutex<Option<(u64, Option<u64>)>>,
     pub next: Mutex<u64>,
+    /// While set, the host renders each model step from the session's compaction plan
+    /// (`Host::renders_compaction`), so plans may name a compaction provider, and lists a
+    /// session's finished messages for that provider's entries. Off by default.
+    pub compaction: std::sync::atomic::AtomicBool,
     /// The runner session each runner key serves.
     references: Mutex<BTreeMap<String, String>>,
     runner: Mutex<Option<Weak<Runner>>>,
@@ -98,6 +102,7 @@ impl StandInHost {
             observations: std::sync::atomic::AtomicUsize::new(0),
             limits: Mutex::new(Some((200_000, Some(32_000)))),
             next: Mutex::new(0),
+            compaction: std::sync::atomic::AtomicBool::new(false),
             references: Mutex::default(),
             runner: Mutex::new(None),
         })
@@ -490,6 +495,21 @@ impl host::Host for StandInHost {
         _session: &SessionId,
     ) -> Result<Vec<Box<RawValue>>, ReadError> {
         Err(ReadError::Unsupported)
+    }
+    fn renders_compaction(&self) -> bool {
+        self.compaction.load(Ordering::SeqCst)
+    }
+    /// The session's finished messages, oldest first, while the host renders compaction.
+    async fn transcript(&self, key: &str, session: &SessionId) -> Result<Vec<Value>, ReadError> {
+        if !self.compaction.load(Ordering::SeqCst) {
+            return Err(ReadError::Unsupported);
+        }
+        if self.keys.lock().unwrap().get(key) != Some(&session.0) {
+            return Err(ReadError::NotAdmitted);
+        }
+        let sessions = self.sessions.lock().unwrap();
+        let s = sessions.get(&session.0).ok_or(ReadError::NotAdmitted)?;
+        Ok(s.rows.iter().filter(|row| finished(row)).cloned().collect())
     }
     /// One message by its id, as the host stores it.
     async fn message(

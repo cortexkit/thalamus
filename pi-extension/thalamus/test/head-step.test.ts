@@ -31,7 +31,7 @@ const clean = async () => (text: string) => text.replace(/^\s*\d+\s*/, "");
 // needs, and plans and events written by hand.
 type TestStepOptions = Omit<StepOptions, "connection"> & { connection: object };
 // The renderer as these tests call it, reading back what it rendered field by field.
-type TestStep = { render(event: unknown, manager: EntryReader, timing?: unknown, model?: string): Observed };
+type TestStep = { render(event: unknown, manager: EntryReader, timing?: unknown, model?: string): Observed; runStarted(): void };
 const makeStep = (options: TestStepOptions) => createStep(fake<StepOptions>(options)) as unknown as TestStep;
 // A stored entry served under an edit, read back field by field.
 const served = (entry: TestEntry, edit: object): Observed => servedEntry(fake<SessionEntry>(entry), fake<EntryOf<"context_edit">>(edit));
@@ -187,12 +187,39 @@ test("a plan cut at an entry off the active path is refused without walking the 
   assert.ok(deepest >= 100, `the walk looked as far back as e${deepest}`);
 });
 
-test("a session the module says needn't ask stops asking after the first answer", async () => {
+test("a run the module says needn't ask stops asking after its first answer", async () => {
   const module = connection({ answer: { per_request: false } });
   const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
   assert.equal(await step.render({}, manager([message("a", null, "user", "hi")])), undefined);
   assert.equal(step.render({}, manager([])), undefined, "later requests don't wait on the module");
   assert.equal(module.calls.length, 1);
+});
+
+// A plan change applies only at a run's start, and may give a session that never
+// compacted a compaction provider: the next run's first request asks again and renders
+// from the plan the module now answers.
+test("each run asks again before its first request, so a provider added between runs renders its plan", async () => {
+  const entries = [message("a", null, "user", "first"), message("b", "a", "assistant", "reply"), message("c", "b", "user", "second")];
+  const plan = { items: [{ item: "insert", id: "summary", role: "user", texts: ["summary of a"] }, { item: "keep", mid: "b", parts: [] }],
+    through: "b", last_tag: 1 };
+  let answer: object = { per_request: false };
+  const module = connection({ answer: () => answer });
+  const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
+  assert.equal(await step.render({}, manager(entries)), undefined);
+  assert.equal(step.render({}, manager(entries)), undefined, "the rest of the run doesn't ask");
+  // The next run starts on a plan that names a compaction provider.
+  answer = { per_request: true, plan, view_version: 1 };
+  step.runStarted();
+  const messages = await step.render({}, manager(entries));
+  assert.equal(module.calls.length, 2, "the new run's first request asked");
+  assert.notEqual(JSON.stringify(messages).indexOf("summary of a"), -1, "it renders from the module's plan");
+  assert.equal(JSON.stringify(messages).indexOf("first"), -1, "the summarised message is left out");
+  // A session that still needn't ask asks once per run and goes out as Pi built it.
+  answer = { per_request: false };
+  step.runStarted();
+  assert.equal(await step.render({}, manager(entries)), undefined);
+  assert.equal(step.render({}, manager(entries)), undefined);
+  assert.equal(module.calls.length, 3, "one question per run");
 });
 
 test("a request names its model, and each answer's turn notes are handed on", async () => {

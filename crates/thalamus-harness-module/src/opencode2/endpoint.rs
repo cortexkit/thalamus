@@ -217,6 +217,11 @@ impl Endpoint {
             .unwrap_or_default()
             .to_owned();
         let tools = surface["tools"].to_string();
+        // A run's first request offered a pending change for install renders under that
+        // change: the plugin confirms the install only after rendering it.
+        let offered = surface["generation"]
+            .as_u64()
+            .filter(|_| surface["install"] == true);
         match self
             .runner
             .compaction_step(
@@ -224,6 +229,7 @@ impl Endpoint {
                 &digest,
                 Some((&system, &tools)),
                 value["at_ms"].as_u64(),
+                offered,
             )
             .await
         {

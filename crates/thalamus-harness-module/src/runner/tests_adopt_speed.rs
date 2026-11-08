@@ -270,7 +270,7 @@ async fn the_compaction_provider_hears_of_the_history_once_it_is_all_in() {
     // A step makes the provider manage the session (its Setup), so a write's notice would
     // go to it.
     let step = runner
-        .compaction_step(&reference, "surface", Some(("system", "[]")), Some(1))
+        .compaction_step(&reference, "surface", Some(("system", "[]")), Some(1), None)
         .await
         .unwrap()
         .expect("the plan names a compaction provider");

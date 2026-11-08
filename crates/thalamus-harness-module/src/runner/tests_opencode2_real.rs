@@ -1620,7 +1620,169 @@ async fn real_opencode2_plan_change_applies_at_the_next_run() {
     rig.running.shutdown().await;
 }
 
-/// `plan` with tool `name` gone from its provider's composition: the provider then
+/// A session admitted without a compaction provider gains one by `session.refresh`
+/// (compaction contract W2.5). The provider may not call the runner while the change
+/// waits. The change applies at the next run's start, whose first model request sends
+/// Setup to the provider for the history already there and goes out with that history
+/// unreduced; a view the provider then hands over renders on a later step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_refresh_adds_a_compaction_provider() {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-compaction-added", Some(mc.clone())).await;
+    let binding = rig.binding("ses_compactionadded");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "UNCOMPACTED_TURN before the provider.", "send_id": "added-1",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(
+        mc.calls_to("compaction.setup").is_empty() && mc.calls_to("compaction.notice").is_empty(),
+        "a session without a compaction provider called one: {:?}",
+        mc.calls.lock().unwrap()
+    );
+
+    let mut managed = plan(&["prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let reply = rig
+        .call(
+            &binding,
+            "session.refresh",
+            json!({"plan": managed, "policy": "immediately", "generation": 1}),
+        )
+        .await;
+    assert_eq!(reply["accepted_generation"], 1, "{reply}");
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let call = |method: &'static str, params: Value| {
+        let runner = rig.runner.clone();
+        let provider = provider.clone();
+        async move {
+            let body = json!({"method": method, "params": params}).to_string();
+            runner
+                .dispatch(&provider, body.as_bytes())
+                .await
+                .map(|text| serde_json::from_str::<Value>(&text).unwrap())
+        }
+    };
+    let entries = json!({"select": {"by": "after"}, "detail": "full"});
+    // The applied plan still names no provider.
+    let refused = call("session.entries", entries.clone()).await.unwrap_err();
+    assert_eq!(refused.code, "compaction_not_permitted", "{refused:?}");
+    assert_eq!(
+        refused.detail,
+        Some(json!({"reason": "no_compaction_item"}))
+    );
+
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "COMPACTED_TURN under the provider.", "send_id": "added-2"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    let setups = mc.calls_to("compaction.setup");
+    assert_eq!(setups.len(), 1, "{:?}", mc.calls.lock().unwrap());
+    assert_eq!(setups[0]["params"]["preset"], "head", "{setups:?}");
+    assert!(
+        setups[0]["params"]["newest"].is_object(),
+        "Setup didn't name the history already there: {setups:?}"
+    );
+    // With no view yet, the request carries the history from before the provider whole.
+    let requests = rig.captures();
+    let second = requests
+        .iter()
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("COMPACTED_TURN under the provider.")
+        })
+        .expect("the model got the second turn");
+    assert!(
+        second["body"]["messages"]
+            .to_string()
+            .contains("UNCOMPACTED_TURN before the provider."),
+        "the history from before the provider is missing: {second}"
+    );
+
+    // The provider reads the history from before it and hands a view over.
+    let page = call("session.entries", entries)
+        .await
+        .unwrap_or_else(|refusal| panic!("session.entries refused: {refusal:?}"));
+    let listed = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"));
+    assert_eq!(listed[0]["ordinal"], 1, "{page}");
+    assert!(listed[0].to_string().contains("UNCOMPACTED_TURN"), "{page}");
+    let view = View::seal(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Insert {
+                at: InsertAt::Start,
+                message: InsertedMessage::new(
+                    "head",
+                    Role::User,
+                    vec!["SUMMARY_MARKER of what came before.".into()],
+                ),
+            },
+        )],
+    );
+    let accepted = call("session.apply_view", json!({"view": view}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.apply_view refused: {refusal:?}"));
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "THIRD_TURN after the summary.", "send_id": "added-3"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let third = rig
+        .captures()
+        .into_iter()
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("THIRD_TURN after the summary.")
+        })
+        .expect("the model got the third turn");
+    let messages = third["body"]["messages"].as_array().unwrap();
+    let first_turn = messages
+        .iter()
+        .position(|message| message["role"] != "system")
+        .unwrap();
+    assert!(
+        messages[first_turn].to_string().contains("SUMMARY_MARKER"),
+        "the view's summary isn't the first message: {messages:?}"
+    );
+    // What the turns wrote reaches the provider.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while mc.calls_to("compaction.notice").is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no notice: {:?}",
+            mc.calls.lock().unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    rig.running.shutdown().await;
+}
 /// answers every other tool as before, and the system text stays as it was.
 fn without_tool(mut plan: Value, name: &str) -> Value {
     for provider in plan["composition"]["providers"].as_array_mut().unwrap() {

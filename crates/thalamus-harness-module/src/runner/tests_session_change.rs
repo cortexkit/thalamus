@@ -98,3 +98,28 @@ async fn a_send_during_an_observation_pass_keeps_its_activity_time() {
     super::events::carry_concurrent_writes(&original, &stored, &mut pass);
     assert_eq!(pass.last_activity, original.last_activity + 90_000);
 }
+
+/// A compaction item an applied plan change gave the session while the pass waited on
+/// its host. The pass's write must not put back the session without one: its provider
+/// would then be refused as no longer the session's, and its steps would go unmanaged.
+#[tokio::test]
+async fn a_compaction_item_added_during_an_observation_pass_survives_its_write() {
+    let (f, reference) = idle_session().await;
+    let original = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(original.compaction, None);
+    let mut stored = original.clone();
+    stored.compaction = Some(crate::neutral::session::Item {
+        provider: "magic-context".into(),
+        preset: "head".into(),
+        params: Default::default(),
+        composition: Default::default(),
+    });
+    let mut pass = original.clone();
+    pass.last_activity += 1;
+    super::events::carry_concurrent_writes(&original, &stored, &mut pass);
+    assert_eq!(
+        pass.compaction, stored.compaction,
+        "the observation pass wrote back the session without its added compaction item"
+    );
+    assert_eq!(pass.last_activity, original.last_activity + 1);
+}
