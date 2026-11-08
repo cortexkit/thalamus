@@ -141,7 +141,11 @@ async fn real_claude_code_stop_all_stops_a_long_mutating_call_and_ends_the_turn_
         "cancelled",
         "{record:?}"
     );
-    assert_eq!(rig.echo_keys(), [key.clone()], "the call was sent once");
+    assert_eq!(
+        rig.echo_keys(),
+        std::slice::from_ref(&key),
+        "the call was sent once"
+    );
 
     watch.until_ended(&rig, &run).await;
     watch.each_once_and_ended_last(&run);
@@ -336,5 +340,9 @@ async fn real_claude_code_a_result_after_stop_alls_run_end_settles_the_record_an
     assert_eq!(times.len(), 1, "{read}");
     assert_eq!(times[0]["call_key"], key, "{read}");
     assert_eq!(times[0]["schema_pin"], json!(record.schema_pin), "{read}");
-    assert_eq!(rig.echo_keys(), [key.clone()], "the call was sent once");
+    assert_eq!(
+        rig.echo_keys(),
+        std::slice::from_ref(&key),
+        "the call was sent once"
+    );
 }
