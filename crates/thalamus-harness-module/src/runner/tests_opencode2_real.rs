@@ -10040,6 +10040,246 @@ async fn real_opencode2_tool_result_image_stored_without_a_media_record_gets_one
     rig.running.shutdown().await;
 }
 
+/// Each entry of a descriptors read page as a provider checks it under the OpenCode 2
+/// profile: its message id, its row's type, the part keys it serves and the verdict of
+/// `ReadMessage::check_descriptor_rows`.
+fn descriptor_rows_checked(page: &Value) -> Vec<(String, String, Vec<String>, Result<(), String>)> {
+    page["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no entries read: {page}"))
+        .iter()
+        .map(|entry| {
+            let keys = entry["part_digests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| row["part"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            let checked =
+                serde_json::from_value::<cortexkit_role_llm_runner::read::ReadMessage>(entry.clone())
+                    .map_err(|error| format!("decode: {error}"))
+                    .and_then(|read| {
+                        read.check_descriptor_rows(crate::compaction::OPENCODE2_SERIALIZER_PROFILE)
+                    });
+            (
+                entry["mid"].as_str().unwrap_or_default().to_owned(),
+                entry["message"]["type"].as_str().unwrap_or_default().to_owned(),
+                keys,
+                checked,
+            )
+        })
+        .collect()
+}
+
+/// Every OpenCode 2 row kind the runner contract counts parts for, as OpenCode 2.2.3
+/// stores it, imported through the server's own session import as OpenCode itself, a
+/// person's attached client or another plugin writes them: a prompt, a synthetic notice,
+/// an instructions notice, an activated skill, a folder switch and a foreground shell
+/// run, beside a background shell run, which is no entry. Once the session is adopted, a
+/// descriptors read serves every entry with a part digest for each part the contract
+/// counts, keyed `text` as the runner keys the row's one text, and a provider's check
+/// accepts each. Records an earlier build stored with too few (none for a notice, skill,
+/// folder-switch or shell row, a prompt's files alone) fail that check; the next start
+/// replaces them, raising the session's history version exactly once, while a session
+/// with nothing to replace keeps its version, and the read passes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_every_row_kind_reads_a_part_digest_per_part_and_old_records_are_replaced() {
+    let mut rig = Rig::start("real-opencode2-part-digests").await;
+    let start_ms = 1_790_000_000_000u64;
+    let mid = |session: u64, k: u64| {
+        format!(
+            "msg_{:012x}PDGS{:010}",
+            (start_ms + session * 100 + k) * 0x1000,
+            session * 10 + k
+        )
+    };
+    let import = |id: &str, rows: Vec<Value>| {
+        let mut info = server_api(
+            &rig,
+            "POST",
+            "/api/session",
+            Some(&json!({"location": {"directory": rig.root.join(format!("project-{id}"))}})),
+        )["data"]
+            .clone();
+        info["id"] = json!(id);
+        let imported = server_api(
+            &rig,
+            "POST",
+            "/api/experimental/session/import",
+            Some(&json!({"info": info, "messages": rows})),
+        );
+        assert_eq!(imported["data"]["id"], json!(id), "{imported}");
+    };
+    let kinds_id = "ses_partdigests01";
+    let kinds = rig.binding(kinds_id);
+    let folder = rig.root.join(format!("project-{kinds_id}"));
+    let at = |k: u64| start_ms + 100 + k;
+    // The system and synthetic rows follow the contract crate's recorded OpenCode 2.2.3
+    // rows, the skill, folder-switch and shell rows its hand-made ones.
+    let rows = vec![
+        json!({"id": mid(1, 0), "type": "user", "text": "PART_DIGESTS_PROMPT",
+            "time": {"created": at(0)}}),
+        json!({"id": mid(1, 1), "type": "synthetic", "text": "PART_DIGESTS synthetic notice",
+            "time": {"created": at(1)}}),
+        json!({"id": mid(1, 2), "type": "system",
+            "text": "<context key=\"parts\">\nPART_DIGESTS_INSTRUCTION\n</context>",
+            "description": "Instructions updated: api/parts",
+            "metadata": {"notice": "instructions", "instructionSources": ["api/parts"]},
+            "time": {"created": at(2)}}),
+        json!({"id": mid(1, 3), "type": "skill", "skill": "fixture", "name": "fixture",
+            "text": "PART_DIGESTS skill text", "time": {"created": at(3)}}),
+        json!({"id": mid(1, 4), "type": "location-switched",
+            "location": {"directory": folder}, "time": {"created": at(4)}}),
+        json!({"id": mid(1, 5), "type": "shell", "shellID": "sh_partsfg",
+            "command": "echo parts", "status": "exited", "exit": 0,
+            "output": {"output": "parts\n", "cursor": 6, "size": 6, "truncated": false},
+            "time": {"created": at(5), "completed": at(6)}}),
+        json!({"id": mid(1, 6), "type": "shell", "shellID": "sh_partsbg",
+            "command": "echo background", "status": "exited", "exit": 0,
+            "metadata": {"background": true},
+            "output": {"output": "background\n", "cursor": 11, "size": 11, "truncated": false},
+            "time": {"created": at(7), "completed": at(8)}}),
+        json!({"id": mid(1, 7), "type": "user", "text": "PART_DIGESTS_AFTER",
+            "time": {"created": at(9)}}),
+    ];
+    import(kinds_id, rows);
+    // A session whose every record is right.
+    let plain_id = "ses_partdigests02";
+    let plain = rig.binding(plain_id);
+    import(
+        plain_id,
+        vec![json!({"id": mid(2, 0), "type": "user", "text": "PART_DIGESTS_PLAIN",
+            "time": {"created": start_ms + 200}})],
+    );
+    for (n, binding) in [&kinds, &plain].into_iter().enumerate() {
+        let started = rig
+            .call(
+                binding,
+                "harness.host_start",
+                json!({"send_id": format!("parts-start-{n}"), "plan": plan(&["prefrontal-core"]),
+                    "model": model()}),
+            )
+            .await;
+        assert_eq!(started["started"], true, "{started}");
+        rig.call(
+            binding,
+            "session.adopt",
+            json!({"send_id": format!("parts-adopt-{n}"), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    }
+    let described = json!({"from_ordinal": 1, "limit": 50, "media": "descriptors"});
+    let expected: Vec<(String, &str)> = [
+        (0, "user"),
+        (1, "synthetic"),
+        (2, "system"),
+        (3, "skill"),
+        (4, "location-switched"),
+        (5, "shell"),
+        (7, "user"),
+    ]
+    .into_iter()
+    .map(|(k, kind)| (mid(1, k), kind))
+    .collect();
+    // Every entry passes a provider's check, and each imported row serves its one part.
+    let all_pass = |page: &Value| {
+        let checked = descriptor_rows_checked(page);
+        for (mid, kind, keys, verdict) in &checked {
+            assert_eq!(verdict, &Ok(()), "{kind} {mid}: {page}");
+            if let Some((_, expected)) = expected.iter().find(|(id, _)| id == mid) {
+                assert_eq!(kind, expected, "{page}");
+                assert_eq!(keys, &["text"], "{kind} {mid}: {page}");
+            }
+        }
+        for (id, kind) in &expected {
+            assert!(
+                checked.iter().any(|(mid, ..)| mid == id),
+                "the {kind} row {id} was not read: {page}"
+            );
+        }
+        assert!(
+            !checked.iter().any(|(id, ..)| *id == mid(1, 6)),
+            "a background shell run was read as an entry: {page}"
+        );
+    };
+    all_pass(&rig.call(&kinds, "session.read", described.clone()).await);
+    for (_, _, _, verdict) in descriptor_rows_checked(&rig.call(&plain, "session.read", described.clone()).await) {
+        assert_eq!(verdict, Ok(()));
+    }
+
+    // The records an earlier build stored: no part digest for the notice, skill,
+    // folder-switch and shell rows, and a prompt's files alone (here none). A store
+    // last served by a build before the rule that lists them.
+    let reference = kinds.session_ref().unwrap();
+    let plain_reference = plain.session_ref().unwrap();
+    rig.store
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE harness_runner_entry_media SET parts='[]'
+                 WHERE (session_ref, lineage, ordinal) IN (
+                     SELECT session_ref, lineage, ordinal FROM harness_runner_entry
+                     WHERE session_ref=?1 AND role IN ('user','system'))",
+                [reference.as_str()],
+            )?;
+            c.execute_batch(
+                "UPDATE harness_runner_display_rules SET applied=4;
+                 UPDATE harness_runner_media_backfill_totals SET finished=1;",
+            )
+        })
+        .unwrap();
+    let short = descriptor_rows_checked(&rig.call(&kinds, "session.read", described.clone()).await);
+    for (id, kind) in &expected {
+        let (_, _, keys, verdict) = short.iter().find(|(mid, ..)| mid == id).unwrap();
+        assert!(keys.is_empty(), "{kind} {id} {keys:?}");
+        assert_eq!(
+            verdict.as_ref().unwrap_err(),
+            "part_digests row count 0 does not match top-level part count 1",
+            "{kind} {id}"
+        );
+    }
+    let version = |rig: &Rig, reference: &str| {
+        rig.runner
+            .session(reference)
+            .unwrap()
+            .unwrap()
+            .history_version
+    };
+    let before = (version(&rig, &reference), version(&rig, &plain_reference));
+
+    rig.restart().await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    for reference in [&reference, &plain_reference] {
+        while rig
+            .runner
+            .store
+            .snapshot(reference, |tx| tx.media_backfill_step())
+            .unwrap()
+            .is_some()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the backfill never finished"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    // A few more sweeps change nothing.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(
+        version(&rig, &reference),
+        before.0 + 1,
+        "the fixed session's history version must rise exactly once"
+    );
+    assert_eq!(
+        version(&rig, &plain_reference),
+        before.1,
+        "a session with nothing to replace was raised"
+    );
+    all_pass(&rig.call(&kinds, "session.read", described.clone()).await);
+    rig.running.shutdown().await;
+}
+
 /// One request the stand-in model received: its path, its body's JSON text exactly as the
 /// stand-in recorded it (its members and every object's keys in the order the request
 /// carried them), and its headers by lowercase name.
