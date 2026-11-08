@@ -303,6 +303,9 @@ async fn unknown_calls_and_numbers_are_refused_by_name() {
 /// Only the session's owner on its own plain route reads a tag: the owner's principal on
 /// a route a flow or run carries, a reader the plan lists and the module's own app
 /// reader are refused `scope_owner_mismatch`, though each may read the session's pages.
+/// The plan here lists the owner's module as a reader too, so its flow- and run-carried
+/// routes are admitted to the session's pages and only the tag read's own route check
+/// refuses them.
 #[tokio::test]
 async fn only_the_owner_on_a_plain_route_reads_a_tag() {
     let s = seeded().await;
@@ -312,7 +315,11 @@ async fn only_the_owner_on_a_plain_route_reads_a_tag() {
         .store
         .write(&s.reference, |tx| {
             let mut session: SessionRecord = tx.session()?.unwrap();
-            session.readers = Some(vec!["aft".into(), crate::MODULE_ID.into()]);
+            session.readers = Some(vec![
+                "aft".into(),
+                crate::MODULE_ID.into(),
+                "prefrontal-core".into(),
+            ]);
             tx.put_session(&session, s.f.runner.now())
         })
         .unwrap();
@@ -326,7 +333,7 @@ async fn only_the_owner_on_a_plain_route_reads_a_tag() {
     }
     let reader = binding_as("aft");
     let app_reader = binding_as(crate::MODULE_ID);
-    for binding in [&reader, &app_reader] {
+    for binding in carried.iter().chain([&reader, &app_reader]) {
         s.f.call(binding, "session.read", json!({"from_ordinal": 1}))
             .await
             .expect("a listed reader reads the session's pages");
