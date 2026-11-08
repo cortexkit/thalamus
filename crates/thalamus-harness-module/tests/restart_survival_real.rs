@@ -7,10 +7,12 @@
 //!
 //! The test's data folder holds everything the rig starts from it: the daemon's
 //! configuration, runtime and data folders, and the copy of the module executable the
-//! daemon launches. On Linux every holder and keeper re-executes `/proc/self/exe`, the
-//! module's own image, so a process whose executable is that copy belongs to this test
-//! and to nothing else on the machine. The rig finds the module, and later its holders
-//! and keepers, that way, and the cleanup signals only such processes.
+//! daemon launches. The module starts its helper processes by re-executing its own image:
+//! today the host supervisor, and in the design the holder that keeps a host across a
+//! module restart and the keeper that is the host's parent. On Linux they re-execute
+//! `/proc/self/exe`, so a process whose executable is that copy belongs to this test and
+//! to nothing else on the machine. The rig finds the module that way, and the cleanup
+//! signals only such processes.
 //!
 //! What a run needs, which the restart-survival step of
 //! `probes/harness-llm-runner-conformance/linux-kit.sh` stages:
@@ -455,7 +457,7 @@ async fn the_module_runs_under_the_pinned_daemon_which_carries_its_containment()
         .expect("the daemon runs");
     assert_ne!(module.group, daemon.group);
 
-    // A crash: the daemon restarts the module within its crash budget.
+    // A crash, which the daemon answers by starting the module again.
     assert!(signal_process(&module, KILL).unwrap(), "{module:?}");
     let next = rig.module_other_than(Some(&module)).await;
     // The rig holds the daemon unreaped, so its pid can't name another process: an

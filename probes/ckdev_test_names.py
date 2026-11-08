@@ -46,8 +46,9 @@ HARNESS_BINARY_CALLERS = {
     # mode, to prove production re-execs its own image and stops its host when the
     # owner end closes.
     Path("crates/thalamus-harness-module/tests/host_supervisor.rs"),
-    # The restart-survival rig copies the internal-disk copy into its test's data folder
-    # under the same ckdev- name, and the pinned daemon launches that copy as the module.
+    # The restart-survival rig copies the module binary ckdev_binary staged into its
+    # test's data folder, under the same ckdev- name, and the pinned daemon launches that
+    # copy as the module.
     Path("crates/thalamus-harness-module/tests/restart_survival_real.rs"),
 }
 HARNESS_BINARY_STAGING = re.compile(
