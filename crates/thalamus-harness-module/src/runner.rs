@@ -351,6 +351,10 @@ pub const GROUPS_PI: &[&str] = &[
     // a plan tool in the module, so the schema pin recorded at dispatch is found by it; a
     // call an older extension ran is found by its call id alone.
     groups::CALL_IDENTITY,
+    // `run.tool_calls` lists a run's calls rebuilt at each read from its stored replies'
+    // `toolCall` blocks and the `toolResult` entries Pi stored for them, keyed as above
+    // (`runner::tool_calls`). Nothing about a call is stored for the list.
+    groups::RUN_TOOL_CALLS,
     // A send that rode a tool result is served as a notice on the `toolResult` entry that
     // carried it, from the ride record the runner keeps, and announced live when it lands.
     groups::NOTICES,
@@ -410,6 +414,7 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_REFRESH,
     ops::SESSION_REFRESH_POLICY,
     ops::SESSION_FLUSH_PREFIX,
+    ops::RUN_TOOL_CALLS,
     // A Thalamus extension, not an llm-runner op: core moves a held head to Broca with it.
     export::SESSION_EXPORT,
     ops::SESSION_STOP_ALL,
@@ -417,9 +422,9 @@ pub const OPS_PI: &[&str] = &[
 
 /// OpenCode 2's groups: what its host, its plugin and the shared runner serve end to end
 /// for a session on the shared OpenCode 2 server. A group joins this list only once its
-/// OpenCode 2 path is built: held calls, tool-call lists and structured output read
-/// OpenCode 1's message shape or need plugin behaviour OpenCode 2's plugin doesn't have
-/// yet, so they aren't declared.
+/// OpenCode 2 path is built: held calls and structured output read OpenCode 1's message
+/// shape or need plugin behaviour OpenCode 2's plugin doesn't have yet, so they aren't
+/// declared.
 pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::PLANS,
     groups::ADOPT,
@@ -471,6 +476,10 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // Each tool call carries its durable key, `<message id>/<call id>`, and the schema pin
     // it ran under, on reads, display rows and live tool events.
     groups::CALL_IDENTITY,
+    // `run.tool_calls` lists a run's calls from the call records the runner takes from
+    // each reply's tool items as OpenCode 2 stores them (`runner::tool_calls`): a call
+    // still running is `indeterminate` until its reply is stored with its result.
+    groups::RUN_TOOL_CALLS,
     // A send's uploads go into its prompt as OpenCode 2's inline files, refused by name
     // when the model's listed input kinds lack their type; stored media is read back from
     // the message OpenCode 2 holds.
@@ -587,6 +596,7 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_MEDIA_READ,
     ops::SESSION_OUTPUT_REFS,
     ops::SESSION_OUTPUT_REF_READ,
+    ops::RUN_TOOL_CALLS,
     // A Thalamus extension, not an llm-runner op: core moves a held head to Broca with it.
     export::SESSION_EXPORT,
     ops::SESSION_STOP_ALL,

@@ -94,6 +94,7 @@ LOCAL_HOST_BINARY = {
     # The same Pi: each tool call is served with its key and the times Pi stored its reply
     # and its result, and a ride is a notice on the result entry that carried it.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_serves_call_keys_times_and_ride_notices",
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_lists_a_runs_tool_calls",
     # The same Pi: a live attach while a call runs first replays the running step's
     # controls (the reply's start and the call's start) before the display snapshot, and
     # a live attach with the run over replays nothing.
@@ -229,6 +230,7 @@ LOCAL_HOST_BINARY = {
     # and a run lists its tool calls from its stored replies.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_send_listing_tool_result_first_rides_the_held_calls_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_runs_tool_calls_are_listed",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text",
     # The same server: a turn of two model steps queues one step hint per step, with the
     # token counts OpenCode stored, ahead of the turn's end.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_two_step_turn_publishes_a_step_hint_per_step",

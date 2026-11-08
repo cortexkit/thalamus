@@ -2112,6 +2112,254 @@ fn runs_of(f: &Fixture, key: &str, mids: &[&str]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// A Pi reply `id` written by model step `stop`, holding `content`.
+fn pi_step(id: &str, after_ms: u64, stop: &str, content: Value) -> Value {
+    pi_entry(
+        id,
+        after_ms,
+        json!({"role": "assistant", "content": content, "stopReason": stop,
+            "provider": "test", "model": "pi-model", "timestamp": 2,
+            "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 15}}),
+    )
+}
+
+/// A `bash` call `id` running `command`, as a Pi reply holds it.
+fn pi_call(id: &str, command: &str) -> Value {
+    json!({"type": "toolCall", "id": id, "name": "bash", "arguments": {"command": command}})
+}
+
+/// The `toolResult` entry `entry` Pi stores for call `id`, answering `text`.
+fn pi_tool_result(entry: &str, after_ms: u64, id: &str, text: &str, error: bool) -> Value {
+    pi_entry(
+        entry,
+        after_ms,
+        json!({"role": "toolResult", "toolCallId": id, "toolName": "bash",
+            "content": [{"type": "text", "text": text}], "isError": error, "timestamp": 3}),
+    )
+}
+
+/// Every entry `session.read` serves on `core`'s session, by message id.
+async fn served_entries(
+    runner: &crate::runner::Runner,
+    core: &crate::runner::Binding,
+) -> std::collections::BTreeMap<String, Value> {
+    let read = call_as(
+        runner,
+        core,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 50}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.read refused: {refusal:?}"));
+    read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| (entry["mid"].as_str().unwrap().to_owned(), entry.clone()))
+        .collect()
+}
+
+/// A page of a run's calls can need one reply for several of its calls. Read back from
+/// Pi's journal, the reply is found for every id it is named by: the body read hands out
+/// each message it returns once, so a message is read once however often it is named.
+/// Reading it once per name found it gone the second time, which refused the page
+/// `served_bytes_changed` as if the host no longer held it.
+#[tokio::test]
+async fn a_message_named_twice_is_read_back_for_both() {
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    let key = handed.key.clone();
+    land(&f, &handed, "entry-user").await;
+    store_entries(
+        &f,
+        &key,
+        &[
+            pi_user("entry-user", 10, "hello"),
+            pi_reply("entry-reply", 20),
+        ],
+    )
+    .await;
+    let runner = f.endpoint.runner.clone();
+    runner.forget_cached_bodies(&key);
+    let lineage = runner.session(&key).unwrap().unwrap().lineage;
+    let messages = runner
+        .messages_by_mid(
+            &key,
+            &lineage,
+            &["entry-reply", "entry-user", "entry-reply"],
+        )
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    for mid in ["entry-user", "entry-reply"] {
+        assert_eq!(
+            messages[mid].as_ref().map(|message| message["id"].clone()),
+            Some(json!(mid)),
+            "{messages:?}"
+        );
+    }
+}
+
+/// `run.tool_calls` on a Pi head lists every call of the run's stored replies, rebuilt
+/// from Pi's journal at each read: in reply order, then block order, each at its reply's
+/// ordinal and its position among the reply's calls, under the key `session.read` serves
+/// for it. A call whose `toolResult` entry Pi stored is `succeeded`, or `failed` when Pi
+/// marked the result an error, with that result's size and ordinal; a call Pi ran with no
+/// stored result is `indeterminate`; a call of a reply that stopped for another reason
+/// than to use tools never ran, so it is `not_executed` and has no key, even when its
+/// model id repeats an earlier call's. A call Pi reports running from a reply not stored
+/// yet follows, `indeterminate`, at the ordinal that reply takes once stored, and keeps
+/// its place, key and ordinal when it is. A call is dispatched to the module its dispatch
+/// record names. Pages follow `next`, and the list and its cursors read the same from a
+/// restarted module.
+#[tokio::test]
+async fn a_pi_runs_tool_calls_are_listed_from_its_replies_and_results() {
+    use crate::bridge::shim_v4::{EventBatch, WindowIngest};
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    let key = handed.key.clone();
+    let runner = f.endpoint.runner.clone();
+    land(&f, &handed, "entry-user").await;
+    store_entries(
+        &f,
+        &key,
+        &[
+            pi_user("entry-user", 10, "hello"),
+            pi_step(
+                "entry-a",
+                20,
+                "toolUse",
+                json!([{"type": "text", "text": "running"}, pi_call("call_1", "one"),
+                    pi_call("call_2", "two"), pi_call("call_3", "three")]),
+            ),
+            pi_tool_result("entry-r1", 30, "call_1", "ONE", false),
+            pi_tool_result("entry-r2", 40, "call_2", "TWO FAILED", true),
+        ],
+    )
+    .await;
+    // The module records where it sends each plan call. `call_2` has no record, as a call
+    // of one of Pi's own tools has none.
+    for call in [
+        "pi-one/entry-a/call_1",
+        "pi-one/entry-a/call_3",
+        "pi-one/entry-c/call_9",
+    ] {
+        runner
+            .record_call_dispatch(&key, call, "aft", "pin-1")
+            .unwrap();
+    }
+    // Pi runs its next reply's call before that reply is stored.
+    let started = json!({"kind": "control", "event": {"type": "tool_started", "mid": "entry-c",
+        "tool_call_id": "call_9", "name": "bash", "arguments": {"command": "nine"}}});
+    runner
+        .events(
+            &key,
+            EventBatch {
+                batch: vec![started],
+                gap: false,
+            },
+        )
+        .await
+        .unwrap();
+    let list = |runner: Arc<crate::runner::Runner>, params: Value| {
+        let core = handed.core.clone();
+        async move {
+            call_as(&runner, &core, "run.tool_calls", params)
+                .await
+                .unwrap_or_else(|refusal| panic!("run.tool_calls refused: {refusal:?}"))
+        }
+    };
+    let size = |text: &str| json!([{"type": "text", "text": text}]).to_string().len();
+
+    let entries = served_entries(&runner, &handed.core).await;
+    let ordinal = |mid: &str| entries[mid]["ordinal"].as_u64().unwrap();
+    let mut expected = json!([
+        {"tool_call_id": "call_1", "call_key": "pi-one/entry-a/call_1", "name": "bash",
+         "args": {"command": "one"}, "outcome": "succeeded", "result_bytes": size("ONE"),
+         "dispatched_to": "aft", "ordinal": ordinal("entry-a"), "position": 0,
+         "result_ordinal": ordinal("entry-r1")},
+        {"tool_call_id": "call_2", "call_key": "pi-one/entry-a/call_2", "name": "bash",
+         "args": {"command": "two"}, "outcome": "failed", "result_bytes": size("TWO FAILED"),
+         "ordinal": ordinal("entry-a"), "position": 1, "result_ordinal": ordinal("entry-r2")},
+        {"tool_call_id": "call_3", "call_key": "pi-one/entry-a/call_3", "name": "bash",
+         "args": {"command": "three"}, "outcome": "indeterminate", "dispatched_to": "aft",
+         "ordinal": ordinal("entry-a"), "position": 2},
+        {"tool_call_id": "call_9", "call_key": "pi-one/entry-c/call_9", "name": "bash",
+         "args": {"command": "nine"}, "outcome": "indeterminate", "dispatched_to": "aft",
+         "ordinal": ordinal("entry-r2") + 1, "position": 0},
+    ]);
+    // The keys are the ones `session.read` serves for the same calls.
+    let served: Vec<&Value> = entries["entry-a"]["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| &call["call_key"])
+        .collect();
+    assert_eq!(
+        served,
+        [
+            &expected[0]["call_key"],
+            &expected[1]["call_key"],
+            &expected[2]["call_key"]
+        ],
+        "{entries:?}"
+    );
+    let running = list(runner.clone(), json!({"run_id": handed.run})).await;
+    assert_eq!(running["calls"], expected, "{running}");
+
+    // Pi stores the reply and its call's result: the call keeps its place, key and
+    // ordinal, and is now `succeeded`. A later reply cut off at its length limit holds a
+    // call that never ran, under a model id an earlier call had.
+    store_entries(
+        &f,
+        &key,
+        &[
+            pi_step("entry-c", 60, "toolUse", json!([pi_call("call_9", "nine")])),
+            pi_tool_result("entry-r9", 70, "call_9", "NINE", false),
+            pi_step("entry-d", 80, "length", json!([pi_call("call_1", "cut")])),
+        ],
+    )
+    .await;
+    let entries = served_entries(&runner, &handed.core).await;
+    let ordinal = |mid: &str| entries[mid]["ordinal"].as_u64().unwrap();
+    assert_eq!(expected[3]["ordinal"], ordinal("entry-c"));
+    expected[3]["outcome"] = json!("succeeded");
+    expected[3]["result_bytes"] = json!(size("NINE"));
+    expected[3]["result_ordinal"] = json!(ordinal("entry-r9"));
+    expected.as_array_mut().unwrap().push(
+        json!({"tool_call_id": "call_1", "name": "bash", "args": {"command": "cut"},
+            "outcome": "not_executed", "ordinal": ordinal("entry-d"), "position": 0}),
+    );
+    let whole = list(runner.clone(), json!({"run_id": handed.run})).await;
+    assert_eq!(whole["calls"], expected, "{whole}");
+    assert!(whole.get("next").is_none(), "{whole}");
+    let first = list(runner.clone(), json!({"run_id": handed.run, "limit": 2})).await;
+    assert_eq!(
+        first["calls"],
+        json!(expected.as_array().unwrap()[..2]),
+        "{first}"
+    );
+    let after = first["next"].clone();
+    assert!(after.is_string(), "{first}");
+    let rest = json!({"run_id": handed.run, "after": after});
+    let second = list(runner.clone(), rest.clone()).await;
+    assert_eq!(
+        second["calls"],
+        json!(expected.as_array().unwrap()[2..]),
+        "{second}"
+    );
+    assert!(second.get("next").is_none(), "{second}");
+
+    // A restarted module reads the same list, and takes the cursor handed out before.
+    let restarted = restarted(&f);
+    restarted.runner.forget_cached_bodies(&key);
+    assert_eq!(
+        list(restarted.runner.clone(), json!({"run_id": handed.run})).await,
+        whole
+    );
+    assert_eq!(list(restarted.runner.clone(), rest).await, second);
+}
+
 /// The extension reports Pi's journal entries and the landing of core's delivery on two
 /// requests that nothing orders, so the module can store the delivery's entry before it
 /// learns that entry is the delivery's. Whichever comes first, the entry and its reply
@@ -4617,6 +4865,90 @@ async fn real_pi_head_serves_call_keys_times_and_ride_notices() {
         ],
         "{events:?}"
     );
+}
+
+/// Real Pi 1.5.0: a run that calls a plan tool lists the call on `run.tool_calls` with its
+/// key, `<Pi session id>/<reply entry id>/<call id>` (the key `session.read` serves for
+/// it), the module it ran in, its outcome and the size of the result Pi stored for it, at
+/// the ordinals of the reply making it and of that result. A restarted module, reading
+/// Pi's journal cold, lists it the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_lists_a_runs_tool_calls() {
+    let f = fixture();
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let mut pi = start_real_pi(&f).await;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    core_turn(&runner, &core, &mut pi, "tool", "TOOL_TURN go").await;
+
+    let head = call_as(&runner, &core, "session.head", json!({}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.head refused: {refusal:?}"));
+    let run_id = head["last_run_state"]["run_id"].clone();
+    assert!(run_id.is_string(), "{head}");
+    let entries = served_entries(&runner, &core).await;
+    let reply = entries
+        .values()
+        .find(|entry| {
+            entry["message"]["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "toolCall"))
+        })
+        .unwrap_or_else(|| panic!("no reply made a call: {entries:?}"));
+    let call = reply["message"]["message"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|block| block["type"] == "toolCall")
+        .unwrap();
+    let call_id = call["id"].as_str().unwrap();
+    let result = entries
+        .values()
+        .find(|entry| entry["message"]["message"]["toolCallId"] == call_id)
+        .unwrap_or_else(|| panic!("no result entry for {call_id}: {entries:?}"));
+    let key = format!("{session}/{}/{call_id}", reply["mid"].as_str().unwrap());
+    assert_eq!(reply["tool_calls"][0]["call_key"], key, "{reply}");
+    let result_bytes = serde_json::to_vec(&result["message"]["message"]["content"])
+        .unwrap()
+        .len();
+    let listed = call_as(&runner, &core, "run.tool_calls", json!({"run_id": run_id}))
+        .await
+        .unwrap_or_else(|refusal| panic!("run.tool_calls refused: {refusal:?}"));
+    assert_eq!(
+        listed,
+        json!({"run_id": run_id, "calls": [{"tool_call_id": call_id, "call_key": key,
+            "name": "bash", "args": call["arguments"], "outcome": "succeeded",
+            "result_bytes": result_bytes, "dispatched_to": "aft", "ordinal": reply["ordinal"],
+            "position": 0, "result_ordinal": result["ordinal"]}]}),
+        "{listed}"
+    );
+
+    let restarted = restarted(&f);
+    restarted.runner.forget_cached_bodies(&reference(&session));
+    let again = call_as(
+        &restarted.runner,
+        &core,
+        "run.tool_calls",
+        json!({"run_id": run_id}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("run.tool_calls refused after a restart: {refusal:?}"));
+    assert_eq!(again, listed);
 }
 
 /// Real Pi: a reader that opens a session while one of its calls runs attaches `"live"`,

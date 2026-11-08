@@ -1553,6 +1553,8 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         // The runner holds every routing admission of its runs and reports what blocks
         // them itself (`crate::routing::Relay`).
         "admission_reports",
+        // A run's calls listed with their keys, outcomes and stored result sizes.
+        "run_tool_calls",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
@@ -1563,7 +1565,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         value["step_events"],
         json!({"granularity": "per_completed_step", "history_key": "harness"})
     );
-    for absent in ["held_calls", "run_tool_calls", "structured_output"] {
+    for absent in ["held_calls", "structured_output"] {
         assert!(
             !capabilities.iter().any(|c| c == absent),
             "declares {absent}"
@@ -2413,13 +2415,18 @@ const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkY
 
 /// Upload `bytes` on `binding`'s session, as Occipital does before a send.
 async fn upload(rig: &Rig, binding: &super::Binding, bytes: &[u8]) -> String {
+    upload_typed(rig, binding, "image/png", bytes).await
+}
+
+/// Upload `bytes` of type `mime` as `binding`, returning the committed upload's id.
+async fn upload_typed(rig: &Rig, binding: &super::Binding, mime: &str, bytes: &[u8]) -> String {
     use base64::Engine;
     let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(bytes);
     let begun = rig
         .call(
             binding,
             "session.upload_begin",
-            json!({"mime": "image/png", "bytes": bytes.len(), "sha256": sha256}),
+            json!({"mime": mime, "bytes": bytes.len(), "sha256": sha256}),
         )
         .await;
     let id = begun["upload_id"]
@@ -2675,6 +2682,180 @@ async fn real_opencode2_a_stored_photo_reads_as_a_media_ref_whose_bytes_media_re
         json!({"size": png.len(), "mime": "image/png", "data": PNG}),
         "{bytes}"
     );
+    rig.running.shutdown().await;
+}
+
+/// A person's message carrying a text file reaches the model as text. OpenCode 2.2.3 sends
+/// a `text/plain` file as text of its own (a line naming the file, then the file's text),
+/// on the OpenAI-compatible route and on Anthropic Messages alike, and under a compaction
+/// provider the plugin shows it under the number the runner gave the file's part, as it
+/// shows any text. So the runner takes a `text/plain` upload whatever other input kinds
+/// the session's model lists. Reads serve the file as they serve any upload: a
+/// `media_ref` on a media-refs read, the same one a descriptors read serves, whose bytes
+/// `session.media_read` serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text() {
+    use base64::Engine;
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_full(
+        "real-opencode2-text-file",
+        Some(mc),
+        Default::default(),
+        true,
+    )
+    .await;
+    for (session, model) in [
+        ("ses_textfileprobe01", model()),
+        (
+            "ses_textfileclaude1",
+            json!({"provider": "claude", "model": "claude-sonnet-4-5"}),
+        ),
+        // A model that lists text as its only input kind still reads a text file.
+        (
+            "ses_textfileblind01",
+            json!({"provider": "probe", "model": "blind"}),
+        ),
+    ] {
+        let binding = rig.binding(session);
+        let reference = binding.session_ref().unwrap();
+        let mut managed = plan(&["prefrontal-core"]);
+        managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+        managed["senders"] = json!([{"module": "occipital", "idle_start": true, "person": true}]);
+        let first = rig
+            .turn(
+                &binding,
+                json!({"prompt": "First turn.", "send_id": format!("{session}-1"),
+                    "model": model, "plan": managed}),
+            )
+            .await;
+        assert_eq!(first["state"], "completed", "{session}: {first}");
+        // The person's words and note arrive from their app through its module.
+        let mut phone = binding.clone();
+        phone.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "occipital".into(),
+        });
+        let note = format!("TEXT_NOTE kept for {session}");
+        let upload = upload_typed(&rig, &phone, "text/plain", note.as_bytes()).await;
+        let run_id = loop {
+            let reply = rig
+                .call(
+                    &phone,
+                    "session.send",
+                    json!({"prompt": "PERSON_WORDS with a note.",
+                        "send_id": format!("{session}-person"),
+                        "client_message_id": format!("{session}-app"),
+                        "delivery": ["idle_start"],
+                        "content": [{"type": "upload", "upload_id": upload}]}),
+                )
+                .await;
+            if !reply["run_id"].is_null() {
+                break reply["run_id"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        };
+        let person_turn = settle(&rig.runner, &binding, &run_id, 120).await;
+        assert_eq!(
+            person_turn["state"], "completed",
+            "{session}: {person_turn}"
+        );
+        let next = rig
+            .turn(
+                &binding,
+                json!({"prompt": "Next turn.", "send_id": format!("{session}-3")}),
+            )
+            .await;
+        assert_eq!(next["state"], "completed", "{session}: {next}");
+
+        let entry = |media: &'static str| {
+            let (rig, binding) = (&rig, &binding);
+            async move {
+                let page = rig
+                    .call(
+                        binding,
+                        "session.read",
+                        json!({"from_ordinal": 1, "limit": 50, "media": media}),
+                    )
+                    .await;
+                page["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["message"]["text"] == "PERSON_WORDS with a note.")
+                    .cloned()
+                    .unwrap_or_else(|| panic!("no person message: {page}"))
+            }
+        };
+        let referenced = entry("media_refs").await;
+        let mid = referenced["mid"].as_str().unwrap().to_owned();
+        let tag: u64 = rig
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT number FROM runner_part_number WHERE session_ref=?1 AND mid=?2 AND part='file:0'",
+                    rusqlite::params![reference, mid],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .unwrap_or_else(|error| panic!("{session}: the file was never numbered: {error}"))
+            as u64;
+        // The next turn's request shows the file as text under that number.
+        let request = rig
+            .captures()
+            .into_iter()
+            .rfind(|request| request["body"].to_string().contains("Next turn."))
+            .unwrap_or_else(|| panic!("{session}: the next turn never reached the model"));
+        fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+            match value {
+                Value::String(text) => out.push(text),
+                Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+                Value::Object(fields) => fields.values().for_each(|field| strings(field, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        strings(&request["body"], &mut texts);
+        let shown = texts
+            .iter()
+            .find(|text| text.contains(&note))
+            .unwrap_or_else(|| {
+                panic!("{session}: the file's text never reached the model: {request}")
+            });
+        // The OpenAI-compatible route joins a user message's texts into one string, the
+        // number prefix of each text where that text starts; Anthropic Messages sends each
+        // as a block of its own.
+        println!("REAL_OPENCODE2_TEXT_FILE {session} {}", json!(shown));
+        assert!(
+            shown.contains(&format!("\u{a7}{tag}\u{a7} \n\nAttached file: "))
+                && shown.ends_with(&note),
+            "{session}: the file's text isn't shown as numbered text {tag}: {shown:?}"
+        );
+
+        let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(note.as_bytes());
+        let file_ref = &referenced["message"]["files"][0]["data"];
+        assert_eq!(file_ref["type"], "media_ref", "{session}: {referenced}");
+        assert_eq!(file_ref["mime"], "text/plain", "{session}: {referenced}");
+        assert_eq!(file_ref["byte_size"], note.len(), "{session}: {referenced}");
+        assert_eq!(file_ref["sha256"], sha256, "{session}: {referenced}");
+        let described = entry("descriptors").await;
+        assert_eq!(
+            *file_ref, described["message"]["files"][0]["data"],
+            "{session}: the ref differs from the one descriptors serve"
+        );
+        let bytes = rig
+            .call(
+                &binding,
+                "session.media_read",
+                json!({"sha256": sha256, "offset": 0, "length": note.len()}),
+            )
+            .await;
+        assert_eq!(
+            bytes,
+            json!({"size": note.len(), "mime": "text/plain",
+                "data": base64::engine::general_purpose::STANDARD.encode(note.as_bytes())}),
+            "{session}: {bytes}"
+        );
+    }
     rig.running.shutdown().await;
 }
 
@@ -3379,11 +3560,13 @@ async fn real_opencode2_a_two_step_turn_publishes_a_step_hint_per_step() {
 
 /// An OpenCode 2 run's tool calls are its call records (`run.tool_calls`): OpenCode 2
 /// keeps a call in its reply's `content` items, and once the reply is stored the run
-/// lists the call with its outcome, its stored result and the key the plugin ran it by.
+/// lists the plan tool call with its outcome, its stored result's size, the module it
+/// went to and the key the plugin ran it by, the same key `session.read` serves for it.
+/// The list reads the same after a module restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_runs_tool_calls_are_listed() {
-    let rig = Rig::start("real-opencode2-run-tool-calls").await;
+    let mut rig = Rig::start("real-opencode2-run-tool-calls").await;
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
         json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
@@ -3421,6 +3604,30 @@ async fn real_opencode2_a_runs_tool_calls_are_listed() {
         !tool_call_id.is_empty() && key.ends_with(&format!("/{tool_call_id}")),
         "a call's key names its message and its call: {call}"
     );
+    assert_eq!(call["dispatched_to"], "aft", "{call}");
+    assert_eq!(call["position"], 0, "{call}");
+    assert_eq!(call["result_ordinal"], call["ordinal"], "{call}");
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": call["ordinal"], "limit": 1}),
+        )
+        .await;
+    assert_eq!(
+        read["messages"][0]["tool_calls"][0]["call_key"], key,
+        "{read}"
+    );
+    assert_eq!(
+        read["messages"][0]["tool_calls"][0]["dispatched_to"], "aft",
+        "{read}"
+    );
+
+    rig.restart().await;
+    let after = rig
+        .call(&binding, "run.tool_calls", json!({"run_id": run_id}))
+        .await;
+    assert_eq!(after, calls, "the list changed across a module restart");
     rig.running.shutdown().await;
 }
 

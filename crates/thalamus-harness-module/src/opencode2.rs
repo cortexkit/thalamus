@@ -587,7 +587,7 @@ struct FailedTurn {
 /// A session head's `input` facts for a model taking the input kinds `input`, or unknown
 /// when the server listed none. Images and PDF documents are the attachment types the
 /// prompt carries; other kinds are not inferred.
-fn head_input(input: Option<&[String]>) -> Value {
+pub(crate) fn head_input(input: Option<&[String]>) -> Value {
     let Some(input) = input else {
         return json!({"attachments": "unknown"});
     };

@@ -33,6 +33,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "session_change",
         "refresh_relaunch",
         "call_identity",
+        "run_tool_calls",
         "notices",
         "message_marks",
         "notice_keep",

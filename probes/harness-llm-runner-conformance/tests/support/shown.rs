@@ -68,12 +68,13 @@ pub fn shown(request: &Value) -> Vec<Shown> {
 
 /// The number the latest of `requests` (oldest first) showed for part `part` of stored
 /// OpenCode 2 message `message`: an assistant row's `content` item by its decimal index
-/// (a tool item by its call id, a text item by its text), or a user row's `text`. `None`
-/// when no request showed it.
+/// (a tool item by its call id, a text item by its text), a user row's `text`, or a user
+/// row's text file `file:<i>`, by the file's own text. `None` when no request showed it.
 pub fn number(requests: &[Value], message: &Value, part: &str) -> Option<u64> {
     enum Target<'a> {
         Call(&'a str),
         Text(&'a str),
+        Attached(String),
     }
     let target = if message["type"] == "assistant" {
         let item = &message["content"][part.parse::<usize>().ok()?];
@@ -85,15 +86,31 @@ pub fn number(requests: &[Value], message: &Value, part: &str) -> Option<u64> {
     } else if part == "text" {
         Target::Text(message["text"].as_str()?)
     } else {
-        return None;
+        let index = part.strip_prefix("file:")?;
+        // OpenCode sends a text file as text of its own, a line naming the file and then
+        // the file's text, which the number prefix goes in front of.
+        use base64::Engine as _;
+        let file = &message["files"][index.parse::<usize>().ok()?];
+        if file["mime"] != "text/plain" {
+            return None;
+        }
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(file["data"].as_str()?)
+            .ok()?;
+        Target::Attached(String::from_utf8(data).ok()?)
     };
     requests.iter().rev().find_map(|request| {
         shown(request)
             .into_iter()
-            .find(|shown| match target {
-                Target::Call(id) => shown.call.as_deref() == Some(id),
+            .find(|shown| match &target {
+                Target::Call(id) => shown.call.as_deref() == Some(*id),
                 Target::Text(text) => {
                     shown.call.is_none() && shown.text.trim_end() == text.trim_end()
+                }
+                Target::Attached(text) => {
+                    shown.call.is_none()
+                        && shown.text.contains("Attached file: ")
+                        && shown.text.trim_end().ends_with(text.trim_end())
                 }
             })
             .map(|shown| shown.number)
@@ -167,5 +184,27 @@ mod tests {
             "content": [{"type": "text", "text": "final words"}]});
         assert!(unshown(&requests, &reply));
         assert!(!unshown(&requests, &assistant));
+    }
+
+    /// A user row's text file is shown as text of its own, after the row's text: a line
+    /// naming the file, then the file's text. Its number is found by that text, and the
+    /// row's own text keeps its own number even when both name the same marker.
+    #[test]
+    fn a_text_files_number_is_found_by_the_files_text() {
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode("attached note MARK");
+        let user = json!({"id": "msg_u", "type": "user", "text": "person words MARK",
+            "files": [{"mime": "text/plain", "name": "note.txt", "data": data}]});
+        let request = json!({"model": "script-0", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "§4§ person words MARK"},
+            {"type": "text", "text": "§5§ \n\nAttached file: note.txt\n\nattached note MARK"},
+        ]}]});
+        let requests = vec![request];
+        assert_eq!(number(&requests, &user, "text"), Some(4));
+        assert_eq!(number(&requests, &user, "file:0"), Some(5));
+        assert_eq!(number(&requests, &user, "file:1"), None);
+        let mut image = user.clone();
+        image["files"][0]["mime"] = json!("image/png");
+        assert_eq!(number(&requests, &image, "file:0"), None);
     }
 }
