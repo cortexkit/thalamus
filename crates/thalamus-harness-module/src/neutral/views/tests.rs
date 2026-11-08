@@ -368,7 +368,7 @@ fn a_view_whose_policy_its_checksum_doesnt_cover_is_refused() {
     }
 }
 
-/// This runner's Setup opts in to anchored views (W5.1 `view_anchor`), so a provider that
+/// This runner's Setup opts in to anchored views (`view_anchor`), so a provider that
 /// seals for the latest Setup (`View::seal_for_setup`, as Magic Context does) puts
 /// `built_through` and `new_signed` in the view and its checksum. Such a view verifies
 /// and applies with both members, and each request leaves out the newer signed thinking

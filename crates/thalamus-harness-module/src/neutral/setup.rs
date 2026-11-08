@@ -30,7 +30,7 @@ pub struct Session<'a> {
     /// `cache_expired` ([`super::rides::detects`]).
     pub detects_cache_expiry: bool,
     /// The harness the provider binds for sessions it creates for this session's work,
-    /// such as summarizer children (`child_harness`, W5.1). Sent only when the session's
+    /// such as summarizer children (`child_harness`). Sent only when the session's
     /// own host can't create sessions; `None` leaves them on the session's own harness.
     pub child_harness: Option<&'a str>,
 }
@@ -59,7 +59,7 @@ pub fn request(
     if let Some(newest) = newest {
         request = request.with_newest(newest);
     }
-    // Opt in to anchored views (W5.1 `view_anchor`): a provider then puts `built_through`
+    // Opt in to anchored views (`view_anchor`): a provider then puts `built_through`
     // and `new_signed` in its views and their checksums only for a runner that says it
     // can verify them. This runner can: a view's checksum is checked with both members
     // (`View::verify` in `views::Views::accept_from`), and a view that says `new_signed:

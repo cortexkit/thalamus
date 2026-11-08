@@ -239,7 +239,7 @@ prompt.
   of its admissions with `run_finished`. A run routing admitted nothing for sends nothing.
   Since every admission is the runner's own and routing hears each of these from it,
   OpenCode 2, Pi and Claude Code sessions declare `admission_reports` (llm-runner
-  §9.3.3), so the session's owner need not report them or wall the accounts off itself.
+  contract §9.3.3, in `cortexkit-role-llm-runner`'s CONTRACT.md), so the session's owner need not report them or wall the accounts off itself.
 
 ## Session cache policy (`cache_policy`)
 
