@@ -25,6 +25,15 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// the runner asks for neither more nor less than routing would assume.
 const TRANSIENT_BACKOFF_DEFAULT_MS: u64 = 5_000;
 
+/// The sign-in methods, in routing's `auth_method` spelling as `route.account_for`
+/// answers it, whose credential a provider's authentication refusal condemns for every
+/// use, so routing hears `credential_refused`. Only an API key qualifies: a pooled key is
+/// a vault API key too, and routing names it `apikey` like any other. A subscription
+/// sign-in (`oauth`, `chatgpt`, `antigravity`) refused the same way only needs signing
+/// in again: routing's contract (§9.3) has the runner pause for that and tell routing
+/// nothing, since blocking the account would take it from every runner for no reason.
+const REFUSABLE_METHODS: &[&str] = &["apikey"];
+
 #[async_trait]
 pub(crate) trait Provider: Send + Sync {
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, Value>;
@@ -178,6 +187,26 @@ impl RunEnd {
             });
         Some(self.ended_at_ms?.saturating_add(wait_ms))
     }
+
+    /// Whether the run ended because the provider refused its credential: the error's
+    /// class is `auth_required` and the provider said so in a structured way, with an
+    /// HTTP 401 or 403 (the status Claude Code's `result` and OpenCode 2's error carry)
+    /// or OpenCode 2's own auth error type, `provider.auth`, which OpenCode 2 sets from
+    /// the provider's structured auth error even when it keeps no status. The message is
+    /// never read: it can quote anything, a user's text included. The hosts retry before
+    /// a run ends, so a refusal that ends the run is one that persisted.
+    fn credential_refused(&self) -> bool {
+        if self.state != "error" {
+            return false;
+        }
+        let Some(error) = self.error.clone().and_then(|error| {
+            serde_json::from_value::<cortexkit_role_llm_runner::run::RunError>(error).ok()
+        }) else {
+            return false;
+        };
+        error.class == "auth_required"
+            && (matches!(error.status, Some(401 | 403)) || error.provider_code == "provider.auth")
+    }
 }
 
 #[derive(Clone)]
@@ -191,6 +220,10 @@ struct Admitted {
     model: String,
     module: String,
     origin: Option<String>,
+    /// How the admitted credential signs in, as routing's answer names it
+    /// (`account.method`, routing's `auth_method` spelling); none when the answer named
+    /// no method, and then the credential's kind is unknown.
+    method: Option<String>,
 }
 
 #[derive(Default)]
@@ -460,6 +493,7 @@ impl Relay {
                             model: model.into(),
                             module,
                             origin,
+                            method: account["method"].as_str().map(str::to_owned),
                         };
                         self.latest
                             .lock()
@@ -727,30 +761,49 @@ impl Relay {
         self.release(session, run, None);
     }
 
-    /// `run` ended as `end` says, its terminal record committed. A run that ended on a
-    /// transient provider failure first has routing hear `transient_backoff` on its most
-    /// recent admission, the one its final attempt went out on, so no runner is admitted
-    /// to that account until the provider's wait is over. Then the run's admissions are
-    /// released as [`Relay::run_finished`] does. A run routing admitted nothing for, such
-    /// as one whose host chose its own account, holds no admission and sends nothing.
+    /// `run` ended as `end` says, its terminal record committed. Routing first hears why
+    /// on the run's most recent admission, the one its final attempt went out on. A run
+    /// that ended on a transient provider failure sends `transient_backoff`, so no runner
+    /// is admitted to that account until the provider's wait is over. A run whose API
+    /// key the provider refused sends `credential_refused`, so routing stops handing that
+    /// key out to anyone. Then the run's admissions are released as
+    /// [`Relay::run_finished`] does. A run routing admitted nothing for, such as one
+    /// whose host chose its own account, holds no admission and sends nothing.
     pub(crate) fn run_ended(&self, session: &str, run: &str, end: &RunEnd) {
-        self.release(session, run, end.backoff_until());
+        self.release(session, run, Some(end));
     }
 
-    fn release(&self, session: &str, run: &str, backoff_until: Option<u64>) {
+    fn release(&self, session: &str, run: &str, end: Option<&RunEnd>) {
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         let released = admissions
             .remove(&(session.into(), run.into()))
             .unwrap_or_default();
-        // Sent ahead of the release, through the same queue: routing reads the backoff
+        // Sent ahead of the release, through the same queue: routing reads the ending
         // while the admission is still held.
-        if let (Some(last), Some(retry_at_ms)) = (released.last(), backoff_until) {
-            self.observe(
-                last,
-                "end",
-                "transient_backoff",
-                json!({"retry_at_ms": retry_at_ms}),
-            );
+        if let (Some(last), Some(end)) = (released.last(), end) {
+            if let Some(retry_at_ms) = end.backoff_until() {
+                self.observe(
+                    last,
+                    "end",
+                    "transient_backoff",
+                    json!({"retry_at_ms": retry_at_ms}),
+                );
+            } else if end.credential_refused() {
+                match last.method.as_deref() {
+                    Some(method) if REFUSABLE_METHODS.contains(&method) => {
+                        self.observe(last, "end", "credential_refused", json!({}));
+                    }
+                    // A refused sign-in pauses for signing in again, and routing has no
+                    // block to apply for it.
+                    Some(_) => {}
+                    // Without the method, an API key can't be told from a sign-in, and
+                    // blocking a sign-in that only needs renewing would take a working
+                    // account away from every runner.
+                    None => {
+                        tracing::info!(target: "routing", session_ref = session, run_id = run, "credential refusal not reported: routing named no sign-in method for the admission");
+                    }
+                }
+            }
         }
         for admission in released {
             self.observe(&admission, "end", "run_finished", json!({"run_id":run}));
@@ -881,6 +934,7 @@ impl Relay {
             model: String::new(),
             module: module.to_owned(),
             origin: None,
+            method: None,
         };
         self.observe(&admitted, "end", "run_finished", json!({"run_id": run_id}));
     }

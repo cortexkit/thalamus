@@ -869,3 +869,55 @@ fn only_a_transient_failure_that_is_no_rate_limit_backs_off() {
     assert_eq!(untimed.backoff_until(), None);
     assert_eq!(RunEnd::default().backoff_until(), None);
 }
+
+/// Which run endings count as the provider refusing the run's credential, for the run
+/// errors both hosts write: Claude Code's `auth_required` from a 401 or 403 on its
+/// `result`, and OpenCode 2's from its `provider.auth` type, with or without a status.
+/// Only the error's structured class, status and code decide, never its message.
+#[test]
+fn only_a_structured_auth_refusal_ending_the_run_refuses_the_credential() {
+    let ended = |state: &str, error: Value| RunEnd {
+        state: state.into(),
+        error: Some(error),
+        ended_at_ms: Some(10_000),
+    };
+    let refused = |error: Value| ended("error", error).credential_refused();
+    for error in [
+        // Claude Code, from the status on its `result`.
+        json!({"class": "auth_required", "message": "m", "provider_code": "authentication_failed",
+            "status": 401, "provider_detail_code": "authentication_error"}),
+        json!({"class": "auth_required", "message": "m", "provider_code": "authentication_failed",
+            "status": 403}),
+        // OpenCode 2's auth type, with the provider's status and without one.
+        json!({"class": "auth_required", "message": "m", "provider_code": "provider.auth",
+            "status": 401}),
+        json!({"class": "auth_required", "message": "m", "provider_code": "provider.auth"}),
+    ] {
+        assert!(refused(error.clone()), "{error}");
+    }
+    for error in [
+        // A rate limit, a transient failure and a request that fails the same way again
+        // all leave the credential in use.
+        json!({"class": "transient", "message": "m", "provider_code": "rate_limit", "status": 429}),
+        json!({"class": "transient", "message": "m", "provider_code": "provider.transport",
+            "status": 503}),
+        json!({"class": "permanent", "message": "invalid x-api-key", "provider_code": "invalid_request",
+            "status": 400}),
+        // A 401 the host didn't class as a sign-in failure, and a sign-in failure the
+        // provider never answered with a status or auth type: neither is the provider's
+        // structured word that it refused the credential.
+        json!({"class": "permanent", "message": "m", "provider_code": "provider.unknown",
+            "status": 401}),
+        json!({"class": "auth_required", "message": "401 invalid api key",
+            "provider_code": "missing_credential"}),
+        // An error the runner can't read as a run error at all.
+        json!({"status": 401}),
+    ] {
+        assert!(!refused(error.clone()), "{error}");
+    }
+    // A cancelled run keeps the failure it was cancelled during, but didn't end on it.
+    let claude = json!({"class": "auth_required", "message": "m",
+        "provider_code": "authentication_failed", "status": 401});
+    assert!(!ended("cancelled", claude).credential_refused());
+    assert!(!RunEnd::default().credential_refused());
+}

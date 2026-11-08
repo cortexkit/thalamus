@@ -221,8 +221,14 @@ prompt.
   most recent admission. Its `retry_at_ms` is the run's recorded end plus the wait the
   provider asked for, or plus 5 seconds when it named none, read only from the error's
   structured class, status and wait, never from its text. That holds for every sign-in
-  method. The run's end then releases each of its admissions with `run_finished`. A run
-  routing admitted nothing for sends nothing.
+  method. A run that ends because the provider refused its credential (class
+  `auth_required` with an HTTP 401 or 403, or OpenCode 2's `provider.auth` type) becomes
+  `credential_refused` on that same admission, only when routing's `account_for` answer
+  named the admitted credential's method as `apikey` (pooled keys included), so routing
+  stops handing that key out. A refused subscription sign-in (`oauth`, `chatgpt`,
+  `antigravity`) needs signing in again and sends nothing, and so does an admission whose
+  answer named no method, since its kind can't be told. The run's end then releases each
+  of its admissions with `run_finished`. A run routing admitted nothing for sends nothing.
 
 ## Session cache policy (`cache_policy`)
 
