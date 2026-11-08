@@ -165,6 +165,11 @@ pub(crate) fn hand_back(
         .filter(|call| !call.asked.swap(true, Ordering::AcqRel))
         .cloned()
         .collect();
+    // One line per message that could hand calls back, with how many waiting calls it
+    // still had to ask (a call is asked at most once), so a hand-back that found nothing
+    // to ask shows in the log, not only one that asked.
+    tracing::info!(target: "native_tools", session, reason, waiting = calls.len(),
+        "a message could hand back waiting calls");
     let provider = provider.clone();
     let session = session.to_owned();
     tokio::spawn(async move {
