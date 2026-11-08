@@ -12,6 +12,7 @@ mod kit;
 mod live;
 mod notices;
 mod tool_calls;
+mod tools;
 
 const SESSION: &str = include_str!("../claude_code/fixtures/session-2.1.318.jsonl");
 
@@ -748,6 +749,9 @@ struct ReportingHost {
     /// While set, the host says the turn that took each handed prompt ended this way
     /// without a model request carrying it (`Host::ended_unsent`).
     unsent: std::sync::Mutex<Option<host::TurnEnding>>,
+    /// While set, a run the host stopped at its start for want of the plan's tools has its
+    /// send delivered again (`Host::redelivers_aborted_start`), as Claude Code's host does.
+    redelivers: std::sync::atomic::AtomicBool,
 }
 
 impl ReportingHost {
@@ -765,6 +769,7 @@ impl ReportingHost {
             accept_only: std::sync::atomic::AtomicBool::new(false),
             refusal: std::sync::Mutex::new(None),
             unsent: std::sync::Mutex::new(None),
+            redelivers: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -798,6 +803,9 @@ impl host::Host for ReportingHost {
     }
     fn reports_turn_endings(&self) -> bool {
         true
+    }
+    fn redelivers_aborted_start(&self) -> bool {
+        self.redelivers.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn turn_endings_local(&self) -> bool {
         self.local.load(std::sync::atomic::Ordering::SeqCst)
@@ -2436,4 +2444,145 @@ async fn an_interrupt_marks_an_earlier_runs_open_call_as_possibly_run() {
         .unwrap()
         .unwrap();
     assert_eq!(record.state, CallState::Unknown, "{record:?}");
+}
+
+/// A run its host stopped at the start for want of the plan's tools ends `error` with
+/// `host_relaunch_failed`, and its send goes to the host again as a new run, once: a run
+/// the send started that way and that is stopped the same way ends there too, and the
+/// send is never handed over a third time.
+#[tokio::test]
+async fn a_send_whose_run_was_stopped_at_its_start_goes_again_once() {
+    use cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let reporting = Arc::new(ReportingHost::new(ledger.clone()));
+    reporting
+        .redelivers
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let runner = Runner::with_hosts(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger.clone(),
+        BTreeMap::from([(
+            crate::claude_code::HARNESS.into(),
+            reporting.clone() as Arc<dyn host::Host>,
+        )]),
+        None,
+    )
+    .unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut binding = stand_in::owner();
+    binding.identity =
+        subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, "redelivered-session");
+    binding.set_folder(&project);
+    let reference = binding.session_ref().unwrap();
+    let call = |method: &'static str, params: Value| {
+        let runner = runner.clone();
+        let binding = binding.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            let reply = runner
+                .dispatch(&binding, &body)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method}: {refusal:?}"));
+            serde_json::from_str::<Value>(&reply).unwrap()
+        }
+    };
+    let run_of = || async {
+        call("session.send_status", json!({"send_id": "s-1"})).await["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // The host stops the run whose prompt landed as `mid` at its start, and its turn ends.
+    let stopped = |mid: &'static str| {
+        let runner = runner.clone();
+        let reporting = reporting.clone();
+        let reference = reference.clone();
+        async move {
+            runner
+                .abort_run_start(&reference, "the process doesn't offer the plan's tools")
+                .await
+                .unwrap();
+            reporting
+                .by_prompt
+                .lock()
+                .unwrap()
+                .insert(mid.into(), host::TurnEnding::Interrupted);
+            runner.observe(&reference).await;
+        }
+    };
+    let handed_over = |count: usize| {
+        let runner = runner.clone();
+        let reporting = reporting.clone();
+        let reference = reference.clone();
+        async move {
+            for _ in 0..100 {
+                if reporting.handed.lock().unwrap().len() >= count {
+                    break;
+                }
+                runner.observe(&reference).await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            reporting.handed.lock().unwrap().clone()
+        }
+    };
+    call(
+        "session.send",
+        json!({"prompt": "hello", "send_id": "s-1",
+            "model": {"provider": "anthropic", "model": "claude-haiku-5-5"}}),
+    )
+    .await;
+    let first = run_of().await;
+    start_reported_turn(&runner, &reporting, &reference, 0, "m-1", &first).await;
+    stopped("m-1").await;
+    let status = call("run.status", json!({"run_id": first})).await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["class"], HOST_RELAUNCH_FAILED, "{status}");
+
+    // The send goes again, as the start of a run of its own.
+    let second = run_of().await;
+    assert_ne!(second, first);
+    let handed = handed_over(2).await;
+    assert_eq!(handed.len(), 2, "the send was handed over again");
+    assert_ne!(handed[1], handed[0]);
+    let again = ledger.lock().unwrap().record(&handed[1]).unwrap().unwrap();
+    assert_eq!(again.request.text, "hello");
+    // The send is waiting for its new run's prompt to land.
+    let live: Vec<SendRecord> = runner.store.read(&reference, |tx| tx.live_sends()).unwrap();
+    let send = live
+        .iter()
+        .find(|send| send.run_id == second)
+        .unwrap_or_else(|| panic!("{live:?}"));
+    assert!(send.redelivered, "{send:?}");
+
+    // Stopped the same way again, it ends there.
+    start_reported_turn(&runner, &reporting, &reference, 1, "m-2", &second).await;
+    stopped("m-2").await;
+    let status = call("run.status", json!({"run_id": second})).await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"]["class"], HOST_RELAUNCH_FAILED, "{status}");
+    assert_eq!(run_of().await, second, "the send went again a second time");
+    let handed = handed_over(3).await;
+    assert_eq!(handed.len(), 2, "the send was handed over a third time");
+}
+
+/// A send stored before sends recorded whether they went again reads as one that didn't,
+/// and one that didn't is stored without the member.
+#[test]
+fn a_stored_send_without_the_redelivered_member_did_not_go_again() {
+    let stored = json!({"send_id": "s-1", "lineage": "l-1", "fields": {}, "delivery": "queue",
+        "run_id": "run_1", "delivery_id": "d-1", "state": "accepted", "first": true,
+        "accepted_at": 1});
+    let send: SendRecord = serde_json::from_value(stored.clone()).unwrap();
+    assert!(!send.redelivered);
+    let written = serde_json::to_value(&send).unwrap();
+    assert!(written.get("redelivered").is_none(), "{written}");
+    let mut again = send;
+    again.redelivered = true;
+    let written = serde_json::to_value(&again).unwrap();
+    assert_eq!(written["redelivered"], true);
+    let read: SendRecord = serde_json::from_value(written).unwrap();
+    assert!(read.redelivered);
 }

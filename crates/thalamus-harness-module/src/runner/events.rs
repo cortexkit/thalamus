@@ -2570,7 +2570,8 @@ impl Runner {
         // A run its host stopped at the start, before any model request reached the
         // provider, because its process didn't offer the plan's tools: its send goes to the
         // host again as a new run, which the host starts on a process that offers them.
-        // The stopped run's rows stay as stored.
+        // The stopped run's rows stay as stored. A send goes again only once: a run it
+        // started that way and that is stopped the same way ends there.
         let mut moved_uploads = Vec::new();
         for (aborted, send_id) in redeliver {
             let index = match sends.iter().position(|send| send.send_id == send_id) {
@@ -2588,6 +2589,11 @@ impl Runner {
             };
             let send = &mut sends[index];
             if send.state != SendState::Accepted || send.lineage != session.lineage {
+                continue;
+            }
+            if send.redelivered {
+                tracing::warn!(target: "runner", session = session_ref, run = %aborted, send = %send.send_id,
+                    "a run delivered again was stopped at its start again for want of the plan's tools; its send is not delivered again");
                 continue;
             }
             let Some(prompt) = self

@@ -1297,6 +1297,12 @@ pub(crate) struct SendRecord {
     /// send wrote, or of the notice it rode as. Kept here, never in the stored message.
     #[serde(default, skip_serializing_if = "unmarked")]
     pub marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
+    /// The send's run was stopped at its start, before any model request reached the
+    /// provider, because its host's process didn't offer the plan's tools, and the send
+    /// went to the host again as a new run (`Host::redelivers_aborted_start`). It goes
+    /// again only once: a run it starts that is stopped the same way ends there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redelivered: bool,
 }
 
 fn unmarked(marks: &cortexkit_role_llm_runner::message_marks::MessageMarks) -> bool {

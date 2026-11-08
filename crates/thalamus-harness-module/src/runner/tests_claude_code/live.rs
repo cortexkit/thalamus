@@ -6,7 +6,7 @@ use crate::claude_code::gateway::{GatewaySessions, LiveFrame};
 use crate::claude_code::host::PLAYED_PROCESSES;
 
 /// A rig whose session's Claude Code process the test plays, named `name`.
-async fn played(name: &str) -> Rig {
+pub(super) async fn played(name: &str) -> Rig {
     let rig = Rig::named("", Some(name)).await;
     PLAYED_PROCESSES.lock().unwrap().insert(rig.reference());
     rig
@@ -14,7 +14,7 @@ async fn played(name: &str) -> Rig {
 
 impl Rig {
     /// The played process wrote `line` to its stdout.
-    fn stdout(&self, line: Value) {
+    pub(super) fn stdout(&self, line: Value) {
         self.host.played_stdout(&self.key, &line.to_string());
     }
 
@@ -26,7 +26,7 @@ impl Rig {
     /// Send `prompt` as `send_id`, and answer the stdin `uuid` its delivery went under. A
     /// send that first starts the session's host again is refused `transient` once, as a
     /// caller is told to send again.
-    async fn send(&self, prompt: &str, send_id: &str) -> String {
+    pub(super) async fn send(&self, prompt: &str, send_id: &str) -> String {
         let body = serde_json::to_vec(&json!({"method": "session.send",
             "params": {"prompt": prompt, "send_id": send_id}}))
         .unwrap();
@@ -55,7 +55,7 @@ impl Rig {
     /// The played process took the prompt delivered under `uuid` and started a turn with
     /// it, and wrote its row and the journal line of the model request carrying it,
     /// request `id`.
-    fn took(&self, uuid: &str, prompt: &Value, id: &str) {
+    pub(super) fn took(&self, uuid: &str, prompt: &Value, id: &str) {
         self.stdout(json!({"type": "system", "subtype": "init"}));
         self.stdout(json!({"type": "command_lifecycle", "state": "started", "command_uuid": uuid}));
         self.append(&[

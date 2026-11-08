@@ -254,20 +254,18 @@ pub(super) fn redeliver_aborted(
         .strip_suffix(":join")
         .or_else(|| earlier.strip_suffix(":start"))
         .unwrap_or(&earlier);
-    let (stem, attempt) = stem
-        .rsplit_once(":r")
-        .and_then(|(stem, count)| Some((stem, count.parse::<u32>().ok()? + 1)))
-        .unwrap_or((stem, 1));
-    send.delivery_id = format!("{stem}:r{attempt}:start");
+    // A send goes again only once, so these name the one new delivery and run.
+    send.delivery_id = format!("{stem}:again:start");
     send.run_id = format!(
         "run_{}",
         short(&format!(
-            "{session_ref}:{}:{}:r{attempt}",
+            "{session_ref}:{}:{}:again",
             send.lineage, send.send_id
         ))
     );
     send.delivered = None;
     send.prompt = Some(prompt);
+    send.redelivered = true;
     // It starts the new run, whatever joined the old one.
     if send.delivery == "steer" {
         send.delivery = "queue".into();
@@ -1841,6 +1839,7 @@ impl Runner {
             route_decision_id: route_decision_id.clone(),
             model: (!joins).then(|| run_model.clone()).flatten(),
             marks,
+            redelivered: false,
         };
         let interrupting = delivery == "interrupt" && active.is_some();
         // No prompt reaches the host, and the run ends `error`, when a required plan

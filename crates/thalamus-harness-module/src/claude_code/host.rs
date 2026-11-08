@@ -258,6 +258,12 @@ fn plan_id(tools: &Value) -> String {
         .collect()
 }
 
+/// The tools a session's process starts on: those of the plan change the host puts on
+/// it (`installing`), else those of the plan in effect, which `surface` holds.
+fn start_tools(installing: Option<&Installing>, surface: &Value) -> Value {
+    installing.map_or_else(|| surface["tools"].clone(), |change| change.tools.clone())
+}
+
 /// A tool's description and schema, as a model request carries it.
 type Definition = (Value, Value);
 
@@ -844,9 +850,7 @@ impl ClaudeCodeHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let tools_offered = installing
-            .as_ref()
-            .map_or_else(|| surface["tools"].clone(), |change| change.tools.clone());
+        let tools_offered = start_tools(installing.as_ref(), &surface);
         #[cfg(test)]
         if installing.is_some()
             && FAILED_RELAUNCHES
@@ -2196,6 +2200,57 @@ impl ClaudeCodeHost {
             .unwrap_or_else(|p| p.into_inner())
             .generation;
         starts
+    }
+
+    /// The tools the next Claude Code process of the session the runner names
+    /// `session_ref` starts on, and the generation of the plan change the host puts on
+    /// the session's process, if it puts one on it.
+    pub(crate) fn tools_to_start_on(&self, session_ref: &str) -> (Value, Option<u64>) {
+        let session = self
+            .by_reference(session_ref)
+            .expect("the session is hosted");
+        let surface = self
+            .runner()
+            .expect("the runner is attached")
+            .surface_on_record(session_ref)
+            .expect("the session's surface");
+        let installing = session
+            .installing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        (
+            start_tools(installing.as_ref(), &surface),
+            installing.map(|change| change.generation),
+        )
+    }
+
+    /// What the session the runner names `session_ref` makes of its run's first model
+    /// request, Claude Code having sent `sent`, while the host puts a plan change's tools
+    /// on the session's process ([`Self::installed_tools`]).
+    pub(crate) async fn first_request_tools(
+        &self,
+        session_ref: &str,
+        sent: &Value,
+    ) -> Result<Option<String>, crate::runner::Refusal> {
+        let session = self
+            .by_reference(session_ref)
+            .expect("the session is hosted");
+        let runner = self.runner().expect("the runner is attached");
+        let change = session
+            .installing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .expect("a plan change's tools are being put on the process");
+        let body = serde_json::to_vec(sent).expect("a request body");
+        let request = super::gateway::MainRequest {
+            model: sent["model"].as_str().unwrap_or_default(),
+            body: &body,
+            sent,
+        };
+        self.installed_tools(&runner, &session, &request, change)
+            .await
     }
 }
 
