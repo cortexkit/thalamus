@@ -160,10 +160,30 @@ pub(super) fn to_model_names(body: &[u8]) -> Result<ModelRequest, String> {
                     scan::member(&fields, "type").and_then(|kind| scan::string(body, &kind.value));
                 match kind.as_deref() {
                     Some("tool_use") => rename(body, &fields, &mut edits),
-                    Some("text") if first_text => {
-                        first_text = false;
-                        if let Some(text) = scan::member(&fields, "text") {
-                            unmark(body, &role, &text.value, &mut edits);
+                    // Claude Code names a tool it was told was added by its own name.
+                    Some("tool_addition") => {
+                        if let Some(tool) = scan::member(&fields, "tool")
+                            .filter(|tool| scan::is_object(body, &tool.value))
+                        {
+                            let tool = scan::object(body, &tool.value).map_err(walk)?;
+                            let reference = scan::member(&tool, "type")
+                                .and_then(|kind| scan::string(body, &kind.value))
+                                .is_some_and(|kind| kind == "tool_reference");
+                            if reference {
+                                rename(body, &tool, &mut edits);
+                            }
+                        }
+                    }
+                    Some("text") => {
+                        let text = scan::member(&fields, "text");
+                        if first_text {
+                            first_text = false;
+                            if let Some(text) = text {
+                                unmark(body, &role, &text.value, &mut edits);
+                            }
+                        }
+                        if let Some(text) = text.filter(|_| role == "system") {
+                            rename_added(body, &text.value, &mut edits);
                         }
                     }
                     _ => {}
@@ -184,6 +204,64 @@ fn unmark(body: &[u8], role: &str, literal: &Span, edits: &mut Edits) {
         .and_then(|literal| prompt_text::marked_literal(role, literal))
     {
         edits.remove(literal.start + mark.start..literal.start + mark.end);
+    }
+}
+
+/// The start of the system text Claude Code 2.1.318 sends once tools were added through
+/// MCP's `list_changed`: the added tools follow, by Claude Code's names, one per line, then
+/// a blank line and the rest of the text. Measured on 2.1.318 (a request after a re-list,
+/// spike 1 of the parity spikes).
+const TOOLS_ADDED: &str = "The following tools just became available and are ready to use:\n";
+
+/// Rename the plan tools a system text at the string literal `literal` lists as added
+/// ([`TOOLS_ADDED`]): each listed line that is exactly a plan tool's Claude Code name
+/// becomes the name the model sees, and every other byte stays. A system text that names
+/// a plan tool by its Claude Code name in any other shape is left as it is, and logged.
+fn rename_added(body: &[u8], literal: &Span, edits: &mut Edits) {
+    let header = encoded(TOOLS_ADDED);
+    // The literal's opening quote and the header, without the header's closing quote.
+    let header = &header[..header.len() - 1];
+    let Some(raw) = body.get(literal.clone()) else {
+        return;
+    };
+    if !raw.starts_with(header) {
+        if scan::string(body, literal)
+            .is_some_and(|text| text.contains(&tool_names::claude_name("")))
+        {
+            tracing::warn!(target: "claude_code", shape = "TOOLS_ADDED",
+                "a system text names a plan tool by Claude Code's name, but not in the shape known to list added tools; it goes to the model unchanged");
+        }
+        return;
+    }
+    // Each line runs to the next escape (the `\n` that ends it) or the closing quote; a
+    // tool name holds neither. The list ends at a blank line.
+    let mut at = literal.start + header.len();
+    loop {
+        let Some(length) = body
+            .get(at..literal.end)
+            .and_then(|rest| rest.iter().position(|byte| matches!(byte, b'\\' | b'"')))
+        else {
+            return;
+        };
+        let end = at + length;
+        if end == at {
+            return;
+        }
+        // A line with an escape in it isn't a tool name: the list is left from there.
+        let newline = body.get(end..end + 2) == Some(b"\\n");
+        if !newline && body.get(end) != Some(&b'"') {
+            return;
+        }
+        if let Some(model) = std::str::from_utf8(&body[at..end])
+            .ok()
+            .and_then(tool_names::model_name)
+        {
+            edits.replace(at..end, model.as_bytes().to_vec());
+        }
+        if !newline {
+            return;
+        }
+        at = end + 2;
     }
 }
 
@@ -264,6 +342,39 @@ mod tests {
     fn a_name_written_with_escapes_is_still_renamed() {
         let out = renamed(r#"{"tools":[{"name":"mcp__thalamus__\u0065cho"}]}"#);
         assert_eq!(out, r#"{"tools":[{"name":"echo"}]}"#);
+    }
+
+    /// After a re-list adds tools, Claude Code names them by its own names twice: in each
+    /// `tool_addition` block's reference, and in the system text listing them. Both reach
+    /// the model by the names its tool list carries; every other byte is as written,
+    /// another server's tool and a name after the list included.
+    #[test]
+    fn the_tools_a_relist_added_reach_the_model_by_their_own_names() {
+        let body = r#"{"tools":[{"name":"mcp__thalamus__echo"},{"name":"mcp__thalamus__shout","defer_loading":true}],
+ "messages":[{"role":"user","content":"go"},
+  {"role":"system","content":[{"type":"text","text":"The following tools just became available and are ready to use:\nmcp__thalamus__shout\nmcp__other__x\nmcp__thalamus__whisper\n\n<total_tokens>15000000 tokens left</total_tokens> mcp__thalamus__shout"},
+   {"type":"tool_addition","tool":{"type":"tool_reference","name":"mcp__thalamus__shout"},"cache_control":{"type":"ephemeral"}}]},
+  {"role":"system","content":[{"type":"text","text":"The following tools just became available and are ready to use:\nmcp__thalamus__whisper"}]}]}"#;
+        let expected = r#"{"tools":[{"name":"echo"},{"name":"shout","defer_loading":true}],
+ "messages":[{"role":"user","content":"go"},
+  {"role":"system","content":[{"type":"text","text":"The following tools just became available and are ready to use:\nshout\nmcp__other__x\nwhisper\n\n<total_tokens>15000000 tokens left</total_tokens> mcp__thalamus__shout"},
+   {"type":"tool_addition","tool":{"type":"tool_reference","name":"shout"},"cache_control":{"type":"ephemeral"}}]},
+  {"role":"system","content":[{"type":"text","text":"The following tools just became available and are ready to use:\nwhisper"}]}]}"#;
+        assert_eq!(renamed(body), expected);
+        serde_json::from_str::<Value>(expected).unwrap();
+    }
+
+    /// Only the measured shape is renamed: a system text listing tools some other way, the
+    /// same text in a user message, a listed line with an escape in it, and a reference
+    /// that isn't a tool reference all go to the model as written.
+    #[test]
+    fn text_in_another_shape_keeps_claude_codes_names() {
+        let body = r#"{"tools":[],"messages":[
+  {"role":"system","content":[{"type":"text","text":"Tools added: mcp__thalamus__shout"}]},
+  {"role":"user","content":[{"type":"text","text":"The following tools just became available and are ready to use:\nmcp__thalamus__shout"}]},
+  {"role":"system","content":[{"type":"text","text":"The following tools just became available and are ready to use:\nmcp__thalamus__sh\u006fut\nmcp__thalamus__echo"}]},
+  {"role":"system","content":[{"type":"tool_addition","tool":{"type":"other","name":"mcp__thalamus__shout"}}]}]}"#;
+        assert_eq!(renamed(body), body);
     }
 
     /// The host's mark comes off each message's first text where it stands (written as

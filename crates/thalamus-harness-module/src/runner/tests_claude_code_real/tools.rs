@@ -164,6 +164,16 @@ async fn real_claude_code_takes_an_added_tool_without_a_relaunch() {
                 .any(|text| text == CHANGED_TEXT),
             "the change's system text goes with its tools: {request}"
         );
+        // Claude Code tells the model of the added tool in a message of its own: the
+        // model reads it by the name its tool list carries.
+        assert!(
+            request.to_string().contains("tool_addition"),
+            "no addition was told: {request}"
+        );
+        assert!(
+            !request.to_string().contains("mcp__thalamus__"),
+            "the model reads a tool by Claude Code's name: {request}"
+        );
     }
     assert!(
         second[1].to_string().contains("SHOUT: HI"),
