@@ -12,6 +12,8 @@
 //!   `holder:after_host_record` (recorded, not yet let go to run).
 //! - `marker_dir`: where pause markers go, and where the test resumes a paused process.
 //! - `orphan_ms`: the orphan bound in place of [`super::process::ORPHAN_BOUND`].
+//! - `event_buffer`: how many host events the holder keeps, in place of
+//!   [`super::process::EVENT_BUFFER`].
 //!
 //! Only builds with debug assertions or the `test-support` feature read it; a release build
 //! has none of this code, so production never honours the variable.
@@ -31,6 +33,8 @@ pub struct Override {
     pub marker_dir: Option<PathBuf>,
     #[serde(default)]
     pub orphan_ms: Option<u64>,
+    #[serde(default)]
+    pub event_buffer: Option<usize>,
 }
 
 /// The override this process runs under, read once.
@@ -50,6 +54,7 @@ pub fn get() -> &'static Override {
         pause_at: None,
         marker_dir: None,
         orphan_ms: None,
+        event_buffer: None,
     };
     &NONE
 }

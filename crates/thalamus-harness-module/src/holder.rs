@@ -41,7 +41,9 @@
 //! identity means no host ran.
 
 pub mod client;
+pub mod host_calls;
 mod overrides;
+pub mod plugin;
 pub mod process;
 pub mod protocol;
 pub mod record;

@@ -2,12 +2,12 @@
 
 use super::overrides;
 use super::process::{HolderSpec, Ready, Release};
-use super::protocol::{self, ExitNotice, FromHolder, ToHolder, HOLDER_PROTOCOL};
+use super::protocol::{self, ExitNotice, FromHolder, OpRecord, ToHolder, HOLDER_PROTOCOL};
 use super::record::{
     self, Absence, HolderEntry, HolderRecord, PiEntry, PluginEntry, RECORD_VERSION,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,7 +18,7 @@ use tokio::io::BufReader;
 pub const READY_WITHIN: Duration = Duration::from_secs(10);
 
 /// What to launch under a holder.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct LaunchSpec {
     /// Names the host's files in the holders folder; [`record::valid_host_id`].
     pub host_id: String,
@@ -31,6 +31,12 @@ pub struct LaunchSpec {
     pub launch_digest: String,
     pub plugin: PluginEntry,
     pub pi: Option<PiEntry>,
+    /// Where the host's plugin finds the holder's plugin listener, for a host with a plugin.
+    #[serde(default)]
+    pub plugin_link: Option<super::plugin::PluginLink>,
+    /// How the holder reaches the host's own control listener, for a host with one.
+    #[serde(default)]
+    pub control: Option<super::host_calls::ControlSpec>,
 }
 
 #[derive(Debug)]
@@ -159,6 +165,8 @@ pub fn launch(
             env: spec.env.clone(),
             env_clear: spec.env_clear,
             cwd: spec.cwd.clone(),
+            plugin_link: spec.plugin_link.clone(),
+            control: spec.control.clone(),
         };
         let mut stdin = child
             .stdin
@@ -305,7 +313,9 @@ async fn open(credentials: &Credentials) -> Result<(Reader, Writer, String, Stri
 
 async fn expect(reader: &mut Reader) -> Result<FromHolder, ClientError> {
     match protocol::receive(reader).await? {
-        Some(FromHolder::Refused { code, message }) => Err(ClientError::Refused { code, message }),
+        Some(FromHolder::Refused { code, message, .. }) => {
+            Err(ClientError::Refused { code, message })
+        }
         Some(message) => Ok(message),
         None => Err(ClientError::Unexpected(
             "the holder closed the connection".into(),
@@ -366,6 +376,87 @@ pub async fn stop_once(
     }
 }
 
+/// A mutation for [`Attachment::mutate`] and [`mutate_once`].
+#[derive(Clone, Debug)]
+pub struct Mutation {
+    pub op_id: String,
+    pub fingerprint: String,
+    pub conflict: Option<String>,
+    pub method: String,
+    pub path: String,
+    pub body: Option<serde_json::Value>,
+}
+
+impl Mutation {
+    fn message(self, id: u64, generation: u64, credentials: Option<(String, String)>) -> ToHolder {
+        let (protocol, proof) = credentials.unzip();
+        ToHolder::Mutate {
+            protocol,
+            proof,
+            id,
+            generation,
+            op_id: self.op_id,
+            fingerprint: self.fingerprint,
+            conflict: self.conflict,
+            method: self.method,
+            path: self.path,
+            body: self.body,
+        }
+    }
+}
+
+fn op_record(result: serde_json::Value) -> Result<OpRecord, ClientError> {
+    serde_json::from_value(result).map_err(|error| ClientError::Unexpected(error.to_string()))
+}
+
+/// A fenced mutation on a connection of its own, at `generation`.
+pub async fn mutate_once(
+    credentials: &Credentials,
+    generation: u64,
+    mutation: Mutation,
+) -> Result<OpRecord, ClientError> {
+    let (mut reader, mut writer, protocol, proof) = open(credentials).await?;
+    protocol::send(
+        &mut writer,
+        &mutation.message(0, generation, Some((protocol, proof))),
+    )
+    .await?;
+    match expect(&mut reader).await? {
+        FromHolder::Reply { result, .. } => op_record(result),
+        other => Err(ClientError::Unexpected(format!("{other:?}"))),
+    }
+}
+
+/// An answer to plugin request `id`, fenced at `generation`, on a connection of its own.
+/// Answers whether the holder took it.
+pub async fn plugin_response_once(
+    credentials: &Credentials,
+    generation: u64,
+    id: u64,
+    status: u16,
+    body: &[u8],
+) -> Result<bool, ClientError> {
+    use base64::Engine;
+    let (mut reader, mut writer, protocol, proof) = open(credentials).await?;
+    protocol::send(
+        &mut writer,
+        &ToHolder::PluginResponse {
+            protocol: Some(protocol),
+            proof: Some(proof),
+            id,
+            generation,
+            status,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: base64::engine::general_purpose::STANDARD.encode(body),
+        },
+    )
+    .await?;
+    match expect(&mut reader).await? {
+        FromHolder::Reply { result, .. } => Ok(result["taken"].as_bool().unwrap_or(false)),
+        other => Err(ClientError::Unexpected(format!("{other:?}"))),
+    }
+}
+
 /// An attached module instance's connection to a holder.
 pub struct Attachment {
     reader: Reader,
@@ -375,6 +466,10 @@ pub struct Attachment {
     pub record: HolderRecord,
     /// The exit the holder kept while no instance was attached.
     pub exit: Option<ExitNotice>,
+    /// Op records not yet done, handed over from earlier instances.
+    pub ops: Vec<OpRecord>,
+    /// Messages that arrived while a request waited for its answer, for [`Self::next`].
+    inbox: VecDeque<FromHolder>,
     next_id: u64,
 }
 
@@ -401,6 +496,7 @@ pub async fn hello(
             generation,
             record,
             exit,
+            ops,
         } => Ok(Attachment {
             reader,
             writer,
@@ -408,6 +504,8 @@ pub async fn hello(
             generation,
             record: *record,
             exit,
+            ops,
+            inbox: VecDeque::new(),
             next_id: 1,
         }),
         other => Err(ClientError::Unexpected(format!("{other:?}"))),
@@ -415,39 +513,147 @@ pub async fn hello(
 }
 
 impl Attachment {
-    /// Ask the holder to stop its host, fenced at this attachment's generation. The holder
-    /// answers at once; the host's end follows as an `exit` notice ([`Self::next`]).
-    pub async fn stop(&mut self, reason: &str) -> Result<serde_json::Value, ClientError> {
+    fn take_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        protocol::send(
-            &mut self.writer,
-            &ToHolder::Stop {
-                protocol: None,
-                proof: None,
-                id: Some(id),
-                reason: reason.into(),
-                generation: self.generation,
-            },
-        )
-        .await?;
+        id
+    }
+
+    /// Send `message`, carrying request `id`, and wait for its answer. Whatever else arrives
+    /// meanwhile waits in the inbox for [`Self::next`].
+    async fn request(
+        &mut self,
+        id: u64,
+        message: ToHolder,
+    ) -> Result<serde_json::Value, ClientError> {
+        protocol::send(&mut self.writer, &message).await?;
         loop {
-            match expect(&mut self.reader).await? {
-                FromHolder::Reply {
+            match protocol::receive(&mut self.reader).await? {
+                Some(FromHolder::Reply {
                     id: answered,
                     result,
-                } if answered == id => return Ok(result),
-                FromHolder::Exit(notice) => self.exit = Some(notice),
-                other => return Err(ClientError::Unexpected(format!("{other:?}"))),
+                }) if answered == id => return Ok(result),
+                Some(FromHolder::Refused {
+                    code,
+                    message,
+                    id: refused,
+                }) if refused.is_none_or(|refused| refused == id) => {
+                    return Err(ClientError::Refused { code, message })
+                }
+                Some(FromHolder::Revoked { generation }) => {
+                    self.inbox.push_back(FromHolder::Revoked { generation });
+                    return Err(ClientError::Unexpected(format!(
+                        "revoked by generation {generation}"
+                    )));
+                }
+                Some(other) => self.inbox.push_back(other),
+                None => {
+                    return Err(ClientError::Unexpected(
+                        "the holder closed the connection".into(),
+                    ))
+                }
             }
         }
     }
 
-    /// The holder's next message: an `exit` notice, or `revoked`. `None` once the holder
-    /// closed the connection.
+    /// Ask the holder to stop its host, fenced at this attachment's generation. The holder
+    /// answers at once; the host's end follows as an `exit` notice ([`Self::next`]).
+    pub async fn stop(&mut self, reason: &str) -> Result<serde_json::Value, ClientError> {
+        let id = self.take_id();
+        let message = ToHolder::Stop {
+            protocol: None,
+            proof: None,
+            id: Some(id),
+            reason: reason.into(),
+            generation: self.generation,
+        };
+        self.request(id, message).await
+    }
+
+    /// Take the host's events after position `from` (or from a full catch-up, for none);
+    /// they arrive through [`Self::next`].
+    pub async fn subscribe(&mut self, from: Option<u64>) -> Result<(), ClientError> {
+        Ok(protocol::send(&mut self.writer, &ToHolder::Subscribe { from }).await?)
+    }
+
+    /// A finite read of the host: its status and answer.
+    pub async fn read(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, ClientError> {
+        let id = self.take_id();
+        let message = ToHolder::Read {
+            id,
+            method: method.into(),
+            path: path.into(),
+            body,
+        };
+        self.request(id, message).await
+    }
+
+    /// A mutation, kept as an op record, at this attachment's generation.
+    pub async fn mutate(&mut self, mutation: Mutation) -> Result<OpRecord, ClientError> {
+        let id = self.take_id();
+        let message = mutation.message(id, self.generation, None);
+        op_record(self.request(id, message).await?)
+    }
+
+    /// Op `op_id`'s record once it is no longer pending.
+    pub async fn op(&mut self, op_id: &str) -> Result<OpRecord, ClientError> {
+        let id = self.take_id();
+        let message = ToHolder::Op {
+            id,
+            op_id: op_id.into(),
+        };
+        op_record(self.request(id, message).await?)
+    }
+
+    /// Settle `unknown` op `op_id` with what the host shows it did.
+    pub async fn resolve(
+        &mut self,
+        op_id: &str,
+        outcome: serde_json::Value,
+    ) -> Result<OpRecord, ClientError> {
+        let id = self.take_id();
+        let message = ToHolder::Resolve {
+            id,
+            generation: self.generation,
+            op_id: op_id.into(),
+            outcome,
+        };
+        op_record(self.request(id, message).await?)
+    }
+
+    /// Answer plugin request `id` at this attachment's generation.
+    pub async fn plugin_response(
+        &mut self,
+        id: u64,
+        status: u16,
+        body: &[u8],
+    ) -> Result<(), ClientError> {
+        use base64::Engine;
+        let message = ToHolder::PluginResponse {
+            protocol: None,
+            proof: None,
+            id,
+            generation: self.generation,
+            status,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: base64::engine::general_purpose::STANDARD.encode(body),
+        };
+        Ok(protocol::send(&mut self.writer, &message).await?)
+    }
+
+    /// The holder's next message: an event, a catch-up, a plugin request, an `exit` notice,
+    /// or `revoked`. `None` once the holder closed the connection.
     pub async fn next(&mut self) -> Result<Option<FromHolder>, ClientError> {
         if let Some(notice) = self.exit.take() {
             return Ok(Some(FromHolder::Exit(notice)));
+        }
+        if let Some(message) = self.inbox.pop_front() {
+            return Ok(Some(message));
         }
         Ok(protocol::receive(&mut self.reader).await?)
     }

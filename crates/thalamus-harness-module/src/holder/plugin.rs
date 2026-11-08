@@ -1,0 +1,152 @@
+//! The holder's plugin listener: the loopback HTTP listener the host's plugin calls, with
+//! the bearer token the holder handed the host at launch. Both stay the same for the host's
+//! whole life, so a module restart never has to reach into a running host to re-point its
+//! plugin.
+//!
+//! Each request goes to the attached module instance as `plugin_request`, tagged with that
+//! instance's generation, and its answer comes back as `plugin_response`. With no instance
+//! attached the plugin is answered `503` with `{"error": "recovering"}`, and it tries again
+//! later.
+
+use super::process::Holder;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{body::Incoming, header, Request, Response};
+use std::sync::Arc;
+
+/// The largest request body the plugin may send.
+pub const PLUGIN_BODY_BYTES: usize = 16 << 20;
+
+/// Where the host's plugin finds the holder's plugin listener: the environment variables the
+/// holder sets on the host for its address (`http://127.0.0.1:<port>`) and its token.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct PluginLink {
+    pub url_variable: String,
+    pub token_variable: String,
+}
+
+/// An answer for the plugin.
+#[derive(Debug)]
+pub struct PluginAnswer {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl PluginAnswer {
+    /// No module instance is attached to answer.
+    pub fn recovering() -> Self {
+        Self::json(503, serde_json::json!({"error": "recovering"}))
+    }
+
+    fn json(status: u16, body: serde_json::Value) -> Self {
+        Self {
+            status,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: body.to_string().into_bytes(),
+        }
+    }
+
+    fn into_response(self) -> Response<Full<Bytes>> {
+        let mut response = Response::builder().status(self.status);
+        for (name, value) in &self.headers {
+            // The holder frames the body itself.
+            if matches!(
+                name.to_ascii_lowercase().as_str(),
+                "content-length" | "transfer-encoding" | "connection"
+            ) {
+                continue;
+            }
+            response = response.header(name, value);
+        }
+        response
+            .body(Full::new(Bytes::from(self.body)))
+            .unwrap_or_else(|_| {
+                let mut fallback = Response::new(Full::new(Bytes::new()));
+                *fallback.status_mut() = hyper::StatusCode::BAD_GATEWAY;
+                fallback
+            })
+    }
+}
+
+/// Whether `given` is `token`, compared in constant time.
+fn same_token(given: &str, token: &str) -> bool {
+    given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+async fn handle(
+    request: Request<Incoming>,
+    token: Arc<String>,
+    holder: Arc<Holder>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    let authorized = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|given| same_token(given, &token));
+    if !authorized {
+        return Ok(
+            PluginAnswer::json(401, serde_json::json!({"error": "unauthorized"})).into_response(),
+        );
+    }
+    let method = request.method().to_string();
+    let path = request
+        .uri()
+        .path_and_query()
+        .map_or_else(|| "/".to_owned(), ToString::to_string);
+    let headers: Vec<(String, String)> = request
+        .headers()
+        .iter()
+        .filter(|(name, _)| **name != header::AUTHORIZATION && **name != header::HOST)
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.to_string(), value.to_owned()))
+        })
+        .collect();
+    let body = match Limited::new(request.into_body(), PLUGIN_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            return Ok(
+                PluginAnswer::json(413, serde_json::json!({"error": "too_large"})).into_response(),
+            )
+        }
+    };
+    let Some(answer) = holder.forward_plugin(method, path, headers, &body) else {
+        return Ok(PluginAnswer::recovering().into_response());
+    };
+    Ok(answer
+        .await
+        .unwrap_or_else(|_| PluginAnswer::recovering())
+        .into_response())
+}
+
+/// Serve the plugin on `listener` for as long as the holder runs.
+pub(super) async fn serve(listener: tokio::net::TcpListener, token: String, holder: Arc<Holder>) {
+    let token = Arc::new(token);
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            continue;
+        };
+        let (token, holder) = (token.clone(), holder.clone());
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |request| {
+                handle(request, token.clone(), holder.clone())
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}

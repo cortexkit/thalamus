@@ -17,14 +17,20 @@ use thalamus_harness::process_identity::{
     read_identity, signal_child, signal_process, ProcessIdentity, KILL,
 };
 use thalamus_harness_module::holder::{
-    client::{self, Credentials, LaunchError, LaunchSpec},
-    protocol::FromHolder,
+    client::{self, Attachment, Credentials, LaunchError, LaunchSpec, Mutation},
+    host_calls::ControlSpec,
+    plugin::PluginLink,
+    protocol::{FromHolder, OpState},
     record::{self, Absence, ExitReason, HolderRecord},
 };
 
 const HOST_ID: &str = "test-host";
 const STANDIN: &str = "THALAMUS_TEST_HOLDER_STANDIN";
 const OVERRIDE: &str = "THALAMUS_TEST_HOLDER_OVERRIDE";
+const HTTP_HOST: &str = "THALAMUS_TEST_HOLDER_HTTP_HOST";
+const HOST_PASSWORD: &str = "THALAMUS_TEST_HOST_PASSWORD";
+const PLUGIN_URL: &str = "THALAMUS_TEST_PLUGIN_URL";
+const PLUGIN_TOKEN: &str = "THALAMUS_TEST_PLUGIN_TOKEN";
 
 /// How long a stop may take: the keeper's SIGTERM-then-SIGKILL grace, the margin until the
 /// host is proven gone, and the holder's own exit after its keeper's.
@@ -161,6 +167,11 @@ impl Rig {
         self.standin_with(overrides, &["600"], pause_at)
     }
 
+    /// Run the module's side of launching `spec` in a stand-in process under `overrides`.
+    pub fn standin_spec(&mut self, overrides: Value, spec: &LaunchSpec) {
+        self.standin_inner(Some(overrides), &[], None, Some(spec));
+    }
+
     /// [`Self::standin`] with the holder override `overrides` and the stand-in host's
     /// arguments `args`.
     pub fn standin_with(
@@ -168,6 +179,16 @@ impl Rig {
         overrides: Option<Value>,
         args: &[&str],
         pause_at: Option<&str>,
+    ) -> u32 {
+        self.standin_inner(overrides, args, pause_at, None)
+    }
+
+    fn standin_inner(
+        &mut self,
+        overrides: Option<Value>,
+        args: &[&str],
+        pause_at: Option<&str>,
+        spec: Option<&LaunchSpec>,
     ) -> u32 {
         let result = self.root.join("standin-result");
         let log = std::fs::File::create(self.root.join("standin.log")).unwrap();
@@ -181,6 +202,7 @@ impl Rig {
                     "image": self.image,
                     "host": self.host,
                     "args": args,
+                    "spec": spec,
                     "result": result,
                 })
                 .to_string(),
@@ -227,6 +249,66 @@ impl Rig {
             "go",
         )
         .unwrap();
+    }
+
+    /// A host with a control listener and a plugin: [`standin_http_host`], run from a copy
+    /// of this test binary inside the case's folder.
+    pub fn http_spec(&self) -> LaunchSpec {
+        let host = self.bin.join("host-http");
+        if !host.exists() {
+            copy_executable(&std::env::current_exe().unwrap(), &host);
+        }
+        LaunchSpec {
+            host_id: HOST_ID.into(),
+            kind: "test".into(),
+            program: host,
+            args: ["--exact", "holders::standin_http_host", "--nocapture"]
+                .map(String::from)
+                .to_vec(),
+            env: BTreeMap::from([
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                (HTTP_HOST.to_owned(), self.markers.display().to_string()),
+            ]),
+            env_clear: true,
+            plugin_link: Some(PluginLink {
+                url_variable: PLUGIN_URL.into(),
+                token_variable: PLUGIN_TOKEN.into(),
+            }),
+            control: Some(ControlSpec {
+                username: "opencode".into(),
+                password_variable: HOST_PASSWORD.into(),
+                events_path: Some("/event".into()),
+            }),
+            ..LaunchSpec::default()
+        }
+    }
+
+    /// The plugin listener's address and token, as the stand-in host found them in its
+    /// environment.
+    pub fn plugin_link(&self) -> (String, String) {
+        let path = self.markers.join("plugin-link");
+        wait_until(Duration::from_secs(10), "the host's plugin link", || {
+            path.exists()
+        });
+        let link: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        (
+            link["url"].as_str().unwrap().to_owned(),
+            link["token"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    /// How many times the stand-in host received mutation `name`.
+    pub fn mutations(&self, name: &str) -> usize {
+        std::fs::read_to_string(self.markers.join(format!("mutations-{name}")))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    /// How many event streams the stand-in host has opened.
+    pub fn event_streams(&self) -> usize {
+        std::fs::read_to_string(self.markers.join("event-streams"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
     }
 
     pub fn holder_log(&self) -> String {
@@ -317,19 +399,22 @@ fn standin_module() {
     };
     let params: Value = serde_json::from_str(&params).unwrap();
     let path = |name: &str| PathBuf::from(params[name].as_str().unwrap());
-    let spec = LaunchSpec {
-        host_id: HOST_ID.into(),
-        kind: "test".into(),
-        program: path("host"),
-        args: params["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|arg| arg.as_str().unwrap().to_owned())
-            .collect(),
-        env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
-        env_clear: true,
-        ..LaunchSpec::default()
+    let spec = match serde_json::from_value::<Option<LaunchSpec>>(params["spec"].clone()) {
+        Ok(Some(spec)) => spec,
+        _ => LaunchSpec {
+            host_id: HOST_ID.into(),
+            kind: "test".into(),
+            program: path("host"),
+            args: params["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap().to_owned())
+                .collect(),
+            env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+            env_clear: true,
+            ..LaunchSpec::default()
+        },
     };
     let launched = client::launch(&path("data"), &path("image"), &spec);
     std::fs::write(path("result"), format!("{:?}", launched.map(|l| l.record))).unwrap();
@@ -1024,5 +1109,534 @@ fn an_orphaned_holder_stops_its_host_and_records_orphan_stop() {
     assert_eq!(
         exited.record().unwrap().exit_reason,
         Some(ExitReason::HostExited)
+    );
+}
+
+/// A host with a control listener, run by [`Rig::http_spec`]. It announces its listener on
+/// its stdout, takes only the password the holder gave it, and records what it was asked in
+/// the case's markers folder:
+/// - `GET /event`: server-sent events, one per `POST /emit` (`{"count": n}`); `"close":
+///   true` ends every open stream, a break the holder must report.
+/// - `GET /read?delay_ms=&tag=`: answered after the delay; `read-<tag>` says whether the
+///   caller was still there (`answered`) or had gone (`cancelled`).
+/// - `POST /mutate?name=&mode=`: appends a line to `mutations-<name>`; with `mode=lost` it
+///   closes the connection without an answer, after taking effect.
+///
+/// It also writes the plugin listener's address and token from its environment to
+/// `plugin-link`. Run in the test runner itself it does nothing.
+#[test]
+fn standin_http_host() {
+    use base64::Engine;
+    let Ok(markers) = std::env::var(HTTP_HOST) else {
+        return;
+    };
+    let markers = PathBuf::from(markers);
+    let password = std::env::var(HOST_PASSWORD).unwrap();
+    let expected = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"))
+    );
+    if let (Ok(url), Ok(token)) = (std::env::var(PLUGIN_URL), std::env::var(PLUGIN_TOKEN)) {
+        std::fs::write(
+            markers.join("plugin-link"),
+            json!({"url": url, "token": token}).to_string(),
+        )
+        .unwrap();
+    }
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        writeln!(
+            out,
+            "stand-in host listening on http://{}",
+            listener.local_addr().unwrap()
+        )
+        .unwrap();
+        out.flush().unwrap();
+    }
+    let streams = std::sync::Arc::new(std::sync::Mutex::new((0u64, Vec::new())));
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let (markers, expected, streams) = (markers.clone(), expected.clone(), streams.clone());
+        std::thread::spawn(move || serve_http(stream, &markers, &expected, &streams));
+    }
+}
+
+type Streams = std::sync::Mutex<(u64, Vec<std::net::TcpStream>)>;
+
+fn append_line(path: &std::path::Path, line: &str) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+fn serve_http(
+    mut stream: std::net::TcpStream,
+    markers: &std::path::Path,
+    expected: &str,
+    streams: &Streams,
+) {
+    use std::io::{BufRead, Read, Write};
+    let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_owned();
+    let target = parts.next().unwrap_or_default().to_owned();
+    let (mut length, mut authorization) = (0usize, String::new());
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header).unwrap_or(0) == 0 {
+            return;
+        }
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-length" => length = value.trim().parse().unwrap_or(0),
+                "authorization" => authorization = value.trim().to_owned(),
+                _ => {}
+            }
+        }
+    }
+    let mut body = vec![0u8; length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let respond = |stream: &mut std::net::TcpStream, status: u16, body: Value| {
+        let body = body.to_string();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    };
+    if authorization != expected {
+        respond(&mut stream, 401, json!({"error": "unauthorized"}));
+        return;
+    }
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let param = |name: &str| {
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(&format!("{name}=")))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    match (method.as_str(), path) {
+        ("GET", "/event") => {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+            );
+            let _ = stream.flush();
+            streams.lock().unwrap().1.push(stream);
+            append_line(&markers.join("event-streams"), "open");
+        }
+        ("POST", "/emit") => {
+            let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let mut guard = streams.lock().unwrap();
+            let (next, open) = &mut *guard;
+            for _ in 0..request["count"].as_u64().unwrap_or(0) {
+                *next += 1;
+                let event = format!("data: {}\n\n", json!({"n": *next}));
+                open.retain_mut(|open| open.write_all(event.as_bytes()).is_ok());
+            }
+            if request["close"].as_bool() == Some(true) {
+                for open in open.drain(..) {
+                    let _ = open.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            let last = *next;
+            drop(guard);
+            respond(&mut stream, 200, json!({"last": last}));
+        }
+        ("GET", "/read") => {
+            std::thread::sleep(Duration::from_millis(
+                param("delay_ms").parse().unwrap_or(0),
+            ));
+            stream.set_nonblocking(true).unwrap();
+            let gone = matches!(stream.peek(&mut [0u8; 1]), Ok(0));
+            stream.set_nonblocking(false).unwrap();
+            std::fs::write(
+                markers.join(format!("read-{}", param("tag"))),
+                if gone { "cancelled" } else { "answered" },
+            )
+            .unwrap();
+            respond(&mut stream, 200, json!({"read": param("tag")}));
+        }
+        ("POST", "/mutate") => {
+            append_line(
+                &markers.join(format!("mutations-{}", param("name"))),
+                "taken",
+            );
+            if param("mode") == "lost" {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+            respond(&mut stream, 200, json!({"done": param("name")}));
+        }
+        _ => respond(&mut stream, 404, json!({"error": "no route"})),
+    }
+}
+
+/// One plugin call to the holder's plugin listener at `url`, as the host's plugin makes it:
+/// its status and body.
+fn plugin_call(url: &str, token: Option<&str>, body: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    let address = url.strip_prefix("http://").unwrap();
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    let authorization = token
+        .map(|token| format!("authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    write!(
+        stream,
+        "POST /plugin/ask HTTP/1.1\r\nhost: {address}\r\n{authorization}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let status = answer
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or(0);
+    let body = answer
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_owned())
+        .unwrap_or_default();
+    (status, body)
+}
+
+/// The holder's next message to `attachment`.
+async fn next_message(attachment: &mut Attachment) -> FromHolder {
+    tokio::time::timeout(Duration::from_secs(10), attachment.next())
+        .await
+        .expect("no message from the holder")
+        .unwrap()
+        .expect("the holder closed the connection")
+}
+
+/// The next `count` events and catch-ups, as `<position>:<n>` for an event carrying the
+/// host's `n`, and `catch_up <reason> <next>`.
+async fn stream_of(attachment: &mut Attachment, count: usize) -> Vec<String> {
+    let mut seen = Vec::new();
+    while seen.len() < count {
+        match next_message(attachment).await {
+            FromHolder::Event { position, data } => {
+                let data: Value = serde_json::from_str(&data).unwrap();
+                seen.push(format!("{position}:{}", data["n"]));
+            }
+            FromHolder::CatchUp { next, reason } => seen.push(format!("catch_up {reason} {next}")),
+            other => panic!("not an event: {other:?} after {seen:?}"),
+        }
+    }
+    seen
+}
+
+fn emit(count: u64, op_id: &str) -> Mutation {
+    Mutation {
+        op_id: op_id.into(),
+        fingerprint: format!("emit:{count}"),
+        conflict: None,
+        method: "POST".into(),
+        path: "/emit".into(),
+        body: Some(json!({"count": count})),
+    }
+}
+
+/// The plugin reaches the module only through the holder's plugin listener and token: a
+/// call without the token is refused, and with no instance attached it is answered `503`
+/// `recovering`. A request goes to the attached instance tagged with its generation; when a
+/// newer instance attaches the request passes to it at its generation, the displaced
+/// instance's late answer is refused, and the plugin gets the newer instance's answer. An
+/// instance that leaves with a request in flight leaves the plugin `503` `recovering`.
+#[test]
+fn plugin_requests_follow_the_attached_generation() {
+    use base64::Engine;
+    let rig = Rig::new("holder-plugin");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let (url, token) = rig.plugin_link();
+    assert_eq!(plugin_call(&url, None, "{}").0, 401);
+    assert_eq!(plugin_call(&url, Some("wrong"), "{}").0, 401);
+    let (status, body) = plugin_call(&url, Some(&token), "{}");
+    assert_eq!(status, 503);
+    assert!(body.contains("recovering"), "{body}");
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        let call = {
+            let (url, token) = (url.clone(), token.clone());
+            std::thread::spawn(move || plugin_call(&url, Some(&token), r#"{"ask":1}"#))
+        };
+        let FromHolder::PluginRequest {
+            id,
+            generation,
+            method,
+            path,
+            body,
+            ..
+        } = next_message(&mut a).await
+        else {
+            panic!("not a plugin request");
+        };
+        assert_eq!(
+            (generation, method.as_str(), path.as_str()),
+            (1, "POST", "/plugin/ask")
+        );
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .unwrap(),
+            br#"{"ask":1}"#
+        );
+        let mut b = client::hello(&credentials, "instance-b", 2).await.unwrap();
+        match next_message(&mut b).await {
+            FromHolder::PluginRequest {
+                id: moved,
+                generation,
+                ..
+            } => assert_eq!((moved, generation), (id, 2)),
+            other => panic!("the request didn't pass to the newer instance: {other:?}"),
+        }
+        match client::plugin_response_once(&credentials, 1, id, 200, br#"{"from":"a"}"#).await {
+            Err(client::ClientError::Refused { code, .. }) => assert_eq!(code, "stale_generation"),
+            other => panic!("the displaced instance's answer was taken: {other:?}"),
+        }
+        b.plugin_response(id, 200, br#"{"from":"b"}"#)
+            .await
+            .unwrap();
+        let (status, body) = call.join().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"from":"b"}"#);
+        assert!(
+            !client::plugin_response_once(&credentials, 2, id, 200, b"{}")
+                .await
+                .unwrap(),
+            "an answered request took a second answer"
+        );
+        let call = {
+            let (url, token) = (url.clone(), token.clone());
+            std::thread::spawn(move || plugin_call(&url, Some(&token), "{}"))
+        };
+        assert!(matches!(
+            next_message(&mut b).await,
+            FromHolder::PluginRequest { .. }
+        ));
+        drop(b);
+        let (status, body) = call.join().unwrap();
+        assert_eq!(status, 503);
+        assert!(body.contains("recovering"), "{body}");
+    });
+}
+
+/// Events carry positions. A newer instance resumes from the position it took last and
+/// gets exactly the events after it, from the holder's buffer then live, with no gap and no
+/// repeat. A position the bounded buffer no longer holds is answered with a full catch-up
+/// first, and so is a break in the holder's own stream of the host's events.
+#[test]
+fn a_subscription_resumes_by_position_and_catches_up_when_it_must() {
+    let mut rig = Rig::new("holder-events");
+    let spec = rig.http_spec();
+    rig.standin_spec(json!({"event_buffer": 4}), &spec);
+    wait_for_host(&rig);
+    wait_until(Duration::from_secs(10), "the holder's event stream", || {
+        rig.event_streams() == 1
+    });
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        a.subscribe(None).await.unwrap();
+        assert_eq!(stream_of(&mut a, 1).await, ["catch_up fresh 1"]);
+        a.mutate(emit(3, "emit-a")).await.unwrap();
+        assert_eq!(stream_of(&mut a, 3).await, ["1:1", "2:2", "3:3"]);
+
+        let mut b = client::hello(&credentials, "instance-b", 2).await.unwrap();
+        b.mutate(emit(2, "emit-b1")).await.unwrap();
+        // Let both events reach the holder before b resumes, so they come from its buffer.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        b.subscribe(Some(3)).await.unwrap();
+        b.mutate(emit(1, "emit-b2")).await.unwrap();
+        assert_eq!(stream_of(&mut b, 3).await, ["4:4", "5:5", "6:6"]);
+        b.mutate(emit(6, "emit-b3")).await.unwrap();
+        assert_eq!(stream_of(&mut b, 6).await.len(), 6);
+
+        let mut c = client::hello(&credentials, "instance-c", 3).await.unwrap();
+        c.subscribe(Some(6)).await.unwrap();
+        assert_eq!(
+            stream_of(&mut c, 5).await,
+            ["catch_up evicted 9", "9:9", "10:10", "11:11", "12:12"]
+        );
+        c.mutate(Mutation {
+            body: Some(json!({"count": 0, "close": true})),
+            ..emit(0, "close")
+        })
+        .await
+        .unwrap();
+        assert_eq!(stream_of(&mut c, 1).await, ["catch_up gap 14"]);
+        wait_until(
+            Duration::from_secs(10),
+            "the holder's new event stream",
+            || rig.event_streams() == 2,
+        );
+        c.mutate(emit(1, "emit-c")).await.unwrap();
+        assert_eq!(stream_of(&mut c, 1).await, ["14:13"]);
+    });
+}
+
+/// A mutation whose answer is lost after it took effect is `unknown`: asked for again, in
+/// this instance or a newer one, it is answered from its record and never sent again, and
+/// work naming the same conflict key is refused until an instance resolves it. Other work
+/// runs. A mutation at a displaced instance's generation is refused and never reaches the
+/// host.
+#[test]
+fn an_unknown_op_blocks_conflicting_work_and_is_never_resent() {
+    let rig = Rig::new("holder-ops");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let credentials = rig.credentials();
+    let mutation = |op: &str, conflict: &str, name: &str, mode: &str| Mutation {
+        op_id: op.into(),
+        fingerprint: format!("{name}:{mode}"),
+        conflict: Some(conflict.into()),
+        method: "POST".into(),
+        path: format!("/mutate?name={name}&mode={mode}"),
+        body: None,
+    };
+    let refusal = |answer: Result<
+        thalamus_harness_module::holder::protocol::OpRecord,
+        client::ClientError,
+    >| match answer {
+        Err(client::ClientError::Refused { code, .. }) => code,
+        other => panic!("not refused: {other:?}"),
+    };
+    runtime().block_on(async {
+        let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        let lost = a
+            .mutate(mutation("prompt-1", "session-1", "p1", "lost"))
+            .await
+            .unwrap();
+        assert_eq!(lost.state, OpState::Unknown);
+        assert_eq!(rig.mutations("p1"), 1);
+        let again = a
+            .mutate(mutation("prompt-1", "session-1", "p1", "lost"))
+            .await
+            .unwrap();
+        assert_eq!(again.state, OpState::Unknown);
+        assert_eq!(
+            refusal(
+                a.mutate(mutation("prompt-1", "session-1", "p9", "ok"))
+                    .await
+            ),
+            "op_conflict"
+        );
+        assert_eq!(
+            refusal(
+                a.mutate(mutation("prompt-2", "session-1", "p2", "ok"))
+                    .await
+            ),
+            "blocked_by_unknown_op"
+        );
+        let other = a
+            .mutate(mutation("other-1", "session-2", "o1", "ok"))
+            .await
+            .unwrap();
+        assert_eq!(other.state, OpState::Done);
+        assert_eq!(other.result.as_ref().unwrap()["status"], 200);
+
+        let mut b = client::hello(&credentials, "instance-b", 2).await.unwrap();
+        assert_eq!(
+            b.ops
+                .iter()
+                .map(|op| (op.op_id.as_str(), op.state))
+                .collect::<Vec<_>>(),
+            [("prompt-1", OpState::Unknown)]
+        );
+        assert_eq!(
+            refusal(
+                client::mutate_once(
+                    &credentials,
+                    1,
+                    mutation("stale-1", "session-3", "s1", "ok")
+                )
+                .await
+            ),
+            "stale_generation"
+        );
+        let again = b
+            .mutate(mutation("prompt-1", "session-1", "p1", "lost"))
+            .await
+            .unwrap();
+        assert_eq!(again.state, OpState::Unknown);
+        assert_eq!(b.op("prompt-1").await.unwrap().state, OpState::Unknown);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(rig.mutations("p1"), 1, "the unknown op was sent again");
+        assert_eq!(
+            rig.mutations("p2"),
+            0,
+            "conflicting work ran behind an unknown op"
+        );
+        assert_eq!(
+            rig.mutations("s1"),
+            0,
+            "a displaced instance's mutation ran"
+        );
+
+        let resolved = b.resolve("prompt-1", json!({"seen": true})).await.unwrap();
+        assert_eq!(resolved.state, OpState::Done);
+        let next = b
+            .mutate(mutation("prompt-2", "session-1", "p2", "ok"))
+            .await
+            .unwrap();
+        assert_eq!(next.state, OpState::Done);
+        assert_eq!(rig.mutations("p2"), 1);
+        assert_eq!(rig.mutations("p1"), 1);
+    });
+}
+
+/// A finite read is answered to the instance that asked. When a newer instance attaches,
+/// the displaced instance's read in flight is cancelled: the host sees its caller gone.
+#[test]
+fn a_displaced_instance_s_reads_are_cancelled() {
+    let rig = Rig::new("holder-reads");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        let quick = a
+            .read("GET", "/read?delay_ms=0&tag=quick", None)
+            .await
+            .unwrap();
+        assert_eq!(quick["status"], 200);
+        assert_eq!(quick["body"]["read"], "quick");
+        let slow =
+            tokio::spawn(async move { a.read("GET", "/read?delay_ms=1500&tag=slow", None).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _b = client::hello(&credentials, "instance-b", 2).await.unwrap();
+        assert!(
+            slow.await.unwrap().is_err(),
+            "the displaced instance got its answer"
+        );
+        let marker = rig.markers.join("read-slow");
+        wait_until(Duration::from_secs(5), "the slow read's end", || {
+            marker.exists()
+        });
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "cancelled");
+    });
+    assert_eq!(
+        std::fs::read_to_string(rig.markers.join("read-quick")).unwrap(),
+        "answered"
     );
 }

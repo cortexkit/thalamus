@@ -4,13 +4,15 @@
 //! Its main thread waits for the release, launches the keeper (from the main thread: on
 //! Linux the keeper's parent-death signal follows the thread that launched it, and the main
 //! thread lives as long as the holder), and only then starts the async runtime that serves
-//! the control listener.
+//! the control listener, the plugin listener and the host's event stream.
 
+use super::host_calls::{CallError, ControlSpec, HostControl};
 use super::overrides;
-use super::protocol::{self, code, ExitNotice, FromHolder, ToHolder};
+use super::plugin::{PluginAnswer, PluginLink};
+use super::protocol::{self, code, ExitNotice, FromHolder, OpRecord, OpState, ToHolder};
 use super::record::{self, ExitReason, HostEntry, KeeperEntry, RecordWriter};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -39,6 +41,14 @@ fn orphan_bound() -> Duration {
         .map_or(ORPHAN_BOUND, Duration::from_millis)
 }
 
+/// How many of the host's events the holder keeps for an instance to resume from.
+pub const EVENT_BUFFER: usize = 4096;
+
+/// [`EVENT_BUFFER`], or the test override's.
+fn event_buffer() -> usize {
+    overrides::get().event_buffer.unwrap_or(EVENT_BUFFER)
+}
+
 /// The launch spec the module hands its holder: one JSON line on the holder's stdin.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HolderSpec {
@@ -56,6 +66,12 @@ pub struct HolderSpec {
     pub env_clear: bool,
     #[serde(default)]
     pub cwd: Option<PathBuf>,
+    /// Where the host's plugin finds the holder's plugin listener and its token.
+    #[serde(default)]
+    pub plugin_link: Option<PluginLink>,
+    /// How the holder reaches the host's own control listener.
+    #[serde(default)]
+    pub control: Option<ControlSpec>,
 }
 
 /// The holder's announcement on its stdout once it listens.
@@ -121,12 +137,30 @@ fn run_inner() -> io::Result<i32> {
         return Err(io::Error::other("the record names another holder"));
     }
     let writer = RecordWriter::new(path, first);
-    let watch = launch_host(&spec, &writer)?;
+    // The plugin's listener and token, stable for the host's life: the host's plugin reads
+    // them from its environment once, and every later module instance is reached through
+    // them.
+    let plugin = match &spec.plugin_link {
+        Some(_) => Some((
+            std::net::TcpListener::bind(("127.0.0.1", 0))?,
+            super::secret::random_hex(32),
+        )),
+        None => None,
+    };
+    let plugin_env = match &plugin {
+        Some((listener, token)) => {
+            Some((format!("http://{}", listener.local_addr()?), token.clone()))
+        }
+        None => None,
+    };
+    let (watch, control) = launch_host(&spec, &writer, plugin_env)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    runtime.block_on(serve(spec, writer, secret, listener, watch))
+    runtime.block_on(serve(
+        spec, writer, secret, listener, watch, control, plugin,
+    ))
 }
 
 /// A child's identity, read while it can't be reaped by anyone but its parent, so its pid
@@ -145,13 +179,29 @@ fn capture(pid: u32) -> io::Result<ProcessIdentity> {
 
 /// Launch the keeper, then the host under it, recording each before the next step: the
 /// keeper before it forks the host, the host before it runs. Runs on the main thread.
-fn launch_host(spec: &HolderSpec, writer: &RecordWriter) -> io::Result<OwnerWatch> {
+/// `plugin` is the plugin listener's address and token for the host's environment.
+fn launch_host(
+    spec: &HolderSpec,
+    writer: &RecordWriter,
+    plugin: Option<(String, String)>,
+) -> io::Result<(OwnerWatch, Option<HostControl>)> {
     let mut command = std::process::Command::new(&spec.program);
     command.args(&spec.args);
     if spec.env_clear {
         command.env_clear();
     }
     command.envs(&spec.env);
+    if let (Some(link), Some((url, token))) = (&spec.plugin_link, &plugin) {
+        command
+            .env(&link.url_variable, url)
+            .env(&link.token_variable, token);
+    }
+    // The host's password is made here and never leaves the holder and the host.
+    let password = spec.control.as_ref().map(|control| {
+        let password = super::secret::random_hex(32);
+        command.env(&control.password_variable, &password);
+        password
+    });
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
     }
@@ -166,11 +216,17 @@ fn launch_host(spec: &HolderSpec, writer: &RecordWriter) -> io::Result<OwnerWatc
         options.open(record::host_log_path(&spec.dir, &spec.host_id))?
     };
     // The host's own stdio: the holder's stdout and stderr are the module's pipe and log,
-    // which the host must never hold.
+    // which the host must never hold. A host with a control listener announces it on its
+    // stdout, a pipe the holder reads and copies to the log.
+    let announced = spec.control.is_some();
     command
         .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
+        .stdout(if announced {
+            std::process::Stdio::piped()
+        } else {
+            log.try_clone()?.into()
+        })
+        .stderr(log.try_clone()?);
     let executable = thalamus_host_supervisor::self_executable()?;
     let identity = thalamus_host_supervisor::module_build_identity()?;
     let options = WatchOptions {
@@ -190,7 +246,8 @@ fn launch_host(spec: &HolderSpec, writer: &RecordWriter) -> io::Result<OwnerWatc
         environment,
         &options,
     )?;
-    let keeper = command.spawn()?;
+    let mut keeper = command.spawn()?;
+    let output = keeper.stdout.take();
     let mut watch = prepared.finish_keeper(keeper)?;
     let keeper = capture(
         watch
@@ -215,13 +272,33 @@ fn launch_host(spec: &HolderSpec, writer: &RecordWriter) -> io::Result<OwnerWatc
     })?;
     overrides::pause("holder:after_host_record");
     watch.start()?;
-    Ok(watch)
+    let control = match (&spec.control, output, password) {
+        (Some(control), Some(output), Some(password)) => Some(HostControl::follow(
+            output,
+            log,
+            &control.username,
+            &password,
+        )),
+        _ => None,
+    };
+    Ok((watch, control))
 }
 
 /// The instance attached now.
 struct Attached {
     connection: u64,
+    generation: u64,
     sender: mpsc::UnboundedSender<FromHolder>,
+    /// It asked for the host's events; each new one goes to it.
+    subscribed: bool,
+}
+
+/// A plugin request waiting for the attached instance's answer.
+struct PendingPlugin {
+    /// The generation it was last sent to; only that generation's answer is taken.
+    generation: u64,
+    request: FromHolder,
+    reply: tokio::sync::oneshot::Sender<PluginAnswer>,
 }
 
 #[derive(Default)]
@@ -236,9 +313,15 @@ struct State {
     /// Since when no instance is attached; `None` while one is.
     detached_since: Option<Instant>,
     next_connection: u64,
+    /// The host's latest events, by position; `None` marks a break in the holder's stream.
+    events: VecDeque<(u64, Option<String>)>,
+    /// The position the next event takes; positions start at 1.
+    next_position: u64,
+    plugin_pending: BTreeMap<u64, PendingPlugin>,
+    next_plugin: u64,
 }
 
-struct Holder {
+pub(super) struct Holder {
     host_id: String,
     secret: String,
     writer: RecordWriter,
@@ -246,6 +329,10 @@ struct Holder {
     state: Mutex<State>,
     /// Signalled once the holder may exit.
     done: tokio::sync::Notify,
+    control: Option<HostControl>,
+    ops: Mutex<BTreeMap<String, OpRecord>>,
+    /// Signalled whenever an op record changes.
+    ops_changed: tokio::sync::Notify,
 }
 
 impl Holder {
@@ -293,6 +380,295 @@ impl Holder {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .close_owner();
+    }
+
+    /// A host event, or a break in the stream (`None`): keep it under the next position,
+    /// dropping the oldest beyond the buffer's size, and send it to a subscribed instance.
+    fn push_event(&self, data: Option<String>) {
+        let mut state = self.state();
+        let position = state.next_position;
+        state.next_position += 1;
+        state.events.push_back((position, data.clone()));
+        while state.events.len() > event_buffer() {
+            state.events.pop_front();
+        }
+        if let Some(attached) = state.attached.as_ref().filter(|a| a.subscribed) {
+            let _ = attached.sender.send(event_message(position, data));
+        }
+    }
+
+    /// Start sending the attached instance on `connection` the host's events after `from`:
+    /// first the buffered ones, then each new one. A position the buffer no longer holds,
+    /// or none at all, starts with `catch_up`: the instance reads the host's state in full.
+    fn subscribe(&self, connection: u64, from: Option<u64>) {
+        let mut state = self.state();
+        let oldest = state
+            .events
+            .front()
+            .map_or(state.next_position, |(position, _)| *position);
+        let mut messages = Vec::new();
+        let after = match from {
+            None => {
+                messages.push(FromHolder::CatchUp {
+                    next: oldest,
+                    reason: "fresh".into(),
+                });
+                0
+            }
+            Some(from) if from + 1 < oldest => {
+                messages.push(FromHolder::CatchUp {
+                    next: oldest,
+                    reason: "evicted".into(),
+                });
+                0
+            }
+            Some(from) => from,
+        };
+        messages.extend(
+            state
+                .events
+                .iter()
+                .filter(|(position, _)| *position > after)
+                .map(|(position, data)| event_message(*position, data.clone())),
+        );
+        let Some(attached) = state
+            .attached
+            .as_mut()
+            .filter(|attached| attached.connection == connection)
+        else {
+            return;
+        };
+        for message in messages {
+            let _ = attached.sender.send(message);
+        }
+        attached.subscribed = true;
+    }
+
+    /// Hand a plugin request to the attached instance, tagged with its generation; `None`
+    /// when no instance is attached, which the plugin is answered `503 recovering`.
+    pub(super) fn forward_plugin(
+        &self,
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: &[u8],
+    ) -> Option<tokio::sync::oneshot::Receiver<PluginAnswer>> {
+        use base64::Engine;
+        let mut state = self.state();
+        let attached = state.attached.as_ref()?;
+        let generation = attached.generation;
+        let sender = attached.sender.clone();
+        state.next_plugin += 1;
+        let id = state.next_plugin;
+        let request = FromHolder::PluginRequest {
+            id,
+            generation,
+            method,
+            path,
+            headers,
+            body: base64::engine::general_purpose::STANDARD.encode(body),
+        };
+        sender.send(request.clone()).ok()?;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        state.plugin_pending.insert(
+            id,
+            PendingPlugin {
+                generation,
+                request,
+                reply,
+            },
+        );
+        Some(answer)
+    }
+
+    /// The answer to plugin request `id` from `generation`: taken only when it is the
+    /// generation the request was sent to and the one attached now. Any other answer comes
+    /// from an instance a newer one displaced, and is dropped.
+    fn plugin_response(
+        &self,
+        id: u64,
+        generation: u64,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: &str,
+    ) -> bool {
+        use base64::Engine;
+        let current = self.writer.snapshot().highest_generation;
+        let mut state = self.state();
+        let current_request = state
+            .plugin_pending
+            .get(&id)
+            .is_some_and(|pending| pending.generation == generation && generation == current);
+        if !current_request {
+            eprintln!("holder_plugin_response_dropped: id={id} generation={generation}");
+            return false;
+        }
+        let Some(pending) = state.plugin_pending.remove(&id) else {
+            return false;
+        };
+        let body = base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .unwrap_or_default();
+        let _ = pending.reply.send(PluginAnswer {
+            status,
+            headers,
+            body,
+        });
+        true
+    }
+
+    /// A mutation as op `op_id`: a new one is sent to the host once, unless an earlier op
+    /// with the same conflict key is `unknown`; a known one is answered from its record,
+    /// never sent again. Answers once the op is `done` or `unknown`.
+    async fn mutate(
+        self: &Arc<Self>,
+        op_id: String,
+        fingerprint: String,
+        conflict: Option<String>,
+        method: String,
+        path: String,
+        body: Option<serde_json::Value>,
+    ) -> Result<OpRecord, (&'static str, String)> {
+        let Some(_) = &self.control else {
+            return Err((code::HOST_UNREACHABLE, "this host takes no calls".into()));
+        };
+        {
+            let mut ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(known) = ops.get(&op_id) {
+                if known.fingerprint != fingerprint {
+                    return Err((
+                        code::OP_CONFLICT,
+                        format!("op {op_id} was taken for something else"),
+                    ));
+                }
+            } else {
+                if let Some(blocking) = conflict.as_ref().and_then(|key| {
+                    ops.values().find(|op| {
+                        op.state == OpState::Unknown && op.conflict.as_ref() == Some(key)
+                    })
+                }) {
+                    return Err((
+                        code::BLOCKED_BY_UNKNOWN,
+                        format!(
+                            "op {} on the same work is unknown; resolve it first",
+                            blocking.op_id
+                        ),
+                    ));
+                }
+                ops.insert(
+                    op_id.clone(),
+                    OpRecord {
+                        op_id: op_id.clone(),
+                        fingerprint,
+                        conflict,
+                        state: OpState::Accepted,
+                        result: None,
+                    },
+                );
+                // Its own task: a handover never cancels a mutation in flight.
+                let holder = self.clone();
+                let op = op_id.clone();
+                tokio::spawn(async move { holder.send_op(op, method, path, body).await });
+            }
+        }
+        Ok(self.settled(&op_id).await)
+    }
+
+    async fn send_op(
+        &self,
+        op_id: String,
+        method: String,
+        path: String,
+        body: Option<serde_json::Value>,
+    ) {
+        self.set_op(&op_id, OpState::Pending, None);
+        let Some(control) = &self.control else {
+            return;
+        };
+        match control.call(&method, &path, body.as_ref()).await {
+            Ok((status, answer)) => self.set_op(
+                &op_id,
+                OpState::Done,
+                Some(serde_json::json!({"status": status, "body": answer})),
+            ),
+            // It never reached the host, so it did nothing: a definite failure.
+            Err(CallError::NotSent(why)) => self.set_op(
+                &op_id,
+                OpState::Done,
+                Some(serde_json::json!({"error": "not_sent", "message": why})),
+            ),
+            Err(CallError::Lost(why)) => self.set_op(
+                &op_id,
+                OpState::Unknown,
+                Some(serde_json::json!({"error": "lost", "message": why})),
+            ),
+        }
+    }
+
+    fn set_op(&self, op_id: &str, state: OpState, result: Option<serde_json::Value>) {
+        if let Some(op) = self
+            .ops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(op_id)
+        {
+            op.state = state;
+            if result.is_some() {
+                op.result = result;
+            }
+        }
+        self.ops_changed.notify_waiters();
+    }
+
+    /// Op `op_id` once it is `done` or `unknown`.
+    async fn settled(&self, op_id: &str) -> OpRecord {
+        loop {
+            let changed = self.ops_changed.notified();
+            let found = self
+                .ops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(op_id)
+                .cloned();
+            if let Some(op) =
+                found.filter(|op| matches!(op.state, OpState::Done | OpState::Unknown))
+            {
+                return op;
+            }
+            changed.await;
+        }
+    }
+
+    /// The ops not yet done, which pass to a newly attached instance.
+    fn open_ops(&self) -> Vec<OpRecord> {
+        self.ops
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter(|op| op.state != OpState::Done)
+            .cloned()
+            .collect()
+    }
+
+    /// The instance confirmed what `unknown` op `op_id` did, from the host's own record:
+    /// it is done with `outcome`, and work behind it may run.
+    fn resolve(
+        &self,
+        op_id: &str,
+        outcome: serde_json::Value,
+    ) -> Result<OpRecord, (&'static str, String)> {
+        let mut ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
+        let op = ops
+            .get_mut(op_id)
+            .ok_or_else(|| (code::NO_SUCH_OP, format!("no op {op_id}")))?;
+        if op.state == OpState::Unknown {
+            op.state = OpState::Done;
+            op.result = Some(outcome);
+        }
+        let answer = op.clone();
+        drop(ops);
+        self.ops_changed.notify_waiters();
+        Ok(answer)
     }
 
     /// The keeper died on its own, so nothing parents the host any more and nothing would
@@ -350,6 +726,8 @@ async fn serve(
     secret: String,
     listener: std::net::TcpListener,
     watch: OwnerWatch,
+    control: Option<HostControl>,
+    plugin: Option<(std::net::TcpListener, String)>,
 ) -> io::Result<i32> {
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -360,10 +738,29 @@ async fn serve(
         watch: Mutex::new(watch),
         state: Mutex::new(State {
             detached_since: Some(Instant::now()),
+            next_position: 1,
             ..State::default()
         }),
         done: tokio::sync::Notify::new(),
+        control,
+        ops: Mutex::new(BTreeMap::new()),
+        ops_changed: tokio::sync::Notify::new(),
     });
+    if let Some((listener, token)) = plugin {
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        tokio::spawn(super::plugin::serve(listener, token, holder.clone()));
+    }
+    if let Some(path) = spec.control.as_ref().and_then(|c| c.events_path.clone()) {
+        let holder = holder.clone();
+        tokio::spawn(async move {
+            if let Some(control) = &holder.control {
+                control
+                    .follow_events(&path, |event| holder.push_event(event))
+                    .await;
+            }
+        });
+    }
     let watcher = tokio::spawn(watch_host(holder.clone()));
     let accepter = {
         let holder = holder.clone();
@@ -459,6 +856,37 @@ fn refused(code: &str, message: impl Into<String>) -> FromHolder {
     FromHolder::Refused {
         code: code.into(),
         message: message.into(),
+        id: None,
+    }
+}
+
+/// A refusal of the request `id`.
+fn refused_id(code: &str, message: impl Into<String>, id: u64) -> FromHolder {
+    FromHolder::Refused {
+        code: code.into(),
+        message: message.into(),
+        id: Some(id),
+    }
+}
+
+/// An event, or a break in the stream, as the instance receives it.
+fn event_message(position: u64, data: Option<String>) -> FromHolder {
+    match data {
+        Some(data) => FromHolder::Event { position, data },
+        None => FromHolder::CatchUp {
+            next: position + 1,
+            reason: "gap".into(),
+        },
+    }
+}
+
+fn op_reply(id: u64, answer: Result<OpRecord, (&'static str, String)>) -> FromHolder {
+    match answer {
+        Ok(op) => FromHolder::Reply {
+            id,
+            result: serde_json::to_value(op).unwrap_or_default(),
+        },
+        Err((code, message)) => refused_id(code, message, id),
     }
 }
 
@@ -537,6 +965,170 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
             generation,
             ..
         } => attach(holder, chosen, instance, generation, reader, write).await,
+        ToHolder::Mutate {
+            id,
+            generation,
+            op_id,
+            fingerprint,
+            conflict,
+            method,
+            path,
+            body,
+            ..
+        } => {
+            let answer = match holder.fence(generation) {
+                Err((code, message)) => refused_id(code, message, id),
+                Ok(()) => op_reply(
+                    id,
+                    holder
+                        .mutate(op_id, fingerprint, conflict, method, path, body)
+                        .await,
+                ),
+            };
+            answer_and_close(&mut write, answer).await;
+        }
+        ToHolder::PluginResponse {
+            id,
+            generation,
+            status,
+            headers,
+            body,
+            ..
+        } => {
+            let answer = match holder.fence(generation) {
+                Err((code, message)) => refused_id(code, message, id),
+                Ok(()) => FromHolder::Reply {
+                    id,
+                    result: serde_json::json!({
+                        "taken": holder.plugin_response(id, generation, status, headers, &body)
+                    }),
+                },
+            };
+            answer_and_close(&mut write, answer).await;
+        }
+        ToHolder::Subscribe { .. }
+        | ToHolder::Read { .. }
+        | ToHolder::Op { .. }
+        | ToHolder::Resolve { .. } => {
+            answer_and_close(
+                &mut write,
+                refused(code::BAD_REQUEST, "this request needs an attachment"),
+            )
+            .await;
+        }
+    }
+}
+
+/// A request on the attachment `connection`: answered at once, or by a task that sends its
+/// answer through `replies`. Read tasks join `reads`, which the attachment cancels when it
+/// ends, so a displaced instance's reads stop and their answers are never sent.
+fn on_attachment(
+    holder: &Arc<Holder>,
+    connection: u64,
+    request: ToHolder,
+    replies: &mpsc::UnboundedSender<FromHolder>,
+    reads: &mut Vec<tokio::task::AbortHandle>,
+) -> Option<FromHolder> {
+    match request {
+        ToHolder::Stop {
+            id,
+            reason,
+            generation,
+            ..
+        } => Some(stop(holder, id, &reason, generation)),
+        ToHolder::Describe { .. } | ToHolder::Hello { .. } => Some(refused(
+            code::BAD_REQUEST,
+            "describe and hello open a connection of their own",
+        )),
+        ToHolder::Subscribe { from } => {
+            holder.subscribe(connection, from);
+            None
+        }
+        ToHolder::Read {
+            id,
+            method,
+            path,
+            body,
+        } => {
+            let (holder, replies) = (holder.clone(), replies.clone());
+            let task = tokio::spawn(async move {
+                let answer = match &holder.control {
+                    None => refused_id(code::HOST_UNREACHABLE, "this host takes no calls", id),
+                    Some(control) => match control.call(&method, &path, body.as_ref()).await {
+                        Ok((status, body)) => FromHolder::Reply {
+                            id,
+                            result: serde_json::json!({"status": status, "body": body}),
+                        },
+                        Err(error) => refused_id(code::HOST_UNREACHABLE, error.to_string(), id),
+                    },
+                };
+                let _ = replies.send(answer);
+            });
+            reads.retain(|read| !read.is_finished());
+            reads.push(task.abort_handle());
+            None
+        }
+        ToHolder::Mutate {
+            id,
+            generation,
+            op_id,
+            fingerprint,
+            conflict,
+            method,
+            path,
+            body,
+            ..
+        } => {
+            if let Err((code, message)) = holder.fence(generation) {
+                return Some(refused_id(code, message, id));
+            }
+            let (holder, replies) = (holder.clone(), replies.clone());
+            tokio::spawn(async move {
+                let answer = holder
+                    .mutate(op_id, fingerprint, conflict, method, path, body)
+                    .await;
+                let _ = replies.send(op_reply(id, answer));
+            });
+            None
+        }
+        ToHolder::Op { id, op_id } => {
+            let known = holder
+                .ops
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(&op_id);
+            if !known {
+                return Some(refused_id(code::NO_SUCH_OP, format!("no op {op_id}"), id));
+            }
+            let (holder, replies) = (holder.clone(), replies.clone());
+            tokio::spawn(async move {
+                let op = holder.settled(&op_id).await;
+                let _ = replies.send(op_reply(id, Ok(op)));
+            });
+            None
+        }
+        ToHolder::Resolve {
+            id,
+            generation,
+            op_id,
+            outcome,
+        } => Some(op_reply(
+            id,
+            holder
+                .fence(generation)
+                .and_then(|()| holder.resolve(&op_id, outcome)),
+        )),
+        ToHolder::PluginResponse {
+            id,
+            generation,
+            status,
+            headers,
+            body,
+            ..
+        } => {
+            holder.plugin_response(id, generation, status, headers, &body);
+            None
+        }
     }
 }
 
@@ -601,7 +1193,24 @@ async fn attach(
         }
         state.next_connection += 1;
         let connection = state.next_connection;
-        state.attached = Some(Attached { connection, sender });
+        // Plugin requests the displaced instance hadn't answered pass to this one, at its
+        // generation; the displaced one's late answers are then dropped.
+        for pending in state.plugin_pending.values_mut() {
+            pending.generation = generation;
+            if let FromHolder::PluginRequest {
+                generation: tagged, ..
+            } = &mut pending.request
+            {
+                *tagged = generation;
+            }
+            let _ = sender.send(pending.request.clone());
+        }
+        state.attached = Some(Attached {
+            connection,
+            generation,
+            sender: sender.clone(),
+            subscribed: false,
+        });
         state.detached_since = None;
         let exit = state.pending_exit.take();
         (
@@ -611,9 +1220,11 @@ async fn attach(
                 generation,
                 record: Box::new(record),
                 exit,
+                ops: holder.open_ops(),
             },
         )
     };
+    let mut reads: Vec<tokio::task::AbortHandle> = Vec::new();
     let delivers_exit = matches!(&welcome, FromHolder::Welcome { exit: Some(_), .. });
     if protocol::send(&mut write, &welcome).await.is_err() {
         detach(&holder, connection);
@@ -649,18 +1260,16 @@ async fn attach(
                     Ok(Some(request)) => request,
                     Ok(None) | Err(_) => break,
                 };
-                let answer = match request {
-                    ToHolder::Stop { id, reason, generation, .. } => stop(&holder, id, &reason, generation),
-                    ToHolder::Describe { .. } | ToHolder::Hello { .. } => refused(
-                        code::BAD_REQUEST,
-                        "describe and hello open a connection of their own",
-                    ),
-                };
-                if protocol::send(&mut write, &answer).await.is_err() {
-                    break;
+                if let Some(answer) = on_attachment(&holder, connection, request, &sender, &mut reads) {
+                    if protocol::send(&mut write, &answer).await.is_err() {
+                        break;
+                    }
                 }
             }
         }
+    }
+    for read in reads {
+        read.abort();
     }
     detach(&holder, connection);
 }
@@ -676,6 +1285,11 @@ fn detach(holder: &Holder, connection: u64) {
     {
         state.attached = None;
         state.detached_since = Some(Instant::now());
+        // No instance to answer the plugin's requests in flight: tell the plugin the
+        // module is recovering, as a new request would be told.
+        for (_, pending) in std::mem::take(&mut state.plugin_pending) {
+            let _ = pending.reply.send(PluginAnswer::recovering());
+        }
     }
 }
 

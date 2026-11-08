@@ -16,6 +16,30 @@
 //!   `stale_generation`. A module that has not said `hello` at that generation is refused
 //!   `not_attached`.
 //!
+//! On the attachment the instance reaches its host only through the holder, in three kinds
+//! of call:
+//! - `subscribe`: the host's events, from a position the instance last took. The holder
+//!   keeps a bounded buffer of events keyed by position; a position no longer in it, or a
+//!   gap in the holder's own stream, is answered `catch_up`, and the instance reads the
+//!   host's state in full before it goes on.
+//! - `read`: a finite read, forwarded. When a newer instance attaches, the displaced one's
+//!   reads in flight are cancelled and their answers dropped.
+//! - `mutate`: fenced by generation, and kept as an op record (`accepted`, `pending`,
+//!   `done` or `unknown`) under the instance's op id. A later instance asking for the same
+//!   op id gets the record's outcome, never a second send. An op whose outcome the holder
+//!   couldn't confirm is `unknown`, and later work naming the same conflict key is refused
+//!   until the instance `resolve`s it from what the host shows.
+//!
+//! The holder also serves the host's plugin on a loopback listener of its own, with a bearer
+//! token, both stable for the host's life. It sends each plugin request to the attached
+//! instance as `plugin_request`, tagged with the instance's generation, and takes back
+//! `plugin_response` only at that generation; with no instance attached it answers the
+//! plugin `503` `recovering`. Requests in flight when a newer instance attaches go to the
+//! newer instance.
+//!
+//! `mutate` and `plugin_response` may also open a connection of their own, with the proof,
+//! and are fenced by generation the same way.
+//!
 //! The protocol is versioned and negotiated, because a holder outlives the module build that
 //! launched it: a client picks a version from the challenge's list, and the holder refuses
 //! one it doesn't serve with `protocol_unsupported`.
@@ -52,6 +76,9 @@ pub enum FromHolder {
     Refused {
         code: String,
         message: String,
+        /// The refused request's id, for a request on an attachment that carried one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
     },
     Described {
         protocol: String,
@@ -68,6 +95,33 @@ pub enum FromHolder {
         /// now receives; the holder exits once it has delivered it.
         #[serde(default)]
         exit: Option<ExitNotice>,
+        /// Op records not yet done, which pass to this instance.
+        #[serde(default)]
+        ops: Vec<OpRecord>,
+    },
+    /// One of the host's events, at its position in the holder's stream.
+    Event {
+        position: u64,
+        data: String,
+    },
+    /// The instance must read the host's state in full: the events it needs are no longer
+    /// in the buffer (`evicted`), it never took any (`fresh`), or the holder's own stream
+    /// had a gap (`gap`). Events from `next` on follow.
+    CatchUp {
+        next: u64,
+        reason: String,
+    },
+    /// A request the host's plugin made, for the attached instance to answer.
+    PluginRequest {
+        id: u64,
+        generation: u64,
+        method: String,
+        path: String,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        /// Base64.
+        #[serde(default)]
+        body: String,
     },
     /// The answer to a request carrying an `id`.
     Reply {
@@ -80,6 +134,33 @@ pub enum FromHolder {
     Revoked {
         generation: u64,
     },
+}
+
+/// Where an op record stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpState {
+    /// Taken, not yet sent to the host.
+    Accepted,
+    /// Sent to the host, its answer not yet in.
+    Pending,
+    /// The host answered; `result` holds the answer.
+    Done,
+    /// Sent, and its outcome couldn't be confirmed: it may have taken effect. Never sent
+    /// again; work naming the same conflict key waits until the instance resolves it.
+    Unknown,
+}
+
+/// A mutation the holder sent, or may have sent, to its host.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpRecord {
+    pub op_id: String,
+    pub fingerprint: String,
+    #[serde(default)]
+    pub conflict: Option<String>,
+    pub state: OpState,
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
 }
 
 /// What a module instance sends.
@@ -106,6 +187,66 @@ pub enum ToHolder {
         reason: String,
         generation: u64,
     },
+    /// The host's events after position `from`, or from a full catch-up when it is none.
+    Subscribe {
+        #[serde(default)]
+        from: Option<u64>,
+    },
+    /// A finite read of the host, answered `reply` with `{status, body}`.
+    Read {
+        id: u64,
+        method: String,
+        path: String,
+        #[serde(default)]
+        body: Option<serde_json::Value>,
+    },
+    /// A mutation of the host, kept as op `op_id`.
+    Mutate {
+        #[serde(default)]
+        protocol: Option<String>,
+        #[serde(default)]
+        proof: Option<String>,
+        id: u64,
+        generation: u64,
+        op_id: String,
+        /// What the op does, so a reused op id asking for something else is refused.
+        fingerprint: String,
+        /// Work that must not run while an earlier op with the same key is `unknown`
+        /// (a session's prompt, say).
+        #[serde(default)]
+        conflict: Option<String>,
+        method: String,
+        path: String,
+        #[serde(default)]
+        body: Option<serde_json::Value>,
+    },
+    /// Op `op_id`'s record, once it is no longer pending.
+    Op {
+        id: u64,
+        op_id: String,
+    },
+    /// The instance confirmed from the host what `unknown` op `op_id` did.
+    Resolve {
+        id: u64,
+        generation: u64,
+        op_id: String,
+        outcome: serde_json::Value,
+    },
+    /// The answer to plugin request `id`.
+    PluginResponse {
+        #[serde(default)]
+        protocol: Option<String>,
+        #[serde(default)]
+        proof: Option<String>,
+        id: u64,
+        generation: u64,
+        status: u16,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        /// Base64.
+        #[serde(default)]
+        body: String,
+    },
 }
 
 impl ToHolder {
@@ -120,8 +261,18 @@ impl ToHolder {
                 protocol: Some(protocol),
                 proof: Some(proof),
                 ..
+            }
+            | Self::Mutate {
+                protocol: Some(protocol),
+                proof: Some(proof),
+                ..
+            }
+            | Self::PluginResponse {
+                protocol: Some(protocol),
+                proof: Some(proof),
+                ..
             } => Some((protocol, proof)),
-            Self::Stop { .. } => None,
+            _ => None,
         }
     }
 }
@@ -134,6 +285,13 @@ pub mod code {
     pub const NOT_ATTACHED: &str = "not_attached";
     pub const BAD_REQUEST: &str = "bad_request";
     pub const ENDING: &str = "ending";
+    /// An earlier op naming the same conflict key is `unknown`.
+    pub const BLOCKED_BY_UNKNOWN: &str = "blocked_by_unknown_op";
+    /// The op id is taken by an op with another fingerprint.
+    pub const OP_CONFLICT: &str = "op_conflict";
+    pub const NO_SUCH_OP: &str = "no_such_op";
+    /// The host's control listener isn't known (yet), or the holder has no host calls.
+    pub const HOST_UNREACHABLE: &str = "host_unreachable";
 }
 
 /// Write `message` as one line.
