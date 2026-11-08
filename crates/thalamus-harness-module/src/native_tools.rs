@@ -434,9 +434,8 @@ fn forward_notices(
             }
         };
         while let Some(first) = queued.recv().await {
-            // Every push already waiting is one batch, and each kind in it one notice,
-            // as AFT's own plugin showed together what one drain of its completions
-            // returned.
+            // Every push already waiting is one batch, and each kind of push in it becomes
+            // one notice, so completions that finished together reach the model together.
             let mut batch = vec![first];
             while let Ok(push) = queued.try_recv() {
                 batch.push(push);

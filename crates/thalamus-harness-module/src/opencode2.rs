@@ -544,10 +544,11 @@ pub struct Opencode2Host {
     /// wanted server up ([`watch`]).
     wanted: std::sync::atomic::AtomicBool,
     /// Set for good by [`Self::shutdown`]. An operation still in flight then (a delivery
-    /// the old runner hadn't sent yet, a read of the session) must not start a new server:
-    /// that server would hold the record of this server's folder, and the module that
-    /// starts after this one could not resume the folder while it runs. Changed only under
-    /// `server`'s lock.
+    /// the old runner hadn't sent yet, a read of the session) must not start a new server.
+    /// A server's launch record in its data folder marks the folder as in use, and the
+    /// next module refuses to resume a folder whose recorded server is still running, so
+    /// a server started during shutdown would leave the next module unable to start its
+    /// own. Changed only under `server`'s lock.
     shut_down: std::sync::atomic::AtomicBool,
     /// How the watcher keeps the server up; tests shorten it.
     watch: Mutex<Watch>,

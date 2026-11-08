@@ -245,8 +245,9 @@ impl Runner {
     /// reply's calls, with the key `session.read` serves for it, what became of it
     /// ([`pi_outcome`]) and, from the `toolResult` entry Pi stored for it before its next
     /// reply, that result's size and ordinal. A call is dispatched to the module its
-    /// dispatch record names, as `session.read` serves it: the module records where it
-    /// sends each plan call, and a call of one of Pi's own tools went to no module.
+    /// dispatch record names, as `session.read` serves it: the module records which tool
+    /// provider it sends each call of a tool the session's plan offers, and a call of one
+    /// of Pi's own built-in tools went to no provider.
     ///
     /// Pi runs a reply's calls before the runner stores the reply. The calls Pi reported
     /// running from a reply not stored yet follow, `indeterminate`, at the ordinal that
