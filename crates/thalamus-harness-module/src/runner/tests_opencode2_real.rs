@@ -10122,8 +10122,9 @@ async fn real_opencode2_every_row_kind_reads_a_part_digest_per_part_and_old_reco
     let kinds = rig.binding(kinds_id);
     let folder = rig.root.join(format!("project-{kinds_id}"));
     let at = |k: u64| start_ms + 100 + k;
-    // The system and synthetic rows follow the contract crate's recorded OpenCode 2.2.3
-    // rows, the skill, folder-switch and shell rows its hand-made ones.
+    // The system and synthetic rows follow the OpenCode 2.2.3 rows recorded in the
+    // cortexkit-role-llm-runner crate's display vectors (`display-opencode-v2.json`), the
+    // skill, folder-switch and shell rows that file's hand-made ones.
     let rows = vec![
         json!({"id": mid(1, 0), "type": "user", "text": "PART_DIGESTS_PROMPT",
             "time": {"created": at(0)}}),

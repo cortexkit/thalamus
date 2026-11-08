@@ -56,10 +56,10 @@ fn structured_result(texts: &[String]) -> Value {
 /// row's skills that carry text as `skill:<i>`, then its own text as `text` unless it is
 /// empty, then its attached files as `file:<i>`; one `text` part for a synthetic,
 /// system, skill, location-switched or foreground shell row; none for a model switch, a
-/// background shell or a row OpenCode never sends. A descriptors read may serve a long
-/// text as a `text_ref`, which is still the part. The value of a location-switched or
-/// shell row's part is the text the contract has the model see, since the row holds it
-/// in no single member.
+/// background shell or a row OpenCode never sends. A `media: "descriptors"` read, which
+/// replaces large payloads with references, may serve a long text as a `text_ref`; that
+/// is still the part. The value of a location-switched or shell row's part is the text
+/// the contract has the model see, since the row holds it in no single member.
 fn opencode2_parts(message: &Value) -> Vec<(String, Value)> {
     let text = |value: Value| vec![("text".to_owned(), value)];
     match message["type"].as_str() {
@@ -1451,8 +1451,8 @@ impl LlmRunnerSubject for Subject {
     fn multipart_tool_result(&self, texts: &[String]) -> Option<Value> {
         Some(structured_result(texts))
     }
-    /// The runner keys an OpenCode 2 message's parts as its digest rows name them
-    /// ([`opencode2_parts`]).
+    /// The part keys the runner serves in a read's `part_digests` for an OpenCode 2
+    /// message, in message order ([`opencode2_parts`]).
     fn read_parts(&self, message: &Value) -> Vec<(String, Value)> {
         opencode2_parts(message)
     }
