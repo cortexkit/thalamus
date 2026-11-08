@@ -543,6 +543,12 @@ pub struct Opencode2Host {
     /// the module shuts it down. Changed only under `server`'s lock. The watcher keeps a
     /// wanted server up ([`watch`]).
     wanted: std::sync::atomic::AtomicBool,
+    /// Set for good by [`Self::shutdown`]. An operation still in flight then (a delivery
+    /// the old runner hadn't sent yet, a read of the session) must not start a new server:
+    /// that server would hold the record of this server's folder, and the module that
+    /// starts after this one could not resume the folder while it runs. Changed only under
+    /// `server`'s lock.
+    shut_down: std::sync::atomic::AtomicBool,
     /// How the watcher keeps the server up; tests shorten it.
     watch: Mutex<Watch>,
     attached: Mutex<BTreeMap<String, Attached>>,
@@ -882,6 +888,7 @@ impl Opencode2Host {
             driver: OnceLock::new(),
             server: tokio::sync::Mutex::new(None),
             wanted: std::sync::atomic::AtomicBool::new(false),
+            shut_down: std::sync::atomic::AtomicBool::new(false),
             watch: Mutex::new(Watch::default()),
             attached: Mutex::new(BTreeMap::new()),
             transcripts: tokio::sync::Mutex::new(Transcripts::default()),
@@ -1311,6 +1318,12 @@ impl Opencode2Host {
     /// it has answered no probe for long ([`watch`]).
     async fn client(&self) -> Result<Arc<Client>, Value> {
         let mut server = self.server.lock().await;
+        if self.shut_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(refusal(
+                "host_unavailable",
+                "the module has stopped its OpenCode 2 server and starts no other",
+            ));
+        }
         self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(current) = server.as_ref() {
             if !current.handle.has_exited() {
@@ -1527,9 +1540,12 @@ impl Opencode2Host {
             .map_err(|error| error.to_string())
     }
 
-    /// Stop the server, for module shutdown. The watcher starts no other.
+    /// Stop the server, for module shutdown. Neither the watcher nor an operation still in
+    /// flight starts another.
     pub async fn shutdown(&self) {
         let mut server = self.server.lock().await;
+        self.shut_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.wanted
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.stop_server(&mut server).await;

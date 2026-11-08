@@ -8464,6 +8464,40 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
     rig.running.shutdown().await;
 }
 
+/// A module that has stopped its shared server starts no other, even for an operation still
+/// in flight from before the stop, such as a delivery its runner hadn't sent yet. Such a
+/// server held the record of the server's folder, and the module started next refused to
+/// resume the folder ("resume host still inventoried"). The late operation here comes
+/// between the old module's stop and the next start, where a restart's in-flight work can
+/// land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_stopped_module_starts_no_server_for_a_late_operation() {
+    let rig = Rig::start("real-opencode2-late-operation").await;
+    assert!(rig.running.server_pid().await.is_some());
+    rig.running.shutdown().await;
+    let late = rig.running.reach_server().await;
+    let late_server = rig.running.server_pid().await;
+    // The next module start over the same store and folder, as `Rig::restart` brings up
+    // after its own stop.
+    let (_runner, running, watcher) = Rig::open(
+        &rig.store,
+        &rig.ledger,
+        &rig.config,
+        &rig.root,
+        &rig.provider,
+        &rig.pushes,
+        rig.mc.as_ref(),
+    )
+    .await;
+    assert!(!late, "the stopped module handed out a server");
+    assert_eq!(late_server, None, "the stopped module started a server");
+    assert!(running.server_pid().await.is_some());
+    running.shutdown().await;
+    watcher.abort();
+    rig._watcher.abort();
+}
+
 /// Head selection (llm-runner `head_selection`) on a real OpenCode 2 server. The plan's
 /// model is the model of runs whose send names none; a send's own model holds for its run
 /// only; a refresh that changes the plan's model selects it at once, before any run; a

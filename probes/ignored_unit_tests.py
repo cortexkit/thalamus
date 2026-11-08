@@ -282,6 +282,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_model_switch_starts_no_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_selection",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_foreign_agent_is_refused_then_replaced",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_stopped_module_starts_no_server_for_a_late_operation",
     # The same server: an undo is confirmed by reading the runner's newest message by id
     # before history is rewritten, and a reply's streamed text starts no driver pass while
     # every event type a turn publishes is one the driver lists.
