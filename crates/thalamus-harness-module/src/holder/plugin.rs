@@ -23,6 +23,12 @@ pub const PLUGIN_BODY_BYTES: usize = 16 << 20;
 pub struct PluginLink {
     pub url_variable: String,
     pub token_variable: String,
+    /// When set, the token reaches the host through an inherited pipe instead, and this
+    /// variable names the pipe's descriptor; `token_variable` is then not set. A host's
+    /// tools inherit its environment, so a token there is readable by any command a model
+    /// runs, while the plugin reads the pipe once at load and closes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_fd_variable: Option<String>,
 }
 
 /// An answer for the plugin.
@@ -69,16 +75,6 @@ impl PluginAnswer {
     }
 }
 
-/// Whether `given` is `token`, compared in constant time.
-fn same_token(given: &str, token: &str) -> bool {
-    given.len() == token.len()
-        && given
-            .bytes()
-            .zip(token.bytes())
-            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-            == 0
-}
-
 async fn handle(
     request: Request<Incoming>,
     token: Arc<String>,
@@ -89,7 +85,7 @@ async fn handle(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|given| same_token(given, &token));
+        .is_some_and(|given| super::secret::same_secret(&token, given));
     if !authorized {
         return Ok(
             PluginAnswer::json(401, serde_json::json!({"error": "unauthorized"})).into_response(),

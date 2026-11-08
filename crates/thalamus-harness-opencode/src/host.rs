@@ -710,84 +710,7 @@ impl ServerEndpoint {
         bridge_dir: &Path,
         deadline: tokio::time::Instant,
     ) -> Result<(), HostError> {
-        #[derive(Deserialize)]
-        struct Listing {
-            data: Vec<Plugin>,
-        }
-        #[derive(Deserialize)]
-        struct Plugin {
-            id: Option<String>,
-            source: Option<Source>,
-            state: State,
-        }
-        #[derive(Deserialize)]
-        struct Source {
-            path: Option<PathBuf>,
-        }
-        #[derive(Deserialize)]
-        struct State {
-            status: String,
-            error: Option<String>,
-        }
-        loop {
-            // Every earlier startup phase has already passed, so running out of time on this
-            // listing means the bridge never showed up. Reporting it as a generic startup
-            // timeout would depend on whether the deadline happened to land mid-request.
-            let body = tokio::time::timeout_at(deadline, self.get("/api/plugin"))
-                .await
-                .unwrap_or_else(|_| {
-                    Err(HostError::BridgeInactive(
-                        "bridge plugin did not appear before the startup deadline".into(),
-                    ))
-                })?;
-            let listing: Listing =
-                serde_json::from_slice(&body).map_err(|e| HostError::Health(e.to_string()))?;
-            // The listing reports the configured path for a failed plugin and the resolved
-            // entry file for a loaded one; canonicalizing both compares them on one footing.
-            let ours: Vec<&Plugin> = listing
-                .data
-                .iter()
-                .filter(|plugin| {
-                    plugin
-                        .source
-                        .as_ref()
-                        .and_then(|source| source.path.as_ref())
-                        .and_then(|path| fs::canonicalize(path).ok())
-                        .is_some_and(|path| path.starts_with(bridge_dir))
-                })
-                .collect();
-            match ours.as_slice() {
-                [] => {}
-                [plugin] if plugin.state.status == "active" => {
-                    return if plugin.id.as_deref() == Some(V2_BRIDGE_PLUGIN_ID) {
-                        Ok(())
-                    } else {
-                        Err(HostError::BridgeInactive(format!(
-                            "plugin {:?} loaded from the bridge directory is not the bridge",
-                            plugin.id
-                        )))
-                    };
-                }
-                [plugin] => {
-                    return Err(HostError::BridgeInactive(format!(
-                        "bridge plugin state is {:?}: {}",
-                        plugin.state.status,
-                        plugin.state.error.as_deref().unwrap_or("no reason given")
-                    )));
-                }
-                [_, _, ..] => {
-                    return Err(HostError::BridgeInactive(
-                        "more than one plugin loaded from the bridge directory".into(),
-                    ));
-                }
-            }
-            if tokio::time::Instant::now() + Duration::from_millis(50) >= deadline {
-                return Err(HostError::BridgeInactive(
-                    "bridge plugin did not appear before the startup deadline".into(),
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        bridge_listed(&|path| self.get(path), bridge_dir, deadline).await
     }
 
     /// One authenticated loopback GET whose 200 body is returned; never follows redirects.
@@ -835,6 +758,100 @@ impl ServerEndpoint {
             .to_bytes();
         drop(connection);
         Ok(body)
+    }
+}
+
+/// Polls `GET /api/plugin` through `get` until the one plugin loaded from `bridge_dir` is the
+/// bridge and `active`, refusing at once on any other state and at `deadline` if it never
+/// appears. OpenCode 2 answers `/api/info` about a second before the configured plugin is
+/// listed, and a turn sent in that window runs without the bridge, so a single check that
+/// finds the plugin absent must never count as ready.
+async fn bridge_listed<F, Fut>(
+    get: &F,
+    bridge_dir: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<(), HostError>
+where
+    F: Fn(&'static str) -> Fut,
+    Fut: std::future::Future<Output = Result<Bytes, HostError>>,
+{
+    #[derive(Deserialize)]
+    struct Listing {
+        data: Vec<Plugin>,
+    }
+    #[derive(Deserialize)]
+    struct Plugin {
+        id: Option<String>,
+        source: Option<Source>,
+        state: State,
+    }
+    #[derive(Deserialize)]
+    struct Source {
+        path: Option<PathBuf>,
+    }
+    #[derive(Deserialize)]
+    struct State {
+        status: String,
+        error: Option<String>,
+    }
+    loop {
+        // Every earlier startup phase has already passed, so running out of time on this
+        // listing means the bridge never showed up. Reporting it as a generic startup
+        // timeout would depend on whether the deadline happened to land mid-request.
+        let body = tokio::time::timeout_at(deadline, get("/api/plugin"))
+            .await
+            .unwrap_or_else(|_| {
+                Err(HostError::BridgeInactive(
+                    "bridge plugin did not appear before the startup deadline".into(),
+                ))
+            })?;
+        let listing: Listing =
+            serde_json::from_slice(&body).map_err(|e| HostError::Health(e.to_string()))?;
+        // The listing reports the configured path for a failed plugin and the resolved
+        // entry file for a loaded one; canonicalizing both compares them on one footing.
+        let ours: Vec<&Plugin> = listing
+            .data
+            .iter()
+            .filter(|plugin| {
+                plugin
+                    .source
+                    .as_ref()
+                    .and_then(|source| source.path.as_ref())
+                    .and_then(|path| fs::canonicalize(path).ok())
+                    .is_some_and(|path| path.starts_with(bridge_dir))
+            })
+            .collect();
+        match ours.as_slice() {
+            [] => {}
+            [plugin] if plugin.state.status == "active" => {
+                return if plugin.id.as_deref() == Some(V2_BRIDGE_PLUGIN_ID) {
+                    Ok(())
+                } else {
+                    Err(HostError::BridgeInactive(format!(
+                        "plugin {:?} loaded from the bridge directory is not the bridge",
+                        plugin.id
+                    )))
+                };
+            }
+            [plugin] => {
+                return Err(HostError::BridgeInactive(format!(
+                    "bridge plugin state is {:?}: {}",
+                    plugin.state.status,
+                    plugin.state.error.as_deref().unwrap_or("no reason given")
+                )));
+            }
+            [_, _, ..] => {
+                return Err(HostError::BridgeInactive(
+                    "more than one plugin loaded from the bridge directory".into(),
+                ));
+            }
+        }
+        if tokio::time::Instant::now() + Duration::from_millis(50) >= deadline {
+            return Err(HostError::BridgeInactive(
+                "bridge plugin did not appear before the startup deadline".into(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -1091,6 +1108,381 @@ fn launch_settings(bridge: Option<&BridgeLaunch>) -> Result<serde_json::Value, H
     Ok(settings)
 }
 
+/// A host's private tree, prepared for a launch: its state folder with its private HOME and
+/// XDG roots, its configuration and auth files, and the session folder it serves from.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Tree {
+    state_dir: PathBuf,
+    executable: PathBuf,
+    inventory_dir: PathBuf,
+    session_folder: PathBuf,
+    config_path: PathBuf,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn prepare_tree(
+    config: &HostConfig,
+    bridge: Option<&BridgeLaunch>,
+    resume: bool,
+) -> Result<Tree, HostError> {
+    private_dir(&config.inventory_dir)?;
+    sweep_sync(&config.inventory_dir)?;
+    if resume {
+        let metadata = fs::symlink_metadata(&config.state_dir)?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(HostError::InvalidRecord(
+                "resume directory is not real".into(),
+            ));
+        }
+        let state_dir = fs::canonicalize(&config.state_dir)?;
+        // After the sweep, refuse reuse if a record names this tree or an
+        // inventory record cannot be read. Two hosts must never share one DB.
+        for entry in fs::read_dir(&config.inventory_dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                let record: HostRecord = serde_json::from_slice(&fs::read(&path)?)
+                    .map_err(|e| HostError::InvalidRecord(e.to_string()))?;
+                if record.state_dir == state_dir {
+                    return Err(HostError::InvalidRecord(
+                        "resume host still inventoried".into(),
+                    ));
+                }
+            }
+        }
+        private_dir(&config.state_dir)?;
+        // The previous server's log is kept as `server.log.previous`, replacing an older
+        // one: when a server exits on its own, its last output is what says why, and
+        // the relaunch would otherwise erase it.
+        match fs::rename(
+            config.state_dir.join(STARTUP_LOG_FILE),
+            config.state_dir.join(PREVIOUS_LOG_FILE),
+        ) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        for name in ["opencode.json", "bootstrap-system.md", "tui.json"] {
+            match fs::remove_file(config.state_dir.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    } else {
+        // Fresh launches must never discover an unrelated native session tree.
+        fs::create_dir(&config.state_dir)?;
+    }
+    private_dir(&config.state_dir)?;
+    let state_dir = fs::canonicalize(&config.state_dir)?;
+    let executable = fs::canonicalize(&config.executable)?;
+    let inventory_dir = fs::canonicalize(&config.inventory_dir)?;
+    for name in ["home", "config", "data", "state", "cache"] {
+        private_dir(&state_dir.join(name))?;
+    }
+    // Every session is served from this folder, never from the caller's project; it is
+    // also the host's working directory.
+    let session_folder = session_dir::prepare(&state_dir)?;
+    private_dir(&state_dir.join("tmp"))?;
+    let config_path = state_dir.join("opencode.json");
+    let mut file = private_file(&config_path)?;
+    let mut settings = launch_settings(bridge)?;
+    if let Some(list) = settings["plugin"].as_array_mut() {
+        // OpenCode runs each hook in plugin order. The bridge freezes the system text
+        // a model step sends, so it must run after every plugin that adds to it (an
+        // auth plugin's system prompt, say), or the step it composed is not the one sent.
+        let host_plugins = config
+            .plugins
+            .iter()
+            .map(|plugin| Ok(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?)))
+            .collect::<Result<Vec<_>, HostError>>()?;
+        list.splice(0..0, host_plugins);
+    }
+    if !config.auth.is_empty() {
+        let path = state_dir.join("data/opencode/auth.json");
+        if !path.exists() {
+            private_dir(path.parent().expect("auth file has a folder"))?;
+            let mut file = private_file(&path)?;
+            serde_json::to_writer(&mut file, &config.auth)
+                .map_err(|e| HostError::Health(e.to_string()))?;
+            file.sync_all()?;
+        }
+    }
+    if let Some(system) = bridge.and_then(|b| b.system.as_ref()) {
+        let path = state_dir.join("bootstrap-system.md");
+        let mut file = private_file(&path)?;
+        file.write_all(system.as_bytes())?;
+        file.sync_all()?;
+        settings["instructions"] = serde_json::json!([path]);
+    }
+    serde_json::to_writer(&mut file, &settings).map_err(|e| HostError::Health(e.to_string()))?;
+    file.sync_all()?;
+    Ok(Tree {
+        state_dir,
+        executable,
+        inventory_dir,
+        session_folder,
+        config_path,
+    })
+}
+
+/// The server's environment on `command`, apart from its password and its plugin's link,
+/// which whoever starts it sets.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn host_environment(command: &mut Command, tree: &Tree, config: &HostConfig) {
+    // SUBC_* identifies the daemon-supervised harness module, not its OpenCode child.
+    // Remove that identity so the private server has no daemon credentials.
+    // Inherited OpenCode settings and provider keys must not affect this private server.
+    // Replacing HOME/XDG keeps user plugins, configuration and sessions out of its state.
+    // A server whose plugins reach the vault through the module's vault relay (their
+    // variables carry its hosted marker) takes no vault connection from here either.
+    let relayed = config.env.contains_key("CORTEXKIT_VAULT_HOST");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("OPENCODE_")
+            || key.to_string_lossy().starts_with("SUBC_")
+            || key.to_string_lossy().starts_with("THALAMUS_BRIDGE_")
+            || (relayed && key == "CLAUSTRUM_SUBC_CONNECTION")
+            || key == "THALAMUS_NATIVE_TOOLS"
+            || key == "THALAMUS_OPENCODE_VERSION"
+            || key == "OPENAI_API_KEY"
+            || key == "ANTHROPIC_API_KEY"
+            // These would point OpenCode's git at another repository than the
+            // session folder's own, and so give its sessions another project root.
+            || key == "GIT_DIR"
+            || key == "GIT_WORK_TREE"
+            || key == "GIT_COMMON_DIR"
+        {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("HOME", tree.state_dir.join("home"))
+        .env("XDG_CONFIG_HOME", tree.state_dir.join("config"))
+        .env("XDG_DATA_HOME", tree.state_dir.join("data"))
+        .env("XDG_STATE_HOME", tree.state_dir.join("state"))
+        .env("XDG_CACHE_HOME", tree.state_dir.join("cache"))
+        .env("OPENCODE_CONFIG", &tree.config_path)
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
+    // A module-launched session takes its tools and system text only from the session
+    // plan core sends. OpenCode would otherwise read the session's project as well:
+    // every `.opencode` directory from the project up to its git root (or up to `/`
+    // outside git, which reaches the operator's own `~/.opencode`) with its config,
+    // plugin code, agents and commands, plus the project's `opencode.json` and its
+    // AGENTS.md or CLAUDE.md; and it would scan `.claude/skills` and `.agents/skills`
+    // from the project upward. The first flag turns off all project configuration and
+    // instructions, the second the external skill scan.
+    command
+        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+        .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
+    // OpenCode 2 roots its temp directory at TMPDIR/opencode, shared machine-wide
+    // without a private TMPDIR; it fetches a model catalogue unless told not to; and its
+    // shell tool runs the inherited SHELL. Each is pinned so the launch depends only on
+    // this config.
+    command
+        .env("TMPDIR", tree.state_dir.join("tmp"))
+        .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
+        .env("SHELL", "/bin/sh");
+}
+
+/// The variable the server reads its password from.
+pub const PASSWORD_VARIABLE: &str = "OPENCODE_PASSWORD";
+/// The user name of the server's Basic authorization.
+pub const SERVER_USERNAME: &str = "opencode";
+/// The variables the bridge plugin reads the module's address and its token's pipe from.
+pub const BRIDGE_URL_VARIABLE: &str = "THALAMUS_BRIDGE_URL";
+pub const BRIDGE_TOKEN_FD_VARIABLE: &str = "THALAMUS_BRIDGE_TOKEN_FD";
+/// The server's event stream, which its holder follows.
+pub const EVENTS_PATH: &str = "/api/event";
+
+/// An OpenCode 2 server prepared for a holder to start, with nothing started: its tree is
+/// ready, its logins have run, and everything the holder needs is here, apart from the
+/// server's password and its plugin's link, which the holder makes and sets itself so the
+/// module never holds them.
+#[derive(Debug)]
+pub struct HeldLaunch {
+    pub executable: PathBuf,
+    pub arguments: Vec<String>,
+    /// The server's whole environment: the holder starts it from this alone.
+    pub env: std::collections::BTreeMap<String, String>,
+    pub cwd: PathBuf,
+    /// The exact accepted version the executable printed.
+    pub version: String,
+    pub state_dir: PathBuf,
+    /// The bridge plugin's folder, as loaded: the readiness check finds the bridge by it.
+    pub plugin_dir: PathBuf,
+    /// The server's inventory record, which the holder completes and writes once the
+    /// server announced its port ([`HostRecord`], with `process`, `owner` and `port` left
+    /// for the holder and `{port}` in `arguments`).
+    pub inventory_path: PathBuf,
+    pub inventory_record: serde_json::Value,
+}
+
+/// The server arguments every build's inventory record lists, for `port`.
+pub fn served_arguments(port: u16) -> Vec<String> {
+    serve_arguments(port)
+}
+
+/// Prepare a server for its holder to start ([`HeldLaunch`]): the version probe, the private
+/// tree (resumed when `resume`), the logins and the environment, under the start budget.
+pub async fn prepare_held(
+    config: HostConfig,
+    bridge: BridgeLaunch,
+    resume: bool,
+) -> Result<HeldLaunch, HostError> {
+    let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
+    let probed = probe_version(&config, deadline).await?;
+    validate_bridge(&bridge)?;
+    let plugin_dir = fs::canonicalize(&bridge.plugin)?;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (config, probed, bridge, resume, plugin_dir);
+        return Err(HostError::UnsupportedPlatform);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    tokio::task::spawn_blocking(move || {
+        prepare_held_sync(config, probed, bridge, resume, plugin_dir)
+    })
+    .await
+    .map_err(|e| HostError::Worker(e.to_string()))?
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn prepare_held_sync(
+    config: HostConfig,
+    probed: Probed,
+    bridge: BridgeLaunch,
+    resume: bool,
+    plugin_dir: PathBuf,
+) -> Result<HeldLaunch, HostError> {
+    let tree = prepare_tree(&config, Some(&bridge), resume)?;
+    let mut command = Command::new(&tree.executable);
+    host_environment(&mut command, &tree, &config);
+    if let Some(native) = &bridge.resume_session {
+        command.env("THALAMUS_BRIDGE_RESUME_SESSION", native);
+    }
+    command
+        .env(
+            "THALAMUS_BRIDGE_STATE_DIRECTORY",
+            tree.state_dir.join("state/thalamus/shim"),
+        )
+        .env("THALAMUS_OPENCODE_VERSION", &probed.version);
+    if bridge.native_tools {
+        command.env("THALAMUS_NATIVE_TOOLS", "true");
+    }
+    for (name, value) in &config.env {
+        command.env(name, value);
+    }
+    if !config.logins.is_empty() {
+        for failure in login(&tree.executable, &tree.state_dir, &config)? {
+            tracing::warn!(target: "opencode-host", %failure,
+                "a provider login failed; that provider is unusable until a later start's login succeeds");
+        }
+    }
+    // The whole environment the server would inherit, as a launch from here gives it.
+    let mut env: std::collections::BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    for (key, value) in command.get_envs() {
+        let Some(key) = key.to_str() else { continue };
+        match value.and_then(|value| value.to_str()) {
+            Some(value) => {
+                env.insert(key.to_owned(), value.to_owned());
+            }
+            None => {
+                env.remove(key);
+            }
+        }
+    }
+    for key in [
+        PASSWORD_VARIABLE,
+        BRIDGE_URL_VARIABLE,
+        BRIDGE_TOKEN_FD_VARIABLE,
+    ] {
+        env.remove(key);
+    }
+    let launch = random_token();
+    let template: Vec<String> = serve_arguments(0)
+        .into_iter()
+        .map(|argument| {
+            if argument == "0" {
+                "{port}".to_owned()
+            } else {
+                argument
+            }
+        })
+        .collect();
+    let inventory_record = serde_json::json!({
+        "module": MODULE,
+        "schema": RECORD_SCHEMA,
+        "lane": HostLane::V2,
+        "launch": launch,
+        "process": null,
+        "owner": null,
+        "executable": tree.executable,
+        "arguments": template,
+        "port": 0,
+        "state_dir": tree.state_dir,
+    });
+    Ok(HeldLaunch {
+        executable: tree.executable.clone(),
+        arguments: serve_arguments(0),
+        env,
+        cwd: tree.session_folder.clone(),
+        version: probed.version,
+        state_dir: tree.state_dir.clone(),
+        plugin_dir,
+        inventory_path: tree
+            .inventory_dir
+            .join(format!("{RECORD_PREFIX}{launch}.json")),
+        inventory_record,
+    })
+}
+
+/// Whether the server reached through `get` (an authenticated GET answering a 200 body) is
+/// ready for sessions: it answers `/api/info` as process `launched` at exactly `version`,
+/// and its bridge plugin, loaded from `bridge_dir`, is active. Waits until `deadline`.
+pub async fn held_ready<F, Fut>(
+    get: F,
+    launched: u32,
+    version: &str,
+    bridge_dir: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<(), HostError>
+where
+    F: Fn(&'static str) -> Fut,
+    Fut: std::future::Future<Output = Result<Bytes, HostError>>,
+{
+    loop {
+        let answer = tokio::time::timeout_at(deadline, get("/api/info"))
+            .await
+            .map_err(|_| HostError::StartupTimeout)?;
+        match answer.and_then(|body| {
+            serde_json::from_slice::<ServerInfo>(&body)
+                .map_err(|e| HostError::Health(e.to_string()))
+        }) {
+            Ok(info) => {
+                if info.pid != Some(launched) {
+                    return Err(HostError::ForeignServer {
+                        port: 0,
+                        launched,
+                        answered: info.pid,
+                    });
+                }
+                if info.version != version {
+                    return Err(HostError::VersionRefused(info.version));
+                }
+                break;
+            }
+            Err(HostError::Io(_)) | Err(HostError::Health(_)) => {}
+            Err(error) => return Err(error),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(HostError::StartupTimeout);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    bridge_listed(&get, bridge_dir, deadline).await
+}
+
 /// The longest bridge token the pipe accepts. POSIX guarantees a pipe buffers at least
 /// PIPE_BUF (512) bytes, so a token this short is written in full before the child exists.
 const MAX_BRIDGE_TOKEN: usize = 512;
@@ -1162,98 +1554,11 @@ fn prepare_spawn_mode(
         use std::os::unix::process::CommandExt;
         let Probed { version } = probed;
         let owner = read_identity(std::process::id())?.ok_or(HostError::ChildExited)?;
-        private_dir(&config.inventory_dir)?;
-        sweep_sync(&config.inventory_dir)?;
-        if resume {
-            let metadata = fs::symlink_metadata(&config.state_dir)?;
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
-                return Err(HostError::InvalidRecord(
-                    "resume directory is not real".into(),
-                ));
-            }
-            let state_dir = fs::canonicalize(&config.state_dir)?;
-            // After the sweep, refuse reuse if a record names this tree or an
-            // inventory record cannot be read. Two hosts must never share one DB.
-            for entry in fs::read_dir(&config.inventory_dir)? {
-                let path = entry?.path();
-                if path.extension().is_some_and(|ext| ext == "json") {
-                    let record: HostRecord = serde_json::from_slice(&fs::read(&path)?)
-                        .map_err(|e| HostError::InvalidRecord(e.to_string()))?;
-                    if record.state_dir == state_dir {
-                        return Err(HostError::InvalidRecord(
-                            "resume host still inventoried".into(),
-                        ));
-                    }
-                }
-            }
-            private_dir(&config.state_dir)?;
-            // The previous server's log is kept as `server.log.previous`, replacing an older
-            // one: when a server exits on its own, its last output is what says why, and
-            // the relaunch would otherwise erase it.
-            match fs::rename(
-                config.state_dir.join(STARTUP_LOG_FILE),
-                config.state_dir.join(PREVIOUS_LOG_FILE),
-            ) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-            for name in ["opencode.json", "bootstrap-system.md", "tui.json"] {
-                match fs::remove_file(config.state_dir.join(name)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        } else {
-            // Fresh launches must never discover an unrelated native session tree.
-            fs::create_dir(&config.state_dir)?;
-        }
-        private_dir(&config.state_dir)?;
-        let state_dir = fs::canonicalize(&config.state_dir)?;
-        let executable = fs::canonicalize(&config.executable)?;
-        let inventory_dir = fs::canonicalize(&config.inventory_dir)?;
-        for name in ["home", "config", "data", "state", "cache"] {
-            private_dir(&state_dir.join(name))?;
-        }
-        // Every session is served from this folder, never from the caller's project; it is
-        // also the host's working directory.
-        let session_folder = session_dir::prepare(&state_dir)?;
-        private_dir(&state_dir.join("tmp"))?;
-        let config_path = state_dir.join("opencode.json");
-        let mut file = private_file(&config_path)?;
-        let mut settings = launch_settings(bridge.as_ref())?;
-        if let Some(list) = settings["plugin"].as_array_mut() {
-            // OpenCode runs each hook in plugin order. The bridge freezes the system text
-            // a model step sends, so it must run after every plugin that adds to it (an
-            // auth plugin's system prompt, say), or the step it composed is not the one sent.
-            let host_plugins = config
-                .plugins
-                .iter()
-                .map(|plugin| Ok(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?)))
-                .collect::<Result<Vec<_>, HostError>>()?;
-            list.splice(0..0, host_plugins);
-        }
-        if !config.auth.is_empty() {
-            let path = state_dir.join("data/opencode/auth.json");
-            if !path.exists() {
-                private_dir(path.parent().expect("auth file has a folder"))?;
-                let mut file = private_file(&path)?;
-                serde_json::to_writer(&mut file, &config.auth)
-                    .map_err(|e| HostError::Health(e.to_string()))?;
-                file.sync_all()?;
-            }
-        }
-        if let Some(system) = bridge.as_ref().and_then(|b| b.system.as_ref()) {
-            let path = state_dir.join("bootstrap-system.md");
-            let mut file = private_file(&path)?;
-            file.write_all(system.as_bytes())?;
-            file.sync_all()?;
-            settings["instructions"] = serde_json::json!([path]);
-        }
-        serde_json::to_writer(&mut file, &settings)
-            .map_err(|e| HostError::Health(e.to_string()))?;
-        file.sync_all()?;
+        let tree = prepare_tree(&config, bridge.as_ref(), resume)?;
+        let state_dir = tree.state_dir.clone();
+        let executable = tree.executable.clone();
+        let inventory_dir = tree.inventory_dir.clone();
+        let session_folder = tree.session_folder.clone();
         let token_fd = bridge
             .as_ref()
             .map(|launch| token_pipe(&launch.token))
@@ -1278,59 +1583,8 @@ fn prepare_spawn_mode(
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
-        // SUBC_* identifies the daemon-supervised harness module, not its OpenCode child.
-        // Remove that identity so the private server has no daemon credentials.
-        // Inherited OpenCode settings and provider keys must not affect this private server.
-        // Replacing HOME/XDG keeps user plugins, configuration and sessions out of its state.
-        // A server whose plugins reach the vault through the module's vault relay (their
-        // variables carry its hosted marker) takes no vault connection from here either.
-        let relayed = config.env.contains_key("CORTEXKIT_VAULT_HOST");
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("OPENCODE_")
-                || key.to_string_lossy().starts_with("SUBC_")
-                || key.to_string_lossy().starts_with("THALAMUS_BRIDGE_")
-                || (relayed && key == "CLAUSTRUM_SUBC_CONNECTION")
-                || key == "THALAMUS_NATIVE_TOOLS"
-                || key == "THALAMUS_OPENCODE_VERSION"
-                || key == "OPENAI_API_KEY"
-                || key == "ANTHROPIC_API_KEY"
-                // These would point OpenCode's git at another repository than the
-                // session folder's own, and so give its sessions another project root.
-                || key == "GIT_DIR"
-                || key == "GIT_WORK_TREE"
-                || key == "GIT_COMMON_DIR"
-            {
-                command.env_remove(key);
-            }
-        }
-        command
-            .env("HOME", state_dir.join("home"))
-            .env("XDG_CONFIG_HOME", state_dir.join("config"))
-            .env("XDG_DATA_HOME", state_dir.join("data"))
-            .env("XDG_STATE_HOME", state_dir.join("state"))
-            .env("XDG_CACHE_HOME", state_dir.join("cache"))
-            .env("OPENCODE_CONFIG", config_path)
-            .env("OPENCODE_DISABLE_AUTOUPDATE", "true");
-        // A module-launched session takes its tools and system text only from the session
-        // plan core sends. OpenCode would otherwise read the session's project as well:
-        // every `.opencode` directory from the project up to its git root (or up to `/`
-        // outside git, which reaches the operator's own `~/.opencode`) with its config,
-        // plugin code, agents and commands, plus the project's `opencode.json` and its
-        // AGENTS.md or CLAUDE.md; and it would scan `.claude/skills` and `.agents/skills`
-        // from the project upward. The first flag turns off all project configuration and
-        // instructions, the second the external skill scan.
-        command
-            .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
-            .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "true");
-        // OpenCode 2 roots its temp directory at TMPDIR/opencode, shared machine-wide
-        // without a private TMPDIR; it fetches a model catalogue unless told not to; and its
-        // shell tool runs the inherited SHELL. Each is pinned so the launch depends only on
-        // this config.
-        command
-            .env("OPENCODE_PASSWORD", &password)
-            .env("TMPDIR", state_dir.join("tmp"))
-            .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
-            .env("SHELL", "/bin/sh");
+        host_environment(&mut command, &tree, &config);
+        command.env(PASSWORD_VARIABLE, &password);
         if let (Some(launch), Some(token_fd)) = (&bridge, &token_fd) {
             if let Some(native) = &launch.resume_session {
                 command.env("THALAMUS_BRIDGE_RESUME_SESSION", native);

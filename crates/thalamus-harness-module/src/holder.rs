@@ -46,6 +46,7 @@ mod overrides;
 pub mod plugin;
 pub mod process;
 pub mod protocol;
+pub mod proxy;
 pub mod record;
 pub mod secret;
 

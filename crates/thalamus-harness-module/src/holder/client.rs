@@ -37,6 +37,9 @@ pub struct LaunchSpec {
     /// How the holder reaches the host's own control listener, for a host with one.
     #[serde(default)]
     pub control: Option<super::host_calls::ControlSpec>,
+    /// The host's record in its launcher's own inventory, for a launcher that keeps one.
+    #[serde(default)]
+    pub inventory: Option<super::process::InventorySpec>,
 }
 
 #[derive(Debug)]
@@ -167,6 +170,7 @@ pub fn launch(
             cwd: spec.cwd.clone(),
             plugin_link: spec.plugin_link.clone(),
             control: spec.control.clone(),
+            inventory: spec.inventory.clone(),
         };
         let mut stdin = child
             .stdin
@@ -352,6 +356,23 @@ pub async fn describe(credentials: &Credentials) -> Result<Description, ClientEr
     }
 }
 
+/// A read-only grant on the holder's host-call listener, for a reader outside any module
+/// instance. The grant lasts while the returned connection stays open; dropping it ends the
+/// grant and every read made under it.
+pub async fn read_grant(
+    credentials: &Credentials,
+) -> Result<(super::proxy::ProxyGrant, ReadGrantConnection), ClientError> {
+    let (mut reader, mut writer, protocol, proof) = open(credentials).await?;
+    protocol::send(&mut writer, &ToHolder::ReadGrant { protocol, proof }).await?;
+    match expect(&mut reader).await? {
+        FromHolder::Granted { grant, .. } => Ok((grant, ReadGrantConnection(reader, writer))),
+        other => Err(ClientError::Unexpected(format!("{other:?}"))),
+    }
+}
+
+/// The connection a read-only grant lasts for.
+pub struct ReadGrantConnection(#[allow(dead_code)] Reader, #[allow(dead_code)] Writer);
+
 /// A fenced stop on a connection of its own, at `generation`.
 pub async fn stop_once(
     credentials: &Credentials,
@@ -468,6 +489,8 @@ pub struct Attachment {
     pub exit: Option<ExitNotice>,
     /// Op records not yet done, handed over from earlier instances.
     pub ops: Vec<OpRecord>,
+    /// Where this instance makes its host calls, for a host with a control listener.
+    pub proxy: Option<super::proxy::ProxyGrant>,
     /// Messages that arrived while a request waited for its answer, for [`Self::next`].
     inbox: VecDeque<FromHolder>,
     next_id: u64,
@@ -497,6 +520,7 @@ pub async fn hello(
             record,
             exit,
             ops,
+            proxy,
         } => Ok(Attachment {
             reader,
             writer,
@@ -505,6 +529,7 @@ pub async fn hello(
             record: *record,
             exit,
             ops,
+            proxy,
             inbox: VecDeque::new(),
             next_id: 1,
         }),

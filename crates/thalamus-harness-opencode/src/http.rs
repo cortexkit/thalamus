@@ -18,6 +18,34 @@ pub struct ServerEndpoint {
     pub password: String,
 }
 
+/// A server reached through its holder's host-call listener. The holder alone knows the
+/// server's address and password: this names the listener and a bearer token the holder
+/// issued for one module instance's generation (or, with no generation, a read-only grant).
+/// Every mutation sent this way carries a fresh op id, so the holder keeps it as an op
+/// record and never sends it twice.
+#[derive(Clone)]
+pub struct HolderEndpoint {
+    pub base_url: String,
+    pub token: String,
+    pub generation: Option<u64>,
+}
+
+impl std::fmt::Debug for HolderEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HolderEndpoint")
+            .field("base_url", &self.base_url)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The holder's request headers ([`HolderEndpoint`]).
+pub mod holder_headers {
+    pub const GENERATION: &str = "x-thalamus-generation";
+    pub const OP: &str = "x-thalamus-op";
+    pub const CONFLICT: &str = "x-thalamus-conflict";
+}
+
 /// Why a call to the server failed.
 #[derive(Debug)]
 pub enum ClientError {
@@ -42,22 +70,45 @@ const JSON_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) struct Http {
     base: String,
     authorization: String,
+    /// Through a holder: the generation the token is for, as its header value, or `None`
+    /// for a read-only grant.
+    holder: Option<Option<String>>,
     client: Client<HttpConnector, Full<Bytes>>,
 }
+
+/// Whether `base_url` is a loopback HTTP origin with a port and nothing else.
+fn loopback_origin(base_url: &str) -> bool {
+    let Ok(uri) = base_url.parse::<Uri>() else {
+        return false;
+    };
+    uri.scheme_str() == Some("http")
+        && uri
+            .host()
+            .is_some_and(|host| matches!(host, "127.0.0.1" | "[::1]"))
+        && uri.port_u16().is_some()
+        && uri.path() == "/"
+        && uri.query().is_none()
+}
+
+/// The op-conflict key of a mutation at `path`: the inputs a session admits (a prompt, a
+/// synthetic message, a compaction) must not run while an earlier one's outcome is unknown.
+fn conflict_of(method: &str, path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/session/")?;
+    let (session, action) = rest.split_once('/')?;
+    (method == "POST" && matches!(action, "prompt" | "synthetic" | "compact"))
+        .then(|| format!("session:{session}:input"))
+}
+
+fn op_id() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 impl Http {
     pub(crate) fn new(endpoint: ServerEndpoint) -> Result<Self, ClientError> {
-        let uri: Uri = endpoint
-            .base_url
-            .parse()
-            .map_err(|_| ClientError::InvalidEndpoint)?;
-        let host = uri.host().ok_or(ClientError::InvalidEndpoint)?;
-        if uri.scheme_str() != Some("http")
-            || !matches!(host, "127.0.0.1" | "[::1]")
-            || uri.port_u16().is_none()
-            || uri.path() != "/"
-            || uri.query().is_some()
-            || endpoint.password.is_empty()
-        {
+        if !loopback_origin(&endpoint.base_url) || endpoint.password.is_empty() {
             return Err(ClientError::InvalidEndpoint);
         }
         Ok(Self {
@@ -67,6 +118,19 @@ impl Http {
                 base64::engine::general_purpose::STANDARD
                     .encode(format!("opencode:{}", endpoint.password))
             ),
+            holder: None,
+            client: Client::builder(TokioExecutor::new()).build_http(),
+        })
+    }
+
+    pub(crate) fn through_holder(endpoint: HolderEndpoint) -> Result<Self, ClientError> {
+        if !loopback_origin(&endpoint.base_url) || endpoint.token.is_empty() {
+            return Err(ClientError::InvalidEndpoint);
+        }
+        Ok(Self {
+            base: endpoint.base_url.trim_end_matches('/').into(),
+            authorization: format!("Bearer {}", endpoint.token),
+            holder: Some(endpoint.generation.map(|generation| generation.to_string())),
             client: Client::builder(TokioExecutor::new()).build_http(),
         })
     }
@@ -81,11 +145,23 @@ impl Http {
             .transpose()
             .map_err(|_| ClientError::InvalidResponse)?
             .unwrap_or_default();
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.base))
             .header(header::AUTHORIZATION, &self.authorization)
-            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(generation) = &self.holder {
+            if let Some(generation) = generation {
+                request = request.header(holder_headers::GENERATION, generation);
+            }
+            if method != "GET" && method != "HEAD" {
+                request = request.header(holder_headers::OP, op_id());
+                if let Some(conflict) = conflict_of(method, path) {
+                    request = request.header(holder_headers::CONFLICT, conflict);
+                }
+            }
+        }
+        let request = request
             .body(Full::new(Bytes::from(bytes)))
             .map_err(|_| ClientError::InvalidResponse)?;
         self.client

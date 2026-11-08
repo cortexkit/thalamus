@@ -10,7 +10,7 @@
 //! nonce, so the secret itself never crosses the connection and an answer can't be replayed
 //! on another connection.
 
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::io;
 use std::path::Path;
 
@@ -49,20 +49,11 @@ fn hex(bytes: &[u8]) -> String {
 
 /// HMAC-SHA256 (RFC 2104) of `message` under `key`.
 fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut block = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        block[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha256::new();
-    inner.update(block.map(|b| b ^ 0x36));
-    inner.update(message);
-    let mut outer = Sha256::new();
-    outer.update(block.map(|b| b ^ 0x5c));
-    outer.update(inner.finalize());
-    outer.finalize().into()
+    use hmac::Mac;
+    // HMAC takes a key of any length, so making one never fails.
+    let mut mac = hmac::Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(message);
+    mac.finalize().into_bytes().into()
 }
 
 /// The answer to the challenge `nonce` under `secret`.
@@ -75,20 +66,22 @@ pub fn proof(secret: &str, nonce: &str) -> String {
 
 /// Whether `answer` proves `secret` for `nonce`, compared in constant time.
 pub fn verify(secret: &str, nonce: &str, answer: &str) -> bool {
-    let expected = proof(secret, nonce);
-    expected.len() == answer.len()
-        && expected
-            .bytes()
-            .zip(answer.bytes())
-            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-            == 0
+    same_secret(&proof(secret, nonce), answer)
+}
+
+/// Whether `given` equals `expected`, compared in constant time, so the time an answer takes
+/// says nothing about how much of a guess was right. Lengths may differ: every secret, proof
+/// and token here has a fixed length, so a length leaks nothing.
+pub fn same_secret(expected: &str, given: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    expected.len() == given.len() && bool::from(expected.as_bytes().ct_eq(given.as_bytes()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// RFC 4231 test case 2, so the hand-written HMAC is the standard one.
+    /// RFC 4231 test case 2, so the proof is the standard HMAC-SHA256.
     #[test]
     fn hmac_matches_the_rfc_4231_vector() {
         assert_eq!(

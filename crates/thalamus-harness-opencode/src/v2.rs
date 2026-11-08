@@ -2,7 +2,7 @@
 //! hosts many sessions, so every call names its session. Routes and shapes are read from
 //! OpenCode 2.2.3's `packages/protocol/src/groups/session.ts` and `message.ts`; each
 //! answer arrives as `{data: ...}`.
-use crate::http::{segment, ClientError, Http, ServerEndpoint};
+use crate::http::{segment, ClientError, HolderEndpoint, Http, ServerEndpoint};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -21,6 +21,13 @@ impl Client {
     pub fn new(endpoint: ServerEndpoint) -> Result<Self, ClientError> {
         Ok(Self {
             http: Http::new(endpoint)?,
+        })
+    }
+
+    /// A client of a server its holder keeps, through the holder's host-call listener.
+    pub fn through_holder(endpoint: HolderEndpoint) -> Result<Self, ClientError> {
+        Ok(Self {
+            http: Http::through_holder(endpoint)?,
         })
     }
 

@@ -81,6 +81,10 @@ libc = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true, features = ["compress"] }
+# The holder's control proof (HMAC-SHA256) and its constant-time comparisons of secrets
+# and bearer tokens.
+hmac = "0.12"
+subtle = "2.6"
 hyper-rustls = { workspace = true }
 # The Claude Code gateway sends each request with a Claude subscription read from the
 # vault: the vault client reads the token, and the shared Anthropic policy names the

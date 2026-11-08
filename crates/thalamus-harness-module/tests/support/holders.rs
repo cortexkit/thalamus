@@ -21,6 +21,7 @@ use thalamus_harness_module::holder::{
     host_calls::ControlSpec,
     plugin::PluginLink,
     protocol::{FromHolder, OpState},
+    proxy::ProxyGrant,
     record::{self, Absence, ExitReason, HolderRecord},
 };
 
@@ -31,6 +32,7 @@ const HTTP_HOST: &str = "THALAMUS_TEST_HOLDER_HTTP_HOST";
 const HOST_PASSWORD: &str = "THALAMUS_TEST_HOST_PASSWORD";
 const PLUGIN_URL: &str = "THALAMUS_TEST_PLUGIN_URL";
 const PLUGIN_TOKEN: &str = "THALAMUS_TEST_PLUGIN_TOKEN";
+const PLUGIN_TOKEN_FD: &str = "THALAMUS_TEST_PLUGIN_TOKEN_FD";
 
 /// How long a stop may take: the keeper's SIGTERM-then-SIGKILL grace, the margin until the
 /// host is proven gone, and the holder's own exit after its keeper's.
@@ -273,6 +275,7 @@ impl Rig {
             plugin_link: Some(PluginLink {
                 url_variable: PLUGIN_URL.into(),
                 token_variable: PLUGIN_TOKEN.into(),
+                token_fd_variable: None,
             }),
             control: Some(ControlSpec {
                 username: "opencode".into(),
@@ -1185,6 +1188,7 @@ fn an_orphaned_holder_stops_its_host_and_records_orphan_stop() {
 ///   caller was still there (`answered`) or had gone (`cancelled`).
 /// - `POST /mutate?name=&mode=`: appends a line to `mutations-<name>`; with `mode=lost` it
 ///   closes the connection without an answer, after taking effect.
+/// - `GET /raw`: [`RAW_ANSWER`], byte for byte.
 ///
 /// It also writes the plugin listener's address and token from its environment to
 /// `plugin-link`. Run in the test runner itself it does nothing.
@@ -1200,7 +1204,14 @@ fn standin_http_host() {
         "Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"))
     );
-    if let (Ok(url), Ok(token)) = (std::env::var(PLUGIN_URL), std::env::var(PLUGIN_TOKEN)) {
+    // A token handed through an inherited pipe is read from the pipe, to its end.
+    let piped = std::env::var(PLUGIN_TOKEN_FD)
+        .ok()
+        .map(|fd| std::fs::read_to_string(format!("/proc/self/fd/{fd}")).unwrap());
+    if let (Ok(url), Some(token)) = (
+        std::env::var(PLUGIN_URL),
+        piped.or_else(|| std::env::var(PLUGIN_TOKEN).ok()),
+    ) {
         std::fs::write(
             markers.join("plugin-link"),
             json!({"url": url, "token": token}).to_string(),
@@ -1228,6 +1239,9 @@ fn standin_http_host() {
 }
 
 type Streams = std::sync::Mutex<(u64, Vec<std::net::TcpStream>)>;
+
+/// An answer whose bytes a reader that decodes and re-encodes JSON would change.
+const RAW_ANSWER: &str = "{\"zeta\": 1,  \"alpha\": [2, 1]}";
 
 fn append_line(path: &std::path::Path, line: &str) {
     use std::io::Write;
@@ -1337,6 +1351,15 @@ fn serve_http(
             )
             .unwrap();
             respond(&mut stream, 200, json!({"read": param("tag")}));
+        }
+        ("GET", "/raw") => {
+            // Bytes a re-encoding reader would change: keys out of order, spacing kept.
+            let body = RAW_ANSWER;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
         }
         ("POST", "/mutate") => {
             append_line(
@@ -1718,4 +1741,361 @@ fn a_displaced_instance_s_reads_are_cancelled() {
         std::fs::read_to_string(rig.markers.join("read-quick")).unwrap(),
         "answered"
     );
+}
+
+/// One call to the holder's host-call listener under `grant`, made for `generation` (none
+/// for a read-only grant), with `extra` headers: its status, its headers and its body.
+fn proxy_call(
+    grant: &ProxyGrant,
+    generation: Option<u64>,
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+) -> (u16, String, Vec<u8>) {
+    use std::io::{Read, Write};
+    let address = grant.endpoint.strip_prefix("http://").unwrap();
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {}\r\nconnection: close\r\ncontent-length: 2\r\ncontent-type: application/json\r\n",
+        grant.token
+    );
+    if let Some(generation) = generation {
+        head.push_str(&format!("x-thalamus-generation: {generation}\r\n"));
+    }
+    for (name, value) in extra {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n{}");
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    let split = answer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or(answer.len());
+    let head = String::from_utf8_lossy(&answer[..split]).into_owned();
+    let mut body = answer[(split + 4).min(answer.len())..].to_vec();
+    if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        body = dechunk(&body);
+    }
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or(0);
+    (status, head, body)
+}
+
+/// A chunked body's content.
+fn dechunk(mut chunked: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    loop {
+        let Some(end) = chunked.windows(2).position(|window| window == b"\r\n") else {
+            return body;
+        };
+        let size = usize::from_str_radix(
+            String::from_utf8_lossy(&chunked[..end])
+                .split(';')
+                .next()
+                .unwrap()
+                .trim(),
+            16,
+        )
+        .unwrap_or(0);
+        if size == 0 {
+            return body;
+        }
+        let start = end + 2;
+        body.extend_from_slice(&chunked[start..(start + size).min(chunked.len())]);
+        chunked = &chunked[(start + size + 2).min(chunked.len())..];
+    }
+}
+
+fn error_code(body: &[u8]) -> String {
+    serde_json::from_slice::<Value>(body).unwrap_or_default()["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Host calls go through the holder's host-call listener with the token the holder issued
+/// to the attached generation; the module never holds the host's address or password.
+/// Answers pass through byte for byte. A mutation needs its op id, is kept as an op record
+/// and answered from it when its id comes again, never sent twice. Once a newer instance
+/// attaches, the displaced instance's token is refused before the host sees anything: its
+/// mutations never reach the host, and its read in flight is cancelled.
+#[test]
+fn host_calls_go_through_the_holder_at_the_attached_generation() {
+    let rig = Rig::new("holder-proxy");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        let grant = a
+            .proxy
+            .clone()
+            .expect("a host with a control listener gives a grant");
+        let call = {
+            let grant = grant.clone();
+            move |generation,
+                  method: &'static str,
+                  path: &'static str,
+                  extra: Vec<(&'static str, &'static str)>| {
+                let grant = grant.clone();
+                tokio::task::spawn_blocking(move || {
+                    proxy_call(&grant, generation, method, path, &extra)
+                })
+            }
+        };
+        let (status, _, body) = call(Some(1), "GET", "/raw", vec![]).await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, RAW_ANSWER.as_bytes(), "the answer was re-encoded");
+        let (status, _, body) = call(Some(1), "GET", "/read?delay_ms=0&tag=quick", vec![])
+            .await
+            .unwrap();
+        assert_eq!((status, error_code(&body)), (200, String::new()));
+
+        let (status, _, body) = call(Some(1), "POST", "/mutate?name=bare", vec![])
+            .await
+            .unwrap();
+        assert_eq!((status, error_code(&body).as_str()), (400, "missing_op"));
+        let (status, _, _) = call(
+            Some(1),
+            "POST",
+            "/mutate?name=m1",
+            vec![("x-thalamus-op", "op-1")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        let (status, head, body) = call(
+            Some(1),
+            "POST",
+            "/mutate?name=m1",
+            vec![("x-thalamus-op", "op-1")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("x-thalamus-op-replayed: true"),
+            "{head}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["done"],
+            "m1"
+        );
+        let forged = ProxyGrant {
+            endpoint: grant.endpoint.clone(),
+            token: "0".repeat(64),
+        };
+        let (status, _, body) = tokio::task::spawn_blocking(move || {
+            proxy_call(
+                &forged,
+                Some(1),
+                "POST",
+                "/mutate?name=forged",
+                &[("x-thalamus-op", "op-f")],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!((status, error_code(&body).as_str()), (401, "unauthorized"));
+
+        // A read the displaced instance has in flight when the next one attaches.
+        let slow = call(Some(1), "GET", "/read?delay_ms=1500&tag=slow", vec![]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let b = client::hello(&credentials, "instance-b", 2).await.unwrap();
+        let (status, _, body) = slow.await.unwrap();
+        assert!(
+            status != 200 || !error_code(&body).is_empty(),
+            "the displaced instance's read was answered: {status}"
+        );
+        let marker = rig.markers.join("read-slow");
+        wait_until(Duration::from_secs(5), "the slow read's end", || {
+            marker.exists()
+        });
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "cancelled");
+
+        let (status, _, body) = call(
+            Some(1),
+            "POST",
+            "/mutate?name=stale",
+            vec![("x-thalamus-op", "op-2")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (409, "stale_generation")
+        );
+        let (status, _, body) = call(Some(1), "GET", "/read?delay_ms=0&tag=stale", vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (409, "stale_generation")
+        );
+        let current = b.proxy.clone().unwrap();
+        assert_ne!(current.token, grant.token);
+        let (status, _, _) = tokio::task::spawn_blocking(move || {
+            proxy_call(
+                &current,
+                Some(2),
+                "POST",
+                "/mutate?name=current",
+                &[("x-thalamus-op", "op-3")],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 200);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    assert_eq!(rig.mutations("m1"), 1, "a replayed op was sent again");
+    assert_eq!(rig.mutations("current"), 1);
+    for never in ["bare", "forged", "stale"] {
+        assert_eq!(rig.mutations(never), 0, "the host received {never}");
+    }
+    assert!(
+        !rig.markers.join("read-stale").exists(),
+        "the host received the displaced instance's read"
+    );
+}
+
+/// A mutation whose answer is lost after it reached the host is `unknown`: its op id is
+/// answered from the record and never sent again, and work naming its conflict key is
+/// refused, never sent, until an instance resolves it.
+#[test]
+fn an_unknown_proxied_mutation_blocks_conflicting_work_and_is_never_resent() {
+    let rig = Rig::new("holder-proxy-ops");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        let grant = a.proxy.clone().unwrap();
+        let call = move |path: &'static str, op: &'static str| {
+            let grant = grant.clone();
+            tokio::task::spawn_blocking(move || {
+                proxy_call(
+                    &grant,
+                    Some(1),
+                    "POST",
+                    path,
+                    &[("x-thalamus-op", op), ("x-thalamus-conflict", "session-1")],
+                )
+            })
+        };
+        let (status, _, body) = call("/mutate?name=lost&mode=lost", "op-lost")
+            .await
+            .unwrap();
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (502, "outcome_unknown")
+        );
+        assert_eq!(a.op("op-lost").await.unwrap().state, OpState::Unknown);
+        let (status, _, body) = call("/mutate?name=lost&mode=lost", "op-lost")
+            .await
+            .unwrap();
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (409, "outcome_unknown")
+        );
+        let (status, _, body) = call("/mutate?name=after", "op-after").await.unwrap();
+        assert_eq!(
+            (status, error_code(&body).as_str()),
+            (409, "blocked_by_unknown_op")
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(rig.mutations("lost"), 1, "the unknown op was sent again");
+        assert_eq!(
+            rig.mutations("after"),
+            0,
+            "conflicting work ran behind an unknown op"
+        );
+        a.resolve("op-lost", json!({"seen": true})).await.unwrap();
+        let (status, _, _) = call("/mutate?name=after", "op-after").await.unwrap();
+        assert_eq!(status, 200);
+    });
+    assert_eq!(rig.mutations("after"), 1);
+}
+
+/// A reader outside any module instance reads through a read-only grant: it can't change
+/// the host, and its grant ends when its connection to the holder closes.
+#[test]
+fn a_read_grant_reads_only_and_ends_with_its_connection() {
+    let rig = Rig::new("holder-proxy-reader");
+    rig.launch(&rig.http_spec()).unwrap();
+    wait_for_host(&rig);
+    let credentials = rig.credentials();
+    runtime().block_on(async {
+        let (grant, connection) = client::read_grant(&credentials).await.unwrap();
+        let reader = grant.clone();
+        let (status, _, body) =
+            tokio::task::spawn_blocking(move || proxy_call(&reader, None, "GET", "/raw", &[]))
+                .await
+                .unwrap();
+        assert_eq!((status, body.as_slice()), (200, RAW_ANSWER.as_bytes()));
+        let reader = grant.clone();
+        let (status, _, body) = tokio::task::spawn_blocking(move || {
+            proxy_call(
+                &reader,
+                None,
+                "POST",
+                "/mutate?name=reader",
+                &[("x-thalamus-op", "op-r")],
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!((status, error_code(&body).as_str()), (403, "read_only"));
+        drop(connection);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (status, _, body) =
+            tokio::task::spawn_blocking(move || proxy_call(&grant, None, "GET", "/raw", &[]))
+                .await
+                .unwrap();
+        assert_eq!((status, error_code(&body).as_str()), (401, "unauthorized"));
+    });
+    assert_eq!(rig.mutations("reader"), 0);
+}
+
+/// With `token_fd_variable`, the plugin's token reaches the host through an inherited pipe,
+/// never its environment, and the token read from the pipe is the one the holder's plugin
+/// listener takes.
+#[test]
+fn the_plugin_token_reaches_the_host_through_an_inherited_pipe() {
+    let rig = Rig::new("holder-token-pipe");
+    let mut spec = rig.http_spec();
+    spec.plugin_link.as_mut().unwrap().token_fd_variable = Some(PLUGIN_TOKEN_FD.into());
+    rig.launch(&spec).unwrap();
+    let record = wait_for_host(&rig);
+    let (url, token) = rig.plugin_link();
+    assert_eq!(token.len(), 64);
+    let environ = std::fs::read(format!(
+        "/proc/{}/environ",
+        record.host.as_ref().unwrap().identity.pid
+    ))
+    .unwrap();
+    let environ = String::from_utf8_lossy(&environ);
+    assert!(
+        !environ.contains(&token),
+        "the token is in the host's environment"
+    );
+    assert!(
+        !environ.contains(&format!("{PLUGIN_TOKEN}=")),
+        "the token variable is set"
+    );
+    // No instance attached: an authorized plugin call is told the module is recovering,
+    // an unauthorized one is refused.
+    let (status, body) = plugin_call(&url, Some(&token), "{}");
+    assert_eq!((status, body.contains("recovering")), (503, true), "{body}");
+    let (status, _) = plugin_call(&url, Some(&"0".repeat(64)), "{}");
+    assert_eq!(status, 401);
 }

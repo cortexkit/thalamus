@@ -40,6 +40,11 @@
 //! `mutate` and `plugin_response` may also open a connection of their own, with the proof,
 //! and are fenced by generation the same way.
 //!
+//! A host with an HTTP control listener is called through the holder's host-call listener
+//! instead ([`super::proxy`]): `welcome` carries a bearer token for it that is good for that
+//! instance's generation only. `read_grant` opens a connection that holds a read-only grant
+//! for it, for a reader outside any module instance.
+//!
 //! The protocol is versioned and negotiated, because a holder outlives the module build that
 //! launched it: a client picks a version from the challenge's list, and the holder refuses
 //! one it doesn't serve with `protocol_unsupported`.
@@ -98,6 +103,16 @@ pub enum FromHolder {
         /// Op records not yet done, which pass to this instance.
         #[serde(default)]
         ops: Vec<OpRecord>,
+        /// Where this instance makes its host calls, for a host with a control listener:
+        /// the holder's host-call listener and a bearer token good for this generation only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proxy: Option<super::proxy::ProxyGrant>,
+    },
+    /// A read-only grant on the host-call listener, good while the connection that asked
+    /// for it stays open.
+    Granted {
+        protocol: String,
+        grant: super::proxy::ProxyGrant,
     },
     /// One of the host's events, at its position in the holder's stream.
     Event {
@@ -177,6 +192,13 @@ pub enum ToHolder {
         instance: String,
         generation: u64,
     },
+    /// A read-only grant on the host-call listener, for a reader outside any module
+    /// instance (an offline command). It attaches nothing and changes nothing; the grant
+    /// ends when this connection closes.
+    ReadGrant {
+        protocol: String,
+        proof: String,
+    },
     Stop {
         #[serde(default)]
         protocol: Option<String>,
@@ -254,6 +276,7 @@ impl ToHolder {
     pub fn credentials(&self) -> Option<(&str, &str)> {
         match self {
             Self::Describe { protocol, proof }
+            | Self::ReadGrant { protocol, proof }
             | Self::Hello {
                 protocol, proof, ..
             } => Some((protocol, proof)),
@@ -292,6 +315,16 @@ pub mod code {
     pub const NO_SUCH_OP: &str = "no_such_op";
     /// The host's control listener isn't known (yet), or the holder has no host calls.
     pub const HOST_UNREACHABLE: &str = "host_unreachable";
+    /// A host call on the host-call listener without a valid bearer token.
+    pub const UNAUTHORIZED: &str = "unauthorized";
+    /// A mutation on the host-call listener without its op id.
+    pub const MISSING_OP: &str = "missing_op";
+    /// A mutation under a read-only grant.
+    pub const READ_ONLY: &str = "read_only";
+    /// The mutation may have taken effect, and its answer is lost.
+    pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
+    /// The mutation never reached the host, so it had no effect.
+    pub const NOT_SENT: &str = "not_sent";
 }
 
 /// Write `message` as one line.

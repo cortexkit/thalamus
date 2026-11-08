@@ -24,6 +24,12 @@ pub const CALL_WITHIN: Duration = Duration::from_secs(60);
 /// The largest answer the holder takes from its host for one call.
 pub const ANSWER_BYTES: usize = 32 << 20;
 
+/// How long the host's event stream may stay silent before the holder takes the connection
+/// for dead and connects again, reporting a break. OpenCode 2.2.3 sends a `: heartbeat`
+/// comment on an idle stream about every 15 s, so a live connection is never this quiet; a
+/// half-open one is (the machine slept, or a stalled host kept the socket open).
+pub const EVENTS_IDLE: Duration = Duration::from_secs(180);
+
 /// How the holder reaches its host, as the launch spec says.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ControlSpec {
@@ -56,7 +62,14 @@ impl std::fmt::Display for CallError {
 
 /// Ends a call's connection to the host when dropped: a cancelled call closes its socket,
 /// so the host sees the caller gone.
-struct Connection(tokio::task::JoinHandle<()>);
+pub struct Connection(tokio::task::JoinHandle<()>);
+
+impl Connection {
+    /// Ends the connection from elsewhere, as dropping it would.
+    pub fn abort_handle(&self) -> tokio::task::AbortHandle {
+        self.0.abort_handle()
+    }
+}
 
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -65,6 +78,7 @@ impl Drop for Connection {
 }
 
 /// The host's control listener, once announced, and the authorization it takes.
+#[derive(Clone)]
 pub struct HostControl {
     address: tokio::sync::watch::Receiver<Option<String>>,
     authorization: String,
@@ -72,12 +86,14 @@ pub struct HostControl {
 
 impl HostControl {
     /// Follow `output`, the host's stdout, for the listener it announces, copying every line
-    /// to `log`. Answers the control, whose calls wait for the announcement.
+    /// to `log` with each of `secrets` (the host's password, its plugin's token) masked.
+    /// Answers the control, whose calls wait for the announcement.
     pub fn follow(
         output: std::process::ChildStdout,
         mut log: std::fs::File,
         username: &str,
         password: &str,
+        secrets: Vec<String>,
     ) -> Self {
         let (announce, address) = tokio::sync::watch::channel(None);
         std::thread::spawn(move || {
@@ -89,7 +105,11 @@ impl HostControl {
                     Ok(0) | Err(_) => return,
                     Ok(_) => {}
                 }
-                let _ = log.write_all(line.as_bytes());
+                let mut copied = line.clone();
+                for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+                    copied = copied.replace(secret.as_str(), "[redacted]");
+                }
+                let _ = log.write_all(copied.as_bytes());
                 if announce.borrow().is_none() {
                     if let Some(found) = announced(&line) {
                         let _ = announce.send(Some(found));
@@ -105,6 +125,21 @@ impl HostControl {
                 base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
             ),
         }
+    }
+
+    /// The announced port, once the host announced one.
+    pub fn port(&self) -> Option<u16> {
+        self.address
+            .borrow()
+            .as_deref()
+            .and_then(|address| address.rsplit_once(':'))
+            .and_then(|(_, port)| port.parse().ok())
+    }
+
+    /// The announced port, waiting for it up to [`ANNOUNCE_WITHIN`].
+    pub async fn announced_port(&self) -> Option<u16> {
+        self.address().await.ok()?;
+        self.port()
     }
 
     /// The announced `127.0.0.1:<port>`, waiting for it up to [`ANNOUNCE_WITHIN`].
@@ -125,36 +160,64 @@ impl HostControl {
         body: Option<&Value>,
         accept: Option<&str>,
     ) -> Result<(hyper::Response<hyper::body::Incoming>, Connection), CallError> {
-        let address = self.address().await?;
-        let stream = tokio::net::TcpStream::connect(&address)
-            .await
-            .map_err(|error| CallError::NotSent(error.to_string()))?;
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-                .await
-                .map_err(|error| CallError::NotSent(error.to_string()))?;
-        let connection = Connection(tokio::spawn(async move {
-            let _ = connection.await;
-        }));
         let bytes = match body {
             Some(body) => {
                 serde_json::to_vec(body).map_err(|e| CallError::NotSent(e.to_string()))?
             }
             None => Vec::new(),
         };
+        let mut headers = Vec::new();
+        if body.is_some() {
+            headers.push((
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/json"),
+            ));
+        }
+        if let Some(accept) = accept {
+            let accept = header::HeaderValue::from_str(accept)
+                .map_err(|error| CallError::NotSent(error.to_string()))?;
+            headers.push((header::ACCEPT, accept));
+        }
+        self.open(method, path, &headers, Full::new(Bytes::from(bytes)))
+            .await
+    }
+
+    /// Send one request to the host with `headers` and `body`, which streams through
+    /// unchanged, and answer the response as it arrives, its body still streaming. The
+    /// request is authorized with the host's password, which never leaves the holder.
+    /// Dropping the returned [`Connection`] ends the call, so the host sees its caller gone.
+    pub async fn open<B>(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(header::HeaderName, header::HeaderValue)],
+        body: B,
+    ) -> Result<(hyper::Response<hyper::body::Incoming>, Connection), CallError>
+    where
+        B: hyper::body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let address = self.address().await?;
+        let stream = tokio::net::TcpStream::connect(&address)
+            .await
+            .map_err(|error| CallError::NotSent(error.to_string()))?;
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake::<_, B>(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .map_err(|error| CallError::NotSent(error.to_string()))?;
+        let connection = Connection(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
         let mut request = hyper::Request::builder()
             .method(method)
             .uri(path)
             .header(header::HOST, &address)
             .header(header::AUTHORIZATION, &self.authorization);
-        if body.is_some() {
-            request = request.header(header::CONTENT_TYPE, "application/json");
-        }
-        if let Some(accept) = accept {
-            request = request.header(header::ACCEPT, accept);
+        for (name, value) in headers {
+            request = request.header(name, value);
         }
         let request = request
-            .body(Full::new(Bytes::from(bytes)))
+            .body(body)
             .map_err(|error| CallError::NotSent(error.to_string()))?;
         // From here the request may have reached the host: a failure is a lost answer.
         let response = sender
@@ -207,7 +270,10 @@ impl HostControl {
                     let mut body = response.into_body();
                     let mut pending = Vec::new();
                     let mut data: Vec<String> = Vec::new();
-                    while let Some(frame) = body.frame().await {
+                    // A stream that stays silent past the idle bound is taken for dead.
+                    while let Ok(Some(frame)) =
+                        tokio::time::timeout(EVENTS_IDLE, body.frame()).await
+                    {
                         let Ok(frame) = frame else { break };
                         let Ok(chunk) = frame.into_data() else {
                             continue;

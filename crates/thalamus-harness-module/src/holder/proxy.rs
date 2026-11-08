@@ -1,0 +1,705 @@
+//! The holder's host-call listener: the one way a module instance calls a host that has an
+//! HTTP control listener (the shared OpenCode 2 server).
+//!
+//! Only the holder knows the host's address and password. A module instance gets this
+//! listener's address and a bearer token in its `welcome`; the token is good for that
+//! instance's generation alone, and every request also names the generation it was made
+//! for ([`GENERATION_HEADER`]). The holder adds the host's password and passes each request
+//! and its answer through unchanged, bodies streamed both ways and never re-encoded, so a
+//! reader that checks the host's own bytes still can.
+//!
+//! - **Reads** (`GET`, `HEAD`) are forwarded. When a newer instance attaches, the displaced
+//!   instance's reads still open are cancelled: their connection to the host closes, so the
+//!   host sees its caller gone, and their answers stop.
+//! - **Mutations** (every other method) carry an op id ([`OP_HEADER`]), and one without is
+//!   refused. Each is kept as an op record, as the control protocol's `mutate` keeps one:
+//!   `done` with the host's answer, `done` with `not_sent` when it never reached the host,
+//!   or `unknown` when it may have taken effect and its answer is lost. An op id already
+//!   taken is answered from its record and never sent again; work naming the conflict key
+//!   ([`CONFLICT_HEADER`]) of an `unknown` op is refused until the instance resolves it. A
+//!   mutation runs on to its end on its own task, so a caller that gives up, or an instance
+//!   that is displaced, never cuts an op short.
+//! - A request from a displaced generation, or with a token the holder never issued, is
+//!   refused before the host sees anything. Every refusal reads the request's body first, so
+//!   the connection is never reset under a caller still writing.
+//!
+//! A reader outside any module instance (an offline command) asks for a read-only grant on
+//! the control protocol (`read_grant`); it may read, never mutate, and its grant and its
+//! reads end when the connection that asked for it closes.
+
+use super::host_calls::{CallError, Connection, HostControl, CALL_WITHIN};
+use super::process::Holder;
+use super::protocol::{code, OpRecord, OpState};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::{header, Request, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+/// The generation a request is made for.
+pub const GENERATION_HEADER: &str = "x-thalamus-generation";
+/// A mutation's op id.
+pub const OP_HEADER: &str = "x-thalamus-op";
+/// What a mutation does, so a reused op id asking for something else is refused. Absent,
+/// the method and path stand for it.
+pub const FINGERPRINT_HEADER: &str = "x-thalamus-fingerprint";
+/// Work that must not run while an earlier op naming the same key is `unknown`.
+pub const CONFLICT_HEADER: &str = "x-thalamus-conflict";
+/// Set on an answer taken from an op record rather than from the host just now.
+pub const REPLAYED_HEADER: &str = "x-thalamus-op-replayed";
+
+/// How much of a mutation's answer its op record keeps. A longer answer still reaches the
+/// caller whole; the record keeps its status and notes the body as too long.
+pub const OP_ANSWER_BYTES: usize = 1 << 20;
+
+/// How much of a refused request's body is read, and for how long, before the refusal.
+const REFUSED_BODY_BYTES: usize = 16 << 20;
+const REFUSED_BODY_WITHIN: Duration = Duration::from_secs(10);
+
+/// How many displaced generations' tokens the holder remembers, so a request carrying one
+/// is told its generation is stale rather than that it was never admitted.
+const RETIRED_TOKENS: usize = 16;
+
+/// Where a module instance, or a reader, makes its host calls.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyGrant {
+    /// `http://127.0.0.1:<port>`.
+    pub endpoint: String,
+    pub token: String,
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The body of every answer this listener gives.
+pub struct ProxyBody(Pin<Box<dyn Body<Data = Bytes, Error = BoxError> + Send>>);
+
+impl Body for ProxyBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        self.0.as_mut().poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.0.size_hint()
+    }
+}
+
+impl ProxyBody {
+    fn full(bytes: Vec<u8>) -> Self {
+        Self(Box::pin(
+            Full::new(Bytes::from(bytes)).map_err(|never| match never {}),
+        ))
+    }
+
+    /// The host's answer, passed through as it arrives, holding the call's connection to
+    /// the host open until the answer is read or dropped.
+    fn forwarded(body: Incoming, connection: Connection) -> Self {
+        Self(Box::pin(Guarded {
+            body,
+            _connection: connection,
+        }))
+    }
+
+    /// Frames handed over by a mutation's own task.
+    fn channel(frames: tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, BoxError>>) -> Self {
+        Self(Box::pin(Channel(frames)))
+    }
+}
+
+/// A forwarded answer's body together with the connection it arrives on.
+struct Guarded {
+    body: Incoming,
+    _connection: Connection,
+}
+
+impl Body for Guarded {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        Pin::new(&mut self.body)
+            .poll_frame(cx)
+            .map_err(|error| Box::new(error) as BoxError)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+struct Channel(tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, BoxError>>);
+
+impl Body for Channel {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+/// Who a request comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Caller {
+    /// The module instance attached at this generation.
+    Instance(u64),
+    /// A reader holding this read-only grant.
+    Reader(u64),
+}
+
+#[derive(Default)]
+struct Grants {
+    /// The attached generation and the token issued to it.
+    current: Option<(u64, String)>,
+    /// Tokens of displaced generations, newest last.
+    retired: Vec<(u64, String)>,
+    /// Read-only grants, by grant id.
+    readers: BTreeMap<u64, String>,
+    next_reader: u64,
+    /// Reads in flight, by who made them, so they can be cancelled.
+    reads: Vec<(Caller, tokio::task::AbortHandle)>,
+}
+
+pub(super) struct Proxy {
+    pub endpoint: String,
+    grants: Mutex<Grants>,
+}
+
+impl Proxy {
+    pub(super) fn new(endpoint: String) -> Self {
+        Self {
+            endpoint,
+            grants: Mutex::new(Grants::default()),
+        }
+    }
+
+    fn grants(&self) -> std::sync::MutexGuard<'_, Grants> {
+        self.grants.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Issue the token for the instance now attached at `generation`. The displaced
+    /// generation's token is retired, and its reads still in flight are cancelled.
+    pub(super) fn grant(&self, generation: u64) -> ProxyGrant {
+        let token = super::secret::random_hex(32);
+        let mut grants = self.grants();
+        if let Some(previous) = grants.current.replace((generation, token.clone())) {
+            if previous.0 != generation {
+                grants.retired.push(previous);
+                let excess = grants.retired.len().saturating_sub(RETIRED_TOKENS);
+                grants.retired.drain(..excess);
+            }
+        }
+        grants.reads.retain(|(caller, read)| {
+            let displaced = matches!(caller, Caller::Instance(made) if *made < generation);
+            if displaced {
+                read.abort();
+            }
+            !displaced && !read.is_finished()
+        });
+        ProxyGrant {
+            endpoint: self.endpoint.clone(),
+            token,
+        }
+    }
+
+    /// A read-only grant and its id, for [`Self::revoke_reader`].
+    pub(super) fn grant_reader(&self) -> (u64, ProxyGrant) {
+        let token = super::secret::random_hex(32);
+        let mut grants = self.grants();
+        grants.next_reader += 1;
+        let id = grants.next_reader;
+        grants.readers.insert(id, token.clone());
+        (
+            id,
+            ProxyGrant {
+                endpoint: self.endpoint.clone(),
+                token,
+            },
+        )
+    }
+
+    /// End read-only grant `id` and cancel its reads in flight.
+    pub(super) fn revoke_reader(&self, id: u64) {
+        let mut grants = self.grants();
+        grants.readers.remove(&id);
+        grants.reads.retain(|(caller, read)| {
+            let revoked = *caller == Caller::Reader(id);
+            if revoked {
+                read.abort();
+            }
+            !revoked && !read.is_finished()
+        });
+    }
+
+    /// Who `token`, made for `generation`, belongs to. Every token is compared in constant
+    /// time. A displaced generation's token is refused as stale.
+    fn caller(&self, token: &str, generation: Option<u64>) -> Result<Caller, Refusal> {
+        let grants = self.grants();
+        let same = super::secret::same_secret;
+        if let Some((current, issued)) = &grants.current {
+            if same(issued, token) {
+                return match generation {
+                    Some(generation) if generation == *current => Ok(Caller::Instance(*current)),
+                    _ => Err(Refusal::stale(format!(
+                        "the token is generation {current}'s; the request names {generation:?}"
+                    ))),
+                };
+            }
+        }
+        if let Some((retired, _)) = grants
+            .retired
+            .iter()
+            .find(|(_, issued)| same(issued, token))
+        {
+            return Err(Refusal::stale(format!(
+                "generation {retired} was displaced by a newer instance"
+            )));
+        }
+        if generation.is_none() {
+            if let Some((id, _)) = grants
+                .readers
+                .iter()
+                .find(|(_, issued)| same(issued, token))
+            {
+                return Ok(Caller::Reader(*id));
+            }
+        }
+        Err(Refusal {
+            status: StatusCode::UNAUTHORIZED,
+            code: code::UNAUTHORIZED,
+            message: "no grant matches the token".into(),
+        })
+    }
+
+    /// Track a read in flight under `caller`, unless that caller was displaced or revoked
+    /// meanwhile, in which case the read ends now.
+    fn track(&self, caller: Caller, read: tokio::task::AbortHandle) {
+        let mut grants = self.grants();
+        let still = match caller {
+            Caller::Instance(generation) => {
+                grants.current.as_ref().map(|(current, _)| *current) == Some(generation)
+            }
+            Caller::Reader(id) => grants.readers.contains_key(&id),
+        };
+        if !still {
+            read.abort();
+            return;
+        }
+        grants.reads.retain(|(_, read)| !read.is_finished());
+        grants.reads.push((caller, read));
+    }
+}
+
+/// A request refused before it reached the host.
+struct Refusal {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl Refusal {
+    fn stale(message: String) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: code::STALE_GENERATION,
+            message,
+        }
+    }
+
+    fn answer(self) -> Response<ProxyBody> {
+        json_answer(
+            self.status,
+            &serde_json::json!({"error": self.code, "message": self.message}),
+        )
+    }
+}
+
+fn json_answer(status: StatusCode, body: &serde_json::Value) -> Response<ProxyBody> {
+    let mut response = Response::new(ProxyBody::full(body.to_string().into_bytes()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+/// Read the refused request's body (bounded), then answer the refusal.
+async fn refuse(body: Incoming, refusal: Refusal) -> Response<ProxyBody> {
+    let _ = tokio::time::timeout(
+        REFUSED_BODY_WITHIN,
+        Limited::new(body, REFUSED_BODY_BYTES).collect(),
+    )
+    .await;
+    refusal.answer()
+}
+
+/// Headers that belong to one connection, or to the holder, and are never passed on.
+fn hop_by_hop(name: &header::HeaderName) -> bool {
+    name == header::CONNECTION
+        || name == header::TRANSFER_ENCODING
+        || name == header::CONTENT_LENGTH
+        || name == header::HOST
+        || name == header::AUTHORIZATION
+        || name == header::UPGRADE
+        || name == header::TE
+        || name == header::TRAILER
+        || name.as_str() == "keep-alive"
+        || name.as_str() == "proxy-connection"
+        || name.as_str().starts_with("x-thalamus-")
+}
+
+/// The request headers passed on to the host.
+fn passed_on(headers: &header::HeaderMap) -> Vec<(header::HeaderName, header::HeaderValue)> {
+    headers
+        .iter()
+        .filter(|(name, _)| !hop_by_hop(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+/// The host's answer head, as the caller receives it.
+fn answer_head(
+    status: StatusCode,
+    headers: &header::HeaderMap,
+    body: ProxyBody,
+) -> Response<ProxyBody> {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    for (name, value) in headers {
+        if !hop_by_hop(name) {
+            response.headers_mut().append(name.clone(), value.clone());
+        }
+    }
+    response
+}
+
+fn text_header<'a>(headers: &'a header::HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+pub(super) async fn handle(
+    request: Request<Incoming>,
+    holder: Arc<Holder>,
+    proxy: Arc<Proxy>,
+) -> Result<Response<ProxyBody>, std::convert::Infallible> {
+    let (parts, body) = request.into_parts();
+    let token = text_header(&parts.headers, header::AUTHORIZATION.as_str())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    let generation = match text_header(&parts.headers, GENERATION_HEADER) {
+        None => None,
+        Some(text) => match text.parse::<u64>() {
+            Ok(generation) => Some(generation),
+            Err(_) => {
+                return Ok(refuse(
+                    body,
+                    Refusal {
+                        status: StatusCode::BAD_REQUEST,
+                        code: code::BAD_REQUEST,
+                        message: format!("{GENERATION_HEADER} is not a number"),
+                    },
+                )
+                .await)
+            }
+        },
+    };
+    let caller = match proxy.caller(token, generation) {
+        Ok(caller) => caller,
+        Err(refusal) => return Ok(refuse(body, refusal).await),
+    };
+    let Some(control) = holder.control().cloned() else {
+        return Ok(refuse(
+            body,
+            Refusal {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: code::HOST_UNREACHABLE,
+                message: "this host takes no calls".into(),
+            },
+        )
+        .await);
+    };
+    let path = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| "/".to_owned(), ToString::to_string);
+    let method = parts.method.as_str().to_owned();
+    let headers = passed_on(&parts.headers);
+    if parts.method == hyper::Method::GET || parts.method == hyper::Method::HEAD {
+        return Ok(read(&control, &proxy, caller, &method, &path, &headers, body).await);
+    }
+    let Caller::Instance(generation) = caller else {
+        return Ok(refuse(
+            body,
+            Refusal {
+                status: StatusCode::FORBIDDEN,
+                code: code::READ_ONLY,
+                message: "a read-only grant can't change the host".into(),
+            },
+        )
+        .await);
+    };
+    // Fenced like the control protocol's mutations: only the generation attached now.
+    if let Err((code, message)) = holder.fence(generation) {
+        return Ok(refuse(
+            body,
+            Refusal {
+                status: StatusCode::CONFLICT,
+                code,
+                message,
+            },
+        )
+        .await);
+    }
+    let Some(op_id) = text_header(&parts.headers, OP_HEADER).map(str::to_owned) else {
+        return Ok(refuse(
+            body,
+            Refusal {
+                status: StatusCode::BAD_REQUEST,
+                code: code::MISSING_OP,
+                message: format!("a mutation carries its op id in {OP_HEADER}"),
+            },
+        )
+        .await);
+    };
+    let fingerprint = text_header(&parts.headers, FINGERPRINT_HEADER)
+        .map_or_else(|| format!("{method} {path}"), str::to_owned);
+    let conflict = text_header(&parts.headers, CONFLICT_HEADER).map(str::to_owned);
+    match holder.admit_op(&op_id, fingerprint, conflict) {
+        Err((code, message)) => Ok(refuse(
+            body,
+            Refusal {
+                status: StatusCode::CONFLICT,
+                code,
+                message,
+            },
+        )
+        .await),
+        Ok(false) => {
+            // Taken before: answered from its record once it settles, never sent again.
+            let _ = tokio::time::timeout(
+                REFUSED_BODY_WITHIN,
+                Limited::new(body, REFUSED_BODY_BYTES).collect(),
+            )
+            .await;
+            Ok(from_record(holder.settled(&op_id).await))
+        }
+        Ok(true) => Ok(mutate(holder, control, op_id, method, path, headers, body).await),
+    }
+}
+
+/// Forward a read, tracked under `caller` from before it is sent until its answer is read,
+/// so a newer instance's attach cancels it at any point.
+async fn read(
+    control: &HostControl,
+    proxy: &Proxy,
+    caller: Caller,
+    method: &str,
+    path: &str,
+    headers: &[(header::HeaderName, header::HeaderValue)],
+    body: Incoming,
+) -> Response<ProxyBody> {
+    let sending = {
+        let (control, method, path, headers) = (
+            control.clone(),
+            method.to_owned(),
+            path.to_owned(),
+            headers.to_vec(),
+        );
+        tokio::spawn(async move { control.open(&method, &path, &headers, body).await })
+    };
+    proxy.track(caller, sending.abort_handle());
+    match sending.await {
+        Ok(Ok((response, connection))) => {
+            proxy.track(caller, connection.abort_handle());
+            let (head, body) = response.into_parts();
+            answer_head(
+                head.status,
+                &head.headers,
+                ProxyBody::forwarded(body, connection),
+            )
+        }
+        Ok(Err(error)) => host_failure(error),
+        Err(_) => {
+            Refusal::stale("a newer instance attached; this read was cancelled".into()).answer()
+        }
+    }
+}
+
+fn host_failure(error: CallError) -> Response<ProxyBody> {
+    let (code, message) = match error {
+        CallError::NotSent(why) => (code::HOST_UNREACHABLE, why),
+        CallError::Lost(why) => (code::OUTCOME_UNKNOWN, why),
+    };
+    json_answer(
+        StatusCode::BAD_GATEWAY,
+        &serde_json::json!({"error": code, "message": message}),
+    )
+}
+
+/// The answer an op record gives a caller that reuses its op id.
+fn from_record(op: OpRecord) -> Response<ProxyBody> {
+    let result = op.result.clone().unwrap_or_default();
+    let mut response = match op.state {
+        OpState::Done if result.get("error").is_none() => {
+            let status = result["status"]
+                .as_u64()
+                .and_then(|status| u16::try_from(status).ok())
+                .and_then(|status| StatusCode::from_u16(status).ok())
+                .unwrap_or(StatusCode::OK);
+            json_answer(status, &result["body"])
+        }
+        OpState::Done => json_answer(
+            StatusCode::BAD_GATEWAY,
+            &serde_json::json!({"error": code::NOT_SENT, "op": op}),
+        ),
+        _ => json_answer(
+            StatusCode::CONFLICT,
+            &serde_json::json!({"error": code::OUTCOME_UNKNOWN, "op": op}),
+        ),
+    };
+    response
+        .headers_mut()
+        .insert(REPLAYED_HEADER, header::HeaderValue::from_static("true"));
+    response
+}
+
+/// Send a new mutation on a task of its own, which records its outcome whatever becomes
+/// of the caller, and pass its answer to the caller as it arrives.
+async fn mutate(
+    holder: Arc<Holder>,
+    control: HostControl,
+    op_id: String,
+    method: String,
+    path: String,
+    headers: Vec<(header::HeaderName, header::HeaderValue)>,
+    body: Incoming,
+) -> Response<ProxyBody> {
+    let (head_sender, head) = tokio::sync::oneshot::channel();
+    let (frames, received) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        holder.set_op(&op_id, OpState::Pending, None);
+        let sent = tokio::time::timeout(CALL_WITHIN, control.open(&method, &path, &headers, body))
+            .await
+            .unwrap_or_else(|_| Err(CallError::Lost("no answer in time".into())));
+        let (response, _connection) = match sent {
+            Ok(sent) => sent,
+            Err(CallError::NotSent(why)) => {
+                holder.set_op(
+                    &op_id,
+                    OpState::Done,
+                    Some(serde_json::json!({"error": code::NOT_SENT, "message": why})),
+                );
+                let _ = head_sender.send(Err(CallError::NotSent(why)));
+                return;
+            }
+            Err(CallError::Lost(why)) => {
+                holder.set_op(
+                    &op_id,
+                    OpState::Unknown,
+                    Some(serde_json::json!({"error": "lost", "message": why})),
+                );
+                let _ = head_sender.send(Err(CallError::Lost(why)));
+                return;
+            }
+        };
+        let (head, mut body) = response.into_parts();
+        let status = head.status.as_u16();
+        let _ = head_sender.send(Ok((head.status, head.headers)));
+        let mut kept = Vec::new();
+        let mut too_long = false;
+        let drained = tokio::time::timeout(CALL_WITHIN, async {
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|error| error.to_string())?;
+                if let Some(data) = frame.data_ref() {
+                    if kept.len() + data.len() <= OP_ANSWER_BYTES {
+                        kept.extend_from_slice(data);
+                    } else {
+                        too_long = true;
+                    }
+                }
+                // A caller that has gone away no longer reads; the op still runs to its end.
+                let _ = frames.send(Ok(frame)).await;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .unwrap_or_else(|_| Err("no answer in time".into()));
+        match drained {
+            Ok(()) => {
+                let body = if too_long {
+                    serde_json::json!({"too_long": true})
+                } else {
+                    serde_json::from_slice(&kept).unwrap_or_else(|_| {
+                        serde_json::Value::String(String::from_utf8_lossy(&kept).into_owned())
+                    })
+                };
+                holder.set_op(
+                    &op_id,
+                    OpState::Done,
+                    Some(serde_json::json!({"status": status, "body": body})),
+                );
+            }
+            Err(why) => {
+                holder.set_op(
+                    &op_id,
+                    OpState::Unknown,
+                    Some(serde_json::json!({"error": "lost", "status": status, "message": why})),
+                );
+                let _ = frames.send(Err(why.into())).await;
+            }
+        }
+    });
+    match head.await {
+        Ok(Ok((status, headers))) => answer_head(status, &headers, ProxyBody::channel(received)),
+        Ok(Err(error)) => host_failure(error),
+        Err(_) => host_failure(CallError::Lost("the op's task ended".into())),
+    }
+}
+
+/// Serve the host-call listener for as long as the holder runs.
+pub(super) async fn serve(
+    listener: tokio::net::TcpListener,
+    holder: Arc<Holder>,
+    proxy: Arc<Proxy>,
+) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let (holder, proxy) = (holder.clone(), proxy.clone());
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |request| {
+                handle(request, holder.clone(), proxy.clone())
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}

@@ -72,6 +72,43 @@ pub struct HolderSpec {
     /// How the holder reaches the host's own control listener.
     #[serde(default)]
     pub control: Option<ControlSpec>,
+    /// The host's inventory record, written once the host announced its listener.
+    #[serde(default)]
+    pub inventory: Option<InventorySpec>,
+}
+
+/// A host's record in its launcher's own inventory (OpenCode 2's `hosts/` folder), which
+/// every build, earlier ones included, reads before it starts a host on the same state. The
+/// holder writes it, owner-only, once the host has announced the port it listens on, naming
+/// itself as the host's owner, so a start that finds the holder alive never reports the
+/// host as an orphan; it removes the record once the host is proven gone.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InventorySpec {
+    pub path: PathBuf,
+    /// The record. The holder sets `process` to the host's identity, `owner` to its own,
+    /// `port` to the announced port, and replaces `{port}` in each of `arguments`.
+    pub record: serde_json::Value,
+}
+
+/// The record `spec` asks for, completed with the host, its owner and its port.
+fn inventory_record(
+    spec: &InventorySpec,
+    host: &ProcessIdentity,
+    owner: &ProcessIdentity,
+    port: u16,
+) -> serde_json::Value {
+    let mut record = spec.record.clone();
+    record["process"] = serde_json::to_value(host).unwrap_or_default();
+    record["owner"] = serde_json::to_value(owner).unwrap_or_default();
+    record["port"] = serde_json::json!(port);
+    if let Some(arguments) = record["arguments"].as_array_mut() {
+        for argument in arguments {
+            if let Some(text) = argument.as_str() {
+                *argument = serde_json::json!(text.replace("{port}", &port.to_string()));
+            }
+        }
+    }
+    record
 }
 
 /// The holder's announcement on its stdout once it listens.
@@ -153,6 +190,12 @@ fn run_inner() -> io::Result<i32> {
         }
         None => None,
     };
+    // The host-call listener, for a host with a control listener of its own: the one way
+    // a module instance calls it.
+    let proxy = match &spec.control {
+        Some(_) => Some(std::net::TcpListener::bind(("127.0.0.1", 0))?),
+        None => None,
+    };
     let (watch, control) = launch_host(&spec, &writer, plugin_env)?;
     overrides::pause("holder:after_start");
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -160,8 +203,28 @@ fn run_inner() -> io::Result<i32> {
         .enable_all()
         .build()?;
     runtime.block_on(serve(
-        spec, writer, secret, listener, watch, control, plugin,
+        spec, writer, secret, listener, watch, control, plugin, proxy,
     ))
+}
+
+/// A pipe holding `token`, for the host to inherit: its read end, numbered 3 or above and
+/// left open across exec, so the keeper and then the host inherit it. The write end is
+/// closed once the token is in, so the plugin reads the token to the pipe's end. The holder
+/// starts no other child, so no other process can inherit it.
+fn token_pipe(token: &str) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsFd, OwnedFd};
+    // A pipe buffers at least 512 bytes (PIPE_BUF), so a token this short is written in
+    // full before anyone reads.
+    if token.is_empty() || token.len() > 512 {
+        return Err(io::Error::other("the plugin token must be 1 to 512 bytes"));
+    }
+    let (reader, mut writer) = io::pipe()?;
+    writer.write_all(token.as_bytes())?;
+    drop(writer);
+    let reader: OwnedFd = reader.into();
+    let inherited = rustix::io::fcntl_dupfd_cloexec(reader.as_fd(), 3)?;
+    rustix::io::fcntl_setfd(inherited.as_fd(), rustix::io::FdFlags::empty())?;
+    Ok(inherited)
 }
 
 /// A child's identity, read while it can't be reaped by anyone but its parent, so its pid
@@ -192,10 +255,22 @@ fn launch_host(
         command.env_clear();
     }
     command.envs(&spec.env);
+    let mut inherited = Vec::new();
+    let mut secrets = Vec::new();
     if let (Some(link), Some((url, token))) = (&spec.plugin_link, &plugin) {
-        command
-            .env(&link.url_variable, url)
-            .env(&link.token_variable, token);
+        command.env(&link.url_variable, url);
+        secrets.push(token.clone());
+        match &link.token_fd_variable {
+            Some(variable) => {
+                use std::os::fd::AsRawFd;
+                let pipe = token_pipe(token)?;
+                command.env(variable, pipe.as_raw_fd().to_string());
+                inherited.push(pipe);
+            }
+            None => {
+                command.env(&link.token_variable, token);
+            }
+        }
     }
     // The host's password is made here and never leaves the holder and the host.
     let password = spec.control.as_ref().map(|control| {
@@ -203,6 +278,7 @@ fn launch_host(
         command.env(&control.password_variable, &password);
         password
     });
+    secrets.extend(password.clone());
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
     }
@@ -239,15 +315,21 @@ fn launch_host(
     } else {
         Environment::Inherit
     };
+    let inherited_fds: Vec<i32> = {
+        use std::os::fd::AsRawFd;
+        inherited.iter().map(AsRawFd::as_raw_fd).collect()
+    };
     let prepared = PreparedWatch::install_with(
         &mut command,
         &executable,
         identity,
-        &[],
+        &inherited_fds,
         environment,
         &options,
     )?;
     let mut keeper = command.spawn()?;
+    // Only the keeper, and the host after it, keep the plugin's token pipe.
+    drop(inherited);
     let output = keeper.stdout.take();
     let mut watch = prepared.finish_keeper(keeper)?;
     let keeper = capture(
@@ -279,6 +361,7 @@ fn launch_host(
             log,
             &control.username,
             &password,
+            secrets,
         )),
         _ => None,
     };
@@ -331,6 +414,10 @@ pub(super) struct Holder {
     /// Signalled once the holder may exit.
     done: tokio::sync::Notify,
     control: Option<HostControl>,
+    /// The host-call listener's grants, for a host with a control listener.
+    proxy: Option<Arc<super::proxy::Proxy>>,
+    /// The host's inventory record, for a launcher that keeps one.
+    inventory: Option<InventorySpec>,
     ops: Mutex<BTreeMap<String, OpRecord>>,
     /// Signalled whenever an op record changes.
     ops_changed: tokio::sync::Notify,
@@ -350,7 +437,7 @@ impl Holder {
 
     /// A fenced request at `generation` may act only for the instance attached at the
     /// highest generation any instance attached at.
-    fn fence(&self, generation: u64) -> Result<(), (&'static str, String)> {
+    pub(super) fn fence(&self, generation: u64) -> Result<(), (&'static str, String)> {
         let highest = self.writer.snapshot().highest_generation;
         if generation < highest {
             return Err((
@@ -518,6 +605,92 @@ impl Holder {
         true
     }
 
+    /// How the holder calls its host, for a host with a control listener.
+    pub(super) fn control(&self) -> Option<&HostControl> {
+        self.control.as_ref()
+    }
+
+    /// Write the host's inventory record, now that it announced `port`, unless the host
+    /// already ended.
+    fn write_inventory(&self, port: u16) {
+        let Some(spec) = &self.inventory else {
+            return;
+        };
+        let record = self.writer.snapshot();
+        let (Some(host), Ok(Some(owner))) = (record.host, read_identity(std::process::id())) else {
+            return;
+        };
+        let record = inventory_record(spec, &host.identity, &owner, port);
+        let mut bytes = serde_json::to_vec(&record).unwrap_or_default();
+        bytes.push(b'\n');
+        // Under the state's lock, so a host that ends meanwhile has its record removed
+        // after this write, never before it.
+        let state = self.state();
+        if state.ended {
+            return;
+        }
+        if let Err(error) = record::write_private_atomically(&spec.path, &bytes) {
+            eprintln!("holder_inventory_write_failed: {error}");
+        }
+        drop(state);
+    }
+
+    /// Remove the host's inventory record: call only once the host is proven gone.
+    fn remove_inventory(&self) {
+        if let Some(spec) = &self.inventory {
+            match std::fs::remove_file(&spec.path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => eprintln!("holder_inventory_remove_failed: {error}"),
+            }
+        }
+    }
+
+    /// Take op `op_id` for a mutation: `Ok(true)` when it is new and the caller must send
+    /// it, `Ok(false)` when it was taken before and is answered from its record. Refused
+    /// when the op id was taken for something else, or an earlier op with the same
+    /// conflict key is `unknown`.
+    pub(super) fn admit_op(
+        &self,
+        op_id: &str,
+        fingerprint: String,
+        conflict: Option<String>,
+    ) -> Result<bool, (&'static str, String)> {
+        let mut ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(known) = ops.get(op_id) {
+            if known.fingerprint != fingerprint {
+                return Err((
+                    code::OP_CONFLICT,
+                    format!("op {op_id} was taken for something else"),
+                ));
+            }
+            return Ok(false);
+        }
+        if let Some(blocking) = conflict.as_ref().and_then(|key| {
+            ops.values()
+                .find(|op| op.state == OpState::Unknown && op.conflict.as_ref() == Some(key))
+        }) {
+            return Err((
+                code::BLOCKED_BY_UNKNOWN,
+                format!(
+                    "op {} on the same work is unknown; resolve it first",
+                    blocking.op_id
+                ),
+            ));
+        }
+        ops.insert(
+            op_id.to_owned(),
+            OpRecord {
+                op_id: op_id.to_owned(),
+                fingerprint,
+                conflict,
+                state: OpState::Accepted,
+                result: None,
+            },
+        );
+        Ok(true)
+    }
+
     /// A mutation as op `op_id`: a new one is sent to the host once, unless an earlier op
     /// with the same conflict key is `unknown`; a known one is answered from its record,
     /// never sent again. Answers once the op is `done` or `unknown`.
@@ -533,44 +706,11 @@ impl Holder {
         let Some(_) = &self.control else {
             return Err((code::HOST_UNREACHABLE, "this host takes no calls".into()));
         };
-        {
-            let mut ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(known) = ops.get(&op_id) {
-                if known.fingerprint != fingerprint {
-                    return Err((
-                        code::OP_CONFLICT,
-                        format!("op {op_id} was taken for something else"),
-                    ));
-                }
-            } else {
-                if let Some(blocking) = conflict.as_ref().and_then(|key| {
-                    ops.values().find(|op| {
-                        op.state == OpState::Unknown && op.conflict.as_ref() == Some(key)
-                    })
-                }) {
-                    return Err((
-                        code::BLOCKED_BY_UNKNOWN,
-                        format!(
-                            "op {} on the same work is unknown; resolve it first",
-                            blocking.op_id
-                        ),
-                    ));
-                }
-                ops.insert(
-                    op_id.clone(),
-                    OpRecord {
-                        op_id: op_id.clone(),
-                        fingerprint,
-                        conflict,
-                        state: OpState::Accepted,
-                        result: None,
-                    },
-                );
-                // Its own task: a handover never cancels a mutation in flight.
-                let holder = self.clone();
-                let op = op_id.clone();
-                tokio::spawn(async move { holder.send_op(op, method, path, body).await });
-            }
+        if self.admit_op(&op_id, fingerprint, conflict)? {
+            // Its own task: a handover never cancels a mutation in flight.
+            let holder = self.clone();
+            let op = op_id.clone();
+            tokio::spawn(async move { holder.send_op(op, method, path, body).await });
         }
         Ok(self.settled(&op_id).await)
     }
@@ -606,7 +746,7 @@ impl Holder {
         }
     }
 
-    fn set_op(&self, op_id: &str, state: OpState, result: Option<serde_json::Value>) {
+    pub(super) fn set_op(&self, op_id: &str, state: OpState, result: Option<serde_json::Value>) {
         if let Some(op) = self
             .ops
             .lock()
@@ -622,7 +762,7 @@ impl Holder {
     }
 
     /// Op `op_id` once it is `done` or `unknown`.
-    async fn settled(&self, op_id: &str) -> OpRecord {
+    pub(super) async fn settled(&self, op_id: &str) -> OpRecord {
         loop {
             let changed = self.ops_changed.notified();
             let found = self
@@ -707,6 +847,10 @@ impl Holder {
         }
         let mut state = self.state();
         state.ended = true;
+        // The keeper reaped the host, or the holder saw it proven gone: its inventory record
+        // names nothing any more. Removed under the state's lock, so a late announcement
+        // can't write it again.
+        self.remove_inventory();
         // The attached instance's connection writes the notice and then lets the holder
         // exit; with none attached the notice waits for the next `hello`.
         let handed = state.attached.as_ref().is_some_and(|attached| {
@@ -721,6 +865,9 @@ impl Holder {
     }
 }
 
+// Every argument is one of the holder's parts, each made on the main thread before the
+// runtime starts.
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     spec: HolderSpec,
     writer: RecordWriter,
@@ -729,10 +876,24 @@ async fn serve(
     watch: OwnerWatch,
     control: Option<HostControl>,
     plugin: Option<(std::net::TcpListener, String)>,
+    proxy: Option<std::net::TcpListener>,
 ) -> io::Result<i32> {
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
+    let proxy = match proxy {
+        Some(proxy) => {
+            proxy.set_nonblocking(true)?;
+            let endpoint = format!("http://{}", proxy.local_addr()?);
+            Some((
+                tokio::net::TcpListener::from_std(proxy)?,
+                Arc::new(super::proxy::Proxy::new(endpoint)),
+            ))
+        }
+        None => None,
+    };
     let holder = Arc::new(Holder {
+        proxy: proxy.as_ref().map(|(_, proxy)| proxy.clone()),
+        inventory: spec.inventory.clone(),
         host_id: spec.host_id.clone(),
         secret,
         writer,
@@ -751,6 +912,17 @@ async fn serve(
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
         tokio::spawn(super::plugin::serve(listener, token, holder.clone()));
+    }
+    if let Some((listener, proxy)) = proxy {
+        tokio::spawn(super::proxy::serve(listener, holder.clone(), proxy));
+    }
+    if let (Some(_), Some(control)) = (&holder.inventory, holder.control.clone()) {
+        let holder = holder.clone();
+        tokio::spawn(async move {
+            if let Some(port) = control.announced_port().await {
+                holder.write_inventory(port);
+            }
+        });
     }
     if let Some(path) = spec.control.as_ref().and_then(|c| c.events_path.clone()) {
         let holder = holder.clone();
@@ -966,6 +1138,28 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
             generation,
             ..
         } => attach(holder, chosen, instance, generation, reader, write).await,
+        ToHolder::ReadGrant { .. } => {
+            let Some(proxy) = holder.proxy.clone() else {
+                answer_and_close(
+                    &mut write,
+                    refused(code::HOST_UNREACHABLE, "this host takes no calls"),
+                )
+                .await;
+                return;
+            };
+            let (id, grant) = proxy.grant_reader();
+            let granted = FromHolder::Granted {
+                protocol: chosen,
+                grant,
+            };
+            if protocol::send(&mut write, &granted).await.is_ok() {
+                // The grant lasts while the reader keeps this connection open.
+                while let Ok(Some(_)) = protocol::receive::<_, serde_json::Value>(&mut reader).await
+                {
+                }
+            }
+            proxy.revoke_reader(id);
+        }
         ToHolder::Mutate {
             id,
             generation,
@@ -1037,10 +1231,12 @@ fn on_attachment(
             generation,
             ..
         } => Some(stop(holder, id, &reason, generation)),
-        ToHolder::Describe { .. } | ToHolder::Hello { .. } => Some(refused(
-            code::BAD_REQUEST,
-            "describe and hello open a connection of their own",
-        )),
+        ToHolder::Describe { .. } | ToHolder::Hello { .. } | ToHolder::ReadGrant { .. } => {
+            Some(refused(
+                code::BAD_REQUEST,
+                "describe, hello and read_grant open a connection of their own",
+            ))
+        }
         ToHolder::Subscribe { from } => {
             holder.subscribe(connection, from);
             None
@@ -1222,6 +1418,9 @@ async fn attach(
                 record: Box::new(record),
                 exit,
                 ops: holder.open_ops(),
+                // This generation's token for host calls; the displaced one's ends here,
+                // and its reads still open are cancelled.
+                proxy: holder.proxy.as_ref().map(|proxy| proxy.grant(generation)),
             },
         )
     };
