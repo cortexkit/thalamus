@@ -174,7 +174,7 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
     // Each ending below is told once the runner holds the turn's rows.
     let rows_stored = |state: &mut State| {
         let turns = state.turns;
-        assert!(state.stored(turns, true, Instant::now()));
+        assert!(state.stored(turns, idle(true), Instant::now()));
     };
     {
         let mut state = session.state.lock().unwrap();
@@ -223,7 +223,8 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
 /// ends ahead of its last messages. A turn that completed waits for a pass that took in
 /// its answer, which Claude Code can write after its `result`, or, when none comes, for
 /// the settle window to pass; a turn its process's exit ended waits for that exit's
-/// settle window; any other ending needs only one pass. A `result` told twice ends
+/// settle window; any other ending needs only one pass, unless the next turn already
+/// runs, when the pass must also hold every answer. A `result` told twice ends
 /// nothing twice: the prompt keeps the ending of the turn that took it.
 #[tokio::test]
 async fn a_turns_ending_is_told_once_its_rows_are_stored() {
@@ -254,16 +255,16 @@ async fn a_turns_ending_is_told_once_its_rows_are_stored() {
         .state
         .lock()
         .unwrap()
-        .stored(1, false, Instant::now()));
+        .stored(1, idle(false), Instant::now()));
     assert_eq!(told(host.clone(), session.clone(), id.clone()).await, None);
     {
         // The same `result` again, then a pass that took in the answer.
         let mut state = session.state.lock().unwrap();
         apply(&mut state, 1, Event::TurnEnded(TurnEnding::Completed));
         assert_eq!(state.turns, 2);
-        assert!(!state.stored(2, false, Instant::now()));
-        assert!(state.stored(2, true, Instant::now()));
-        assert!(!state.stored(2, true, Instant::now()), "stored once");
+        assert!(!state.stored(2, idle(false), Instant::now()));
+        assert!(state.stored(2, idle(true), Instant::now()));
+        assert!(!state.stored(2, idle(true), Instant::now()), "stored once");
     }
     assert_eq!(told(host, session, id).await, Some(TurnEnding::Completed));
     // An answer that never comes holds the ending no longer than the settle window.
@@ -275,7 +276,7 @@ async fn a_turns_ending_is_told_once_its_rows_are_stored() {
         .state
         .lock()
         .unwrap()
-        .stored(1, false, Instant::now() + SETTLE));
+        .stored(1, idle(false), Instant::now() + SETTLE));
     assert_eq!(told(host, session, id).await, Some(TurnEnding::Completed));
     // An exit's rows are taken once its settle window has passed.
     let (_dir, host, session, id) = ended(|state| state.exited(1)).await;
@@ -283,13 +284,13 @@ async fn a_turns_ending_is_told_once_its_rows_are_stored() {
         .state
         .lock()
         .unwrap()
-        .stored(1, true, Instant::now()));
+        .stored(1, idle(true), Instant::now()));
     assert_eq!(told(host.clone(), session.clone(), id.clone()).await, None);
     assert!(session
         .state
         .lock()
         .unwrap()
-        .stored(1, true, Instant::now() + SETTLE));
+        .stored(1, idle(true), Instant::now() + SETTLE));
     assert_eq!(told(host, session, id).await, Some(TurnEnding::Interrupted));
     // A turn stopped by an interrupt needs no answer.
     let (_dir, host, session, id) = ended(|state| {
@@ -301,8 +302,36 @@ async fn a_turns_ending_is_told_once_its_rows_are_stored() {
         .state
         .lock()
         .unwrap()
-        .stored(1, false, Instant::now()));
+        .stored(1, idle(false), Instant::now()));
     assert_eq!(told(host, session, id).await, Some(TurnEnding::Interrupted));
+    // A turn that ran at once after it, from a prompt Claude Code queued, leaves its
+    // answer out of a pass until that turn's own request, which carries it, is the newest.
+    for ending in [TurnEnding::Completed, TurnEnding::Interrupted] {
+        let (_dir, host, session, id) = ended(|state| state.alive = true).await;
+        {
+            let mut state = session.state.lock().unwrap();
+            apply(&mut state, 1, Event::TurnEnded(ending.clone()));
+            apply(&mut state, 1, Event::TurnStarted);
+            assert!(!state.stored(1, running(false), Instant::now()));
+        }
+        assert_eq!(told(host.clone(), session.clone(), id.clone()).await, None);
+        assert!(session
+            .state
+            .lock()
+            .unwrap()
+            .stored(1, running(true), Instant::now()));
+        assert_eq!(told(host, session, id).await, Some(ending));
+    }
+}
+
+/// A pass begun with the session idle that took in the newest answer when `taken`.
+fn idle(taken: bool) -> Pass {
+    Pass { busy: false, taken }
+}
+
+/// A pass begun while a turn ran that took in every answer when `taken`.
+fn running(taken: bool) -> Pass {
+    Pass { busy: true, taken }
 }
 
 /// A prompt whose turn ended with no model request carrying it is answered for with that
@@ -613,13 +642,13 @@ async fn a_prompt_the_process_never_took_ends_when_it_exits() {
         let handle = handle.clone();
         async move { host.turn_ending("key", &handle, &ids, None).await }
     };
-    // The exit's ending is told once the follower has stored the rows the process wrote,
-    // after the exit's settle window: seconds, not the backstop's minutes.
+    // The exit's ending is told once the host has stored the rows the process wrote,
+    // after the exit's settle window.
     assert_eq!(ending(vec![running.clone()]).await, None);
     {
         let mut state = session.state.lock().unwrap();
         let turns = state.turns;
-        assert!(state.stored(turns, true, Instant::now() + SETTLE));
+        assert!(state.stored(turns, idle(true), Instant::now() + SETTLE));
     }
     assert_eq!(
         ending(vec![running.clone(), waiting.clone()]).await,

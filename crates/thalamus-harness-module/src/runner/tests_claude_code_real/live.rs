@@ -1,6 +1,6 @@
 //! Real Claude Code 2.1.318 tests of a session's live events on `session.subscribe`, its
-//! model requests going through the module's gateway, whose response tee the answers'
-//! words stream from: a turn as a subscriber follows it, a run whose Claude Code process
+//! model requests going through the module's gateway, which passes each answer's words on
+//! as they stream: a turn as a subscriber follows it, a run whose Claude Code process
 //! dies, the sender of a module's send, and a response cut and retried.
 use super::*;
 

@@ -121,10 +121,11 @@ fn all(seen: &[Value], kind: &str, mid: &str) -> Vec<usize> {
 
 /// A turn whose parts reach the module in the most awkward order still reaches a
 /// subscriber in the order the turn happened, each event once. The gate starts and
-/// finishes the call before the follower takes in the answer that made it; Claude Code
-/// reports the turn's end (`result`) before it writes the turn's last answer; the
-/// follower takes that answer in while its response is still streaming; and the
-/// response's last words, its end and the turn's `result` all come twice.
+/// finishes the call before the host reads the answer that made it from the session
+/// file; Claude Code reports the turn's end (`result`) before it writes the turn's last
+/// answer; the host reads that answer from the file while its response is still
+/// streaming; and the response's last words, its end and the turn's `result` all come
+/// twice.
 ///
 /// The subscriber sees the run start, then each answer's words under its provider
 /// message id before that message is stored; the answer that made the call stored with
@@ -166,7 +167,7 @@ async fn a_turn_reaches_a_subscriber_in_order_whatever_order_its_parts_come_in()
         has("text_delta", "msg_order_call"),
     )
     .await;
-    // The gate ran the call to its end before the follower took in the answer.
+    // The gate ran the call to its end before the host read the answer from the file.
     let key = "msg_order_call/toolu_order";
     let record = ToolCallRecord {
         call_key: key.into(),
@@ -249,7 +250,7 @@ async fn a_turn_reaches_a_subscriber_in_order_whatever_order_its_parts_come_in()
         !seen.iter().any(|event| event["type"] == "run_finished"),
         "the run ended ahead of its last answer: {seen:#?}"
     );
-    // The follower takes the answer in while its response is still streaming.
+    // The host reads the answer from the session file while its response still streams.
     let mut last: Value = serde_json::from_str(&facts_row(
         "msg_order_final",
         json!([{"type":"text","text":"Echo said hi."}]),

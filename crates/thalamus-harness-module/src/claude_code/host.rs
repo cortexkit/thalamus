@@ -175,17 +175,32 @@ struct State {
     /// same status takes the wait from here. A later answer replaces it, and a turn's end
     /// clears it.
     refusal: Option<(u16, Option<f64>)>,
-    /// The newest turn whose rows the runner holds: a whole pass over the file, begun with
-    /// the session idle once that turn had ended, handed the runner every row the file
-    /// held ([`State::stored`]). A turn's ending is told only from then on
-    /// ([`ClaudeCodeHost::turn_ending`]), so a run never ends ahead of its last messages.
+    /// The newest turn whose rows the runner holds: a whole pass over the file, begun once
+    /// that turn had ended, handed the runner every row the file held ([`State::stored`]).
+    /// A turn's ending is told only from then on ([`ClaudeCodeHost::turn_ending`]), so a
+    /// run never ends ahead of its last messages.
     stored_through: u64,
-    /// The newest whole pass begun with the session idle, while nothing changed since: the
-    /// turn count it began at, and whether the file held the newest request's answer. A
-    /// later pass that finds nothing new stands on it.
-    idle_pass: Option<(u64, bool)>,
+    /// The newest whole pass, while nothing changed since: the turn count it began at, and
+    /// what it said of the newest answer ([`Pass`]). A later pass that finds nothing new
+    /// stands on it.
+    last_pass: Option<(u64, Pass)>,
     /// How the newest turn ended, which says what its rows wait for.
     last_end: Option<TurnEnd>,
+}
+
+/// What a whole pass over a session's file took in of its newest answer.
+#[derive(Clone, Copy, Debug)]
+struct Pass {
+    /// A turn ran as the pass began, so the newest request's answer, which may still be
+    /// being written, was left out.
+    busy: bool,
+    /// The runner now holds the newest answer the file holds: with the session idle, the
+    /// newest request's answer, once written; while a turn runs, every answer, once the
+    /// running turn's own request (which carries every earlier answer) is the newest.
+    /// (One case reads wrong: a turn started at once after a turn whose answer Claude Code
+    /// had not yet written. Its answer is then stored with the next request, after the
+    /// turn's end, and its message publishes nothing.)
+    taken: bool,
 }
 
 /// How a session's newest turn ended ([`State::last_end`]).
@@ -370,19 +385,21 @@ impl State {
         self.settle_until = Some(Instant::now() + SETTLE);
     }
 
-    /// A whole pass begun with the session idle, after `turns` turns had ended, handed the
-    /// runner every row the file held, the newest request's answer among them when
-    /// `answered`. The rows of those turns now count as stored, unless the newest one's
-    /// rows may still be coming: a completed turn's answer the file doesn't hold yet, or
-    /// the rows of a process that exited less than [`SETTLE`] ago. Neither waits longer
+    /// A whole pass, begun after `turns` turns had ended, handed the runner every row the
+    /// file held, the newest answer among them as `pass` tells. The rows of those turns
+    /// now count as stored, unless the newest one's rows may still be coming: the answer
+    /// of a turn that completed, which Claude Code can write a moment after its `result`,
+    /// or, when the next turn already runs, any answer its request doesn't carry yet;
+    /// or the rows of a process that exited less than [`SETTLE`] ago. None waits longer
     /// than [`SETTLE`]. True when the stored turns grew.
-    fn stored(&mut self, turns: u64, answered: bool, now: Instant) -> bool {
+    fn stored(&mut self, turns: u64, pass: Pass, now: Instant) -> bool {
         if turns <= self.stored_through {
             return false;
         }
         if let Some(end) = self.last_end.filter(|end| end.turn == turns) {
             let settled = now.saturating_duration_since(end.at) >= SETTLE;
-            if !settled && ((end.completed && !answered) || end.exited) {
+            let answer_due = (end.completed || pass.busy) && !pass.taken;
+            if !settled && (answer_due || end.exited) {
                 return false;
             }
         }
@@ -870,16 +887,14 @@ impl ClaudeCodeHost {
         }
         if !grew && !dirty {
             drop(journal);
-            // Nothing changed since the last whole pass. If that pass began with the
-            // session idle at this same turn, it still says the runner holds every row,
-            // and a turn whose rows waited (for its answer, or for its exit to settle)
-            // may count as stored now that time has passed.
-            let advanced = !busy && {
+            // Nothing changed since the last whole pass. If that pass began at this same
+            // turn, it still says what the runner holds, and a turn whose rows waited (for
+            // its answer, or for its exit to settle) may count as stored now that time has
+            // passed.
+            let advanced = {
                 let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
-                match state.idle_pass {
-                    Some((at, answered)) if at == turns => {
-                        state.stored(turns, answered, Instant::now())
-                    }
+                match state.last_pass {
+                    Some((at, pass)) if at == turns => state.stored(turns, pass, Instant::now()),
                     _ => false,
                 }
             };
@@ -892,7 +907,7 @@ impl ClaudeCodeHost {
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .idle_pass = None;
+            .last_pass = None;
         let entries = match journal.entries(!busy) {
             Ok(entries) => entries,
             Err(JournalError::Unresolved(detail)) if busy => {
@@ -1017,7 +1032,13 @@ impl ClaudeCodeHost {
             .filter(|block| block["type"] == "tool_result")
             .filter_map(|block| block["tool_use_id"].as_str().map(str::to_owned))
             .collect();
-        let answered = journal.latest_answered();
+        // With the session idle the newest request's answer was taken in when written;
+        // while a turn runs, it was left out, so every answer is held only once the
+        // running turn's own request, which carries them, is the newest.
+        let pass = Pass {
+            busy,
+            taken: journal.latest_answered() != busy,
+        };
         drop(journal);
         if rewritten {
             tracing::info!(target: "claude_code", session = %session.reference, kept = common, held = stored, "Claude Code rewrote the newest messages; keeping the ones before");
@@ -1040,12 +1061,12 @@ impl ClaudeCodeHost {
         if held <= entries.len() {
             *session.handed.lock().unwrap_or_else(|p| p.into_inner()) = Some(Handed::of(&entries));
         }
-        // A pass begun with the session idle took in every row the file held, the ended
-        // turns' last rows among them: their endings may now be told.
-        if !busy {
+        // The pass took in every row the file held: the ended turns' endings may now be
+        // told, once their last rows are in ([`State::stored`]).
+        {
             let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.idle_pass = Some((turns, answered));
-            state.stored(turns, answered, Instant::now());
+            state.last_pass = Some((turns, pass));
+            state.stored(turns, pass, Instant::now());
         }
         self.release(&runner, session);
         runner.host_reported(&session.reference).await;
