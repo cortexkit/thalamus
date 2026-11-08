@@ -170,7 +170,7 @@ impl StandInHost {
         );
     }
     /// End the running turn with a finished assistant message holding `content`.
-    fn reply(&self, session: &str, content: Value) {
+    pub fn reply(&self, session: &str, content: Value) {
         let n = self.tick();
         let mut sessions = self.sessions.lock().unwrap();
         let s = sessions.get_mut(session).unwrap();

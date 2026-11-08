@@ -209,7 +209,7 @@ impl Runner {
             if upload.committed_at.is_none() {
                 return Err(refused(errors::UPLOAD_NOT_COMMITTED));
             }
-            check_model(&input, &upload.mime)?;
+            check_model(&input, &upload.mime, &session.harness)?;
         }
         Ok(ids)
     }
@@ -370,7 +370,18 @@ fn digest_state(
         })
 }
 
-pub(super) fn check_model(input: &HeadInput, mime: &str) -> Result<(), Refusal> {
+/// The one file type OpenCode 2 sends to a model as text: a line naming the file, then the
+/// file's own text, as a text part of the user's message (`textAttachment` in OpenCode
+/// 2.2.3's `to-llm-message.ts`). Every model reads text, whatever other input kinds it
+/// lists, so such a file needs none of them. Any other `text/*` type is sent as a file.
+const OPENCODE2_TEXT_FILE: &str = "text/plain";
+
+/// Whether the session's model, as `input` describes it, can be sent an upload of type
+/// `mime` on `harness`. Refused `media_unsupported` when it can't.
+pub(super) fn check_model(input: &HeadInput, mime: &str, harness: &str) -> Result<(), Refusal> {
+    if harness == crate::opencode2::HARNESS && mime == OPENCODE2_TEXT_FILE {
+        return Ok(());
+    }
     let modality = if mime.starts_with("image/") {
         "image"
     } else if mime == "application/pdf" {
@@ -640,4 +651,51 @@ fn unrecorded_opencode2_media(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The input an OpenCode 2 session's model of input kinds `kinds` has, as the OpenCode
+    /// 2 host describes it.
+    fn opencode2_input(kinds: &[&str]) -> HeadInput {
+        let kinds: Vec<String> = kinds.iter().map(|kind| (*kind).to_owned()).collect();
+        serde_json::from_value(crate::opencode2::head_input(Some(&kinds))).unwrap()
+    }
+
+    /// OpenCode 2 sends a `text/plain` file to the model as text, so the file goes to any
+    /// model, a text-only one included, while every other type still needs the model to
+    /// take it. Only OpenCode 2 sessions take a text file whatever their model lists.
+    #[test]
+    fn an_opencode2_model_takes_a_text_file_whatever_input_kinds_it_lists() {
+        let opencode2 = crate::opencode2::HARNESS;
+        let text_only = opencode2_input(&["text"]);
+        let images = opencode2_input(&["text", "image"]);
+        for input in [&text_only, &images, &HeadInput::new("no")] {
+            assert!(check_model(input, "text/plain", opencode2).is_ok());
+        }
+        let code = |result: Result<(), Refusal>| result.err().map(|refusal| refusal.code);
+        let unsupported = Some(errors::MEDIA_UNSUPPORTED.to_owned());
+        assert_eq!(
+            code(check_model(&text_only, "image/png", opencode2)),
+            unsupported
+        );
+        assert_eq!(code(check_model(&images, "image/png", opencode2)), None);
+        for other in ["text/markdown", "text/html", "application/json"] {
+            assert_eq!(
+                code(check_model(&images, other, opencode2)),
+                unsupported,
+                "{other}"
+            );
+        }
+        assert_eq!(
+            code(check_model(
+                &text_only,
+                "text/plain",
+                crate::pi_head::HARNESS
+            )),
+            unsupported
+        );
+    }
 }

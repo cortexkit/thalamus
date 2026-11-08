@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -154,9 +155,17 @@ class ProcessGuardTests(unittest.TestCase):
         argv = [str(launcher), "-c", CHILD, str(command_runtime or runtime_dir)]
         child = subprocess.Popen(argv, executable=executable, start_new_session=True,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        identity = process_identity(child.pid)
-        self.assertIsNotNone(identity)
-        assert identity is not None
+        # Popen can return while the child still shows this interpreter's command line, its
+        # exec not yet done replacing it. A record read then names this interpreter, which
+        # the reaper rightly refuses as not the run's, and the child is never signalled.
+        # Read the identity once the child runs its own command, as the manager's own launch
+        # does (_launched_identity). Popen has seen the exec succeed, so that comes for sure.
+        while True:
+            identity = process_identity(child.pid)
+            if identity and identity["argv"][:1] == [str(launcher)] and identity["pgid"] == child.pid:
+                break
+            self.assertIsNone(child.poll(), "the planted process exited before running its own command")
+            time.sleep(0.01)
         return child, {"pid": child.pid, "pgid": identity["pgid"], "start_time": identity["start_time"],
                        "runtime_dir": str(runtime_dir), "origin": "external",
                        "executable": identity["argv"][0]}

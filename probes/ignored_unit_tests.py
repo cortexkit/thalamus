@@ -94,6 +94,7 @@ LOCAL_HOST_BINARY = {
     # The same Pi: each tool call is served with its key and the times Pi stored its reply
     # and its result, and a ride is a notice on the result entry that carried it.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_serves_call_keys_times_and_ride_notices",
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_lists_a_runs_tool_calls",
     # The same Pi: a live attach while a call runs first replays the running step's
     # controls (the reply's start and the call's start) before the display snapshot, and
     # a live attach with the run over replays nothing.
@@ -189,6 +190,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_persons_steer_hands_back_a_waiting_call",
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_stop_all_ends_the_turn_and_stops_every_provider",
     "thalamus-harness-module runner::tests_call_yield::real_pi_the_persons_steer_hands_back_a_waiting_call",
+    "thalamus-harness-module runner::tests_call_yield::real_pi_a_steer_hands_back_a_waiting_call_only_once_pi_has_claimed_it",
     "thalamus-harness-module runner::tests_call_yield::real_pi_stop_all_ends_the_turn_and_stops_every_provider",
     # The same hosts: the scope owner's urgent message (`yield: true`) hands back a waiting
     # call with reason `urgent_notice`, whose late result then comes as a notice.
@@ -229,6 +231,7 @@ LOCAL_HOST_BINARY = {
     # and a run lists its tool calls from its stored replies.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_send_listing_tool_result_first_rides_the_held_calls_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_runs_tool_calls_are_listed",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text",
     # The same server: a turn of two model steps queues one step hint per step, with the
     # token counts OpenCode stored, ahead of the turn's end.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_two_step_turn_publishes_a_step_hint_per_step",
@@ -282,6 +285,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_model_switch_starts_no_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_selection",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_foreign_agent_is_refused_then_replaced",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_stopped_module_starts_no_server_for_a_late_operation",
     # The same server: an undo is confirmed by reading the runner's newest message by id
     # before history is rewritten, and a reply's streamed text starts no driver pass while
     # every event type a turn publishes is one the driver lists.

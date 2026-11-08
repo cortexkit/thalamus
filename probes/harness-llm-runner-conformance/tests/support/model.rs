@@ -226,6 +226,23 @@ pub fn append(shared: &Shared, session: &str, turns: Vec<ScriptedTurn>) {
         .extend(turns);
 }
 
+/// Puts `turn` into `session`'s script where the model answers the session's next head
+/// request: right after the latest turn any of its requests was answered from. A fixture
+/// that makes a turn of its own, such as a person's message that starts a run, has it
+/// answered from here, and the turns the case scripted after it still answer the requests
+/// the case made them for.
+pub fn insert_next(shared: &Shared, session: &str, turn: ScriptedTurn) {
+    let mut state = shared.0.lock().unwrap();
+    let id = model_id(&mut state, session);
+    let at = state.answered.get(&id).map_or(0, |last| last + 1);
+    let script = state
+        .scripts
+        .entry(id)
+        .or_insert_with(|| Script { turns: Vec::new() });
+    let at = at.min(script.turns.len());
+    script.turns.insert(at, turn);
+}
+
 /// The request's output cap, as both OpenAI-compatible and Anthropic requests name it.
 pub fn output_cap(request: &Value) -> Option<u64> {
     request["max_tokens"].as_u64()

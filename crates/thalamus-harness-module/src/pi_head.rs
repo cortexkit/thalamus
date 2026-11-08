@@ -243,6 +243,10 @@ pub struct PiHeadHost {
     models: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
     #[cfg(test)]
     offer_observer: Mutex<Option<OfferObserver>>,
+    /// While set, the extension's claims of pushed deliveries wait at the module until
+    /// this gate is closed ([`Self::hold_claims_for_test`]).
+    #[cfg(test)]
+    claim_hold: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 fn sql_error(error: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
@@ -320,7 +324,29 @@ impl PiHeadHost {
             models: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
             offer_observer: Mutex::new(None),
+            #[cfg(test)]
+            claim_hold: Mutex::new(None),
         })
+    }
+
+    /// Hold every claim of a pushed delivery that arrives from now on at the module,
+    /// unanswered and unrecorded, until the returned gate is closed: the extension then
+    /// can't hand the delivery to Pi meanwhile.
+    #[cfg(test)]
+    pub(crate) fn hold_claims_for_test(&self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *self.claim_hold.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    /// Wait while a test holds claims ([`Self::hold_claims_for_test`]).
+    #[cfg(test)]
+    pub(crate) async fn claim_held_for_test(&self) {
+        let gate = self.claim_hold.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            // A closed gate lets every claim through.
+            let _ = gate.acquire().await;
+        }
     }
 
     pub fn set_liveness(&self, liveness: Arc<dyn open::Liveness>) {

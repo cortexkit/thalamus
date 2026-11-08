@@ -5,7 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ pub(super) const IDLE_FLUSH_INTERVAL: Duration = Duration::from_millis(25);
 pub(super) struct StartupLog {
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<io::Result<()>>>,
+    announced: Arc<OnceLock<u16>>,
 }
 
 impl StartupLog {
@@ -41,21 +42,83 @@ impl StartupLog {
             secrets.push(token.as_bytes().to_vec());
         }
         let stop = Arc::new(AtomicBool::new(false));
+        let announced = Arc::new(OnceLock::new());
         let stdout: OwnedFd = writer.into();
         let stderr: OwnedFd = stderr.into();
         let requested_stop = stop.clone();
+        let announcement = Announcement {
+            line: Vec::new(),
+            overlong: false,
+            port: announced.clone(),
+        };
         let reader = std::thread::Builder::new()
             .name("opencode-startup-log".into())
-            .spawn(move || drain(reader, file, secrets, requested_stop))?;
+            .spawn(move || drain(reader, file, secrets, announcement, requested_stop))?;
         Ok((
             Self {
                 stop,
                 reader: Some(reader),
+                announced,
             },
             stdout.into(),
             stderr.into(),
         ))
     }
+
+    /// The port the server announced it is listening on, once it has.
+    pub(super) fn announced_port(&self) -> Option<u16> {
+        self.announced.get().copied()
+    }
+}
+
+/// The prefix of the line OpenCode 2 (2.0.26 and 2.2.3 alike) prints on stdout once its
+/// server is listening; the port it bound follows it.
+const ANNOUNCEMENT: &[u8] = b"server listening on http://127.0.0.1:";
+
+/// Finds the server's listening announcement in its output. The server is told to bind
+/// port 0, so this line is the only place the port it got is reported.
+struct Announcement {
+    line: Vec<u8>,
+    /// The current line outgrew any announcement, so it is skipped up to its newline.
+    overlong: bool,
+    port: Arc<OnceLock<u16>>,
+}
+
+impl Announcement {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.port.get().is_some() {
+                return;
+            }
+            if byte == b'\n' {
+                if !self.overlong {
+                    if let Some(port) = announced_port(&self.line) {
+                        let _ = self.port.set(port);
+                    }
+                }
+                self.line.clear();
+                self.overlong = false;
+            } else if self.line.len() < ANNOUNCEMENT.len() + 8 {
+                self.line.push(byte);
+            } else {
+                self.overlong = true;
+            }
+        }
+    }
+}
+
+/// The port in `line` when the whole line is the server's listening announcement.
+fn announced_port(line: &[u8]) -> Option<u16> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let digits = line.strip_prefix(ANNOUNCEMENT)?;
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits)
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|port| *port != 0)
 }
 
 impl Drop for StartupLog {
@@ -71,6 +134,7 @@ fn drain(
     mut reader: UnixStream,
     mut file: File,
     secrets: Vec<Vec<u8>>,
+    mut announcement: Announcement,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let mut redactor = Redactor {
@@ -93,6 +157,7 @@ fn drain(
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => {
+                announcement.feed(&buffer[..n]);
                 // Keep consuming after the disk cap so verbose logging cannot stall readiness.
                 if written < LOG_LIMIT {
                     write_capped(&mut file, &mut written, &redactor.feed(&buffer[..n], false))?;
@@ -242,6 +307,51 @@ mod tests {
         assert_eq!(output, b"before [redacted]\n");
     }
 
+    fn announcement() -> Announcement {
+        Announcement {
+            line: Vec::new(),
+            overlong: false,
+            port: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// OpenCode 2's announcement is found even when it arrives in pieces, after other
+    /// output and among stderr log lines, and only its first port counts.
+    #[test]
+    fn the_listening_announcement_names_the_port() {
+        let mut found = announcement();
+        found.feed(b"timestamp=1 level=INFO message=\"started\"\nserver listening on ht");
+        assert_eq!(found.port.get(), None);
+        found.feed(b"tp://127.0.0.1:39261\r");
+        assert_eq!(found.port.get(), None, "a line counts only once it ends");
+        found.feed(b"\nserver listening on http://127.0.0.1:40000\n");
+        assert_eq!(found.port.get(), Some(&39261));
+    }
+
+    /// Nothing but the whole announcement line names a port.
+    #[test]
+    fn other_lines_name_no_port() {
+        for line in [
+            &b"opencode server listening on http://127.0.0.1:4096\n"[..],
+            b"server listening on http://127.0.0.1:4096 again\n",
+            b"server listening on http://127.0.0.1:\n",
+            b"server listening on http://127.0.0.1:0\n",
+            b"server listening on http://127.0.0.1:65536\n",
+            b"server listening on http://localhost:4096\n",
+        ] {
+            let mut found = announcement();
+            found.feed(line);
+            assert_eq!(found.port.get(), None, "{}", String::from_utf8_lossy(line));
+        }
+        // A long line ending in the announcement's text is not the announcement.
+        let mut found = announcement();
+        let mut long = vec![b'x'; 4096];
+        long.extend_from_slice(b"server listening on http://127.0.0.1:4096\n");
+        found.feed(&long);
+        assert_eq!(found.port.get(), None);
+        found.feed(b"server listening on http://127.0.0.1:4097\n");
+        assert_eq!(found.port.get(), Some(&4097));
+    }
     struct Collector {
         child: Child,
         log: Option<StartupLog>,
