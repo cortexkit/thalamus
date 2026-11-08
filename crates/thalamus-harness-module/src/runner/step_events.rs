@@ -10,11 +10,12 @@
 //! hint rather than losing it.
 //!
 //! The hint carries what the host's stored row already says about its step: the run, the
-//! model, the token counts the provider reported (the same counts `run_usage` and
-//! `session_usage` sum), when the step started and finished, and how it ended. A step the
-//! host recorded as failed or stopped gets a hint too, as the contract asks; a step the
-//! host never finished (no finished row) has no hint, since it isn't a recorded step.
-//! Anything the runner doesn't know is left out, never sent as zero.
+//! model, the token counts the provider reported (the counts `run_usage` and
+//! `session_usage` sum, less the zeros a host writes for a count it wasn't given), when
+//! the step started and finished, and how it ended. A step the host recorded as failed
+//! or stopped gets a hint too, as the contract asks; a step the host never finished (no
+//! finished row) has no hint, since it isn't a recorded step. Anything the runner
+//! doesn't know is left out, never sent as zero.
 use super::{usage::EntryFacts, RunRecord, Runner, SessionRecord};
 use crate::session_events::{Notice, Publisher};
 use cortexkit_role_llm_runner::step_events::{StepEvents, StepFinished, StepRef};
@@ -113,7 +114,7 @@ pub(super) fn notice(
         host.finished_at_ms,
     )
     .with_harness_step_ref(step.mid)
-    .with_usage(step.facts.usage);
+    .with_usage(readings(step.facts.usage));
     // The runner's output count includes reasoning (`runner::usage`, llm-runner §6.4).
     if hint.reasoning_tokens.is_some() {
         hint = hint.with_reasoning_included_in_output(true);
@@ -184,6 +185,23 @@ fn host_step(harness: &str, row: &Value, facts: &EntryFacts, cancelled: bool) ->
         // ending Claude Code records, once their describe declares the group.
         _ => None,
     }
+}
+
+/// `usage` without its zero counts. Both hosts write zero for a count their provider
+/// didn't report: OpenCode stores `?? 0` (`runner::usage`), and Pi starts every reply's
+/// usage at zero and writes `|| 0` for reasoning its provider didn't count. So a zero
+/// is no reading, and the hint leaves it out rather than claim it.
+fn readings(
+    usage: cortexkit_role_llm_runner::run::StepUsage,
+) -> cortexkit_role_llm_runner::run::StepUsage {
+    let reading = |count: Option<u64>| count.filter(|count| *count > 0);
+    let mut kept = cortexkit_role_llm_runner::run::StepUsage::unreported();
+    kept.input_tokens = reading(usage.input_tokens);
+    kept.cached_input_tokens = reading(usage.cached_input_tokens);
+    kept.cache_write_tokens = reading(usage.cache_write_tokens);
+    kept.output_tokens = reading(usage.output_tokens);
+    kept.reasoning_tokens = reading(usage.reasoning_tokens);
+    kept
 }
 
 /// The step's finish reason, normalized as `run.result`'s is (llm-runner §6.6), so no

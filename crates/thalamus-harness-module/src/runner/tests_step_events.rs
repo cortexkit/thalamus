@@ -355,6 +355,51 @@ async fn an_unfinished_step_has_no_hint_and_a_failed_or_stopped_one_says_how_it_
     }
 }
 
+/// A Pi step's counts are the ones Pi stored, except a zero: Pi starts every reply's
+/// usage at zero and writes zero for reasoning its provider didn't count, so a zero is
+/// no reading, and the hint leaves it out rather than send it.
+#[tokio::test]
+async fn a_zero_count_is_left_out_of_a_pi_steps_hint() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let (key, run) = active_run(&f).await;
+    host_session_as(&f, &key, crate::pi_head::HARNESS, HarnessIdentity::Pi);
+    let mut row = pi_step("p_counts", Some("stop"));
+    row["message"]["usage"]["reasoning"] = json!(0);
+    let queued = store_row(
+        &f,
+        &publisher,
+        &key,
+        crate::pi_head::HARNESS,
+        (&run, "p_counts", &row),
+        None,
+    )
+    .await;
+    let hints = steps(&queued);
+    assert_eq!(hints.len(), 1, "{queued:?}");
+    let hint = &hints[0];
+    assert_eq!(
+        (
+            hint.input_tokens,
+            hint.cached_input_tokens,
+            hint.cache_write_tokens,
+            hint.output_tokens,
+            hint.reasoning_tokens,
+            hint.reasoning_included_in_output
+        ),
+        (Some(11), Some(900), None, Some(7), None, None)
+    );
+    // Pi stamps the reply as its model call starts and the entry as the reply ends.
+    assert_eq!(
+        (hint.started_at_ms, hint.finished_at_ms),
+        (1_793_787_339_000, 1_793_787_341_765)
+    );
+    assert_eq!(
+        (hint.harness.as_str(), hint.provider.as_str()),
+        ("pi", "anthropic")
+    );
+}
+
 /// When one write records a run's last step and ends the run, the step's hint goes out
 /// just before the run's `turn_ended`, so a reader that takes a turn's end as "no more
 /// steps" never misses one.
