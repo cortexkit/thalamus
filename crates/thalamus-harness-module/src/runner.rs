@@ -1323,6 +1323,13 @@ pub(crate) struct SendRecord {
     /// send wrote, or of the notice it rode as. Kept here, never in the stored message.
     #[serde(default, skip_serializing_if = "unmarked")]
     pub marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
+    /// Whether the send's `notice` mark makes the message it wrote a notice in compaction
+    /// entries even when the session's owner sent it (`notice_origins`). Set for a
+    /// notice-marked send when it is accepted. A record written before this field
+    /// existed never has it, so its message keeps the entry digest it was mapped and
+    /// served under: the owner's plain sends map as turns there, marked or not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notice_maps: bool,
 }
 
 fn unmarked(marks: &cortexkit_role_llm_runner::message_marks::MessageMarks) -> bool {

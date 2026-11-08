@@ -41,9 +41,12 @@ pub(crate) mod projections;
 pub(crate) mod records;
 
 /// A message a send delivered: `(message id, the send's sender, its template, whether the
-/// send kept its notice)`. The keep mark is llm-runner `notice_keep`'s: the scope owner
-/// marked the notice as carrying the person's own words.
-pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>, bool);
+/// send kept its notice, whether its notice mark counts)`. The keep mark is llm-runner
+/// `notice_keep`'s: the scope owner marked the notice as carrying the person's own words.
+/// The last is the send's `notice` mark (llm-runner `message_marks`), true only on a send
+/// record whose `notice_maps` says the mark counts, which no record written before that
+/// field existed does.
+pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>, bool, bool);
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
 pub(crate) mod stop_all_replies;

@@ -417,9 +417,10 @@ mod notice_keep {
     }
 
     /// The compaction entry of the owner's kept notice carries `NoticeOrigin.keep`, which
-    /// enters its digest. An owner's notice it didn't keep maps exactly as before the
-    /// mark existed: with no origin, under the same digest; a module's notice keeps its
-    /// origin and digest unchanged too.
+    /// enters its digest. An owner's notice it didn't keep, on a send record written
+    /// before `notice_maps` existed, maps exactly as before the mark existed: with no
+    /// origin, under the same digest; a module's notice keeps its origin and digest
+    /// unchanged too. The same notice accepted now names the owner, unkept.
     #[tokio::test]
     async fn a_kept_notice_reaches_compaction_and_nothing_else_moves() {
         use cortexkit_role_compaction::read::NoticeOrigin;
@@ -427,12 +428,17 @@ mod notice_keep {
         for (prompt, send_id, marks) in [
             ("kept words", "kept", json!({"notice": true, "keep": true})),
             ("plain notice", "plain", json!({"notice": true})),
+            ("marked notice", "marked", json!({"notice": true})),
         ] {
             f.call(&owner(), "session.send", marked(prompt, send_id, marks))
                 .await
                 .unwrap();
             f.host.answer(&f.host.only(), "done");
         }
+        // The plain notice's record as a build before `notice_maps` wrote it.
+        assert!(super::super::tests_message_marks::as_older_record(
+            &f, "plain"
+        ));
         let reference = owner().session_ref().unwrap();
         let session = f.runner.session(&reference).unwrap().unwrap();
         let entries = f
@@ -449,10 +455,14 @@ mod notice_keep {
                 .unwrap()["message"]
                 .clone()
         };
-        let (kept, plain) = (row("kept words"), row("plain notice"));
+        let (kept, plain, fresh) = (row("kept words"), row("plain notice"), row("marked notice"));
         let known = f
             .runner
-            .compaction_known(&reference, &session, &[kept.clone(), plain.clone()])
+            .compaction_known(
+                &reference,
+                &session,
+                &[kept.clone(), plain.clone(), fresh.clone()],
+            )
             .await
             .unwrap();
         let mid = |row: &Value| row["id"].as_str().unwrap().to_owned();
@@ -461,6 +471,10 @@ mod notice_keep {
             Some(&NoticeOrigin::new("prefrontal-core").with_keep(true))
         );
         assert_eq!(known.notices.get(&mid(&plain)), None, "{:?}", known.notices);
+        assert_eq!(
+            known.notices.get(&mid(&fresh)),
+            Some(&NoticeOrigin::new("prefrontal-core"))
+        );
         let mapped = |row: &Value, known: &crate::neutral::Known| {
             crate::neutral::opencode2::entries(std::slice::from_ref(row), 1, known).unwrap()[0]
                 .clone()
