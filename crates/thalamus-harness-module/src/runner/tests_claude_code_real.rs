@@ -26,6 +26,7 @@ mod live;
 mod media;
 mod notices;
 mod rendering;
+mod retention;
 mod selection;
 mod stop_all;
 mod tools;
@@ -141,6 +142,12 @@ impl Rig {
 
     /// [`Self::start_with_hook`], with the stand-in also scripting `plans`.
     async fn start_with(label: &str, hook: Option<&str>, plans: &Value) -> Self {
+        Self::start_at(crate::tests::scratch::scratch(label), hook, plans).await
+    }
+
+    /// [`Self::start_with`], keeping the module's folders, its store and the stand-in's
+    /// record in `root`.
+    async fn start_at(root: PathBuf, hook: Option<&str>, plans: &Value) -> Self {
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
             .ok()
             .and_then(|level| level.parse().ok())
@@ -154,7 +161,7 @@ impl Rig {
             std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
                 .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.318"),
         );
-        let root = crate::tests::scratch::scratch(label);
+        std::fs::create_dir_all(&root).unwrap();
         let out = root.join("standin");
         let (server, port) = standin(&out, plans);
         let (store, ledger) = crate::tests::open(&root.join("store.db"));

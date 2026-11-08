@@ -407,6 +407,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_lands_a_send_of_files_alone",
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_reads_media_from_the_session_file_and_refuses_it_once_the_file_is_gone",
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_takes_a_steered_photo_into_the_running_turn",
+    # Retention on Claude Code: an expired session's reads answer expired at once, while
+    # its folder and session file stay until Astrocyte's acknowledgement lists it and an
+    # hour has passed since it became done, across module restarts, the acknowledgement
+    # arriving while the module is down.
+    "thalamus-harness-module runner::tests_claude_code_real::retention::real_claude_code_keeps_an_expired_sessions_file_until_astrocyte_has_read_it",
     # Sends delivered with a tool result: a ride and a turn note after their result, a
     # note on a model with no note form taking its list's next mode (and a system-text
     # change applied at the run's start there), and notes riding their results after a

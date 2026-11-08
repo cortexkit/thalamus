@@ -198,7 +198,7 @@ fn landed_entry(rig: &Rig, run: &Value) -> String {
 }
 
 /// The session file the runner reads session `reference`'s history from.
-fn session_file(rig: &Rig, reference: &str) -> PathBuf {
+pub(super) fn session_file(rig: &Rig, reference: &str) -> PathBuf {
     let Some(super::super::store::harness_content::ContentLocator::ClaudeCode { file, .. }) = rig
         .runner
         .store

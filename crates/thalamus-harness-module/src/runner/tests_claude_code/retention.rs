@@ -78,8 +78,9 @@ impl Rig {
         self._f.clock.store(now, Ordering::SeqCst);
     }
 
-    /// Which of the runner's cleanups of the session's lifetime are still to finish:
-    /// compaction state, the shim journal and the host's copy.
+    /// Which of the runner's three cleanups of the session's lifetime are still to finish:
+    /// the compaction provider's state kept for it, the store's journal of the messages its
+    /// host reported, and the host's own copy, here Claude Code's folder.
     fn cleanup_pending(&self) -> [bool; 3] {
         let lineage = self
             .runner
@@ -122,10 +123,9 @@ impl Rig {
     /// left it.
     fn kept(&self, file: &[u8], when: &str) {
         assert!(self.session_folder().is_dir(), "{when}: the folder is gone");
-        assert_eq!(
-            std::fs::read(&self.file).ok().as_deref(),
-            Some(file),
-            "{when}: the session file changed"
+        assert!(
+            std::fs::read(&self.file).is_ok_and(|now| now == file),
+            "{when}: the session file changed or is gone"
         );
     }
 }
