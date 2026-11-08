@@ -169,8 +169,11 @@ prompt.
 - **Uploads** (OpenCode 2). `session.upload_begin`, `_append`, `_status` and `_commit`
   stage a file for a send, verified by size and SHA-256 before it can be sent. A send's
   uploads go into its prompt as OpenCode's inline files, refused by name when the model's
-  listed input kinds lack their type. `session.media_read` reads stored media by digest,
-  only for digests the session's history references.
+  listed input kinds lack their type. A `text/plain` file is the exception: OpenCode sends
+  it to the model as text (a line naming the file, then its text), so every model takes
+  one, and under a compaction provider it is numbered as any text part is.
+  `session.media_read` reads stored media by digest, only for digests the session's
+  history references.
 - **Media references** (OpenCode 2). A `session.read` or raw `session.history` read with
   `media: "media_refs"` serves each message as an inline read does, with the same pages
   and limits, except that a photo or file holding its own bytes becomes, in place, the

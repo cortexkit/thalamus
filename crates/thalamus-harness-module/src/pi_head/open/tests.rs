@@ -4818,6 +4818,90 @@ async fn real_pi_head_serves_call_keys_times_and_ride_notices() {
     );
 }
 
+/// Real Pi 1.5.0: a run that calls a plan tool lists the call on `run.tool_calls` with its
+/// key, `<Pi session id>/<reply entry id>/<call id>` (the key `session.read` serves for
+/// it), the module it ran in, its outcome and the size of the result Pi stored for it, at
+/// the ordinals of the reply making it and of that result. A restarted module, reading
+/// Pi's journal cold, lists it the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_lists_a_runs_tool_calls() {
+    let f = fixture();
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let mut pi = start_real_pi(&f).await;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    core_turn(&runner, &core, &mut pi, "tool", "TOOL_TURN go").await;
+
+    let head = call_as(&runner, &core, "session.head", json!({}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.head refused: {refusal:?}"));
+    let run_id = head["last_run_state"]["run_id"].clone();
+    assert!(run_id.is_string(), "{head}");
+    let entries = served_entries(&runner, &core).await;
+    let reply = entries
+        .values()
+        .find(|entry| {
+            entry["message"]["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "toolCall"))
+        })
+        .unwrap_or_else(|| panic!("no reply made a call: {entries:?}"));
+    let call = reply["message"]["message"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|block| block["type"] == "toolCall")
+        .unwrap();
+    let call_id = call["id"].as_str().unwrap();
+    let result = entries
+        .values()
+        .find(|entry| entry["message"]["message"]["toolCallId"] == call_id)
+        .unwrap_or_else(|| panic!("no result entry for {call_id}: {entries:?}"));
+    let key = format!("{session}/{}/{call_id}", reply["mid"].as_str().unwrap());
+    assert_eq!(reply["tool_calls"][0]["call_key"], key, "{reply}");
+    let result_bytes = serde_json::to_vec(&result["message"]["message"]["content"])
+        .unwrap()
+        .len();
+    let listed = call_as(&runner, &core, "run.tool_calls", json!({"run_id": run_id}))
+        .await
+        .unwrap_or_else(|refusal| panic!("run.tool_calls refused: {refusal:?}"));
+    assert_eq!(
+        listed,
+        json!({"run_id": run_id, "calls": [{"tool_call_id": call_id, "call_key": key,
+            "name": "bash", "args": call["arguments"], "outcome": "succeeded",
+            "result_bytes": result_bytes, "dispatched_to": "aft", "ordinal": reply["ordinal"],
+            "position": 0, "result_ordinal": result["ordinal"]}]}),
+        "{listed}"
+    );
+
+    let restarted = restarted(&f);
+    restarted.runner.forget_cached_bodies(&reference(&session));
+    let again = call_as(
+        &restarted.runner,
+        &core,
+        "run.tool_calls",
+        json!({"run_id": run_id}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("run.tool_calls refused after a restart: {refusal:?}"));
+    assert_eq!(again, listed);
+}
+
 /// Real Pi: a reader that opens a session while one of its calls runs attaches `"live"`,
 /// as an app does, and first gets the running step's controls, under the cursors they
 /// were stored with, then the display snapshot: the call's start, with its name,

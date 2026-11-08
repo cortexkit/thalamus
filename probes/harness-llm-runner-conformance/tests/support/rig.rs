@@ -133,6 +133,16 @@ const SCOPE_CARRIER: &str = "conformance-sender";
 /// `compaction_answer`), so those sessions' model requests show part numbers.
 const COMPACTION_PROVIDER: &str = "conformance-compaction";
 
+/// The sender the tag-read sessions' plans mark `person: true`: the app that carries a
+/// person's own messages, which the person-message fixture sends through.
+const PERSON_SENDER: &str = "conformance-sender-b";
+
+/// Whether `session` belongs to one of the kit's tag-read cases. The kit names each
+/// session `cf-<case label>-<n>`, and those cases' labels are their names.
+fn tag_read_case(session: &str) -> bool {
+    session.starts_with("cf-tag_read_")
+}
+
 /// Whether `session` belongs to one of the kit's call-yield or notice-yield cases, whose
 /// plans offer the scripted tool as one that can hand back. The kit names each session
 /// `cf-<case label>-<n>`, and those cases' labels are their names. A call-yield case
@@ -1190,9 +1200,14 @@ impl LlmRunnerSubject for Subject {
             let plan = self.plan();
             // A session whose script reports usage, or writes two text parts in one
             // turn, runs on the Anthropic-protocol provider; see
-            // `model::uses_anthropic_protocol`.
+            // `model::uses_anthropic_protocol`. So does a tag-read session: Anthropic
+            // Messages sends each of a user message's texts as a block of its own, so the
+            // number of a person's attached text file starts a block, where the requests'
+            // numbers are read ([`shown`]); the OpenAI-compatible route joins them into
+            // one string.
             let model = self.model(session);
             let provider = if model.starts_with("claude-")
+                || tag_read_case(session)
                 || self
                     .model
                     .shared
@@ -1208,6 +1223,14 @@ impl LlmRunnerSubject for Subject {
             let mut fields = json!({"model":{"provider":provider,"model":model},"plan":plan});
             if call_yield_case(session) {
                 yielding_plan(&mut fields["plan"]);
+            }
+            // A tag-read session shows its part numbers to the model, which needs a
+            // compaction provider, and names the person's app among its senders.
+            if tag_read_case(session) {
+                fields["plan"]["compaction_item"] =
+                    json!({"provider": COMPACTION_PROVIDER, "preset": "conformance"});
+                fields["plan"]["senders"] =
+                    json!([{"module": PERSON_SENDER, "idle_start": true, "person": true}]);
             }
             // The final allowed step refuses ordinary tools through the runner's
             // own pre-dispatch gate while retaining their denied display entries.
@@ -1463,6 +1486,117 @@ impl LlmRunnerSubject for Subject {
     /// message, in message order ([`opencode2_parts`]).
     fn read_parts(&self, message: &Value) -> Vec<(String, Value)> {
         opencode2_parts(message)
+    }
+    /// A person's message for the tag-read cases, sent the way a person's app sends one:
+    /// through the plan's `person: true` sender, with the app's own id for the message as
+    /// `client_message_id`. Its text names `marker`, and it carries an uploaded text file
+    /// naming `marker` too: OpenCode 2 stores a user message's text before its files, so
+    /// the file is the message's part 1, the nonzero part the cases cite, and the model
+    /// is shown it as text with a number of its own. The send starts a turn, which the
+    /// model answers from a turn put in the session's script for it, so the turns the
+    /// case scripted still answer the requests it made them for.
+    async fn seed_tag_read_person(
+        &self,
+        handle: &Instance,
+        session: &str,
+        marker: &str,
+    ) -> Result<Option<(String, u32)>, HarnessError> {
+        use base64::Engine as _;
+        use cortexkit_role_llm_runner_conformance::Reply;
+        use sha2::Digest as _;
+        if !tag_read_case(session) {
+            return Ok(None);
+        }
+        let person = self.bound(handle, session, &stamp(PERSON_SENDER)).await?;
+        let owner = self.bound(handle, session, &self.owner_stamp()).await?;
+        async fn ask(
+            route: &route::Route,
+            method: &str,
+            params: Value,
+        ) -> Result<Value, HarnessError> {
+            match route
+                .request(method, params)
+                .await
+                .map_err(|failure| error(failure.message))?
+            {
+                Reply::Response(body) => Ok(body),
+                Reply::Error(body) => Err(error(format!("{method} refused: {body:?}"))),
+            }
+        }
+        let note = format!("attached note {marker}");
+        let sha256: String = sha2::Sha256::digest(note.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let begun = ask(
+            &person,
+            "session.upload_begin",
+            json!({"mime": "text/plain", "bytes": note.len(), "sha256": sha256}),
+        )
+        .await?;
+        let upload = begun["upload_id"]
+            .as_str()
+            .ok_or_else(|| error(format!("session.upload_begin named no upload: {begun}")))?
+            .to_owned();
+        ask(
+            &person,
+            "session.upload_append",
+            json!({"upload_id": upload, "offset": 0,
+                "data": base64::engine::general_purpose::STANDARD.encode(note.as_bytes())}),
+        )
+        .await?;
+        ask(
+            &person,
+            "session.upload_commit",
+            json!({"upload_id": upload}),
+        )
+        .await?;
+        model::insert_next(
+            &self.model.shared,
+            session,
+            ScriptedTurn::new(vec![ScriptedPart::Text("person words noted".into())]),
+        );
+        let sent = ask(
+            &person,
+            "session.send",
+            json!({"send_id": format!("person-{marker}"), "prompt": format!("person words {marker}"),
+                "client_message_id": marker, "delivery": ["idle_start"],
+                "content": [{"type": "upload", "upload_id": upload}]}),
+        )
+        .await?;
+        let run = sent["run_id"]
+            .as_str()
+            .ok_or_else(|| error(format!("the person's send started no run: {sent}")))?
+            .to_owned();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = ask(&owner, "run.status", json!({"run_id": run})).await?;
+            match status["state"].as_str() {
+                Some("completed") => break,
+                Some("pending" | "active") if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                _ => return Err(error(format!("the person's turn didn't complete: {status}"))),
+            }
+        }
+        let stored = native::stored_messages(&handle.root, session).await?;
+        let row = stored
+            .iter()
+            .find(|row| {
+                row["type"] == "user"
+                    && row["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(marker))
+            })
+            .ok_or_else(|| error("OpenCode stored no message for the person's send"))?;
+        let part = opencode2_parts(row)
+            .iter()
+            .position(|(id, _)| id == "file:0")
+            .ok_or_else(|| error(format!("the person's message holds no file: {row}")))?;
+        let mid = row["id"]
+            .as_str()
+            .ok_or_else(|| error("the person's message has no id"))?;
+        Ok(Some((mid.to_owned(), part as u32)))
     }
     /// The part's model-visible number. A number a model request showed is read from the
     /// requests as the scripted model received them and attributed to the part OpenCode 2
