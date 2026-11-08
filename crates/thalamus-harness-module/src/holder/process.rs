@@ -14,15 +14,30 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use thalamus_harness::process_identity::{current_uid, read_identity, ProcessIdentity};
+use std::time::{Duration, Instant};
+use thalamus_harness::process_identity::{
+    current_uid, proven_gone, read_identity, signal_process, ProcessIdentity, KILL, TERM,
+};
 use thalamus_host_supervisor::{Environment, OwnerWatch, PreparedWatch, WatchOptions};
 use tokio::io::BufReader;
 use tokio::sync::mpsc;
 
 /// How often the holder looks at its keeper and host. A host's exit, and a keeper's, is
-/// acted on within this long of the moment it happened.
+/// acted on within this long of the moment it happened, well inside
+/// [`thalamus_host_supervisor::NOTICE_MARGIN`].
 pub const WATCH_POLL: Duration = Duration::from_millis(50);
+
+/// With no module instance attached for this long, the holder stops its host and exits:
+/// the backstop for a restart whose new instance never attaches. The daemon ends the whole
+/// containment on every terminal stop, so this only matters when it doesn't.
+pub const ORPHAN_BOUND: Duration = Duration::from_secs(15 * 60);
+
+/// [`ORPHAN_BOUND`], or the test override's.
+fn orphan_bound() -> Duration {
+    overrides::get()
+        .orphan_ms
+        .map_or(ORPHAN_BOUND, Duration::from_millis)
+}
 
 /// The launch spec the module hands its holder: one JSON line on the holder's stdin.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -218,6 +233,8 @@ struct State {
     stopping: Option<ExitReason>,
     /// The host has ended; the holder exits once its notice is delivered.
     ended: bool,
+    /// Since when no instance is attached; `None` while one is.
+    detached_since: Option<Instant>,
     next_connection: u64,
 }
 
@@ -278,6 +295,28 @@ impl Holder {
             .close_owner();
     }
 
+    /// The keeper died on its own, so nothing parents the host any more and nothing would
+    /// stop it. The holder launched the host and holds its recorded pid and start time,
+    /// which every signal re-checks: it stops the host with the keeper's own sequence
+    /// (SIGTERM, then SIGKILL after the keeper's grace), waits until the host is proven gone
+    /// (whatever now parents it reaps it), and then reports `keeper_lost`. No new keeper is
+    /// started: nothing could become the host's parent again.
+    async fn keeper_lost(&self) {
+        eprintln!("holder_keeper_lost: the keeper exited before its host");
+        self.state().stopping = Some(ExitReason::KeeperLost);
+        if let Some(host) = self.writer.snapshot().host.map(|host| host.identity) {
+            let _ = signal_process(&host, TERM);
+            tokio::time::sleep(thalamus_host_supervisor::KEEPER_GRACE).await;
+            if !proven_gone(&host) {
+                let _ = signal_process(&host, KILL);
+            }
+            while !proven_gone(&host) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        self.host_ended(ExitReason::KeeperLost, None);
+    }
+
     /// The host has ended for `reason`: record it, then deliver the notice to the attached
     /// instance, or keep it for the next one.
     fn host_ended(&self, reason: ExitReason, status: Option<i32>) {
@@ -319,7 +358,10 @@ async fn serve(
         secret,
         writer,
         watch: Mutex::new(watch),
-        state: Mutex::new(State::default()),
+        state: Mutex::new(State {
+            detached_since: Some(Instant::now()),
+            ..State::default()
+        }),
         done: tokio::sync::Notify::new(),
     });
     let watcher = tokio::spawn(watch_host(holder.clone()));
@@ -354,26 +396,56 @@ async fn serve(
     Ok(0)
 }
 
-/// Follow the host through its keeper: the keeper reports the host's exit with its status.
+/// Follow the host through its keeper, which reports the host's exit with its status, and
+/// the keeper itself: a keeper that exits before reporting its host's exit has lost the
+/// host. Also keep the orphan bound.
 async fn watch_host(holder: Arc<Holder>) {
+    let mut host_done = false;
     loop {
         tokio::time::sleep(WATCH_POLL).await;
-        let exit = holder
-            .watch
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .peek_exit();
-        match exit {
-            Ok(Some(status)) => {
+        if !host_done {
+            let (exit, keeper_exit) = {
+                let mut watch = holder.watch.lock().unwrap_or_else(|p| p.into_inner());
+                let exit = watch.peek_exit();
+                // Read the keeper's own exit after its report, so a report it sent just
+                // before exiting is never missed.
+                (exit, watch.supervisor_exit())
+            };
+            let exit = match exit {
+                Ok(exit) => exit,
+                Err(error) => {
+                    eprintln!("holder_keeper_notice_failed: {error}");
+                    None
+                }
+            };
+            if let Some(status) = exit {
                 use std::os::unix::process::ExitStatusExt;
                 let reason = holder.state().stopping.unwrap_or(ExitReason::HostExited);
                 holder.host_ended(reason, Some(status.into_raw()));
+                host_done = true;
+                if reason == ExitReason::OrphanStop {
+                    // Stopped at the orphan bound: leave now, the reason in the record.
+                    holder.done.notify_one();
+                    return;
+                }
+                continue;
+            }
+            if matches!(keeper_exit, Ok(Some(_))) {
+                holder.keeper_lost().await;
+                host_done = true;
+                continue;
+            }
+        }
+        let detached = holder.state().detached_since;
+        if detached.is_some_and(|since| since.elapsed() >= orphan_bound()) {
+            if host_done {
+                // The host ended while no instance was attached, and none came: leave with
+                // the reason already recorded.
+                holder.done.notify_one();
                 return;
             }
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("holder_keeper_notice_failed: {error}");
-            }
+            eprintln!("holder_orphan_stop: no module instance attached within the orphan bound");
+            holder.stop_host(ExitReason::OrphanStop);
         }
     }
 }
@@ -530,6 +602,7 @@ async fn attach(
         state.next_connection += 1;
         let connection = state.next_connection;
         state.attached = Some(Attached { connection, sender });
+        state.detached_since = None;
         let exit = state.pending_exit.take();
         (
             connection,
@@ -602,5 +675,17 @@ fn detach(holder: &Holder, connection: u64) {
         .is_some_and(|attached| attached.connection == connection)
     {
         state.attached = None;
+        state.detached_since = Some(Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The production orphan bound is 15 minutes, and the holder looks at its keeper often
+    /// enough to act on a keeper's death well within the notice margin.
+    #[test]
+    fn the_orphan_bound_and_the_watch_keep_their_production_values() {
+        assert_eq!(super::ORPHAN_BOUND, std::time::Duration::from_secs(900));
+        assert!(super::WATCH_POLL * 4 <= thalamus_host_supervisor::NOTICE_MARGIN);
     }
 }

@@ -151,7 +151,7 @@ pub fn secret_path(dir: &Path, host_id: &str) -> PathBuf {
 }
 
 pub fn stop_report_path(dir: &Path, host_id: &str) -> PathBuf {
-    dir.join(format!("{host_id}.stop-report.json"))
+    dir.join(format!("{host_id}.stop-report"))
 }
 
 pub fn holder_log_path(dir: &Path, host_id: &str) -> PathBuf {
@@ -309,6 +309,74 @@ pub fn absence(record: &HolderRecord) -> Absence {
     absence_with(record, thalamus_harness::process_identity::read_identity)
 }
 
+/// The pinned executables a start must keep, by the holder records in the holders folder.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PinsInUse {
+    /// A record couldn't be read, so any pin may be in use: keep them all.
+    All,
+    /// The pins named by a record whose holder or keeper isn't proven gone.
+    These(BTreeSet<PathBuf>),
+}
+
+impl PinsInUse {
+    /// Whether the pinned file at `path` must stay. Pins are matched by file name: each one
+    /// is named after the build it holds, in the one pin folder.
+    pub fn keeps(&self, path: &Path) -> bool {
+        match self {
+            Self::All => true,
+            Self::These(pins) => pins
+                .iter()
+                .any(|pin| pin.file_name().is_some() && pin.file_name() == path.file_name()),
+        }
+    }
+}
+
+/// [`PinsInUse`] by the records in `dir`. A pinned file stays while any holder or keeper
+/// whose record names it is not proven gone: one still running, one whose identity read
+/// failed, or one left Unknown. Removing it then would leave a keeper or holder of an earlier
+/// build executing a file that no longer exists, and a keeper that re-executes it could not.
+pub fn pins_in_use(dir: &Path) -> PinsInUse {
+    pins_in_use_with(dir, thalamus_harness::process_identity::read_identity)
+}
+
+/// [`pins_in_use`] with the identity read passed in.
+pub fn pins_in_use_with(
+    dir: &Path,
+    mut read: impl FnMut(u32) -> Result<Option<ProcessIdentity>, IdentityError>,
+) -> PinsInUse {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return PinsInUse::These(BTreeSet::new())
+        }
+        Err(_) => return PinsInUse::All,
+    };
+    let mut pins = BTreeSet::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return PinsInUse::All;
+        };
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Ok(Some(record)) = read_record(&path) else {
+            return PinsInUse::All;
+        };
+        let holder_gone = proven_gone_with(&record.holder.identity, &mut read);
+        let keeper_gone = record
+            .keeper
+            .as_ref()
+            .is_none_or(|keeper| proven_gone_with(&keeper.identity, &mut read));
+        if !(holder_gone && keeper_gone) {
+            pins.insert(record.pin);
+        }
+    }
+    PinsInUse::These(pins)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +528,55 @@ mod tests {
             }))
         };
         assert_eq!(absence_with(&partial, reused), Absence::Gone);
+    }
+
+    /// A pin stays while a holder or keeper whose record names it may still run, including
+    /// one whose identity read fails; it goes once both are proven gone. A record that can't
+    /// be read keeps every pin.
+    #[test]
+    fn a_pin_stays_while_any_holder_or_keeper_naming_it_is_not_proven_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = |build: &str| PathBuf::from(format!("/data/host-supervisor/{build}"));
+        let mut running = record();
+        running.host_id = "running".into();
+        running.pin = pin("build-one");
+        running.keeper = Some(KeeperEntry {
+            identity: identity(4200),
+            protocol: super::super::KEEPER_PROTOCOL.into(),
+        });
+        let mut unreadable = record();
+        unreadable.host_id = "unreadable".into();
+        unreadable.holder.identity = identity(5100);
+        unreadable.pin = pin("build-two");
+        let mut ended = record();
+        ended.host_id = "ended".into();
+        ended.holder.identity = identity(6100);
+        ended.pin = pin("build-three");
+        for record in [&running, &unreadable, &ended] {
+            write_record(&record_path(dir.path(), &record.host_id), record).unwrap();
+        }
+        // The first record's keeper runs, the second's holder can't be read, the third's
+        // processes are gone.
+        let read = |pid: u32| match pid {
+            4200 => Ok(Some(identity(4200))),
+            5100 => Err(IdentityError::Io(io::Error::other("unreadable"))),
+            _ => Ok(None),
+        };
+        let in_use = pins_in_use_with(dir.path(), read);
+        assert!(in_use.keeps(&pin("build-one")));
+        assert!(in_use.keeps(&pin("build-two")));
+        assert!(!in_use.keeps(&pin("build-three")));
+        assert!(!in_use.keeps(&pin("build-four")));
+        // The keeper's stop report and the logs beside the records are not records.
+        std::fs::write(stop_report_path(dir.path(), "running"), b"{}").unwrap();
+        std::fs::write(holder_log_path(dir.path(), "running"), b"log").unwrap();
+        assert_eq!(pins_in_use_with(dir.path(), read), in_use);
+        std::fs::write(record_path(dir.path(), "broken"), b"{").unwrap();
+        assert_eq!(pins_in_use_with(dir.path(), |_| Ok(None)), PinsInUse::All);
+        assert_eq!(
+            pins_in_use_with(&dir.path().join("none"), |_| Ok(None)),
+            PinsInUse::These(BTreeSet::new())
+        );
     }
 
     #[test]

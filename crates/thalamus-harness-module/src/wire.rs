@@ -520,9 +520,12 @@ async fn run_inner(
             // Now that this process holds the store lease, pin this build's executable
             // for host launches, so a deploy that replaces the installed file before the
             // next restart can't stop new hosts from starting.
+            // A pinned file an earlier build's holder or keeper may still run from stays.
+            let in_use = crate::holder::record::pins_in_use(&crate::holder::holders_dir(&root));
             if let Err(error) = thalamus_host_supervisor::pin_self_executable(
                 &root.join("host-supervisor"),
                 &crate::supervisor_build_identity(),
+                &|path| in_use.keeps(path),
             ) {
                 tracing::warn!(
                     target: "lifecycle",

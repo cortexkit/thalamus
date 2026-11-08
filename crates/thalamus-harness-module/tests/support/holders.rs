@@ -54,9 +54,9 @@ impl Rig {
             super::scratch::create_private_dir_all(dir).unwrap();
         }
         let image = bin.join("ckdev-thalamus-harness");
-        std::fs::copy(super::module_image(), &image).unwrap();
+        copy_executable(&super::module_image(), &image);
         let host = bin.join("host-sleep");
-        std::fs::copy("/bin/sleep", &host).unwrap();
+        copy_executable(std::path::Path::new("/bin/sleep"), &host);
         Self {
             root,
             bin,
@@ -156,6 +156,19 @@ impl Rig {
     /// Run the module's side of a launch in a stand-in process under `pause_at`, and answer
     /// it and the pid of the process that paused (once one did; none for no pause).
     pub fn standin(&mut self, pause_at: Option<&str>) -> u32 {
+        let overrides =
+            pause_at.map(|point| json!({"pause_at": point, "marker_dir": self.markers}));
+        self.standin_with(overrides, &["600"], pause_at)
+    }
+
+    /// [`Self::standin`] with the holder override `overrides` and the stand-in host's
+    /// arguments `args`.
+    pub fn standin_with(
+        &mut self,
+        overrides: Option<Value>,
+        args: &[&str],
+        pause_at: Option<&str>,
+    ) -> u32 {
         let result = self.root.join("standin-result");
         let log = std::fs::File::create(self.root.join("standin.log")).unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -167,6 +180,7 @@ impl Rig {
                     "data": self.data,
                     "image": self.image,
                     "host": self.host,
+                    "args": args,
                     "result": result,
                 })
                 .to_string(),
@@ -174,11 +188,8 @@ impl Rig {
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log);
-        if let Some(point) = pause_at {
-            command.env(
-                OVERRIDE,
-                json!({"pause_at": point, "marker_dir": self.markers}).to_string(),
-            );
+        if let Some(overrides) = overrides {
+            command.env(OVERRIDE, overrides.to_string());
         }
         self.standins.push(command.spawn().unwrap());
         let marker = pause_at.map(|point| {
@@ -230,6 +241,29 @@ impl Drop for Rig {
             let _ = signal_process(&identity, KILL);
         }
     }
+}
+
+/// Copy the program `from` to `to` and wait until it can run. Another test's process forked
+/// while the copy was still open for writing keeps a writable descriptor on it until that
+/// process execs, and running the file meanwhile fails "text file busy".
+fn copy_executable(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::copy(from, to).unwrap();
+    for _ in 0..250 {
+        match Command::new(to)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            Err(error) => panic!("{}: {error}", to.display()),
+            Ok(_) => return,
+        }
+    }
+    panic!("{} stayed busy", to.display());
 }
 
 pub fn wait_until(bound: Duration, what: &str, mut done: impl FnMut() -> bool) {
@@ -287,7 +321,12 @@ fn standin_module() {
         host_id: HOST_ID.into(),
         kind: "test".into(),
         program: path("host"),
-        args: vec!["600".into()],
+        args: params["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap().to_owned())
+            .collect(),
         env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
         env_clear: true,
         ..LaunchSpec::default()
@@ -661,4 +700,329 @@ fn a_launch_killed_at_any_point_leaves_an_adoptable_host_or_a_gone_record() {
         );
         assert_eq!(kill_at(&label, point, victim), expected, "{label}");
     }
+}
+
+/// A held host with a tool it started in a session of its own, which ignores SIGTERM: the
+/// shell forks the tool through `python3` (which leaves its group for a session of its own
+/// before it runs the tool), ignores SIGTERM, and becomes the stand-in host.
+fn stubborn_host_with_a_tool(rig: &Rig) -> LaunchSpec {
+    let tool = rig.bin.join("tool-sleep");
+    copy_executable(std::path::Path::new("/bin/sleep"), &tool);
+    LaunchSpec {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                "python3 -c 'import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' {} 8 & trap '' TERM; exec {} 600",
+                tool.display(),
+                rig.host.display()
+            ),
+        ],
+        ..rig.spec(600)
+    }
+}
+
+fn wait_for_host(rig: &Rig) -> HolderRecord {
+    wait_until(Duration::from_secs(10), "the host's record", || {
+        rig.record().is_some_and(|record| record.host.is_some())
+    });
+    rig.record().unwrap()
+}
+
+/// The holder killed while its host runs: the keeper, the host's parent, sees it (the
+/// parent-death signal and its watch on the holder's pid) and stops the host by its pid:
+/// SIGTERM, which this host ignores, then SIGKILL once the keeper's grace has passed, then
+/// it reaps it. Before each signal it lists the host's direct children in its stop report;
+/// the host's tool, in a session of its own, is listed as leading its group and is never
+/// signalled. Every process of the launch is then gone, and the next launch starts a host
+/// through a new holder.
+#[test]
+fn a_killed_holder_has_its_keeper_stop_the_host_and_report_its_children() {
+    let rig = Rig::new("holder-killed");
+    rig.launch(&stubborn_host_with_a_tool(&rig)).unwrap();
+    let record = wait_for_host(&rig);
+    let host = record.host.clone().unwrap().identity;
+    let tool_exe = rig.bin.join("tool-sleep");
+    wait_until(Duration::from_secs(10), "the host's tool", || {
+        rig.ours()
+            .iter()
+            .any(|(_, parent, exe)| *exe == tool_exe && *parent == host.pid)
+    });
+    wait_until(Duration::from_secs(10), "the host to run", || {
+        std::fs::read_link(format!("/proc/{}/exe", host.pid)).is_ok_and(|exe| exe == rig.host)
+    });
+    let tool = rig
+        .ours()
+        .into_iter()
+        .find(|(_, _, exe)| *exe == tool_exe)
+        .map(|(identity, _, _)| identity)
+        .unwrap();
+    assert_eq!(tool.group, tool.pid, "the tool leads its own group");
+    rig.kill(&record.holder.identity);
+    let killed = Instant::now();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        read_identity(host.pid).unwrap().as_ref(),
+        Some(&host),
+        "the host that ignores SIGTERM ended before the keeper's grace"
+    );
+    wait_until(
+        thalamus_host_supervisor::KEEPER_GRACE
+            + thalamus_host_supervisor::REAP_MARGIN
+            + Duration::from_secs(1),
+        "the host proven gone",
+        || thalamus_harness::process_identity::proven_gone(&host),
+    );
+    assert!(killed.elapsed() >= thalamus_host_supervisor::KEEPER_GRACE);
+    let report: Value = serde_json::from_slice(
+        &std::fs::read(record::stop_report_path(&rig.dir(), HOST_ID)).unwrap(),
+    )
+    .unwrap();
+    let phases = report["phases"].as_array().unwrap();
+    assert_eq!(phases.len(), 2, "{report}");
+    for (phase, name) in phases.iter().zip(["before_sigterm", "before_sigkill"]) {
+        assert_eq!(phase["phase"], name, "{report}");
+        let children = phase["children"].as_array().unwrap();
+        assert_eq!(children.len(), 1, "{report}");
+        assert_eq!(children[0]["pid"], tool.pid, "{report}");
+        assert_eq!(children[0]["start"], tool.start, "{report}");
+        assert_eq!(children[0]["leads_group"], true, "{report}");
+    }
+    assert_eq!(
+        read_identity(tool.pid).unwrap().as_ref(),
+        Some(&tool),
+        "the host's tool was signalled"
+    );
+    wait_until(stop_bound(), "holder, keeper and host gone", || {
+        record::absence(&rig.record().unwrap()) == Absence::Gone
+    });
+    rig.kill(&tool);
+    rig.launch(&rig.spec(600)).unwrap();
+    wait_until(Duration::from_secs(10), "the next host", || {
+        rig.hosts().len() == 1
+    });
+}
+
+/// The holder killed while its keeper is paused: nothing stops the host, which stays alive
+/// and unsignalled, its record isn't proven gone, and no second host launches for the host
+/// id. Once the keeper runs again it stops the host, and the host id launches again.
+#[test]
+fn a_paused_keeper_leaves_its_host_running_and_unreplaced() {
+    let rig = Rig::new("holder-paused-keeper");
+    rig.launch(&rig.spec(600)).unwrap();
+    let record = wait_for_host(&rig);
+    let keeper = record.keeper.clone().unwrap().identity;
+    let host = record.host.clone().unwrap().identity;
+    assert!(signal_process(&keeper, thalamus_harness::process_identity::STOP).unwrap());
+    rig.kill(&record.holder.identity);
+    std::thread::sleep(stop_bound());
+    assert_eq!(
+        read_identity(host.pid).unwrap().as_ref(),
+        Some(&host),
+        "the host was stopped with its keeper paused"
+    );
+    assert_eq!(
+        record::absence(&rig.record().unwrap()),
+        Absence::NotProven(vec!["keeper", "host"])
+    );
+    assert!(matches!(
+        rig.launch(&rig.spec(600)),
+        Err(LaunchError::Held(_))
+    ));
+    assert_eq!(rig.hosts().len(), 1);
+    assert!(signal_process(&keeper, libc::SIGCONT).unwrap());
+    wait_until(stop_bound(), "the resumed keeper's stop", || {
+        record::absence(&rig.record().unwrap()) == Absence::Gone
+    });
+    rig.launch(&rig.spec(600)).unwrap();
+    wait_until(Duration::from_secs(10), "the next host", || {
+        rig.hosts().len() == 1
+    });
+}
+
+/// The time in nanoseconds since the epoch, as `date +%s%N` prints it.
+fn now_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+/// The keeper dies on its own while the module and the holder live: the holder, the
+/// keeper's parent, sends the host SIGTERM by its pid and start time within the notice
+/// margin of the keeper's death, then SIGKILL after the keeper's grace, waits until the host
+/// is proven gone, and tells the attached instance `exit` `keeper_lost`, which its record
+/// keeps. No new keeper starts, the holder exits, and the next launch starts one host.
+#[test]
+fn a_lost_keeper_has_the_holder_stop_the_host_and_report_keeper_lost() {
+    let rig = Rig::new("holder-keeper-lost");
+    let term_at = rig.root.join("term-at");
+    let spec = LaunchSpec {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                "trap 'date +%s%N >> {}' TERM; {} 600 & while true; do wait; done",
+                term_at.display(),
+                rig.host.display()
+            ),
+        ],
+        ..rig.spec(600)
+    };
+    rig.launch(&spec).unwrap();
+    let record = wait_for_host(&rig);
+    let host = record.host.clone().unwrap().identity;
+    let keeper = record.keeper.clone().unwrap().identity;
+    wait_until(Duration::from_secs(10), "the host's shell to run", || {
+        rig.ours().iter().any(|(_, parent, _)| *parent == host.pid)
+    });
+    let runtime = runtime();
+    let credentials = rig.credentials();
+    runtime.block_on(async {
+        let mut attached = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        let killed_at = now_nanos();
+        assert!(signal_process(&keeper, KILL).unwrap());
+        let notice = tokio::time::timeout(
+            thalamus_host_supervisor::NOTICE_MARGIN
+                + thalamus_host_supervisor::KEEPER_GRACE
+                + thalamus_host_supervisor::REAP_MARGIN
+                + Duration::from_secs(1),
+            attached.next(),
+        )
+        .await
+        .expect("no exit notice after the keeper's death")
+        .unwrap();
+        match notice {
+            Some(FromHolder::Exit(notice)) => assert_eq!(notice.reason, ExitReason::KeeperLost),
+            other => panic!("not an exit notice: {other:?}"),
+        }
+        assert!(thalamus_harness::process_identity::proven_gone(&host));
+        let term: u128 = std::fs::read_to_string(&term_at)
+            .expect("the host never got SIGTERM")
+            .lines()
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let margin = thalamus_host_supervisor::NOTICE_MARGIN.as_nanos();
+        assert!(
+            term >= killed_at && term - killed_at <= margin,
+            "SIGTERM came {} ms after the keeper's death",
+            (term.saturating_sub(killed_at)) / 1_000_000
+        );
+    });
+    let record = rig.record().unwrap();
+    assert_eq!(record.exit_reason, Some(ExitReason::KeeperLost));
+    assert!(record.stopped);
+    wait_until(stop_bound(), "the holder's exit", || {
+        record::absence(&record) == Absence::Gone
+    });
+    assert!(
+        !rig.ours().iter().any(|(_, _, exe)| *exe == rig.image),
+        "a holder or keeper still runs: {:?}",
+        rig.ours()
+    );
+    for (identity, _, _) in rig.ours() {
+        rig.kill(&identity);
+    }
+    rig.launch(&rig.spec(600)).unwrap();
+    wait_until(Duration::from_secs(10), "the next host", || {
+        rig.hosts().len() == 1
+    });
+}
+
+/// A host that exits on its own ends its holder: attached, the instance hears `exit`
+/// `host_exited` with the host's status and holder and keeper leave within the stop bound;
+/// detached, the holder records the reason, waits for the next `hello`, hands the exit over
+/// in its welcome and only then leaves.
+#[test]
+fn a_host_that_exits_ends_its_holder_with_host_exited() {
+    let runtime = runtime();
+    let attached_rig = Rig::new("holder-host-exits-attached");
+    attached_rig.launch(&attached_rig.spec(3)).unwrap();
+    wait_for_host(&attached_rig);
+    let credentials = attached_rig.credentials();
+    runtime.block_on(async {
+        let mut attached = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        let notice = tokio::time::timeout(Duration::from_secs(10), attached.next())
+            .await
+            .expect("no exit notice")
+            .unwrap();
+        match notice {
+            Some(FromHolder::Exit(notice)) => {
+                assert_eq!(notice.reason, ExitReason::HostExited);
+                assert_eq!(notice.status, Some(0));
+            }
+            other => panic!("not an exit notice: {other:?}"),
+        }
+    });
+    let record = attached_rig.record().unwrap();
+    assert_eq!(record.exit_reason, Some(ExitReason::HostExited));
+    wait_until(stop_bound(), "holder and keeper gone", || {
+        record::absence(&record) == Absence::Gone
+    });
+
+    let detached_rig = Rig::new("holder-host-exits-detached");
+    detached_rig.launch(&detached_rig.spec(1)).unwrap();
+    wait_until(Duration::from_secs(10), "the recorded exit", || {
+        detached_rig
+            .record()
+            .is_some_and(|record| record.exit_reason == Some(ExitReason::HostExited))
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let record = detached_rig.record().unwrap();
+    assert!(
+        read_identity(record.holder.identity.pid)
+            .unwrap()
+            .is_some_and(|live| live == record.holder.identity),
+        "the detached holder left before any instance heard its host's exit"
+    );
+    let credentials = detached_rig.credentials();
+    let welcome = runtime
+        .block_on(client::hello(&credentials, "instance-a", 1))
+        .unwrap();
+    assert_eq!(
+        welcome.exit.as_ref().map(|notice| notice.reason),
+        Some(ExitReason::HostExited)
+    );
+    wait_until(stop_bound(), "the holder's exit after its welcome", || {
+        record::absence(&record) == Absence::Gone
+    });
+}
+
+/// No instance attaches within the orphan bound (shortened here): the holder stops its host
+/// with the keeper, records `orphan_stop`, and leaves. A host that already exited by
+/// itself keeps `host_exited`, and its holder leaves at the bound.
+#[test]
+fn an_orphaned_holder_stops_its_host_and_records_orphan_stop() {
+    let mut rig = Rig::new("holder-orphan");
+    rig.standin_with(Some(json!({"orphan_ms": 1500})), &["600"], None);
+    let record = wait_for_host(&rig);
+    let host = record.host.clone().unwrap().identity;
+    wait_until(Duration::from_secs(10), "the orphan stop", || {
+        rig.record()
+            .is_some_and(|record| record.exit_reason == Some(ExitReason::OrphanStop))
+    });
+    wait_until(stop_bound(), "holder, keeper and host gone", || {
+        record::absence(&rig.record().unwrap()) == Absence::Gone
+    });
+    assert!(thalamus_harness::process_identity::proven_gone(&host));
+
+    let mut exited = Rig::new("holder-orphan-exited");
+    exited.standin_with(Some(json!({"orphan_ms": 3000})), &["1"], None);
+    wait_until(Duration::from_secs(10), "the recorded exit", || {
+        exited
+            .record()
+            .is_some_and(|record| record.exit_reason == Some(ExitReason::HostExited))
+    });
+    wait_until(
+        Duration::from_secs(10),
+        "the holder's exit at the bound",
+        || record::absence(&exited.record().unwrap()) == Absence::Gone,
+    );
+    assert_eq!(
+        exited.record().unwrap().exit_reason,
+        Some(ExitReason::HostExited)
+    );
 }

@@ -676,6 +676,41 @@ fn startup_socket_is_closed_on_both_sides_before_running() {
     watch.wait_supervisor().unwrap();
 }
 
+/// A keeper's holder dies: the kernel's parent-death signal, which the keeper asked for, stops
+/// the host by itself. The keeper here leaves its PID watch on the holder unread, so the
+/// signal is the only thing that can end the host: without it the host outlives its holder.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_keeper_stops_its_host_on_the_parent_death_signal_alone() {
+    let name = "a_keeper_stops_its_host_on_the_parent_death_signal_alone";
+    if role(name) {
+        std::env::set_var("THALAMUS_TEST_KEEPER_PARENT_SIGNAL_ONLY", "1");
+        let mut command = host_command();
+        let prepared = PreparedWatch::install_with(
+            &mut command,
+            Path::new(BINARY),
+            &thalamus_host_supervisor::fixture_build_identity(),
+            &[],
+            Environment::Inherit,
+            &thalamus_host_supervisor::WatchOptions {
+                stop_report: None,
+                keeper: true,
+            },
+        )
+        .unwrap();
+        let mut watch = prepared.finish_keeper(command.spawn().unwrap()).unwrap();
+        let host = watch.fork_host().unwrap();
+        watch.start().unwrap();
+        publish(watch.supervisor_id(), host, 0);
+    }
+    let scratch = Scratch::new();
+    let ready = scratch.0.join("ready");
+    let mut module = module(name, &ready, false);
+    let ids = read_ready(&mut module, &ready);
+    let survived = stop_module(&mut module, &ids[..2]);
+    assert!(!survived, "the keeper's host outlived its holder");
+}
+
 /// The startup socket closing before START, with the module alive and no STOP sent, stops
 /// the waiting host: a module that lost its end mid-launch never lets a host it can no
 /// longer command run. The supervisor's startup-EOF stop alone makes that happen here.

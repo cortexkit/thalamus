@@ -18,6 +18,10 @@ pub const KEEPER_GRACE: std::time::Duration = std::time::Duration::from_millis(5
 /// Claude Code's own stop) counts on this margin when it bounds how long a stop takes.
 pub const REAP_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a parent may take, after its child exits, to take its first action on that exit:
+/// a holder's SIGTERM to its host once the holder's keeper died on its own.
+pub const NOTICE_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// What a supervisor launch does beyond starting the host and stopping it with its ladder.
 #[derive(Clone, Debug, Default)]
 pub struct WatchOptions {
@@ -125,22 +129,25 @@ pub fn self_executable() -> std::io::Result<std::path::PathBuf> {
 /// nothing, because `/proc/self/exe` already names the running inode. Elsewhere the
 /// executable is hard-linked into `dir`, or copied when `dir` is on another volume,
 /// under a name derived from `identity`, and other builds' pinned files there are
-/// removed. Call it once this process holds its store lease, so no other instance of
-/// the module is still launching hosts from those files. A deploy that lands in the
-/// moment between this process starting and this call pins the new build, which the
-/// identity check then refuses, as before.
+/// removed, except each one `keep` asks to keep: a holder or keeper an earlier build
+/// started, which outlives that build's module, runs from its build's pinned file, and that
+/// file must stay while any of them may still run. Call it once this process holds its
+/// store lease, so no other instance of the module is still launching hosts from those
+/// files. A deploy that lands in the moment between this process starting and this call
+/// pins the new build, which the identity check then refuses, as before.
 pub fn pin_self_executable(
     dir: &std::path::Path,
     identity: &str,
+    keep: &dyn Fn(&std::path::Path) -> bool,
 ) -> std::io::Result<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        let _ = (dir, identity);
+        let _ = (dir, identity, keep);
         self_executable()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let pinned = pin_executable(&std::env::current_exe()?, dir, identity)?;
+        let pinned = pin_executable(&std::env::current_exe()?, dir, identity, keep)?;
         let _ = PINNED_EXECUTABLE.set(pinned.clone());
         Ok(pinned)
     }
@@ -148,13 +155,14 @@ pub fn pin_self_executable(
 
 #[cfg(any(test, not(target_os = "linux")))]
 /// Link `source` into `dir` under a name derived from `identity`, copying it when a link
-/// can't be made, then remove every other file in `dir`. The new file is completed under
-/// a temporary name and renamed into place, so a supervisor already started from an
-/// earlier copy keeps its own inode.
+/// can't be made, then remove every other file in `dir` that `keep` doesn't ask to keep.
+/// The new file is completed under a temporary name and renamed into place, so a
+/// supervisor already started from an earlier copy keeps its own inode.
 fn pin_executable(
     source: &std::path::Path,
     dir: &std::path::Path,
     identity: &str,
+    keep: &dyn Fn(&std::path::Path) -> bool,
 ) -> std::io::Result<std::path::PathBuf> {
     let name: String = identity
         .chars()
@@ -169,7 +177,7 @@ fn pin_executable(
     }
     std::fs::rename(&partial, &target)?;
     for entry in std::fs::read_dir(dir)?.flatten() {
-        if entry.file_name() != name.as_str() {
+        if entry.file_name() != name.as_str() && !keep(&entry.path()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -279,6 +287,7 @@ mod bound_tests {
     fn the_ladder_bounds_keep_their_production_values() {
         assert_eq!(super::KEEPER_GRACE, std::time::Duration::from_millis(500));
         assert_eq!(super::REAP_MARGIN, std::time::Duration::from_secs(2));
+        assert_eq!(super::NOTICE_MARGIN, std::time::Duration::from_secs(1));
     }
 }
 
@@ -308,9 +317,13 @@ mod pin_tests {
         let installed = root.join("ck-thalamus-harness");
         std::fs::write(&installed, b"build one").unwrap();
         let pins = root.join("host-supervisor");
-        let pinned =
-            super::pin_executable(&installed, &pins, "thalamus-host-supervisor/2:aaa:clean")
-                .unwrap();
+        let pinned = super::pin_executable(
+            &installed,
+            &pins,
+            "thalamus-host-supervisor/2:aaa:clean",
+            &|_| false,
+        )
+        .unwrap();
         assert_eq!(pinned, pins.join("thalamus-host-supervisor-2-aaa-clean"));
 
         let staged = root.join("staged");
@@ -318,8 +331,13 @@ mod pin_tests {
         std::fs::rename(&staged, &installed).unwrap();
         assert_eq!(std::fs::read(&pinned).unwrap(), b"build one");
 
-        let next = super::pin_executable(&installed, &pins, "thalamus-host-supervisor/2:bbb:clean")
-            .unwrap();
+        let next = super::pin_executable(
+            &installed,
+            &pins,
+            "thalamus-host-supervisor/2:bbb:clean",
+            &|_| false,
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&next).unwrap(), b"build two");
         let left: Vec<_> = std::fs::read_dir(&pins)
             .unwrap()
@@ -331,6 +349,34 @@ mod pin_tests {
                 "thalamus-host-supervisor-2-bbb-clean"
             )]
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pinned file some earlier build's holder or keeper may still run from stays when a
+    /// later build pins itself; only the files no one asks to keep go.
+    #[test]
+    fn pinning_keeps_every_file_a_running_holder_or_keeper_may_use() {
+        let root = scratch("keep");
+        let installed = root.join("ck-thalamus-harness");
+        let pins = root.join("host-supervisor");
+        // Each build is deployed as a deploy does it, renamed over the installed file, so
+        // a pinned link keeps the build it was made from.
+        let deploy = |bytes: &[u8]| {
+            let staged = root.join("staged");
+            std::fs::write(&staged, bytes).unwrap();
+            std::fs::rename(&staged, &installed).unwrap();
+        };
+        deploy(b"build one");
+        let one = super::pin_executable(&installed, &pins, "one", &|_| false).unwrap();
+        deploy(b"build two");
+        let two = super::pin_executable(&installed, &pins, "two", &|_| false).unwrap();
+        assert!(!one.exists(), "nothing asked to keep build one's file");
+        deploy(b"build three");
+        let kept = two.clone();
+        let three =
+            super::pin_executable(&installed, &pins, "three", &|path| path == kept).unwrap();
+        assert_eq!(std::fs::read(&two).unwrap(), b"build two");
+        assert_eq!(std::fs::read(&three).unwrap(), b"build three");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -20,7 +20,7 @@
 //!   launches the holder, before it releases the holder, and only by the holder after that;
 //! - `<host id>.secret`, which the holder creates when it starts and a module instance
 //!   reads to prove itself on the control protocol ([`secret`]);
-//! - `<host id>.stop-report.json`, the keeper's stop report: the host's direct children
+//! - `<host id>.stop-report` (JSON), the keeper's stop report: the host's direct children
 //!   before each signal of a stop, which nothing signals;
 //! - `<host id>.holder.log` and `<host id>.host.log`, the stderr of the holder and keeper
 //!   and the output of the host.

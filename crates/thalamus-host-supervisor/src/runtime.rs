@@ -550,6 +550,13 @@ fn supervise(
 ) -> io::Result<()> {
     let mut gate = Some(gate);
     let mut setup_fd = setup;
+    // Test builds only: a keeper may be told to leave its PID watch on the holder unread, so
+    // a test can show the kernel's parent-death signal alone stops the host.
+    #[cfg(feature = "test-support")]
+    let parent_signal_only =
+        keeper && std::env::var_os("THALAMUS_TEST_KEEPER_PARENT_SIGNAL_ONLY").is_some();
+    #[cfg(not(feature = "test-support"))]
+    let parent_signal_only = false;
     let mut setup_bytes = Vec::new();
     let mut commands = Vec::new();
     let mut published = false;
@@ -573,7 +580,11 @@ fn supervise(
                 revents: 0,
             },
             libc::pollfd {
-                fd: module_death.as_raw_fd(),
+                fd: if parent_signal_only {
+                    -1
+                } else {
+                    module_death.as_raw_fd()
+                },
                 events: libc::POLLIN,
                 revents: 0,
             },
