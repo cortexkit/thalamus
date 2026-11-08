@@ -537,7 +537,10 @@ mod tests {
         let mut items = json!([{"item": "entry", "mid": "e1", "parts": [{"id": "1", "rides": [
             {"index": 0, "send_id": "note-49"}, {"index": 1, "send_id": "ride"}]}]}]);
         crate::runner::store::records::take_cost();
-        let notes = f.runner.request_turn_notes(&key, Some(&mut items), None).unwrap();
+        let notes = f
+            .runner
+            .request_turn_notes(&key, Some(&mut items), None)
+            .unwrap();
         let decoded = crate::runner::store::records::take_cost().decoded[0];
         assert_eq!(
             notes,
@@ -552,7 +555,11 @@ mod tests {
             json!([{"item": "entry", "mid": "e1", "parts": [{"id": "1", "rides": [
                 {"index": 1, "send_id": "ride"}]}]}])
         );
-        assert!(f.runner.request_turn_notes(&key, None, None).unwrap().is_empty());
+        assert!(f
+            .runner
+            .request_turn_notes(&key, None, None)
+            .unwrap()
+            .is_empty());
         assert_eq!(crate::runner::store::records::take_cost().decoded[0], 0);
     }
 

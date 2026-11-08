@@ -405,11 +405,12 @@ pub const GROUPS_PI: &[&str] = &[
 /// name, and a send listing `turn_system` falls through to its next mode as on a model
 /// that takes no notes. Off, they list and land `turn_system` exactly as before.
 /// Occipital (llm-runner 0.8.22) and core (0.8.28) refuse a runner's whole
-/// `role.describe` when `delivery_order_modes` names a mode they don't know, which would
-/// cost every head its photos, notices, hand-back and riding. Turn it on once both run
-/// llm-runner 0.8.29 or later. The build that turns it on stores the new name in send
-/// records, so the build it may roll back to must be one with these 0.8.29 decoders
-/// (this one or later), never one before it.
+/// `role.describe` when `delivery_order_modes` names a mode they don't know, and then
+/// treat the runner as declaring nothing: every head would lose each feature they gate
+/// on that description (photo uploads, notices, hand-back of waiting calls, sends riding
+/// tool results). Turn it on once both run llm-runner 0.8.29 or later. The build that
+/// turns it on stores the new name in send records, so the build it may roll back to
+/// must be one with these 0.8.29 decoders (this one or later), never one before it.
 pub(crate) const TURN_SYSTEM_CLEARED: bool = false;
 
 /// The environment variable a test build (the `test-support` feature) reads to turn
@@ -444,9 +445,14 @@ fn turn_note_mode(cleared: bool) -> &'static str {
 /// append a `tool_result` send to the tool result it rode, and hand a turn note to the
 /// session's Anthropic auth plugin, which places it after that result.
 fn note_taking_delivery_modes(cleared: bool) -> Vec<String> {
-    ["tool_result", turn_note_mode(cleared), "steer", "idle_start"]
-        .map(str::to_owned)
-        .to_vec()
+    [
+        "tool_result",
+        turn_note_mode(cleared),
+        "steer",
+        "idle_start",
+    ]
+    .map(str::to_owned)
+    .to_vec()
 }
 pub const OPS_PI: &[&str] = &[
     ops::ROLE_DESCRIBE,
@@ -746,8 +752,8 @@ pub fn describe_opencode2() -> Value {
 
 /// [`describe_opencode2`] with turn notes named as `cleared` says ([`TURN_SYSTEM_CLEARED`]).
 fn describe_opencode2_with(cleared: bool) -> Value {
-    let mut value = serde_json::to_value(describe_opencode2_contract(cleared))
-        .expect("role.describe is JSON");
+    let mut value =
+        serde_json::to_value(describe_opencode2_contract(cleared)).expect("role.describe is JSON");
     value["extensions"] = json!([HOST_START_EXTENSION]);
     value["step_hooks"] = json!(STEP_HOOKS);
     value

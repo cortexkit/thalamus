@@ -784,9 +784,10 @@ impl Runner {
             super::cache_policy::check_send(&object, creating)?;
         }
         let describe = self.delivery_describe(binding.harness());
-        let mut prepared = delivery::prepare(binding, record.as_ref(), &request, &describe, || {
-            numbering.clone()
-        })?;
+        let mut prepared =
+            delivery::prepare(binding, record.as_ref(), &request, &describe, || {
+                numbering.clone()
+            })?;
         if record
             .as_ref()
             .is_some_and(|session| session.parked || session.parked_recovery)

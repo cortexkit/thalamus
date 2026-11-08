@@ -1010,7 +1010,11 @@ impl LlmRunnerSubject for Subject {
         let route = self.bound_root(&root, session, &self.owner_stamp()).await?;
         let baseline = match route.request("session.baseline", json!({})).await {
             Ok(Reply::Response(value)) => value,
-            other => return Err(error(format!("baseline before the route switch: {other:?}"))),
+            other => {
+                return Err(error(format!(
+                    "baseline before the route switch: {other:?}"
+                )))
+            }
         };
         let generation = baseline["baseline"]["accepted_generation"]
             .as_u64()

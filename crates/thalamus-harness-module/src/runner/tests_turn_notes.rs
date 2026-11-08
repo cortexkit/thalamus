@@ -469,7 +469,13 @@ fn the_boundary_choice_takes_turn_system_only_where_a_note_is_possible() {
     assert_eq!(delivery::choose(&only, true, true, false, off), None);
     // A runner that doesn't declare `turn_system` (the OpenCode 1 runner) never chooses it.
     assert_eq!(
-        delivery::choose(&list, true, true, true, &delivery_describe_for("opencode", false)),
+        delivery::choose(
+            &list,
+            true,
+            true,
+            true,
+            &delivery_describe_for("opencode", false)
+        ),
         Some(Mode::Steer)
     );
     // Off, the cleared name is never chosen, on any harness.
@@ -876,10 +882,10 @@ async fn notice_events(rig: &Rig) -> Vec<Value> {
 
 /// The shipped switch is off, and each setting lists exactly its note mode in both hosts'
 /// `delivery_order_modes`: `turn_system` off, as before, and `turn_system_cleared` in its
-/// place on. The runner answers `role.describe` with the listing of its own setting.
+/// place on. The shipped describe answers and a runner started without a test override
+/// list the off setting; a runner switched on answers `role.describe` with the other.
 #[tokio::test]
 async fn each_switch_setting_lists_exactly_its_note_mode() {
-    assert!(!TURN_SYSTEM_CLEARED, "the cleared mode ships switched off");
     let off = json!(["tool_result", "turn_system", "steer", "idle_start"]);
     let on = json!(["tool_result", "turn_system_cleared", "steer", "idle_start"]);
     for (cleared, expected) in [(false, &off), (true, &on)] {
@@ -921,7 +927,7 @@ async fn off_a_send_naming_turn_system_cleared_rides_and_stores_no_such_name() {
     assert_eq!(rig.send(&key).ordered.unwrap().modes, [Mode::ToolResult]);
     let answer = rig.request(Some(MODEL)).await;
     assert_eq!(rig.landed_as(&key), Some(Mode::ToolResult));
-    assert_eq!(rides(&answer), [key.clone()]);
+    assert_eq!(rides(&answer), std::slice::from_ref(&key));
     assert_eq!(answer["turn_notes"], json!([]));
     assert_eq!(planned_ride(&rig, &key)["forms"], json!(["tool_result"]));
     let stored: Value = rig
@@ -1049,7 +1055,9 @@ async fn on_a_note_lands_and_reads_as_turn_system_cleared() {
         .map(|entry| entry["mid"].as_str().unwrap())
         .collect();
     assert_eq!(mids, ["e0", "e1", "e2"]);
-    assert!(!page.to_string().contains("\"mode\":\"turn_system_cleared\""));
+    assert!(!page
+        .to_string()
+        .contains("\"mode\":\"turn_system_cleared\""));
     let head_after = rig.call("session.head", json!({})).await;
     assert_eq!(
         head_after["history_version"],

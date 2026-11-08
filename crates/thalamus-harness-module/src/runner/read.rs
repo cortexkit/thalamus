@@ -1912,7 +1912,8 @@ impl Runner {
         if let Some(model) = self.head_model(&session_ref, &session).await? {
             meta = meta.with_model(model);
         }
-        let declared = self.delivery_describe(&session.harness)
+        let declared = self
+            .delivery_describe(&session.harness)
             .delivery_order_modes
             .unwrap_or_default();
         if let Some(sender) = head_sender(binding, &session, &declared) {

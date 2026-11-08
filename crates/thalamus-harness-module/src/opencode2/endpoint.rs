@@ -481,7 +481,10 @@ impl Endpoint {
                     }
                     // The session's live turn notes, which the plugin hands to the auth
                     // plugin; their rides leave the plan, so none is appended to its result.
-                    if let Err(error) = self.runner.answer_turn_notes(reference, &mut surface, model) {
+                    if let Err(error) =
+                        self.runner
+                            .answer_turn_notes(reference, &mut surface, model)
+                    {
                         tracing::warn!(target: "opencode2", %session, %error,
                             "a model step was refused: its turn notes could not be read");
                         return Ok(json!({"managed": true, "refused": "tool_result_unrecorded"}));
