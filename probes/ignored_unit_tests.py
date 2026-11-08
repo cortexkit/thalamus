@@ -148,9 +148,9 @@ LOCAL_HOST_BINARY = {
     # tools, and reads them back.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sessions_each_get_their_own_plan_tools",
-    # A plan offering apply_patch and write but no edit, as AFT's catalog does for GPT
-    # models, is admitted on a GPT model id, and its apply_patch call runs in the module
-    # with no permission prompt and its result reaching the model.
+    # A plan offering apply_patch and write but no edit, as the AFT tool provider's catalog
+    # does for GPT models, is admitted on a GPT model id, and its apply_patch call runs in
+    # the module with no permission prompt and its result reaching the model.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_every_row_kind_reads_a_part_digest_per_part_and_old_records_are_replaced",

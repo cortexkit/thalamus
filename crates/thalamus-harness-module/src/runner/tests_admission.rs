@@ -167,10 +167,10 @@ async fn every_run_cancel_logs_the_run_it_named_and_the_answer() {
     );
 }
 
-/// A plan that offers `apply_patch` and `write` but no `edit`, as AFT's catalog does for
-/// GPT models, is admitted on every host. No host checks those tools under an `edit`
-/// permission: OpenCode 2 removes its own built-ins as plugins, and Pi and Claude Code run
-/// only the plan's tools.
+/// A plan that offers `apply_patch` and `write` but no `edit`, as the AFT tool provider's
+/// catalog does for GPT models, is admitted on every host. No host checks those tools
+/// under an `edit` permission: OpenCode 2 removes its own built-ins as plugins, and Pi and
+/// Claude Code run only the plan's tools.
 #[test]
 fn a_plan_with_apply_patch_and_write_but_no_edit_is_admitted() {
     let mut plan = worker_plan();
