@@ -199,6 +199,17 @@ prompt.
   stored before it is sent, and a repeated `request_id` gets that reply back without
   stopping anything new. The runner lists none of its own work yet (`runner.items` is
   empty).
+- **Routed accounts.** When routing admitted the account a run's model requests went
+  out on, the runner reports on that admission (`route.account_observe`, under its
+  `admission_id`). A rate limit becomes `account_limit_exhausted`: every 429 the Claude
+  Code gateway sees, and an auth plugin's `exhausted` report. A run that ends on a
+  transient provider failure that is no rate limit (an overloaded provider, a 5xx, a
+  connection lost after the host's own retries) becomes `transient_backoff` on the run's
+  most recent admission. Its `retry_at_ms` is the run's recorded end plus the wait the
+  provider asked for, or plus 5 seconds when it named none, read only from the error's
+  structured class, status and wait, never from its text. That holds for every sign-in
+  method. The run's end then releases each of its admissions with `run_finished`. A run
+  routing admitted nothing for sends nothing.
 
 ## Session cache policy (`cache_policy`)
 

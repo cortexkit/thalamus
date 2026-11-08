@@ -209,12 +209,20 @@ impl Tx<'_> {
         written(Kind::Run);
         // Release the run's account admissions only after the terminal state commits.
         // Collecting here covers completion, cancellation, history lineage changes
-        // and host shutdown, regardless of which runner path ends the run.
-        if value["state"]
+        // and host shutdown, regardless of which runner path ends the run. How it ended
+        // goes along, so routing can hear of a transient provider failure first.
+        if let Some(state) = value["state"]
             .as_str()
-            .is_some_and(|state| !matches!(state, "pending" | "active"))
+            .filter(|state| !matches!(*state, "pending" | "active"))
         {
-            self.finished_runs.borrow_mut().insert(id.to_owned());
+            self.finished_runs.borrow_mut().insert(
+                id.to_owned(),
+                crate::routing::RunEnd {
+                    state: state.to_owned(),
+                    error: value.get("error").filter(|e| !e.is_null()).cloned(),
+                    ended_at_ms: value["ended_at"].as_u64(),
+                },
+            );
         }
         Ok(())
     }

@@ -20,6 +20,11 @@ pub(crate) mod tests;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long after a transient provider failure that named no retry time routing is asked
+/// to keep the account off new admissions: routing's own default for such a failure, so
+/// the runner asks for neither more nor less than routing would assume.
+const TRANSIENT_BACKOFF_DEFAULT_MS: u64 = 5_000;
+
 #[async_trait]
 pub(crate) trait Provider: Send + Sync {
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, Value>;
@@ -129,6 +134,49 @@ impl Admission {
             }),
             _ => Value::Null,
         }
+    }
+}
+
+/// How a run ended, as its terminal record says once it has committed: the run's state,
+/// its stored error (the runner contract's `RunError`) and when the runner recorded the
+/// end, in Unix milliseconds. The store hands it to [`Relay::run_ended`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct RunEnd {
+    pub state: String,
+    pub error: Option<Value>,
+    pub ended_at_ms: Option<u64>,
+}
+
+impl RunEnd {
+    /// Until when routing should keep the run's account off new admissions, when the run
+    /// ended on a transient provider failure; `None` for any other ending. Only the
+    /// error's structured class, status and retry wait are read, never its message, which
+    /// can quote anything. The failure's time is the run's `ended_at`: the hosts keep no
+    /// receipt time for the final attempt, and the runner records the end on its own
+    /// clock right after that attempt came back, which is close enough for a wait
+    /// measured in seconds.
+    fn backoff_until(&self) -> Option<u64> {
+        if self.state != "error" {
+            return None;
+        }
+        let error: cortexkit_role_llm_runner::run::RunError =
+            serde_json::from_value(self.error.clone()?).ok()?;
+        if error.class != "transient" {
+            return None;
+        }
+        // A rate limit is routing's `account_limit_exhausted`, which the gateway sends for
+        // every 429 and the auth plugins send as their `exhausted` reports. Reporting the
+        // same refusal again as a backoff would tell routing of one event twice.
+        if error.status == Some(429) || error.provider_code == "provider.rate-limit" {
+            return None;
+        }
+        let wait_ms = error
+            .retry_after_secs
+            .filter(|secs| secs.is_finite() && *secs >= 0.0)
+            .map_or(TRANSIENT_BACKOFF_DEFAULT_MS, |secs| {
+                (secs * 1000.0).round() as u64
+            });
+        Some(self.ended_at_ms?.saturating_add(wait_ms))
     }
 }
 
@@ -674,12 +722,37 @@ impl Relay {
         );
     }
 
+    /// Releases every admission of `run`: routing hears `run_finished` for each.
     pub(crate) fn run_finished(&self, session: &str, run: &str) {
+        self.release(session, run, None);
+    }
+
+    /// `run` ended as `end` says, its terminal record committed. A run that ended on a
+    /// transient provider failure first has routing hear `transient_backoff` on its most
+    /// recent admission, the one its final attempt went out on, so no runner is admitted
+    /// to that account until the provider's wait is over. Then the run's admissions are
+    /// released as [`Relay::run_finished`] does. A run routing admitted nothing for, such
+    /// as one whose host chose its own account, holds no admission and sends nothing.
+    pub(crate) fn run_ended(&self, session: &str, run: &str, end: &RunEnd) {
+        self.release(session, run, end.backoff_until());
+    }
+
+    fn release(&self, session: &str, run: &str, backoff_until: Option<u64>) {
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
-        for admission in admissions
+        let released = admissions
             .remove(&(session.into(), run.into()))
-            .unwrap_or_default()
-        {
+            .unwrap_or_default();
+        // Sent ahead of the release, through the same queue: routing reads the backoff
+        // while the admission is still held.
+        if let (Some(last), Some(retry_at_ms)) = (released.last(), backoff_until) {
+            self.observe(
+                last,
+                "end",
+                "transient_backoff",
+                json!({"retry_at_ms": retry_at_ms}),
+            );
+        }
+        for admission in released {
             self.observe(&admission, "end", "run_finished", json!({"run_id":run}));
         }
     }

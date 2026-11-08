@@ -811,3 +811,61 @@ async fn a_fork_admission_asks_for_the_heads_account_and_is_released_on_its_own(
     };
     assert_eq!(fast.service_tier.as_deref(), Some("fast"));
 }
+
+/// Which run endings back the run's account off, and until when, for the run errors both
+/// hosts write: Claude Code's from the status on its `result` and the wait its gateway
+/// saw, OpenCode 2's from its error type. Only a transient provider failure does, and a
+/// rate limit never does: routing hears of a 429 as `account_limit_exhausted` instead.
+#[test]
+fn only_a_transient_failure_that_is_no_rate_limit_backs_off() {
+    let ended = |state: &str, error: Value| RunEnd {
+        state: state.into(),
+        error: Some(error),
+        ended_at_ms: Some(10_000),
+    };
+    let error = |fields: Value| {
+        let mut error = json!({"class": "transient", "message": "m", "provider_code": "x"});
+        for (name, value) in fields.as_object().unwrap() {
+            error[name] = value.clone();
+        }
+        error
+    };
+    for (fields, until) in [
+        // Claude Code: an overloaded provider that asked for a wait, a 5xx that didn't,
+        // and a request that got no answer after Claude Code's own retries.
+        (
+            json!({"provider_code": "overloaded", "status": 529, "retry_after_secs": 1.5}),
+            Some(11_500),
+        ),
+        (
+            json!({"provider_code": "server_error", "status": 503}),
+            Some(15_000),
+        ),
+        (json!({"provider_code": "connection_failed"}), Some(15_000)),
+        // A rate limit, by status or by OpenCode 2's type without one.
+        (
+            json!({"provider_code": "rate_limit", "status": 429, "retry_after_secs": 30.0}),
+            None,
+        ),
+        (json!({"provider_code": "provider.rate-limit"}), None),
+        // Not transient: a sign-in or a request that fails the same way again.
+        (json!({"class": "auth_required", "status": 401}), None),
+        (json!({"class": "permanent", "status": 400}), None),
+    ] {
+        assert_eq!(
+            ended("error", error(fields.clone())).backoff_until(),
+            until,
+            "{fields}"
+        );
+    }
+    // A cancelled run keeps the failure it was cancelled during, but didn't end on it.
+    let transient = error(json!({"status": 503}));
+    assert_eq!(ended("cancelled", transient.clone()).backoff_until(), None);
+    // Without the end's time there is nothing to count the wait from.
+    let untimed = RunEnd {
+        ended_at_ms: None,
+        ..ended("error", transient)
+    };
+    assert_eq!(untimed.backoff_until(), None);
+    assert_eq!(RunEnd::default().backoff_until(), None);
+}

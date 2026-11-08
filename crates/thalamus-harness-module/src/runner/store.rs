@@ -280,7 +280,9 @@ pub(crate) struct Tx<'a> {
     session_ref: &'a str,
     events: Vec<Value>,
     step_hints: Option<std::cell::RefCell<Vec<crate::session_events::Notice>>>,
-    finished_runs: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// Runs this transaction wrote in a terminal state, with how each ended: routing
+    /// hears of them once the transaction commits.
+    finished_runs: std::cell::RefCell<std::collections::BTreeMap<String, crate::routing::RunEnd>>,
     high_water: Option<&'a thalamus_high_water::HighWater>,
     /// Where host message bodies are read back from; `None` only for the removals
     /// journal's replay, which reads no message.
@@ -1358,15 +1360,19 @@ impl Store {
             fresh: Default::default(),
         }
     }
-    fn finish_routing(&self, session: &str, finished: std::collections::BTreeSet<String>) {
+    fn finish_routing(
+        &self,
+        session: &str,
+        finished: std::collections::BTreeMap<String, crate::routing::RunEnd>,
+    ) {
         if let Some(relay) = self
             .routing
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
         {
-            for run in finished {
-                relay.run_finished(session, &run);
+            for (run, end) in finished {
+                relay.run_ended(session, &run, &end);
             }
         }
     }
