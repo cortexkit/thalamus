@@ -120,6 +120,11 @@ impl Watch {
             .any(|event| event["type"] == "run_finished" && event["run_id"] == *run)
     }
 
+    /// Every typed event the subscription sent so far, in order.
+    pub(super) fn events(&self) -> &[Value] {
+        &self.seen
+    }
+
     /// Where the first event of `kind` for message `mid` (any, for `None`) is.
     fn at(&self, kind: &str, mid: Option<&str>) -> usize {
         self.seen

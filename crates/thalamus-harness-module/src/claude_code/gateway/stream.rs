@@ -99,6 +99,10 @@ pub(super) type Finish = Box<dyn FnOnce(ResponseOutcome) + Send + Sync>;
 /// tool call the response makes, before any byte of that call reaches Claude Code.
 pub(super) type Calls = Box<dyn Fn(&str, &str) + Send + Sync>;
 
+/// Called with the response's provider message id once the whole response has come
+/// (a stream's `message_stop`, or a whole message), before Claude Code is given its end.
+pub(super) type Completed = Box<dyn Fn(&str) + Send + Sync>;
+
 /// What a streamed response shows of itself while it passes, in the order it passes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveFrame {
@@ -131,6 +135,7 @@ pub(super) struct Tee<B> {
     finish: Option<Finish>,
     ended: bool,
     calls: Option<Calls>,
+    completed: Option<Completed>,
     live: Option<Live>,
     /// The provider message id from the stream's `message_start`.
     message_id: Option<String>,
@@ -167,6 +172,7 @@ impl<B> Tee<B> {
             finish: Some(finish),
             ended: false,
             calls: None,
+            completed: None,
             live: None,
             message_id: None,
         }
@@ -188,6 +194,19 @@ impl<B> Tee<B> {
     pub(super) fn with_calls(mut self, calls: Calls) -> Self {
         self.calls = Some(calls);
         self
+    }
+
+    /// Tell `completed` of the response once the whole of it has come ([`Completed`]).
+    pub(super) fn with_completed(mut self, completed: Completed) -> Self {
+        self.completed = Some(completed);
+        self
+    }
+
+    /// Tell [`Completed`] that response `message` came whole.
+    fn complete(&self, message: Option<&str>) {
+        if let (Some(completed), Some(message)) = (&self.completed, message) {
+            completed(message);
+        }
     }
 
     /// Tell [`Calls`] of the tool call `block` of message `message` makes, if it is one.
@@ -351,6 +370,7 @@ impl<B> Tee<B> {
             }
             "message_stop" => {
                 self.outcome.complete = true;
+                self.complete(self.message_id.as_deref());
                 None
             }
             "content_block_start" => {
@@ -385,6 +405,9 @@ impl<B> Tee<B> {
             for block in blocks {
                 self.call_seen(value.get("id").and_then(Value::as_str), block);
             }
+        }
+        if self.outcome.complete {
+            self.complete(value.get("id").and_then(Value::as_str));
         }
         let top = scan::object(body, &scan::root(body).ok()?).ok()?;
         let content = scan::member(&top, "content")?;

@@ -384,6 +384,15 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_holds_a_request_without_its_plan_text",
     "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_renders_the_first_run_after_the_deploy_as_before",
     "thalamus-harness-module runner::tests_claude_code_real::rendering::real_claude_code_resumes_with_its_first_launchs_system_text",
+    # Run limits the module holds for Claude Code: a step limit ends a tool chain
+    # `max_steps` with the last step's call unrun and no request after it (one request
+    # retried after a 429), a text answer within the limit completes its run, an output
+    # cap is every request's max_tokens (with a provider's default plan text, across a
+    # restart), and a `tools: []` session is offered no tool (across a restart).
+    "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_ends_a_run_at_its_step_limit",
+    "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_completes_a_run_that_answers_within_its_step_limit",
+    "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_caps_each_request_at_the_sessions_output_cap",
+    "thalamus-harness-module runner::tests_claude_code_real::limits::real_claude_code_offers_a_no_tools_session_no_tool",
     # Sends delivered with a tool result: a ride and a turn note after their result, a
     # note on a model with no note form taking its list's next mode (and a system-text
     # change applied at the run's start there), and notes riding their results after a

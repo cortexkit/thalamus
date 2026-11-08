@@ -43,7 +43,7 @@ pub(super) fn system_texts(request: &Value) -> Vec<String> {
 
 /// [`plan`] with its system-text item naming no preset (its params kept), so the provider
 /// answers it with its default text (`system_text_default`).
-fn default_text_plan() -> Value {
+pub(super) fn default_text_plan() -> Value {
     let mut plan = plan();
     for item in plan["system_text_items"].as_array_mut().unwrap() {
         item.as_object_mut().unwrap().remove("preset");
@@ -54,7 +54,7 @@ fn default_text_plan() -> Value {
 /// The text a provider answers a preset-less system-text item with. It ends with a line
 /// break and holds a blank line, so the test shows whether 2.1.318 sends the file's
 /// bytes as they are or trims them.
-const DEFAULT_TEXT: &str = "A provider's default plan text.\n\nIt has two paragraphs.\n";
+pub(super) const DEFAULT_TEXT: &str = "A provider's default plan text.\n\nIt has two paragraphs.\n";
 
 /// First test of the rendering: on a fresh launch and after a `--resume` relaunch (a
 /// module restart stops Claude Code, and the next send resumes it), with the plan's own

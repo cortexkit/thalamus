@@ -359,6 +359,68 @@ async fn a_call_without_a_key_or_whose_result_is_stored_is_refused_unrun() {
     }
 }
 
+/// A call that the run's last allowed step (`stop_when.max_steps`) makes is refused unrun
+/// with the fixed text the model reads, and nothing is recorded, though nothing of the
+/// step is stored yet: its step comes from the session's own numbering of the run's
+/// responses ([`CallKeys::step_of`]). A call of an earlier step runs, and so does one of
+/// a response the session never numbered.
+#[tokio::test]
+async fn a_call_of_the_runs_last_allowed_step_is_refused_unrun() {
+    use crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT;
+    let hosted = hosted("claude-session-1").await;
+    hosted.bash_answers(text("RAN"));
+    hosted
+        .runner
+        .freeze_run_limits(&hosted.reference, None, Some(2));
+    let served = serve().await;
+    let keys = Arc::new(Keys::default());
+    {
+        let mut set = keys.set.lock().unwrap();
+        set.insert("toolu_first".into(), Ok("msg_first/toolu_first".into()));
+        set.insert("toolu_last".into(), Ok("msg_last/toolu_last".into()));
+        set.insert("toolu_unseen".into(), Ok("msg_unseen/toolu_unseen".into()));
+    }
+    {
+        let mut steps = keys.steps.lock().unwrap();
+        steps.insert("msg_first".into(), 1);
+        steps.insert("msg_last".into(), 2);
+    }
+    let token = served
+        .server
+        .admit(&hosted.session, hosted.tools(&hosted.lane, &keys));
+    let url = served.listener.url.clone();
+    assert_eq!(
+        answer_of(
+            url.clone(),
+            token.clone(),
+            1,
+            bash_call("toolu_last", "deploy")
+        )
+        .await,
+        reply::refusal(NOT_EXECUTED_AT_STEP_LIMIT)
+    );
+    assert_eq!(hosted.runs("bash"), 0, "the last step's call ran");
+    assert_eq!(hosted.record("msg_last/toolu_last"), None);
+    assert_eq!(
+        answer_of(
+            url.clone(),
+            token.clone(),
+            2,
+            bash_call("toolu_first", "deploy")
+        )
+        .await,
+        text("RAN")
+    );
+    assert_eq!(
+        answer_of(url, token, 3, bash_call("toolu_unseen", "deploy")).await,
+        text("RAN")
+    );
+    assert_eq!(
+        hosted.sent_keys("bash"),
+        ["msg_first/toolu_first", "msg_unseen/toolu_unseen"]
+    );
+}
+
 /// A cancel of the session's run, or an interrupting send, stops each call the session
 /// still has out, through the lane the call runs in: its provider's running request is
 /// cancelled and the call's outcome recorded, which a repeat of its key is answered.

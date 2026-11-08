@@ -667,7 +667,7 @@ async fn real_claude_code_serves_a_sends_marks_and_client_id_on_the_message_it_l
 }
 
 /// A model answer `id` that says `text`, streamed as Anthropic does.
-fn reply_as(id: &str, text: &str) -> crate::claude_code::gateway::tests::Reply {
+pub(super) fn reply_as(id: &str, text: &str) -> crate::claude_code::gateway::tests::Reply {
     let mut reply = text_reply(text);
     reply.body = String::from_utf8(reply.body)
         .unwrap()

@@ -97,6 +97,8 @@ struct Sessions {
     limits: Mutex<Vec<(String, u64, RateLimited)>>,
     /// Every provider answer the gateway passed on: session, status and wait.
     answered: Mutex<Vec<(String, u16, Option<f64>)>>,
+    /// Whether the session's process was started offering the model no tool.
+    offers_none: std::sync::atomic::AtomicBool,
 }
 
 impl Sessions {
@@ -126,6 +128,10 @@ fn chosen(account_id: &str, credential_id: &str) -> Admission {
 impl GatewaySessions for Sessions {
     fn session(&self, claude_session_id: &str) -> Option<HostedSession> {
         self.hosted.lock().unwrap().get(claude_session_id).cloned()
+    }
+
+    fn offers_tools(&self, _session_ref: &str) -> bool {
+        !self.offers_none.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn account_for(
@@ -769,6 +775,39 @@ async fn side_requests_are_refused_without_a_retry_and_never_reach_the_provider(
     assert_eq!(rig.received(), 0);
     assert!(rig.vault.reads.lock().unwrap().is_empty());
     assert!(rig.sessions.calls.lock().unwrap().is_empty());
+}
+
+/// A session whose process was started offering the model no tool (one admitted with
+/// `tools: []`) sends its main-thread requests without tools: they reach the provider.
+/// Its side requests are still refused by what else tells them apart.
+#[tokio::test]
+async fn a_session_offering_no_tool_has_its_main_requests_without_tools_served() {
+    let rig = rig().await;
+    rig.sessions
+        .offers_none
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let all = captured();
+    let summary = all.iter().find(|c| c.kind == "compaction-summary").unwrap();
+    let main = &main_requests()[0];
+    let mut body: Value = serde_json::from_str(&main.body).unwrap();
+    body.as_object_mut().unwrap().remove("tools");
+    let bare = Captured {
+        kind: main.kind.clone(),
+        path: main.path.clone(),
+        headers: main.headers.clone(),
+        body: body.to_string(),
+    };
+    let served = rig.send_captured(&bare, |_| {}).await;
+    assert_eq!(
+        served.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&served.body)
+    );
+    assert_eq!(rig.received(), 1);
+    let refused = rig.send_captured(summary, |_| {}).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(rig.received(), 1);
 }
 
 #[tokio::test]

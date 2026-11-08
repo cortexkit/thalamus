@@ -122,6 +122,7 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         launched: Mutex::default(),
         installing: Mutex::default(),
         selection: Mutex::default(),
+        steps: Mutex::default(),
     });
     host.sessions
         .lock()
@@ -762,6 +763,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         launched: Mutex::default(),
         installing: Mutex::default(),
         selection: Mutex::default(),
+        steps: Mutex::default(),
     });
     host.sessions
         .lock()
@@ -1174,6 +1176,60 @@ fn a_runs_model_and_effort_are_written_for_its_prompts() {
             effort: None,
         })
     );
+}
+
+/// A call's step is the place of the response that made it among the run's responses
+/// that came whole, as the gateway saw them: a response still streaming when its first
+/// call is seen is the step after those, and keeps that number once it comes whole. A
+/// response that never came whole is no step. A steer's turn counts on in its run; a
+/// prompt that starts a run counts from one again, and may log once more that the output
+/// cap lowered a thinking budget.
+#[test]
+fn a_calls_step_is_its_responses_place_among_the_runs_whole_responses() {
+    use super::super::mcp::CallKeys;
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    std::fs::create_dir_all(&session.folder).unwrap();
+    let keys = SessionKeys {
+        session: Arc::downgrade(&session),
+    };
+    let gateway = host.as_ref() as &dyn super::super::gateway::GatewaySessions;
+    ClaudeCodeHost::select(&session, &delivered("p1", DeliveryClass::Queue, None), "u1");
+    // The first response makes a call while it streams, then comes whole.
+    gateway.tool_use("ref", "msg_one", "toolu_one");
+    gateway.response_complete("ref", "msg_one");
+    // A response cut short is no step; the one Claude Code retries it with is.
+    gateway.tool_use("ref", "msg_cut", "toolu_cut");
+    gateway.tool_use("ref", "msg_two", "toolu_two");
+    gateway.response_complete("ref", "msg_two");
+    // A response seen whole twice is one step.
+    gateway.response_complete("ref", "msg_two");
+    assert_eq!(keys.step_of("msg_one/toolu_one"), Some(1));
+    assert_eq!(keys.step_of("msg_cut/toolu_cut"), Some(2));
+    assert_eq!(keys.step_of("msg_two/toolu_two"), Some(2));
+    // A response the gateway never numbered has no step.
+    assert_eq!(keys.step_of("msg_unseen/toolu_unseen"), None);
+    assert_eq!(
+        session.steps.lock().unwrap().completed,
+        ["msg_one", "msg_two"]
+    );
+    // A steer's turn is the same run: its response is the run's third step.
+    ClaudeCodeHost::select(&session, &delivered("s1", DeliveryClass::Steer, None), "u2");
+    gateway.tool_use("ref", "msg_three", "toolu_three");
+    assert_eq!(keys.step_of("msg_three/toolu_three"), Some(3));
+    // Another session's responses don't count.
+    gateway.response_complete("other-ref", "msg_elsewhere");
+    assert_eq!(session.steps.lock().unwrap().completed.len(), 2);
+    // The log tells once per run that the output cap lowered a thinking budget.
+    gateway.thinking_budget_lowered("ref", 31999, 1024);
+    assert!(session.steps.lock().unwrap().budget_lowered_logged);
+    // The next run counts from its own first step.
+    ClaudeCodeHost::select(&session, &delivered("p2", DeliveryClass::Queue, None), "u3");
+    assert!(session.steps.lock().unwrap().completed.is_empty());
+    assert!(!session.steps.lock().unwrap().budget_lowered_logged);
+    assert_eq!(keys.step_of("msg_one/toolu_one"), None);
+    gateway.tool_use("ref", "msg_next", "toolu_next");
+    assert_eq!(keys.step_of("msg_next/toolu_next"), Some(1));
 }
 
 /// A request goes out only on its run's full model id, and at its effort when the run

@@ -57,6 +57,12 @@ pub trait CallKeys: Send + Sync {
     fn listing(&self) -> Option<Vec<Value>> {
         None
     }
+    /// Which model step of the session's running run made the call `key` names, as the
+    /// gateway numbered the run's responses; `None` for a response it didn't number (one of
+    /// an earlier run, or seen before a module restart).
+    fn step_of(&self, _key: &str) -> Option<u64> {
+        None
+    }
 }
 
 /// The module's tool lane for the Claude Code sessions one server serves.
@@ -264,6 +270,22 @@ impl PlanTools for SessionLane {
             .tool_call_record(&self.reference, &key)
             .map_err(|_| "shim_unavailable")?
             .is_some();
+        // A call the run's last allowed step makes never runs: the run ends there
+        // (`stop_when.max_steps`), and the model is told the call wasn't run. The call's
+        // step comes from the gateway's numbering of the run's responses, so nothing of
+        // that step needs to be stored yet.
+        if !recorded {
+            let limits = self
+                .lane
+                .runner
+                .run_limits(&self.reference)
+                .map_err(|_| "shim_unavailable")?;
+            if let (Some(max), Some(step)) = (limits.max_steps, self.keys.step_of(&key)) {
+                if step >= max {
+                    return Err(crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT);
+                }
+            }
+        }
         // A call with no record whose result Claude Code already stored ran before: it
         // is never sent again.
         if !recorded

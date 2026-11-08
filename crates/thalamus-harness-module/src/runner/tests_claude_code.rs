@@ -9,6 +9,7 @@ use crate::claude_code::journal::Journal;
 use thalamus_harness::contract::SessionId;
 
 mod kit;
+mod limits;
 mod live;
 mod notices;
 mod tool_calls;
@@ -388,7 +389,9 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
 /// message ids, message marks, wake directives, the rich UI stamp, interrupt and its
 /// reason, user commands) with their ops, and the live groups: `session.subscribe` with
 /// typed live events, and the sender of a module's send on its stored user message. It
-/// declares the owner's plan changes (`session_change`) with plan notes, and their ops.
+/// declares the owner's plan changes (`session_change`) with plan notes, and their ops,
+/// and the run limits the module holds itself (`max_steps`, `max_output_tokens`,
+/// `no_tools`) with `system_text_default`.
 #[test]
 fn the_claude_code_describe_declares_what_a_head_needs() {
     use cortexkit_role_llm_runner::capabilities as groups;
@@ -426,6 +429,10 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::PLAN_NOTES,
         groups::NOTICES,
         groups::HEAD_SELECTION,
+        groups::MAX_STEPS,
+        groups::MAX_OUTPUT_TOKENS,
+        groups::NO_TOOLS,
+        groups::SYSTEM_TEXT_DEFAULT,
     ] {
         assert!(decoded.declares(group), "{group}");
     }

@@ -37,7 +37,14 @@ pub(super) type NotServed = &'static str;
 
 /// Whether this is a main-thread model request: a `POST` to the Messages endpoint, from
 /// the main thread (no subagent header), carrying the main-loop beta and offering tools.
-pub(super) fn main_thread(parts: &Parts, body: &Value) -> Result<(), NotServed> {
+/// A session whose process offers the model no tool at all (`offers_tools` false: one
+/// admitted with `tools: []`) sends its main requests with none, so for it the beta alone
+/// tells them from its side requests.
+pub(super) fn main_thread(
+    parts: &Parts,
+    body: &Value,
+    offers_tools: bool,
+) -> Result<(), NotServed> {
     if parts.method != Method::POST || parts.uri.path() != "/v1/messages" {
         return Err("only Claude Code's main-thread model requests are served");
     }
@@ -47,10 +54,11 @@ pub(super) fn main_thread(parts: &Parts, body: &Value) -> Result<(), NotServed> 
     if !betas(&parts.headers).any(|beta| beta == MAIN_LOOP_BETA) {
         return Err("only Claude Code's main-loop requests are served, not its side requests");
     }
-    if !body
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| !tools.is_empty())
+    if offers_tools
+        && !body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty())
     {
         return Err("a request that offers no tools is not a main-loop request");
     }

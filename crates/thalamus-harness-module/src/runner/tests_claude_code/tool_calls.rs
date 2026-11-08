@@ -496,6 +496,46 @@ async fn a_calls_outcome_comes_from_its_record_then_its_stored_result() {
 /// recorded.
 const RECORDED: [&str; 5] = ["done_ok", "done_err", "withdrawn", "held", "unknown"];
 
+/// A call the module's gate refused because the run's last allowed step made it
+/// (`stop_when.max_steps`) never ran: `run.tool_calls` lists it `not_executed`, sent to no
+/// module, and neither the list, the display facts nor the display rows give it a schema
+/// pin, as for every call the gate refused.
+#[tokio::test]
+async fn a_call_refused_at_the_step_limit_reads_not_executed_with_no_pin() {
+    use crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT;
+    let user = says("user", "one step only");
+    let mut script = Script::default();
+    script.prompt(&user).reply(
+        "msg_limited",
+        vec![call("limited", json!({"text": "hi"}))],
+        vec![(
+            result("limited", NOT_EXECUTED_AT_STEP_LIMIT, true),
+            accepted(),
+        )],
+        "tool_use",
+        SPENT,
+    );
+    let rig = Rig::new(&script.text()).await;
+    let run = ended_turn(&rig, &user, "limited-run");
+    rig.catch_up().await;
+    let listed = rig.listed(&run, 50).await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let call = &listed[0];
+    assert_eq!(call["call_key"], "msg_limited/limited", "{call}");
+    assert_eq!(call["outcome"], "not_executed", "{call}");
+    assert!(call["dispatched_to"].is_null(), "{call}");
+    assert!(call.get("schema_pin").is_none(), "{call}");
+    let shown = shown(&rig).await;
+    assert_eq!(
+        shown,
+        [(
+            "limited".to_owned(),
+            json!("msg_limited/limited"),
+            Value::Null
+        )]
+    );
+}
+
 /// A call whose stored result agrees with its record is tombstoned and keeps its outcome,
 /// now told by Claude Code's result, and its pin while the tombstone is kept; across a
 /// module restart too. Once the tombstone is pruned it keeps its outcome and has no pin.

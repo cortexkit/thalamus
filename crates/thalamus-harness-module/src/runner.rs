@@ -658,6 +658,19 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // its run ends `error` (`claude_code::host`). Only the standard tier is taken: no
     // `service_tier`.
     groups::HEAD_SELECTION,
+    // Run limits, held by the module rather than by Claude Code. Each model request's
+    // `max_tokens` is the session's output cap, with a fixed thinking budget lowered to
+    // fit under it as OpenCode 2 does (`claude_code::gateway::render`). A
+    // `tools: []` session's Claude Code starts with no tool, and the gateway serves its
+    // main requests, which then offer none. The gateway numbers a run's steps as their
+    // responses come whole: the MCP gate refuses a call of the run's last allowed step
+    // unrun, and the gateway holds the request after that step and stops the turn, so the
+    // run ends `max_steps` (`claude_code::host`). A provider's default system text is the
+    // plan's text like any other.
+    groups::MAX_STEPS,
+    groups::MAX_OUTPUT_TOKENS,
+    groups::NO_TOOLS,
+    groups::SYSTEM_TEXT_DEFAULT,
 ];
 pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::ROLE_DESCRIBE,

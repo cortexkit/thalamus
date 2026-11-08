@@ -91,6 +91,10 @@ pub struct Rendering {
     /// position. Read only where a send's `tool_use` id stands in more than one answer of
     /// the request, to tell which of them holds its call.
     pub answers: Vec<Option<String>>,
+    /// The output cap the session's runs are held to (`generation.max_output_tokens`), which
+    /// the request's `max_tokens` carries in place of Claude Code's own; `None` leaves it
+    /// as Claude Code wrote it.
+    pub max_tokens: Option<u64>,
 }
 
 /// A rendered request.
@@ -103,6 +107,27 @@ pub(super) struct Rendered {
     /// The call key of every send whose call's result the request doesn't carry, or
     /// can't tell apart: those sends were left out.
     pub unplaced: Vec<String>,
+    /// The thinking budget the request was written with and the one it is sent with,
+    /// when the session's output cap made it lower ([`fitted_budget`]).
+    pub thinking_budget: Option<(u64, u64)>,
+}
+
+/// The least thinking budget a lowered one is given: OpenCode 2.2.3's `anthropic-messages`
+/// adapter's floor, which is the API's own minimum.
+const THINKING_BUDGET_FLOOR: u64 = 1024;
+
+/// The thinking budget a request with `max_tokens` is sent with, its own being `budget`:
+/// the rule OpenCode 2.2.3 applies to every request it sends to Anthropic's Messages API
+/// (its bundled `AnthropicMessages.fromRequest`). A budget of at most half the output
+/// limit stays; a larger one becomes half the limit, but never less than
+/// [`THINKING_BUDGET_FLOOR`]. Anthropic refuses a budget that isn't below `max_tokens`, so
+/// a cap at or below the floor still leaves such a request refused, as on OpenCode 2.
+pub(super) fn fitted_budget(budget: u64, max_tokens: u64) -> u64 {
+    if budget.saturating_mul(2) <= max_tokens {
+        budget
+    } else {
+        THINKING_BUDGET_FLOOR.max(max_tokens / 2)
+    }
 }
 
 /// Why a request can't be rendered.
@@ -135,6 +160,46 @@ pub(super) fn render(
     })?;
     if rendering.system != rendering.plan_text {
         edits.replace(block, encoded(&rendering.system));
+    }
+    let mut thinking_budget = None;
+    if let Some(max_tokens) = rendering.max_tokens {
+        let cap = max_tokens.to_string().into_bytes();
+        match scan::member(&top, "max_tokens") {
+            Some(member) if body[member.value.clone()] == cap[..] => {}
+            Some(member) => edits.replace(member.value.clone(), cap),
+            // Claude Code writes `max_tokens` on every model request; one without it gets
+            // the cap as the request's last member.
+            None => {
+                let root = scan::root(body).map_err(walk)?;
+                let close = root.end - 1;
+                let mut member = if top.is_empty() {
+                    Vec::new()
+                } else {
+                    b",".to_vec()
+                };
+                member.extend_from_slice(b"\"max_tokens\":");
+                member.extend(cap);
+                edits.replace(close..close, member);
+            }
+        }
+        // Thinking with a fixed budget (Claude Code writes one for models without adaptive
+        // thinking) must fit under the cap, or Anthropic refuses the request.
+        if let Some(thinking) = scan::member(&top, "thinking") {
+            let written: Value =
+                serde_json::from_slice(&body[thinking.value.clone()]).unwrap_or(Value::Null);
+            if let (Some("enabled"), Some(budget)) =
+                (written["type"].as_str(), written["budget_tokens"].as_u64())
+            {
+                let fitted = fitted_budget(budget, max_tokens);
+                let members = scan::object(body, &thinking.value).map_err(walk)?;
+                if let Some(member) =
+                    scan::member(&members, "budget_tokens").filter(|_| fitted != budget)
+                {
+                    edits.replace(member.value.clone(), fitted.to_string().into_bytes());
+                    thinking_budget = Some((budget, fitted));
+                }
+            }
+        }
     }
 
     let mut missing = Vec::new();
@@ -217,6 +282,7 @@ pub(super) fn render(
         body,
         missing,
         unplaced,
+        thinking_budget,
     })
 }
 
@@ -629,6 +695,7 @@ mod tests {
             notes,
             sends: Vec::new(),
             answers: Vec::new(),
+            max_tokens: None,
         }
     }
 
@@ -674,6 +741,99 @@ mod tests {
             out,
             r#"{"system":[{"type":"text","text":"billing"},{"type":"text","text":"New text é\n","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"go"}]}"#
         );
+    }
+
+    /// A session's output cap replaces the `max_tokens` Claude Code wrote, and only those
+    /// bytes; one equal to it changes nothing, and a request without the member gets it at
+    /// its end. With no cap, `max_tokens` goes out as Claude Code wrote it.
+    #[test]
+    fn the_sessions_output_cap_is_the_requests_max_tokens() {
+        let body = |max: &str| {
+            format!(
+                r#"{{"model":"m","max_tokens":{max},"system":[{{"type":"text","text":{}}}],"messages":[{{"role":"user","content":"go"}}]}}"#,
+                serde_json::to_string(LAUNCH).unwrap()
+            )
+        };
+        let capped = |cap| Rendering {
+            max_tokens: cap,
+            ..rendering(LAUNCH, Vec::new())
+        };
+        let (out, _) = rendered(&body("128000"), &capped(Some(300))).unwrap();
+        assert_eq!(out, body("300"));
+        let (out, _) = rendered(&body("300"), &capped(Some(300))).unwrap();
+        assert_eq!(out, body("300"));
+        let (out, _) = rendered(&body("128000"), &capped(None)).unwrap();
+        assert_eq!(out, body("128000"));
+        let without = format!(
+            r#"{{"system":[{{"type":"text","text":{}}}],"messages":[]}}"#,
+            serde_json::to_string(LAUNCH).unwrap()
+        );
+        let (out, _) = rendered(&without, &capped(Some(42))).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["max_tokens"],
+            json!(42)
+        );
+        assert!(out.starts_with(&without[..without.len() - 1]), "{out}");
+    }
+
+    /// Under an output cap, a fixed thinking budget follows OpenCode 2.2.3's rule for its
+    /// Anthropic requests: one of at most half the cap goes out byte for byte as written; a
+    /// larger one becomes half the cap, or 1024 when half the cap is less, and the request
+    /// says what it was. Adaptive thinking, and any thinking without a cap, are left alone.
+    #[test]
+    fn an_output_cap_lowers_a_thinking_budget_it_cant_hold() {
+        let body = |max: u64, thinking: &str| {
+            format!(
+                r#"{{"model":"m","max_tokens":{max},"thinking":{thinking},"system":[{{"type":"text","text":{}}}],"messages":[{{"role":"user","content":"go"}}]}}"#,
+                serde_json::to_string(LAUNCH).unwrap()
+            )
+        };
+        let enabled = |budget: u64| {
+            format!(r#"{{"budget_tokens":{budget},"type":"enabled","display":"updates"}}"#)
+        };
+        let capped = |cap| Rendering {
+            max_tokens: cap,
+            ..rendering(LAUNCH, Vec::new())
+        };
+        let render_with = |written: &str, cap| {
+            let sent: Value = serde_json::from_str(written).unwrap();
+            let rendered = render(written.as_bytes(), &sent, &capped(cap)).unwrap();
+            (
+                String::from_utf8(rendered.body).unwrap(),
+                rendered.thinking_budget,
+            )
+        };
+        // A budget of at most half the cap stays as written.
+        let written = body(32000, &enabled(31999));
+        let (out, lowered) = render_with(&written, Some(64000));
+        assert_eq!(out, body(64000, &enabled(31999)));
+        assert_eq!(lowered, None);
+        // A larger one becomes half the cap, though the cap is above it.
+        let (out, lowered) = render_with(&written, Some(40000));
+        assert_eq!(out, body(40000, &enabled(20000)));
+        assert_eq!(lowered, Some((31999, 20000)));
+        let (out, lowered) = render_with(&written, Some(3001));
+        assert_eq!(out, body(3001, &enabled(1500)));
+        assert_eq!(lowered, Some((31999, 1500)));
+        // Half the cap below the floor gives the floor.
+        let (out, lowered) = render_with(&written, Some(300));
+        assert_eq!(out, body(300, &enabled(1024)));
+        assert_eq!(lowered, Some((31999, 1024)));
+        // A budget already at the floor stays.
+        let (out, lowered) = render_with(&body(32000, &enabled(1024)), Some(300));
+        assert_eq!(out, body(300, &enabled(1024)));
+        assert_eq!(lowered, None);
+        // Adaptive thinking has no budget to fit.
+        let adaptive = r#"{"type":"adaptive","display":"updates"}"#;
+        let (out, lowered) = render_with(&body(128000, adaptive), Some(300));
+        assert_eq!(out, body(300, adaptive));
+        assert_eq!(lowered, None);
+        // With no cap the request keeps Claude Code's limit and budget.
+        let (out, lowered) = render_with(&written, None);
+        assert_eq!(out, written);
+        assert_eq!(lowered, None);
+        assert_eq!(fitted_budget(31999, 63998), 31999);
+        assert_eq!(fitted_budget(31999, 63997), 31998);
     }
 
     /// No block equal to the launch's text, two of them, or no system text at all: the

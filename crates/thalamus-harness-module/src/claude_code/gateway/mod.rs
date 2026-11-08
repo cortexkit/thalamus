@@ -168,6 +168,10 @@ pub enum RenderPlan {
     /// ([`MODEL_MISMATCH`], [`EFFORT_MISMATCH`]; `why` says what differs): it is held like
     /// one without its plan-text block, and its run ends `error` with `reason`.
     HeldForSelection { reason: &'static str, why: String },
+    /// The request would be a model step past its run's step limit (`why` says so): it is
+    /// held like one without its plan-text block, the module stops the turn, and the run
+    /// ends `max_steps` ([`MAX_STEPS_REACHED`]).
+    HeldAtStepLimit(String),
 }
 
 /// The reason code a request held for its tools is reported with
@@ -182,6 +186,10 @@ pub const MODEL_MISMATCH: &str = "model_mismatch";
 /// `output_config.effort` isn't the effort level its run named.
 pub const EFFORT_MISMATCH: &str = "effort_mismatch";
 
+/// The reason code a request is held with when its run already took the steps its step
+/// limit allows (`stop_when.max_steps`): the request would be one step too many.
+pub const MAX_STEPS_REACHED: &str = "max_steps_reached";
+
 /// What the gateway asks the module about the sessions it serves.
 #[async_trait]
 pub trait GatewaySessions: Send + Sync {
@@ -193,6 +201,13 @@ pub trait GatewaySessions: Send + Sync {
     /// gateway keeps for a session that is no longer hosted is dropped. Without an
     /// answer, a session counts as hosted.
     fn hosts(&self, _session_ref: &str) -> bool {
+        true
+    }
+
+    /// Whether the session's running Claude Code was started offering the model any tool.
+    /// One started with none (a session admitted with `tools: []`) sends its main-thread
+    /// requests without tools, which are otherwise taken for side requests and refused.
+    fn offers_tools(&self, _session_ref: &str) -> bool {
         true
     }
 
@@ -233,13 +248,18 @@ pub trait GatewaySessions: Send + Sync {
     /// A main-thread request of the session was held, never forwarded, because it can't
     /// be rendered from the session's plan or doesn't carry its run's model and effort;
     /// `reason` is a code ([`PLAN_TEXT_MISSING`], [`TOOLS_MISMATCH`], [`MODEL_MISMATCH`],
-    /// [`EFFORT_MISMATCH`]). The module stops the session's running turn. The request is
-    /// answered only after [`HELD_FOR`], once Claude Code has dropped it.
+    /// [`EFFORT_MISMATCH`], [`MAX_STEPS_REACHED`]). The module stops the session's running
+    /// turn. The request is answered only after [`HELD_FOR`], once Claude Code has dropped
+    /// it.
     async fn held(&self, _session_ref: &str, _reason: &str) {}
 
     /// The request left out the plan notes placed after these messages (by entry id):
     /// it doesn't carry those messages.
     async fn notes_missing(&self, _session_ref: &str, _after: &[String]) {}
+
+    /// The session's output cap lowered the thinking budget of one of its requests: Claude
+    /// Code wrote `written`, and the request goes to the model with `sent`.
+    fn thinking_budget_lowered(&self, _session_ref: &str, _written: u64, _sent: u64) {}
 
     /// How a forwarded request's response ended, once it has (or Claude Code stopped
     /// reading it).
@@ -250,6 +270,11 @@ pub trait GatewaySessions: Send + Sync {
     /// Claude Code, so before Claude Code can run its tool: the call's key is
     /// `<message>/<tool_use>`.
     fn tool_use(&self, _session_ref: &str, _message: &str, _tool_use: &str) {}
+
+    /// A main-thread response of the session, provider message id `message`, came whole
+    /// (through its `message_stop`): one model step of its run. Told before Claude Code is
+    /// given the response's end, so before it can send the request that follows.
+    fn response_complete(&self, _session_ref: &str, _message: &str) {}
 
     /// What a main-thread response of the session shows while it streams, in order
     /// ([`LiveFrame`]): its start, the text and reasoning the model writes, and its end.
@@ -400,7 +425,12 @@ async fn serve(
     } else {
         Value::Null
     };
-    request::main_thread(parts, &value).map_err(Refusal::not_served)?;
+    request::main_thread(
+        parts,
+        &value,
+        state.sessions.offers_tools(&hosted.session_ref),
+    )
+    .map_err(Refusal::not_served)?;
     let model = value
         .get("model")
         .and_then(Value::as_str)
@@ -424,6 +454,11 @@ async fn serve(
         RenderPlan::AsWritten => request.body,
         RenderPlan::Render(rendering) => match render::render(&request.body, &value, &rendering) {
             Ok(rendered) => {
+                if let Some((written, sent)) = rendered.thinking_budget {
+                    state
+                        .sessions
+                        .thinking_budget_lowered(&hosted.session_ref, written, sent);
+                }
                 if !rendered.missing.is_empty() {
                     state
                         .sessions
@@ -467,6 +502,13 @@ async fn serve(
                 .unwrap_or_else(|p| p.into_inner())
                 .push((hosted.session_ref.clone(), request.body.clone()));
             return Err(hold(state, hosted, reason, &why).await);
+        }
+        RenderPlan::HeldAtStepLimit(why) => {
+            #[cfg(test)]
+            HELD.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((hosted.session_ref.clone(), request.body.clone()));
+            return Err(hold(state, hosted, MAX_STEPS_REACHED, &why).await);
         }
     };
     outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
@@ -554,6 +596,7 @@ async fn serve(
     let sessions = state.sessions.clone();
     let session_ref = hosted.session_ref.clone();
     let (calls_to, calls_of) = (state.sessions.clone(), hosted.session_ref.clone());
+    let (steps_to, steps_of) = (state.sessions.clone(), hosted.session_ref.clone());
     let (live_to, live_of) = (state.sessions.clone(), hosted.session_ref.clone());
     let tee = stream::Tee::new(
         response.into_body(),
@@ -564,6 +607,9 @@ async fn serve(
     )
     .with_calls(Box::new(move |message, tool_use| {
         calls_to.tool_use(&calls_of, message, tool_use)
+    }))
+    .with_completed(Box::new(move |message| {
+        steps_to.response_complete(&steps_of, message)
     }))
     .with_live(Box::new(move |frame| live_to.live(&live_of, frame)));
     let mut answer = Response::new(UnsyncBoxBody::new(tee));

@@ -383,6 +383,47 @@ struct Session {
     /// The model and effort of the session's newest run, once a prompt went out since the
     /// host took the session ([`ClaudeCodeHost::select`]).
     selection: Mutex<Option<RunSelection>>,
+    /// The model steps of the session's newest run, as the gateway saw its responses
+    /// ([`RunSteps`]).
+    steps: Mutex<RunSteps>,
+}
+
+/// The model steps of a session's newest run, numbered as the gateway sees the run's
+/// main-thread responses: what the per-call gate and the gateway hold the run's step limit
+/// (`stop_when.max_steps`) by. Claude Code stores a step only once its calls ran and the
+/// next request went out, so the stored count comes too late to stop a call of the run's
+/// last step. A response cut before its end, refused or retried is no step, and neither is
+/// one Claude Code writes itself (its `<synthetic>` rows never reach the gateway). Kept in
+/// memory only, from the prompt that starts the run on: a module restart ends the run.
+#[derive(Debug, Default)]
+struct RunSteps {
+    /// The provider message ids of the run's responses that came whole, in order.
+    completed: Vec<String>,
+    /// The step each of the run's responses that made a tool call is, by provider message
+    /// id: numbered when its first call was seen, before any call of it can reach the gate.
+    numbered: HashMap<String, u64>,
+    /// Whether the log already says the session's output cap lowered a thinking budget of
+    /// this run's requests: it says so once per run.
+    budget_lowered_logged: bool,
+}
+
+impl RunSteps {
+    /// Response `message` came whole: it is a step of the run.
+    fn complete(&mut self, message: &str) {
+        if !self.completed.iter().any(|done| done == message) {
+            self.completed.push(message.to_owned());
+        }
+    }
+
+    /// Response `message` made a tool call: the step it is, numbered once. A response still
+    /// streaming is the step after the run's completed ones.
+    fn number(&mut self, message: &str) -> u64 {
+        let step = match self.completed.iter().position(|done| done == message) {
+            Some(at) => at as u64 + 1,
+            None => self.completed.len() as u64 + 1,
+        };
+        *self.numbered.entry(message.to_owned()).or_insert(step)
+    }
 }
 
 /// Claude Code 2.1.318's named effort levels: its `turn.step` hook refuses any other, a
@@ -1963,6 +2004,10 @@ impl ClaudeCodeHost {
     /// written leaves the hook without the run's values, so its requests go out on Claude
     /// Code's own, and the gateway holds any that differ from the selection recorded here.
     fn select(session: &Session, request: &DeliveryRequest, uuid: &str) {
+        // A prompt that starts a run starts its step count; a steer's turn is the same run.
+        if request.class != DeliveryClass::Steer {
+            *session.steps.lock().unwrap_or_else(|p| p.into_inner()) = RunSteps::default();
+        }
         let selection = {
             let mut current = session.selection.lock().unwrap_or_else(|p| p.into_inner());
             if request.class == DeliveryClass::Steer {
@@ -2601,6 +2646,20 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
     /// history carries on tool results ([`Self::request_sends`]). A run's first request is
     /// where a waiting plan change meets its reconcile point or is told as a plan note
     /// ([`Self::run_start_plan`]).
+    /// A process started with no tool definitions (a session admitted with `tools: []`,
+    /// whose plan surface offers none) offers the model no tool.
+    fn offers_tools(&self, session_ref: &str) -> bool {
+        let Some(session) = self.by_reference(session_ref) else {
+            return true;
+        };
+        let launched = session
+            .launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        !launched.is_some_and(|launched| launched.tools.as_array().is_some_and(Vec::is_empty))
+    }
+
     async fn render_plan(
         &self,
         session_ref: &str,
@@ -2619,6 +2678,29 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         let Some(session) = self.by_reference(session_ref) else {
             return unavailable("the session is no longer hosted");
         };
+        let Some(runner) = self.runner() else {
+            return unavailable("the runner isn't attached");
+        };
+        // The limits the session froze when it was admitted hold every run of it.
+        let limits = match runner.run_limits(session_ref) {
+            Ok(limits) => limits,
+            Err(refusal) => return unavailable(&refusal.message),
+        };
+        // A run that already took the model steps its limit allows takes no more: the
+        // request after its last step never reaches the model, and its turn is stopped.
+        if let Some(max) = limits.max_steps {
+            let taken = session
+                .steps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .completed
+                .len() as u64;
+            if taken >= max {
+                return RenderPlan::HeldAtStepLimit(format!(
+                    "its run already took {taken} model steps, and its step limit is {max}"
+                ));
+            }
+        }
         // A request must go to the model, and at the effort, its run selected: the mod's
         // hook sets them, and falls back to Claude Code's own when it can't read them.
         let selection = session
@@ -2632,9 +2714,6 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         {
             return RenderPlan::HeldForSelection { reason, why };
         }
-        let Some(runner) = self.runner() else {
-            return unavailable("the runner isn't attached");
-        };
         let Some(launched) = session
             .launched
             .lock()
@@ -2711,17 +2790,25 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 .collect(),
             sends,
             answers,
+            max_tokens: limits.max_output_tokens,
         })
     }
 
     /// A request that can't be rendered was held: its turn is stopped, so Claude Code
-    /// drops the request. One held for its plan text ends its run with `reason`; one held
-    /// for its tools ends its run as [`Self::installed_tools`] already recorded.
+    /// drops the request. One held for its plan text or its run's selection ends its run
+    /// with `reason`; one held for its tools ends its run as [`Self::installed_tools`]
+    /// already recorded; one held at its run's step limit ends its run `max_steps`, as the
+    /// runner tells from the run's last step, which asked for calls.
     async fn held(&self, session_ref: &str, reason: &str) {
         let Some(session) = self.by_reference(session_ref) else {
             return;
         };
-        if reason != super::gateway::TOOLS_MISMATCH {
+        if ![
+            super::gateway::TOOLS_MISMATCH,
+            super::gateway::MAX_STEPS_REACHED,
+        ]
+        .contains(&reason)
+        {
             if let Some(runner) = self.runner() {
                 runner.refuse_step(session_ref, reason);
             }
@@ -2735,6 +2822,24 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
     async fn notes_missing(&self, session_ref: &str, after: &[String]) {
         if let Some(runner) = self.runner() {
             runner.plan_notes_lost(session_ref, after).await;
+        }
+    }
+
+    fn thinking_budget_lowered(&self, session_ref: &str, written: u64, sent: u64) {
+        let Some(session) = self.by_reference(session_ref) else {
+            return;
+        };
+        let first = !std::mem::replace(
+            &mut session
+                .steps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .budget_lowered_logged,
+            true,
+        );
+        if first {
+            tracing::info!(target: "claude_code", session = %session_ref, written, sent,
+                "the session's output cap lowered its run's thinking budget, as OpenCode 2 does, so Anthropic takes its requests");
         }
     }
 
@@ -2771,6 +2876,21 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 .entry(tool_use.to_owned())
                 .or_default()
                 .insert(message.to_owned());
+            session
+                .steps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .number(message);
+        }
+    }
+
+    fn response_complete(&self, session_ref: &str, message: &str) {
+        if let Some(session) = self.by_reference(session_ref) {
+            session
+                .steps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .complete(message);
         }
     }
 
@@ -2911,6 +3031,19 @@ impl super::mcp::CallKeys for SessionKeys {
             return installing.previous.as_array().cloned();
         }
         installing.tools.as_array().cloned()
+    }
+
+    fn step_of(&self, key: &str) -> Option<u64> {
+        let (message, _) = key.split_once('/')?;
+        let session = self.session.upgrade()?;
+        let step = session
+            .steps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .numbered
+            .get(message)
+            .copied();
+        step
     }
 }
 
@@ -3088,6 +3221,20 @@ impl Host for ClaudeCodeHost {
         provider == PROVIDER
     }
 
+    /// Each limit is held at the module's gateway and gate, never left to Claude Code:
+    /// `tools: []` offers the model no plan tool (the MCP server lists none, and Claude
+    /// Code runs none of its own); the output cap is every request's `max_tokens`, with a
+    /// fixed thinking budget lowered to fit under it as OpenCode 2 does; and the
+    /// step limit stops the calls of the run's last allowed step at the gate and holds the
+    /// request after it ([`RunSteps`]).
+    fn run_limit_support(&self) -> crate::runner::host::RunLimitSupport {
+        crate::runner::host::RunLimitSupport {
+            no_tools: true,
+            max_output_tokens: true,
+            max_steps: true,
+        }
+    }
+
     /// A run's model (`head_selection`) reaches Claude Code through the mod's `turn.step`
     /// hook, which hands Claude Code the id the run names, so an Anthropic model is
     /// selectable by its full id alone ([`full_model_id`]), never by an alias.
@@ -3237,6 +3384,7 @@ impl Host for ClaudeCodeHost {
             launched: Mutex::default(),
             installing: Mutex::default(),
             selection: Mutex::default(),
+            steps: Mutex::default(),
         });
         let replaced = self
             .sessions
