@@ -148,6 +148,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sessions_each_get_their_own_plan_tools",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_every_row_kind_reads_a_part_digest_per_part_and_old_records_are_replaced",
     # A step whose thinking is billed only inside its output tokens (OpenCode 2 stores
     # `reasoning: 0`) reads on the provider's page with a reasoning estimate, the output
     # less its counted reply, and the page and every notice carrying token counts name the
