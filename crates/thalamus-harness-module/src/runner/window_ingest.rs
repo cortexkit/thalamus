@@ -835,11 +835,21 @@ impl Runner {
                     }
                 }
                 // A finished reply stored now is the session's newest: from here on its
-                // stored history says whether a tool result is still to be sent.
-                reply_stored = fresh
-                    .iter()
-                    .zip(&decoded)
-                    .any(|(fresh, entry)| *fresh && entry.run_facts.step);
+                // stored history says whether a tool result is still to be sent. Not so on
+                // Claude Code, whose answer is stored while its calls run, their results
+                // in a later message: there the calls handed to their tools still count as
+                // awaiting their results (`dispatched_calls`) until a message holding
+                // results, or an answer that made no call, is stored.
+                reply_stored = fresh.iter().zip(&decoded).zip(&batch.messages).any(
+                    |((fresh, entry), message)| {
+                        *fresh
+                            && if claude_code {
+                                anthropic_settles_calls(&message.message, entry.run_facts.step)
+                            } else {
+                                entry.run_facts.step
+                            }
+                    },
+                );
                 for (((message, assigned), owner), fresh) in batch
                     .messages
                     .iter()
@@ -1198,6 +1208,24 @@ fn person_run(
         model: None,
         // It starts now, under the session's latest accepted cache policy.
         cache: super::cache_policy::of_frozen(&session.frozen),
+    }
+}
+
+/// Whether storing Claude Code message `message` (a Messages API body, `{role, content}`)
+/// means every plan tool call handed out since the session's newest stored reply has had
+/// its result sent: it holds results, or it is an answer, a model step (`step`), that made
+/// no call. An answer that made calls says nothing of the kind: Claude Code runs them, and
+/// the host stores the answer, before their results are sent in a later message.
+fn anthropic_settles_calls(message: &Value, step: bool) -> bool {
+    let has = |kind: &str| {
+        message["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == kind))
+    };
+    match message["role"].as_str() {
+        Some("user") => has("tool_result"),
+        Some("assistant") => step && !has("tool_use"),
+        _ => false,
     }
 }
 

@@ -752,6 +752,9 @@ async fn an_answer_is_stored_and_its_call_started_while_the_call_runs() {
     let gateway = rig.host.as_ref() as &dyn GatewaySessions;
     gateway.tool_use(&reference, "msg_running", "toolu_running");
     gateway.response_complete(&reference, "msg_running", 2);
+    // The module's tool lane hands the call to its tool.
+    let key = "msg_running/toolu_running";
+    rig.runner.plan_call_dispatched(&reference, key);
     let call = json!({"type":"tool_use","id":"toolu_running","name":"echo","input":{"text":"hi"}});
     let row = |content: Value, second: u8| {
         let mut row: Value = serde_json::from_str(&facts_row(
@@ -785,7 +788,6 @@ async fn an_answer_is_stored_and_its_call_started_while_the_call_runs() {
         has("tool_started", "msg_running"),
     )
     .await;
-    let key = "msg_running/toolu_running";
     let started = seen[at(&seen, "tool_started", Some("msg_running"), None)].clone();
     assert_eq!(started["tool_call_id"], "toolu_running", "{started}");
     assert_eq!(started["call_key"], key, "{started}");
@@ -800,6 +802,15 @@ async fn an_answer_is_stored_and_its_call_started_while_the_call_runs() {
     assert!(
         !seen.iter().any(|event| event["type"] == "tool_finished"),
         "{seen:#?}"
+    );
+    // The answer is stored while its call runs, before the call's result is sent: the
+    // call still counts as awaiting its result, so a send that asks to go out with the
+    // next tool result (a ride) still goes out with this one.
+    rig.catch_up().await;
+    assert_eq!(
+        rig.runner.plan_calls_out(&reference),
+        1,
+        "storing the answer while its call ran stopped the call counting as awaiting its result"
     );
     // A subscriber attaching now is replayed the answer's controls, its start first, then
     // the step as it stands.
@@ -878,4 +889,6 @@ async fn an_answer_is_stored_and_its_call_started_while_the_call_runs() {
             "{events:#?}"
         );
     }
+    // The message holding the call's result is stored: the call awaits it no longer.
+    assert_eq!(rig.runner.plan_calls_out(&reference), 0);
 }
