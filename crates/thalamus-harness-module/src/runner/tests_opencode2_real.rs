@@ -12345,6 +12345,146 @@ async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
     rig.running.shutdown().await;
 }
 
+/// A native `synthetic` message is host text by its own role (llm-runner 0.8.32). An
+/// attached client writes one into a real OpenCode 2.2.3 session through the server's own
+/// `synthetic` route, the model is shown it under a number, and a later call cites it.
+/// With the runner's host-parts switch on (`runner::HOST_PARTS`) the `tag_read` answer says
+/// `host: true`, with no code, and nothing else about the answer changes; reads and display
+/// rows still carry no host facts, since the message's role already says it. With the
+/// switch off (as shipped) the answer is as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_the_switch_on() {
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-synthetic-host", Some(mc.clone())).await;
+    let binding = rig.binding("ses_synthhost1");
+    let reference = binding.session_ref().unwrap();
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "synth-1", "model": model(),
+                "plan": managed}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let native = rig
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id
+        .0;
+    let notice = json!({"text": "SYNTHETIC_NOTE to cite.", "description": "A client's notice",
+        "delivery": "steer", "resume": false});
+    let written = server_api(
+        &rig,
+        "POST",
+        &format!("/api/session/{native}/synthetic"),
+        Some(&notice),
+    );
+    assert!(written.get("error").is_none(), "{written}");
+    let citing = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TOOL_TURN cite the note.", "send_id": "synth-2"}),
+        )
+        .await;
+    assert_eq!(citing["state"], "completed", "{citing}");
+
+    let facts = json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true});
+    let read = rig.call(&binding, "session.read", facts.clone()).await;
+    let note = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["message"]["type"] == "synthetic"
+                && entry["message"].to_string().contains("SYNTHETIC_NOTE")
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no synthetic entry: {read}"));
+    let note_mid = note["mid"].as_str().unwrap().to_owned();
+    let tag: u64 = rig
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT number FROM runner_part_number WHERE session_ref=?1 AND mid=?2 AND part='text'",
+                rusqlite::params![reference, note_mid],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap() as u64;
+    let shown = rig
+        .captures()
+        .into_iter()
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("TOOL_TURN cite the note.")
+        })
+        .expect("the citing turn's request");
+    assert!(
+        shown["body"]["messages"]
+            .to_string()
+            .contains(&format!("\u{a7}{tag}\u{a7}")),
+        "the request didn't show number {tag}: {shown}"
+    );
+    let key: String = rig
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT call_key FROM harness_runner_tool_call WHERE session_ref=?1 ORDER BY changed_at",
+                [&reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    let selector = json!({"tag": tag, "call_key": key});
+
+    assert!(!rig.runner.host_parts_on(), "off as shipped");
+    let off = rig.call(&binding, "session.read", selector.clone()).await;
+    assert_eq!(off["entry"]["mid"], json!(note_mid), "{off}");
+    assert!(
+        off.get("host").is_none() && off.get("host_code").is_none(),
+        "{off}"
+    );
+
+    rig.runner.set_host_parts(true);
+    let on = rig.call(&binding, "session.read", selector.clone()).await;
+    assert_eq!(on["host"], true, "{on}");
+    assert!(on.get("host_code").is_none(), "{on}");
+    let mut unmarked = on.clone();
+    unmarked.as_object_mut().unwrap().remove("host");
+    assert_eq!(unmarked, off, "only the host fact is added");
+    let decoded: cortexkit_role_llm_runner::read::TagReadAnswer =
+        serde_json::from_value(on.clone()).unwrap();
+    assert!(decoded.host && decoded.host_code.is_none());
+    // OpenCode 2 marks no part of any read or display row: its user messages carry no
+    // per-part flag, and a synthetic message's role already says it is host text.
+    let read_on = rig.call(&binding, "session.read", facts.clone()).await;
+    assert_eq!(read_on, read, "no read carries host_parts on OpenCode 2");
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    for entry in display["messages"].as_array().unwrap() {
+        for part in entry["row"]["parts"].as_array().unwrap() {
+            assert!(part.get("host").is_none(), "{entry}");
+        }
+    }
+    rig.runner.set_host_parts(false);
+    let again = rig.call(&binding, "session.read", selector).await;
+    assert_eq!(again, off, "off again");
+    rig.running.shutdown().await;
+}
+
 /// A server reaching the vault through the module's relay loads the vault accessor plugin
 /// first, before the auth plugins and the Thalamus plugin. That plugin registers no hook,
 /// so it can't change a model request: the same turns, on a server with it and on one

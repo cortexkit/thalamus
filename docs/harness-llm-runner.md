@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.8.31` in `Cargo.toml`), for OpenCode 2
+`cortexkit-role-llm-runner` (pinned at `=0.8.33` in `Cargo.toml`), for OpenCode 2
 sessions and Pi heads alike. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
@@ -360,6 +360,21 @@ history version. Every send is keyed: an unkeyed `session.send` is refused befor
 anything is stored, as `invalid_params` naming `send_id` from the session's owner and as
 `scope_owner_mismatch` from anyone else (llm-runner §9 lets a runner refuse unkeyed
 non-owner sends). So no `submission_id` ever stands in for a send's `send_id`.
+
+The parts of a user message the host wrote, not the person (llm-runner 0.8.33's host
+facts), are marked only while the module's switch `runner::HOST_PARTS` is on; it ships
+off, and while it is off no read, display row, `tag_read` answer or live frame carries
+one. With it on, a Claude Code session marks its interrupt markers (`host_code`
+`interrupted` or `interrupted_for_tool_use`; Claude Code 2.1.318 writes them as
+`[Request interrupted by user]` and `[Request interrupted by user for tool use]`, with a
+line feed only where it merged a later message after one) and the image notes its reader
+keeps (no code), found from Claude Code's own rows, never from the text alone: a person's
+prompt of the same text is never marked. `session.read` with `include_display_facts`
+lists them as `host_parts` by stored part key, and the display row marks the same parts
+`host`. On OpenCode 2 a `tag_read` answer resolving into a native `synthetic` message says
+`host`; OpenCode 2's user messages have no per-part flag to mark. Pi marks nothing. Raw
+`session.history` entries carry no host facts. The facts are computed at each read and
+never stored, and model requests don't change.
 
 Every entry of the active path is numbered when it is stored, from 1. Pages are bounded
 by count, bytes and the 4 MiB frame; a single message too large for one frame is

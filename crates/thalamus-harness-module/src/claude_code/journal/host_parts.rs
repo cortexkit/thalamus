@@ -1,0 +1,187 @@
+//! The blocks of a Claude Code 2.1.318 user message that Claude Code wrote, not the
+//! person: what the runner marks as host-written (llm-runner `host_parts`) while its
+//! switch is on (`runner::HOST_PARTS`). Only exact knowledge marks a block, never a guess
+//! from its text.
+//!
+//! Two kinds are known exactly:
+//!
+//! - The interrupt markers [`INTERRUPTED_MARKER`] and [`INTERRUPTED_FOR_TOOL_USE_MARKER`].
+//!   When a turn is stopped, Claude Code writes a conversation row of its own: a `user`
+//!   row whose content is a list of one text block holding the marker, and which carries
+//!   no `promptSource`, the member every prompt row has ([`interrupt_row`]). A block is a
+//!   marker only when it comes from such a row. The person's own prompt, even one of
+//!   exactly the same text, reaches Claude Code as string content
+//!   (`claude_code::stream::prompt_line`) on a row with `promptSource`, so it is never
+//!   marked.
+//! - Image notes ([`super::image_note`]), the text block Claude Code adds after a prompt's
+//!   images naming its saved copy. Every note a reader keeps is marked: on a session that
+//!   keeps the notes, each note whole; on one whose reader takes them out, the size
+//!   sentence a shrunk image's note keeps.
+//!
+//! Claude Code sends consecutive user messages as one message, merged as [`merged`]
+//! describes: a text block followed by the next message's text gets a line feed, and tool
+//! results move to the front. A marker merged with later text therefore reads
+//! `[Request interrupted by user]\n`, and is the marker in either form when it comes from
+//! the marker's row. A merged message is stored as a blob (`api-request-blob`), which
+//! names no row, so a blob's blocks are traced to rows by merging the rows around each
+//! row holding a marker's text the same way and comparing the result's hash with the
+//! blob's. A blob is traced only when every merge that reproduces it traces its blocks
+//! alike.
+//!
+//! The session file keys messages by their content's hash, so two messages of the same
+//! content are one to its reader. When a user message's content is also another one's (a
+//! person's prompt of the marker's text and Claude Code's interrupt row standing alone,
+//! say), the reader can't tell which of them an entry is, and its interrupt markers are
+//! not marked.
+use super::image_note::{self, Block};
+use cortexkit_role_llm_runner::display::host_codes;
+use serde_json::Value;
+
+/// The text block Claude Code 2.1.318 writes when a person stops a turn, in exactly these
+/// bytes: no line feed follows it. Read from the 2.1.318 binary (`var nT="[Request
+/// interrupted by user]"`) and from its session files.
+pub const INTERRUPTED_MARKER: &str = "[Request interrupted by user]";
+
+/// The text block Claude Code 2.1.318 writes when a person stops a turn while a tool call
+/// runs, in exactly these bytes: no line feed follows it. Read from the 2.1.318 binary
+/// (`du="[Request interrupted by user for tool use]"`).
+pub const INTERRUPTED_FOR_TOOL_USE_MARKER: &str = "[Request interrupted by user for tool use]";
+
+/// One block a reader keeps that the host wrote: its position in the message as it is
+/// served, and the contract's code for it (`display::host_codes`) when it has one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostBlock {
+    pub index: usize,
+    pub code: Option<&'static str>,
+}
+
+/// The host code of the marker `text` holds, character for character; with `merged`, a
+/// marker followed by the one line feed a merge adds is a marker too.
+fn marker_code(text: &str, merged: bool) -> Option<&'static str> {
+    let text = if merged {
+        text.strip_suffix('\n').unwrap_or(text)
+    } else {
+        text
+    };
+    match text {
+        INTERRUPTED_MARKER => Some(host_codes::INTERRUPTED),
+        INTERRUPTED_FOR_TOOL_USE_MARKER => Some(host_codes::INTERRUPTED_FOR_TOOL_USE),
+        _ => None,
+    }
+}
+
+/// The host code of `block` when it is a whole text block ([`image_note::TEXT_MEMBERS`])
+/// holding a marker, alone or with the line feed a merge adds after it.
+pub(super) fn marker_block(block: &Value) -> Option<&'static str> {
+    match image_note::block_of(block) {
+        Block::Text(text) => marker_code(text, true),
+        _ => None,
+    }
+}
+
+/// Whether `content`, a row's message content, holds a marker's text as a whole block
+/// (or as its whole string), whoever wrote it: the rows a merged message's marker-like
+/// block can have come from.
+pub(super) fn holds_marker(content: &Value) -> bool {
+    match content {
+        Value::String(text) => marker_code(text, true).is_some(),
+        Value::Array(blocks) => blocks.iter().any(|block| marker_block(block).is_some()),
+        _ => false,
+    }
+}
+
+/// The host code of `entry`, a line of the session file, when it is an interrupt row
+/// Claude Code wrote: a `user` row, not meta and with no `promptSource` or tool result,
+/// whose content is a list of exactly one whole text block holding a marker exactly.
+pub fn interrupt_row(entry: &Value) -> Option<&'static str> {
+    if entry["type"] != "user"
+        || entry.get("promptSource").is_some()
+        || entry.get("toolUseResult").is_some()
+        || entry["isMeta"] == true
+        || entry["message"]["role"] != "user"
+    {
+        return None;
+    }
+    let [block] = entry["message"]["content"].as_array()?.as_slice() else {
+        return None;
+    };
+    match image_note::block_of(block) {
+        Block::Text(text) => marker_code(text, false),
+        _ => None,
+    }
+}
+
+/// The content Claude Code 2.1.318 sends for consecutive user messages `messages` (each
+/// one's blocks in order, tagged with where it came from), with each block's tag: as its
+/// function merging two user messages does, read from the binary. The first message
+/// stands as it is. Each next one is added after it: when the blocks so far end in a text
+/// block and the next message starts with one, that last text gets a line feed; then the
+/// tool results move to the front, each group keeping its order.
+pub(super) fn merged<T: Copy>(messages: Vec<(T, Vec<Value>)>) -> Vec<(T, Value)> {
+    let mut messages = messages.into_iter();
+    let Some((tag, first)) = messages.next() else {
+        return Vec::new();
+    };
+    let mut blocks: Vec<(T, Value)> = first.into_iter().map(|block| (tag, block)).collect();
+    for (tag, next) in messages {
+        if let (Some((_, last)), Some(head)) = (blocks.last_mut(), next.first()) {
+            if last["type"] == "text" && head["type"] == "text" {
+                if let Some(text) = last["text"].as_str() {
+                    last["text"] = Value::String(format!("{text}\n"));
+                }
+            }
+        }
+        blocks.extend(next.into_iter().map(|block| (tag, block)));
+        let (results, rest): (Vec<_>, Vec<_>) = blocks
+            .into_iter()
+            .partition(|(_, block)| block["type"] == "tool_result");
+        blocks = results;
+        blocks.extend(rest);
+    }
+    blocks
+}
+
+/// The host blocks of `blocks`, a user message's content as the file holds it with the
+/// person's text restored (before any image note is taken out), given `origins`, the
+/// interrupt code of the row each block came from (`None` for a block from any other row,
+/// and for every block when its rows are unknown). `notes` finds the session's image
+/// notes; `strips` says whether its reader takes them out, as the served message then
+/// lacks those blocks. Positions are the served message's.
+pub(super) fn host_blocks(
+    blocks: &[Value],
+    origins: &[Option<&'static str>],
+    notes: Option<&image_note::Notes>,
+    strips: bool,
+) -> Vec<HostBlock> {
+    let mut found: Vec<HostBlock> = blocks
+        .iter()
+        .zip(origins)
+        .enumerate()
+        .filter_map(|(index, (block, origin))| {
+            let code = (*origin)?;
+            (marker_block(block) == Some(code)).then_some(HostBlock {
+                index,
+                code: Some(code),
+            })
+        })
+        .collect();
+    let mut removed = Vec::new();
+    if let Some(notes) = notes {
+        let kinds: Vec<Block<'_>> = blocks.iter().map(image_note::block_of).collect();
+        for (index, change) in notes.plan(&kinds) {
+            if strips && change == image_note::Change::Remove {
+                removed.push(index);
+            } else {
+                found.push(HostBlock { index, code: None });
+            }
+        }
+    }
+    found.sort_by_key(|block| block.index);
+    for block in &mut found {
+        block.index -= removed.iter().filter(|gone| **gone < block.index).count();
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests;

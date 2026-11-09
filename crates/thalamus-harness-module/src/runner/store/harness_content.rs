@@ -65,6 +65,17 @@ pub(crate) trait HarnessContent: Send + Sync {
     fn call_results(&self, _mid: &str, _calls: &[&str]) -> Result<HashMap<String, Value>, String> {
         Ok(HashMap::new())
     }
+    /// The parts of each named user message the harness wrote rather than the person
+    /// (llm-runner `host_parts`), by message id: each part's stored key, in stored order,
+    /// with the contract's host code when the part has one. Only parts the harness's own
+    /// records identify exactly are named. A message with none, and one the store doesn't
+    /// hold, is absent. Every harness but Claude Code names none.
+    fn host_parts(
+        &self,
+        _mids: &[&str],
+    ) -> Result<HashMap<String, Vec<cortexkit_role_llm_runner::read::HostPart>>, String> {
+        Ok(HashMap::new())
+    }
     /// [`Self::messages`], awaited instead of blocking the calling thread. A harness read
     /// over HTTP (OpenCode 2's) runs on its own runtime and is awaited here. By default
     /// the read happens before the answer is returned, which suits a local file read.
@@ -597,6 +608,38 @@ impl HarnessContent for ClaudeCodeJournal {
             }
         }
         Ok(results)
+    }
+    /// A message's host parts are the blocks Claude Code wrote into it
+    /// ([`crate::claude_code::journal::Journal::host_blocks`]), keyed by their position in
+    /// the served message, as its stored parts are.
+    fn host_parts(
+        &self,
+        mids: &[&str],
+    ) -> Result<HashMap<String, Vec<cortexkit_role_llm_runner::read::HostPart>>, String> {
+        use cortexkit_role_llm_runner::read::HostPart;
+        let mut journal = self.journal.lock().map_err(|_| "journal mutex poisoned")?;
+        journal.refresh().map_err(|error| error.to_string())?;
+        let mut found = HashMap::new();
+        for mid in mids {
+            let blocks = journal
+                .host_blocks(mid)
+                .map_err(|error| error.to_string())?;
+            if blocks.is_empty() {
+                continue;
+            }
+            let parts = blocks
+                .into_iter()
+                .map(|block| {
+                    let part = HostPart::new(block.index.to_string());
+                    match block.code {
+                        Some(code) => part.with_host_code(code),
+                        None => part,
+                    }
+                })
+                .collect();
+            found.insert((*mid).to_owned(), parts);
+        }
+        Ok(found)
     }
     fn profile(&self) -> &'static str {
         crate::compaction::ANTHROPIC_SERIALIZER_PROFILE

@@ -1,7 +1,7 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` (`tests/live.rs`) runs the
-`cortexkit-role-llm-runner-conformance = 0.17.39` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.17.41` kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
 on a stock OpenCode **2.2.3** server. It is an opt-in, Linux-only test (`#[ignore]`d,
 and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
@@ -9,7 +9,7 @@ that the module and its private daemon start.
 
 This is a separate workspace with its own lockfile, so the kit and its fixtures never
 enter the production dependency graph. It pins the same runner contract as the
-production workspace (`cortexkit-role-llm-runner = 0.8.31`) and consumes
+production workspace (`cortexkit-role-llm-runner = 0.8.33`) and consumes
 `thalamus-harness-module` by path with its test-only `test-support` and
 `runner-crash-hooks` features. The `ck-thalamus-harness` it runs is built from the
 module's own `src/main.rs`, not a stand-in wire server.
@@ -97,6 +97,21 @@ KIT_CLEARED_RIDES=1 KIT_CASES=cleared_ride_confirmed_route,cleared_ride_route_sw
   probes/harness-llm-runner-conformance/filtered-kit.sh
 ```
 
+## Host-part cases
+
+The module ships with its host-parts switch off (`runner::HOST_PARTS`), so it serves no
+host facts and the kit's `host_parts_agree_with_display_rows` case reports N/A. A run
+whose environment sets `KIT_HOST_PARTS=1` turns the switch on in this test build: the rig
+passes `THALAMUS_TEST_HOST_PARTS=1` to the module, which only a build with the
+`test-support` feature reads. On OpenCode 2 the switch adds no part facts (its user
+messages carry no per-part host flag, and a native `synthetic` message's role already
+says it is host text), so the case stays N/A there too.
+
+```sh
+KIT_HOST_PARTS=1 KIT_CASES=host_parts_agree_with_display_rows,read_display_facts_opt_in_envelope \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
+
 ## Capabilities and crash cuts
 
 The kit's capabilities are derived from `GROUPS_OPENCODE2`, the groups the module's
@@ -168,7 +183,7 @@ OpenCode or daemon:
 
 ## Status
 
-No full-suite result against OpenCode 2.2.3 and kit 0.17.39 is recorded here; run the
+No full-suite result against OpenCode 2.2.3 and kit 0.17.41 is recorded here; run the
 kit before quoting a verdict.
 
 The workspace's own checks:

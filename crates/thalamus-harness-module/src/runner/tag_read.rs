@@ -218,7 +218,19 @@ impl Runner {
         // contract's included, once it is known to be a contract read entry.
         serde_json::from_value::<ReadMessage>(entry.clone())
             .map_err(|_| Refusal::transient("a transcript entry cannot be read right now"))?;
-        Ok(json!({"entry": entry, "part": index}).to_string())
+        let mut answer = json!({"entry": entry, "part": index});
+        // A part the host wrote is never a citation of the person: the answer says so
+        // (with its code, when it has one) while the runner's switch is on.
+        if self.host_parts_on() {
+            let key = &stored[index as usize];
+            if let Some(code) = super::host_parts::tag_read_host(&session.harness, &entry, key) {
+                answer["host"] = json!(true);
+                if let Some(code) = code {
+                    answer["host_code"] = json!(code);
+                }
+            }
+        }
+        Ok(answer.to_string())
     }
 
     /// Only the session's owner on its own plain session route reads a tag: a listed
