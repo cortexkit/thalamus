@@ -139,6 +139,11 @@ LOCAL_HOST_BINARY = {
     # The same setup: a tool call held by its provider when the module stops is answered
     # from its durable record after the module comes back, and reaches the provider once.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_held_tool_call_survives_a_module_restart",
+    # The same setup: with the module away mid-run, the head holds the run's next model
+    # request until a module instance has adopted it again; an unattached managed head
+    # runs no agent.
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_waits_for_its_module_before_its_next_model_request",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_unattached_runs_no_agent",
     # The same setup: a steer Pi kept queued through an abort the module didn't make is
     # cleared once Pi settles and the next send completes; the live stream carries on
     # after a template send; after a restart a run with no thinking variant runs at Pi's
@@ -290,6 +295,9 @@ LOCAL_HOST_BINARY = {
     # The same turns on a relayed server with and without the vault accessor plugin send the
     # stand-in model the same requests: path, headers and body.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_the_vault_accessor_plugin_changes_no_model_request",
+    # With the module away mid-run, the server's plugin holds the run's next model request
+    # until a module instance has adopted the server again.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_model_request_waits_for_its_module_across_its_absence",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_marks_are_served_and_refused_before_any_write",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it",
     # The same server with the stand-in compaction provider: the session owner's sends
