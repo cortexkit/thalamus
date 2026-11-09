@@ -96,6 +96,14 @@ impl Attached {
     ) -> Result<Self, String> {
         let credentials = Credentials::of(dir, record)
             .map_err(|error| format!("the holder's secret can't be read: {error}"))?;
+        // The start's preflight already waited the hello bound on this holder, which didn't
+        // answer: it is Unknown now, and the re-ask sends a real `hello`.
+        if compat.silent.take(record) {
+            return Err(format!(
+                "holder {} didn't answer the start's compatibility check within {wait:?}",
+                record.holder.identity.pid
+            ));
+        }
         let attachment = tokio::time::timeout(
             wait,
             holders::hello_checked(&credentials, super::instance(), generation, compat),

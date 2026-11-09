@@ -13,6 +13,45 @@
 
 use super::record::HolderRecord;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+/// The holders that didn't answer the start's preflight `describe` within its wait
+/// ([`crate::preflight`]), each judged from its record instead. The start's adoption then
+/// names such a holder Unknown at once rather than waiting the hello bound on it a second
+/// time, and asks it again on the re-ask schedule. Each is taken once
+/// ([`SilentHolders::take`]), so that re-ask sends a real `hello`. Clones share one set.
+#[derive(Clone, Debug, Default)]
+pub struct SilentHolders(Arc<Mutex<BTreeSet<String>>>);
+
+impl SilentHolders {
+    /// A holder as one process: a record whose holder was replaced is another holder.
+    fn key(record: &HolderRecord) -> String {
+        let identity = &record.holder.identity;
+        format!("{}|{}|{}", record.host_id, identity.pid, identity.start)
+    }
+
+    /// `record`'s holder didn't answer the preflight.
+    pub fn note(&self, record: &HolderRecord) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(Self::key(record));
+    }
+
+    /// Forget every holder noted: a preflight that runs again notes afresh.
+    pub fn clear(&self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+
+    /// Whether `record`'s holder didn't answer the preflight, forgetting it: only the first
+    /// attach after the preflight skips its `hello`.
+    pub fn take(&self, record: &HolderRecord) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&Self::key(record))
+    }
+}
 
 /// The plugin protocols this build serves, oldest supported first. Each names a plugin
 /// family and the version its requests carry: the hosted Pi head's attach (`pi-head`,
@@ -42,6 +81,8 @@ pub struct Compat {
     /// Per host id, the digests this build's configuration gives that host. A host id with
     /// none (its host is no longer configured) is judged on its protocols alone.
     pub digests: BTreeMap<String, Digests>,
+    /// The holders the start's preflight found silent, shared with that preflight.
+    pub silent: SilentHolders,
 }
 
 impl Default for Compat {
@@ -67,6 +108,7 @@ impl Compat {
             keeper_protocols: set(&found.serves_keeper_protocols, KEEPER_PROTOCOLS),
             plugin_protocols: set(&found.serves_plugin_protocols, PLUGIN_PROTOCOLS),
             digests: BTreeMap::new(),
+            silent: SilentHolders::default(),
         }
     }
 
