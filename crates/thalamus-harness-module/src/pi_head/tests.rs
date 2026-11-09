@@ -942,6 +942,21 @@ async fn a_delivery_handed_to_a_pi_that_goes_away_has_an_unknown_outcome() {
     assert_eq!(receipt(&f, "replaced").state, ReceiptState::OutcomeUnknown);
 }
 
+/// A Pi this module instance lets go at a stop that keeps the hosts runs on under its
+/// holder for the next instance: a delivery handed to it stays handed, since that Pi may
+/// still store it and its extension report the landing to the next instance.
+#[tokio::test]
+async fn a_delivery_handed_to_a_pi_let_go_for_the_next_instance_stays_handed() {
+    let f = fixture().await;
+    f.host
+        .deliver(KEY, request(&f.session, "kept"))
+        .await
+        .unwrap();
+    f.host.confirm_push(KEY, &f.session, "kept").unwrap();
+    f.host.let_go_pi_hashed(&launch_hash(LAUNCH));
+    assert_eq!(receipt(&f, "kept").state, ReceiptState::HandedToHost);
+}
+
 /// A run-starting delivery has Pi run its run's model before it goes out: `set_model`
 /// for another model, `set_thinking_level` for a variant (then `get_state`, which says
 /// the level Pi runs), and for a run with no variant the level a fresh session would
