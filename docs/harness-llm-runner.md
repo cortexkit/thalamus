@@ -338,6 +338,19 @@ digest of when the message arrived (a Pi message its journal does not hold yet i
 served from the copy the runner keeps until it does). A body that no longer has that digest is refused,
 never served under the same id. Only finished messages are entries.
 
+Text a host writes into a session's messages on its own, which nobody sent, can be kept
+from the model and from readers alike. A session is recorded, when it is created, with
+the version of its host's rules for such text (`host_text_rules` on its stored launch;
+absent is version 0, which changes nothing), and keeps that version, so a deploy never
+changes what an existing session's requests or reads hold. On Claude Code, version 1
+takes out the note Claude Code 2.1.318 adds after a prompt's photos, naming the copy it
+saved in the session's private folder: `[Image: source: <path>]` and `[Image source:
+<path>]` go, and a shrunk photo's note keeps only its size sentence, `[Image: original
+WxH, displayed at wxh. Multiply coordinates by F to map to original image.]`. The
+gateway takes the notes out of every request it forwards, and the session-file reader
+out of every message it reads, by one rule, so the model and every read see the same
+messages. A note's text typed by the person stays.
+
 A message a module's send wrote names that module as `sender`, and, beside it, the
 `send_id` that send carried (`send_ids`, both hosts): on `session.read` with
 `include_display_facts: true`, and on every raw `session.history` entry. It is the value

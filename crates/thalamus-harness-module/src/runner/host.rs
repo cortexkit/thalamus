@@ -550,9 +550,9 @@ mod tests {
     use serde_json::json;
 
     /// A stored launch from before host-text rules has version 0 (none), and one is stored
-    /// only when set, so a launch without it is stored exactly as before. Builds before the
-    /// field ignore it when they read a launch that has it (checked against `ae9ab3d00`'s
-    /// own `Launch` when it was added).
+    /// only when set, so a launch without it is stored exactly as before. Builds from
+    /// before the field ignore it when they read a stored launch that has it: their
+    /// `Launch` doesn't refuse members it doesn't know.
     #[test]
     fn host_text_rules_are_stored_only_when_set() {
         let stored = json!({"session_ref": "s", "project_root": "/p",
