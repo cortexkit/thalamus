@@ -500,6 +500,20 @@ impl PiHeadHost {
 
     /// As [`Self::release_pi`], for the Pi whose launch token hashes to `hash`.
     pub fn release_pi_hashed(&self, token: &str) {
+        self.unbind_pi_hashed(token, true);
+    }
+
+    /// This module instance lets go of the Pi whose launch token hashes to `token`, which
+    /// runs on under its holder for the next instance to adopt: its session is unbound as
+    /// [`Self::release_pi_hashed`] unbinds it, but what was handed to it stays handed. That
+    /// Pi may still store it, and its extension reports the landing to the next instance.
+    pub fn let_go_pi_hashed(&self, token: &str) {
+        self.unbind_pi_hashed(token, false);
+    }
+
+    /// Unbind the Pi whose launch token hashes to `token`; with `abandon`, what was handed
+    /// to it and never landed gets an unknown outcome.
+    fn unbind_pi_hashed(&self, token: &str, abandon: bool) {
         self.hosted.lock().unwrap().remove(token);
         let released: Vec<(String, BTreeMap<String, Handed>)> = {
             let mut attached = self.attached.lock().unwrap();
@@ -522,7 +536,9 @@ impl PiHeadHost {
                 .collect()
         };
         for (reference, handed) in released {
-            self.abandon_handed(&reference, handed);
+            if abandon {
+                self.abandon_handed(&reference, handed);
+            }
             self.state_changed(&reference);
         }
     }

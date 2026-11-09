@@ -85,6 +85,10 @@ pub(crate) struct StandInHost {
     /// (`Host::renders_compaction`), so plans may name a compaction provider, and lists a
     /// session's finished messages for that provider's entries. Off by default.
     pub compaction: std::sync::atomic::AtomicBool,
+    /// While set, the host is one a holder keeps (`Host::holder_managed`): it outlives a
+    /// module restart, and its runs and deliveries settle from its own evidence. Off by
+    /// default.
+    pub held: std::sync::atomic::AtomicBool,
     /// The runner session each runner key serves.
     references: Mutex<BTreeMap<String, String>>,
     runner: Mutex<Option<Weak<Runner>>>,
@@ -111,6 +115,7 @@ impl StandInHost {
             limits: Mutex::new(Some((200_000, Some(32_000)))),
             next: Mutex::new(0),
             compaction: std::sync::atomic::AtomicBool::new(false),
+            held: std::sync::atomic::AtomicBool::new(false),
             references: Mutex::default(),
             runner: Mutex::new(None),
         })
@@ -231,6 +236,12 @@ fn finished(row: &Value) -> bool {
 
 #[async_trait::async_trait]
 impl host::Host for StandInHost {
+    fn holder_managed(
+        &self,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
     /// Hand the runner every finished message it doesn't hold, oldest first, up to the
     /// first unfinished one.
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {

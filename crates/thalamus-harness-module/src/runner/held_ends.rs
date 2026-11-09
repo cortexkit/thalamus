@@ -14,6 +14,7 @@
 //! `host_gone_at_start` are this runner's.
 use super::*;
 use crate::holder::record::ExitReason;
+use std::collections::BTreeSet;
 
 /// The holder's link closed and its recorded pid and start time are proven gone, and so is
 /// the host's: the keeper stopped the host as its holder died.
@@ -73,11 +74,44 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 impl Runner {
+    /// The native sessions of every session whose host a holder keeps
+    /// ([`host::Host::holder_managed`]), as its record names them. A restart's sweep leaves
+    /// the deliveries handed to these in flight: such a host outlived the restart, and
+    /// settles each from its own evidence (a landing it reports or stores, or its end as
+    /// its holder proves it, [`Self::end_held_runs`]).
+    pub(crate) fn held_host_sessions(&self) -> Result<BTreeSet<String>, Error> {
+        let mut held = BTreeSet::new();
+        for session_ref in self.store.session_refs()? {
+            let Some(session) = self
+                .store
+                .snapshot(&session_ref, |tx| tx.session::<SessionRecord>())?
+            else {
+                continue;
+            };
+            let Some(host) = &session.host else {
+                continue;
+            };
+            if self
+                .host_for(&session)
+                .is_ok_and(|selected| selected.holder_managed(session.content.as_ref()))
+            {
+                held.insert(host.id.0.clone());
+            }
+        }
+        Ok(held)
+    }
+
     /// End every run on `host` that its host had taken (`active` or `paused`; a run whose
     /// prompt never reached the host stays `pending`, and its prompt lands on the next
     /// host) as `interrupted` with `reason`, each with its `run_ended`. Answers the runs
     /// ended. Only the runs change: the session's record is written as the store holds
     /// it, since the host's end changes none of its members.
+    ///
+    /// The host's end also settles what was handed to it: each delivery still in flight
+    /// there has an unknown outcome now, since the host can no longer report its landing
+    /// (the receipt contract's `handed_to_host` → `outcome_unknown`), and a pending run
+    /// whose prompt went to that host ends too, its send delivered `unknown`. Its prompt
+    /// is never handed over again.
     pub(crate) async fn end_held_runs(
         &self,
         host: &HeldHost,
@@ -93,6 +127,7 @@ impl Runner {
                 continue;
             };
             let _guard = self.lock(&session_ref).await;
+            let unknown = self.settle_handed(&session_ref)?;
             let now = self.now();
             // An empty patch: the runs change inside the write, the record not at all.
             let written = self.write_patch(
@@ -103,12 +138,27 @@ impl Runner {
                     if !host.runs(session) {
                         return Ok(ended);
                     }
+                    let mut sends: Vec<SendRecord> = tx.sends()?;
                     for mut run in tx.runs::<RunRecord>()? {
-                        if run.lineage != session.lineage
-                            || run.terminal()
-                            || run.state == "pending"
-                        {
+                        if run.lineage != session.lineage || run.terminal() {
                             continue;
+                        }
+                        if run.state == "pending" {
+                            // Only a run whose prompt went to the ended host: one still
+                            // waiting in the ledger lands on the next host.
+                            let Some(send) = sends.iter_mut().find(|send| {
+                                send.run_id == run.run_id
+                                    && send.send_id == run.send_id
+                                    && unknown.contains(&send.delivery_id)
+                            }) else {
+                                continue;
+                            };
+                            if send.delivered.is_none() {
+                                send.delivered = Some(Delivered::new("unknown"));
+                                tx.put_send(&send.send_id, send)?;
+                                tx.event(json!({"event": "delivered",
+                                    "send_id": send.send_id, "as": "unknown"}));
+                            }
                         }
                         run.state = "interrupted".into();
                         run.reason = Some(reason.to_owned());
@@ -131,5 +181,35 @@ impl Runner {
             }
         }
         Ok(ended)
+    }
+
+    /// Every delivery of `session_ref`'s sends that is still in flight to a host that has
+    /// ended gets an unknown outcome. Answers the delivery ids whose outcome is unknown
+    /// now, those already so included.
+    fn settle_handed(&self, session_ref: &str) -> Result<BTreeSet<String>, Error> {
+        use thalamus_harness::{
+            contract::DeliveryId,
+            ledger::{ReceiptState, Timestamp},
+        };
+        let sends: Vec<SendRecord> = self.store.snapshot(session_ref, |tx| tx.sends())?;
+        let mut ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+        let mut unknown = BTreeSet::new();
+        for send in sends {
+            let id = DeliveryId(send.delivery_id.clone());
+            let Some(receipt) = ledger.record(&id)? else {
+                continue;
+            };
+            match receipt.state {
+                ReceiptState::HandedToHost => {
+                    ledger.transition(&id, ReceiptState::OutcomeUnknown, Timestamp(self.now()))?;
+                    unknown.insert(send.delivery_id);
+                }
+                ReceiptState::OutcomeUnknown => {
+                    unknown.insert(send.delivery_id);
+                }
+                _ => {}
+            }
+        }
+        Ok(unknown)
     }
 }

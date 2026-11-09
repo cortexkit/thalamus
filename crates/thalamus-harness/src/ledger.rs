@@ -936,10 +936,21 @@ impl Ledger {
 
     /// This sweep records uncertainty, never returning deliveries for another send.
     pub fn restart_sweep(&mut self, now: Timestamp) -> Result<Vec<Receipt>> {
+        self.restart_sweep_except(now, |_| false)
+    }
+
+    /// [`Self::restart_sweep`] for every in-flight delivery but those `kept` names, which
+    /// stay `handed_to_host`: a delivery handed to a host that outlives the module's
+    /// restart settles from that host's own evidence instead.
+    pub fn restart_sweep_except(
+        &mut self,
+        now: Timestamp,
+        kept: impl Fn(&Receipt) -> bool,
+    ) -> Result<Vec<Receipt>> {
         let swept = self.fenced(|tx| {
             let in_flight = receipts_in(tx, "handed_to_host")?;
             let mut swept = Vec::new();
-            for receipt in in_flight {
+            for receipt in in_flight.into_iter().filter(|receipt| !kept(receipt)) {
                 swept.push(transition_in(
                     tx,
                     &receipt.request.delivery_id,

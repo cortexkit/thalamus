@@ -16,6 +16,8 @@ mod contract_036;
 mod event_log;
 #[path = "../../tests/support/runner_fakes.rs"]
 pub(crate) mod fakes;
+#[path = "tests_held_hosts.rs"]
+mod held_hosts;
 #[path = "tests_host_start.rs"]
 mod host_start_tests;
 #[path = "fixtures/pi/contract_tests.rs"]

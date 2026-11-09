@@ -761,6 +761,47 @@ fn pre_handoff_adapter_refusal_keeps_its_typed_reason() {
     assert_eq!(ledger.record(&id).unwrap().unwrap().state, state);
 }
 
+/// A sweep that keeps some deliveries in flight (those handed to a host that outlives
+/// the restart) moves only the others to `outcome_unknown`; the kept ones stay
+/// `handed_to_host`, so their host's evidence can still land them.
+#[test]
+fn restart_sweep_except_leaves_the_kept_deliveries_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut connection = file_store(&dir.path().join("ledger.sqlite"));
+    let mut ledger = open(&mut connection);
+    for id in ["held", "unheld"] {
+        ledger.accept(request(id), Timestamp(0)).unwrap();
+        ledger
+            .transition(
+                &DeliveryId(id.into()),
+                ReceiptState::HandedToHost,
+                Timestamp(1),
+            )
+            .unwrap();
+    }
+    let swept = ledger
+        .restart_sweep_except(Timestamp(2), |receipt| {
+            receipt.request.delivery_id.0 == "held"
+        })
+        .unwrap();
+    assert_eq!(
+        swept
+            .iter()
+            .map(|r| r.request.delivery_id.0.as_str())
+            .collect::<Vec<_>>(),
+        ["unheld"]
+    );
+    let state = |id: &str| {
+        ledger
+            .record(&DeliveryId(id.into()))
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    assert_eq!(state("held"), ReceiptState::HandedToHost);
+    assert_eq!(state("unheld"), ReceiptState::OutcomeUnknown);
+}
+
 #[test]
 fn restart_sweep_marks_only_in_flight_unknown_without_resending() {
     let dir = tempfile::tempdir().unwrap();

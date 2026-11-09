@@ -292,11 +292,31 @@ pub fn open_ledger(
         _ => unreachable!(),
     };
     let handle = crate::high_water::open(store.clone(), &path)?;
-    let mut ledger = Ledger::open(store.clone(), HoldLimit(60_000))?.with_high_water(handle);
-    ledger.restart_sweep(crate::now()).inspect_err(|_| {
-        tracing::error!(target: "ledger", reason = "restart_sweep_failed", "ledger write failed");
-    })?;
+    // The restart sweep of deliveries left in flight runs once the hosts have started
+    // (`sweep_in_flight`), since one handed to a host its holder kept settles from that
+    // host instead.
+    let ledger = Ledger::open(store.clone(), HoldLimit(60_000))?.with_high_water(handle);
     Ok((store, Arc::new(Mutex::new(ledger)), root))
+}
+
+/// The restart sweep (`Ledger::restart_sweep`): every delivery still in flight is marked
+/// `outcome_unknown` and is never sent again, except one handed to a native session in
+/// `held` ([`crate::runner::Runner::held_host_sessions`]). Such a host is kept by its
+/// holder across the restart, so the delivery stays `handed_to_host` and settles from the
+/// host's own evidence. A start runs it once its held hosts are known (OpenCode 2's server
+/// adopted, the hosted Pi heads registered as recovering), and a stop once its hosts are
+/// stopped or let go.
+pub(crate) fn sweep_in_flight(
+    ledger: &SharedLedger,
+    held: &std::collections::BTreeSet<String>,
+) -> Result<(), Error> {
+    ledger
+        .lock()
+        .map_err(|_| "ledger mutex poisoned")?
+        .restart_sweep_except(crate::now(), |receipt| {
+            held.contains(&receipt.request.session.0)
+        })?;
+    Ok(())
 }
 
 /// Everything a start opens after the ledger: session events, the runner with the hosts
@@ -650,6 +670,19 @@ async fn run_inner(
         }
         _ => None,
     };
+    // Deliveries the last instance left in flight are swept only now: every held host has
+    // been adopted or registered (OpenCode 2's server above, the hosted Pi heads in
+    // `start_pi`), so a delivery handed to one stays in flight for its host to settle.
+    if let (Some(ledger), Some(runner)) = (&ledger, &runner) {
+        let (ledger, runner) = (ledger.clone(), runner.clone());
+        tokio::task::spawn_blocking(move || -> Result<(), Error> {
+            sweep_in_flight(&ledger, &runner.held_host_sessions()?)
+        })
+        .await?
+        .inspect_err(|_| {
+            tracing::error!(target: "ledger", reason = "restart_sweep_failed", "ledger write failed");
+        })?;
+    }
     let watcher = runner.as_ref().map(|runner| runner.spawn_watcher());
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
@@ -682,6 +715,18 @@ async fn run_inner(
     if let Some(watcher) = watcher {
         watcher.abort();
     }
+    // The native sessions on held hosts, read before the stop lets any host go: a stop
+    // that keeps the hosts leaves what was handed to them in flight for the next instance
+    // (`sweep_in_flight` below). A stop that ends them leaves nothing in flight.
+    let held = match (row, &runner) {
+        (crate::drain::Row::KeepHosts, Some(runner)) => {
+            runner.held_host_sessions().unwrap_or_else(|error| {
+                tracing::warn!(target: "ledger", %error, "the sessions on held hosts couldn't be read; the stop's sweep marks every delivery in flight unknown");
+                Default::default()
+            })
+        }
+        _ => Default::default(),
+    };
     // The Pi heads' endpoint is closed before the runner seals, through its own handle,
     // since the heads themselves stop with the other held hosts after the seal.
     let pi_endpoint = pi.as_ref().map(|pi| pi.endpoint.clone());
@@ -743,10 +788,10 @@ async fn run_inner(
     writer_task.abort();
     if let Some(ledger) = ledger {
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
-            let mut ledger = ledger.lock().map_err(|_| "ledger mutex poisoned")?;
-            ledger.restart_sweep(crate::now()).inspect_err(|_| {
+            sweep_in_flight(&ledger, &held).inspect_err(|_| {
                 tracing::error!(target: "ledger", reason = "shutdown_sweep_failed", "ledger write failed");
             })?;
+            let ledger = ledger.lock().map_err(|_| "ledger mutex poisoned")?;
             if let Some(handle) = ledger.high_water() { handle.close()?; }
             Ok(())
         })
