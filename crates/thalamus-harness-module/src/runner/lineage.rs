@@ -900,13 +900,15 @@ impl Runner {
     /// otherwise to that earlier id: Claude Code's answers were stored under their content
     /// hash before they were stored under their provider message id. A message stored
     /// again keeps the run its removed entry had, and a model step counted under its
-    /// earlier id isn't counted again.
+    /// earlier id isn't counted again. `read_at` is where the hand-outs of calls stood when
+    /// the host began reading the rows ([`Self::batch_read_at`]).
     pub(crate) async fn replace_after_prefix(
         &self,
         session_ref: &str,
         count: usize,
         batch: Batch,
         earlier_ids: std::collections::BTreeMap<String, String>,
+        read_at: super::DispatchMark,
     ) -> Result<BatchAck, &'static str> {
         let mut guard = Some(self.bridge_lock(session_ref).await?);
         self.batch_locked_after_prefix(
@@ -914,6 +916,7 @@ impl Runner {
             PrefixRewrite { count, earlier_ids },
             batch,
             &mut guard,
+            read_at,
         )
         .await
     }

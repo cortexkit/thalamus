@@ -249,6 +249,9 @@ impl Runner {
         let Some(host) = &session.host else {
             return Ok(());
         };
+        // Noted before the host is read, with the session's lock released: a reply stored
+        // from what the reads find drops only the calls handed out before them.
+        let read_at = self.dispatch_mark();
         if !matches!(
             self.session_io(
                 session_ref,
@@ -312,6 +315,7 @@ impl Runner {
                 },
                 false,
                 guard,
+                read_at,
             )
             .await
             .map_err(|_| Refusal::transient("host final message pending"))?;
@@ -446,6 +450,9 @@ impl Runner {
         if pending.is_empty() {
             return Ok(());
         }
+        // Noted before the host is read, with the session's lock released: a reply stored
+        // from what the reads find drops only the calls handed out before them.
+        let read_at = self.dispatch_mark();
         let host_state = self
             .session_io(
                 session_ref,
@@ -533,6 +540,7 @@ impl Runner {
             },
             false,
             guard,
+            read_at,
         ))
         .await
         .map_err(crate::Error::from)?;
@@ -1099,6 +1107,9 @@ impl Runner {
                 .map(|(mid, _)| mid.clone())
                 .collect::<Vec<_>>())
         })?;
+        // Noted before the host's state is read, with the session's lock released: a call
+        // handed out while the read waits belongs to a turn it didn't see.
+        let mut read_at = self.dispatch_mark();
         let mut state = self
             .session_io(
                 session_ref,
@@ -1123,6 +1134,7 @@ impl Runner {
             {
                 Ok(()) => {
                     let host = session.host.clone().expect("relaunch sets the host");
+                    read_at = self.dispatch_mark();
                     state = self
                         .session_io(
                             session_ref,
@@ -1162,9 +1174,13 @@ impl Runner {
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted) => host::HostState::Ended,
             Err(_) => host::HostState::Unknown,
         };
-        // No step runs on an idle or ended host, so no call of it is out.
-        if matches!(state, host::HostState::Idle | host::HostState::Ended) {
-            self.dispatched_calls.forget(session_ref);
+        // No step runs on an ended host, so no call of it is out. An idle host has none
+        // running either, but only as of the read: a call handed out since then belongs
+        // to a turn that started after it, and stays.
+        match state {
+            host::HostState::Ended => self.dispatched_calls.forget(session_ref),
+            host::HostState::Idle => self.dispatched_calls.forget_before(session_ref, read_at),
+            _ => {}
         }
         if state == host::HostState::Idle && !unfinished_assistants.is_empty() {
             self.retire_abandoned(

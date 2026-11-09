@@ -218,6 +218,8 @@ impl Rig {
                     "probe": {"name": "Probe", "limit": {"context": 32768, "output": 1024}},
                     "blind": {"name": "Blind", "limit": {"context": 32768, "output": 1024},
                         "modalities": {"input": ["text"], "output": ["text"]}},
+                    // `wide` holds a long window ([`wide_model`]).
+                    "wide": {"name": "Wide", "limit": {"context": 1_000_000, "output": 32_000}},
                 },
             }},
         });
@@ -491,6 +493,14 @@ impl Rig {
 
 pub(super) fn model() -> Value {
     json!({"provider": "probe", "model": "probe"})
+}
+
+/// A stand-in model with a window of 1,000,000 tokens, for a head whose compaction
+/// provider's view keeps more history than `probe`'s 32,768 tokens hold. The runner never
+/// sends a request over the model's usable window that the provider brought no view for,
+/// so a view that is to go out as it is must fit the model, as Magic Context's views do.
+fn wide_model() -> Value {
+    json!({"provider": "probe", "model": "wide"})
 }
 
 /// The tool names a captured model request offered, sorted.
@@ -4237,9 +4247,10 @@ async fn real_opencode2_a_ride_is_a_notice_on_its_carrying_message() {
 
 /// A send's display marks (llm-runner `message_marks`) are kept with the send and
 /// served beside its sender on opted-in reads, raw history and display rows, never in
-/// the stored message or a default read. Both marks at once, or `speaks_for` from a
-/// sender that doesn't own the session's scope, are refused naming the member, before
-/// anything is written.
+/// the stored message or a default read. An agent name the contract's grammar refuses,
+/// or `speaks_for` from a sender that doesn't own the session's scope, is refused naming
+/// the member, before anything is written. (Both marks at once are accepted here, since
+/// OpenCode 2 declares `notice_with_speaks_for`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_marks_are_served_and_refused_before_any_write() {
@@ -4338,14 +4349,14 @@ async fn real_opencode2_marks_are_served_and_refused_before_any_write() {
                 .unwrap_err()
         }
     };
-    let both = refusal(
-        json!({"prompt": "Both.", "send_id": "marks-3",
-            "speaks_for": {"agent_id": "agent-a"}, "notice": true}),
+    let misnamed = refusal(
+        json!({"prompt": "Misnamed.", "send_id": "marks-3",
+            "speaks_for": {"agent_id": "agent-a", "name": "x".repeat(65)}, "notice": true}),
         &binding,
     )
     .await;
-    assert_eq!(both.code, "invalid_params");
-    assert_eq!(both.detail.unwrap()["field"], "notice");
+    assert_eq!(misnamed.code, "invalid_params");
+    assert_eq!(misnamed.detail.unwrap()["field"], "speaks_for.name");
     let mut phone = binding.clone();
     phone.principal = Some(subc_protocol::Principal::Reserved {
         module_id: "occipital".into(),
@@ -4651,6 +4662,131 @@ async fn real_opencode2_the_owners_notices_reach_compaction_as_notices() {
     assert_eq!(ridden.len(), 1, "{page}");
     assert_eq!(ridden[0]["sender"], "prefrontal-core", "{page}");
     assert_eq!(ridden[0]["text"], "INBOX_RIDE", "{page}");
+    rig.running.shutdown().await;
+}
+
+/// Another agent's words relayed into a head as a notice (llm-runner
+/// `notice_with_speaks_for`) reach a compaction provider that declares
+/// `compaction-entry-speaks-for/v1` as that agent's words, on real OpenCode 2. The user
+/// entry the relayed send wrote carries `speaks_for` with the agent's name beside its
+/// notice origin, in full and compact `session.entries` pages and in the notices the
+/// provider is sent. The owner's own prompt carries no agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_relayed_agent_notice_reaches_compaction_as_the_agents_words() {
+    let mc = Arc::new(super::test_providers::Mc::default());
+    mc.provides
+        .lock()
+        .unwrap()
+        .push(cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES.into());
+    let rig = Rig::start_with("real-opencode2-relayed-agent", Some(mc.clone())).await;
+    let binding = rig.binding("ses_relayedagent1");
+    let mut managed = plan(&["prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "OWNER_TURN first.", "send_id": "owner-turn",
+                "model": model(), "plan": managed}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let speaker = json!({"agent_id": "agent-a", "name": "Ada"});
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "RELAYED_WORDS from agent a.", "send_id": "relayed",
+                "delivery": ["idle_start"], "notice": true, "speaks_for": speaker}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(
+        !mc.calls_to("compaction.setup").is_empty(),
+        "{:?}",
+        mc.calls.lock().unwrap()
+    );
+
+    let mut provider = binding.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    let mut relayed_mid = None;
+    for detail in ["full", "compact"] {
+        let page = rig
+            .call(
+                &provider,
+                "session.entries",
+                json!({"select": {"by": "after"}, "detail": detail}),
+            )
+            .await;
+        let entries = page["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{page}"));
+        let user = |text: &str| -> Vec<&Value> {
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry["role"] == "user" && entry["parts"].to_string().contains(text)
+                })
+                .collect()
+        };
+        let relayed = user("RELAYED_WORDS");
+        assert_eq!(relayed.len(), 1, "{detail}: {page}");
+        assert_eq!(relayed[0]["speaks_for"], speaker, "{detail}: {page}");
+        assert_eq!(
+            relayed[0]["notice"],
+            json!({"sender": "prefrontal-core"}),
+            "{detail}: {page}"
+        );
+        relayed_mid = relayed[0]["mid"].as_str().map(str::to_owned);
+        let turn = user("OWNER_TURN first.");
+        assert_eq!(turn.len(), 1, "{detail}: {page}");
+        assert!(turn[0].get("speaks_for").is_none(), "{detail}: {page}");
+        let named: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| entry.get("speaks_for").is_some())
+            .collect();
+        assert_eq!(named.len(), 1, "{detail}: {page}");
+    }
+    // A notice carries the relayed entry with its agent too; notices go out in the
+    // background after each write, so wait for one that carries it.
+    let relayed_mid = relayed_mid.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let noticed: Vec<Value> = mc
+            .calls_to("compaction.notice")
+            .iter()
+            .flat_map(|notice| {
+                notice["params"]["entries"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter(|entry| entry["mid"] == relayed_mid.as_str())
+            .collect();
+        if let Some(entry) = noticed.first() {
+            assert!(
+                noticed.iter().all(|entry| entry["speaks_for"] == speaker),
+                "{noticed:?}"
+            );
+            assert_eq!(
+                entry["notice"],
+                json!({"sender": "prefrontal-core"}),
+                "{entry}"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no notice carried the relayed entry: {:?}",
+            mc.calls_to("compaction.notice")
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     rig.running.shutdown().await;
 }
 /// A tool call its provider holds, as Basal's codemode holds a call until a person
@@ -7955,6 +8091,11 @@ impl CostHead {
     /// Start and adopt a head on seeded session `id` with a compaction plan, and wait until
     /// the runner holds its newest message. Also returns the module's CPU for that intake.
     async fn start(rig: &Rig, id: &str, size: usize) -> (Self, u64) {
+        Self::start_on(rig, id, size, model()).await
+    }
+
+    /// [`Self::start`], with the head running on `model`.
+    async fn start_on(rig: &Rig, id: &str, size: usize, model: Value) -> (Self, u64) {
         let binding = rig.binding(id);
         let mut managed = plan(&["prefrontal-core"]);
         managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
@@ -7962,7 +8103,7 @@ impl CostHead {
             .call(
                 &binding,
                 "harness.host_start",
-                json!({"send_id": "start", "plan": managed, "model": model()}),
+                json!({"send_id": "start", "plan": managed, "model": model}),
             )
             .await;
         assert_eq!(started["started"], true, "{started}");
@@ -9180,7 +9321,10 @@ impl tracing::Subscriber for StepAnswers {
 /// carrying about 3 KB of text; each is adopted under a compaction provider whose view
 /// keeps the newest 100, 500 or 1,000 messages. Every turn adds a prompt and a reply, and
 /// goes through the runner's `session.send` and the plugin's step route as in production;
-/// a new view cuts back to the same size every `COST_EVERY` turns. Each step's time is
+/// a new view cuts back to the same size every `COST_EVERY` turns. The heads run on a
+/// model whose window holds even the 1,000-message view ([`wide_model`]): the runner
+/// withholds a request over the model's window that the provider brought no view for, so
+/// each view here fits the model, as Magic Context's do. Each step's time is
 /// read from the `step answer` line the module logs for it (the whole answer, and its
 /// compaction part), and each turn's requests to the server from the reads of the
 /// window, with the module's CPU for the whole turn. `THALAMUS_COST_TURNS` measured turns
@@ -9225,7 +9369,7 @@ async fn opencode2_step_compaction_cost_by_window_size() {
     // A restart opens a new runner, which takes the scripted provider again.
     super::test_providers::attach_to_runner(&rig.runner, &rig.store, &mc);
     for window in windows {
-        let (mut head, _) = CostHead::start(&rig, &id(window), SIZE).await;
+        let (mut head, _) = CostHead::start_on(&rig, &id(window), SIZE, wide_model()).await;
         let native = native_of(&rig, &head.binding);
         // The requests reads of the window made to the server, and the messages they took.
         let reads = || {

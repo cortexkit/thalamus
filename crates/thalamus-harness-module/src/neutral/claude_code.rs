@@ -188,6 +188,7 @@ pub fn entry(
             if let Some(notice) = known.notices.get(mid) {
                 entry = entry.with_notice(notice.clone());
             }
+            entry.speaks_for = known.speaks_for.get(mid).cloned();
         }
         Role::Assistant => {
             if let Some(usage) = usage(&row["usage"]) {
@@ -202,10 +203,10 @@ pub fn entry(
     Ok(Some(entry))
 }
 
-/// What mapping message `mid` to `entry` read besides the row: its notice origin and the
-/// view its reply was written under from `known`, and for each tool call, the sends
-/// delivered with its result and the result itself from `results`, both by the call's
-/// key ([`call_key`]).
+/// What mapping message `mid` to `entry` read besides the row: its notice origin, the agent
+/// it speaks for and the view its reply was written under from `known`, and for each tool
+/// call, the sends delivered with its result and the result itself from `results`, both by
+/// the call's key ([`call_key`]).
 pub fn inputs<'a>(
     mid: &str,
     entry: Option<&Entry>,
@@ -214,6 +215,7 @@ pub fn inputs<'a>(
 ) -> InputsRef<'a> {
     InputsRef {
         notice: known.notices.get(mid),
+        speaks_for: known.speaks_for.get(mid),
         generated_under: known.generated_under.get(mid),
         calls: tool_parts(entry)
             .map(|(_, call_id)| {

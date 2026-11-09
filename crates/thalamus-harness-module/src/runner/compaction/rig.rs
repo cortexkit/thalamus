@@ -555,6 +555,12 @@ impl Rig {
     /// Record that module `sender`'s send delivered row `n`, a user message: the session
     /// shows it as that module's notice.
     pub fn deliver_notice(&self, sender: &str, n: usize) {
+        self.deliver_with(sender, n, json!({}));
+    }
+
+    /// [`Self::deliver_notice`], with `extra`'s members added to the send's record as the
+    /// runner stores them: its display marks (`{"marks": {"speaks_for": ...}}`), say.
+    pub fn deliver_with(&self, sender: &str, n: usize, extra: Value) {
         let delivery = format!("delivery_notice_{n}");
         let receipt = json!({"state": {"state": "landed"},
             "host_metadata": {"message_id": mid(n)}});
@@ -570,7 +576,7 @@ impl Rig {
             })
             .unwrap();
         let session = self.runner.session(&self.key).unwrap().unwrap();
-        let send = json!({
+        let mut send = json!({
             "send_id": format!("notice_{n}"), "lineage": session.lineage, "fields": {},
             "delivery": "prompt",
             "ordered": {"modes": [], "sender": sender, "dedupe_key": null,
@@ -578,6 +584,9 @@ impl Rig {
             "run_id": "run", "delivery_id": delivery,
             "state": "accepted", "first": false, "accepted_at": self.at_ms,
         });
+        send.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         self.runner
             .store
             .write(&self.key, |tx| tx.put_send(&format!("notice_{n}"), &send))

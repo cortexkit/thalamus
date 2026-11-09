@@ -299,9 +299,12 @@ fn the_index_holds_sets_from_before_it_and_after() {
 /// Hand `rows` to the runner as the OpenCode 2 driver does after it reads the server:
 /// they are stored, and the replies' reference work is done.
 pub(super) async fn ingest(runner: &Arc<Runner>, session: &SessionRecord, rows: Vec<Value>) {
-    crate::opencode2::driver::ingest(runner, &key(), &session.lineage, rows, |_, _| Ok(()))
-        .await
-        .unwrap();
+    let read_at = runner.dispatch_mark();
+    crate::opencode2::driver::ingest(runner, &key(), &session.lineage, rows, read_at, |_, _| {
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 
 /// One ingest's replies get their reference sets in one write transaction, however

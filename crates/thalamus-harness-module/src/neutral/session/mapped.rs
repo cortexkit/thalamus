@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cortexkit_role_compaction::part::{Delivered, PartBody};
-use cortexkit_role_compaction::read::{Entry, NoticeOrigin};
+use cortexkit_role_compaction::read::{Entry, NoticeOrigin, SpeaksFor};
 use cortexkit_role_compaction::view::AppliedView;
 use serde_json::Value;
 
@@ -71,6 +71,7 @@ pub struct Scope {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Inputs {
     pub notice: Option<NoticeOrigin>,
+    pub speaks_for: Option<SpeaksFor>,
     pub generated_under: Option<AppliedView>,
     pub calls: Vec<(Option<Vec<Delivered>>, Option<Value>)>,
 }
@@ -80,6 +81,7 @@ pub struct Inputs {
 #[derive(Debug, Default)]
 pub struct InputsRef<'a> {
     pub notice: Option<&'a NoticeOrigin>,
+    pub speaks_for: Option<&'a SpeaksFor>,
     pub generated_under: Option<&'a AppliedView>,
     pub calls: Vec<(Option<&'a Vec<Delivered>>, Option<&'a Value>)>,
 }
@@ -87,6 +89,7 @@ pub struct InputsRef<'a> {
 impl Inputs {
     fn matches(&self, now: &InputsRef<'_>) -> bool {
         self.notice.as_ref() == now.notice
+            && self.speaks_for.as_ref() == now.speaks_for
             && self.generated_under.as_ref() == now.generated_under
             && self.calls.len() == now.calls.len()
             && self.calls.iter().zip(&now.calls).all(
@@ -101,6 +104,7 @@ impl InputsRef<'_> {
     fn to_owned(&self) -> Inputs {
         Inputs {
             notice: self.notice.cloned(),
+            speaks_for: self.speaks_for.cloned(),
             generated_under: self.generated_under.cloned(),
             calls: self
                 .calls

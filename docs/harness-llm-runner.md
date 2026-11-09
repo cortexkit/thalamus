@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.8.33` in `Cargo.toml`), for OpenCode 2
+`cortexkit-role-llm-runner` (pinned at `=0.8.34` in `Cargo.toml`), for OpenCode 2
 sessions and Pi heads alike. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
@@ -26,7 +26,7 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
 | ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all` |
-| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `fork_answer`, `admission_reports` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports` |
+| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `fork_answer`, `admission_reports` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_with_speaks_for`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports` |
 | `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
@@ -228,6 +228,15 @@ prompt.
   With no call waiting, the send is an ordinary steer. A handed-back call's late result
   reaches the model as the same notice for either reason, which says the call was handed
   back so a new message could go in.
+- **Relayed agent notices** (`notice_with_speaks_for`, both hosts). Under
+  `message_marks`, a send from the scope owner may carry `speaks_for` and `notice: true`
+  together (another agent's words relayed as an automatic message), and `speaks_for` may
+  name the agent (`name`, 1-64 printable ASCII bytes, for display only). The name is kept
+  with the send's mark and served wherever the mark is: reads, raw history, display rows,
+  riding `notices` facts and `notice_delivered` events. It is part of the send's retry
+  identity: a resend whose name is added, removed or changed is refused `send_id_reuse`
+  naming `speaks_for`. Claude Code doesn't declare the group, so there both marks
+  together are refused naming `notice`, and a name naming `speaks_for.name`.
 - **Stop everything** (`stop_all`, both hosts). `session.stop_all {request_id, run_id?}`,
   from the owner or a plan sender granted `interrupt`, ends the addressed run (or the
   running one) as an immediate `run.cancel` does. Once that run's end is stored, it asks
@@ -442,6 +451,16 @@ build, and a moved session's first view, answer without it. A plan change may ad
 compaction item to a session without one; removing the item, or changing its provider,
 preset or params, is refused with `invalid_params` naming `plan.compaction_item`.
 
+An entry for a user message whose send was marked `speaks_for` carries
+`speaks_for {agent_id, name?}`, copied from the stored send, so the provider reads the
+words as that agent's, never the person's. It goes only to a provider whose catalog entry
+listed `compaction-entry-speaks-for/v1` when the runner last called Setup: each Setup
+reads the daemon's catalog again and keeps the answer, across module restarts, until the
+next Setup; a catalog that can't be read counts as no declaration. Any other provider gets
+entries byte for byte as before. The member is in no checksum, so marks stored before
+entries carried them are served on old messages too, with no digest, history version or
+view changing, and gaining one sends no notice.
+
 A session that gains a provider by a plan change sends it Setup at its first model
 request after the change applies, naming the history already there. On OpenCode 2 that
 is the run's first request, which renders under the change it is offered; the provider
@@ -542,7 +561,7 @@ may call it, and `session_ref` must be the route's own session.
     A send that wrote a message is `{mid, send_id, client_message_id?, sender, marks?,
     delivered_as, template?}`; a send that rode a tool result is listed by the carrying
     call's `call_key` instead of `mid`, with the `text` it carried. `sender` is the
-    sending module's id; `marks` holds only `speaks_for {agent_id}` and `notice`;
+    sending module's id; `marks` holds only `speaks_for {agent_id, name?}` and `notice`;
     `delivered_as` is `queue` (a plain or interrupting send), `steer`, `idle_start` or
     `tool_result`; `template` names the plan template a send was rendered from. Only
     messages and calls the history still holds are listed. A turn note

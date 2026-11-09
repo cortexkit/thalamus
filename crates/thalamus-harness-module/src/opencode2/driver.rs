@@ -16,7 +16,7 @@
 //! says when the reply hands a tool call to execution, which the driver passes on as the
 //! call's start, so readers see a call while it runs rather than once its reply is stored.
 use super::Opencode2Host;
-use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
+use crate::bridge::shim_v4::{Batch, Message};
 use crate::runner::store::entry_codec::opencode2::model_role;
 use crate::runner::{Runner, Undo, UndoWitness};
 use http_body_util::BodyExt;
@@ -448,6 +448,9 @@ impl Driver {
         let read =
             |error: thalamus_harness_opencode::http::ClientError| Failure::Read(error.to_string());
         let stored = |detail: String| Failure::Ingest { detail, at: None };
+        // Noted before the server's messages are read: a reply this pass hands over drops
+        // only the calls handed out before the read ([`crate::runner::DispatchMark`]).
+        let read_at = runner.dispatch_mark();
         let record = runner
             .session(&reference)
             .map_err(|refusal| stored(format!("{refusal:?}")))?
@@ -602,7 +605,7 @@ impl Driver {
             self.note_turn_ends(&runner, native, &reference, survivor.as_deref(), &fresh);
         }
         let host = self.host.clone();
-        ingest(&runner, &reference, &lineage, fresh, |id, mid| {
+        ingest(&runner, &reference, &lineage, fresh, read_at, |id, mid| {
             host.land(id, mid)
         })
         .await
@@ -878,12 +881,15 @@ pub(crate) fn release_run(runner: &Runner, reference: &str) {
 /// to the runner, as the driver does after each read. A message the runner delivered
 /// names its delivery, and `land` settles that receipt before the runner reads the
 /// message, so the run it belongs to knows its prompt arrived. Messages up to the first
-/// unfinished reply are stored; the rest wait for a later pass.
+/// unfinished reply are stored; the rest wait for a later pass. `read_at` is where the
+/// runner's hand-outs of calls stood when the messages were read
+/// ([`Runner::batch_read_at`]).
 pub(crate) async fn ingest(
     runner: &Arc<Runner>,
     reference: &str,
     lineage: &str,
     fresh: Vec<Value>,
+    read_at: crate::runner::DispatchMark,
     land: impl Fn(&str, &str) -> Result<(), crate::Error>,
 ) -> Result<(), crate::Error> {
     for row in &fresh {
@@ -919,7 +925,7 @@ pub(crate) async fn ingest(
             refusal: None,
             resync: None,
         };
-        runner.batch(reference, batch).await?;
+        runner.batch_read_at(reference, batch, read_at).await?;
         messages = rest;
     }
     // Each reply's output references: the tagged tool outputs the model named in its

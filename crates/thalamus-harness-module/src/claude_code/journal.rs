@@ -34,6 +34,7 @@ pub mod host_parts;
 pub mod image_note;
 pub mod marker;
 
+use crate::runner::DispatchMark;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -233,6 +234,14 @@ impl Response {
     }
 }
 
+/// Where the runner's hand-outs of plan tool calls stand now ([`DispatchMark`]), asked just
+/// before each read of a session's file; `None` while no runner is attached.
+pub(crate) type ReadMarks = std::sync::Arc<dyn Fn() -> Option<DispatchMark> + Send + Sync>;
+
+/// The most reads a journal keeps marks for while their rows wait to be handed over; past
+/// it, the newest reads are merged.
+const UNHANDED_READS: usize = 64;
+
 /// The journal of one session file, read incrementally.
 pub struct Journal {
     path: PathBuf,
@@ -243,6 +252,13 @@ pub struct Journal {
     /// Whether lines were read since the host's last pass over the journal took them
     /// ([`Self::take_grown`]), whoever's refresh read them.
     grown: bool,
+    /// Asked before each read for where the runner's hand-outs of plan tool calls stand;
+    /// a journal without it notes no marks.
+    marks: Option<ReadMarks>,
+    /// The reads whose rows the host hasn't handed the runner yet, oldest first: the
+    /// offset each read through, and where the hand-outs stood just before it read
+    /// ([`Self::unhanded_since`]).
+    unhanded: Vec<(u64, DispatchMark)>,
     messages: HashMap<Hash, Indexed>,
     /// Provider identities remain distinct even when their bodies are identical.
     assistant_ids: HashMap<Hash, Vec<String>>,
@@ -672,6 +688,8 @@ impl Journal {
             read_to: 0,
             lines: 0,
             grown: false,
+            marks: None,
+            unhanded: Vec::new(),
             messages: HashMap::new(),
             assistant_ids: HashMap::new(),
             assistant_bodies: HashMap::new(),
@@ -708,10 +726,56 @@ impl Journal {
         self.snapshot.as_ref().map(Option::as_deref)
     }
 
+    /// This journal, noting before each read where the runner's hand-outs of plan tool
+    /// calls stand, as `marks` answers ([`Self::unhanded_since`]).
+    pub(crate) fn noting_reads(mut self, marks: ReadMarks) -> Self {
+        self.marks = Some(marks);
+        self
+    }
+
     /// Read the lines appended since the last refresh. A line still being written (no
     /// newline yet) waits for the next refresh. Answers whether any line was read. A
     /// missing file is a session that hasn't written anything yet.
+    ///
+    /// Every reader of a session's file reads through here, so a read that takes in rows
+    /// notes where the hand-outs of plan tool calls stood just before it, whoever made it:
+    /// the host's pass that later hands those rows to the runner drops only the calls
+    /// handed out before they were read.
     pub fn refresh(&mut self) -> Result<bool, JournalError> {
+        let mark = self.marks.as_ref().and_then(|marks| marks());
+        let read = self.read_appended();
+        // A read that failed may have read some rows before it did.
+        if let Some(mark) = mark.filter(|_| !matches!(read, Ok(false))) {
+            self.unhanded.push((self.read_to, mark));
+            if self.unhanded.len() > UNHANDED_READS {
+                // Two reads merged count as read when the older one read: a mark too early
+                // only keeps calls longer.
+                let (through, _) = self.unhanded.remove(UNHANDED_READS);
+                self.unhanded[UNHANDED_READS - 1].0 = through;
+            }
+        }
+        read
+    }
+
+    /// Where the runner's hand-outs of plan tool calls stood when the oldest rows read but
+    /// not yet handed to the runner were read, by whichever reader; `None` when every row
+    /// read was handed over.
+    pub(crate) fn unhanded_since(&self) -> Option<DispatchMark> {
+        self.unhanded.first().map(|(_, mark)| *mark)
+    }
+
+    /// The byte offset just after the last complete line read.
+    pub fn read_through(&self) -> u64 {
+        self.read_to
+    }
+
+    /// The host handed the runner every row up to byte `offset`: the reads through it no
+    /// longer count as unhanded, and reads past it keep their marks.
+    pub fn handed_through(&mut self, offset: u64) {
+        self.unhanded.retain(|(through, _)| *through > offset);
+    }
+
+    fn read_appended(&mut self) -> Result<bool, JournalError> {
         let mut file = match File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),

@@ -940,6 +940,13 @@ impl ClaudeCodeHost {
         self.runner.get().and_then(Weak::upgrade)
     }
 
+    /// Where the attached runner's hand-outs of plan tool calls stand, asked by a session's
+    /// journal before each read ([`Journal::noting_reads`]).
+    fn read_marks(&self) -> super::journal::ReadMarks {
+        let me = self.me.clone();
+        Arc::new(move || me.upgrade()?.runner().map(|runner| runner.dispatch_mark()))
+    }
+
     /// `session` is no longer hosted here: the MCP server stops serving it and stops the
     /// calls it still runs, and its record of the plan its calls ran on goes, so a later
     /// registration of the same Claude Code session starts on a lane of its own plan.
@@ -1811,13 +1818,26 @@ impl ClaudeCodeHost {
             return;
         };
         let _pass = session.syncing.lock().await;
+        #[cfg(test)]
+        if PAUSED_PASSES.lock().unwrap().contains(&session.reference) {
+            session.retry_later();
+            return;
+        }
         let (busy, dirty, turns) = {
             let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
             (state.busy, std::mem::take(&mut state.dirty), state.turns)
         };
         let mut journal = session.journal.lock().await;
+        // A reply this pass hands over drops only the calls handed out before its rows were
+        // read ([`crate::runner::DispatchMark`]): by this pass, or by another reader of the
+        // session's journal first, which noted its mark as it read
+        // ([`Journal::unhanded_since`]).
+        let before_read = runner.dispatch_mark();
+        let read = journal.refresh();
+        let read_at = journal.unhanded_since().unwrap_or(before_read);
+        let read_through = journal.read_through();
         // Lines another reader's refresh took in since the last pass are new to this pass.
-        let grew = match journal.refresh() {
+        let grew = match read {
             Ok(_) => journal.take_grown(),
             Err(error) => return self.hold_up(&runner, session, &error.to_string()),
         };
@@ -2009,7 +2029,9 @@ impl ClaudeCodeHost {
             // A rewrite's survivors and the messages after them are taken in by one write.
             let rewrite = rewritten.then_some(common);
             if let Err(error) = self
-                .hand_over(&runner, session, &fresh, bodies, responses, rewrite)
+                .hand_over(
+                    &runner, session, &fresh, bodies, responses, rewrite, read_at,
+                )
                 .await
             {
                 tracing::warn!(target: "claude_code", session = %session.reference, %error, "new messages weren't taken in; the next pass tries again");
@@ -2017,6 +2039,11 @@ impl ClaudeCodeHost {
                 return;
             }
             self.results_stored(&runner, session, &results).await;
+        }
+        // Every row read so far is handed over, unless the running turn's newest answer was
+        // left out until it is whole.
+        if !busy || reply_whole {
+            session.journal.lock().await.handed_through(read_through);
         }
         // The runner now holds the journal's entries, unless it held more than the
         // journal names (then the next pass reads its index again).
@@ -2209,6 +2236,8 @@ impl ClaudeCodeHost {
     /// Hand `fresh`, the journal's entries the runner doesn't hold, to the runner. With
     /// `rewrite`, Claude Code rewrote the session's history after its first so many
     /// entries: the runner keeps those and stores `fresh` after them in one write.
+    /// `read_at` is where the hand-outs of calls stood when the rows were read.
+    #[allow(clippy::too_many_arguments)]
     async fn hand_over(
         &self,
         runner: &Arc<Runner>,
@@ -2217,8 +2246,9 @@ impl ClaudeCodeHost {
         mut bodies: HashMap<String, Value>,
         step_facts: Vec<crate::bridge::shim_v4::StepFacts>,
         rewrite: Option<usize>,
+        read_at: crate::runner::DispatchMark,
     ) -> Result<(), crate::Error> {
-        use crate::bridge::shim_v4::{Batch, Message, Step, WindowIngest};
+        use crate::bridge::shim_v4::{Batch, Message, Step};
         let lineage = runner
             .session(&session.reference)
             .map_err(|refusal| refusal.message)?
@@ -2265,11 +2295,13 @@ impl ClaudeCodeHost {
                     .map(|entry| (entry.mid.clone(), entry.hash_mid.clone()))
                     .collect();
                 runner
-                    .replace_after_prefix(&session.reference, count, batch, earlier_ids)
+                    .replace_after_prefix(&session.reference, count, batch, earlier_ids, read_at)
                     .await?;
             }
             None => {
-                runner.batch(&session.reference, batch).await?;
+                runner
+                    .batch_read_at(&session.reference, batch, read_at)
+                    .await?;
             }
         }
         Ok(())
@@ -2657,6 +2689,13 @@ pub(crate) struct DeliverPause {
 #[cfg(test)]
 pub(crate) static DELIVER_PAUSES: Mutex<std::collections::BTreeMap<String, Arc<DeliverPause>>> =
     Mutex::new(std::collections::BTreeMap::new());
+
+/// For tests: the sessions, by reference, whose passes over the session file wait: a
+/// pass ends at once, marked to run again, until the session is taken out of this list.
+/// Other readers of the file read it meanwhile.
+#[cfg(test)]
+pub(crate) static PAUSED_PASSES: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
 
 /// For tests: sessions, by reference, whose Claude Code process the test plays. A delivery
 /// takes the session's process to be running without starting one (its stdin line goes
@@ -4031,7 +4070,11 @@ impl Host for ClaudeCodeHost {
             state: Mutex::new(State::default()),
             process: Mutex::new(None),
             starting: tokio::sync::Mutex::new(()),
-            journal: tokio::sync::Mutex::new(Journal::for_session(&file, rules)),
+            // Every read of the file notes where the runner's hand-outs of plan tool calls
+            // stood just before it, whichever reader makes it.
+            journal: tokio::sync::Mutex::new(
+                Journal::for_session(&file, rules).noting_reads(self.read_marks()),
+            ),
             handed: Mutex::new(None),
             syncing: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),

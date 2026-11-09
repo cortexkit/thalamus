@@ -91,7 +91,13 @@ pub fn serve(
                     return Ok(None);
                 }
             }
-            let page = read(entries, stored.views.applied_name(), &request, counting);
+            let page = read(
+                entries,
+                stored.views.applied_name(),
+                &request,
+                counting,
+                stored.setup.entry_speaks_for,
+            );
             answer(serde_json::to_value(page).map_err(internal)?, false)
         }
         ops::SESSION_APPLY_VIEW => {
@@ -253,10 +259,11 @@ pub fn before_window(
 /// read's first on, in order, as far as they were read, fills its page before their
 /// last: the read then stops inside them, so no entry after them changes its answer.
 /// When it doesn't, the page may take more, and more must be read. Sizes are judged
-/// without token counts: counts only make each entry larger, so a page that stops
-/// inside `entries` without them stops inside them with them too.
+/// without token counts or the agent an entry speaks for: either only makes each entry
+/// larger, so a page that stops inside `entries` without them stops inside them with
+/// them too.
 pub fn page_ends_within(request: &ReadRequest, entries: &[Entry]) -> bool {
-    read(entries, None, request, None).entries.len() < entries.len()
+    read(entries, None, request, None, false).entries.len() < entries.len()
 }
 
 /// Whether a read selecting `select` is answered by the window `entries` after `base`'s

@@ -643,8 +643,9 @@ impl Runner {
 
     /// What the runner knows of the session's messages beyond the host's rows: which
     /// user messages a module's send delivered (a notice: a sender other than the
-    /// session's owner, or a template send), and which view each reply was produced
-    /// under. The owner's own prompts are the session's turns, not notices.
+    /// session's owner, or a template send), whose words each one carries when its send
+    /// said so (`speaks_for`), and which view each reply was produced under. The owner's
+    /// own prompts are the session's turns, not notices.
     pub(super) async fn compaction_known<R: std::borrow::Borrow<Value>>(
         &self,
         session_ref: &str,
@@ -663,6 +664,14 @@ impl Runner {
             .store
             .read(session_ref, |tx| tx.delivered_messages(&mids))
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
+        // Every stored mark counts, a send's from before entries carried it included: the
+        // mark is in no checksum, so serving it moves no digest, history version or view.
+        let (delivered, speakers): (Vec<_>, Vec<_>) = delivered.into_iter().unzip();
+        known.speaks_for = delivered
+            .iter()
+            .zip(speakers)
+            .filter_map(|((mid, ..), speaks_for)| Some((mid.clone(), speaks_for?)))
+            .collect();
         known.notices = notice_origins(owner, delivered);
         // Sends delivered with a tool result (llm-runner's `tool_result` delivery): the
         // carrying tool part lists them in its `delivered` list, in delivery order, as
@@ -1818,6 +1827,8 @@ mod cost_tests;
 mod reuse_tests;
 #[cfg(test)]
 pub(super) mod rig;
+#[cfg(test)]
+mod speaks_for_tests;
 #[cfg(test)]
 mod undo_tests;
 #[cfg(test)]

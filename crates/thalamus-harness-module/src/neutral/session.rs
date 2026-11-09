@@ -427,7 +427,11 @@ impl Compaction {
     }
 
     /// Call Setup now. `newest` is the session's newest entry, `None` for an empty
-    /// transcript.
+    /// transcript. Each Setup also reads, from the daemon's catalog, whether the provider
+    /// declares `compaction-entry-speaks-for/v1` (compaction contract W1.4), and every
+    /// entry served to it until the next Setup follows that answer. A catalog that can't
+    /// be read counts as no declaration: an entry then goes without its agent, as it went
+    /// before the member existed, rather than with a member the provider may not read.
     pub async fn setup(
         &self,
         session_ref: &str,
@@ -441,9 +445,21 @@ impl Compaction {
             self.read(session_ref)?.views.applied_name()
         };
         let request = super::setup::request(&facts.setup_session(), applied, newest, now_ms);
-        let outcome = provider::setup(route, &request).await;
+        // Both calls leave the module with the session's lock released, as every call to
+        // another module does here: that lock also orders the session's model steps. What
+        // they answer is stored under the lock below.
+        let (outcome, declared) = tokio::join!(
+            provider::setup(route, &request),
+            route.provides(cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES)
+        );
+        let entry_speaks_for = declared.unwrap_or_else(|error| {
+            tracing::info!(target: "runner", session_ref, provider = %facts.provider, %error,
+                "the catalog couldn't say whether the compaction provider takes entry attribution; its entries go without it until the next Setup");
+            false
+        });
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref)?;
+        stored.setup.entry_speaks_for = entry_speaks_for;
         match &outcome {
             SetupOutcome::Ready => {
                 stored.setup.ready = true;
@@ -867,10 +883,11 @@ impl Compaction {
                     &self.steps.of(session_ref),
                 );
                 let counting = self.counts.counting(&facts.model);
+                let speaks_for = stored.setup.entry_speaks_for;
                 let Some(notice) =
                     stored
                         .outbox
-                        .next(entries, applied, conditions, Some(&counting))
+                        .next(entries, applied, conditions, Some(&counting), speaks_for)
                 else {
                     return Ok(());
                 };

@@ -892,3 +892,158 @@ async fn an_answer_is_stored_and_its_call_started_while_the_call_runs() {
     // The message holding the call's result is stored: the call awaits it no longer.
     assert_eq!(rig.runner.plan_calls_out(&reference), 0);
 }
+
+/// Take in what the session file holds until the runner holds message `mid`.
+async fn until_held(rig: &Rig, reference: &str, mid: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        rig.catch_up().await;
+        if rig.runner.holds_message(reference, mid).unwrap() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{mid} wasn't taken in"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Rows the host reads but leaves for a later pass count as read when it first read them.
+/// The turn's final answer is left out while only its first row is written. A call
+/// handed out after that read, before the rest of the answer comes, stays awaiting its
+/// result when the whole answer is stored. The call before it, whose result was stored
+/// earlier, was dropped then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_left_for_a_later_pass_count_as_read_when_first_read() {
+    let rig = played("cc-live-left").await;
+    let reference = rig.reference();
+    let prompt = says("user", "run echo please");
+    let uuid = rig.send("run echo please", "left-1").await;
+    rig.took(&uuid, &prompt, "left-1");
+    let row = |mid: &str, content: Value, second: u8, stop: &str, request: &str| {
+        let mut row: Value =
+            serde_json::from_str(&facts_row(mid, content, second, stop, 10, 2)).unwrap();
+        row["requestRef"] = json!(request);
+        row.to_string()
+    };
+    // The first answer makes a call, which is handed to its tool.
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.tool_use(&reference, "msg_first", "toolu_first");
+    gateway.response_complete(&reference, "msg_first", 1);
+    rig.runner
+        .plan_call_dispatched(&reference, "msg_first/toolu_first");
+    let call = json!({"type":"tool_use","id":"toolu_first","name":"echo","input":{"text":"hi"}});
+    rig.append(&[row("msg_first", json!([call]), 1, "tool_use", "left-1")]);
+    until_held(&rig, &reference, "msg_first").await;
+    assert_eq!(rig.runner.plan_calls_out(&reference), 1);
+    // The call returns: its result is written and sent, and stored, so the call awaits
+    // it no longer.
+    let answer = json!({"role":"assistant","content":[call]});
+    let result = json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"toolu_first","content":"echo: hi"}]});
+    rig.append(&[
+        json!({"type":"user","timestamp":"2026-01-01T00:00:03.000Z","message":result}).to_string(),
+        request("left-2", Some("left-1"), 1, &[&answer, &result]),
+    ]);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rig.runner.plan_calls_out(&reference) != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the result wasn't stored"
+        );
+        rig.catch_up().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // The final answer comes in two rows; only the first is written, so it is read and
+    // left for a later pass.
+    gateway.response_complete(&reference, "msg_final", 2);
+    rig.append(&[row(
+        "msg_final",
+        json!([{"type":"text","text":"Echo said hi."}]),
+        4,
+        "end_turn",
+        "left-2",
+    )]);
+    rig.catch_up().await;
+    assert!(!rig.runner.holds_message(&reference, "msg_final").unwrap());
+    // A call is handed out after that read.
+    rig.runner
+        .plan_call_dispatched(&reference, "msg_later/toolu_later");
+    rig.append(&[row(
+        "msg_final",
+        json!([{"type":"text","text":"Done."}]),
+        5,
+        "end_turn",
+        "left-2",
+    )]);
+    until_held(&rig, &reference, "msg_final").await;
+    assert_eq!(
+        rig.runner.plan_calls_out(&reference),
+        1,
+        "storing the answer dropped a call handed out after its first row was read"
+    );
+}
+
+/// Rows another reader of the session's file read first count as read when that reader
+/// read them, not when the host's pass hands them over. With the host's passes held, a
+/// read for the session's compaction takes in a call's result and the turn's final answer,
+/// and a call is handed out after that read; the pass that then stores the answer keeps
+/// that call awaiting its result, and drops the one whose result it stores.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_another_reader_read_first_count_as_read_when_it_read_them() {
+    use crate::claude_code::host::PAUSED_PASSES;
+    let rig = played("cc-live-other-reader").await;
+    let reference = rig.reference();
+    let prompt = says("user", "run echo please");
+    let uuid = rig.send("run echo please", "other-1").await;
+    rig.took(&uuid, &prompt, "other-1");
+    let row = |mid: &str, content: Value, second: u8, stop: &str, request: &str| {
+        let mut row: Value =
+            serde_json::from_str(&facts_row(mid, content, second, stop, 10, 2)).unwrap();
+        row["requestRef"] = json!(request);
+        row.to_string()
+    };
+    // The first answer makes a call, which is handed to its tool; the pass storing the
+    // whole answer leaves no row it read unhanded.
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.tool_use(&reference, "msg_first", "toolu_first");
+    gateway.response_complete(&reference, "msg_first", 1);
+    rig.runner
+        .plan_call_dispatched(&reference, "msg_first/toolu_first");
+    let call = json!({"type":"tool_use","id":"toolu_first","name":"echo","input":{"text":"hi"}});
+    rig.append(&[row("msg_first", json!([call]), 1, "tool_use", "other-1")]);
+    until_held(&rig, &reference, "msg_first").await;
+    assert_eq!(rig.runner.plan_calls_out(&reference), 1);
+    // With the host's passes held, the call's result, the request sending it and the
+    // turn's final answer are written, and another reader takes them in.
+    PAUSED_PASSES.lock().unwrap().insert(reference.clone());
+    let answer = json!({"role":"assistant","content":[call]});
+    let result = json!({"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"toolu_first","content":"echo: hi"}]});
+    gateway.response_complete(&reference, "msg_final", 1);
+    rig.append(&[
+        json!({"type":"user","timestamp":"2026-01-01T00:00:03.000Z","message":result}).to_string(),
+        request("other-2", Some("other-1"), 1, &[&answer, &result]),
+        row(
+            "msg_final",
+            json!([{"type":"text","text":"Echo said hi."}]),
+            4,
+            "end_turn",
+            "other-2",
+        ),
+    ]);
+    crate::runner::host::Host::transcript_rows(rig.host.as_ref(), &rig.key, &rig.handle, &[])
+        .await
+        .unwrap();
+    // A call is handed out after that read; then the host's passes run again.
+    rig.runner
+        .plan_call_dispatched(&reference, "msg_later/toolu_later");
+    PAUSED_PASSES.lock().unwrap().remove(&reference);
+    until_held(&rig, &reference, "msg_final").await;
+    assert_eq!(
+        rig.runner.plan_calls_out(&reference),
+        1,
+        "storing the answer dropped a call handed out after another reader read its rows"
+    );
+}
