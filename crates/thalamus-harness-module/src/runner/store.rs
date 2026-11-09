@@ -48,6 +48,7 @@ pub(crate) mod records;
 /// field existed does.
 pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>, bool, bool);
 pub(crate) mod request_answers;
+pub(crate) mod restore_calls;
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
 pub(crate) mod stop_all_replies;
@@ -1008,6 +1009,7 @@ impl Store {
         handed_back_calls::enable(&store)?;
         stop_all_replies::enable(&store)?;
         request_answers::enable(&store)?;
+        restore_calls::enable(&store)?;
         forks::enable(&store)?;
         let opened = Self {
             db: store,
@@ -1041,23 +1043,30 @@ impl Store {
             .map_or(0, |h| h.floor(thalamus_high_water::LINEAGES.name))
     }
     /// Record that session `lost` of a restored store is repaired, so later starts no longer
-    /// list it ([`crate::high_water::runner_state::settle_lost_sessions`]).
+    /// list it ([`crate::high_water::runner_state::settle_lost_sessions`]), and keep
+    /// `before_restore`, the host messages its store lacked at the repair
+    /// ([`restore_calls`]), in the same transaction: a start never finds the repair settled
+    /// without them, or them kept and the repair still to do.
     pub fn settle_restored(
         &self,
         lost: &crate::high_water::runner_state::LostSession,
+        before_restore: &[String],
     ) -> Result<(), Error> {
-        if let Some(high_water) = &self.high_water {
-            high_water
-                .settle(
+        let high_water = self.high_water.is_some();
+        self.write(&lost.session, |tx| {
+            tx.keep_restore_messages(before_restore, crate::now().0)?;
+            if high_water {
+                thalamus_high_water::HighWater::settle_in(
+                    tx.tx,
                     crate::high_water::runner_state::OWNER,
                     &thalamus_high_water::Affected {
                         subject: lost.session.clone(),
                         generation: lost.generation,
                     },
-                )
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
+                )?;
+            }
+            Ok(())
+        })
     }
     pub fn moved_tags(&self, reference: &str) -> Result<bool, Error> {
         Ok(self

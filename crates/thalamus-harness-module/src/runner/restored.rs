@@ -28,11 +28,15 @@ pub(crate) enum Standing {
     Diverged,
 }
 
-/// What the reconcile read: the standing and how many host ids it read.
+/// What the reconcile read: the standing, how many host ids it read, and the ids it read
+/// that the store doesn't hold, oldest first: the host's messages after the store's newest
+/// one it found (for ahead, the same ids), or, for a diverged session, after the store's
+/// last message it found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Reconciled {
     pub standing: Standing,
     pub read: usize,
+    pub unstored: Vec<String>,
 }
 
 /// One page of a host's history, newest first: its message ids, and the cursor the next
@@ -60,19 +64,26 @@ where
     let mut read = 0;
     let mut newer = Vec::new();
     let mut cursor: Option<String> = None;
+    let done = |standing: Standing, read: usize, mut newer: Vec<String>| {
+        newer.reverse();
+        Reconciled {
+            standing,
+            read,
+            unstored: newer,
+        }
+    };
     loop {
         let (ids, next) = page(cursor.take()).await?;
         let ended = next.is_none() || ids.is_empty();
         for id in ids {
             read += 1;
             if Some(id.as_str()) == store_newest {
-                newer.reverse();
                 let standing = if newer.is_empty() {
                     Standing::InSync
                 } else {
-                    Standing::Ahead(newer)
+                    Standing::Ahead(newer.iter().rev().cloned().collect())
                 };
-                return Ok(Reconciled { standing, read });
+                return Ok(done(standing, read, newer));
             }
             if store_newest.is_some() && stored(&id)? {
                 let standing = if newer.is_empty() {
@@ -80,7 +91,7 @@ where
                 } else {
                     Standing::Diverged
                 };
-                return Ok(Reconciled { standing, read });
+                return Ok(done(standing, read, newer));
             }
             newer.push(id);
         }
@@ -88,13 +99,10 @@ where
         if ended {
             let standing = match store_newest {
                 None if newer.is_empty() => Standing::InSync,
-                None => {
-                    newer.reverse();
-                    Standing::Ahead(newer)
-                }
+                None => Standing::Ahead(newer.iter().rev().cloned().collect()),
                 Some(_) => Standing::Diverged,
             };
-            return Ok(Reconciled { standing, read });
+            return Ok(done(standing, read, newer));
         }
     }
 }
@@ -202,6 +210,9 @@ impl Runner {
         };
         let host = self.host_for(&session)?.clone();
         let native = session.host.as_ref().map(|host| host.id.0.clone());
+        // The host's messages the store doesn't hold: a call in one of them may have been
+        // sent before the restore, so it is never sent again (`store::restore_calls`).
+        let mut before_restore = Vec::new();
         let diverged = match native {
             Some(native) if host.holder_managed(session.content.as_ref()) => {
                 let newest = self.newest_stored_mid(session_ref)?;
@@ -215,9 +226,14 @@ impl Runner {
                 )
                 .await;
                 match reconciled {
-                    Ok(Reconciled { standing, read }) => {
+                    Ok(Reconciled {
+                        standing,
+                        read,
+                        unstored,
+                    }) => {
                         tracing::info!(target: "runner", session_ref, ?standing, read,
                             "a session of the restored store was checked against its held host's history");
+                        before_restore = unstored;
                         standing == Standing::Diverged
                     }
                     Err(reason) => {
@@ -240,7 +256,7 @@ impl Runner {
         if diverged {
             self.continue_after_restore(&pending.lost)?;
         }
-        self.store.settle_restored(&pending.lost)?;
+        self.store.settle_restored(&pending.lost, &before_restore)?;
         self.restore_pending.lock().unwrap().remove(session_ref);
         Ok(self
             .session(session_ref)

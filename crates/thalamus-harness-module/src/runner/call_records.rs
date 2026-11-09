@@ -43,6 +43,14 @@ impl Runner {
             .snapshot(session_ref, |tx| tx.tool_call_record(key))
     }
 
+    /// Whether call `key` names a host message the session's store lacked when it was
+    /// repaired after a restore: a call that may have been sent before the restore
+    /// ([`store::restore_calls`]).
+    pub(crate) fn call_before_restore(&self, session_ref: &str, key: &str) -> Result<bool, Error> {
+        self.store
+            .snapshot(session_ref, |tx| tx.restore_message_call(key))
+    }
+
     /// Record a call about to be sent, unless its key is already recorded; answers
     /// whether it was recorded here ([`store::Tx::record_tool_call`]).
     pub(crate) fn record_tool_call(

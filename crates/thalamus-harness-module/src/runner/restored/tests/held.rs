@@ -284,3 +284,150 @@ async fn a_session_on_a_host_no_holder_keeps_moves_at_the_open() {
     assert!(!f.runner.restore_waits(&key));
     assert!(listed(&f).is_empty());
 }
+
+/// The id of the newest message the fixture's only host session holds.
+fn newest_host_message(f: &Fixture) -> String {
+    f.host
+        .session(|s| s.rows.last().unwrap()["id"].as_str().unwrap().to_owned())
+}
+
+/// Runs the fixture host's `bash` tool under call key `key` through a module instance's
+/// tool calls (`HeadTools`), as a host plugin's `execute` asks for it, and answers what the
+/// module answered.
+async fn execute(f: &Fixture, reference: &str, native: &str, key: &str) -> serde_json::Value {
+    let host: std::sync::Arc<dyn crate::runner::host::Host> = f.host.clone();
+    let transport = std::sync::Arc::new(crate::bridge::shim_v4::Transport::default());
+    transport.set_ingest(f.runner.clone());
+    let tools = crate::head_tools::HeadTools::new(
+        f.runner.clone(),
+        transport,
+        f.ledger.clone(),
+        Some(host.clone()),
+    );
+    let record = f.runner.session(reference).unwrap().unwrap();
+    let call = json!({"call_id": "call_1", "call_key": key, "tool": "bash",
+        "args": {"command": "echo x >> notes"}});
+    tools
+        .call(
+            crate::native_tools::NoticeTarget::Host(host, record.key),
+            reference,
+            native,
+            crate::head_tools::ToolOp::Execute,
+            &call,
+        )
+        .await
+        .unwrap_or_else(|reason| json!({"accepted": false, "reason": reason}))
+}
+
+/// How many times the fixture's provider was asked to run `bash`.
+fn bash_runs(f: &Fixture) -> usize {
+    f.provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, body)| body["name"] == "bash")
+        .count()
+}
+
+/// A tool call in a host message the restored store lacked may have been sent to its
+/// provider before the restore, and the record that would say so went with the restore. Its
+/// `execute` is answered that it may have run, and it is never sent, also when the module
+/// started again between the repair and the `execute` (design §6, restore step 6).
+#[tokio::test]
+async fn a_call_in_a_message_the_restored_store_lacked_is_never_sent_after_another_restart() {
+    let mut f = held_fixture();
+    let (key, native) = answered(&f, &owner()).await;
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "RAN"}]}),
+    );
+    f.host.answer(&native, "stored after the copy");
+    let lacked = newest_host_message(&f);
+    list_restored(&f, &[&key]);
+    reopen(&mut f);
+    f.runner.recover().await.unwrap();
+    assert!(listed(&f).is_empty());
+
+    // The module starts again before the call's `execute` comes; the store isn't restored
+    // again, so nothing lists the session.
+    f.restart();
+    let answer = execute(&f, &key, &native, &format!("{lacked}/call_1")).await;
+    assert_eq!(answer["result"]["outcome"], "outcome_unknown", "{answer}");
+    assert_eq!(answer["result"]["code"], "store_restored", "{answer}");
+    assert_eq!(
+        answer["result"]["message"],
+        "this call may have run; check its effects before repeating it"
+    );
+    assert_eq!(bash_runs(&f), 0, "a call from before the restore was sent");
+    let again = execute(&f, &key, &native, &format!("{lacked}/call_1")).await;
+    assert_eq!(again, answer);
+    assert_eq!(bash_runs(&f), 0, "a call from before the restore was sent");
+}
+
+/// The guard ends once the session stores a reply of the model's after every message the
+/// repair found missing: that reply came after the model had every earlier call's result.
+/// Until then it holds, also on a diverged session, whose new history line stores its
+/// host's older messages again first.
+#[tokio::test]
+async fn the_guard_ends_once_a_later_reply_is_stored() {
+    for diverged in [false, true] {
+        let mut f = held_fixture();
+        let (key, native) = answered(&f, &owner()).await;
+        if diverged {
+            // Two answered turns, so the new history line stores an older reply of the
+            // model's again before it reaches the message the store lacked.
+            f.call(&owner(), "session.send", send("second turn", "second"))
+                .await
+                .unwrap();
+            f.host.answer(&native, "done again");
+            f.observe(&key).await;
+            f.host
+                .sessions
+                .lock()
+                .unwrap()
+                .get_mut(&native)
+                .unwrap()
+                .rows
+                .last_mut()
+                .unwrap()["id"] = json!("m-diverged");
+        } else {
+            f.host.answer(&native, "stored after the copy");
+        }
+        let lacked = newest_host_message(&f);
+        list_restored(&f, &[&key]);
+        reopen(&mut f);
+        f.runner.recover().await.unwrap();
+        f.observe(&key).await;
+        assert!(
+            f.runner
+                .call_before_restore(&key, &format!("{lacked}/call_1"))
+                .unwrap(),
+            "the repair kept no guard for {lacked} (diverged: {diverged})"
+        );
+
+        f.call(&owner(), "session.send", send("after the restore", "after"))
+            .await
+            .unwrap();
+        // The send reaches the host once the session's recovery lets it go out.
+        for _ in 0..500 {
+            if f.host.session(|s| s.busy) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            f.host.session(|s| s.busy),
+            "the send never reached the host"
+        );
+        // The host session the send reached, which the restart may have relaunched.
+        f.host.answer(&f.host.only(), "answered after the restore");
+        f.observe(&key).await;
+        assert!(
+            !f.runner
+                .call_before_restore(&key, &format!("{lacked}/call_1"))
+                .unwrap(),
+            "a later reply left the guard in place (diverged: {diverged})"
+        );
+    }
+}

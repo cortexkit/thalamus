@@ -122,6 +122,12 @@ fn lost() -> Value {
     json!({"result": {"outcome": "outcome_unknown", "code": "result_lost", "message": LOST}})
 }
 
+/// The answer of a call with no record that a restored store's repair found in a host
+/// message the store lacked: it may have been sent before the restore.
+fn sent_before_restore() -> Value {
+    json!({"result": {"outcome": "outcome_unknown", "code": "store_restored", "message": LOST}})
+}
+
 /// What a call's record answers, or `None` while the call is still out.
 fn answer_of(record: &ToolCallRecord) -> Option<Value> {
     match record.state {
@@ -380,6 +386,22 @@ impl HeadTools {
             Err((_, claimed)) if claimed != *asked => return Err(KEY_CONFLICT),
             Err((already, _)) => return Ok(self.answer_of_wait(&map_key, already, until).await),
         };
+        // A call in a host message the store lacked when a restore's repair checked the
+        // session may have been sent before the restore, whose record went with it: it is
+        // answered that it may have run, and never sent (design §6, restore step 6).
+        match self.runner.call_before_restore(reference, key) {
+            Ok(false) => {}
+            Ok(true) => {
+                let reply = sent_before_restore();
+                self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
+                return Ok(Some(reply));
+            }
+            Err(_) => {
+                let reply = json!({"accepted": false, "reason": "shim_unavailable"});
+                self.unclaim_keyed(&map_key, settled, &answer, Some(reply));
+                return Err("shim_unavailable");
+            }
+        }
         let (lane, tool, handle) = match self.admit(reference, session, value).await {
             Ok(Admitted::Run { lane, tool, handle }) => (lane, tool, handle),
             Ok(Admitted::Answer(reply)) => {

@@ -31,14 +31,16 @@ fn the_same_history_is_in_sync() {
         run(S, &["a", "b", "c"]),
         Reconciled {
             standing: Standing::InSync,
-            read: 1
+            read: 1,
+            unstored: vec![],
         }
     );
     assert_eq!(
         run(&[], &[]),
         Reconciled {
             standing: Standing::InSync,
-            read: 0
+            read: 0,
+            unstored: vec![],
         }
     );
 }
@@ -51,14 +53,16 @@ fn a_host_with_newer_messages_is_ahead_and_read_only_back_to_the_stores_newest()
         run(S, &["a", "b", "c", "d"]),
         Reconciled {
             standing: Standing::Ahead(vec!["d".into()]),
-            read: 2
+            read: 2,
+            unstored: vec!["d".into()],
         }
     );
     assert_eq!(
         run(S, &["a", "x", "c", "d"]),
         Reconciled {
             standing: Standing::Ahead(vec!["d".into()]),
-            read: 2
+            read: 2,
+            unstored: vec!["d".into()],
         }
     );
     let long: Vec<String> = (0..1000).map(|n| format!("old{n}")).collect();
@@ -68,7 +72,8 @@ fn a_host_with_newer_messages_is_ahead_and_read_only_back_to_the_stores_newest()
         run(S, &host),
         Reconciled {
             standing: Standing::Ahead(vec!["d".into(), "e".into()]),
-            read: 3
+            read: 3,
+            unstored: vec!["d".into(), "e".into()],
         },
         "the read went past the store's newest message"
     );
@@ -82,27 +87,31 @@ fn a_host_lacking_the_stores_newest_messages_is_behind() {
         run(S, &["a", "b"]),
         Reconciled {
             standing: Standing::Behind,
-            read: 1
+            read: 1,
+            unstored: vec![],
         }
     );
 }
 
 /// A host that reached a message the store holds only through others it doesn't, or whose
-/// history holds none of the store's, is on another line.
+/// history holds none of the store's, is on another line. The messages it holds after the
+/// last one the store holds are the ones the store lacks.
 #[test]
 fn a_host_on_another_line_is_diverged() {
     assert_eq!(
         run(S, &["a", "b", "x"]),
         Reconciled {
             standing: Standing::Diverged,
-            read: 2
+            read: 2,
+            unstored: vec!["x".into()],
         }
     );
     assert_eq!(
         run(S, &["x", "y"]),
         Reconciled {
             standing: Standing::Diverged,
-            read: 2
+            read: 2,
+            unstored: vec!["x".into(), "y".into()],
         }
     );
 }
@@ -114,7 +123,8 @@ fn a_store_with_no_message_takes_the_hosts_whole_history_as_ahead() {
         run(&[], &["a", "b"]),
         Reconciled {
             standing: Standing::Ahead(vec!["a".into(), "b".into()]),
-            read: 2
+            read: 2,
+            unstored: vec!["a".into(), "b".into()],
         }
     );
 }

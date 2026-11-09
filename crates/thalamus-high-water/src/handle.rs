@@ -831,14 +831,23 @@ impl HighWater {
 
     /// Record that `owner` has repaired `subject` for the scrub of `generation`.
     pub fn settle(&self, owner: &str, affected: &Affected) -> Result<(), Error> {
-        self.store.with_conn_fenced(|tx| {
-            tx.execute(
-                "DELETE FROM high_water_affected \
-                 WHERE owner = ?1 AND subject = ?2 AND generation = ?3",
-                params![owner, affected.subject, sql_value(affected.generation)],
-            )?;
-            Ok(())
-        })?;
+        self.store
+            .with_conn_fenced(|tx| Self::settle_in(tx, owner, affected))?;
+        Ok(())
+    }
+
+    /// [`HighWater::settle`], inside the caller's own transaction on the store this handle
+    /// checks, so the settle commits with the repair's own writes or not at all.
+    pub fn settle_in(
+        tx: &Transaction<'_>,
+        owner: &str,
+        affected: &Affected,
+    ) -> rusqlite::Result<()> {
+        tx.execute(
+            "DELETE FROM high_water_affected \
+             WHERE owner = ?1 AND subject = ?2 AND generation = ?3",
+            params![owner, affected.subject, sql_value(affected.generation)],
+        )?;
         Ok(())
     }
 }

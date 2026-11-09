@@ -296,6 +296,27 @@ class RollbackFloorCheck(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("high_water: staged 1 = store 1", out)
 
+    def test_restart_survival_namespaces_are_new_chains_rollback_ignores(self) -> None:
+        # Restart survival keeps request-id answers and the host messages a restored store
+        # lacked in namespaces of their own. A build before them places over a store that
+        # holds them, and they place over a store that doesn't.
+        before = {"harness_runner": 8, "runner_tool_calls": 1, "high_water": 1}
+        added = {"runner_request_answers": 1, "runner_restore_calls": 1}
+        store = self.store(before)
+        staged = self.binary("staged-restart-survival", {**before, **added})
+        rollback = self.binary("rollback-before-restart-survival", before)
+        code, out = self.run_probe("--staged", staged, "--rollback", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        for namespace in added:
+            self.assertIn(f"{namespace}: staged 1, not in store (new chain", out)
+        with sqlite3.connect(store) as conn:
+            for namespace in added:
+                conn.execute("INSERT INTO cortexkit_schema_version VALUES (?, 1)", (namespace,))
+        code, out = self.run_probe("--staged", rollback, "--store", store)
+        self.assertEqual(code, 0, out)
+        for namespace in added:
+            self.assertIn(f"{namespace}: store 1, not applied by staged (leftover", out)
+
     def test_a_rollback_that_reaches_the_new_version_makes_it_safe(self) -> None:
         store = self.store(self.PRODUCTION)
         staged = self.binary("staged", {"mid": 5, "deferred_commands": 2, "descent_edges": 1})
