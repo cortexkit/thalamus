@@ -256,3 +256,56 @@ test("a_keyed_call_names_its_key_on_every_request_for_it", async () => {
     assert.equal(request.call_key, "s/r1/c1");
   }
 });
+
+// A call's own reply limit counts only time the module could answer: a call the module
+// still runs (`pending`) across an outage is not ended by its limit while the outage
+// lasts, and is still ended by it once the module answers again and the limit passes.
+test("a_tool_calls_own_reply_limit_doesnt_count_an_outage", async () => {
+  let clock = 0;
+  let away = 0;
+  let waits = 0;
+  const cancels: unknown[] = [];
+  const pi = fakePi();
+  pi.registerTool = ((definition: Observed) => { definitions.set(definition.name, definition); }) as ExtensionAPI["registerTool"];
+  pi.setActiveTools = () => {};
+  const definitions = new Map<string, Observed>();
+  const limited = { ...tool("read"), reply: { max_ms: 1_000 } };
+  const connection = fake<HeadSession["connection"]>({
+    tool: async () => ({ pending: true }),
+    // Each wait spans 20 s of the clock, all of it while the module was away, until the
+    // fourth answers.
+    waitTool: async () => {
+      waits += 1;
+      clock += 20_000;
+      away += 20_000;
+      return waits < 4 ? { pending: true } : { result: { outcome: "completed", result: "done" } };
+    },
+    cancelTool: async (request: unknown) => { cancels.push(request); return { accepted: true }; },
+    outageMs: () => away,
+  });
+  registerPlanTools(pi, { session: () => fake<HeadSession>({ connection, initial: { surface_generation: 0, tools: [limited] } }),
+    loadSchema: async () => fake({}), now: () => clock });
+  const ctx = { sessionManager: { getSessionId: () => "s" }, ui: { notify() {} }, abort() {} };
+  await pi.emit("session_start", {}, ctx);
+  const result = await definitions.get("read").execute("c1", {}, undefined, undefined, ctx);
+  assert.deepEqual(result.content, [{ type: "text", text: "done" }], "the outage didn't use up the call's limit");
+  assert.equal(cancels.length, 0);
+  // With the module answering `pending` the whole time, the same limit ends the call.
+  waits = 0;
+  clock = 0;
+  const reachable = fake<HeadSession["connection"]>({
+    tool: async () => ({ pending: true }),
+    waitTool: async () => { waits += 1; clock += 20_000; return { pending: true }; },
+    cancelTool: async (request: unknown) => { cancels.push(request); return { accepted: true }; },
+    outageMs: () => 0,
+  });
+  const other = fakePi();
+  const registered = new Map<string, Observed>();
+  other.registerTool = ((definition: Observed) => { registered.set(definition.name, definition); }) as ExtensionAPI["registerTool"];
+  other.setActiveTools = () => {};
+  registerPlanTools(other, { session: () => fake<HeadSession>({ connection: reachable, initial: { surface_generation: 0, tools: [limited] } }),
+    loadSchema: async () => fake({}), now: () => clock });
+  await other.emit("session_start", {}, ctx);
+  await assert.rejects(registered.get("read").execute("c1", {}, undefined, undefined, ctx), /deadline/);
+  assert.equal(cancels.length, 1, "the call was cancelled at its limit");
+});

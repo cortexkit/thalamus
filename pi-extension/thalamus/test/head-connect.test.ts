@@ -205,6 +205,7 @@ test("a process the extension starts after load can't read the holder's token", 
   assert.equal(code, 0);
   const result = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   assert.deepEqual(result.link, { origin: "http://127.0.0.1:4555", token: HOLDER_TOKEN }, "the extension holds the token");
+  assert.equal(result.open, false, "the token's descriptor is still open after load");
   assert(result.shell.includes("SHELL_RAN"), result.shell);
   assert(!result.shell.includes(HOLDER_TOKEN), "the token reached a process the extension started");
   assert(result.shell.includes("NO_TOKEN_FD"), "the token's descriptor reached a process the extension started");
@@ -212,12 +213,13 @@ test("a process the extension starts after load can't read the holder's token", 
 });
 
 // A stand-in holder in front of a module: `answer(path, body, attempt)` gives each
-// request's status and body; every request is recorded with its token.
+// request's status and body, `attempt` counting the requests to that path so far; every
+// request is recorded with its token.
 async function holder(t: TestContext, answer: (path: string, body: Observed, attempt: number) => [number, unknown]) {
   const received: { path: string; auth: string | undefined; body: Observed; text: string }[] = [];
   const module = await httpServer((request, response, body) => {
     received.push({ path: request.url!, auth: request.headers.authorization, body, text: JSON.stringify(body) });
-    const attempt = received.filter((seen) => seen.path === request.url && seen.body?.request_id === body?.request_id).length;
+    const attempt = received.filter((seen) => seen.path === request.url).length;
     const [status, reply] = answer(request.url!, body, attempt);
     json(response, reply, status);
   });
@@ -295,7 +297,7 @@ test("an execute is sent again only with its durable key, and a cancel waits for
     if (path === "/pi/open") return [200, opened(body)];
     return up ? [200, answered(body, { pending: false })] : [503, { error: "recovering" }];
   });
-  const connector = createHeadConnector({ link: { origin: module.url, token: HOLDER_TOKEN }, ...fast });
+  const connector = createHeadConnector({ link: { origin: module.url, token: HOLDER_TOKEN }, outageMs: 2_000, ...fast });
   await connector.open(payload());
   await assert.rejects(connector.tool({ call_id: "c1", tool: "read", args: {} }), { code: "head_open_refused" });
   assert.equal(module.received.filter((seen) => seen.path === "/pi/tools/execute").length, 1, "a keyless execute is never sent again");

@@ -162,11 +162,13 @@ export function callKey(manager: Partial<EntryReader> | undefined, sessionId: st
 // them (head/arguments.ts), with pi-schema from the running Pi, which `loadSchema`
 // loads.
 export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {}, confirmRetryMs = CONFIRM_RETRY_MS,
-  loadSchema = loadPiSchema }: {
+  loadSchema = loadPiSchema, now = () => performance.now() }: {
   session: (id: string | undefined) => HeadSession | undefined;
   onError?: (error: unknown) => void;
   confirmRetryMs?: number;
   loadSchema?: () => Promise<PiSchema>;
+  // The clock a call's reply limit is measured by; a test passes its own.
+  now?: () => number;
 }) {
   // Each registered tool's definition, so a changed one is registered again (Pi keeps
   // one definition per name for this extension).
@@ -222,9 +224,9 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
           try {
             // The tool's own reply limit counts only time the module could answer: an
             // outage the call waits through doesn't use it up.
-            const until = performance.now() + deadline(tool, params);
+            const until = now() + deadline(tool, params);
             const away = current.connection.outageMs();
-            const remainingMs = () => until + (current.connection.outageMs() - away) - performance.now();
+            const remainingMs = () => until + (current.connection.outageMs() - away) - now();
             let reply = await current.connection.tool({ ...ids, tool: tool.name, args: params ?? {} },
               TOOL_REQUEST_MS);
             // The call still runs in the module (a provider may hold it until a person
