@@ -5352,6 +5352,16 @@ async fn real_pi_head_lists_a_runs_tool_calls() {
     .await
     .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
     core_turn(&runner, &core, &mut pi, "tool", "TOOL_TURN go").await;
+    // Pi settles the turn before the extension has handed the module its entries, so the
+    // run's history is read once the runner has ended the run, which waits for them.
+    let sent = went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "tool", "prompt": "TOOL_TURN go"}),
+    )
+    .await;
+    let ended = run_end(&runner, &core, &sent["run_id"]).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
 
     let head = call_as(&runner, &core, "session.head", json!({}))
         .await
