@@ -536,12 +536,12 @@ async fn a_call_refused_at_the_step_limit_reads_not_executed_with_no_pin() {
     );
 }
 
-/// A call no tool answered says why, on the display facts' tool times and on the display
-/// rows alike, with the marks an OpenCode 2 call carries for the same cases: the call the
-/// run's last allowed step made, which the module's gate refused unrun, is `not_executed`;
-/// a call of a tool the plan doesn't name, which the gate refused, is `denied`, as is a
-/// call whose permission was refused. A call that ran, whether it failed or succeeded,
-/// carries no mark.
+/// A call no tool answered says why, on the `tool_times` of a `session.read` with display
+/// facts and on the display rows alike, with the marks an OpenCode 2 call carries for the
+/// same cases: the call the run's last allowed step made, which the module's gate refused
+/// unrun, is `not_executed`; a call of a tool the plan doesn't name, which the gate
+/// refused, is `denied`, as is a call whose permission was refused. A call that ran,
+/// whether it failed or succeeded, carries no mark.
 #[tokio::test]
 async fn a_call_no_tool_answered_says_why_on_reads_and_display_rows() {
     use crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT;

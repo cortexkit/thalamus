@@ -8,9 +8,11 @@
 //!
 //! The model is the gateway tests' stand-in provider behind the module's own gateway, as a
 //! module start wires it, answering each model request with the answer the case scripts.
-//! The legacy-id upgrade runs as its own test does, with the spike's stand-in in the
-//! gateway's place. With `THALAMUS_RECORD_DIR` set (a folder relative to the repository
-//! root that doesn't exist yet), the set is written there with its `README.md` and a
+//! The legacy-id upgrade instead runs on the scripted stand-in model
+//! (`probes/claude-code-linux/standin.py`) in the gateway's place, as
+//! `real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write` runs it. With
+//! `THALAMUS_RECORD_DIR` set (a folder relative to the repository root that doesn't exist
+//! yet), the set is written there with its `README.md` and a
 //! `SHA256SUMS` over every other file, each test folder's path written as `/scratch`. No
 //! file may hold an email address or a home or temporary folder of the machine it ran on;
 //! the recorder refuses to write the set otherwise.
@@ -1042,12 +1044,13 @@ async fn model_switch(rig: &Rig, routed: &Routed) -> Case {
     case
 }
 
-/// Case 6: a head whose history was stored before provider message ids were (as the first
-/// test head, CCTEST, was): each answer kept under its content hash. The module is then
+/// Case 6: a head whose history was stored before provider message ids were, as the first
+/// test head in production was: each answer kept under its content hash. The module is then
 /// deployed (restarted) with ids, and takes the session up again, moving its history to
 /// provider ids in one write; a further restart changes nothing. Its turns run on the
-/// spike's stand-in in the gateway's place, as the upgrade's own test runs them, so their
-/// prompts name the stand-in's scripts.
+/// scripted stand-in model (`probes/claude-code-linux/standin.py`) in the gateway's place,
+/// as `real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write` runs them,
+/// so their prompts name the stand-in's scripts.
 async fn legacy_upgrade(rig: &mut Rig) -> Case {
     let mut case = Case::open(rig, "06-legacy-id-upgrade", "cc-pages-legacy").await;
     let owner = case.owner();

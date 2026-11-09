@@ -497,6 +497,11 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::selection::real_claude_code_holds_a_request_that_doesnt_carry_its_runs_selection",
     "thalamus-harness-module runner::tests_claude_code_real::selection::real_claude_code_refuses_a_selection_it_cant_run",
     "thalamus-harness-module runner::tests_claude_code_real::selection::real_claude_code_applies_a_plan_model_change_at_the_next_run_start",
+    # The gateway rig, and the first rig for the legacy-id upgrade: records the sample set
+    # runner-pages-claude-code-v1 (the reads, display histories, heads and live frames of
+    # thirteen cases) into THALAMUS_RECORD_DIR when that is set, refusing to write one that
+    # holds an email address or a machine's home or temporary folder.
+    "thalamus-harness-module runner::tests_claude_code_real::pages::real_claude_code_records_the_pages_apps_read",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",
