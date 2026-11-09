@@ -2618,6 +2618,8 @@ impl HistoryView<'_> {
 #[cfg(test)]
 pub(crate) mod compaction_tests;
 #[cfg(test)]
+mod heap_sizes;
+#[cfg(test)]
 pub(crate) mod lockstep_tests;
 #[cfg(test)]
 mod reference;

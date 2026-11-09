@@ -92,16 +92,80 @@ fn clocks() -> gateway_steps::Clocks<'static> {
 
 /// The process's resident memory now, in KiB, where the system reports it.
 fn resident_kib() -> u64 {
+    status_kib("VmRSS")
+}
+
+/// The most resident memory the process has had, in KiB, where the system reports it.
+fn peak_resident_kib() -> u64 {
+    status_kib("VmHWM")
+}
+
+/// The `/proc/self/status` field `name`, in KiB.
+fn status_kib(name: &str) -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {
             status
                 .lines()
-                .find(|line| line.starts_with("VmRSS"))
+                .find(|line| line.starts_with(name))
                 .and_then(|line| line.split_whitespace().nth(1).map(str::to_owned))
         })
         .and_then(|kib| kib.parse().ok())
         .unwrap_or(0)
+}
+
+/// The process's memory at one moment, in KiB: resident, and of that, anonymous memory
+/// (the heap among it) and file-backed memory.
+#[derive(Clone, Copy)]
+struct Memory {
+    resident_kib: u64,
+    anon_kib: u64,
+    file_kib: u64,
+}
+
+fn memory() -> Memory {
+    Memory {
+        resident_kib: resident_kib(),
+        anon_kib: status_kib("RssAnon"),
+        file_kib: status_kib("RssFile"),
+    }
+}
+
+/// Where a session's setup left the process's memory: what it added to the resident
+/// memory, anonymous and file-backed, and the estimated heap of each structure of the
+/// session's journal (`claude_code::journal::heap_sizes`).
+fn memory_section(
+    out: &mut String,
+    size: usize,
+    before: Memory,
+    after: Memory,
+    journal: &[(&'static str, usize, usize)],
+) {
+    let _ = writeln!(out, "### {size} entries\n");
+    let _ = writeln!(out, "| measure | before setup | after setup | added |");
+    let _ = writeln!(out, "|---|---:|---:|---:|");
+    for (name, from, to) in [
+        ("resident (KiB)", before.resident_kib, after.resident_kib),
+        ("anonymous (KiB)", before.anon_kib, after.anon_kib),
+        ("file-backed (KiB)", before.file_kib, after.file_kib),
+    ] {
+        let _ = writeln!(
+            out,
+            "| {name} | {from} | {to} | {} |",
+            to as i128 - from as i128
+        );
+    }
+    let total: usize = journal.iter().map(|(_, bytes, _)| bytes).sum();
+    let _ = writeln!(
+        out,
+        "\nThe session's journal, estimated heap bytes by structure (largest first):\n"
+    );
+    let _ = writeln!(out, "| structure | bytes | items |");
+    let _ = writeln!(out, "|---|---:|---:|");
+    for (name, bytes, items) in journal.iter().filter(|(_, bytes, _)| *bytes > 0) {
+        let _ = writeln!(out, "| {name} | {bytes} | {items} |");
+    }
+    let _ = writeln!(out, "| total | {total} | |\n");
 }
 
 /// The timestamps a session file's lines carry: one millisecond apart, in Claude Code's
@@ -871,7 +935,9 @@ fn table(
 /// steps per size ([`STEPS`] by default), the sizes taking turns one step at a time. Writes
 /// every step's timings and minor page faults, part by part, to `steps.jsonl`, the median and 95th percentile of each part at
 /// each size with their ratios to the smallest size and the rule's verdict to
-/// `summary.md`, and their checksums to `SHA256SUMS`, in the folder `THALAMUS_COST_OUT`
+/// `summary.md`, followed by where each session's setup left the process's memory (its
+/// resident memory, anonymous and file-backed, and the estimated heap of each structure
+/// of the session's journal), and their checksums to `SHA256SUMS`, in the folder `THALAMUS_COST_OUT`
 /// names (a folder in the system's temporary folder without it); `THALAMUS_COST_RUN`
 /// labels the run, and `THALAMUS_COST_SIZES` (comma-separated, smallest first) measures
 /// other sizes. Run in release mode with `--nocapture`.
@@ -909,9 +975,18 @@ async fn claude_code_step_cost_at_1k_150k_and_500k_entries() {
     let template = gateway_steps::captured_main_request();
 
     let mut sessions = Vec::with_capacity(sizes.len());
+    let mut memory_report = String::new();
     for &size in &sizes {
         let from = Instant::now();
+        let before = memory();
         let session = Measured::open(size, &pad).await;
+        let after = memory();
+        let journal = session
+            .rig
+            .host
+            .journal_heap_sizes(&session.hosted.session_ref)
+            .await;
+        memory_section(&mut memory_report, size, before, after, &journal);
         eprintln!(
             "claude code step cost: entries={size} set up in {} ms {:?} rss_kib={}",
             from.elapsed().as_millis(),
@@ -1029,6 +1104,30 @@ async fn claude_code_step_cost_at_1k_150k_and_500k_entries() {
     table(&mut summary, &sizes, &named, &wall, false);
     summary.push_str("\n## Minor page faults, for reference\n\n");
     table(&mut summary, &sizes, &named, &faults, false);
+    let ended = memory();
+    let _ = writeln!(
+        summary,
+        "\n## Memory\n\nAfter the measured steps: resident {} KiB (peak {} KiB), anonymous {} KiB, \
+         file-backed {} KiB. Each session's setup, in the order they were set up:\n",
+        ended.resident_kib,
+        peak_resident_kib(),
+        ended.anon_kib,
+        ended.file_kib
+    );
+    summary.push_str(&memory_report);
+    for session in &sessions {
+        let journal = session
+            .rig
+            .host
+            .journal_heap_sizes(&session.hosted.session_ref)
+            .await;
+        let total: usize = journal.iter().map(|(_, bytes, _)| bytes).sum();
+        let _ = writeln!(
+            summary,
+            "- {} entries: the journal's estimated heap after the measured steps, {total} bytes",
+            session.size
+        );
+    }
 
     std::fs::write(out.join("steps.jsonl"), &raw).unwrap();
     std::fs::write(out.join("summary.md"), &summary).unwrap();

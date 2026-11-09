@@ -1132,6 +1132,20 @@ impl ClaudeCodeHost {
             .collect())
     }
 
+    /// The estimated heap each structure of `session_ref`'s journal holds, largest first
+    /// ([`Journal::heap_sizes`]): for the step-cost measurement's memory report.
+    #[cfg(test)]
+    pub(crate) async fn journal_heap_sizes(
+        &self,
+        session_ref: &str,
+    ) -> Vec<(&'static str, usize, usize)> {
+        let session = self
+            .by_reference(session_ref)
+            .expect("the session is hosted");
+        let journal = session.journal.lock().await;
+        journal.heap_sizes()
+    }
+
     /// The messages of `session_ref`'s history from after its applied view's cut up to
     /// compaction marker `marker`, oldest first, each in the bytes Claude Code sends it in
     /// when it isn't a request's last message: what a request after the marker no longer
