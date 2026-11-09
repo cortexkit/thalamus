@@ -337,7 +337,19 @@ fn bash_runs(f: &Fixture) -> usize {
 #[tokio::test]
 async fn a_call_in_a_message_the_restored_store_lacked_is_never_sent_after_another_restart() {
     let mut f = held_fixture();
-    let (key, native) = answered(&f, &owner()).await;
+    // A plan that offers `aft`'s `bash`, so nothing but the guard stops the call.
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt": "first turn", "send_id": "first",
+            "plan": crate::pi_head::open::tests::head_plan(false, false, false)}),
+    )
+    .await
+    .unwrap();
+    let key = owner().session_ref().unwrap();
+    let native = f.runner.session(&key).unwrap().unwrap().host.unwrap().id.0;
+    f.host.answer(&native, "done");
+    f.observe(&key).await;
     f.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
         json!({"content": [{"type": "text", "text": "RAN"}]}),

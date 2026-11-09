@@ -863,3 +863,47 @@ fn copied_lineage_keeps_its_descriptor_records() {
         );
     }
 }
+
+/// The host messages a restore's repair kept (`restore_calls`) stay until a reply of the
+/// model's is stored past every one of them. An older reply stored again first, as a new
+/// history line stores its host's messages again, and the kept message's own storing,
+/// both leave them.
+#[test]
+fn kept_restore_messages_go_only_once_a_reply_is_stored_past_them() {
+    let (_db, store) = fixture();
+    store
+        .write("session", |tx| {
+            tx.keep_restore_messages(&["msg_lacked".into()], 1)
+        })
+        .unwrap();
+    let guarded = |store: &Store| {
+        store
+            .snapshot("session", |tx| tx.restore_message_call("msg_lacked/call_1"))
+            .unwrap()
+    };
+    let append = |store: &Store, mid: &str| {
+        let raw = raw(mid, 10);
+        store
+            .write("session", |tx| {
+                tx.append_entries("lineage", &[input(mid, &raw)], SourceCheckpoint::default())
+                    .map(drop)
+            })
+            .unwrap();
+    };
+    assert!(guarded(&store));
+    append(&store, "msg_older");
+    assert!(
+        guarded(&store),
+        "an older reply stored first ended the guard"
+    );
+    append(&store, "msg_lacked");
+    assert!(
+        guarded(&store),
+        "storing the lacked message itself ended the guard"
+    );
+    append(&store, "msg_later");
+    assert!(
+        !guarded(&store),
+        "a reply stored past the lacked message left the guard"
+    );
+}
