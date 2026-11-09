@@ -1631,3 +1631,237 @@ async fn a_refused_compaction_step_is_answered_with_an_error_claude_code_doesnt_
     assert_eq!(rig.received(), 0);
     assert!(rig.vault.reads.lock().unwrap().is_empty());
 }
+
+/// What one part of a measured compaction step cost: the process's CPU time over it and the
+/// wall time it took, both in microseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Spent {
+    pub cpu_us: u64,
+    pub wall_us: u64,
+}
+
+/// Measures one part of a step; `cpu` reads the process's CPU clock in microseconds.
+struct Meter<'a> {
+    cpu: &'a dyn Fn() -> u64,
+    cpu_at: u64,
+    wall_at: Instant,
+}
+
+impl<'a> Meter<'a> {
+    fn start(cpu: &'a dyn Fn() -> u64) -> Self {
+        Self {
+            cpu,
+            cpu_at: cpu(),
+            wall_at: Instant::now(),
+        }
+    }
+
+    fn stop(self) -> Spent {
+        Spent {
+            cpu_us: (self.cpu)().saturating_sub(self.cpu_at),
+            wall_us: u64::try_from(self.wall_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+/// The parts [`measured_compaction_step`] times, in the order they run.
+pub(crate) const STEP_PARTS: [&str; 8] = [
+    // Claude Code's marker taken out of the first message, and the messages it dropped put
+    // back from the session file (`GatewaySessions::marker_messages`).
+    "marker_restore",
+    // Claude Code's content hash of every message of the request.
+    "message_hashes",
+    // The entry each message is, found by its hash (`GatewaySessions::known_messages`).
+    "known_messages",
+    // The request with its messages put back, the plan's tool names and the messages walked.
+    "request_prepare",
+    // The runner's compaction step: the render plan (`GatewaySessions::compaction_step`).
+    "compaction_step",
+    // The plan rendered over the messages (`anthropic::render_anthropic`, then the notes,
+    // here none).
+    "render_anthropic",
+    // The gateway's own cache markers (`anthropic::cache_markers`).
+    "cache_markers",
+    // The rendered messages written back into the request.
+    "splice",
+];
+
+/// A compaction step measured part by part ([`STEP_PARTS`]), the number of messages the
+/// request carried once the marker's messages were put back, and the body it rendered.
+pub(crate) struct MeasuredStep {
+    pub parts: Vec<(&'static str, Spent)>,
+    pub messages: usize,
+    pub body: Vec<u8>,
+}
+
+/// Where a request body's `messages` array is, and its items' bytes.
+fn split_messages(body: &[u8]) -> Result<(scan::Span, Vec<Vec<u8>>), String> {
+    let walk = |scan::Malformed(at)| format!("the request body could not be walked at byte {at}");
+    let top = scan::object(body, &scan::root(body).map_err(walk)?).map_err(walk)?;
+    let messages = scan::member(&top, "messages")
+        .filter(|messages| scan::is_array(body, &messages.value))
+        .ok_or("the request has no messages")?;
+    let items = scan::array(body, &messages.value).map_err(walk)?;
+    Ok((
+        messages.value.clone(),
+        items.into_iter().map(|item| body[item].to_vec()).collect(),
+    ))
+}
+
+/// `body` with `messages` as its `messages` array, at `span`.
+fn splice_messages(
+    body: &[u8],
+    span: &scan::Span,
+    messages: &[Vec<u8>],
+) -> Result<Vec<u8>, String> {
+    let mut array = b"[".to_vec();
+    array.extend(messages.join(&b","[..]));
+    array.push(b']');
+    let mut edits = scan::Edits::default();
+    edits.replace(span.clone(), array);
+    edits
+        .apply(body)
+        .map_err(|scan::Malformed(at)| format!("the request body could not be walked at byte {at}"))
+}
+
+/// The request body of the first main-thread request Claude Code 2.1.318 sent in the
+/// capture: its system blocks, tools and settings, for a measurement that replaces its
+/// messages.
+pub(crate) fn captured_main_request() -> Value {
+    serde_json::from_str(&main_requests()[0].body).unwrap()
+}
+
+/// The compaction step the gateway takes for `body`, a main-thread request as Claude Code
+/// sent it, on a session whose plan names a compaction provider, with no plan notes or turn
+/// notes: `compaction::messages` taken one part at a time, in its order and with its calls,
+/// so each part's cost is measured alone (`cpu` reads the process's CPU clock, in
+/// microseconds). Unlike `compaction::messages`, it asks the session's history once rather
+/// than waiting for messages it doesn't hold yet, and a step it can't render is an `Err`
+/// rather than a refusal recorded against the run. [`compaction_step_body`] renders the
+/// same request through `compaction::messages` itself, so a measurement can check that the
+/// two agree.
+pub(crate) async fn measured_compaction_step(
+    sessions: &dyn GatewaySessions,
+    hosted: &HostedSession,
+    body: &[u8],
+    cpu: &dyn Fn() -> u64,
+) -> Result<MeasuredStep, String> {
+    let session = hosted.session_ref.as_str();
+    let mut parts = Vec::with_capacity(STEP_PARTS.len());
+
+    let meter = Meter::start(cpu);
+    let (span, mut sent) = split_messages(body)?;
+    let taken = match sent.first() {
+        Some(first) => compaction::taken_marker(first)?,
+        None => None,
+    };
+    if let Some(taken) = taken {
+        let mut messages = sessions.marker_messages(session, &taken.marker).await?;
+        messages.extend(taken.rest);
+        messages.extend(sent.drain(1..));
+        sent = messages;
+    }
+    parts.push(("marker_restore", meter.stop()));
+
+    let meter = Meter::start(cpu);
+    let hashes = sent
+        .iter()
+        .map(|message| {
+            serde_json::from_slice(message)
+                .map(|message| crate::claude_code::journal::message_hash(&message))
+                .map_err(|_| "a message of the request is not JSON".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    parts.push(("message_hashes", meter.stop()));
+
+    let meter = Meter::start(cpu);
+    let known = sessions.known_messages(session, &hashes).await?;
+    parts.push(("known_messages", meter.stop()));
+    let known = known
+        .into_iter()
+        .enumerate()
+        .map(|(at, known)| {
+            known.ok_or_else(|| {
+                format!(
+                    "message {} of the request ({}) isn't in the session's history",
+                    at + 1,
+                    hashes[at]
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let meter = Meter::start(cpu);
+    let spliced = splice_messages(body, &span, &sent)?;
+    let mut prepared = request::to_model_names(&spliced)?.body;
+    if let Some(notes) = &hosted.image_notes {
+        prepared = request::strip_image_notes(&prepared, notes)?;
+    }
+    let (span, items) = split_messages(&prepared)?;
+    let messages = items
+        .into_iter()
+        .map(anthropic::Message::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    parts.push(("request_prepare", meter.stop()));
+
+    let meter = Meter::start(cpu);
+    let at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    let plan = sessions
+        .compaction_step(session, at_ms)
+        .await
+        .map_err(|code| format!("the runner refused the step: {code}"))?
+        .ok_or("the session's plan names no compaction provider")?;
+    parts.push(("compaction_step", meter.stop()));
+
+    let meter = Meter::start(cpu);
+    let mut out = anthropic::render_anthropic(&messages, &known, &plan)?;
+    anthropic::place_notes(&mut out, &[], &[])?;
+    parts.push(("render_anthropic", meter.stop()));
+
+    let meter = Meter::start(cpu);
+    let marker = messages
+        .iter()
+        .flat_map(anthropic::Message::cache_markers)
+        .next_back()
+        .unwrap_or_else(|| br#"{"type":"ephemeral"}"#.to_vec());
+    anthropic::cache_markers(&mut out, anthropic::run_start(&messages), &marker)?;
+    parts.push(("cache_markers", meter.stop()));
+
+    let meter = Meter::start(cpu);
+    let rendered: Vec<Vec<u8>> = out.into_iter().map(|message| message.bytes).collect();
+    let body = splice_messages(&prepared, &span, &rendered)?;
+    parts.push(("splice", meter.stop()));
+
+    Ok(MeasuredStep {
+        parts,
+        messages: sent.len(),
+        body,
+    })
+}
+
+/// The body `compaction::messages` renders for `body`, with no plan notes or turn notes:
+/// what [`measured_compaction_step`] must render too. `None` when the session's plan names
+/// no compaction provider; `Err` with the refusal's code and reason.
+pub(crate) async fn compaction_step_body(
+    sessions: &dyn GatewaySessions,
+    hosted: &HostedSession,
+    body: &[u8],
+) -> Result<Option<Vec<u8>>, String> {
+    let rendering = render::Rendering {
+        plan_text: String::new(),
+        plan_text_from: "a step-cost measurement",
+        system: String::new(),
+        notes: Vec::new(),
+        sends: Vec::new(),
+        answers: Vec::new(),
+        max_tokens: None,
+    };
+    compaction::messages(sessions, hosted, body, &rendering)
+        .await
+        .map(|compacted| compacted.map(|compacted| compacted.body))
+        .map_err(|refused| format!("{}: {}", refused.code, refused.why))
+}

@@ -15,6 +15,7 @@ mod live;
 mod media;
 mod notices;
 mod retention;
+mod step_cost;
 mod stop_all;
 mod tool_calls;
 mod tools;
