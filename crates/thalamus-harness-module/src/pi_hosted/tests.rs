@@ -861,6 +861,9 @@ exec /bin/cat > /dev/null
 
         let mut second = settings(&layout, &home, Some("012345678"));
         second.generation = 2;
+        // The attach deadline is for a Pi this instance launched: this one, adopted and
+        // never attaching, outlives it.
+        second.attach_within = Duration::from_secs(1);
         let host = second.host.clone();
         crate::pi_hosted::recovering(&layout.data, &host);
         assert_eq!(
@@ -872,7 +875,7 @@ exec /bin/cat > /dev/null
             host.check_launch(&token, &session_file).is_ok()
         })
         .await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(pids(&bin), [pi], "a second Pi started");
         assert!(alive(pi));
         let adopted = holder_of(&layout.data, "demo");
