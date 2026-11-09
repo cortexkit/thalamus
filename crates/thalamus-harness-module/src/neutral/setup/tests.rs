@@ -18,6 +18,11 @@ fn signed_parts_are_bound_only_on_the_anthropic_families_the_contract_names() {
         ("anthropic", "claude-sonnet-5-5-20261001", true),
         ("anthropic", "claude-fable-5-1", true),
         ("anthropic", "claude-haiku-5-5", true),
+        // Released 9 Nov 2026; Anthropic checks the signed-thinking prefix on every
+        // account for these, so a view that edits before signed thinking is a 400.
+        ("anthropic", "claude-fable-5-2", true),
+        ("anthropic", "claude-mythos-5-1", true),
+        ("anthropic", "claude-mythos-5-2", true),
         ("anthropic", "claude-sonnet-5", false),
         ("google", "gemini-3-pro", false),
         ("openai", "gpt-6.1", false),

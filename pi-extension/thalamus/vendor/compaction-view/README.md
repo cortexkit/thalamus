@@ -9,8 +9,10 @@ plans the module sends list the same parts and rides the library plans (`plan_at
   `f2c0ac65d33be30bd1a2cdc6440ebdc906df8d71` (the commit tagged
   `cortexkit-compaction-view-v0.2.1` and `cortexkit-role-compaction-v0.3.3`; the wasm
   crate itself is unchanged since its 0.1.1 tag), built there with that checkout's
-  `Cargo.lock`. It builds on `cortexkit-compaction-view` 0.2.1, the version the module's
-  `Cargo.toml` pins. 0.2.1 takes compaction 0.3.3, whose entries may carry an optional
+  `Cargo.lock`. It builds on `cortexkit-compaction-view` 0.2.1. The module's
+  `Cargo.toml` pins 0.2.2, which differs from 0.2.1 only in `rules::defaults` (Fable
+  5.2, Mythos 5.1 and Mythos 5.2 declare `signed_parts: bound`). The extension never
+  reads those rules, so this build is not rebuilt for it. 0.2.1 takes compaction 0.3.3, whose entries may carry an optional
   `speaks_for` (whose words a relayed message carries), outside every checksum; the
   library itself adds nothing. It changes no `PLAN_VERSION` (3), no rendering test
   vector (input views with the exact request bytes each must render) and no pinned
