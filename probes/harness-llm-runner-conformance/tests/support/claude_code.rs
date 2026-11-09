@@ -106,12 +106,14 @@ fn session_file(root: &Path, name: &str) -> Result<PathBuf, HarnessError> {
     )))
 }
 
-/// The tool result a notice rode, read from Claude Code's own session file: the message
-/// holding the result of the call made with `arguments`, the result's block index in it,
-/// the call's key (`<answer's provider message id>/<tool_use id>`), and the result's text
-/// as Claude Code stored it. The module renders a ride into the requests it forwards and
-/// never into this file, so the text is the tool's own. Message ids are the module's ids
-/// for Claude Code's messages, which its journal reader derives from this file alone.
+/// A notice is a module's message the runner delivers with a tool call's result (it
+/// "rides" the result) rather than as a message of its own. This reads that carrying
+/// result from Claude Code's own session file: the message holding the result of the call
+/// made with `arguments`, the result's block index in it, the call's key (`<answer's
+/// provider message id>/<tool_use id>`), and the result's text as Claude Code stored it.
+/// The module adds a riding notice's text only to the requests it forwards, never to this
+/// file, so the text is the tool's own output. Message ids are the module's ids for Claude
+/// Code's messages, which its journal reader derives from this file alone.
 pub fn notices_stored_output(
     root: &Path,
     name: &str,

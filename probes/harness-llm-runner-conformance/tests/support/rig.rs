@@ -43,6 +43,18 @@ fn image_result(bytes: &[u8]) -> Value {
     })
 }
 
+/// A scripted result the provider answers as an MCP tool result with one text block for
+/// each of `texts`, in order.
+fn text_blocks_result(texts: &[String]) -> Value {
+    let blocks: Vec<Value> = texts
+        .iter()
+        .map(|text| json!({"type": "text", "text": text}))
+        .collect();
+    json!({
+        (MCP_RESULT): {"content": blocks, "isError": false}
+    })
+}
+
 /// A scripted result the provider answers as an MCP tool result with no text blocks and
 /// `texts` as its `structuredContent`.
 fn structured_result(texts: &[String]) -> Value {
@@ -914,6 +926,10 @@ impl Harness for Subject {
             (USER_COMMAND_FORWARDED, "after the durable command reservation and provider request, before storing the first reply"),
         ]
         .into_iter()
+        // On Claude Code the runner records no tool result itself: it rebuilds a run's
+        // calls at each read from Claude Code's session file (`runner::tool_calls`), so no
+        // transaction closes a call and ToolResultRecorded is never reached there.
+        .filter(|(point, _)| self.host == Host::OpenCode2 || *point != TOOL_RESULT_RECORDED)
         .map(|(point, note)| PointDeclaration {
             point: KillPoint::new(point),
             mechanisms: vec![cortexkit_role_harness::KillMechanism::FaultHookThenProcessKill],
@@ -1832,13 +1848,19 @@ impl LlmRunnerSubject for Subject {
     fn media_tool_result(&self, bytes: &[u8], _nested: bool, _scenario: &str) -> Option<Value> {
         Some(image_result(bytes))
     }
-    /// Separate text payloads ride as an MCP `structuredContent`; the runner describes
-    /// each string a tool result stores separately.
+    /// Separate text payloads ride as an MCP `structuredContent` on OpenCode 2; the
+    /// runner describes each string a tool result stores separately. Claude Code keeps an
+    /// MCP result's content blocks as the blocks of its `tool_result`, so there each text
+    /// is a text block of its own.
     fn multipart_tool_result(&self, texts: &[String]) -> Option<Value> {
-        Some(structured_result(texts))
+        match self.host {
+            Host::OpenCode2 => Some(structured_result(texts)),
+            Host::ClaudeCode => Some(text_blocks_result(texts)),
+        }
     }
     /// The part keys the runner serves in a read's `part_digests` for an OpenCode 2
-    /// message, in message order ([`opencode2_parts`]).
+    /// message, in message order ([`opencode2_parts`]), or for a Claude Code session's
+    /// Anthropic Messages message ([`anthropic_parts`]).
     fn read_parts(&self, message: &Value) -> Vec<(String, Value)> {
         match self.host {
             Host::OpenCode2 => opencode2_parts(message),
@@ -2377,6 +2399,11 @@ impl LlmRunnerSubject for Subject {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+    }
+    /// A Claude Code session's reads serve each message as a Messages API message, the
+    /// runner contract's `anthropic-messages` profile. OpenCode 2 sessions name none here.
+    fn serializer_profile(&self, _session: &str) -> Option<String> {
+        (self.host == Host::ClaudeCode).then(|| "anthropic-messages".to_owned())
     }
     fn retention_probe_params(
         &self,
