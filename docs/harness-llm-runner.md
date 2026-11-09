@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.8.31` in `Cargo.toml`), for OpenCode 2
+`cortexkit-role-llm-runner` (pinned at `=0.8.33` in `Cargo.toml`), for OpenCode 2
 sessions and Pi heads alike. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
