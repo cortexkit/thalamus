@@ -420,6 +420,97 @@ impl Rig {
         reached
     }
 
+    /// The module stops keeping its hosts and starts again as a new process would: this
+    /// instance lets the server go, everything it holds is dropped, including the store and
+    /// its lease, and a new runner and host come up over the store opened again from its file
+    /// and the same data folder, attaching to the server's holder at the new lease's epoch.
+    /// Nothing of the old instance's memory carries over. Answers the new rig and what
+    /// reaching the server answered at the start.
+    async fn reopened(
+        self,
+        waits: Option<(std::time::Duration, std::time::Duration)>,
+    ) -> (Self, Result<(), Value>) {
+        let Rig {
+            runner,
+            running,
+            provider,
+            pushes,
+            root,
+            port,
+            store,
+            ledger,
+            config,
+            mc,
+            vault,
+            _model,
+            _watcher,
+            generation,
+        } = self;
+        running.host().release().await;
+        _watcher.abort();
+        let _ = _watcher.await;
+        let (old_runner, old_host, old_ledger) = (
+            Arc::downgrade(&runner),
+            Arc::downgrade(running.host()),
+            Arc::downgrade(&ledger),
+        );
+        // The daemon closes the routes the old instance opened when it goes; the push side
+        // of each kept here would keep its route's forwarder, and its lane, alive. Its
+        // late-results feeds end with its process.
+        pushes.0.lock().unwrap().clear();
+        crate::native_tools::end_late_feeds(&ledger);
+        drop((runner, running, ledger));
+        // The store's lease is the old instance's until the last of its handles is gone.
+        let old = Arc::downgrade(&store);
+        drop(store);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while old.strong_count() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the old instance still holds the store: {} handles, its runner {}, its host {}, its ledger {}",
+                old.strong_count(),
+                old_runner.strong_count(),
+                old_host.strong_count(),
+                old_ledger.strong_count()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let (store, ledger) = crate::tests::open(&root.join("store.db"));
+        let generation = store.epoch().max(generation + 1);
+        let (runner, running, watcher) = Self::open(
+            &store,
+            &ledger,
+            &config,
+            &root,
+            &provider,
+            &pushes,
+            mc.as_ref(),
+            generation,
+            waits,
+            vault.as_ref(),
+        )
+        .await;
+        let reached = running.host().start_server().await;
+        runner.background_recovery().await;
+        let rig = Rig {
+            runner,
+            running,
+            provider,
+            pushes,
+            root,
+            port,
+            store,
+            ledger,
+            config,
+            mc,
+            vault,
+            _model,
+            _watcher: watcher,
+            generation,
+        };
+        (rig, reached)
+    }
+
     /// The owner's binding for OpenCode 2 session `session` in its own project folder.
     pub(super) fn binding(&self, session: &str) -> super::Binding {
         let project = self.root.join(format!("project-{session}"));
@@ -9821,6 +9912,223 @@ async fn real_opencode2_a_start_adopts_the_held_server_and_starts_none_while_it_
         thalamus_harness::process_identity::proven_gone(&first.host.unwrap().identity),
         "the stop left the server running"
     );
+}
+
+/// Send `send` and answer its run id once its run started, without waiting for it to end.
+async fn started(rig: &Rig, binding: &super::Binding, send: Value) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let reply = rig.call(binding, "session.send", send.clone()).await;
+        if !reply["run_id"].is_null() {
+            return reply["run_id"].clone();
+        }
+        assert_eq!(reply["state"], "pending", "{reply}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no run started: {reply}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+/// Start a run whose model call answers only after 30 seconds (`STALL_TURN`), and wait until
+/// the stand-in model has its request: the run's turn is in flight on the server.
+async fn stalled(rig: &Rig, binding: &super::Binding, send_id: &str) -> Value {
+    let text = format!("STALL_TURN {send_id}");
+    let run_id = started(rig, binding, json!({"prompt": text, "send_id": send_id})).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .captures()
+        .iter()
+        .any(|capture| capture["body"].to_string().contains(&text))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the model was never asked for {text}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    run_id
+}
+
+/// The shared server's holder record now.
+fn held_record(rig: &Rig) -> crate::holder::record::HolderRecord {
+    crate::holder::record::read_record(&crate::holder::record::record_path(
+        &crate::holder::holders_dir(&rig.root),
+        crate::opencode2::held::HOST_ID,
+    ))
+    .unwrap()
+    .expect("the server's holder record")
+}
+
+/// Ask for the server until one other than `old` runs, and answer its process id.
+async fn new_server(rig: &Rig, old: u32) -> u32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        rig.running.reach_server().await;
+        if let Some(pid) = rig.running.server_pid().await.filter(|pid| *pid != old) {
+            return pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no new server started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+/// A turn in flight when the module stops keeping its hosts finishes after the next start
+/// under its original run id, on the same server: the new instance, over the store opened
+/// again from its file and with nothing of the old instance's memory, adopts the server its
+/// holder kept and takes the turn's end from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_turn_in_flight_finishes_under_its_run_id_across_a_restart() {
+    let rig = Rig::start("real-opencode2-turn-across-restart").await;
+    let binding = rig.binding("ses_across");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let run_id = stalled(&rig, &binding, "across").await;
+    let pid = rig.running.server_pid().await.expect("a running server");
+    let holder = held_record(&rig).holder;
+    let epoch = rig.store.epoch();
+
+    let (rig, reached) = rig.reopened(None).await;
+    reached.unwrap_or_else(|error| panic!("the held server wasn't adopted: {error}"));
+    assert!(rig.store.epoch() > epoch, "the store wasn't opened again");
+    assert_eq!(
+        rig.running.server_pid().await,
+        Some(pid),
+        "a second server started"
+    );
+    assert_eq!(held_record(&rig).holder, holder, "a second holder started");
+    // Read by the run id the send named before the restart.
+    let status = settle(&rig.runner, &binding, &run_id, 90).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(status["reason"].is_null(), "{status}");
+    assert_eq!(rig.running.server_pid().await, Some(pid));
+    rig.running.shutdown().await;
+}
+
+/// A run on the shared server ends only from its holder's evidence, each with the reason
+/// that evidence names, as `interrupted`: the holder killed mid-turn, after which its keeper
+/// stops the server (`holder_lost`, once the server is proven gone); the keeper killed,
+/// after which the holder stops the server and reports it (`keeper_lost`); the server
+/// killed, which its holder reports (`host_exited`); and a start finding every process the
+/// holder recorded gone with no reason recorded, as the daemon's containment kill leaves it
+/// (`host_gone_at_start`). A new server takes the next turn after each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
+    use crate::holder::record::{absence, Absence};
+    use std::time::Duration;
+    use thalamus_harness::process_identity::{proven_gone, signal_process};
+    let rig = Rig::start("real-opencode2-run-endings").await;
+    rig.running
+        .host()
+        .set_waits(Duration::from_secs(2), Duration::from_secs(1));
+    let binding = rig.binding("ses_endings");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let ended = |status: &Value, reason: &str| {
+        assert_eq!(status["state"], "interrupted", "{status}");
+        assert_eq!(status["reason"], reason, "{status}");
+    };
+
+    // The holder is killed mid-turn.
+    let run = stalled(&rig, &binding, "holder-killed").await;
+    let record = held_record(&rig);
+    let server = record.host.clone().unwrap().identity;
+    assert!(matches!(
+        signal_process(&record.holder.identity, libc::SIGKILL),
+        Ok(true)
+    ));
+    let status = settle(&rig.runner, &binding, &run, 60).await;
+    ended(&status, "holder_lost");
+    assert!(
+        proven_gone(&server),
+        "the run ended before its server was gone"
+    );
+    let pid = new_server(&rig, server.pid).await;
+
+    // The keeper is killed mid-turn.
+    let run = stalled(&rig, &binding, "keeper-killed").await;
+    let record = held_record(&rig);
+    assert_eq!(record.host.as_ref().unwrap().identity.pid, pid);
+    let keeper = record.keeper.clone().unwrap().identity;
+    assert!(matches!(signal_process(&keeper, libc::SIGKILL), Ok(true)));
+    let status = settle(&rig.runner, &binding, &run, 60).await;
+    ended(&status, "keeper_lost");
+    let pid = new_server(&rig, pid).await;
+
+    // The server is killed mid-turn.
+    let run = stalled(&rig, &binding, "server-killed").await;
+    let record = held_record(&rig);
+    let server = record.host.clone().unwrap().identity;
+    assert_eq!(server.pid, pid);
+    assert!(matches!(signal_process(&server, libc::SIGKILL), Ok(true)));
+    let status = settle(&rig.runner, &binding, &run, 60).await;
+    ended(&status, "host_exited");
+    let pid = new_server(&rig, pid).await;
+
+    // The module goes, keeping its hosts, and every process the holder recorded is killed
+    // before the next start: the run stays open until a start finds them gone.
+    let run = stalled(&rig, &binding, "contained").await;
+    let record = held_record(&rig);
+    rig.running.host().release().await;
+    for identity in [
+        &record.holder.identity,
+        &record.keeper.clone().unwrap().identity,
+        &record.host.clone().unwrap().identity,
+    ] {
+        let _ = signal_process(identity, libc::SIGKILL);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while absence(&record) != Absence::Gone {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the killed holder's processes linger"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        held_record(&rig).exit_reason,
+        None,
+        "{:?}",
+        held_record(&rig)
+    );
+    let status = rig
+        .call(&binding, "run.status", json!({"run_id": run}))
+        .await;
+    assert_eq!(
+        status["state"], "active",
+        "a run ended with no instance there: {status}"
+    );
+    let (rig, reached) = rig
+        .reopened(Some((Duration::from_secs(2), Duration::from_secs(1))))
+        .await;
+    reached.unwrap_or_else(|error| panic!("no new server started: {error}"));
+    let status = settle(&rig.runner, &binding, &run, 60).await;
+    ended(&status, "host_gone_at_start");
+    assert_ne!(rig.running.server_pid().await, Some(pid));
+
+    let status = rig
+        .turn(&binding, json!({"prompt": "Last turn.", "send_id": "last"}))
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    rig.running.shutdown().await;
 }
 
 /// A stop that ends the hosts ends the shared server through its holder: the holder takes

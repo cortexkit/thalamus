@@ -31,6 +31,7 @@ pub mod export;
 // Fork answers (llm-runner `fork_answer`) on OpenCode 2 heads.
 pub(crate) mod fork;
 mod head_selection;
+pub(crate) mod held_ends;
 mod history;
 pub mod host;
 mod io_phase;

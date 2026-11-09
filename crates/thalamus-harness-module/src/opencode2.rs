@@ -277,6 +277,19 @@ struct Server {
     held: held::Held,
 }
 
+/// What reaching the server found ([`Opencode2Host::client`]).
+enum Reached {
+    Client(Arc<Client>),
+    /// The server `holder` kept ended: its runs end `interrupted` with `reason` before
+    /// anything else, and then `then` is the answer, if any, else the server is reached
+    /// again.
+    EndRuns {
+        holder: thalamus_harness::process_identity::ProcessIdentity,
+        reason: &'static str,
+        then: Option<Value>,
+    },
+}
+
 /// How the watcher keeps the shared server up between operations ([`watch`]). Every
 /// session this module hosts on OpenCode 2 runs on the one server, so a server that went
 /// away is started again without waiting for an operation to ask for it, once its holder
@@ -583,6 +596,13 @@ pub struct Opencode2Host {
     /// Why the server's state is unknown, while it is: its holder is recorded and not
     /// proven gone, and didn't answer. No second server starts meanwhile.
     unknown: Mutex<Option<String>>,
+    /// The holder this instance saw lost: its link closed and its pid and start time
+    /// proven gone. Once that holder's record is Gone with no reason recorded, the server's
+    /// runs end `holder_lost`.
+    lost_holder: Mutex<Option<thalamus_harness::process_identity::ProcessIdentity>>,
+    /// The holder whose server's runs this instance has ended. A record found Gone again
+    /// after its runs ended starts a new server straight away.
+    runs_ended_for: Mutex<Option<thalamus_harness::process_identity::ProcessIdentity>>,
     /// How long an attach waits for the holder's answer, and how often an Unknown
     /// server's holder is asked again ([`crate::holder::hello_wait`],
     /// [`crate::holder::reask_every`]); tests shorten them.
@@ -982,6 +1002,8 @@ impl Opencode2Host {
                 (sender, Mutex::new(Some(receiver)))
             },
             unknown: Mutex::new(None),
+            lost_holder: Mutex::new(None),
+            runs_ended_for: Mutex::new(None),
             waits: Mutex::new((crate::holder::hello_wait(), crate::holder::reask_every())),
             health: OnceLock::new(),
             vault_relay: OnceLock::new(),
@@ -1544,6 +1566,28 @@ impl Opencode2Host {
     /// is Unknown, and no second server starts while its holder, keeper or server isn't
     /// proven gone.
     async fn client(&self) -> Result<Arc<Client>, Value> {
+        loop {
+            match self.reach().await? {
+                Reached::Client(client) => return Ok(client),
+                Reached::EndRuns {
+                    holder,
+                    reason,
+                    then,
+                } => {
+                    // Outside the server's lock: ending a run takes its session's lock, and
+                    // an operation holding a session's lock may be waiting for the server.
+                    self.end_runs(reason).await?;
+                    *self.runs_ended_for.lock().unwrap() = Some(holder);
+                    if let Some(refusal) = then {
+                        return Err(refusal);
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`Self::client`] under the server's lock: the server, or the runs to end first.
+    async fn reach(&self) -> Result<Reached, Value> {
         let mut server = self.server.lock().await;
         if self.shut_down.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(refusal(
@@ -1554,24 +1598,69 @@ impl Opencode2Host {
         self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(current) = server.as_ref() {
             match current.held.ended() {
-                None => return Ok(current.held.client.clone()),
+                None => return Ok(Reached::Client(current.held.client.clone())),
                 Some(end) => {
-                    let holder = current.held.record.holder.identity.pid;
+                    let record = current.held.record.clone();
+                    let holder = record.holder.identity.pid;
+                    self.stop_server(&mut server);
                     match end {
                         held::End::Exit(notice) => {
                             tracing::warn!(target: "opencode2", holder, reason = notice.reason.as_str(),
                                 "the held OpenCode 2 server ended; a new one starts once its holder has exited");
+                            return Ok(Reached::EndRuns {
+                                holder: record.holder.identity,
+                                reason: crate::runner::held_ends::reason_of(Some(notice.reason)),
+                                then: None,
+                            });
                         }
                         held::End::Lost(why) => {
                             tracing::warn!(target: "opencode2", holder, %why,
                                 "the OpenCode 2 server's holder attachment ended; the server is adopted again or left Unknown");
+                            if let Some(ended) = self.holder_lost(&record).await {
+                                return Ok(ended);
+                            }
                         }
                     }
-                    self.stop_server(&mut server);
                 }
             }
         }
         self.acquire(&mut server).await
+    }
+
+    /// End the runs on the server `interrupted` with `reason`, from its holder's evidence
+    /// (`crate::runner::held_ends`).
+    async fn end_runs(&self, reason: &str) -> Result<(), Value> {
+        let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) else {
+            return Ok(());
+        };
+        runner
+            .end_held_runs(&crate::runner::held_ends::HeldHost::Opencode2, reason)
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                tracing::warn!(target: "opencode2", %error, reason, "the ended server's runs couldn't be ended; tried again");
+                refusal(
+                    "host_unavailable",
+                    format!("the runs on the ended OpenCode 2 server couldn't be ended: {error}"),
+                )
+            })
+    }
+
+    /// The link to the server's holder `record` names broke with no `exit`. A holder whose
+    /// pid and start time are proven gone is lost: once its keeper has stopped the server
+    /// and the server is proven gone too, the server's runs end `holder_lost`. A server not
+    /// proven gone by then keeps its runs open, and is Unknown until its record is Gone,
+    /// when they end `holder_lost` too. A holder not proven gone may answer again: the next
+    /// acquire adopts it or leaves it Unknown.
+    async fn holder_lost(&self, record: &crate::holder::record::HolderRecord) -> Option<Reached> {
+        use crate::holder::classify::{holder_lost, HOLDER_LOSS_BOUND};
+        let gone = holder_lost(record, HOLDER_LOSS_BOUND).await?;
+        *self.lost_holder.lock().unwrap() = Some(record.holder.identity.clone());
+        gone.then(|| Reached::EndRuns {
+            holder: record.holder.identity.clone(),
+            reason: crate::runner::held_ends::HOLDER_LOST,
+            then: None,
+        })
     }
 
     /// Stop naming the server in `server`, if any, and drop its attachment: its holder
@@ -1628,73 +1717,91 @@ impl Opencode2Host {
         }
     }
 
-    /// Reach a server into `server`, which holds none: adopt the one a holder record names
-    /// while any of its processes may still run, or start a new one when there is no
-    /// record, or every process it names is proven gone.
-    async fn acquire(&self, server: &mut Option<Server>) -> Result<Arc<Client>, Value> {
-        use crate::holder::record::{self, Absence};
+    /// Reach a server into `server`, which holds none, by what its holder record says
+    /// ([`crate::holder::classify`]): adopt a Live server once it serves; end the runs of a
+    /// Gone one by its recorded reason, or of one whose holder reports its end by that
+    /// `exit`, and start a new server once its holder is gone; leave an Unknown one
+    /// unreached, named on health, with no second server and no signal.
+    async fn acquire(&self, server: &mut Option<Server>) -> Result<Reached, Value> {
+        use crate::holder::classify::{classify, Classification};
+        use crate::runner::held_ends::{reason_of, HOLDER_LOST};
         let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
-        match record::read_record(&self.record_path()) {
-            Err(error) => {
-                return Err(self.mark_unknown(format!("its holder record can't be read: {error}")))
+        let found = classify(
+            &self.holders_dir,
+            &self.record_path(),
+            generation,
+            self.waits().0,
+            self.events.0.clone(),
+            Some(self.plugin_answerer()),
+        )
+        .await;
+        let attached = match found {
+            Classification::Unknown(why) => return Err(self.mark_unknown(why)),
+            Classification::Ended(attached, notice) => {
+                // It ended while no instance was attached; its holder exits now, and a new
+                // server starts once it and its keeper are proven gone.
+                let holder = attached.record.holder.identity.clone();
+                drop(attached);
+                self.mark_known();
+                return Ok(Reached::EndRuns {
+                    holder,
+                    reason: reason_of(Some(notice.reason)),
+                    then: Some(refusal(
+                        "host_unavailable",
+                        format!(
+                            "the OpenCode 2 server ended ({}) while no module was attached; a new one starts once its holder has exited",
+                            notice.reason.as_str()
+                        ),
+                    )),
+                });
             }
-            Ok(Some(found)) => {
-                if let Absence::NotProven(alive) = record::absence(&found) {
-                    let attached = held::Held::attach(
-                        &self.holders_dir,
-                        &found,
-                        generation,
-                        self.waits().0,
-                        self.events.0.clone(),
-                        Some(self.plugin_answerer()),
-                    )
-                    .await
-                    .map_err(|why| {
-                        self.mark_unknown(format!(
-                            "its holder ({}) didn't attach: {why}",
-                            alive.join(", ")
-                        ))
-                    })?;
-                    if let Some(held::End::Exit(notice)) =
-                        attached.end(std::time::Duration::from_millis(100)).await
-                    {
-                        // It ended while no instance was attached; its holder exits now, and
-                        // a new server starts once it and its keeper are proven gone.
-                        self.mark_known();
-                        return Err(refusal(
-                            "host_unavailable",
-                            format!(
-                                "the OpenCode 2 server ended ({}) while no module was attached; a new one starts once its holder has exited",
-                                notice.reason.as_str()
-                            ),
-                        ));
-                    }
-                    // Adopted only once it serves. A holder that answers may hold a server
-                    // that never announced its listener (its keeper stopped between
-                    // recording it and starting it) or doesn't answer: it stays Unknown,
-                    // and no second server starts. The attachment closes with this answer.
-                    let wait = self.waits().0;
-                    let probe =
-                        tokio::time::timeout(wait, attached.client.get_bytes("/api/info")).await;
-                    if !matches!(probe, Ok(Ok(_))) {
-                        let why = match probe {
-                            Ok(Err(error)) => error.to_string(),
-                            _ => format!("no answer within {wait:?}"),
-                        };
-                        return Err(self.mark_unknown(format!(
-                            "the server its holder keeps isn't serving: {why}"
-                        )));
-                    }
-                    self.mark_known();
-                    tracing::info!(target: "opencode2", holder = found.holder.identity.pid,
-                        "adopted the OpenCode 2 server an earlier module instance left under its holder");
-                    return Ok(self.attached(server, attached));
+            Classification::Gone(found) => {
+                // Its runs end before a new server starts.
+                let holder = &found.holder.identity;
+                if self.runs_ended_for.lock().unwrap().as_ref() != Some(holder) {
+                    let lost = self.lost_holder.lock().unwrap().as_ref() == Some(holder);
+                    let reason = if found.exit_reason.is_none() && lost {
+                        HOLDER_LOST
+                    } else {
+                        reason_of(found.exit_reason)
+                    };
+                    return Ok(Reached::EndRuns {
+                        holder: holder.clone(),
+                        reason,
+                        then: None,
+                    });
                 }
+                self.mark_known();
+                return self.launch(server, generation).await.map(Reached::Client);
             }
-            Ok(None) => {}
+            Classification::Absent => {
+                self.mark_known();
+                return self.launch(server, generation).await.map(Reached::Client);
+            }
+            Classification::Live(attached) => attached,
+        };
+        let holder = attached.record.holder.identity.pid;
+        let attached = held::Held::from_attached(attached)
+            .map_err(|why| self.mark_unknown(format!("its holder {holder}: {why}")))?;
+        // Adopted only once it serves. A holder that answers may hold a server that never
+        // announced its listener (its keeper stopped between recording it and starting
+        // it) or doesn't answer: it stays Unknown, and no second server starts. The
+        // attachment closes with this answer.
+        let wait = self.waits().0;
+        let probe = tokio::time::timeout(wait, attached.client.get_bytes("/api/info")).await;
+        if !matches!(probe, Ok(Ok(_))) {
+            let why = match probe {
+                Ok(Err(error)) => error.to_string(),
+                _ => format!("no answer within {wait:?}"),
+            };
+            return Err(
+                self.mark_unknown(format!("the server its holder keeps isn't serving: {why}"))
+            );
         }
         self.mark_known();
-        self.launch(server, generation).await
+        tracing::info!(target: "opencode2", holder,
+            "adopted the OpenCode 2 server an earlier module instance left under its holder");
+        Ok(Reached::Client(self.attached(server, attached)))
     }
 
     /// Keep `held` as the attached server.
@@ -2153,6 +2260,14 @@ impl Host for Opencode2Host {
     /// wake recorded before it as part of the turn it stops (`run-coordinator.ts`): a
     /// prompt posted first would wait in the session's inbox with nothing to start it.
     fn interrupts_before_delivery(&self) -> bool {
+        true
+    }
+
+    /// Every session runs on the shared server, which its holder keeps.
+    fn holder_managed(
+        &self,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> bool {
         true
     }
 

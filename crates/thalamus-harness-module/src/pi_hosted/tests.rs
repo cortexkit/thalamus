@@ -453,6 +453,7 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
         health: None,
         hello_wait: Duration::from_secs(10),
         reask: Duration::from_secs(1),
+        end_runs: None,
     }
 }
 
@@ -621,6 +622,41 @@ pub(crate) mod identity {
 }
 
 #[cfg(target_os = "linux")]
+/// A catch-up loses Pi's records since the last one taken, among them perhaps the one that
+/// said its turn ended: Pi's state is read again, so a busy flag that went stale with them
+/// doesn't stick.
+#[tokio::test]
+async fn a_catch_up_reads_pis_state_again() {
+    let pi = crate::pi_hosted::rpc::tests::FakePi::start();
+    pi.state.lock().unwrap().streaming = true;
+    pi.emit(json!({"type": "agent_start"}));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pi.rpc.busy() != Some(true) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Pi never started its turn"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Pi's turn ends, and the record saying so is lost in the catch-up.
+    pi.state.lock().unwrap().streaming = false;
+    super::supervise::read_state_again(&std::sync::Arc::downgrade(&pi.rpc));
+    while pi.rpc.busy() != Some(false) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stale busy flag stuck: {:?}",
+            pi.kinds()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pi
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|command| command["type"] == "get_state"));
+}
+
 mod supervised {
     use super::*;
     use thalamus_harness::process_identity::read_identity;
@@ -811,6 +847,25 @@ exec /bin/cat > /dev/null
         assert_eq!(process_records(&layout.data), 0);
     }
 
+    /// A stand-in for Pi whose extension never attaches, and which answers `get_state` on
+    /// its RPC pipe only while a file named `serve` sits beside it: notes its PID and its
+    /// launch token, then reads its stdin until it ends.
+    const SERVING_PI: &str = r#"#!/bin/sh
+here=$(/usr/bin/dirname "$0")
+echo $$ >> "$here/pids"
+printf '%s\n' "$THALAMUS_HEAD_LAUNCH" > "$here/token-$$"
+while IFS= read -r line; do
+  case "$line" in
+    *'"get_state"'*)
+      if [ -e "$here/serve" ]; then
+        id=${line#*\"id\":\"}
+        id=${id%%\"*}
+        printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"isStreaming":false}}\n' "$id"
+      fi ;;
+  esac
+done
+"#;
+
     /// Lay out a head whose Pi is `script`, listed on the layout's session file.
     fn head_with(script: &str) -> (Layout, PathBuf, tempfile::TempDir, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -846,7 +901,8 @@ exec /bin/cat > /dev/null
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_new_supervisor_adopts_the_held_head_and_starts_no_second_pi() {
         use thalamus_harness::process_identity::signal_process;
-        let (layout, bin, _home_dir, home) = head_with(SILENT_PI);
+        let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        std::fs::write(bin.join("serve"), "").unwrap();
         let session_file = layout.session_file.to_str().unwrap().to_owned();
         let first = settings(&layout, &home, Some("012345678"));
         let host = first.host.clone();
@@ -923,6 +979,302 @@ exec /bin/cat > /dev/null
         hosted.shutdown().await;
         assert!(!alive(pi), "shutdown left the head running");
         assert_eq!(process_records(&layout.data), 0);
+    }
+
+    /// An adopted Pi counts only once it serves: a held Pi that doesn't answer `get_state`
+    /// through its holder is Unknown, named on health, its attach answered `recovering`,
+    /// and it is never stopped, however long it stays so (an adopted head has no attach
+    /// deadline). Once it answers, a later pass adopts it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_adopted_pi_that_doesnt_serve_stays_unknown_and_running() {
+        let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        let session_file = layout.session_file.to_str().unwrap().to_owned();
+        let hosted = start_held(settings(&layout, &home, Some("012345678")));
+        until("the head to start", || pids(&bin).len() == 1).await;
+        let pi = pids(&bin)[0];
+        let token_file = bin.join(format!("token-{pi}"));
+        until("the Pi's launch token", || token_file.exists()).await;
+        let token = std::fs::read_to_string(&token_file)
+            .unwrap()
+            .trim()
+            .to_owned();
+        hosted.release().await;
+        assert!(alive(pi), "letting the holder go stopped the Pi");
+
+        let health = std::sync::Arc::new(crate::health::Health::default());
+        let mut second = settings(&layout, &home, Some("012345678"));
+        second.generation = 2;
+        second.hello_wait = Duration::from_secs(1);
+        second.reask = Duration::from_secs(1);
+        second.attach_within = Duration::from_secs(1);
+        second.health = Some(health.clone());
+        let host = second.host.clone();
+        crate::pi_hosted::recovering(&layout.data, &host);
+        let hosted = start_held(second);
+        let named = || {
+            health
+                .host_error("pi-head:demo")
+                .is_some_and(|why| why.contains("doesn't answer through its holder"))
+        };
+        until("the unserving head to be named unknown", named).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(alive(pi), "the unserving held Pi was stopped");
+        assert_eq!(pids(&bin), [pi], "a second Pi started");
+        assert!(named(), "{:?}", health.host_error("pi-head:demo"));
+        assert_eq!(
+            host.check_launch(&token, &session_file),
+            Err(crate::pi_head::RECOVERING),
+            "an unserving Pi was adopted"
+        );
+        std::fs::write(bin.join("serve"), "").unwrap();
+        until("the head's adoption once its Pi serves", || {
+            host.check_launch(&token, &session_file).is_ok()
+        })
+        .await;
+        until("health to clear", || {
+            health.host_error("pi-head:demo").is_none()
+        })
+        .await;
+        assert_eq!(pids(&bin), [pi]);
+        hosted.shutdown().await;
+        assert!(!alive(pi), "shutdown left the head running");
+    }
+
+    /// A start waits for every held head's holder at once: with two holders paused, both
+    /// heads are named unknown within one hello wait, not one wait per holder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_waits_for_every_paused_holder_at_once() {
+        use thalamus_harness::process_identity::signal_process;
+        let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        std::fs::write(bin.join("serve"), "").unwrap();
+        let other = layout
+            .root
+            .join("sessions/2026-05-02T10-00-00-000Z_other.jsonl");
+        std::fs::write(
+            &other,
+            format!(
+                "{}\n",
+                json!({"type": "session", "version": 3,
+                    "id": "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a6c",
+                    "timestamp": "2026-05-02T10:00:00.000Z", "cwd": layout.root.join("work")})
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(layout.agent("other")).unwrap();
+        for file in ["settings.json", "auth.json"] {
+            std::fs::copy(
+                layout.agent("demo").join(file),
+                layout.agent("other").join(file),
+            )
+            .unwrap();
+        }
+        assert_eq!(layout.add("other", &other), 0);
+        let hosted = start_held(settings(&layout, &home, Some("012345678")));
+        until("both heads to start", || pids(&bin).len() == 2).await;
+        until("both holders to record their Pi", || {
+            ["demo", "other"].iter().all(|name| {
+                crate::holder::record::read_record(&crate::holder::record::record_path(
+                    &crate::holder::holders_dir(&layout.data),
+                    &super::super::supervise::host_id(name),
+                ))
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.host.is_some())
+            })
+        })
+        .await;
+        hosted.release().await;
+        let holders = ["demo", "other"].map(|name| holder_of(&layout.data, name).holder.identity);
+        for holder in &holders {
+            assert!(matches!(signal_process(holder, libc::SIGSTOP), Ok(true)));
+        }
+        let health = std::sync::Arc::new(crate::health::Health::default());
+        let mut second = settings(&layout, &home, Some("012345678"));
+        second.generation = 2;
+        second.hello_wait = Duration::from_secs(3);
+        second.reask = Duration::from_secs(30);
+        second.health = Some(health.clone());
+        crate::pi_hosted::recovering(&layout.data, &second.host);
+        let started = std::time::Instant::now();
+        let hosted = start_held(second);
+        until("both heads to be named unknown", || {
+            ["pi-head:demo", "pi-head:other"]
+                .iter()
+                .all(|head| health.host_error(head).is_some())
+        })
+        .await;
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(5),
+            "the start waited for the paused holders one after the other: {took:?}"
+        );
+        assert_eq!(
+            pids(&bin).len(),
+            2,
+            "a second Pi started beside a paused holder"
+        );
+        for holder in &holders {
+            assert!(matches!(signal_process(holder, libc::SIGCONT), Ok(true)));
+        }
+        hosted.shutdown().await;
+    }
+
+    /// Each head ending an `end_runs` was asked for, as (session file, reason).
+    type Ended = std::sync::Arc<std::sync::Mutex<Vec<(PathBuf, &'static str)>>>;
+
+    /// An `end_runs` that records each head ending it is asked for.
+    fn recording() -> (super::super::supervise::EndRuns, Ended) {
+        let ended = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = ended.clone();
+        let end_runs: super::super::supervise::EndRuns =
+            std::sync::Arc::new(move |file: PathBuf, reason: &'static str| {
+                seen.lock().unwrap().push((file, reason));
+                Box::pin(async { true })
+            });
+        (end_runs, ended)
+    }
+
+    /// The holder record of head `name` once it records Pi `pid`.
+    async fn holder_of_pi(
+        data: &Path,
+        name: &str,
+        pid: u32,
+    ) -> crate::holder::record::HolderRecord {
+        let path = crate::holder::record::record_path(
+            &crate::holder::holders_dir(data),
+            &super::super::supervise::host_id(name),
+        );
+        let mut found = None;
+        until("the holder to record the Pi", || {
+            found = crate::holder::record::read_record(&path)
+                .ok()
+                .flatten()
+                .filter(|record| {
+                    record
+                        .host
+                        .as_ref()
+                        .is_some_and(|host| host.identity.pid == pid)
+                });
+            found.is_some()
+        })
+        .await;
+        found.unwrap()
+    }
+
+    /// A held head's runs end only from its holder's evidence, each with the reason that
+    /// evidence names: Pi's own exit, which its holder reports (`host_exited`); the
+    /// keeper's death, after which the holder stops Pi (`keeper_lost`); the holder's death
+    /// with Pi proven gone (`holder_lost`); Pi's exit while no module instance was
+    /// attached, which its holder reports at the next `hello` (`host_exited`); and a start
+    /// finding every process the record names gone with no reason recorded, as the
+    /// daemon's containment kill leaves it (`host_gone_at_start`). Each names the session
+    /// file Pi ran on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_heads_runs_end_by_its_holders_evidence() {
+        use thalamus_harness::process_identity::{proven_gone, signal_process};
+        let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        std::fs::write(bin.join("serve"), "").unwrap();
+        let (end_runs, ended) = recording();
+        let reasons = || -> Vec<&'static str> {
+            ended
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, reason)| *reason)
+                .collect()
+        };
+        let with_ends = |generation: u64| {
+            let mut settings = settings(&layout, &home, Some("012345678"));
+            settings.generation = generation;
+            settings.end_runs = Some(end_runs.clone());
+            settings
+        };
+        let hosted = start_held(with_ends(1));
+        until("the head to start", || pids(&bin).len() == 1).await;
+        assert!(reasons().is_empty(), "{:?}", reasons());
+
+        // Pi exits on its own.
+        let first = holder_of_pi(&layout.data, "demo", pids(&bin)[0]).await;
+        kill_hard(pids(&bin)[0]);
+        until("host_exited", || reasons().contains(&"host_exited")).await;
+        assert!(
+            !reasons().iter().any(|reason| *reason != "host_exited"),
+            "{:?}",
+            reasons()
+        );
+        until("the head to start again", || pids(&bin).len() == 2).await;
+        assert!(proven_gone(&first.holder.identity));
+
+        // Its keeper dies on its own: the holder stops Pi.
+        let second = holder_of_pi(&layout.data, "demo", pids(&bin)[1]).await;
+        let keeper = second.keeper.clone().unwrap().identity;
+        assert!(matches!(signal_process(&keeper, libc::SIGKILL), Ok(true)));
+        until("keeper_lost", || reasons().contains(&"keeper_lost")).await;
+        assert!(proven_gone(&second.host.clone().unwrap().identity));
+        until("the head to start again", || pids(&bin).len() == 3).await;
+
+        // Its holder dies while the module lives: the keeper stops Pi.
+        let third = holder_of_pi(&layout.data, "demo", pids(&bin)[2]).await;
+        assert!(!reasons().contains(&"holder_lost"));
+        assert!(matches!(
+            signal_process(&third.holder.identity, libc::SIGKILL),
+            Ok(true)
+        ));
+        until("holder_lost", || reasons().contains(&"holder_lost")).await;
+        assert!(proven_gone(&third.host.clone().unwrap().identity));
+        until("the head to start again", || pids(&bin).len() == 4).await;
+        hosted.release().await;
+
+        // Pi exits while no instance is attached: its holder reports it at the next hello.
+        let fourth = holder_of_pi(&layout.data, "demo", pids(&bin)[3]).await;
+        let before = reasons().len();
+        kill_hard(pids(&bin)[3]);
+        until("the detached Pi to be gone", || {
+            proven_gone(&fourth.host.clone().unwrap().identity)
+        })
+        .await;
+        assert_eq!(
+            reasons().len(),
+            before,
+            "a run ended with no instance attached"
+        );
+        let hosted = start_held(with_ends(2));
+        until("the detached exit's host_exited", || {
+            reasons()[before..].contains(&"host_exited")
+        })
+        .await;
+        until("the head to start again", || pids(&bin).len() == 5).await;
+        hosted.release().await;
+
+        // The daemon's containment kill: every process gone, no reason recorded.
+        let fifth = holder_of_pi(&layout.data, "demo", pids(&bin)[4]).await;
+        let before = reasons().len();
+        for identity in [
+            &fifth.holder.identity,
+            &fifth.keeper.clone().unwrap().identity,
+            &fifth.host.clone().unwrap().identity,
+        ] {
+            let _ = signal_process(identity, libc::SIGKILL);
+        }
+        until("the killed holder's record to be Gone", || {
+            crate::holder::record::absence(&fifth) == crate::holder::record::Absence::Gone
+        })
+        .await;
+        let hosted = start_held(with_ends(3));
+        until("host_gone_at_start", || {
+            reasons()[before..].contains(&"host_gone_at_start")
+        })
+        .await;
+        until("the head to start again", || pids(&bin).len() == 6).await;
+        hosted.shutdown().await;
+        let file = std::fs::canonicalize(&layout.session_file).unwrap();
+        for (ran_on, reason) in ended.lock().unwrap().iter() {
+            assert_eq!(
+                std::fs::canonicalize(ran_on).unwrap(),
+                file,
+                "{reason} named another session file"
+            );
+        }
     }
 
     /// A stand-in for Pi that lingers: once its stdin ends it notes that and keeps

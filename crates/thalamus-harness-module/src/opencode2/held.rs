@@ -42,6 +42,11 @@ impl Held {
         plugin: Option<PluginAnswerer>,
     ) -> Result<Self, String> {
         let attached = Attached::attach(dir, record, generation, wait, events, plugin).await?;
+        Self::from_attached(attached)
+    }
+
+    /// The server reached through `attached`, an attachment to its holder.
+    pub(crate) fn from_attached(attached: Attached) -> Result<Self, String> {
         let grant = attached
             .proxy
             .clone()

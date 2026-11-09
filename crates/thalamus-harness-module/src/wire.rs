@@ -468,6 +468,7 @@ async fn start_pi(
         generation,
         Arc::downgrade(&endpoint),
         health.clone(),
+        Arc::downgrade(runner),
     );
     Ok(Pi {
         hosted,

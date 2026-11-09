@@ -10,6 +10,11 @@
 //! refused attach is logged and never stops a head. The task starts Pi again, with a
 //! backoff, only once the holder reported Pi's end and the old holder, keeper and Pi are
 //! proven gone, and stops it the same way when the head is removed or the module stops.
+//!
+//! The runs on a head's Pi end only from its holder's evidence
+//! (`crate::runner::held_ends`): the holder's `exit` notice, the holder lost with Pi proven
+//! gone, or a holder record whose every process is proven gone. An adopted Pi counts as
+//! adopted only once it answers `get_state` through its holder; until then it is Unknown.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -26,6 +31,7 @@ use super::{folder, inventory, read_records, HeadRecord, LAUNCH_ENV};
 use crate::config::HostedHeadsConfig;
 use crate::holder::{
     attached::{Attached, End, HeldEvent, PluginAnswerer},
+    classify::{classify_found, Classification},
     client::Mutation,
     protocol::ExitNotice,
     record::{self, Absence, HolderRecord, PiEntry},
@@ -80,6 +86,39 @@ pub(crate) struct Settings {
     /// often an unknown head's holder is asked again ([`crate::holder::reask_every`]).
     pub hello_wait: Duration,
     pub reask: Duration,
+    /// Ends the runs on a head's Pi, by the session file Pi ran on, with a run-ending
+    /// reason; whether they were ended. `None` ends nothing (no runner, as in a test).
+    pub end_runs: Option<EndRuns>,
+}
+
+/// How a head's runs are ended ([`Settings::end_runs`]).
+pub(crate) type EndRuns = Arc<
+    dyn Fn(
+            PathBuf,
+            &'static str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// [`EndRuns`] through `runner` ([`crate::runner::Runner::end_held_runs`]).
+pub(crate) fn runner_ends(runner: std::sync::Weak<crate::runner::Runner>) -> EndRuns {
+    Arc::new(move |file: PathBuf, reason: &'static str| {
+        let runner = runner.clone();
+        Box::pin(async move {
+            let Some(runner) = runner.upgrade() else {
+                return true;
+            };
+            let host = crate::runner::held_ends::HeldHost::PiHead(file);
+            match runner.end_held_runs(&host, reason).await {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::warn!(target: "pi_hosted", %error, reason, "an ended head's runs couldn't be ended");
+                    false
+                }
+            }
+        })
+    })
 }
 
 /// What a head's task, or the supervisor, is told to do.
@@ -164,6 +203,7 @@ pub fn start(
     generation: u64,
     endpoint: std::sync::Weak<crate::pi_head::open::Endpoint>,
     health: Arc<crate::health::Health>,
+    runner: std::sync::Weak<crate::runner::Runner>,
 ) -> Hosted {
     let Some(hosted) = config else {
         let (listed, _) = read_records(&folder(&data));
@@ -196,6 +236,7 @@ pub fn start(
         health: Some(health),
         hello_wait: crate::holder::hello_wait(),
         reask: crate::holder::reask_every(),
+        end_runs: Some(runner_ends(runner)),
     })
 }
 
@@ -555,7 +596,19 @@ fn held_rpc(
     let generation = attached.generation;
     let (stdout, mut feed) = tokio::io::duplex(1 << 20);
     let (stdin, drain) = tokio::io::duplex(1 << 20);
-    let rpc = PiRpc::spawn_with_ids(name, format!("thalamus-g{generation}"), stdout, stdin);
+    // Each command's id is its holder op id, and the holder answers an op id it has seen
+    // from its op record without writing the line again. So every pipe takes ids of its
+    // own: a pipe made for a later attach at the same generation (after a lost link, or
+    // an adopted Pi that didn't serve yet) must not reuse an earlier pipe's ids.
+    static PIPES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pipe = PIPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let rpc = PiRpc::spawn_with_ids(
+        name,
+        format!("thalamus-g{generation}-p{pipe}"),
+        stdout,
+        stdin,
+    );
+    let reread = Arc::downgrade(&rpc);
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             match event {
@@ -566,9 +619,9 @@ fn held_rpc(
                         return;
                     }
                 }
-                // Pi's records since the last one taken are gone from the holder's buffer;
-                // the run state is read again as the next command's answers arrive.
-                HeldEvent::CatchUp => {}
+                // Pi's records since the last one taken are gone from the holder's buffer,
+                // and a busy flag read from them may be stale: Pi's state is read again.
+                HeldEvent::CatchUp => read_state_again(&reread),
             }
         }
         // The attachment ended: Pi's stdout, as this instance sees it, ends with it.
@@ -786,10 +839,81 @@ fn session_file_held(dir: &Path, record: &HeadRecord) -> Option<String> {
     })
 }
 
+/// Launch `record`'s Pi through a new holder, unless another head's holder on its session
+/// file isn't proven gone. Answers the attachment to the new holder, or `None` to try again
+/// once the wait this took is over (or because the head stops meanwhile).
+async fn launch_head(
+    dir: &Path,
+    record: &HeadRecord,
+    settings: &Settings,
+    name: &str,
+    failures: &mut u32,
+    stop: &mut watch::Receiver<Halt>,
+) -> Option<HeldHead> {
+    if let Some(other) = session_file_held(dir, record) {
+        tracing::info!(target: "pi_hosted", head = %name, %other,
+            "hosted Pi head waits: another head's Pi on its session file isn't proven gone");
+        let _ = pause(settings.reask.min(Duration::from_secs(1)), stop).await;
+        return None;
+    }
+    match launch(record, settings).await {
+        Ok(held) => Some(held),
+        Err(reason) => {
+            tracing::warn!(target: "pi_hosted", head = %name, %reason, "hosted Pi head did not start");
+            *failures = failures.saturating_add(1);
+            let _ = pause(restart_delay(*failures), stop).await;
+            None
+        }
+    }
+}
+
 /// Name head `name` on health while its state is unknown, or clear it.
 fn unknown(settings: &Settings, name: &str, reason: Option<String>) {
     if let Some(health) = &settings.health {
+        let reason = reason.map(|reason| format!("hosted Pi head {name} is unknown: {reason}"));
         health.host_for(&format!("pi-head:{name}"), reason);
+    }
+}
+
+/// Ask the Pi behind `rpc` for its state, on its own task: some of Pi's records were lost
+/// (the holder's buffer overflowed), so the busy flag read from them may be stale, and Pi's
+/// answer sets it again.
+pub(crate) fn read_state_again(rpc: &std::sync::Weak<PiRpc>) {
+    let Some(rpc) = rpc.upgrade() else {
+        return;
+    };
+    tokio::spawn(async move {
+        if let Err(error) = rpc.get_state().await {
+            tracing::warn!(target: "pi_hosted", %error,
+                "a held Pi head's state couldn't be read after a catch-up");
+        }
+    });
+}
+
+/// End the runs on the Pi that ran on `file` with `reason`: whether they were ended.
+async fn end_runs(settings: &Settings, file: &Path, reason: &'static str) -> bool {
+    match &settings.end_runs {
+        Some(end_runs) => end_runs(file.to_path_buf(), reason).await,
+        None => true,
+    }
+}
+
+/// The session file the Pi of holder record `found` ran on, else the head's listed one.
+fn ran_on(found: &HolderRecord, record: &HeadRecord) -> PathBuf {
+    found
+        .pi
+        .as_ref()
+        .map_or_else(|| record.session_file.clone(), |pi| pi.session_file.clone())
+}
+
+/// Whether an adopted head's Pi serves: it answers `get_state` through its holder within
+/// `wait`. A Pi whose keeper stopped between recording it and starting it, or one that
+/// never got as far as reading its RPC pipe, answers nothing.
+async fn serves(rpc: &PiRpc, wait: Duration) -> Result<(), String> {
+    match tokio::time::timeout(wait, rpc.get_state()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(format!("no answer to get_state within {wait:?}")),
     }
 }
 
@@ -811,12 +935,15 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
     let dir = crate::holder::holders_dir(&settings.data);
     let path = record::record_path(&dir, &host_id(&name));
     let mut failures = 0u32;
+    let mut adopted: Option<HeldHead> = None;
+    // This task saw the head's holder lost before its Pi was proven gone.
+    let mut lost_holder = false;
     loop {
         if *stop.borrow() != Halt::Run {
             return;
         }
         let found = match record::read_record(&path) {
-            Ok(found) => found.filter(|found| record::absence(found) != Absence::Gone),
+            Ok(found) => found,
             Err(error) => {
                 let reason = format!("its holder record can't be read: {error}");
                 tracing::warn!(target: "pi_hosted", head = %name, %reason, "hosted Pi head is unknown");
@@ -827,44 +954,101 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 continue;
             }
         };
-        let (held, launched) = match found {
-            Some(found) => match adopt(&found, &settings).await {
-                Ok(held) => (held, false),
-                Err(why) => {
-                    let reason = format!("its holder didn't answer: {why}");
-                    tracing::warn!(target: "pi_hosted", head = %name, %reason,
-                        "hosted Pi head is unknown; no second Pi starts, and its holder is asked again");
-                    unknown(&settings, &name, Some(reason));
+        let classified = match found {
+            None => Classification::Absent,
+            Some(found) => {
+                // An attach of the Pi waits (`503 recovering`) until it is adopted.
+                if let Some(pi) = &found.pi {
+                    settings
+                        .host
+                        .recovering_pi(&pi.launch_token_hash, pi.session_file.clone());
+                }
+                let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+                let hash = found
+                    .pi
+                    .as_ref()
+                    .map(|pi| pi.launch_token_hash.clone())
+                    .unwrap_or_default();
+                let classified = classify_found(
+                    &dir,
+                    found,
+                    settings.generation,
+                    settings.hello_wait,
+                    sender,
+                    Some(plugin_answerer(&settings, &hash)),
+                )
+                .await;
+                if let Classification::Live(attached) = classified {
+                    adopted = Some(HeldHead {
+                        attached: Arc::new(attached),
+                        hash,
+                        events,
+                    });
+                    Classification::Absent
+                } else {
+                    classified
+                }
+            }
+        };
+        let (held, launched) = match (adopted.take(), classified) {
+            (Some(held), _) => (held, false),
+            (None, Classification::Unknown(why)) => {
+                tracing::warn!(target: "pi_hosted", head = %name, reason = %why,
+                    "hosted Pi head is unknown; no second Pi starts, and its holder is asked again");
+                unknown(&settings, &name, Some(why));
+                if !pause(settings.reask, &mut stop).await {
+                    return;
+                }
+                continue;
+            }
+            (None, Classification::Ended(attached, notice)) => {
+                // Pi ended while no instance was attached: its runs end by that notice, and
+                // a new Pi starts once its holder, keeper and Pi are proven gone.
+                let file = ran_on(&attached.record, &record);
+                let reason = crate::runner::held_ends::reason_of(Some(notice.reason));
+                tracing::warn!(target: "pi_hosted", head = %name, reason, "hosted Pi head ended while the module was away");
+                let gone = attached.record.clone();
+                drop(attached);
+                unknown(&settings, &name, None);
+                let settled = end_runs(&settings, &file, reason).await
+                    && wait_gone(&gone, tokio::time::Instant::now() + STOP_BOUND).await;
+                if !settled && !pause(settings.reask, &mut stop).await {
+                    return;
+                }
+                continue;
+            }
+            (None, Classification::Gone(found)) => {
+                // Every process its holder recorded is proven gone: the runs on it end by
+                // the recorded reason before a new Pi starts.
+                let reason = if found.exit_reason.is_none() && lost_holder {
+                    crate::runner::held_ends::HOLDER_LOST
+                } else {
+                    crate::runner::held_ends::reason_of(found.exit_reason)
+                };
+                if !end_runs(&settings, &ran_on(&found, &record), reason).await {
                     if !pause(settings.reask, &mut stop).await {
                         return;
                     }
                     continue;
                 }
-            },
-            None => {
-                if let Some(other) = session_file_held(&dir, &record) {
-                    tracing::info!(target: "pi_hosted", head = %name, %other,
-                        "hosted Pi head waits: another head's Pi on its session file isn't proven gone");
-                    if !pause(settings.reask.min(Duration::from_secs(1)), &mut stop).await {
-                        return;
-                    }
-                    continue;
+                lost_holder = false;
+                match launch_head(&dir, &record, &settings, &name, &mut failures, &mut stop).await {
+                    Some(held) => (held, true),
+                    None if *stop.borrow() != Halt::Run => return,
+                    None => continue,
                 }
-                match launch(&record, &settings).await {
-                    Ok(held) => (held, true),
-                    Err(reason) => {
-                        tracing::warn!(target: "pi_hosted", head = %name, %reason, "hosted Pi head did not start");
-                        failures = failures.saturating_add(1);
-                        let delay = restart_delay(failures);
-                        if !pause(delay, &mut stop).await {
-                            return;
-                        }
-                        continue;
-                    }
+            }
+            (None, Classification::Absent | Classification::Live(_)) => {
+                match launch_head(&dir, &record, &settings, &name, &mut failures, &mut stop).await {
+                    Some(held) => (held, true),
+                    None if *stop.borrow() != Halt::Run => return,
+                    None => continue,
                 }
             }
         };
-        unknown(&settings, &name, None);
+        if launched {
+            unknown(&settings, &name, None);
+        }
         let HeldHead {
             attached,
             hash,
@@ -896,6 +1080,23 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
         }
         let began = tokio::time::Instant::now();
         let rpc = held_rpc(&name, attached.clone(), events);
+        if !launched {
+            // An adopted Pi counts only once it serves; until then it is Unknown, never
+            // stopped, and asked again.
+            if let Err(why) = serves(&rpc, settings.hello_wait).await {
+                let reason = format!("its Pi doesn't answer through its holder: {why}");
+                tracing::warn!(target: "pi_hosted", head = %name, pid, %reason,
+                    "hosted Pi head is unknown; no second Pi starts, and it is asked again");
+                unknown(&settings, &name, Some(reason));
+                drop(rpc);
+                drop(attached);
+                if !pause(settings.reask, &mut stop).await {
+                    return;
+                }
+                continue;
+            }
+            unknown(&settings, &name, None);
+        }
         let mut attach =
             settings
                 .host
@@ -923,6 +1124,12 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                     ran_for_s = began.elapsed().as_secs(),
                     "hosted Pi head exited"
                 );
+                let reason = crate::runner::held_ends::reason_of(Some(notice.reason));
+                while !end_runs(&settings, &ran_on(&attached.record, &record), reason).await {
+                    if !pause(settings.reask, &mut stop).await {
+                        return;
+                    }
+                }
                 // A new Pi starts only once the old holder, keeper and Pi are proven gone.
                 loop {
                     if wait_gone(&attached.record, tokio::time::Instant::now() + STOP_BOUND).await {
@@ -939,6 +1146,26 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 // Pi isn't known to have ended: the next pass adopts its holder again, or
                 // leaves the head Unknown. No second Pi starts meanwhile.
                 tracing::warn!(target: "pi_hosted", head = %name, pid, %why, "the held Pi head's holder attachment ended");
+                use crate::holder::classify::{holder_lost, HOLDER_LOSS_BOUND};
+                match holder_lost(&attached.record, HOLDER_LOSS_BOUND).await {
+                    // The holder and Pi are proven gone: Pi's runs end `holder_lost`.
+                    Some(true) => {
+                        // Its record, Gone once its keeper has exited, carries no reason.
+                        lost_holder = true;
+                        let file = ran_on(&attached.record, &record);
+                        while !end_runs(&settings, &file, crate::runner::held_ends::HOLDER_LOST)
+                            .await
+                        {
+                            if !pause(settings.reask, &mut stop).await {
+                                return;
+                            }
+                        }
+                    }
+                    // The holder is gone and Pi not proven gone yet: its runs stay open, and
+                    // end `holder_lost` once the record is Gone.
+                    Some(false) => lost_holder = true,
+                    None => {}
+                }
                 if !pause(Duration::from_millis(200), &mut stop).await {
                     return;
                 }

@@ -900,9 +900,33 @@ struct FeedState {
 /// `provider`'s feed for the module whose ledger is `ledger`, shared by everyone reading
 /// it. A process may hold several ledgers (tests do), so feeds are kept per ledger too; a
 /// feed holds its ledger, so the ledger's address names one ledger while the feed lives.
+type Feeds = HashMap<(usize, String), std::sync::Weak<LateFeed>>;
+static FEEDS: std::sync::OnceLock<std::sync::Mutex<Feeds>> = std::sync::OnceLock::new();
+
+/// End every feed of the module whose ledger is `ledger`, as its process exiting does: each
+/// poller stops at once instead of reading on until its sources lapse. A test that starts
+/// the module again in-process needs the old instance's ledger, and with it the store's
+/// lease, let go.
+#[cfg(test)]
+pub(crate) fn end_late_feeds(ledger: &SharedLedger) {
+    let feeds: Vec<Arc<LateFeed>> = FEEDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|((at, _), _)| *at == Arc::as_ptr(ledger) as usize)
+        .filter_map(|(_, feed)| feed.upgrade())
+        .collect();
+    for feed in feeds {
+        let mut state = feed.state();
+        state.sources.clear();
+        state.asked = true;
+        drop(state);
+        feed.kick.notify_waiters();
+    }
+}
+
 fn late_feed(ledger: &SharedLedger, provider: &str) -> Arc<LateFeed> {
-    type Feeds = HashMap<(usize, String), std::sync::Weak<LateFeed>>;
-    static FEEDS: std::sync::OnceLock<std::sync::Mutex<Feeds>> = std::sync::OnceLock::new();
     let mut feeds = FEEDS
         .get_or_init(Default::default)
         .lock()

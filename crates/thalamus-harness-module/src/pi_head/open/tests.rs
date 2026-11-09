@@ -212,6 +212,38 @@ pub(crate) fn refuse_plans(f: &Fixture) {
 pub(crate) fn name_senders(f: &Fixture) {
     f.source.senders.store(true, Ordering::SeqCst);
 }
+/// The module as a new process opens it after `f`'s instance went: everything `f` holds is
+/// dropped, including the store and its lease, and the store is opened again from its file,
+/// at a higher lease epoch, under a new Pi host, runner and endpoint. Nothing of the old
+/// instance's memory carries over, the store's included.
+pub(crate) async fn reopened(f: Fixture) -> Fixture {
+    let Fixture {
+        _dir,
+        store,
+        endpoint,
+        provider,
+        source,
+        health,
+        pi,
+    } = f;
+    let old = Arc::downgrade(&store);
+    drop((store, endpoint, provider, source, health, pi));
+    // The lease is the old instance's until the last of its handles is gone.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while old.strong_count() > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the old instance still holds the store: {} handles",
+            old.strong_count()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    fixture_in(_dir, |handle| Arc::new(handle))
+}
+/// The lease epoch of `f`'s store.
+pub(crate) fn epoch(f: &Fixture) -> u64 {
+    f.store.epoch()
+}
 /// The module after a restart: a new Pi host, runner and endpoint on `f`'s store, as a
 /// new module process makes them. Nothing of the old ones' memory carries over.
 pub(crate) fn restarted(f: &Fixture) -> Arc<Endpoint> {
@@ -953,7 +985,7 @@ pub(crate) fn captures(port: u16) -> Vec<Value> {
 
 /// Lets the stand-in model service's `HOLD_TURN` reply that is holding its second piece
 /// go on, or the next one to reach its hold.
-fn release_held_reply(port: u16) {
+pub(crate) fn release_held_reply(port: u16) {
     let status = std::process::Command::new("curl")
         .args([
             "-s",

@@ -1332,6 +1332,24 @@ impl PiHeadHost {
 
 #[async_trait]
 impl Host for PiHeadHost {
+    /// A session whose entries live in the session file of a Pi this module hosts, adopted
+    /// or still recovering: that Pi runs under its holder. A Pi the person runs is not.
+    fn holder_managed(
+        &self,
+        content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> bool {
+        let Some(crate::runner::store::harness_content::ContentLocator::Pi { file, .. }) = content
+        else {
+            return false;
+        };
+        let canonical = std::fs::canonicalize(file).ok();
+        self.hosted
+            .lock()
+            .unwrap()
+            .values()
+            .any(|pi| &pi.session_file == file || canonical.as_ref() == Some(&pi.session_file))
+    }
+
     /// The extension renders each model request from the view's render plan.
     fn renders_compaction(&self) -> bool {
         true

@@ -130,6 +130,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_heads_busy_and_idle_come_from_rpc",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_stop_cancels_the_turn_and_drops_a_queued_steer",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back",
+    # The same on Pi: a turn in flight finishes under its run id after a start that opens
+    # the store again and adopts the held Pi; Pi killed ends a run host_exited, its holder
+    # killed ends one holder_lost.
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evidence",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_whose_attach_is_refused_runs_until_its_deadline",
     # The same setup: a tool call held by its provider when the module stops is answered
@@ -322,6 +326,12 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_start_adopts_the_held_server_and_starts_none_while_it_is_unknown",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_stop_ends_only_the_server_through_its_holder",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_launch_on_a_held_state_tree_is_refused",
+    # A turn in flight when the module stops keeping its hosts finishes under its run id
+    # after a start that opens the store again and adopts the server; runs end only from
+    # the holder's evidence, each `interrupted` with its reason (holder_lost, keeper_lost,
+    # host_exited, host_gone_at_start).
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_turn_in_flight_finishes_under_its_run_id_across_a_restart",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_runs_end_by_their_holders_evidence_with_its_reason",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_model_switch_starts_no_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_selection",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_foreign_agent_is_refused_then_replaced",

@@ -41,6 +41,7 @@
 //! identity means no host ran.
 
 pub(crate) mod attached;
+pub(crate) mod classify;
 pub mod client;
 pub mod host_calls;
 mod overrides;

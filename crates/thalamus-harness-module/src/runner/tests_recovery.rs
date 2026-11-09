@@ -251,6 +251,89 @@ async fn a_closed_route_ends_its_subscriptions() {
     let _ = control.await;
 }
 
+/// The runs a held host had taken end `interrupted` with the reason its holder's evidence
+/// names, each with its `run_ended`, once: here the shared OpenCode 2 server's. A Pi
+/// head's end reaches only the sessions on its own session file, so it leaves this run
+/// alone.
+#[tokio::test]
+async fn a_held_hosts_end_ends_its_taken_runs_with_its_reason() {
+    use super::held_ends::{HeldHost, HOLDER_LOST, KEEPER_LOST};
+    let f = fixture();
+    let sent = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    f.observe(&key).await;
+    let run = |f: &Fixture| {
+        let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
+        let run = runs
+            .into_iter()
+            .find(|run| run.run_id == sent["run_id"])
+            .unwrap();
+        (run.state, run.reason)
+    };
+    assert_eq!(run(&f), ("active".to_owned(), None));
+    let elsewhere = HeldHost::PiHead("/nowhere/session.jsonl".into());
+    assert!(f
+        .runner
+        .end_held_runs(&elsewhere, KEEPER_LOST)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(run(&f), ("active".to_owned(), None));
+    let ended = f
+        .runner
+        .end_held_runs(&HeldHost::Opencode2, HOLDER_LOST)
+        .await
+        .unwrap();
+    assert_eq!(ended, [sent["run_id"].as_str().unwrap()]);
+    assert_eq!(
+        run(&f),
+        ("interrupted".to_owned(), Some(HOLDER_LOST.to_owned()))
+    );
+    let events = f.runner.store.events_after(&key, None, 1000).unwrap();
+    let run_ended = |reason: &str| {
+        events.iter().any(|(_, event)| {
+            event["event"] == "run_ended"
+                && event["run_id"] == sent["run_id"]
+                && event["state"] == "interrupted"
+                && event["reason"] == reason
+        })
+    };
+    assert!(run_ended(HOLDER_LOST), "no run_ended for the ended run");
+    // A second report of the same end finds nothing left to end.
+    assert!(f
+        .runner
+        .end_held_runs(&HeldHost::Opencode2, HOST_EXITED)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        run(&f),
+        ("interrupted".to_owned(), Some(HOLDER_LOST.to_owned()))
+    );
+}
+
+/// Each end a holder records maps to the one run reason it means.
+#[test]
+fn each_recorded_holder_end_maps_to_its_run_reason() {
+    use super::held_ends::{reason_of, HOST_GONE_AT_START, KEEPER_LOST};
+    use crate::holder::record::ExitReason;
+    for (recorded, reason) in [
+        (Some(ExitReason::HostExited), HOST_EXITED),
+        (Some(ExitReason::KeeperLost), KEEPER_LOST),
+        (Some(ExitReason::Stopped), RUNNER_SHUTDOWN),
+        (Some(ExitReason::OrphanStop), HOST_GONE_AT_START),
+        (None, HOST_GONE_AT_START),
+    ] {
+        assert_eq!(reason_of(recorded), reason, "{recorded:?}");
+    }
+    assert_eq!(super::held_ends::HOLDER_LOST, "holder_lost");
+    assert_eq!(KEEPER_LOST, "keeper_lost");
+    assert_eq!(HOST_GONE_AT_START, "host_gone_at_start");
+}
+
 /// A stop that keeps every host but Claude Code seals only Claude Code's sessions: an
 /// active run of another harness stays active through that seal, and the same seal named
 /// for its own harness ends it `interrupted`/`runner_shutdown`, with its `run_ended`.

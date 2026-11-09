@@ -357,7 +357,35 @@ impl Rig {
             health: None,
             hello_wait: Duration::from_secs(10),
             reask: Duration::from_secs(1),
+            end_runs: Some(super::super::supervise::runner_ends(
+                std::sync::Arc::downgrade(&open_tests::runner(&self.f)),
+            )),
         }
+    }
+
+    /// The module goes, keeping its heads, and starts again as a new process would: the
+    /// supervisor lets each head's holder go, the endpoint stops listening, everything the
+    /// old instance holds is dropped with the store's lease, and a new instance comes up over
+    /// the store opened again from its file. It registers the held heads as recovering,
+    /// listens on the same discovery file, runs its recovery, and starts a supervisor at the
+    /// next generation, which adopts the held Pi.
+    async fn reopen(&mut self, hosted: Hosted) -> Hosted {
+        hosted.release().await;
+        drop(self.listener.take());
+        let placeholder = open_tests::fixture();
+        let old = std::mem::replace(&mut self.f, placeholder);
+        self.f = open_tests::reopened(old).await;
+        let host = open_tests::host(&self.f);
+        crate::pi_hosted::recovering(&self.data, &host);
+        self.listener = Some(
+            listen(self.f.endpoint.clone(), self.discovery.clone())
+                .await
+                .unwrap(),
+        );
+        tokio::spawn(open_tests::runner(&self.f).background_recovery());
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        start_with(self.settings(host))
     }
 
     /// Starts the head and waits until its Pi has attached.
@@ -728,6 +756,114 @@ async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
     .await;
     let status = open_tests::run_end(&runner, &core, &next["run_id"]).await;
     assert_eq!(status["state"], "completed", "{status}");
+    hosted.shutdown().await;
+}
+
+/// The holder record of the rig's head.
+fn head_holder(data: &std::path::Path) -> crate::holder::record::HolderRecord {
+    crate::holder::record::read_record(&crate::holder::record::record_path(
+        &crate::holder::holders_dir(data),
+        "pi-demo",
+    ))
+    .unwrap()
+    .expect("the head's holder record")
+}
+
+/// A turn in flight when the module stops keeping its heads finishes after the next start
+/// under its original run id, on the same Pi: the new instance, over the store opened again
+/// from its file and with nothing of the old instance's memory, adopts the Pi its holder
+/// kept once Pi answers through it, the extension attaches to it again, and the turn's end
+/// comes from Pi. Then runs end only from the holder's evidence, each `interrupted` with its
+/// reason: Pi killed mid-turn (`host_exited`, its holder's report), and the holder killed
+/// mid-turn, after which its keeper stops Pi (`holder_lost`, once Pi is proven gone).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evidence() {
+    use thalamus_harness::process_identity::{proven_gone, signal_process};
+    let mut rig = rig().await;
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "across", "prompt": "HOLD_TURN across a restart"}),
+    )
+    .await;
+    rig.requested("HOLD_TURN across").await;
+    let pi = running_pid(&rig.data).unwrap();
+    let identity = read_identity(pi).unwrap().unwrap();
+    let holder = head_holder(&rig.data).holder;
+    let epoch = open_tests::epoch(&rig.f);
+    drop(runner);
+
+    let hosted = rig.reopen(hosted).await;
+    assert!(
+        open_tests::epoch(&rig.f) > epoch,
+        "the store wasn't opened again"
+    );
+    let runner = open_tests::runner(&rig.f);
+    until(
+        "the extension to attach to the restarted module",
+        60,
+        &rig.stderr,
+        || open_tests::attached(&rig.f, &rig.session),
+    )
+    .await;
+    assert_eq!(
+        read_identity(pi).unwrap(),
+        Some(identity.clone()),
+        "the restart replaced Pi"
+    );
+    assert_eq!(
+        head_holder(&rig.data).holder,
+        holder,
+        "a second holder started"
+    );
+    open_tests::release_held_reply(rig.mock.1);
+    // Read by the run id the send named before the restart.
+    let status = ended(&runner, &core, &turn["run_id"], 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(status["reason"].is_null(), "{status}");
+    assert_eq!(running_pid(&rig.data), Some(pi), "a second Pi started");
+
+    // Pi is killed mid-turn: its holder reports Pi's exit.
+    let run = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "pi-killed", "prompt": "HOLD_TURN while Pi is killed"}),
+    )
+    .await;
+    rig.requested("HOLD_TURN while Pi").await;
+    assert!(matches!(signal_process(&identity, libc::SIGKILL), Ok(true)));
+    let status = ended(&runner, &core, &run["run_id"], 60).await;
+    assert_eq!(status["state"], "interrupted", "{status}");
+    assert_eq!(status["reason"], "host_exited", "{status}");
+
+    // The holder is killed mid-turn: its keeper stops Pi.
+    until("the head's Pi to start again", 60, &rig.stderr, || {
+        running_pid(&rig.data).is_some_and(|now| now != pi)
+            && open_tests::attached(&rig.f, &rig.session)
+    })
+    .await;
+    let record = head_holder(&rig.data);
+    let second = record.host.clone().unwrap().identity;
+    let run = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "holder-killed", "prompt": "HOLD_TURN while its holder is killed"}),
+    )
+    .await;
+    rig.requested("HOLD_TURN while its holder").await;
+    assert!(matches!(
+        signal_process(&record.holder.identity, libc::SIGKILL),
+        Ok(true)
+    ));
+    let status = ended(&runner, &core, &run["run_id"], 60).await;
+    assert_eq!(status["state"], "interrupted", "{status}");
+    assert_eq!(status["reason"], "holder_lost", "{status}");
+    assert!(proven_gone(&second), "the run ended before its Pi was gone");
     hosted.shutdown().await;
 }
 

@@ -950,6 +950,14 @@ impl Runner {
         {
             return Ok(());
         }
+        if self
+            .host_for(&session)?
+            .holder_managed(session.content.as_ref())
+        {
+            return self
+                .recover_held_session(session_ref, session, &mut _guard)
+                .await;
+        }
         if let Err(failure) = self
             .session_io(
                 session_ref,
@@ -989,6 +997,48 @@ impl Runner {
         if self.cut_work_pending(session_ref)? {
             drop(_guard.take());
             self.prepare_window(session_ref).await?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::recover_session`] for a session on a host its holder keeps, which outlived
+    /// the old instance and was adopted, never launched again: the session resumes on it as
+    /// the host knows it now (OpenCode 2's adopted server, a Pi head attached again). A host
+    /// that doesn't know the session yet (its server Unknown, its Pi not attached again)
+    /// leaves the session as it is with its runs open, and it resumes once the host knows
+    /// it. Nothing is sealed or cut, and only the members the resume changed are written,
+    /// onto the record as the store holds it then. The runs end from the host's own
+    /// evidence as the observation reads it, never from the restart.
+    async fn recover_held_session(
+        &self,
+        session_ref: &str,
+        mut session: SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<(), Error> {
+        let read = session.clone();
+        match self
+            .session_io(session_ref, guard, self.relaunch(session_ref, &mut session))
+            .await?
+        {
+            Ok(()) => {
+                session.relaunch_failure = None;
+                session.parked = false;
+                let patch = super::record_patch::RecordPatch::between(&read, &session);
+                self.write_patch(session_ref, &patch, |_, _| Ok(()))?;
+            }
+            Err(failure) if !failure.permanent => return Err(failure.into()),
+            Err(failure) => {
+                tracing::info!(target: "runner", session_ref, reason = %failure.reason,
+                    "a session on a held host resumes once its host knows it again");
+            }
+        }
+        // Recovery is done once the session resumed: it seals nothing, so its first
+        // observation is an ordinary one, which every operation and the watcher run again.
+        // One that fails (the session changed meanwhile, as when the held host's end ended
+        // its runs) leaves the session recovered rather than waiting on a retry.
+        if let Err(error) = self.observe_inner(session_ref, false, guard).await {
+            tracing::info!(target: "runner", session_ref, %error,
+                "a held session's first observation after the restart runs again later");
         }
         Ok(())
     }
@@ -1104,6 +1154,12 @@ impl Runner {
         let Some(host) = session.host.clone() else {
             return Ok(host::HostState::Unknown);
         };
+        // A host its holder keeps outlived any restart: its runs end from its own evidence,
+        // never from a restart's inference, and it is never launched again.
+        let held = self
+            .host_for(&session)?
+            .holder_managed(session.content.as_ref());
+        let recovering = recovering && !held;
         // Taken before the host's state, so a message a step creates after that read
         // can't be mistaken for one left behind; see `retire_abandoned`.
         let unfinished_assistants = self.store.read(session_ref, |tx| {
@@ -1127,6 +1183,7 @@ impl Runner {
             state,
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted)
         ) && session.ended_reason.is_none()
+            && !held
         {
             if self
                 .park_quiescent(session_ref, &mut session, guard, true)
@@ -1176,7 +1233,10 @@ impl Runner {
         let state = match state {
             _ if session.ended_reason.is_some() => host::HostState::Ended,
             Ok((state, _)) => state,
-            Err(thalamus_harness::read_surface::ReadError::NotAdmitted) => host::HostState::Ended,
+            // A held host that doesn't know the session yet may still be adopted.
+            Err(thalamus_harness::read_surface::ReadError::NotAdmitted) if !held => {
+                host::HostState::Ended
+            }
             Err(_) => host::HostState::Unknown,
         };
         // No step runs on an idle or ended host, so no call of it is out.
