@@ -218,6 +218,8 @@ impl Rig {
                     "probe": {"name": "Probe", "limit": {"context": 32768, "output": 1024}},
                     "blind": {"name": "Blind", "limit": {"context": 32768, "output": 1024},
                         "modalities": {"input": ["text"], "output": ["text"]}},
+                    // `wide` holds a long window ([`wide_model`]).
+                    "wide": {"name": "Wide", "limit": {"context": 1_000_000, "output": 32_000}},
                 },
             }},
         });
@@ -491,6 +493,14 @@ impl Rig {
 
 pub(super) fn model() -> Value {
     json!({"provider": "probe", "model": "probe"})
+}
+
+/// A stand-in model with a window of 1,000,000 tokens, for a head whose compaction
+/// provider's view keeps more history than `probe`'s 32,768 tokens hold. The runner never
+/// sends a request over the model's usable window that the provider brought no view for,
+/// so a view that is to go out as it is must fit the model, as Magic Context's views do.
+fn wide_model() -> Value {
+    json!({"provider": "probe", "model": "wide"})
 }
 
 /// The tool names a captured model request offered, sorted.
@@ -7955,6 +7965,11 @@ impl CostHead {
     /// Start and adopt a head on seeded session `id` with a compaction plan, and wait until
     /// the runner holds its newest message. Also returns the module's CPU for that intake.
     async fn start(rig: &Rig, id: &str, size: usize) -> (Self, u64) {
+        Self::start_on(rig, id, size, model()).await
+    }
+
+    /// [`Self::start`], with the head running on `model`.
+    async fn start_on(rig: &Rig, id: &str, size: usize, model: Value) -> (Self, u64) {
         let binding = rig.binding(id);
         let mut managed = plan(&["prefrontal-core"]);
         managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
@@ -7962,7 +7977,7 @@ impl CostHead {
             .call(
                 &binding,
                 "harness.host_start",
-                json!({"send_id": "start", "plan": managed, "model": model()}),
+                json!({"send_id": "start", "plan": managed, "model": model}),
             )
             .await;
         assert_eq!(started["started"], true, "{started}");
@@ -9180,7 +9195,10 @@ impl tracing::Subscriber for StepAnswers {
 /// carrying about 3 KB of text; each is adopted under a compaction provider whose view
 /// keeps the newest 100, 500 or 1,000 messages. Every turn adds a prompt and a reply, and
 /// goes through the runner's `session.send` and the plugin's step route as in production;
-/// a new view cuts back to the same size every `COST_EVERY` turns. Each step's time is
+/// a new view cuts back to the same size every `COST_EVERY` turns. The heads run on a
+/// model whose window holds even the 1,000-message view ([`wide_model`]): the runner
+/// withholds a request over the model's window that the provider brought no view for, so
+/// each view here fits the model, as Magic Context's do. Each step's time is
 /// read from the `step answer` line the module logs for it (the whole answer, and its
 /// compaction part), and each turn's requests to the server from the reads of the
 /// window, with the module's CPU for the whole turn. `THALAMUS_COST_TURNS` measured turns
@@ -9225,7 +9243,7 @@ async fn opencode2_step_compaction_cost_by_window_size() {
     // A restart opens a new runner, which takes the scripted provider again.
     super::test_providers::attach_to_runner(&rig.runner, &rig.store, &mc);
     for window in windows {
-        let (mut head, _) = CostHead::start(&rig, &id(window), SIZE).await;
+        let (mut head, _) = CostHead::start_on(&rig, &id(window), SIZE, wide_model()).await;
         let native = native_of(&rig, &head.binding);
         // The requests reads of the window made to the server, and the messages they took.
         let reads = || {

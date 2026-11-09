@@ -5888,7 +5888,10 @@ fn pi_turns_sized(
 /// size renders the same window, and only the history before the cut differs. 200
 /// measured steps per size after 3 warm-up steps, which shows whether what a longer
 /// history adds is constant or grows with it. The step that runs Setup, the first view's
-/// handover, the first step under it and each later handover are reported apart. Prints
+/// handover, the first step under it and each later handover are reported apart. Where
+/// the whole history is over the model's window, the step that runs Setup asks the
+/// provider for a view, and the provider answers with the view the handover after the
+/// step brings again under the next version (`setup_step_ride_brought_a_view`). Prints
 /// the median, the 95th percentile, peak memory and every step's CPU. Run in release mode
 /// with `--nocapture`; `THALAMUS_COST_SIZES` (comma-separated) measures only those sizes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6008,33 +6011,36 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
         // The provider's view: a summary at the start, and a cut that keeps the newest
         // `KEPT` entries of `total`. Each turn is four entries, so the cut falls on a
         // turn's final reply and never splits a tool call from its result.
+        let view_of = |total: usize, version: u64| {
+            View::seal(
+                version,
+                vec![
+                    Edit::new(
+                        1,
+                        EditOp::Insert {
+                            at: InsertAt::Start,
+                            message: InsertedMessage::new(
+                                "head",
+                                Role::User,
+                                vec!["summary".into()],
+                            ),
+                        },
+                    ),
+                    Edit::new(
+                        version,
+                        EditOp::Cut {
+                            through: format!("e{}", total - KEPT - 1),
+                        },
+                    ),
+                ],
+            )
+        };
         let mut version = 0u64;
         let hand_over = |total: usize, version: u64| {
             let runner = runner.clone();
             let provider = provider.clone();
+            let view = view_of(total, version);
             async move {
-                let view = View::seal(
-                    version,
-                    vec![
-                        Edit::new(
-                            1,
-                            EditOp::Insert {
-                                at: InsertAt::Start,
-                                message: InsertedMessage::new(
-                                    "head",
-                                    Role::User,
-                                    vec!["summary".into()],
-                                ),
-                            },
-                        ),
-                        Edit::new(
-                            version,
-                            EditOp::Cut {
-                                through: format!("e{}", total - KEPT - 1),
-                            },
-                        ),
-                    ],
-                );
                 let cpu = process_cpu_us();
                 let accepted = call_as(
                     &runner,
@@ -6052,7 +6058,20 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
             "pi step cost: entries={size} after handover rss_kib={}",
             resident()
         );
+        // The step that runs Setup renders the whole history. From 150,000 entries on,
+        // that is over the model's window, so the step first asks the provider for a view
+        // (an `over_limit` ride), and the runner never sends such a request unless the
+        // ride brings one. The provider answers with its first view, as Magic Context
+        // does for a session too long to fit. At 1,000 entries the history fits, no ride
+        // is asked, and the first view comes in the handover after the step.
+        *mc.ride_view.lock().unwrap() = Some(json!(view_of(size, 1)));
         let (setup_cpu, _) = step(1, Vec::new()).await;
+        // Every later view comes in a handover.
+        mc.ride_view.lock().unwrap().take();
+        let setup_ride = !mc.calls_to("compaction.ride").is_empty();
+        if setup_ride {
+            version = 1;
+        }
         eprintln!(
             "pi step cost: entries={size} after setup step rss_kib={}",
             resident()
@@ -6117,7 +6136,7 @@ async fn pi_step_cost_at_1k_and_150k_entries() {
         let mut sorted = cpus.clone();
         sorted.sort_unstable();
         let at = |q: f64| sorted[((sorted.len() as f64 - 1.0) * q).round() as usize];
-        eprintln!("pi step cost: entries={size} setup_step_cpu_us={setup_cpu} first_view_handover_cpu_us={first_handover} first_step_under_a_view_cpu_us={applies_cpu}");
+        eprintln!("pi step cost: entries={size} setup_step_cpu_us={setup_cpu} first_view_handover_cpu_us={first_handover} first_step_under_a_view_cpu_us={applies_cpu} setup_step_ride_brought_a_view={setup_ride}");
         eprintln!("pi step cost: entries={size} later_view_handovers_cpu_us={handovers:?}");
         // The process's peak resident memory so far, where the system reports it.
         let peak = std::fs::read_to_string("/proc/self/status")
