@@ -234,10 +234,13 @@ pub fn environment(folder: &Path) -> BTreeMap<String, String> {
             RUN_SELECTION_ENV.to_owned(),
             path(run_selection_file(folder)),
         ),
-        // Neither `/compact` nor automatic compaction may run: this host doesn't serve
-        // compaction, and a compaction Claude Code ran itself would rewrite the history
-        // the runner holds.
-        ("DISABLE_COMPACT".to_owned(), "1".to_owned()),
+        // Claude Code never compacts on its own: a compaction it ran itself would rewrite
+        // the history the runner holds. `/compact` stays a command, so the host can write
+        // the runner's compaction markers through it. A person's `/compact` never reaches
+        // it as one: the host escapes a prompt Claude Code would take for a command
+        // ([`super::stream::prompt_text`]). `DISABLE_COMPACT` would turn the runner's
+        // `/compact` line into text the model reads instead.
+        ("DISABLE_AUTO_COMPACT".to_owned(), "1".to_owned()),
         // Write the request journal whatever Claude Code's own feature flags say: the
         // session's history is read from it.
         ("CLAUDE_CODE_ELEGANT_MEADOW".to_owned(), "1".to_owned()),
@@ -564,7 +567,10 @@ pub(crate) mod tests {
         );
         assert!(env["XDG_CONFIG_HOME"].starts_with("/data/claude-code/sessions/s/home"));
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4100");
-        assert_eq!(env["DISABLE_COMPACT"], "1");
+        // Claude Code never compacts by itself, and `/compact` stays a command for the
+        // host's markers: `DISABLE_COMPACT` would turn the marker line into model text.
+        assert_eq!(env["DISABLE_AUTO_COMPACT"], "1");
+        assert!(!env.contains_key("DISABLE_COMPACT"));
         assert_eq!(env["CLAUDE_CODE_ELEGANT_MEADOW"], "1");
         assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
         assert_eq!(env["ANTHROPIC_API_KEY"], "thalamus-launch-0123");
