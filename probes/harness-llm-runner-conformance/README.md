@@ -171,10 +171,6 @@ OpenCode or daemon:
 No full-suite result against OpenCode 2.2.3 and kit 0.17.38 is recorded here; run the
 kit before quoting a verdict.
 
-Kit 0.17.38 is not on crates.io yet. Until it is, `Cargo.lock` still records 0.17.36,
-so the `--locked` commands below fail; a run takes the kit from a packaged `.crate` of
-the unpublished source instead.
-
 The workspace's own checks:
 
 ```sh
