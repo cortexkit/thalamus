@@ -1,5 +1,6 @@
 //! A main-thread request of a session whose plan names a compaction provider, rendered
-//! from the session's compaction view (design `claude-code-compaction`, section 2).
+//! from the session's compaction view, as
+//! `.cortexkit/internal-docs/designs/claude-code-compaction.md` (section 2) lays out.
 //!
 //! For each such request the gateway:
 //! 1. takes Claude Code's compaction marker out of the request's first message, when it
@@ -31,7 +32,8 @@ use std::time::{Duration, Instant};
 
 /// The record Claude Code 2.1.318 merges after a compaction marker, first: the caveat
 /// Claude Code writes before a command's own records, as its session file holds it
-/// (investigation `claude-code-2.1.318-compaction`, section 3).
+/// (`.cortexkit/internal-docs/investigations/claude-code-2.1.318-compaction.md`,
+/// section 3).
 pub(super) const CAVEAT_RECORD: &str = "<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request, and its output goes straight to the user. It's recorded here as context for later messages.</local-command-caveat>";
 
 /// The record Claude Code 2.1.318 merges third: the compaction command's output. The space
@@ -86,9 +88,9 @@ pub(super) struct Refused {
 /// The messages of a request rendered from the session's compaction view.
 #[derive(Debug)]
 pub(super) struct Compacted {
-    /// The request with its tools and messages as the model sees them, Claude Code's image
-    /// notes out on a session whose host-text rules say so: what the plan text and output
-    /// cap are then rendered into.
+    /// The request with its tools and messages as the model sees them, and Claude Code's
+    /// image notes out on a session that takes them out ([`HostedSession::image_notes`]):
+    /// what the plan text and output cap are then rendered into.
     pub body: Vec<u8>,
     /// The `after` of every plan note whose message the request doesn't carry.
     pub missing: Vec<String>,

@@ -176,8 +176,8 @@ fn text_block(text: &str) -> String {
 }
 
 /// The first message Claude Code 2.1.318 sends after `/compact <marker>`: the marker and
-/// the command's three records merged with the next prompt's blocks `next` (investigation
-/// `claude-code-2.1.318-compaction`, section 4).
+/// the command's three records merged with the next prompt's blocks `next`
+/// (`.cortexkit/internal-docs/investigations/claude-code-2.1.318-compaction.md`, section 4).
 fn merged(marker: &WrittenMarker, next: &[String]) -> String {
     let text = marker_text(marker);
     let follows = next

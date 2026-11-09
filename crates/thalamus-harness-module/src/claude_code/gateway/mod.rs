@@ -228,10 +228,10 @@ pub struct KnownMessage {
     /// The entry's ordinal in the session's transcript, as the render plan numbers it.
     pub ordinal: u64,
     /// The contract part id of each of the message's content blocks, in order, with string
-    /// content read as one text block and, on a session whose host-text rules say so,
-    /// Claude Code's image notes taken out. `None` for a block that is no part of this
-    /// entry: a `tool_result` (it belongs to its call's tool part, in the answer just
-    /// before it), or a block that carries nothing.
+    /// content read as one text block and, on a session that takes Claude Code's image
+    /// notes out ([`HostedSession::image_notes`]), those notes taken out. `None` for a
+    /// block that is no part of this entry: a `tool_result` (it belongs to its call's tool
+    /// part, in the answer just before it), or a block that carries nothing.
     pub parts: Vec<Option<String>>,
 }
 
