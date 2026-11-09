@@ -928,9 +928,10 @@ async fn real_hosted_pi_head_waits_for_its_module_before_its_next_model_request(
             .count()
     };
     // The first reply finishes; its tool call fails without the module, and Pi wants the
-    // run's next request at once.
+    // run's next request at once. The module stays away for longer than a model request's
+    // own bound (head/step.ts `STEP_DEADLINE_MS`, 30 s), which the outage replaces.
     open_tests::release_held_reply(rig.mock.1);
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    tokio::time::sleep(Duration::from_secs(40)).await;
     assert_eq!(
         asked(&rig),
         1,
@@ -973,7 +974,13 @@ async fn real_hosted_pi_head_unattached_runs_no_agent() {
     let calls = open_tests::captures(rig.mock.1).len();
     open_tests::refuse_plans(&rig.f);
     let host = open_tests::host(&rig.f);
-    let hosted = start_with(rig.settings(host.clone()));
+    // A Pi this instance launched that never attaches is stopped once its attach deadline
+    // (30 s by default) passes, a different rule from the one tested here. The deadline is
+    // moved past the test's end so the Pi is still running when the test looks, however
+    // long Pi takes to start.
+    let mut settings = rig.settings(host.clone());
+    settings.attach_within = Duration::from_secs(120);
+    let hosted = start_with(settings);
     until("the Pi's attach to be refused", 30, &rig.stderr, || {
         host.attach_states()
             .iter()
