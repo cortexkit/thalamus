@@ -866,7 +866,14 @@ impl Runner {
                 }
             }
         }
-        self.commit_change(session_ref, session, &pending, pending.tools_changed)?;
+        let run_id = self.active_run_id(session_ref);
+        self.commit_change(
+            session_ref,
+            session,
+            &pending,
+            pending.tools_changed,
+            run_id,
+        )?;
         self.set_up_added_provider(session_ref, &pending).await;
         Ok(true)
     }
@@ -889,13 +896,15 @@ impl Runner {
     }
 
     /// Put `pending` in effect on `session`, whose host now runs it, and record it.
-    /// `restarted` says whether its host was restarted on it.
+    /// `restarted` says whether its host was restarted on it; `run_id` names the run it
+    /// applies to, when the runner knows it.
     fn commit_change(
         &self,
         session_ref: &str,
         mut session: SessionRecord,
         pending: &PendingPlan,
         restarted: bool,
+        run_id: Option<String>,
     ) -> Result<(), crate::Error> {
         let system_changed = session.launch.bootstrap.system.as_deref()
             != pending.system.as_deref().map(String::as_str);
@@ -963,7 +972,6 @@ impl Runner {
         session.change.pending_since_ms = None;
         session.change.ride_due |= surface_changed;
         let now = self.now();
-        let run_id = self.active_run_id(session_ref);
         self.store.write(session_ref, |tx| {
             if drop_prefix {
                 tx.drop_system_prefix()?;
@@ -1127,7 +1135,20 @@ impl Runner {
                 }
                 surface(&applied)
             };
-            self.commit_change(session_ref, session, &pending, false)
+            // The change applies to the run the host is starting, which the runner holds
+            // active only once that run's prompt lands. A run it holds active that already
+            // made a model request is an earlier one whose end it hasn't seen yet (Pi starts
+            // its next run without waiting for that, `plan_notes::RunStart::Host`), so the
+            // change names no run then.
+            let requested = session
+                .change
+                .last_request
+                .as_ref()
+                .and_then(|mark| mark.run_id.clone());
+            let run_id = self
+                .active_run_id(session_ref)
+                .filter(|run| Some(run) != requested.as_ref());
+            self.commit_change(session_ref, session, &pending, false, run_id)
                 .map_err(|error| Refusal::transient(&error.to_string()))?;
             self.set_up_added_provider(session_ref, &pending).await;
             return Ok(applied);

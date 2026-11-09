@@ -1073,6 +1073,16 @@ impl Runner {
         let lineage = self.session(session_ref).unwrap().unwrap().lineage;
         person_run_id(session_ref, &lineage, mid)
     }
+
+    /// The session events `session_ref` has stored, oldest first.
+    pub(crate) fn event_log(&self, session_ref: &str) -> Vec<Value> {
+        self.store
+            .events_after(session_ref, None, 100_000)
+            .unwrap()
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect()
+    }
 }
 
 /// Lay the facts a host reported about the model step that wrote a message (see

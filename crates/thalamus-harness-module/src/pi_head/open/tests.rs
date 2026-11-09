@@ -3322,6 +3322,146 @@ async fn real_pi_head_applies_a_plan_change_at_the_next_run() {
     );
 }
 
+/// Pi starts its next run before the runner has seen the previous one end: the extension
+/// reports a run's final reply after Pi settles, and Pi doesn't wait for that report before
+/// it starts the next run. That run still asks for its surface from Pi's
+/// `before_agent_start`, once, before its first request, so a deferred plan change reaches
+/// its reconcile point there when the run goes to another model, though the runner still
+/// holds the previous run active. The change applies to the run Pi is starting and names
+/// no run, since that run hasn't landed yet; the lingering run is left alone, ends by its
+/// own reply, and ends in the event log before the next run starts.
+#[tokio::test]
+async fn a_run_pi_starts_before_the_last_run_ends_in_the_runner_applies_a_model_change() {
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    let (key, token, core) = (
+        handed.key.clone(),
+        handed.token.clone(),
+        handed.core.clone(),
+    );
+    let runner = f.endpoint.runner.clone();
+    let exchange = |path: &'static str, fields: Value| {
+        let (endpoint, token) = (f.endpoint.clone(), token.clone());
+        async move { endpoint.exchange(&token, path, report(fields)).await.1 }
+    };
+    let state = |run: &str| runner.run_origin(&key, run).unwrap().1;
+
+    // Core's first turn runs on `probe` and makes its model request.
+    exchange(
+        shim_v4::PI_SURFACE,
+        json!({"provider": "probe", "model": "probe"}),
+    )
+    .await;
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    store_entries(&f, &key, &[pi_user("entry-user", 10, "hello")]).await;
+    land(&f, &handed, "entry-user").await;
+    let step = exchange(shim_v4::PI_STEP, json!({"at_ms": 1})).await;
+    assert!(step.get("refused").is_none(), "{step}");
+
+    // Core changes the plan, to apply at the next reconcile point.
+    f.provider
+        .texts
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into(), "Changed Pi system".into());
+    let refresh = json!({"plan": changed_plan(head_plan(false, false, false)),
+        "policy": "on_prefix_rebuild", "generation": 1});
+    let accepted = call_as(&runner, &core, "session.refresh", refresh)
+        .await
+        .unwrap_or_else(|refusal| panic!("session.refresh refused: {refusal:?}"));
+    assert_eq!(accepted["applies_from_next_run"], false, "{accepted}");
+
+    // Pi answers and settles, but the extension's report of the reply hasn't landed: the
+    // runner still holds the run active, and hands core's next turn to the idle Pi.
+    f.pi.emit(json!({"type": "agent_settled", "aborted": false}));
+    f.pi.until_busy(Some(false)).await;
+    runner.host_reported(&key).await;
+    assert_eq!(state(&handed.run), "active");
+    let next = json!({"send_id": "core-next", "prompt": "next"});
+    let queued = call_as(&runner, &core, "session.send", next.clone())
+        .await
+        .unwrap_or_else(|refusal| panic!("the next send was refused: {refusal:?}"));
+    assert_eq!(queued["state"], "pending", "{queued}");
+    let mut offered = receipts_with(&f, "next");
+    for _ in 0..10 {
+        if !offered.is_empty() {
+            break;
+        }
+        runner.host_reported(&key).await;
+        offered = receipts_with(&f, "next");
+    }
+    assert_eq!(offered.len(), 1, "{offered:?}");
+    let push = offered[0].request.delivery_id.0.clone();
+    assert_eq!(claim(&f, &token, &push).await, "handed");
+
+    // Pi was switched to `probe-b` and starts the next run, which asks for its surface:
+    // the change is offered there.
+    let offer = exchange(
+        shim_v4::PI_SURFACE,
+        json!({"provider": "probe", "model": "probe-b"}),
+    )
+    .await;
+    assert_eq!(offer["install"], true, "the change wasn't offered: {offer}");
+    assert_eq!(offer["generation"], 1, "{offer}");
+    assert_eq!(offer["system_text"], "Changed Pi system", "{offer}");
+    assert_eq!(state(&handed.run), "active");
+
+    // Pi starts the run and confirms the install while the runner still holds the first
+    // run active: the change applies, naming no run.
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    let confirmed = exchange(
+        shim_v4::PI_SURFACE_CONFIRM,
+        json!({"generation": 1, "verified": true}),
+    )
+    .await;
+    assert_eq!(confirmed["generation"], 1, "{confirmed}");
+    let baseline = call_as(&runner, &core, "session.baseline", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    assert_eq!(state(&handed.run), "active");
+    let applied: Vec<Value> = runner
+        .event_log(&key)
+        .into_iter()
+        .filter(|event| event["event"] == "plan_applied")
+        .collect();
+    assert_eq!(applied.len(), 1, "{applied:?}");
+    assert_eq!(applied[0]["reason"], "route_changed", "{applied:?}");
+    assert_eq!(applied[0]["run_id"], Value::Null, "{applied:?}");
+
+    // The first run's reply lands late, then the next run's prompt: the first run ends by
+    // its reply, before the next run starts.
+    store_entries(&f, &key, &[pi_reply("entry-reply", 20)]).await;
+    store_entries(&f, &key, &[pi_user("entry-next", 30, "next")]).await;
+    land_offer(&f, &token, &push, "entry-next").await;
+    let started = went_out(&runner, &core, &next).await;
+    let next_run = started["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(state(&next_run), "active");
+    let ended = run_end(&runner, &core, &json!(handed.run)).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    let log: Vec<Value> = runner
+        .event_log(&key)
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event["event"].as_str(),
+                Some("run_started" | "run_ended" | "plan_applied")
+            )
+        })
+        .collect();
+    let at = |kind: &str, run: &str| {
+        log.iter()
+            .position(|event| event["event"] == kind && event["run_id"] == run)
+            .unwrap_or_else(|| panic!("no {kind} for {run}: {log:?}"))
+    };
+    assert!(
+        at("run_ended", &handed.run) < at("run_started", &next_run),
+        "the next run started before the first ended: {log:?}"
+    );
+}
+
 /// Real Pi under core's plan, changed mid-session under a deferred policy
 /// (`on_prefix_rebuild`). A run on the same model keeps the old system text and tools,
 /// so the provider's cache holds; the run after the person switches Pi to another model
@@ -3445,6 +3585,43 @@ async fn real_pi_head_applies_a_deferred_plan_change_when_the_model_changes() {
     );
     let baseline = call("session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    // Under load the runner may still hold the second run active when Pi starts the
+    // third. Either way the second run ends in the event log before the third starts, and
+    // the change names no run: it applies as the third run starts, before its prompt
+    // lands.
+    let runner = f.endpoint.runner.clone();
+    let run_of = |send_id: &'static str, prompt: &'static str| {
+        let (runner, core) = (runner.clone(), core.clone());
+        async move {
+            went_out(
+                &runner,
+                &core,
+                &json!({"send_id": send_id, "prompt": prompt}),
+            )
+            .await
+        }
+    };
+    let second_run = run_of("second", "SECOND_TURN").await["run_id"].clone();
+    let third_run = run_of("third", "THIRD_TURN").await["run_id"].clone();
+    let ended = run_end(&runner, &core, &third_run).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    let log = runner.event_log(&reference(&session));
+    let at = |kind: &str, run: &Value| {
+        log.iter()
+            .position(|event| event["event"] == kind && event["run_id"] == *run)
+            .unwrap_or_else(|| panic!("no {kind} for {run}: {log:?}"))
+    };
+    assert!(
+        at("run_ended", &second_run) < at("run_started", &third_run),
+        "the third run started before the second ended: {log:?}"
+    );
+    let applied: Vec<&Value> = log
+        .iter()
+        .filter(|event| event["event"] == "plan_applied")
+        .collect();
+    assert_eq!(applied.len(), 1, "{applied:?}");
+    assert_eq!(applied[0]["reason"], "route_changed", "{applied:?}");
+    assert_eq!(applied[0]["run_id"], Value::Null, "{applied:?}");
 }
 
 /// Real Pi under a plan subscribing Magic Context's `pre_user` hook. A message the person
