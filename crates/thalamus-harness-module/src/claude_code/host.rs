@@ -196,7 +196,8 @@ struct Pass {
     busy: bool,
     /// The runner now holds the newest answer the file holds: with the session idle, the
     /// newest request's answer, once written; while a turn runs, every answer, once the
-    /// running turn's own request (which carries every earlier answer) is the newest.
+    /// running turn's own request (which carries every earlier answer) is the newest, or
+    /// once all the rows of that request's answer are written.
     /// (One case reads wrong: a turn started at once after a turn whose answer Claude Code
     /// had not yet written. Its answer is then stored with the next request, after the
     /// turn's end, and its message publishes nothing.)
@@ -403,6 +404,15 @@ struct Session {
 struct RunSteps {
     /// The provider message ids of the run's responses that came whole, in order.
     completed: Vec<String>,
+    /// How many content blocks each response that came whole holds, by provider message
+    /// id: an answer is whole in the session file once its rows hold that many
+    /// ([`RunSteps::whole`]).
+    blocks: HashMap<String, usize>,
+    /// When each of the run's responses ended, whole or not, by provider message id.
+    ended: HashMap<String, Instant>,
+    /// The answers whose rows the host is waiting for Claude Code to write, so it can store
+    /// them at once ([`store_when_written`]): one waiter each.
+    awaited: std::collections::HashSet<String>,
     /// The step each of the run's responses that made a tool call is, by provider message
     /// id: numbered when its first call was seen, before any call of it can reach the gate.
     numbered: HashMap<String, u64>,
@@ -412,11 +422,26 @@ struct RunSteps {
 }
 
 impl RunSteps {
-    /// Response `message` came whole: it is a step of the run.
-    fn complete(&mut self, message: &str) {
+    /// Response `message` came whole, holding `blocks` content blocks: it is a step of the
+    /// run.
+    fn complete(&mut self, message: &str, blocks: usize) {
         if !self.completed.iter().any(|done| done == message) {
             self.completed.push(message.to_owned());
         }
+        self.blocks.insert(message.to_owned(), blocks);
+        self.ended
+            .entry(message.to_owned())
+            .or_insert_with(Instant::now);
+    }
+
+    /// Whether the rows of answer `message` that the session file holds, `rows` content
+    /// blocks of it, are the whole response the gateway saw come. Claude Code writes an
+    /// answer's rows, one per content block, only once its response has ended, so the
+    /// file can hold some of them and not yet the rest.
+    fn whole(&self, message: &str, rows: usize) -> bool {
+        self.blocks
+            .get(message)
+            .is_some_and(|blocks| *blocks == rows)
     }
 
     /// Response `message` made a tool call: the step it is, numbered once. A response still
@@ -1016,6 +1041,7 @@ impl ClaudeCodeHost {
                 &plan_id(&tools_offered),
                 Arc::new(SessionKeys {
                     session: Arc::downgrade(session),
+                    host: self.me.clone(),
                 }),
             ),
         );
@@ -1613,7 +1639,22 @@ impl ClaudeCodeHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .last_pass = None;
-        let entries = match journal.entries(!busy) {
+        // While a turn runs, the newest request's answer is taken in once all of its rows are
+        // written: the gateway saw its response come whole, and the rows hold every content
+        // block of it. Claude Code runs an answer's calls before it writes the answer, and
+        // sends the request that carries it only once they have returned; taken in now, the
+        // answer and its calls' starts reach readers while the calls run. An answer whose
+        // response the gateway didn't see (one of a run before a module restart) waits for
+        // that request, as before.
+        let reply_whole = busy
+            && journal.latest_reply().is_some_and(|(mid, rows)| {
+                session
+                    .steps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .whole(mid, rows)
+            });
+        let entries = match journal.entries(!busy || reply_whole) {
             Ok(entries) => entries,
             Err(JournalError::Unresolved(detail)) if busy => {
                 // A request whose messages aren't all in the file yet: Claude Code writes
@@ -1737,12 +1778,13 @@ impl ClaudeCodeHost {
             .filter(|block| block["type"] == "tool_result")
             .filter_map(|block| block["tool_use_id"].as_str().map(str::to_owned))
             .collect();
-        // With the session idle the newest request's answer was taken in when written;
-        // while a turn runs, it was left out, so every answer is held only once the
-        // running turn's own request, which carries them, is the newest.
+        // With the session idle, or with its running turn's newest answer whole, that answer
+        // was taken in when written; while a turn runs, it was otherwise left out, so every
+        // answer is held only once the running turn's own request, which carries them, is
+        // the newest.
         let pass = Pass {
             busy,
-            taken: journal.latest_answered() != busy,
+            taken: journal.latest_answered() != (busy && !reply_whole),
         };
         drop(journal);
         if rewritten {
@@ -2570,6 +2612,79 @@ async fn follow(host: Weak<ClaudeCodeHost>, session: Arc<Session>) {
     }
 }
 
+/// Wait, in a task of its own, for Claude Code to write answer `message` of `session`, a
+/// response that made calls, and store it as soon as it has ([`store_when_written`]). One
+/// waiter per answer, however often this is asked.
+fn await_answer(host: &Weak<ClaudeCodeHost>, session: &Arc<Session>, message: &str) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let first = session
+        .steps
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .awaited
+        .insert(message.to_owned());
+    if first {
+        tokio::spawn(store_when_written(
+            host.clone(),
+            Arc::downgrade(session),
+            message.to_owned(),
+        ));
+    }
+}
+
+/// Read `session`'s file every [`KEY_POLL`] until the runner holds answer `message`, so an
+/// answer whose calls run is stored, and its calls' starts reach readers, while they run.
+/// Claude Code 2.1.318 runs a call as soon as the model has written it, and writes the
+/// answer's rows only after the response ends: about 100 ms after the call starts, long
+/// before a held call returns. A pass takes the answer in once its rows are all written
+/// ([`RunSteps::whole`]).
+///
+/// The waiting stops [`JOURNAL_WAIT`] after the response ended, or after it began if no
+/// turn runs any more and the response's end was never seen. An answer still not stored
+/// then (its process died, or Claude Code dropped a cut response) publishes nothing, nor do
+/// its calls, until Claude Code writes it, if it ever does; its run ends as any run whose
+/// rows never came. A run that starts meanwhile ends the waiting too.
+async fn store_when_written(host: Weak<ClaudeCodeHost>, session: Weak<Session>, message: String) {
+    let began = Instant::now();
+    loop {
+        tokio::time::sleep(KEY_POLL).await;
+        let (Some(host), Some(session)) = (host.upgrade(), session.upgrade()) else {
+            return;
+        };
+        if session.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(runner) = host.runner() else {
+            return;
+        };
+        host.sync(&session).await;
+        let stored = runner
+            .holds_message(&session.reference, &message)
+            .unwrap_or(false);
+        let busy = session.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+        let mut steps = session.steps.lock().unwrap_or_else(|p| p.into_inner());
+        // A later run's steps no longer name the answer: that run started without it.
+        if stored || !steps.awaited.contains(&message) {
+            steps.awaited.remove(&message);
+            return;
+        }
+        let since = steps
+            .ended
+            .get(&message)
+            .copied()
+            .or((!busy).then_some(began));
+        if since.is_some_and(|since| since.elapsed() >= JOURNAL_WAIT) {
+            steps.awaited.remove(&message);
+            drop(steps);
+            tracing::warn!(target: "claude_code", session = %session.reference, %message,
+                "Claude Code didn't write an answer whose calls ran within {JOURNAL_WAIT:?} of its response's end; neither it nor its calls are published until it is stored");
+            return;
+        }
+    }
+}
+
 /// Pass the live frames of `session`'s responses, as the gateway saw them stream
 /// ([`super::gateway::LiveFrame`]), on to the runner, in order, as the display deltas
 /// readers follow an answer by: its text and reasoning, by content block, under the
@@ -2988,13 +3103,19 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    fn response_complete(&self, session_ref: &str, message: &str) {
-        if let Some(session) = self.by_reference(session_ref) {
-            session
-                .steps
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .complete(message);
+    fn response_complete(&self, session_ref: &str, message: &str, blocks: usize) {
+        let Some(session) = self.by_reference(session_ref) else {
+            return;
+        };
+        let calls = {
+            let mut steps = session.steps.lock().unwrap_or_else(|p| p.into_inner());
+            steps.complete(message, blocks);
+            steps.numbered.contains_key(message)
+        };
+        // An answer that made calls is stored as soon as Claude Code has written all of its
+        // rows, while its calls run, so its calls' starts reach readers then.
+        if calls {
+            await_answer(&self.me, &session, message);
         }
     }
 
@@ -3011,6 +3132,17 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         let Some(session) = session else {
             return;
         };
+        // A response that ended cut short gives the waiter for its answer, if any, a time
+        // to stop waiting from ([`store_when_written`]).
+        if let super::gateway::LiveFrame::Ended { message, .. } = &frame {
+            session
+                .steps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ended
+                .entry(message.clone())
+                .or_insert_with(Instant::now);
+        }
         let mut live = session.live.lock().unwrap_or_else(|p| p.into_inner());
         let forwarder = live.get_or_insert_with(|| {
             let (frames, taken) = tokio::sync::mpsc::unbounded_channel();
@@ -3064,6 +3196,7 @@ const KEY_POLL: Duration = Duration::from_millis(50);
 /// stream, or, with that lost (a module restart), as the session file holds it.
 struct SessionKeys {
     session: Weak<Session>,
+    host: Weak<ClaudeCodeHost>,
 }
 
 impl SessionKeys {
@@ -3148,6 +3281,16 @@ impl super::mcp::CallKeys for SessionKeys {
             .get(message)
             .copied();
         step
+    }
+
+    /// The call `key` names is about to run: its answer is stored as soon as Claude Code
+    /// has written it, while the call runs ([`store_when_written`]).
+    fn dispatched(&self, key: &str) {
+        let (Some((message, _)), Some(session)) = (key.split_once('/'), self.session.upgrade())
+        else {
+            return;
+        };
+        await_answer(&self.host, &session, message);
     }
 }
 

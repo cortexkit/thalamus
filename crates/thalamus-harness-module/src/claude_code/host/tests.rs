@@ -1128,6 +1128,7 @@ async fn a_calls_key_is_the_response_that_made_its_tool_use_id() {
     let session = session(&host, dir.path());
     let keys = SessionKeys {
         session: Arc::downgrade(&session),
+        host: Arc::downgrade(&host),
     };
     let gateway = host.as_ref() as &dyn super::super::gateway::GatewaySessions;
     gateway.tool_use("ref", "msg_live", "toolu_live");
@@ -1174,6 +1175,7 @@ async fn an_unheld_tool_use_id_is_looked_for_until_the_journal_wait_ends() {
     let session = session(&host, dir.path());
     let keys = SessionKeys {
         session: Arc::downgrade(&session),
+        host: Arc::downgrade(&host),
     };
     let file = session.file.clone();
     let writer = tokio::spawn(async move {
@@ -1297,18 +1299,19 @@ fn a_calls_step_is_its_responses_place_among_the_runs_whole_responses() {
     std::fs::create_dir_all(&session.folder).unwrap();
     let keys = SessionKeys {
         session: Arc::downgrade(&session),
+        host: Arc::downgrade(&host),
     };
     let gateway = host.as_ref() as &dyn super::super::gateway::GatewaySessions;
     ClaudeCodeHost::select(&session, &delivered("p1", DeliveryClass::Queue, None), "u1");
     // The first response makes a call while it streams, then comes whole.
     gateway.tool_use("ref", "msg_one", "toolu_one");
-    gateway.response_complete("ref", "msg_one");
+    gateway.response_complete("ref", "msg_one", 1);
     // A response cut short is no step; the one Claude Code retries it with is.
     gateway.tool_use("ref", "msg_cut", "toolu_cut");
     gateway.tool_use("ref", "msg_two", "toolu_two");
-    gateway.response_complete("ref", "msg_two");
+    gateway.response_complete("ref", "msg_two", 1);
     // A response seen whole twice is one step.
-    gateway.response_complete("ref", "msg_two");
+    gateway.response_complete("ref", "msg_two", 1);
     assert_eq!(keys.step_of("msg_one/toolu_one"), Some(1));
     assert_eq!(keys.step_of("msg_cut/toolu_cut"), Some(2));
     assert_eq!(keys.step_of("msg_two/toolu_two"), Some(2));
@@ -1323,7 +1326,7 @@ fn a_calls_step_is_its_responses_place_among_the_runs_whole_responses() {
     gateway.tool_use("ref", "msg_three", "toolu_three");
     assert_eq!(keys.step_of("msg_three/toolu_three"), Some(3));
     // Another session's responses don't count.
-    gateway.response_complete("other-ref", "msg_elsewhere");
+    gateway.response_complete("other-ref", "msg_elsewhere", 1);
     assert_eq!(session.steps.lock().unwrap().completed.len(), 2);
     // The log tells once per run that the output cap lowered a thinking budget.
     gateway.thinking_budget_lowered("ref", 31999, 1024);

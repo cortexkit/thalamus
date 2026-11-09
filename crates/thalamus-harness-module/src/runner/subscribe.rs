@@ -47,8 +47,9 @@ fn just_before(cursor: &Cursor) -> Cursor {
 /// announced reply is in flight while unstored. Pi runs a reply's calls before the
 /// runner stores the reply, and holds the reply's start back until then, so a Pi reply
 /// is in flight while any of its calls runs, and its first control may be a call's
-/// start. A reply whose calls belong to a run no longer active is left from an earlier
-/// run, not a step of this one.
+/// start. A Claude Code answer is stored, and its calls started, while they run, and is in
+/// flight until the results of all of them are stored. A reply whose calls belong to a run
+/// no longer active is left from an earlier run, not a step of this one.
 fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
     let active: Vec<String> = tx
         .live_runs::<RunRecord>()?
@@ -60,10 +61,36 @@ fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
         return Ok(None);
     }
     let (_, state) = tx.transport()?;
-    let Some(controls) = state["canonical_controls"].as_object() else {
-        return Ok(None);
-    };
     let mut newest = None;
+    // Where an answer is stored before its calls' results, which come in a later message
+    // (`EntryCodec::answer_stored_before_its_results`), each call the answer started
+    // finishes only once the message holding its result is stored (`record_anthropic`
+    // keeps those calls until then): an answer with a call of an active run not finished
+    // yet is in flight.
+    let results_later = tx
+        .session::<SessionGlance>()?
+        .and_then(|session| store::entry_codec::for_harness(&session.harness).ok())
+        .is_some_and(|codec| codec.answer_stored_before_its_results());
+    let mut open: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let unfinished = state[ANTHROPIC_CALLS]
+        .as_object()
+        .filter(|_| results_later)
+        .into_iter()
+        .flatten();
+    for (call, recorded) in unfinished {
+        let (Some(mid), Some(run)) = (recorded["mid"].as_str(), recorded["run"].as_str()) else {
+            continue;
+        };
+        if active.iter().any(|active| active == run) {
+            open.entry(mid).or_default().push(call.clone());
+        }
+    }
+    for (mid, calls) in open {
+        newest = newest.max(tx.controls_start(mid, true, &calls)?);
+    }
+    let Some(controls) = state["canonical_controls"].as_object() else {
+        return Ok(newest);
+    };
     for (mid, recorded) in controls {
         if recorded["started"] != true {
             continue;
@@ -1537,9 +1564,12 @@ pub(super) struct AnthropicEntry<'a> {
 const ANTHROPIC_CALLS: &str = "anthropic_calls";
 
 /// Record the lifecycle of a Claude Code entry the runner just stored, keyed by the
-/// entry's id, since its body names none. Claude Code stores an answer only once the
-/// request after it is sent, after its calls ran, so everything about the entry is known
-/// now and goes out at once, after the words its answer streamed live:
+/// entry's id, since its body names none. Claude Code runs an answer's calls before it
+/// writes the answer, and the host stores the answer as soon as it is written whole, while
+/// the calls run (`claude_code::host`): so the answer and its calls start together, and
+/// each call finishes once the message holding its result is stored, which comes after.
+/// Everything about an entry is known when it is stored, so it goes out at once, after the
+/// words its answer streamed live:
 ///
 /// - a user message holding call results first finishes the calls it answers
 ///   (`tool_finished`): what became of each call, from its record while one is kept,

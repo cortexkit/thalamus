@@ -138,6 +138,9 @@ pub trait PlanTools: Send + Sync {
     /// asks again with [`CallStep::Wait`]), or `{"accepted": false, "reason": ..}` when it
     /// was refused.
     async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str>;
+    /// The call `key` names, which has no record yet, passed the server's checks and is
+    /// about to run.
+    fn dispatched(&self, _key: &str) {}
 }
 
 /// The `--mcp-config` JSON that connects a Claude Code session to the server at `url` (a
@@ -598,6 +601,12 @@ enum End {
 type Step =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, &'static str>> + Send>>;
 
+/// When the server was asked to run each call, by the call's `tool_use` id, for the tests
+/// that measure it against when Claude Code writes the answer that made the call.
+#[cfg(test)]
+pub(crate) static DISPATCH_TIMES: Mutex<Vec<(String, std::time::SystemTime)>> =
+    Mutex::new(Vec::new());
+
 /// Numbers the calls the server runs, so a call that ends removes its own entry and never
 /// one a later call made under the same request id.
 static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -699,6 +708,11 @@ impl Admitted {
         let Some(call_id) = meta[TOOL_USE_ID].as_str().filter(well_formed) else {
             return json_response(&rpc_result(&id, reply::refusal("unattributable_tool_call")));
         };
+        #[cfg(test)]
+        DISPATCH_TIMES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((call_id.to_owned(), std::time::SystemTime::now()));
         // The call's key comes first: a call that already has a record is answered from
         // it whatever the plan says now, and one whose key can't be told runs nowhere.
         let keyed = match self.tools.key(call_id).await {
@@ -722,6 +736,9 @@ impl Admitted {
         let bound = reply::bound(&tool, &args);
         let mut call = json!({"call_id": call_id, "tool": name, "args": args});
         if let Some(key) = keyed.key {
+            if !keyed.recorded {
+                self.tools.dispatched(&key);
+            }
             call["call_key"] = json!(key);
         }
         let key = id.to_string();

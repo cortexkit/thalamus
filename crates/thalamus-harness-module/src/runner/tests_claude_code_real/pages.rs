@@ -1410,6 +1410,21 @@ async fn long_call(rig: &Rig, routed: &Routed) -> Case {
         )
         .await;
     rig.wait_for_echoes(echoes + 1).await;
+    // The module stores the answer that made the call once Claude Code has written it,
+    // while the call runs: the reads below are taken after that.
+    let reference = owner.session_ref().unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !rig
+        .runner
+        .holds_message(&reference, "msg_long_call")
+        .unwrap()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the answer that made the call wasn't stored while the call ran"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     case.call(
         rig,
         "session-read-mid-call.json",
@@ -1447,11 +1462,11 @@ async fn long_call(rig: &Rig, routed: &Routed) -> Case {
         .events()
         .iter()
         .any(|event| event["type"] == "tool_started");
-    // Claude Code's answer, and its call's start with it, is stored only once the call has
-    // run and the next request is sent: the attach can replay no start while the call runs.
+    // Claude Code writes the answer that made the call while the call runs, and the module
+    // stores it then: the attach is replayed the answer's start and the call's start.
     case.expect(
-        !started_while_running,
-        "the mid-call subscription was sent a tool_started while the call ran; the README says it can't be",
+        started_while_running,
+        "the mid-call subscription was sent no tool_started while the call ran",
     );
     gate.add_permits(1);
     let status = case.ended(rig, &run).await;

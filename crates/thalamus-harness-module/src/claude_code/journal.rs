@@ -203,6 +203,9 @@ pub struct Journal {
     assistant_ids: HashMap<Hash, Vec<String>>,
     assistant_bodies: HashMap<String, Hash>,
     assistant_rows: HashMap<String, Vec<Span>>,
+    /// How many content blocks the rows of each answer the file holds, by provider message
+    /// id: Claude Code writes an answer one row per block.
+    assistant_blocks: HashMap<String, usize>,
     tool_messages: HashMap<String, std::collections::BTreeSet<String>>,
     latest_tool_message: HashMap<String, String>,
     tool_result_rows: HashMap<(String, String), Span>,
@@ -433,6 +436,7 @@ impl Journal {
             assistant_ids: HashMap::new(),
             assistant_bodies: HashMap::new(),
             assistant_rows: HashMap::new(),
+            assistant_blocks: HashMap::new(),
             tool_messages: HashMap::new(),
             tool_result_rows: HashMap::new(),
             latest_tool_message: HashMap::new(),
@@ -757,6 +761,7 @@ impl Journal {
                         self.reply_ids.insert(request.to_owned(), mid.clone());
                     }
                     self.assistant_rows.insert(mid.clone(), run.rows.clone());
+                    self.assistant_blocks.insert(mid.clone(), run.blocks);
                     let mut visible = run.visible_hasher.clone();
                     visible.update(b"]");
                     self.visible_fingerprints
@@ -919,6 +924,21 @@ impl Journal {
     pub fn latest_answered(&self) -> bool {
         self.latest_request()
             .is_some_and(|request| self.replies.contains_key(request))
+    }
+
+    /// The newest request's answer, as far as the file holds it: its provider message id,
+    /// and how many content blocks its rows written so far hold. `None` when the file holds
+    /// no answer to that request under a provider message id.
+    pub fn latest_reply(&self) -> Option<(&str, usize)> {
+        let request = self.latest_request()?;
+        let mid = self.reply_ids.get(request)?;
+        // The request's answer is the provider message whose rows end with the reply the
+        // request names; a row written after it (one of Claude Code's own `<synthetic>`
+        // rows, say) is a different body, and then no answer is named.
+        if self.assistant_bodies.get(mid) != self.replies.get(request) {
+            return None;
+        }
+        Some((mid, *self.assistant_blocks.get(mid)?))
     }
 
     /// The provider message ids of the answers the file holds that carry a `tool_use`

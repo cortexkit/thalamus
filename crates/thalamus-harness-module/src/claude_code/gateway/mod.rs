@@ -284,9 +284,10 @@ pub trait GatewaySessions: Send + Sync {
     fn tool_use(&self, _session_ref: &str, _message: &str, _tool_use: &str) {}
 
     /// A main-thread response of the session, provider message id `message`, came whole
-    /// (through its `message_stop`): one model step of its run. Told before Claude Code is
-    /// given the response's end, so before it can send the request that follows.
-    fn response_complete(&self, _session_ref: &str, _message: &str) {}
+    /// (through its `message_stop`), holding `blocks` content blocks: one model step of its
+    /// run. Told before Claude Code is given the response's end, so before it can send the
+    /// request that follows.
+    fn response_complete(&self, _session_ref: &str, _message: &str, _blocks: usize) {}
 
     /// What a main-thread response of the session shows while it streams, in order
     /// ([`LiveFrame`]): its start, the text and reasoning the model writes, and its end.
@@ -628,8 +629,8 @@ async fn serve(
     .with_calls(Box::new(move |message, tool_use| {
         calls_to.tool_use(&calls_of, message, tool_use)
     }))
-    .with_completed(Box::new(move |message| {
-        steps_to.response_complete(&steps_of, message)
+    .with_completed(Box::new(move |message, blocks| {
+        steps_to.response_complete(&steps_of, message, blocks)
     }))
     .with_live(Box::new(move |frame| live_to.live(&live_of, frame)));
     let mut answer = Response::new(UnsyncBoxBody::new(tee));

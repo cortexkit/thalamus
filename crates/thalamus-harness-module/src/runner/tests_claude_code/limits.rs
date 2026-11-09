@@ -85,7 +85,7 @@ async fn a_request_past_the_runs_step_limit_is_held_and_its_run_ends_max_steps()
         !held_at_limit(&rig, &[&prompt]).await,
         "a response still streaming is no step taken"
     );
-    gateway.response_complete(&reference, "msg_limit_call");
+    gateway.response_complete(&reference, "msg_limit_call", 1);
     // Claude Code stores the step and the gate's refusal of its call, and asks again.
     let call = json!({"type": "tool_use", "id": "toolu_limit", "name": "mcp__thalamus__echo",
         "input": {"text": "hi"}});
@@ -128,7 +128,7 @@ async fn a_text_answer_within_the_step_limit_ends_its_run_completed() {
         let prompt = says("user", "answer in words");
         let run = started(&rig, &prompt, "answer in words", "text-1").await;
         let gateway = rig.host.as_ref() as &dyn GatewaySessions;
-        gateway.response_complete(&reference, "msg_words");
+        gateway.response_complete(&reference, "msg_words", 1);
         let mut last: Value = serde_json::from_str(&facts_row(
             "msg_words",
             json!([{"type": "text", "text": "In words."}]),
