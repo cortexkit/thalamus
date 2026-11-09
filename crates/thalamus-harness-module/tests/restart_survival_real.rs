@@ -779,7 +779,8 @@ impl Rig {
         .unwrap();
         std::fs::write(
             agent.join("auth.json"),
-            // anthropic-auth's vault placeholder, which `pi-head add` requires.
+            // The placeholder key anthropic-auth replaces with the real credential at run
+            // time; `pi-head add` refuses an agent folder without it.
             json!({"anthropic": {"type": "api_key", "key": "common-auth-placeholder-anthropic"}})
                 .to_string(),
         )
@@ -1030,8 +1031,9 @@ async fn a_killed_module_comes_back_to_the_same_hosted_pi_head() {
     let head = rig.add_head(&data, &mock, "demo");
     let before = head.running().await;
     let pi = before.host.clone().unwrap().identity;
-    // Killed before the attach deadline of a Pi it launched (the extension's attach is
-    // refused with no core to plan for it), so only the restart can stop this Pi.
+    // Killed within the 30 s attach deadline of the Pi it launched, before that deadline
+    // could stop a Pi whose extension hasn't attached: only this kill and the restart act
+    // on Pi.
     let module = rig.module().await;
     assert!(signal_process(&module, KILL).unwrap(), "{module:?}");
     rig.module_other_than(Some(&module)).await;
@@ -1195,7 +1197,8 @@ fn held_processes(record: &HolderRecord) -> Vec<ProcessIdentity> {
 }
 
 /// Case 9, the process half. A disable while the module lives is terminal: the module
-/// stops the head through its holder's fenced stop, and the holder, its keeper and Pi are
+/// stops the head through its holder (a stop the holder accepts only from the module
+/// instance attached at its newest generation), and the holder, its keeper and Pi are
 /// all proven gone by pid and start time before the module itself exits; the holder
 /// records the stop. The next start launches exactly one fresh Pi through a new holder,
 /// and health names nothing Unknown. A disable while the module can't act (paused, so the
