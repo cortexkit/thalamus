@@ -1633,33 +1633,49 @@ async fn a_refused_compaction_step_is_answered_with_an_error_claude_code_doesnt_
 }
 
 /// What one part of a measured compaction step cost: the process's CPU time over it and the
-/// wall time it took, both in microseconds.
+/// wall time it took, both in microseconds, and the minor page faults the process took
+/// meanwhile.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Spent {
     pub cpu_us: u64,
     pub wall_us: u64,
+    pub minor_faults: u64,
 }
 
-/// Measures one part of a step; `cpu` reads the process's CPU clock in microseconds.
+/// The process counters a measurement reads around each part: its CPU time in microseconds,
+/// and its minor page faults so far.
+pub(crate) struct Clocks<'a> {
+    pub cpu_us: &'a dyn Fn() -> u64,
+    pub minor_faults: &'a dyn Fn() -> u64,
+}
+
+/// Measures one part of a step. The page faults are read outside the CPU clock's readings,
+/// so reading them costs the part nothing.
 struct Meter<'a> {
-    cpu: &'a dyn Fn() -> u64,
+    clocks: &'a Clocks<'a>,
+    faults_at: u64,
     cpu_at: u64,
     wall_at: Instant,
 }
 
 impl<'a> Meter<'a> {
-    fn start(cpu: &'a dyn Fn() -> u64) -> Self {
+    fn start(clocks: &'a Clocks<'a>) -> Self {
+        let faults_at = (clocks.minor_faults)();
         Self {
-            cpu,
-            cpu_at: cpu(),
+            clocks,
+            faults_at,
+            cpu_at: (clocks.cpu_us)(),
             wall_at: Instant::now(),
         }
     }
 
     fn stop(self) -> Spent {
+        let cpu_us = (self.clocks.cpu_us)().saturating_sub(self.cpu_at);
+        let wall_us = u64::try_from(self.wall_at.elapsed().as_micros()).unwrap_or(u64::MAX);
         Spent {
-            cpu_us: (self.cpu)().saturating_sub(self.cpu_at),
-            wall_us: u64::try_from(self.wall_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+            cpu_us,
+            wall_us,
+            minor_faults: (self.clocks.minor_faults)().saturating_sub(self.faults_at),
         }
     }
 }
@@ -1734,8 +1750,7 @@ pub(crate) fn captured_main_request() -> Value {
 /// The compaction step the gateway takes for `body`, a main-thread request as Claude Code
 /// sent it, on a session whose plan names a compaction provider, with no plan notes or turn
 /// notes: `compaction::messages` taken one part at a time, in its order and with its calls,
-/// so each part's cost is measured alone (`cpu` reads the process's CPU clock, in
-/// microseconds). Unlike `compaction::messages`, it asks the session's history once rather
+/// so each part's cost is measured alone, read from `clocks`. Unlike `compaction::messages`, it asks the session's history once rather
 /// than waiting for messages it doesn't hold yet, and a step it can't render is an `Err`
 /// rather than a refusal recorded against the run. [`compaction_step_body`] renders the
 /// same request through `compaction::messages` itself, so a measurement can check that the
@@ -1744,12 +1759,12 @@ pub(crate) async fn measured_compaction_step(
     sessions: &dyn GatewaySessions,
     hosted: &HostedSession,
     body: &[u8],
-    cpu: &dyn Fn() -> u64,
+    clocks: &Clocks<'_>,
 ) -> Result<MeasuredStep, String> {
     let session = hosted.session_ref.as_str();
     let mut parts = Vec::with_capacity(STEP_PARTS.len());
 
-    let meter = Meter::start(cpu);
+    let meter = Meter::start(clocks);
     let (span, mut sent) = split_messages(body)?;
     let taken = match sent.first() {
         Some(first) => compaction::taken_marker(first)?,
@@ -1763,7 +1778,7 @@ pub(crate) async fn measured_compaction_step(
     }
     parts.push(("marker_restore", meter.stop()));
 
-    let meter = Meter::start(cpu);
+    let meter = Meter::start(clocks);
     let hashes = sent
         .iter()
         .map(|message| {
@@ -1774,7 +1789,7 @@ pub(crate) async fn measured_compaction_step(
         .collect::<Result<Vec<_>, _>>()?;
     parts.push(("message_hashes", meter.stop()));
 
-    let meter = Meter::start(cpu);
+    let meter = Meter::start(clocks);
     let known = sessions.known_messages(session, &hashes).await?;
     parts.push(("known_messages", meter.stop()));
     let known = known
@@ -1791,7 +1806,7 @@ pub(crate) async fn measured_compaction_step(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let meter = Meter::start(cpu);
+    let meter = Meter::start(clocks);
     let spliced = splice_messages(body, &span, &sent)?;
     let mut prepared = request::to_model_names(&spliced)?.body;
     if let Some(notes) = &hosted.image_notes {
@@ -1804,7 +1819,7 @@ pub(crate) async fn measured_compaction_step(
         .collect::<Result<Vec<_>, _>>()?;
     parts.push(("request_prepare", meter.stop()));
 
-    let meter = Meter::start(cpu);
+    let meter = Meter::start(clocks);
     let at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| {
@@ -1817,12 +1832,12 @@ pub(crate) async fn measured_compaction_step(
         .ok_or("the session's plan names no compaction provider")?;
     parts.push(("compaction_step", meter.stop()));
 
-    let meter = Meter::start(cpu);
+    let meter = Meter::start(clocks);
     let mut out = anthropic::render_anthropic(&messages, &known, &plan)?;
     anthropic::place_notes(&mut out, &[], &[])?;
     parts.push(("render_anthropic", meter.stop()));
 
-    let meter = Meter::start(cpu);
+    let meter = Meter::start(clocks);
     let marker = messages
         .iter()
         .flat_map(anthropic::Message::cache_markers)
@@ -1831,7 +1846,7 @@ pub(crate) async fn measured_compaction_step(
     anthropic::cache_markers(&mut out, anthropic::run_start(&messages), &marker)?;
     parts.push(("cache_markers", meter.stop()));
 
-    let meter = Meter::start(cpu);
+    let meter = Meter::start(clocks);
     let rendered: Vec<Vec<u8>> = out.into_iter().map(|message| message.bytes).collect();
     let body = splice_messages(&prepared, &span, &rendered)?;
     parts.push(("splice", meter.stop()));

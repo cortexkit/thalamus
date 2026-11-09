@@ -67,6 +67,29 @@ fn cpu_us() -> u64 {
     at.tv_sec as u64 * 1_000_000 + at.tv_nsec as u64 / 1_000
 }
 
+/// The minor page faults the process has taken so far (`/proc/self/stat`'s tenth field),
+/// where the system reports them: a part whose CPU grows while its work doesn't may be
+/// paying for memory a part before it gave back.
+fn minor_faults() -> u64 {
+    std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|stat| {
+            // The fields after the command name, which is in parentheses and may hold spaces;
+            // the first of them is the third field.
+            let (_, fields) = stat.rsplit_once(')')?;
+            fields.split_whitespace().nth(7)?.parse().ok()
+        })
+        .unwrap_or(0)
+}
+
+/// The counters the gateway's parts are measured with.
+fn clocks() -> gateway_steps::Clocks<'static> {
+    gateway_steps::Clocks {
+        cpu_us: &cpu_us,
+        minor_faults: &minor_faults,
+    }
+}
+
 /// The process's resident memory now, in KiB, where the system reports it.
 fn resident_kib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
@@ -354,16 +377,21 @@ struct Measured {
     setup: Vec<(&'static str, String)>,
 }
 
-/// Where the process's clocks stood when a part began: its CPU time and the wall clock.
-fn started() -> (u64, Instant) {
-    (cpu_us(), Instant::now())
+/// Where the process's counters stood when a part began: its minor page faults, its CPU time
+/// and the wall clock. The faults are read first, outside the CPU clock's readings.
+fn started() -> (u64, u64, Instant) {
+    let faults = minor_faults();
+    (faults, cpu_us(), Instant::now())
 }
 
 /// What a part that began at `from` ([`started`]) cost.
-fn spent((cpu, wall): (u64, Instant)) -> Spent {
+fn spent((faults, cpu, wall): (u64, u64, Instant)) -> Spent {
+    let cpu_us = cpu_us().saturating_sub(cpu);
+    let wall_us = u64::try_from(wall.elapsed().as_micros()).unwrap_or(u64::MAX);
     Spent {
-        cpu_us: cpu_us().saturating_sub(cpu),
-        wall_us: u64::try_from(wall.elapsed().as_micros()).unwrap_or(u64::MAX),
+        cpu_us,
+        wall_us,
+        minor_faults: minor_faults().saturating_sub(faults),
     }
 }
 
@@ -666,7 +694,7 @@ impl Measured {
         let body = serde_json::to_vec(&body).unwrap();
         let sessions: &dyn GatewaySessions = self.rig.host.as_ref();
         let measured =
-            gateway_steps::measured_compaction_step(sessions, &self.hosted, &body, &cpu_us)
+            gateway_steps::measured_compaction_step(sessions, &self.hosted, &body, &clocks())
                 .await
                 .unwrap_or_else(|why| {
                     panic!("{} entries: the step wasn't rendered: {why}", self.size)
@@ -773,13 +801,14 @@ fn holds(costs: &[u64]) -> bool {
 }
 
 /// A table of each part's median and 95th percentile at every size, with each size's
-/// ratio to the first and whether the cost rule holds. Answers each part's verdict: whether
-/// the rule holds at both percentiles.
+/// ratio to the first and, with `rule`, whether the cost rule holds. Answers each part's
+/// verdict: whether the rule holds at both percentiles.
 fn table(
     out: &mut String,
     sizes: &[usize],
     parts: &[&'static str],
     values: &BTreeMap<&'static str, Vec<Vec<u64>>>,
+    rule: bool,
 ) -> Vec<(&'static str, bool)> {
     let _ = write!(out, "| part | stat |");
     for size in sizes {
@@ -788,12 +817,16 @@ fn table(
     for size in &sizes[1..] {
         let _ = write!(out, " {size} / {} |", sizes[0]);
     }
-    out.push_str(" holds |\n|---|---|");
+    out.push_str(if rule {
+        " holds |\n|---|---|"
+    } else {
+        "\n|---|---|"
+    });
     // A column for each size, and one for each size's ratio to the first.
     for _ in 0..sizes.len() * 2 - 1 {
         out.push_str("---:|");
     }
-    out.push_str("---|\n");
+    out.push_str(if rule { "---|\n" } else { "\n" });
     let mut verdicts = Vec::new();
     for part in parts {
         let mut part_holds = true;
@@ -811,7 +844,11 @@ fn table(
             for cost in &costs[1..] {
                 let _ = write!(out, " {:.2} |", *cost as f64 / costs[0].max(1) as f64);
             }
-            let _ = writeln!(out, " {} |", if row_holds { "yes" } else { "no" });
+            if rule {
+                let _ = writeln!(out, " {} |", if row_holds { "yes" } else { "no" });
+            } else {
+                out.push('\n');
+            }
         }
         verdicts.push((*part, part_holds));
     }
@@ -822,7 +859,7 @@ fn table(
 /// 150,000 and 500,000 entries of history under a compaction view keeping the newest 500
 /// (this module's doc says how). After [`WARM_UP`] rounds, `THALAMUS_COST_STEPS` measured
 /// steps per size ([`STEPS`] by default), the sizes taking turns one step at a time. Writes
-/// every step's timings to `steps.jsonl`, the median and 95th percentile of each part at
+/// every step's timings and minor page faults, part by part, to `steps.jsonl`, the median and 95th percentile of each part at
 /// each size with their ratios to the smallest size and the rule's verdict to
 /// `summary.md`, and their checksums to `SHA256SUMS`, in the folder `THALAMUS_COST_OUT`
 /// names (a folder in the system's temporary folder without it); `THALAMUS_COST_RUN`
@@ -881,7 +918,7 @@ async fn claude_code_step_cost_at_1k_150k_and_500k_entries() {
         .iter()
         .map(|part| (*part, vec![Vec::new(); sizes.len()]))
         .collect();
-    let (mut cpu, mut wall) = (empty.clone(), empty);
+    let (mut cpu, mut wall, mut faults) = (empty.clone(), empty.clone(), empty);
     let mut raw = String::new();
     let from = Instant::now();
     for round in 0..WARM_UP + steps {
@@ -892,6 +929,7 @@ async fn claude_code_step_cost_at_1k_150k_and_500k_entries() {
             let total = Spent {
                 cpu_us: step.parts.iter().map(|(_, spent)| spent.cpu_us).sum(),
                 wall_us: step.parts.iter().map(|(_, spent)| spent.wall_us).sum(),
+                minor_faults: step.parts.iter().map(|(_, spent)| spent.minor_faults).sum(),
             };
             let mut all = step.parts;
             all.push(("step_total", total));
@@ -909,7 +947,8 @@ async fn claude_code_step_cost_at_1k_150k_and_500k_entries() {
                 .map(|(part, spent)| {
                     (
                         (*part).to_owned(),
-                        json!({"cpu_us": spent.cpu_us, "wall_us": spent.wall_us}),
+                        json!({"cpu_us": spent.cpu_us, "wall_us": spent.wall_us,
+                            "minor_faults": spent.minor_faults}),
                     )
                 })
                 .collect();
@@ -924,6 +963,7 @@ async fn claude_code_step_cost_at_1k_150k_and_500k_entries() {
                 for (part, spent) in &all {
                     cpu.get_mut(part).unwrap()[at].push(spent.cpu_us);
                     wall.get_mut(part).unwrap()[at].push(spent.wall_us);
+                    faults.get_mut(part).unwrap()[at].push(spent.minor_faults);
                 }
             }
         }
@@ -966,7 +1006,7 @@ async fn claude_code_step_cost_at_1k_150k_and_500k_entries() {
         let _ = writeln!(summary, "- {} entries: {:?}", session.size, session.setup);
     }
     summary.push_str("\n## CPU (us)\n\n");
-    let verdicts = table(&mut summary, &sizes, &named, &cpu);
+    let verdicts = table(&mut summary, &sizes, &named, &cpu, true);
     summary.push_str("\n## Verdict\n\n");
     for (part, part_holds) in &verdicts {
         let _ = writeln!(
@@ -976,7 +1016,9 @@ async fn claude_code_step_cost_at_1k_150k_and_500k_entries() {
         );
     }
     summary.push_str("\n## Wall time (us), for reference\n\n");
-    table(&mut summary, &sizes, &named, &wall);
+    table(&mut summary, &sizes, &named, &wall, false);
+    summary.push_str("\n## Minor page faults, for reference\n\n");
+    table(&mut summary, &sizes, &named, &faults, false);
 
     std::fs::write(out.join("steps.jsonl"), &raw).unwrap();
     std::fs::write(out.join("summary.md"), &summary).unwrap();
