@@ -488,6 +488,10 @@ impl Runner {
             row.speaks_for = facts.marks.speaks_for;
             row.notice = facts.marks.notice;
             row.keep = facts.marks.keep;
+            // The parts the host wrote, the same facts an opted-in read lists as
+            // `host_parts` (none while the switch is off).
+            let host = self.host_parts_of(reference, session, &entry.mid, role)?;
+            super::host_parts::mark_row(&mut row, &host);
         }
         if super::declares_group(&session.harness, groups::NOTICES) {
             row.notices = self.notices_on(reference, session, entry.ordinal, &entry.message)?;

@@ -30,6 +30,7 @@
 //! entry's id is its content hash, with `.<n>` added for the n-th repeat of an identical
 //! earlier message in that request, so the id depends only on what the file says, never
 //! on when or how often it was read.
+pub mod host_parts;
 pub mod image_note;
 
 use serde_json::{json, Value};
@@ -234,6 +235,22 @@ pub struct Journal {
     /// The rule taking Claude Code's image notes out of every message read, on a session
     /// whose host-text rules say so ([`image_note`]).
     image_notes: Option<image_note::Notes>,
+    /// The rule finding the session's image notes whether or not its reader takes them
+    /// out, which [`Journal::host_blocks`] marks: `None` for a session file outside a
+    /// private session folder, whose notes are never recognised.
+    note_marks: Option<image_note::Notes>,
+    /// The interrupt rows Claude Code wrote ([`host_parts::interrupt_row`]), by the byte
+    /// offset of their line, with their host code.
+    interrupt_rows: HashMap<u64, &'static str>,
+    /// The user rows since the last answer row: the user messages Claude Code merges into
+    /// one when it sends them, whatever request lines it wrote between them.
+    user_stretch: Vec<Span>,
+    /// Where [`Self::user_stretch`] is kept in [`Self::interrupt_runs`], once one of its
+    /// rows is an interrupt row.
+    stretch_interrupt: Option<usize>,
+    /// Each stretch of user rows holding an interrupt row, every row of it read so far:
+    /// the rows a blob merging an interrupt is traced to.
+    interrupt_runs: Vec<Vec<Span>>,
 }
 
 /// The `attachment` row type Claude Code records the system prompt it sends under, as
@@ -427,8 +444,16 @@ impl Journal {
     pub fn for_session(path: impl Into<PathBuf>, rules: u32) -> Self {
         let path = path.into();
         let image_notes = image_note::Notes::for_session(&path, rules);
+        let note_marks = image_notes.clone().or_else(|| {
+            super::process::session_folder(&path).map(|folder| image_note::Notes::new(&folder))
+        });
         Self {
             image_notes,
+            note_marks,
+            interrupt_rows: HashMap::new(),
+            user_stretch: Vec::new(),
+            stretch_interrupt: None,
+            interrupt_runs: Vec::new(),
             path,
             read_to: 0,
             lines: 0,
@@ -525,6 +550,8 @@ impl Journal {
             Some("system") if entry["subtype"] == "compact_boundary" => {
                 self.run = None;
                 self.priming = Priming::Start;
+                self.user_stretch.clear();
+                self.stretch_interrupt = None;
             }
             Some("api-request-blob") => {
                 if let Some(hash) = entry["hash"].as_str().and_then(unhex) {
@@ -725,6 +752,25 @@ impl Journal {
                 },
                 visible_blocks: 0,
             });
+        }
+        // Interrupt rows, and the stretches of user rows holding one, are kept so a read
+        // can tell which of a message's blocks Claude Code wrote
+        // ([`Journal::host_blocks`]).
+        if role == "user" {
+            self.user_stretch.push(span);
+            if let Some(code) = host_parts::interrupt_row(entry) {
+                self.interrupt_rows.insert(span.offset, code);
+                if self.stretch_interrupt.is_none() {
+                    self.stretch_interrupt = Some(self.interrupt_runs.len());
+                    self.interrupt_runs.push(Vec::new());
+                }
+            }
+            if let Some(at) = self.stretch_interrupt {
+                self.interrupt_runs[at].clone_from(&self.user_stretch);
+            }
+        } else {
+            self.user_stretch.clear();
+            self.stretch_interrupt = None;
         }
         let run = self.run.as_mut().expect("a run was opened above");
         for block in as_blocks(&message["content"]) {
@@ -1332,9 +1378,29 @@ impl Journal {
     /// are taken out then too ([`image_note`]), as the gateway takes them out of the model's
     /// requests.
     fn read_message(&self, file: &mut File, hash: &Hash) -> Result<Value, JournalError> {
+        let (mut message, _) = self.read_raw(file, hash, false)?;
+        super::stream::prompt_text::restore_message(&mut message);
+        if let Some(notes) = &self.image_notes {
+            notes.strip_message(&mut message);
+        }
+        Ok(message)
+    }
+
+    /// The message `hash` names as the file holds it, its content as a block list, before
+    /// any reader rule, checked against its hash. With `traced`, also the interrupt code of
+    /// the row each block came from ([`host_parts::interrupt_row`]): `None` for a block of
+    /// any other row, and for every block of a blob no merge of the rows around an
+    /// interrupt reproduces ([`Self::blob_origins`]).
+    fn read_raw(
+        &self,
+        file: &mut File,
+        hash: &Hash,
+        traced: bool,
+    ) -> Result<(Value, Vec<Option<&'static str>>), JournalError> {
         let indexed = self.messages.get(hash).ok_or_else(|| {
             JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
         })?;
+        let mut origins = Vec::new();
         let message = match &indexed.source {
             Source::Blob(span) => {
                 let line = Self::read_line(file, *span)?;
@@ -1351,7 +1417,12 @@ impl Journal {
                 let mut blocks = Vec::new();
                 for span in spans {
                     let line = Self::read_line(file, *span)?;
-                    blocks.extend(as_blocks(&line["message"]["content"]));
+                    let row = as_blocks(&line["message"]["content"]);
+                    if traced {
+                        let code = self.interrupt_rows.get(&span.offset).copied();
+                        origins.extend(std::iter::repeat_n(code, row.len()));
+                    }
+                    blocks.extend(row);
                 }
                 json!({"role": indexed.role, "content": blocks})
             }
@@ -1362,12 +1433,87 @@ impl Journal {
                 hex(hash)
             )));
         }
-        let mut message = message;
-        super::stream::prompt_text::restore_message(&mut message);
-        if let Some(notes) = &self.image_notes {
-            notes.strip_message(&mut message);
+        if traced && matches!(indexed.source, Source::Blob(_)) {
+            origins = self.blob_origins(file, hash, &message)?;
         }
-        Ok(message)
+        Ok((message, origins))
+    }
+
+    /// The interrupt code of the row each block of `blob`, the user message blob `hash`,
+    /// came from: found by merging rows of a stretch of user rows holding an interrupt row
+    /// ([`Self::interrupt_runs`]), any unbroken part of it, the way Claude Code merges
+    /// consecutive user messages ([`host_parts::merged`]), until one merge has the blob's
+    /// hash. Every block is `None` when no merge does, or when no block of the blob could
+    /// be a marker.
+    fn blob_origins(
+        &self,
+        file: &mut File,
+        hash: &Hash,
+        blob: &Value,
+    ) -> Result<Vec<Option<&'static str>>, JournalError> {
+        let blocks = blob["content"].as_array().map_or(&[][..], Vec::as_slice);
+        let untraced = vec![None; blocks.len()];
+        if blob["role"] != "user"
+            || !blocks
+                .iter()
+                .any(|block| host_parts::marker_block(block).is_some())
+        {
+            return Ok(untraced);
+        }
+        for run in self.interrupt_runs.iter().rev() {
+            let mut rows = Vec::with_capacity(run.len());
+            for span in run {
+                let line = Self::read_line(file, *span)?;
+                rows.push((
+                    self.interrupt_rows.get(&span.offset).copied(),
+                    as_blocks(&line["message"]["content"]),
+                ));
+            }
+            for start in 0..rows.len() {
+                for end in start + 1..=rows.len() {
+                    let stretch = &rows[start..end];
+                    if stretch.iter().all(|(code, _)| code.is_none()) {
+                        continue;
+                    }
+                    let merged = host_parts::merged(
+                        stretch
+                            .iter()
+                            .map(|(code, blocks)| (*code, blocks.clone()))
+                            .collect(),
+                    );
+                    let (origins, content): (Vec<_>, Vec<_>) = merged.into_iter().unzip();
+                    if message_hash(&json!({"role": "user", "content": content})) == hex(hash) {
+                        return Ok(origins);
+                    }
+                }
+            }
+        }
+        Ok(untraced)
+    }
+
+    /// The blocks of user message `mid` that Claude Code wrote, not the person, as the
+    /// message is served: its interrupt markers and the image notes its reader keeps
+    /// ([`host_parts`]). Empty for any other message, and for one the file doesn't hold.
+    pub fn host_blocks(&self, mid: &str) -> Result<Vec<host_parts::HostBlock>, JournalError> {
+        let Some(hash) = self.hash_for_mid(mid) else {
+            return Ok(Vec::new());
+        };
+        if self
+            .messages
+            .get(&hash)
+            .is_none_or(|indexed| indexed.role != "user")
+        {
+            return Ok(Vec::new());
+        }
+        let (mut message, origins) = self.read_raw(&mut self.open()?, &hash, true)?;
+        super::stream::prompt_text::restore_message(&mut message);
+        let blocks = message["content"].as_array().map_or(&[][..], Vec::as_slice);
+        Ok(host_parts::host_blocks(
+            blocks,
+            &origins,
+            self.note_marks.as_ref(),
+            self.image_notes.is_some(),
+        ))
     }
 }
 

@@ -612,6 +612,7 @@ struct Beside {
     keep: bool,
     tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
     notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
+    host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
 }
 
 pub(super) fn claude_denied(call: &crate::bridge::shim_v4::ToolCallFacts) -> bool {
@@ -662,6 +663,10 @@ pub(super) struct Entry<'a> {
     /// Each tool call's stored times, served only when the read asks for display facts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
+    /// The parts of a user message its host wrote, served only when the read asks for
+    /// display facts and the runner's switch is on (`runner::host_parts`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub host_parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
     /// When the host recorded an assistant message's finish, served only when the read
     /// asks for display facts.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1222,6 +1227,7 @@ impl Runner {
                 keep: beside.keep,
                 notices: beside.notices,
                 tool_times: beside.tool_times,
+                host_parts: beside.host_parts,
                 completed_at: completed_at.or(beside.completed_at),
                 created_at,
                 message: exposed.as_deref().unwrap_or(&row.raw),
@@ -1628,6 +1634,7 @@ impl Runner {
         if !options.display_facts {
             return Ok(beside);
         }
+        beside.host_parts = self.host_parts_of(session_ref, session, mid, role)?;
         if session.harness == crate::claude_code::HARNESS {
             let facts = self.claude_display_facts(session_ref, mid)?;
             let unanswered = self.claude_unanswered(session_ref, mid, &facts)?;
@@ -1905,6 +1912,7 @@ impl Runner {
             keep: beside.keep,
             notices: beside.notices,
             tool_times: beside.tool_times,
+            host_parts: beside.host_parts,
             completed_at: completed_at.or(beside.completed_at),
             created_at,
             message: &placeholder,
