@@ -12676,7 +12676,8 @@ async fn real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_th
         .unwrap();
     let selector = json!({"tag": tag, "call_key": key});
 
-    assert!(!rig.runner.host_parts_on(), "off as shipped");
+    assert!(rig.runner.host_parts_on(), "on as shipped");
+    rig.runner.set_host_parts(false);
     let off = rig.call(&binding, "session.read", selector.clone()).await;
     assert_eq!(off["entry"]["mid"], json!(note_mid), "{off}");
     assert!(

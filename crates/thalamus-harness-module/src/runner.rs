@@ -430,12 +430,13 @@ pub(crate) const TURN_SYSTEM_CLEARED: bool = true;
 /// the parts the runner knows the host wrote: Claude Code's interrupt markers and image
 /// notes, and on OpenCode 2 a tag that resolves into a native `synthetic` message.
 ///
-/// Off: no read, display row, `tag_read` answer or live frame carries a host fact, and
-/// every reply is byte for byte what it was before the facts existed. It stays off until
-/// every reader that quotes or draws a user's words applies the facts, as the contract's readers-first rule requires. The facts are
-/// computed at each read and never stored, so turning it on or off needs no migration and
-/// leaves nothing a rollback build can't read.
-pub(crate) const HOST_PARTS: bool = false;
+/// On, because every reader that quotes or draws a user's words applies the facts, as the
+/// contract's readers-first rule requires: the phone and desktop apps, Occipital, core's
+/// verified words and Magic Context. Off, no read, display row, `tag_read` answer or live
+/// frame carries a host fact, and every reply is byte for byte what it was before the facts
+/// existed. The facts are computed at each read and never stored, so turning it on or off
+/// needs no migration and leaves nothing a rollback build can't read.
+pub(crate) const HOST_PARTS: bool = true;
 
 /// The environment variable that turns [`HOST_PARTS`] on in a test build (one compiled
 /// with the `test-support` feature), for tests that run the module as its own process,

@@ -57,7 +57,7 @@ fn row_marks(page: &Value) -> Vec<(String, String, Option<String>)> {
     marks
 }
 
-/// With the switch off (as shipped) no read carries a host fact. With it on, the opted-in
+/// The switch ships on. With it off, no read carries a host fact. With it on, the opted-in
 /// read (inline and descriptors) lists Claude Code's interrupt marker in the stopped
 /// prompt's message by its stored part key and code, the display row marks exactly that
 /// part with the same code, and raw history carries none. Every message's bytes are the
@@ -66,11 +66,8 @@ fn row_marks(page: &Value) -> Vec<(String, String, Option<String>)> {
 async fn the_recorded_stop_marks_its_interrupt_marker_only_with_the_switch_on() {
     let rig = Rig::new(SESSION).await;
     rig.catch_up().await;
-    assert!(
-        !rig.runner.host_parts_on(),
-        "off as shipped ({})",
-        super::super::HOST_PARTS
-    );
+    assert!(rig.runner.host_parts_on(), "on as shipped");
+    rig.runner.set_host_parts(false);
     let off = reads(&rig).await;
     for page in [&off.0, &off.1, &off.2] {
         assert!(read_facts(page).is_empty(), "{page}");

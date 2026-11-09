@@ -102,7 +102,8 @@ async fn real_claude_code_marks_the_interrupt_marker_only_with_the_switch_on() {
         .await;
     assert_eq!(typed["state"], "completed", "{typed}");
 
-    assert!(!rig.runner.host_parts_on(), "off as shipped");
+    assert!(rig.runner.host_parts_on(), "on as shipped");
+    rig.runner.set_host_parts(false);
     let off = reads(&rig, &binding).await;
     assert_eq!(facts(&off.0, false), []);
     assert_eq!(facts(&off.1, false), []);
