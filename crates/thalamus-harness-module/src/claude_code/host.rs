@@ -1165,7 +1165,7 @@ impl ClaudeCodeHost {
         launched: &LaunchedPlan,
         prompt: &str,
     ) -> Result<Option<String>, crate::runner::Refusal> {
-        use crate::runner::plan_notes::{note_form, First, Protocol};
+        use crate::runner::plan_notes::{note_form, First, Protocol, RunStart};
         let reference = &session.reference;
         if !self.await_run_start(runner, session, prompt).await {
             tracing::warn!(target: "claude_code", session = %reference,
@@ -1178,13 +1178,18 @@ impl ClaudeCodeHost {
         let route = format!("{PROVIDER}/{}", request.model);
         let form = note_form(Protocol::AnthropicMessages, request.model);
         runner
-            .run_start_reconcile(reference, Some(&route), form)
+            // The runner's own run state decides (`RunStart::Runner`): the prompt has landed
+            // and `run_first_request` checked this is the run's first request.
+            .run_start_reconcile(reference, Some(&route), form, RunStart::Runner)
             .await?;
         let first = First::Transcript {
             mid: super::gateway::first_entry(request.sent),
         };
         let mut offered = runner.run_start_surface(reference).await?;
-        if offered["install"] != true && runner.reconcile_on_first_change(reference, &first).await?
+        if offered["install"] != true
+            && runner
+                .reconcile_on_first_change(reference, &first, RunStart::Runner)
+                .await?
         {
             offered = runner.run_start_surface(reference).await?;
         }
