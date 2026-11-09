@@ -1088,9 +1088,11 @@ pub(super) fn record_stored_opencode2(
         };
         let recorded = live.as_ref().map(|recorded| &recorded["tools"][call]);
         let key = super::call_identity::opencode2_key(message, item);
+        // The same times the call's tool time on `session.read` and its display row carry.
+        let (ran, completed) = super::read::opencode2_tool_times(item);
         if recorded.is_none_or(|recorded| recorded["started"] != true) {
             let mut started = json!({"type":"tool_started","mid":mid,"tool_call_id":call});
-            if let Some(at) = item["time"]["ran"].as_u64() {
+            if let Some(at) = ran {
                 started["started_at"] = json!(at);
             }
             if let Some(key) = &key {
@@ -1126,7 +1128,7 @@ pub(super) fn record_stored_opencode2(
             .sum();
         let mut finished = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,
             "outcome":outcome,"output_bytes":output_bytes});
-        if let Some(at) = item["time"]["completed"].as_u64() {
+        if let Some(at) = completed {
             finished["finished_at"] = json!(at);
         }
         if let Some(key) = &key {

@@ -218,6 +218,8 @@ LOCAL_HOST_BINARY = {
     # brings the session's messages in first.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_step_with_nothing_new_asks_the_server_nothing",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_replay_reads_tool_calls_by_page",
+    # Display rows and reads with display facts give each OpenCode 2 call the same times.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_and_reads_agree_on_each_calls_times",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_step_ends_its_run_without_a_model_call",
     # A moved head whose applied view was dropped, and a request over the model's window
     # whose ride brought no view, end `compaction_unavailable` with no model request.
