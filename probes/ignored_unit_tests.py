@@ -428,12 +428,16 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_a_run_a_module_shutdown_cut_records_why",
     "thalamus-harness-module runner::tests_claude_code_real::groups::real_claude_code_retract_withdraws_only_a_send_not_yet_handed_over",
     # Live events on session.subscribe: a tool turn followed as it happens, a run its
-    # Claude Code process's death ended, a module sender named on its message, and a
-    # response cut mid-stream and followed by another request.
+    # Claude Code process's death ended, a module sender named on its message, a response
+    # cut mid-stream and followed by another request, a running call's start reaching
+    # subscribers (and a mid-call attach) while it runs, and the order Claude Code runs a
+    # call and writes its answer in, which that rests on.
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_subscriber_follows_a_tool_turn_as_it_happens",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_process_exit_ends_its_run_once_after_its_rows",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_senders_message_names_it_when_it_starts",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_cut_and_retried_response_leaves_only_the_stored_answer",
+    "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_running_calls_start_reaches_subscribers_while_it_runs",
+    "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_writes_an_answer_after_running_its_call_and_before_it_returns",
     # Requests rendered from the plan: the plan-text block a launch and a resume send, where
     # Claude Code's control message stands, a plan note joined to it, a change applied at
     # its reconcile point (across a restart and a --resume relaunch), a request without
