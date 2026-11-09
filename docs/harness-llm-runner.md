@@ -129,9 +129,9 @@ provider is refused on its route as `compaction_not_permitted` with reason
 `no_compaction_item`. Any other change to the item (another provider, preset or
 `params`, or no item) is refused `invalid_params {field: "plan.compaction_item"}`. A
 change to whether the session is interactive is refused on its own, as
-`invalid_params {field: "plan", problem: "fixed_member_changed"}`. On Claude Code, whose
-host renders no view, a plan naming a compaction provider is refused
-`invalid_params {field: "plan.compaction_item"}`, at admission and in a change alike.
+`invalid_params {field: "plan", problem: "fixed_member_changed"}`. A plan naming a
+compaction provider is admitted on OpenCode 2, Pi and Claude Code alike: each host
+renders its steps from a compaction view.
 
 On OpenCode 2 the owner may also choose `notes_until_rebuild` (`plan_notes`), with a
 short `system_note` when the system text changes. The change waits for the reconcile
@@ -428,12 +428,14 @@ Every model request is rendered from the applied view. A turn whose provider man
 view of the session (its Setup was refused or went unanswered, and no view is applied)
 ends `error` with `compaction_unavailable` before any model call.
 
-A Pi session's Setup names `child_harness: "opencode2"`, so the provider creates the
-sessions it runs for the session's work (its summarizers) on OpenCode 2: Pi's host can't
-create sessions. OpenCode 2 sessions name none. Every Setup sends `view_anchor: true`:
+A Pi or Claude Code session's Setup names `child_harness: "opencode2"`, so the provider
+creates the sessions it runs for the session's work (its summarizers) on OpenCode 2:
+Pi's host can't create sessions, and a Claude Code session is no clean one-shot session
+without tools. OpenCode 2 sessions name none. Every Setup sends `view_anchor: true`:
 the runner checks a view's checksum over its `built_through` and `new_signed` and plans
 a `new_signed: "strip"` view through the view library's `plan_view`, so the provider may
-send both members. `session.applied_view` answers
+send both members; on Claude Code the gateway leaves the signed parts such a plan drops
+out of the request. `session.applied_view` answers
 `applied_by`, the module the daemon attested for the call that handed the applied view
 over, or the session's provider for a view a ride answered; a view applied by an earlier
 build, and a moved session's first view, answer without it. A plan change may add a
@@ -449,6 +451,14 @@ Setup answers `ready`, requests render the existing history unreduced until the
 provider applies its first view, and a request that wouldn't fit asks the provider for a
 view first (an `over_limit` ride). The flow is described in the
 [architecture](../ARCHITECTURE.md#compaction).
+
+On Claude Code the module's gateway renders each main-thread request from the view, and
+the host has Claude Code store the view's marker through its `/compact` command. A step
+the gateway can't render from the view (a message of the request the session file
+doesn't hold within 2 s, or a marker in a shape other than Claude Code 2.1.318's) is
+answered with HTTP 400 `invalid_request_error`, which Claude Code doesn't retry, and the
+run ends `error` with `compaction_unavailable`; nothing reaches the model. A Claude Code
+session whose plan names no compaction provider sends its requests as before.
 
 ## Retention
 
