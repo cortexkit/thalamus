@@ -105,6 +105,10 @@ pub struct HolderRecord {
     pub control_endpoint: String,
     #[serde(default)]
     pub launch_digest: String,
+    /// The algorithm that computed [`Self::launch_digest`] and the plugin's digest; absent
+    /// in a record an earlier build wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_algorithm: Option<String>,
     #[serde(default)]
     pub plugin: PluginEntry,
     /// The highest generation any module instance attached at; a `hello` must exceed it,
@@ -403,6 +407,7 @@ mod tests {
             host: None,
             control_endpoint: "127.0.0.1:4000".into(),
             launch_digest: String::new(),
+            digest_algorithm: None,
             plugin: PluginEntry::default(),
             highest_generation: 0,
             instance: None,

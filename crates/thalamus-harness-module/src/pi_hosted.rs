@@ -33,6 +33,9 @@ use serde_json::Value;
 pub mod rpc;
 #[cfg(unix)]
 mod supervise;
+#[cfg(test)]
+pub(crate) use supervise::head_digests;
+pub(crate) use supervise::{build_commit, launch_digests};
 #[cfg(unix)]
 pub use supervise::{recovering, start, Hosted};
 

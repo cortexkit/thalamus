@@ -89,6 +89,11 @@ pub(crate) struct StandInHost {
     /// module restart, and its runs and deliveries settle from its own evidence. Off by
     /// default.
     pub held: std::sync::atomic::AtomicBool,
+    /// The sessions, by native id, whose history the host can't list
+    /// (`Host::history_ids`), as a held host its holder can't reach.
+    pub history_unreadable: Mutex<BTreeSet<String>>,
+    /// How many message ids the host listed from sessions' histories, newest first.
+    pub history_ids_listed: std::sync::atomic::AtomicUsize,
     /// The runner session each runner key serves.
     references: Mutex<BTreeMap<String, String>>,
     runner: Mutex<Option<Weak<Runner>>>,
@@ -116,6 +121,8 @@ impl StandInHost {
             next: Mutex::new(0),
             compaction: std::sync::atomic::AtomicBool::new(false),
             held: std::sync::atomic::AtomicBool::new(false),
+            history_unreadable: Mutex::default(),
+            history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
             references: Mutex::default(),
             runner: Mutex::new(None),
         })
@@ -241,6 +248,45 @@ impl host::Host for StandInHost {
         _content: Option<&crate::runner::store::harness_content::ContentLocator>,
     ) -> bool {
         self.held.load(Ordering::SeqCst)
+    }
+    fn may_be_held(
+        &self,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+    /// The session's rows, newest first, two a page; the cursor is the index the next
+    /// page starts at.
+    async fn history_ids(
+        &self,
+        native: &str,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+        cursor: Option<String>,
+    ) -> Result<crate::runner::restored::HistoryPage, String> {
+        if self.history_unreadable.lock().unwrap().contains(native) {
+            return Err("the holder doesn't answer".into());
+        }
+        let ids: Vec<String> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(native)
+            .map(|s| {
+                s.rows
+                    .iter()
+                    .rev()
+                    .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let start: usize = cursor
+            .map_or(Ok(0), |at| at.parse())
+            .map_err(|_| "cursor")?;
+        let page: Vec<String> = ids.iter().skip(start).take(2).cloned().collect();
+        let end = start + page.len();
+        self.history_ids_listed
+            .fetch_add(page.len(), Ordering::SeqCst);
+        Ok((page, (end < ids.len()).then(|| end.to_string())))
     }
     /// Hand the runner every finished message it doesn't hold, oldest first, up to the
     /// first unfinished one.

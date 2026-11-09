@@ -60,8 +60,9 @@ fn running(recorded: &ProcessIdentity) -> Result<bool, String> {
 }
 
 /// Classify the host whose holder record is at `path` (its secret in `dir`), attaching as
-/// this instance at `generation` when the holder answers within `wait`. Events go to
-/// `events` and plugin requests to `plugin`, as for [`Attached::attach`].
+/// this instance at `generation` when the holder answers within `wait` and its record
+/// passes `compat`. Events go to `events` and plugin requests to `plugin`, as for
+/// [`Attached::attach`].
 pub(crate) async fn classify(
     dir: &Path,
     path: &Path,
@@ -69,9 +70,12 @@ pub(crate) async fn classify(
     wait: Duration,
     events: tokio::sync::mpsc::UnboundedSender<HeldEvent>,
     plugin: Option<PluginAnswerer>,
+    compat: &super::compat::Compat,
 ) -> Classification {
     match record::read_record(path) {
-        Ok(Some(found)) => classify_found(dir, found, generation, wait, events, plugin).await,
+        Ok(Some(found)) => {
+            classify_found(dir, found, generation, wait, events, plugin, compat).await
+        }
         Ok(None) => Classification::Absent,
         Err(error) => Classification::Unknown(format!("its holder record can't be read: {error}")),
     }
@@ -85,20 +89,22 @@ pub(crate) async fn classify_found(
     wait: Duration,
     events: tokio::sync::mpsc::UnboundedSender<HeldEvent>,
     plugin: Option<PluginAnswerer>,
+    compat: &super::compat::Compat,
 ) -> Classification {
     let present = match record::absence(&found) {
         Absence::Gone => return Classification::Gone(found),
         Absence::NotProven(present) => present,
     };
-    let attached = match Attached::attach(dir, &found, generation, wait, events, plugin).await {
-        Ok(attached) => attached,
-        Err(why) => {
-            return Classification::Unknown(format!(
-                "its holder ({} not proven gone) didn't answer: {why}",
-                present.join(", ")
-            ))
-        }
-    };
+    let attached =
+        match Attached::attach(dir, &found, generation, wait, events, plugin, compat).await {
+            Ok(attached) => attached,
+            Err(why) => {
+                return Classification::Unknown(format!(
+                    "its holder ({} not proven gone) didn't answer: {why}",
+                    present.join(", ")
+                ))
+            }
+        };
     // A holder keeps its host's end while no instance is attached and reports it first.
     if let Some(End::Exit(notice)) = attached.end(Duration::from_millis(100)).await {
         return Classification::Ended(attached, notice);

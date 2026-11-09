@@ -452,6 +452,7 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
         health: None,
         hello_wait: Duration::from_secs(10),
         reask: Duration::from_secs(1),
+        compat: Default::default(),
         end_runs: None,
     }
 }
@@ -886,6 +887,40 @@ done
         ))
         .unwrap()
         .unwrap()
+    }
+
+    /// What `launch-digests` prints for a module data folder equals what a launch of its
+    /// head records: computed from the configuration alone, with no launch token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_digest_report_equals_what_a_heads_launch_records() {
+        let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
+        let settings = settings(&layout, &home, Some("012345678"));
+        std::fs::write(
+            layout.data.join("config.json"),
+            json!({"pi": {"hosted_heads": {
+                "pi": settings.hosted.pi,
+                "node": settings.hosted.node,
+                "env": settings.hosted.env,
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let hosted = start_held(settings);
+        until("the head to start", || pids(&bin).len() == 1).await;
+        let record = holder_of_pi(&layout.data, "demo", pids(&bin)[0]).await;
+        let report = crate::holder::digest::report_of(crate::holder::digest::expected_with(
+            &layout.data,
+            Some(&home),
+            Some("012345678"),
+        ));
+        let host = &report["hosts"][super::super::supervise::host_id("demo")];
+        assert_eq!(
+            Some(report["algorithm"].as_str().unwrap()),
+            record.digest_algorithm.as_deref()
+        );
+        assert_eq!(host["launch"], record.launch_digest.as_str(), "{report}");
+        assert_eq!(host["plugin"], record.plugin.digest.as_str(), "{report}");
+        hosted.shutdown().await;
     }
 
     /// A module start that finds a head's Pi running under its holder adopts it: no second

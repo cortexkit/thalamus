@@ -108,6 +108,58 @@ fn empty_object() -> Value {
     json!({})
 }
 
+/// What the shared server's launch digest covers ([`crate::holder::digest`]), from its
+/// configuration and whether the vault relay is switched on: everything that decides how
+/// the server runs, apart from the plugin folder (its own digest), the server's password,
+/// its port and its plugin's link (the holder's), and the relay's address and token.
+pub(crate) fn launch_facts(config: &Config, relay: bool) -> std::io::Result<Value> {
+    use crate::holder::digest::{content_digest, file_digest};
+    let env = crate::vault_relay::host_environment(
+        &config.hosts.env,
+        relay.then_some(&crate::vault_relay::HostVault::Unavailable),
+    );
+    let auth_plugins = config
+        .hosts
+        .plugins
+        .iter()
+        .map(|plugin| Ok(json!({"path": plugin, "content": content_digest(plugin)?})))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    Ok(json!({
+        "kind": HARNESS,
+        "executable": file_digest(&config.executable)?,
+        "arguments": thalamus_harness_opencode::host::served_arguments(0),
+        "env": env,
+        "providers": if config.providers.is_object() { config.providers.clone() } else { json!({}) },
+        "disabled_builtins": BUILTINS
+            .iter()
+            .map(|name| format!("opencode.tool.{name}"))
+            .collect::<Vec<_>>(),
+        "native_tools": false,
+        "own_compaction": true,
+        "auth_plugins": auth_plugins,
+        "vault_accessor": relay,
+        "auth": config.hosts.auth,
+        "logins": config
+            .hosts
+            .logins
+            .iter()
+            .map(|login| json!([login.provider, login.method]))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+/// The digests a launch of the shared server records, and a start expects of a held one.
+pub(crate) fn launch_digests(
+    config: &Config,
+    relay: bool,
+) -> std::io::Result<crate::holder::compat::Digests> {
+    Ok(crate::holder::compat::Digests {
+        algorithm: crate::holder::digest::ALGORITHM.into(),
+        launch: crate::holder::digest::launch_digest(&launch_facts(config, relay)?),
+        plugin: crate::holder::digest::content_digest(&config.plugin)?,
+    })
+}
+
 /// The `opencode2` section of the module's configuration file, when there is one: the
 /// file `THALAMUS_HARNESS_CONFIG` names, or `config.json` in the module's data folder.
 /// Other sections are not read here.
@@ -593,6 +645,9 @@ pub struct Opencode2Host {
     /// The generation this module instance attaches to holders at: its store lease's epoch,
     /// which every start raises.
     generation: std::sync::atomic::AtomicU64,
+    /// What this build serves of a server an earlier instance left under its holder; a
+    /// holder whose record fails it at `hello` stays Unknown and unattached.
+    compat: std::sync::Mutex<crate::holder::compat::Compat>,
     /// The plugin endpoint, which answers the plugin's requests the holder passes on.
     plugin: OnceLock<std::sync::Weak<endpoint::Endpoint>>,
     /// This host, for the tasks that answer its plugin's requests; set by [`start`].
@@ -707,6 +762,11 @@ pub(crate) fn head_input(input: Option<&[String]>) -> Value {
 
 /// Messages per page when reading a session's transcript from the server.
 const TRANSCRIPT_PAGE: u32 = 200;
+
+/// Messages per page when a restored store's session is checked against the server's
+/// history ([`crate::runner::restored`]). Small, since the check usually stops within the
+/// first page: it reads only back to the newest message the store holds.
+const HISTORY_PAGE: u32 = 20;
 
 /// The most one session's kept transcript takes, in bytes of JSON as [`json_size`] counts
 /// them. A window larger than this keeps only its newest messages, and a read reaching
@@ -1006,6 +1066,7 @@ impl Opencode2Host {
             // lease's epoch, which every start raises. It must exceed 0, the generation a
             // new holder starts from.
             generation: std::sync::atomic::AtomicU64::new(1),
+            compat: std::sync::Mutex::new(crate::holder::compat::Compat::this_build()),
             plugin: OnceLock::new(),
             this: OnceLock::new(),
             #[cfg(test)]
@@ -1410,6 +1471,19 @@ impl Opencode2Host {
             .store(generation, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// What this build serves and the digests it gives the server, which a held server's
+    /// record must pass before this instance attaches to its holder.
+    pub fn set_compat(&self, compat: crate::holder::compat::Compat) {
+        *self.compat.lock().unwrap_or_else(|p| p.into_inner()) = compat;
+    }
+
+    fn compat(&self) -> crate::holder::compat::Compat {
+        self.compat
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     /// Where an Unknown or silent server is named.
     pub fn set_health(&self, health: Arc<crate::health::Health>) {
         let _ = self.health.set(health);
@@ -1746,6 +1820,7 @@ impl Opencode2Host {
             self.waits().0,
             self.events.0.clone(),
             Some(self.plugin_answerer()),
+            &self.compat(),
         )
         .await;
         let attached = match found {
@@ -1868,6 +1943,9 @@ impl Opencode2Host {
         let prepared = launcher::prepare_held(host, bridge, resume)
             .await
             .map_err(failed)?;
+        // What a later build compares before it keeps this server across a restart.
+        let digests = launch_digests(&self.config, self.vault_relay.get().is_some())
+            .map_err(|error| unavailable(&format!("the server's digests: {error}")))?;
         let spec = crate::holder::LaunchSpec {
             host_id: held::HOST_ID.into(),
             kind: HARNESS.into(),
@@ -1876,9 +1954,11 @@ impl Opencode2Host {
             env: prepared.env.clone(),
             env_clear: true,
             cwd: Some(prepared.cwd.clone()),
-            launch_digest: String::new(),
+            launch_digest: digests.launch,
+            digest_algorithm: Some(digests.algorithm),
             plugin: crate::holder::record::PluginEntry {
                 path: Some(prepared.plugin_dir.clone()),
+                digest: digests.plugin,
                 ..Default::default()
             },
             pi: None,
@@ -1953,6 +2033,7 @@ impl Opencode2Host {
             self.waits().0,
             self.events.0.clone(),
             Some(self.plugin_answerer()),
+            &self.compat(),
         )
         .await
         .map_err(|error| unavailable(&error))?;
@@ -2282,6 +2363,40 @@ impl Host for Opencode2Host {
         _content: Option<&crate::runner::store::harness_content::ContentLocator>,
     ) -> bool {
         true
+    }
+
+    fn may_be_held(
+        &self,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> bool {
+        true
+    }
+
+    /// The server's own list of the session's messages, newest first.
+    async fn history_ids(
+        &self,
+        native: &str,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+        cursor: Option<String>,
+    ) -> Result<crate::runner::restored::HistoryPage, String> {
+        let client = self
+            .running_client()
+            .await
+            .ok_or("the server isn't running")?;
+        let (rows, cursors) = client
+            .messages(native, "desc", cursor.as_deref(), HISTORY_PAGE)
+            .await
+            .map_err(|error| error.to_string())?;
+        let ids = rows
+            .iter()
+            .map(|row| {
+                row["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or("a message without an id")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((ids, cursors["next"].as_str().map(str::to_owned)))
     }
 
     fn renders_compaction(&self) -> bool {

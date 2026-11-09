@@ -220,6 +220,18 @@ pub struct LostSession {
     pub notice_seq_floor: u64,
 }
 
+/// What [`RunnerStateLost::runner_state_lost`] did with a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// The transition ran: the session is recorded settled.
+    Settled,
+    /// The transition waits for something only a later step of the start can read (the
+    /// history of a host its holder kept across the restart). The session stays listed, so
+    /// a start that stops first finds it again, and whoever finishes it settles it
+    /// ([`thalamus_high_water::HighWater::settle`]).
+    Deferred,
+}
+
 /// The module's transition for a session whose runner state was lost: a new lineage
 /// without descent, Setup's initial message, and tags above the repaired high water.
 pub trait RunnerStateLost {
@@ -228,7 +240,7 @@ pub trait RunnerStateLost {
     /// Called at open for each session a scrub repaired, until it succeeds. It may run
     /// more than once for the same session if the module stops before the success is
     /// recorded, so starting yet another fresh lineage must be harmless.
-    fn runner_state_lost(&mut self, lost: &LostSession) -> Result<(), Self::Error>;
+    fn runner_state_lost(&mut self, lost: &LostSession) -> Result<Lost, Self::Error>;
 }
 
 /// Why [`settle_lost_sessions`] stopped. Sessions settled before it stay settled.
@@ -254,15 +266,17 @@ impl<E: std::fmt::Display> std::fmt::Display for SettleError<E> {
 impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for SettleError<E> {}
 
 /// Run the module's transition for every session a scrub left listed, and record each
-/// one done. Call it at every open, after [`thalamus_high_water::Opening::finish`] and
-/// before serving: a session listed by an earlier open that stopped first is still
-/// listed. Returns how many sessions were settled.
+/// one done unless its transition deferred it ([`Lost::Deferred`]). Call it at every open,
+/// after [`thalamus_high_water::Opening::finish`] and before serving: a session listed by
+/// an earlier open that stopped first is still listed. Returns how many sessions were
+/// settled.
 pub fn settle_lost_sessions<T: RunnerStateLost>(
     store: &SqliteStore,
     high_water: &HighWater,
     transition: &mut T,
 ) -> Result<usize, SettleError<T::Error>> {
     let listed = high_water.affected(OWNER).map_err(SettleError::HighWater)?;
+    let mut settled = 0;
     for Affected {
         subject,
         generation,
@@ -303,12 +317,17 @@ pub fn settle_lost_sessions<T: RunnerStateLost>(
             tag_floor: tags.max(high_water.floor(TAGS.name)),
             notice_seq_floor: seq.max(high_water.floor(NOTICES.name)),
         };
-        transition
-            .runner_state_lost(&lost)
-            .map_err(|error| SettleError::Transition {
-                session: subject.clone(),
-                error,
-            })?;
+        let outcome =
+            transition
+                .runner_state_lost(&lost)
+                .map_err(|error| SettleError::Transition {
+                    session: subject.clone(),
+                    error,
+                })?;
+        if outcome == Lost::Deferred {
+            continue;
+        }
+        settled += 1;
         high_water
             .settle(
                 OWNER,
@@ -319,5 +338,5 @@ pub fn settle_lost_sessions<T: RunnerStateLost>(
             )
             .map_err(SettleError::HighWater)?;
     }
-    Ok(listed.len())
+    Ok(settled)
 }

@@ -257,3 +257,26 @@ async fn the_control_loop_records_the_drain_notice_and_serves_on_to_goodbye() {
         })
     );
 }
+
+/// A restart that would keep the hosts is made terminal when a held host's digests differ
+/// from what the configuration on disk now gives it; the digests are compared only for
+/// that row, and a stop that is terminal anyway stays so.
+#[test]
+fn a_restart_whose_held_digests_differ_is_terminal() {
+    let restart = RouteCloseReason::Restart;
+    assert_eq!(row_checked(Some(&restart), true, Vec::new), Row::KeepHosts);
+    assert_eq!(
+        row_checked(Some(&restart), true, || vec!["opencode2: held as …".into()]),
+        Row::StopHosts
+    );
+    assert_eq!(
+        row_checked(Some(&restart), false, || panic!(
+            "compared for a terminal stop"
+        )),
+        Row::StopHosts
+    );
+    assert_eq!(
+        row_checked(None, true, || panic!("compared for a terminal stop")),
+        Row::StopHosts
+    );
+}

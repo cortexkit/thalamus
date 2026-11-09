@@ -101,6 +101,31 @@ pub(crate) fn row(reason: Option<&RouteCloseReason>, carry_containment: bool) ->
     }
 }
 
+/// [`row`], made terminal when a restart would keep hosts the incoming instance can't adopt:
+/// `differs` (asked only then) names each held host whose digests differ from what the
+/// configuration on disk now gives it ([`crate::holder::digest::differs_from_held`]), as
+/// after a configuration edit followed by a restart. The incoming instance would refuse to
+/// start beside such a host, so this stop seals its runs and stops it now instead.
+pub(crate) fn row_checked(
+    reason: Option<&RouteCloseReason>,
+    carry_containment: bool,
+    differs: impl FnOnce() -> Vec<String>,
+) -> Row {
+    match row(reason, carry_containment) {
+        Row::KeepHosts => {
+            let differs = differs();
+            if differs.is_empty() {
+                Row::KeepHosts
+            } else {
+                tracing::warn!(target: "lifecycle", ?differs,
+                    "the configuration now launches a held host differently; this restart stops the hosts");
+                Row::StopHosts
+            }
+        }
+        Row::StopHosts => Row::StopHosts,
+    }
+}
+
 /// When a stop must be done, on the monotonic clock: the drain notice's deadline when one
 /// came, and otherwise [`STOP_BOUND`] after `now`. A notice whose deadline has already
 /// passed leaves no time at all, since the daemon stops the module at that deadline
@@ -122,9 +147,21 @@ pub(crate) fn stop_deadline(
 }
 
 /// The drain notice this connection received, if any.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Drain {
     notice: Mutex<Option<Notice>>,
+    /// Whether a notice came, for a start that must not go on once one has
+    /// ([`Self::draining`]).
+    noticed: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for Drain {
+    fn default() -> Self {
+        Self {
+            notice: Mutex::new(None),
+            noticed: tokio::sync::watch::Sender::new(false),
+        }
+    }
 }
 
 impl Drain {
@@ -135,6 +172,13 @@ impl Drain {
     pub(crate) async fn on_draining(&self, reason: RouteCloseReason, deadline: SystemTime) {
         tracing::info!(target: "lifecycle", ?reason, "the daemon is draining this module");
         *self.notice.lock().unwrap_or_else(|p| p.into_inner()) = Some(Notice { reason, deadline });
+        self.noticed.send_replace(true);
+    }
+
+    /// Once the daemon has sent a drain notice.
+    pub(crate) async fn draining(&self) {
+        let mut noticed = self.noticed.subscribe();
+        let _ = noticed.wait_for(|noticed| *noticed).await;
     }
 
     /// The latest drain notice, or `None` when the daemon sent none.

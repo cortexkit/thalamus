@@ -441,6 +441,12 @@ impl Driver {
         let Some((_, reference)) = self.host.hosted(native) else {
             return Ok((Activity::Idle, false));
         };
+        // A session of a restored store takes nothing in until its recovery has checked it
+        // against the server's history (`crate::runner::restored`), which a pass would
+        // otherwise change under the check. The next event or operation passes again.
+        if runner.restore_waits(&reference) {
+            return Ok((Activity::Unknown, false));
+        }
         let Some(client) = self.host.running_client().await else {
             return Ok((Activity::Idle, false));
         };

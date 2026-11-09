@@ -11,7 +11,11 @@
 //!   generation. The holder revokes the instance attached before (its connection is closed)
 //!   and answers `welcome` with any exit it is still holding for the next instance. The
 //!   connection then stays open as the attachment, and the holder sends the attached
-//!   instance its `exit` notice when the host ends.
+//!   instance its `exit` notice when the host ends. A `hello` that asks to `confirm` is
+//!   first answered `offered`, the holder's record as it stands, and the holder changes
+//!   nothing until the instance answers `confirm`: the instance checks that it can serve
+//!   the host before it attaches ([`super::compat`]), and an instance that can't simply
+//!   closes the connection, leaving the holder's `highest_generation` as it was.
 //! - `stop`, fenced: honoured only at the generation attached now; an earlier one is refused
 //!   `stale_generation`. A module that has not said `hello` at that generation is refused
 //!   `not_attached`.
@@ -90,6 +94,12 @@ pub enum FromHolder {
         host_alive: bool,
         #[serde(default)]
         exit: Option<ExitNotice>,
+    },
+    /// The answer to a `hello` that asks to `confirm`: the record as it stands, before the
+    /// holder changes anything.
+    Offered {
+        protocol: String,
+        record: Box<HolderRecord>,
     },
     Welcome {
         protocol: String,
@@ -190,7 +200,12 @@ pub enum ToHolder {
         proof: String,
         instance: String,
         generation: u64,
+        /// Answer `offered` first and attach only on `confirm`.
+        #[serde(default)]
+        confirm: bool,
     },
+    /// After `offered`: attach as the `hello` asked.
+    Confirm,
     /// A read-only grant on the host-call listener, for a reader outside any module
     /// instance (an offline command). It attaches nothing and changes nothing; the grant
     /// ends when this connection closes.

@@ -1,0 +1,212 @@
+//! The start's compatibility preflight (design §2 step 4, which revision 6 rule 4 moves
+//! before anything changes; the chair ruling on store operations).
+//!
+//! A start runs it after the daemon handshake and before it opens the store, so a build
+//! that can't serve what an earlier instance left behind refuses before it displaces
+//! anything. The preflight writes nothing:
+//! - It reads every holder record and judges only those not proven Gone, by pid and start
+//!   time ([`record::absence`]); a Gone record never refuses a start, whatever it names.
+//! - It asks each such holder `describe`, all at once, waiting at most the hello wait. That
+//!   needs the holder's secret but no generation, and attaches and changes nothing. A
+//!   holder that doesn't answer is judged from its record on disk.
+//! - It reads the store's recorded chain versions through `cortexkit-store`'s read-only
+//!   [`cortexkit_store::read_schema_versions`]: no lease, no epoch, no migration and no
+//!   removals replay. A chain recorded at a version this build doesn't know refuses.
+//!
+//! A store whose versions can't be read that way (a cleanly closed store has no write-ahead
+//! files to read beside) passes: the start takes the lease and opens it as usual, and reads
+//! the versions again before any migration ([`recheck_store`]), since they can move until
+//! the lease is held.
+//!
+//! A refused start stays up, health Degraded naming the refusal, serving nothing; it runs
+//! the preflight again every re-ask interval and goes on once it passes
+//! ([`crate::wire`]).
+
+use crate::holder::{
+    client::{self, ClientError, Credentials},
+    compat::Compat,
+    protocol::code,
+    record::{self, Absence, HolderRecord},
+};
+use cortexkit_store_types::StorageDescriptor;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+/// Why a start was refused: everything it found that this build can't serve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal(pub Vec<String>);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "start refused by its compatibility preflight: {}",
+            self.0.join("; ")
+        )
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// What the preflight learnt of the store's recorded chain versions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreVersions {
+    /// No store file yet: a first start.
+    Missing,
+    /// Each namespace's highest recorded version, every one this build serves.
+    Read(BTreeMap<String, u64>),
+    /// They can't be read without the lease, for this reason; they are read again once
+    /// the store is open and before any migration.
+    Unavailable(String),
+}
+
+/// Run the whole preflight: every holder record in `data`'s holders folder against
+/// `compat`, waiting at most `wait` for each holder's `describe`, and the store
+/// `descriptor` names.
+pub async fn check(
+    data: &Path,
+    descriptor: &StorageDescriptor,
+    compat: &Compat,
+    wait: Duration,
+) -> Result<StoreVersions, Refusal> {
+    let mut problems = check_holders(&crate::holder::holders_dir(data), compat, wait).await;
+    let descriptor = descriptor.clone();
+    let store = tokio::task::spawn_blocking(move || check_store(&descriptor))
+        .await
+        .unwrap_or_else(|error| Err(vec![format!("the store check didn't finish: {error}")]));
+    match store {
+        Ok(versions) if problems.is_empty() => Ok(versions),
+        Ok(_) => Err(Refusal(problems)),
+        Err(store) => {
+            problems.extend(store);
+            Err(Refusal(problems))
+        }
+    }
+}
+
+/// What this build can't serve of the holders whose records are in `dir`. Every holder not
+/// proven Gone is asked `describe` at once, so the wait is one `wait` whatever their
+/// number.
+pub async fn check_holders(dir: &Path, compat: &Compat, wait: Duration) -> Vec<String> {
+    let mut problems = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return problems,
+        Err(error) => return vec![format!("the holders folder can't be read: {error}")],
+    };
+    let mut judged = Vec::new();
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                problems.push(format!("the holders folder can't be read: {error}"));
+                continue;
+            }
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.starts_with('.') || path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        match record::read_record(&path) {
+            // Its processes may still run, and what they speak can't be known.
+            Err(error) => problems.push(format!("holder record {name} can't be read: {error}")),
+            Ok(None) => {}
+            Ok(Some(found)) => {
+                if matches!(record::absence(&found), Absence::NotProven(_)) {
+                    judged.push(found);
+                }
+            }
+        }
+    }
+    let answers =
+        futures_util::future::join_all(judged.iter().map(|found| judge(dir, found, compat, wait)))
+            .await;
+    problems.extend(answers.into_iter().flatten());
+    problems
+}
+
+/// What this build can't serve of the holder `found` names: of the record it describes when
+/// it answers within `wait`, otherwise of `found` itself.
+async fn judge(dir: &Path, found: &HolderRecord, compat: &Compat, wait: Duration) -> Vec<String> {
+    let described = match Credentials::of(dir, found) {
+        Ok(credentials) => tokio::time::timeout(wait, client::describe(&credentials))
+            .await
+            .ok(),
+        Err(_) => None,
+    };
+    match described {
+        Some(Ok(description)) => compat.problems(&description.record),
+        // The holder answered, and speaks no control protocol this build does.
+        Some(Err(ClientError::Refused {
+            code: refused,
+            message,
+        })) if refused == code::PROTOCOL_UNSUPPORTED => {
+            let mut problems = vec![format!(
+                "{}: the holder speaks no control protocol this build serves ({message})",
+                found.host_id
+            )];
+            problems.extend(compat.problems(found));
+            problems
+        }
+        // Silent, paused or unreachable: judged from what it recorded.
+        _ => compat.problems(found),
+    }
+}
+
+/// The store's recorded chain versions, read without the lease, or why this build can't
+/// serve them: a chain recorded above the version this build knows.
+pub fn check_store(descriptor: &StorageDescriptor) -> Result<StoreVersions, Vec<String>> {
+    match cortexkit_store::read_schema_versions(descriptor) {
+        Ok(None) => Ok(StoreVersions::Missing),
+        Ok(Some(versions)) => {
+            let problems = ahead(&versions);
+            if problems.is_empty() {
+                Ok(StoreVersions::Read(versions))
+            } else {
+                Err(problems)
+            }
+        }
+        Err(error) => Ok(StoreVersions::Unavailable(error.to_string())),
+    }
+}
+
+/// The store's chain versions read again once this instance holds the lease, before any
+/// chain migrates: they can move between the preflight and the lease. A read that still
+/// fails passes, since every chain refuses a store ahead of it when it migrates.
+pub fn recheck_store(descriptor: &StorageDescriptor) -> Result<(), Refusal> {
+    match cortexkit_store::read_schema_versions(descriptor) {
+        Ok(Some(versions)) => {
+            let problems = ahead(&versions);
+            if problems.is_empty() {
+                Ok(())
+            } else {
+                Err(Refusal(problems))
+            }
+        }
+        Ok(None) | Err(_) => Ok(()),
+    }
+}
+
+/// Each chain this build migrates whose recorded version is above the one it knows. A
+/// namespace this build doesn't migrate at all is a later build's addition, which this
+/// build ignores.
+fn ahead(versions: &BTreeMap<String, u64>) -> Vec<String> {
+    crate::cli::chain_versions()
+        .into_iter()
+        .filter_map(|(namespace, ours)| {
+            let recorded = *versions.get(namespace)?;
+            (recorded > u64::from(ours)).then(|| {
+                format!(
+                    "store chain {namespace} is at version {recorded}; this build knows up to {ours}"
+                )
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

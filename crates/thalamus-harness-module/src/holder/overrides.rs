@@ -19,6 +19,13 @@
 //! - `hello_wait_ms` and `reask_ms`: a module start's wait for a holder's answer and its
 //!   interval for asking an Unknown holder again, in place of [`super::HELLO_WAIT`] and
 //!   [`super::REASK_EVERY`] (read by the module, not the holder).
+//! - `hello_plugin_protocols`: plugin protocols the holder reports in use when it answers
+//!   a `hello`, beside its record's, as if a plugin had negotiated them after the start's
+//!   `describe` (read by the holder). A module that can't serve them leaves the host
+//!   Unknown and unattached.
+//! - `serves_holder_protocols`, `serves_keeper_protocols` and `serves_plugin_protocols`:
+//!   the protocols the module serves, in place of this build's, so a test can run a module
+//!   that can't serve what its holders speak (read by the module).
 //!
 //! Only builds with debug assertions or the `test-support` feature read it; a release build
 //! has none of this code, so production never honours the variable.
@@ -44,6 +51,14 @@ pub struct Override {
     pub hello_wait_ms: Option<u64>,
     #[serde(default)]
     pub reask_ms: Option<u64>,
+    #[serde(default)]
+    pub hello_plugin_protocols: Option<Vec<String>>,
+    #[serde(default)]
+    pub serves_holder_protocols: Option<Vec<String>>,
+    #[serde(default)]
+    pub serves_keeper_protocols: Option<Vec<String>>,
+    #[serde(default)]
+    pub serves_plugin_protocols: Option<Vec<String>>,
 }
 
 /// The override this process runs under, read once.
@@ -66,6 +81,10 @@ pub fn get() -> &'static Override {
         event_buffer: None,
         hello_wait_ms: None,
         reask_ms: None,
+        hello_plugin_protocols: None,
+        serves_holder_protocols: None,
+        serves_keeper_protocols: None,
+        serves_plugin_protocols: None,
     };
     &NONE
 }

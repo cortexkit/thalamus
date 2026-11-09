@@ -287,6 +287,10 @@ pub fn open_ledger(
     let store = Arc::new(
         crate::removals::open(&descriptor).map_err(|error| crate::removals::describe(&error))?,
     );
+    // The chain versions can move between the start's preflight and the lease it now
+    // holds, so they are read again before any chain migrates. A refusal drops the store,
+    // and its lease with it.
+    crate::preflight::recheck_store(&descriptor)?;
     let path = match &descriptor.backend {
         cortexkit_store_types::StorageBackend::Sqlite { path } => PathBuf::from(path),
         _ => unreachable!(),
@@ -362,6 +366,8 @@ pub(crate) fn open_runner(
         // The server's holder takes this instance at its store lease's epoch, which every
         // start raises, so a later instance always displaces this one and never the reverse.
         host.set_generation(store.epoch());
+        // A held server's record must pass what this build serves before it attaches.
+        host.set_compat(start_compat(root));
         host.set_health(health.clone());
         host
     });
@@ -462,6 +468,7 @@ async fn start_pi(
     vault: Option<crate::vault_relay::HostVault>,
     generation: u64,
 ) -> Result<Pi, Error> {
+    let compat = start_compat(root);
     let endpoint = crate::pi_head::open::Endpoint::new(
         runner.clone(),
         host.clone(),
@@ -485,6 +492,7 @@ async fn start_pi(
         host,
         vault,
         generation,
+        compat,
         Arc::downgrade(&endpoint),
         health.clone(),
         Arc::downgrade(runner),
@@ -494,6 +502,95 @@ async fn start_pi(
         endpoint,
         _listener: listener,
     })
+}
+
+/// What this build serves of the hosts earlier instances left under holders in the module
+/// data folder `root`, and the digests its configuration there gives each of them: a held
+/// host launched with other settings or another plugin isn't adopted
+/// ([`crate::holder::digest`]).
+pub(crate) fn start_compat(root: &std::path::Path) -> crate::holder::compat::Compat {
+    let mut compat = crate::holder::compat::Compat::this_build();
+    compat.digests = crate::holder::digest::expected(root);
+    compat
+}
+
+/// Run the start's compatibility preflight ([`crate::preflight`]) until it passes, then open
+/// the store. While it refuses, the instance stays up and serves nothing: health names the
+/// refusal, a runner request is refused transient, and the preflight runs again every
+/// re-ask interval ([`crate::holder::reask_every`]), so the instance goes on once, say,
+/// the holders it can't serve have ended. `None` when a drain notice came before the
+/// preflight passed: the instance then exits without opening the store.
+async fn open_once_compatible(
+    ack: &ModuleHelloAckBody,
+    health: &Health,
+    drain: &crate::drain::Drain,
+    serving: &tokio::sync::watch::Sender<Serving>,
+) -> Option<Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error>> {
+    open_compatible_within(
+        ack,
+        health,
+        drain,
+        serving,
+        crate::holder::hello_wait(),
+        crate::holder::reask_every(),
+    )
+    .await
+}
+
+/// [`open_once_compatible`], waiting at most `wait` for each holder's `describe` and
+/// running the preflight again every `reask` while it refuses.
+pub(crate) async fn open_compatible_within(
+    ack: &ModuleHelloAckBody,
+    health: &Health,
+    drain: &crate::drain::Drain,
+    serving: &tokio::sync::watch::Sender<Serving>,
+    wait: Duration,
+    reask: Duration,
+) -> Option<Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error>> {
+    loop {
+        if drain.notice().is_some() {
+            return None;
+        }
+        // A start whose descriptor names no store folder fails at the open, as a storage
+        // error; there is nothing for the preflight to judge.
+        let target = storage_descriptor(ack)
+            .and_then(|descriptor| Ok((module_data_root(&descriptor)?, descriptor)));
+        let checked = match &target {
+            Ok((root, descriptor)) => {
+                crate::preflight::check(root, descriptor, &start_compat(root), wait).await
+            }
+            Err(_) => Ok(crate::preflight::StoreVersions::Missing),
+        };
+        let refusal = match checked {
+            Err(refusal) => refusal,
+            Ok(_) => {
+                if drain.notice().is_some() {
+                    return None;
+                }
+                health.preflight(None);
+                serving.send_replace(Serving::Starting);
+                let ack = ack.clone();
+                let opened = tokio::task::spawn_blocking(move || open_ledger(&ack))
+                    .await
+                    .unwrap_or_else(|error| Err(error.into()));
+                match opened {
+                    Err(error) => match error.downcast::<crate::preflight::Refusal>() {
+                        Ok(refusal) => *refusal,
+                        Err(error) => return Some(Err(error)),
+                    },
+                    Ok(opened) => return Some(Ok(opened)),
+                }
+            }
+        };
+        tracing::warn!(target: "lifecycle", reason = "preflight_refused", %refusal,
+            "this build can't serve what an earlier instance left; serving nothing until it can");
+        health.preflight(Some(refusal.to_string()));
+        serving.send_replace(Serving::Refused(refusal.to_string()));
+        tokio::select! {
+            _ = tokio::time::sleep(reask) => {}
+            _ = drain.draining() => return None,
+        }
+    }
 }
 
 pub async fn run(connection_file_path: PathBuf) -> Result<(), Error> {
@@ -535,154 +632,9 @@ async fn run_inner(
     })?;
     let health = Arc::new(Health::default());
     health.connected(true);
-    let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    // Read from the configuration once the store has opened. A start whose store didn't
-    // open runs no host, so it has nothing for the setting to keep.
-    let mut carry_containment = false;
-    let (ledger, runner, events, opencode2, claude_code, pi, _vault_relay) = match boot {
-        Ok((store, ledger, root)) => {
-            let high_water = ledger
-                .lock()
-                .map_err(|_| "ledger mutex poisoned")?
-                .high_water()
-                .ok_or("high-water check missing")?;
-            health.high_water(high_water.report().metrics());
-            crate::high_water::start_top_up(&high_water);
-            health.storage(None);
-            health.watch_lease(&store);
-            // Now that this process holds the store lease, pin this build's executable
-            // for host launches, so a deploy that replaces the installed file before the
-            // next restart can't stop new hosts from starting.
-            // A pinned file an earlier build's holder or keeper may still run from stays.
-            let in_use = crate::holder::record::pins_in_use(&crate::holder::holders_dir(&root));
-            if let Err(error) = thalamus_host_supervisor::pin_self_executable(
-                &root.join("host-supervisor"),
-                &crate::supervisor_build_identity(),
-                &|path| in_use.keeps(path),
-            ) {
-                tracing::warn!(
-                    target: "lifecycle",
-                    %error,
-                    "could not pin this build's executable; a deploy before the next restart will stop new hosts starting"
-                );
-            }
-            // Declare this module's backup catalog before anything is served: Engram
-            // reads the file beside `store.db` at capture time, and a module that never
-            // wrote one is absent from every backup. The write is best effort, so its
-            // failure is reported on health and the module keeps serving.
-            health.engram_catalog(crate::engram_catalog::write_at_start_in(&root));
-            // Whether the daemon keeps this module's containment, and its held hosts, across
-            // a restart: it decides what the stop does on a drain `restart` (`crate::drain`).
-            carry_containment = crate::config::carry_containment(&root)?;
-            // The Claude Code host (when configured) is registered with the runner here;
-            // its gateway address and MCP server are wired in where those start, below.
-            let OpenedRunner {
-                runner,
-                events,
-                opencode2,
-                claude_code,
-                pi,
-            } = open_runner(
-                &store,
-                &ledger,
-                &root,
-                high_water,
-                &health,
-                &connection_file_path,
-                nonce.as_ref(),
-            )?;
-            observe(events.clone());
-            // The vault relay, when the configuration turns it on: the hosts' auth plugins
-            // then reach the vault only through it. It lives until this start ends. One
-            // that can't start is logged and leaves the hosts the hosted marker alone, so
-            // their auth plugins refuse vault reads while every session is still served.
-            let vault_relay = crate::vault_relay::open_for_hosts(
-                &root,
-                || {
-                    Arc::new(crate::vault_relay::Live::new(
-                        connection_file_path.clone(),
-                        nonce.as_ref(),
-                    ))
-                },
-                opencode2.as_deref(),
-            )?;
-            // A configured Pi host's attach endpoint and the heads it starts, which reach
-            // the vault through the relay while it is on. If the endpoint can't start, only
-            // Pi heads are lost: every other host's sessions keep being served.
-            let pi = match pi {
-                Some((host, config)) => match start_pi(
-                    &runner,
-                    host,
-                    config,
-                    &root,
-                    &health,
-                    &connection_file_path,
-                    nonce.as_ref(),
-                    vault_relay.as_ref().map(|opened| opened.hosts.clone()),
-                    store.epoch(),
-                )
-                .await
-                {
-                    Ok(started) => Some(started),
-                    Err(error) => {
-                        tracing::error!(target: "lifecycle", %error,
-                            "the Pi attach endpoint didn't start; Pi heads can't attach");
-                        None
-                    }
-                },
-                None => None,
-            };
-            (
-                Some(ledger),
-                Some(runner),
-                Some(events),
-                opencode2,
-                claude_code,
-                pi,
-                vault_relay,
-            )
-        }
-        Err(e) => {
-            health.storage(Some(e.to_string()));
-            (None, None, None, None, None, None, None)
-        }
-    };
-    let opencode2 = match (&runner, opencode2) {
-        (Some(runner), Some(host)) => Some(crate::opencode2::start(runner, host).await?),
-        _ => None,
-    };
-    // A configured Claude Code host needs the two loopback servers its sessions talk
-    // to: the MCP server that serves their plan tools, and the gateway every model
-    // request of theirs goes through. Both live as long as this module serves. If
-    // either fails to start, only Claude Code is lost: the host refuses to launch a
-    // session without them, while every other host's sessions keep being served.
-    let claude_code = match (&runner, &ledger, claude_code) {
-        (Some(runner), Some(ledger), Some(host)) => {
-            match start_claude_code(runner, ledger, host, &connection_file_path).await {
-                Ok(started) => Some(started),
-                Err(error) => {
-                    tracing::error!(target: "lifecycle", %error,
-                        "Claude Code's MCP server or gateway didn't start; its sessions are refused");
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
-    // Deliveries the last instance left in flight are swept only now: every held host has
-    // been adopted or registered (OpenCode 2's server above, the hosted Pi heads in
-    // `start_pi`), so a delivery handed to one stays in flight for its host to settle.
-    if let (Some(ledger), Some(runner)) = (&ledger, &runner) {
-        let (ledger, runner) = (ledger.clone(), runner.clone());
-        tokio::task::spawn_blocking(move || -> Result<(), Error> {
-            sweep_in_flight(&ledger, &runner.held_host_sessions()?)
-        })
-        .await?
-        .inspect_err(|_| {
-            tracing::error!(target: "ledger", reason = "restart_sweep_failed", "ledger write failed");
-        })?;
-    }
-    let watcher = runner.as_ref().map(|runner| runner.spawn_watcher());
+    // The control channel is served from the handshake on, so health checks, pings and a
+    // drain notice are answered while the start runs its compatibility preflight and opens
+    // the store; a request for the runner waits until the start has one.
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Frame>(QUEUE_CAPACITY);
     let mut writer_task = tokio::spawn(async move {
@@ -692,17 +644,244 @@ async fn run_inner(
         Ok::<_, Error>(())
     });
     let drain = crate::drain::Drain::default();
-    let result = tokio::select! {
-        result = serve_with_drain(&mut reader, &tx, health.clone(), events, runner.clone(), &drain) => result,
-        result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
+    let (serving, watched) = tokio::sync::watch::channel(Serving::Starting);
+    let serve = serve_from(&mut reader, &tx, health.clone(), watched, &drain);
+    tokio::pin!(serve);
+    let opened = tokio::select! {
+        result = &mut serve => {
+            // The connection ended before the start passed its preflight: nothing was
+            // opened or adopted, so this instance exits as it is.
+            writer_task.abort();
+            health.connected(false);
+            return result;
+        }
+        opened = open_once_compatible(&ack, &health, &drain, &serving) => opened,
     };
+    let Some(opened) = opened else {
+        // A drain came before the preflight passed: the store stays unopened and every
+        // holder as it was. The instance exits once the daemon ends the connection.
+        serving.send_replace(Serving::Unavailable);
+        let result = serve.await;
+        writer_task.abort();
+        health.connected(false);
+        return result;
+    };
+    let started = async {
+        // Read from the configuration once the store has opened. A start whose store didn't
+        // open runs no host, so it has nothing for the setting to keep.
+        let mut carry_containment = false;
+        let (ledger, runner, events, opencode2, claude_code, pi, _vault_relay) = match opened {
+            Ok((store, ledger, root)) => {
+                let high_water = ledger
+                    .lock()
+                    .map_err(|_| "ledger mutex poisoned")?
+                    .high_water()
+                    .ok_or("high-water check missing")?;
+                health.high_water(high_water.report().metrics());
+                crate::high_water::start_top_up(&high_water);
+                health.storage(None);
+                health.watch_lease(&store);
+                // Now that this process holds the store lease, pin this build's executable
+                // for host launches, so a deploy that replaces the installed file before the
+                // next restart can't stop new hosts from starting.
+                // A pinned file an earlier build's holder or keeper may still run from stays.
+                let in_use = crate::holder::record::pins_in_use(&crate::holder::holders_dir(&root));
+                if let Err(error) = thalamus_host_supervisor::pin_self_executable(
+                    &root.join("host-supervisor"),
+                    &crate::supervisor_build_identity(),
+                    &|path| in_use.keeps(path),
+                ) {
+                    tracing::warn!(
+                        target: "lifecycle",
+                        %error,
+                        "could not pin this build's executable; a deploy before the next restart will stop new hosts starting"
+                    );
+                }
+                // Declare this module's backup catalog before anything is served: Engram
+                // reads the file beside `store.db` at capture time, and a module that never
+                // wrote one is absent from every backup. The write is best effort, so its
+                // failure is reported on health and the module keeps serving.
+                health.engram_catalog(crate::engram_catalog::write_at_start_in(&root));
+                // Whether the daemon keeps this module's containment, and its held hosts, across
+                // a restart: it decides what the stop does on a drain `restart` (`crate::drain`).
+                carry_containment = crate::config::carry_containment(&root)?;
+                // The Claude Code host (when configured) is registered with the runner here;
+                // its gateway address and MCP server are wired in where those start, below.
+                let OpenedRunner {
+                    runner,
+                    events,
+                    opencode2,
+                    claude_code,
+                    pi,
+                } = open_runner(
+                    &store,
+                    &ledger,
+                    &root,
+                    high_water,
+                    &health,
+                    &connection_file_path,
+                    nonce.as_ref(),
+                )?;
+                observe(events.clone());
+                // The vault relay, when the configuration turns it on: the hosts' auth plugins
+                // then reach the vault only through it. It lives until this start ends. One
+                // that can't start is logged and leaves the hosts the hosted marker alone, so
+                // their auth plugins refuse vault reads while every session is still served.
+                let vault_relay = crate::vault_relay::open_for_hosts(
+                    &root,
+                    || {
+                        Arc::new(crate::vault_relay::Live::new(
+                            connection_file_path.clone(),
+                            nonce.as_ref(),
+                        ))
+                    },
+                    opencode2.as_deref(),
+                )?;
+                // A configured Pi host's attach endpoint and the heads it starts, which reach
+                // the vault through the relay while it is on. If the endpoint can't start, only
+                // Pi heads are lost: every other host's sessions keep being served.
+                let pi = match pi {
+                    Some((host, config)) => match start_pi(
+                        &runner,
+                        host,
+                        config,
+                        &root,
+                        &health,
+                        &connection_file_path,
+                        nonce.as_ref(),
+                        vault_relay.as_ref().map(|opened| opened.hosts.clone()),
+                        store.epoch(),
+                    )
+                    .await
+                    {
+                        Ok(started) => Some(started),
+                        Err(error) => {
+                            tracing::error!(target: "lifecycle", %error,
+                                "the Pi attach endpoint didn't start; Pi heads can't attach");
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                (
+                    Some(ledger),
+                    Some(runner),
+                    Some(events),
+                    opencode2,
+                    claude_code,
+                    pi,
+                    vault_relay,
+                )
+            }
+            Err(e) => {
+                health.storage(Some(e.to_string()));
+                (None, None, None, None, None, None, None)
+            }
+        };
+        let opencode2 = match (&runner, opencode2) {
+            (Some(runner), Some(host)) => Some(crate::opencode2::start(runner, host).await?),
+            _ => None,
+        };
+        // A configured Claude Code host needs the two loopback servers its sessions talk
+        // to: the MCP server that serves their plan tools, and the gateway every model
+        // request of theirs goes through. Both live as long as this module serves. If
+        // either fails to start, only Claude Code is lost: the host refuses to launch a
+        // session without them, while every other host's sessions keep being served.
+        let claude_code = match (&runner, &ledger, claude_code) {
+            (Some(runner), Some(ledger), Some(host)) => {
+                match start_claude_code(runner, ledger, host, &connection_file_path).await {
+                    Ok(started) => Some(started),
+                    Err(error) => {
+                        tracing::error!(target: "lifecycle", %error,
+                            "Claude Code's MCP server or gateway didn't start; its sessions are refused");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        // Deliveries the last instance left in flight are swept only now: every held host has
+        // been adopted or registered (OpenCode 2's server above, the hosted Pi heads in
+        // `start_pi`), so a delivery handed to one stays in flight for its host to settle.
+        if let (Some(ledger), Some(runner)) = (&ledger, &runner) {
+            let (ledger, runner) = (ledger.clone(), runner.clone());
+            tokio::task::spawn_blocking(move || -> Result<(), Error> {
+                sweep_in_flight(&ledger, &runner.held_host_sessions()?)
+            })
+            .await?
+            .inspect_err(|_| {
+                tracing::error!(target: "ledger", reason = "restart_sweep_failed", "ledger write failed");
+            })?;
+        }
+        let watcher = runner.as_ref().map(|runner| runner.spawn_watcher());
+        Ok::<_, Error>((
+            carry_containment,
+            ledger,
+            runner,
+            events,
+            opencode2,
+            claude_code,
+            pi,
+            _vault_relay,
+            watcher,
+        ))
+    };
+    tokio::pin!(started);
+    // A connection that ends while the start opens its hosts is stopped once they are
+    // open, as before the control channel was served during the start.
+    let (ended, started) = tokio::select! {
+        started = &mut started => (None, started),
+        result = &mut serve => (Some(result), started.await),
+    };
+    let (
+        carry_containment,
+        ledger,
+        runner,
+        events,
+        opencode2,
+        claude_code,
+        pi,
+        _vault_relay,
+        watcher,
+    ) = started?;
+    let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
+    match &runner {
+        Some(runner) => {
+            health.runner(runner);
+            recovery_jobs.spawn(runner.background_recovery());
+            serving.send_replace(Serving::Ready {
+                runner: runner.clone(),
+                events,
+            });
+        }
+        None => {
+            serving.send_replace(Serving::Unavailable);
+        }
+    }
+    let result = match ended {
+        Some(result) => result,
+        None => tokio::select! {
+            result = &mut serve => result,
+            result = &mut writer_task => match result { Ok(Ok(())) => Ok(()), Ok(Err(e)) => Err(e), Err(e) => Err(e.into()) },
+        },
+    };
+    drop(recovery_jobs);
     // The drain notice, when the daemon sent one, and the carried-containment setting
     // decide whether this stop keeps the held hosts; either way it ends by the notice's
     // deadline, or `STOP_BOUND` from here when no notice came.
     let notice = drain.notice();
-    let row = crate::drain::row(
+    // A restart keeps the held hosts only while the configuration on disk still launches
+    // them as their holders recorded: the incoming instance can't adopt one it launches
+    // differently.
+    let row = crate::drain::row_checked(
         notice.as_ref().map(|notice| &notice.reason),
         carry_containment,
+        || {
+            storage_descriptor(&ack)
+                .and_then(|descriptor| module_data_root(&descriptor))
+                .map(|root| crate::holder::digest::differs_from_held(&root))
+                .unwrap_or_default()
+        },
     );
     let stop_deadline = crate::drain::stop_deadline(
         notice.as_ref(),
@@ -966,6 +1145,73 @@ pub(crate) async fn serve_with_drain<R: AsyncRead + Unpin>(
         health.runner(runner);
         recovery_jobs.spawn(runner.background_recovery());
     }
+    let serving = match runner {
+        Some(runner) => Serving::Ready { runner, events },
+        None => Serving::Unavailable,
+    };
+    let (_serving, watched) = tokio::sync::watch::channel(serving);
+    serve_from(reader, tx, health, watched, drain).await
+}
+
+/// What the control loop serves the `llm-runner/v1` surface and `events_get` from. A start
+/// serves its control channel from the daemon's handshake on, so health checks, pings and
+/// drain notices are answered while it runs its compatibility preflight
+/// ([`crate::preflight`]) and opens the store; the runner comes once it has.
+#[derive(Clone)]
+pub(crate) enum Serving {
+    /// The start is still running: a request for the runner waits until it is done, as it
+    /// waited in the connection before the control loop served anything.
+    Starting,
+    /// The start's compatibility preflight refused, for this reason: answered transient at
+    /// once, since the instance serves nothing until a later preflight passes.
+    Refused(String),
+    Ready {
+        runner: Arc<crate::runner::Runner>,
+        events: Option<Arc<crate::session_events::Publisher>>,
+    },
+    /// No runner: the store didn't open.
+    Unavailable,
+}
+
+/// The runner a request is served by, and the session-event publisher.
+type Served = (
+    Arc<crate::runner::Runner>,
+    Option<Arc<crate::session_events::Publisher>>,
+);
+
+/// What a request for the runner gets now: `Ok` with the runner and the event publisher,
+/// `Err` with a transient refusal's text, or `None` while the start is still running.
+fn served(serving: &Serving) -> Option<Result<Served, String>> {
+    match serving {
+        Serving::Starting => None,
+        Serving::Refused(why) => Some(Err(format!("recovering: {why}"))),
+        Serving::Ready { runner, events } => Some(Ok((runner.clone(), events.clone()))),
+        Serving::Unavailable => Some(Err("the llm-runner surface is not available".into())),
+    }
+}
+
+/// [`served`], waiting while the start is still running.
+async fn served_once_started(
+    mut serving: tokio::sync::watch::Receiver<Serving>,
+) -> Result<Served, String> {
+    match serving
+        .wait_for(|serving| !matches!(serving, Serving::Starting))
+        .await
+    {
+        Ok(now) => served(&now).unwrap_or_else(|| Err("the module is stopping".into())),
+        Err(_) => Err("the module is stopping".into()),
+    }
+}
+
+/// The control loop: [`serve_with_drain`] with the runner read from `serving` as each
+/// request arrives.
+pub(crate) async fn serve_from<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: &mpsc::Sender<Frame>,
+    health: Arc<Health>,
+    serving: tokio::sync::watch::Receiver<Serving>,
+    drain: &crate::drain::Drain,
+) -> Result<(), Error> {
     let mut subscriptions =
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
     let mut runner_jobs = tokio::task::JoinSet::new();
@@ -1101,13 +1347,17 @@ pub(crate) async fn serve_with_drain<R: AsyncRead + Unpin>(
                             send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
                             continue;
                         }
-                        let events = events.clone();
+                        let events = serving.clone();
                         let stamp = binding.as_ref().and_then(|(_, _, stamp, _)| stamp.clone());
                         let principal = binding
                             .as_ref()
                             .and_then(|(principal, _, _, _)| principal.clone());
                         let egress = tx.clone();
                         event_jobs.spawn(async move {
+                            let events = served_once_started(events)
+                                .await
+                                .ok()
+                                .and_then(|(_, events)| events);
                             let response = tokio::task::spawn_blocking(move || {
                                 event_request(
                                     &frame,
@@ -1135,17 +1385,16 @@ pub(crate) async fn serve_with_drain<R: AsyncRead + Unpin>(
                         };
                         while runner_jobs.try_join_next().is_some() {}
                         subscriptions.retain(|_, handle| !handle.is_finished());
-                        let Some(runner) = runner.clone() else {
-                            send(
-                                tx,
-                                error(
-                                    &frame,
-                                    "transient",
-                                    "the llm-runner surface is not available",
-                                )?,
-                            )
-                            .await?;
-                            continue;
+                        // The runner as the start has it now: one still starting is waited
+                        // for in the request's own job, so this loop keeps reading.
+                        let now = served(&serving.borrow());
+                        let runner = match now {
+                            None => None,
+                            Some(Ok((runner, _))) => Some(runner),
+                            Some(Err(why)) => {
+                                send(tx, error(&frame, "transient", &why)?).await?;
+                                continue;
+                            }
                         };
                         let Some(identity) = binding
                             .as_ref()
@@ -1159,7 +1408,10 @@ pub(crate) async fn serve_with_drain<R: AsyncRead + Unpin>(
                             continue;
                         };
                         // A session is served only the methods listed for its harness.
-                        if !runner.serves_method(&identity.harness, &method) {
+                        if runner
+                            .as_ref()
+                            .is_some_and(|runner| !runner.serves_method(&identity.harness, &method))
+                        {
                             send(
                                 tx,
                                 refusal_frame(&frame, &crate::runner::Refusal::invalid("method"))?,
@@ -1179,6 +1431,7 @@ pub(crate) async fn serve_with_drain<R: AsyncRead + Unpin>(
                                 .await?;
                             continue;
                         }
+                        let harness = identity.harness.clone();
                         let runner_binding = crate::runner::Binding {
                             identity,
                             principal: binding
@@ -1190,18 +1443,48 @@ pub(crate) async fn serve_with_drain<R: AsyncRead + Unpin>(
                                 .cloned(),
                         };
                         let egress = tx.clone();
-                        if method == cortexkit_role_llm_runner::ops::SESSION_SUBSCRIBE {
+                        let waited = serving.clone();
+                        // The runner, checked as above once a start still running has it;
+                        // `None` once the request has been answered without it.
+                        let runner_once_started =
+                            move |frame: Frame, egress: mpsc::Sender<Frame>| async move {
+                                if let Some(runner) = runner {
+                                    return Some((runner, frame));
+                                }
+                                let answer = match served_once_started(waited).await {
+                                    Ok((runner, _)) if runner.serves_method(&harness, &method) => {
+                                        return Some((runner, frame));
+                                    }
+                                    Ok(_) => refusal_frame(
+                                        &frame,
+                                        &crate::runner::Refusal::invalid("method"),
+                                    ),
+                                    Err(why) => error(&frame, "transient", &why),
+                                };
+                                if let Ok(answer) = answer {
+                                    let _ = send(&egress, answer).await;
+                                }
+                                None
+                            };
+                        if streaming {
                             let key = (frame.header.channel, frame.header.epoch, frame.header.corr);
-                            let handle = runner_jobs.spawn(subscribe_stream(
-                                runner,
-                                runner_binding,
-                                params,
-                                frame,
-                                egress,
-                            ));
+                            let handle = runner_jobs.spawn(async move {
+                                let Some((runner, frame)) =
+                                    runner_once_started(frame, egress.clone()).await
+                                else {
+                                    return;
+                                };
+                                subscribe_stream(runner, runner_binding, params, frame, egress)
+                                    .await;
+                            });
                             subscriptions.insert(key, handle);
                         } else {
                             runner_jobs.spawn(async move {
+                                let Some((runner, frame)) =
+                                    runner_once_started(frame, egress.clone()).await
+                                else {
+                                    return;
+                                };
                                 // A compaction provider's route answers the op's answer
                                 // object itself, not llm-runner's `{"result": ...}`.
                                 let bare = runner_binding.serves_compaction_provider();
