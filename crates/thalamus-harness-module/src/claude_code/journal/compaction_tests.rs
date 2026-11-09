@@ -86,8 +86,9 @@ impl SessionFile {
         );
     }
 
-    /// `/compact <marker>` as Claude Code 2.1.318 stores it once the mod answered it: the
-    /// boundary, the marker's row, and the command's three records.
+    /// `/compact <marker>` as Claude Code 2.1.318 stores it once the module's Claude Code
+    /// plugin answered the command's hook with the marker: the boundary, the marker's row,
+    /// and the command's three records.
     fn compact(&mut self, boundary: &str, marker: &str) {
         let at = self.tick();
         self.push(
@@ -275,7 +276,8 @@ fn the_history_is_named_alike_read_whole_or_line_by_line_and_after_a_resume() {
         std::fs::write(&path, &written).unwrap();
         live.refresh().unwrap();
     }
-    let whole = file.journal(&tempfile::tempdir().unwrap());
+    let whole_dir = tempfile::tempdir().unwrap();
+    let whole = file.journal(&whole_dir);
     assert_eq!(live.entries(true).unwrap(), whole.entries(true).unwrap());
     // The resumed process's first request starts from the boundary: the merged message,
     // the system message, the turn after the marker and the new prompt.
@@ -285,7 +287,8 @@ fn the_history_is_named_alike_read_whole_or_line_by_line_and_after_a_resume() {
     file.user("u5", None, json!("after the resume"));
     file.request("r5", None, 0, &[&m, &system(), &a4, &u5]);
     history.push(u5);
-    let resumed = file.journal(&tempfile::tempdir().unwrap());
+    let resumed_dir = tempfile::tempdir().unwrap();
+    let resumed = file.journal(&resumed_dir);
     let mut expected = expected_mids(&history[..10]);
     expected.push(hash(&history[10]));
     assert_eq!(mids(&resumed.entries(false).unwrap()), expected);
@@ -349,6 +352,31 @@ fn a_prompt_after_the_marker_lands_in_its_own_entry() {
     assert_eq!(
         journal.landing("u2", "second prompt", &[]).unwrap(),
         Some(hash(&history[3]))
+    );
+    // A prompt after the marker repeating one from before it is that message's next
+    // repeat, counted across the marker, as the history names it.
+    let mut file = SessionFile::default();
+    let first = user(json!("the same words"));
+    file.user("p1", None, json!("the same words"));
+    file.blob(&system());
+    file.request("q1", None, 0, &[&first, &system()]);
+    file.answer("msg_a", "q1", &[text("An answer.")]);
+    file.compact("b1", MARKER);
+    file.user("p2", None, json!("the same words"));
+    let m = merged(MARKER, "the same words");
+    file.blob(&m);
+    file.request("q2", None, 0, &[&m, &system()]);
+    let repeated = tempfile::tempdir().unwrap();
+    let journal = file.journal(&repeated);
+    let repeat = format!("{}.1", hash(&first));
+    assert_eq!(journal.entries(false).unwrap()[3].mid, repeat);
+    assert_eq!(
+        journal.landing("p2", "the same words", &[]).unwrap(),
+        Some(repeat)
+    );
+    assert_eq!(
+        journal.landing("p1", "the same words", &[]).unwrap(),
+        Some(hash(&first))
     );
 }
 

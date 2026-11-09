@@ -1073,7 +1073,9 @@ impl ClaudeCodeHost {
     /// request order: its id, its ordinal in the session's history and the part id of each
     /// of its blocks (`None` for a `tool_result`, part of its call's tool part). `None` for
     /// a message the history doesn't hold yet: a request's journal entry, which names its
-    /// newest messages, comes a moment after the request.
+    /// newest messages, comes a moment after the request. Answered at once from what the
+    /// session file holds now, never waiting: while the session's history is being read
+    /// for another caller, every message is `None` this time, and the gateway asks again.
     #[cfg_attr(
         not(test),
         expect(
@@ -1090,7 +1092,9 @@ impl ClaudeCodeHost {
             .by_reference(session_ref)
             .ok_or("the session is no longer hosted")?;
         let busy = session.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
-        let mut journal = session.journal.lock().await;
+        let Ok(mut journal) = session.journal.try_lock() else {
+            return Ok(vec![None; hashes.len()]);
+        };
         journal.refresh().map_err(|error| error.to_string())?;
         let reply_whole = busy
             && journal.latest_reply().is_some_and(|(mid, rows)| {
@@ -3748,7 +3752,7 @@ impl Host for ClaudeCodeHost {
 
     /// Not yet: the gateway renders each request from the session's plan but not from a
     /// compaction view, so a plan naming a compaction provider is refused at admission
-    /// until it does. A test turns it on ([`ClaudeCodeHost::set_renders_compaction`]) to
+    /// until it does. A test turns it on (`ClaudeCodeHost::set_renders_compaction`) to
     /// run a session's compaction on this host ahead of the gateway.
     fn renders_compaction(&self) -> bool {
         #[cfg(test)]
@@ -3771,7 +3775,8 @@ impl Host for ClaudeCodeHost {
             .collect()
     }
 
-    /// A UUID, which the marker's text and the module's mod both take as a marker id
+    /// A UUID, which both the marker's text and the module's Claude Code plugin
+    /// (`claude-code-plugin/thalamus`) take as a marker id
     /// ([`super::journal::marker::valid_id`]).
     fn marker_id(&self) -> String {
         uuid::Uuid::new_v4().to_string()
@@ -3779,12 +3784,13 @@ impl Host for ClaudeCodeHost {
 
     /// Write `/compact <marker>` to the session's process at once, the marker's text and
     /// checkpoint being the runner's marker `id` ([`Runner::compaction_marker`]). Claude
-    /// Code runs the line as its `/compact` command, and the module's mod stores the marker
-    /// as the compaction's only message. A line written while a turn runs is queued by
-    /// Claude Code, which runs it once that turn's `result` is out and before any later
-    /// prompt, so the marker never waits for the session to go idle. The line is written
-    /// unescaped, as no person's text ever is ([`stream::prompt_text`]). With no process
-    /// running nothing is written, and the runner asks again later.
+    /// Code runs the line as its `/compact` command, and the module's Claude Code plugin
+    /// (`claude-code-plugin/thalamus`) stores the marker as the compaction's only message.
+    /// A line written while a turn runs is queued by Claude Code, which runs it once that
+    /// turn's `result` is out and before any later prompt, so the marker never waits for
+    /// the session to go idle. The line is written unescaped, as no person's text ever is
+    /// ([`stream::prompt_text`]). With no process running nothing is written, and the
+    /// runner asks again later.
     async fn place_marker(&self, key: &str, session: &SessionId, id: &str) -> Result<(), String> {
         let found = self
             .matching(key, session)

@@ -49,7 +49,8 @@ fn find<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 
 /// What Claude Code 2.1.318 itself gives as `model`'s window and output limit: one
 /// process launched as the host launches a session (its arguments and environment, the
-/// module's mod), against the stand-in, takes one prompt, then answers the
+/// module's Claude Code plugin), against the loopback stand-in for Anthropic's API on
+/// `port`, takes one prompt, then answers the
 /// `get_context_usage` control request. The window is that answer's `maxTokens`; the output
 /// limit is the `max_tokens` the prompt's request carried, as the request journal records
 /// it.
@@ -305,7 +306,10 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
     let index_before = indexed(&rig, &binding).await;
     assert_eq!(
         index_before,
-        before.iter().map(|entry| entry.0.clone()).collect::<Vec<_>>()
+        before
+            .iter()
+            .map(|entry| entry.0.clone())
+            .collect::<Vec<_>>()
     );
     // A view cutting through the first prompt; the next step applies it.
     use cortexkit_role_compaction::view::{Edit, EditOp, View};
@@ -327,7 +331,10 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
         .compaction_step(&reference, rig.runner.now())
         .await
         .unwrap();
-    assert_eq!(rig.runner.compaction_cut(&reference).unwrap(), Some(cut.clone()));
+    assert_eq!(
+        rig.runner.compaction_cut(&reference).unwrap(),
+        Some(cut.clone())
+    );
 
     // The next notice finds the marker due and has the host write it at once.
     rig.runner.compaction_notify(&reference).await.unwrap();
@@ -339,22 +346,25 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
         .expect("the runner asked for a marker");
     let rows = marker_rows(&rig, &reference).await;
     let marker = crate::claude_code::journal::marker::text(&asked.id, asked.checkpoint);
-    let written: Vec<&Value> = rows.iter().filter(|row| row["type"] == "compaction").collect();
+    let written: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row["type"] == "compaction")
+        .collect();
     assert_eq!(written.len(), 1, "{rows:?}");
     assert_eq!(written[0]["marker"], marker);
     let arced: Vec<crate::runner::store::harness_content::Row> =
         rows.iter().cloned().map(Arc::new).collect();
     assert_eq!(
         super::super::host::Host::written_markers(&*rig.host, &arced),
-        [asked.id.clone()]
+        std::slice::from_ref(&asked.id)
     );
     // Claude Code stored the boundary, then the marker's own row holding exactly the
     // marker, then the command's records; no model request was made for it.
     let session = rig.runner.session(&reference).unwrap().unwrap();
     let file = std::fs::read_to_string(match &session.content {
-        Some(crate::runner::store::harness_content::ContentLocator::ClaudeCode { file, .. }) => {
-            file.clone()
-        }
+        Some(crate::runner::store::harness_content::ContentLocator::ClaudeCode {
+            file, ..
+        }) => file.clone(),
         other => panic!("no session file: {other:?}"),
     })
     .unwrap();
@@ -372,7 +382,10 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
     assert_eq!(requests_before, 4, "the compaction asked the model nothing");
     // The next notice counts the marker written.
     rig.runner.compaction_notify(&reference).await.unwrap();
-    assert_eq!(compaction.sessions.awaited_marker(&reference).unwrap(), None);
+    assert_eq!(
+        compaction.sessions.awaited_marker(&reference).unwrap(),
+        None
+    );
 
     // A turn after the marker: Claude Code sends the merged marker message first.
     let status = rig
@@ -385,15 +398,42 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
     let bodies = raw_bodies(&rig);
     let after: Value = serde_json::from_str(bodies.last().unwrap()).unwrap();
     let first = &after["messages"][0];
-    assert_eq!(first["content"][0]["text"], format!("{marker}\n"), "{first}");
+    assert_eq!(
+        first["content"][0]["text"],
+        format!("{marker}\n"),
+        "{first}"
+    );
     let blocks = first["content"].as_array().unwrap();
-    let (split, skip) = crate::claude_code::journal::marker::split(blocks)
-        .unwrap_or_else(|| panic!("the records Claude Code merged aren't the measured ones: {first}"));
+    // The records exactly as the measurements quote them (the twelve spaces before each
+    // command line, the space after `Compacted`), which both the journal's matcher and the
+    // gateway's take off; then the prompt.
+    let texts: Vec<&str> = blocks
+        .iter()
+        .map(|block| block["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            format!("{marker}\n").as_str(),
+            "<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request, and its output goes straight to the user. It's recorded here as context for later messages.</local-command-caveat>\n",
+            format!("<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args>{marker}</command-args>\n").as_str(),
+            "<local-command-stdout>Compacted </local-command-stdout>\n",
+            "[[script:plain]] after the marker",
+        ],
+        "{first}"
+    );
+    let (split, skip) = crate::claude_code::journal::marker::split(blocks).unwrap_or_else(|| {
+        panic!("the records Claude Code merged aren't the measured ones: {first}")
+    });
     assert_eq!(split, marker);
 
     // The history and the runner's index run on from what they held.
     let now = entries_read(&rig, &provider).await;
-    assert_eq!(now[..before.len()], before[..], "the entries before the marker kept their numbers");
+    assert_eq!(
+        now[..before.len()],
+        before[..],
+        "the entries before the marker kept their numbers"
+    );
     assert_eq!(now.len(), before.len() + 3, "{now:?}");
     assert_eq!(now[before.len()].1, before.len() as u64 + 1);
     let index_now = indexed(&rig, &binding).await;
@@ -401,6 +441,27 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
     assert_eq!(
         index_now,
         now.iter().map(|entry| entry.0.clone()).collect::<Vec<_>>()
+    );
+    // Each answer carries the view the request before it was rendered under: none for the
+    // answers before the first step, view 1 for the one after the step that applied it.
+    let page = rig
+        .call(
+            &provider,
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        )
+        .await;
+    let replies: Vec<&Value> = page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["role"] == "assistant")
+        .collect();
+    assert!(replies[0].get("generated_under").is_none(), "{page}");
+    assert_eq!(
+        replies.last().unwrap()["generated_under"]["version"],
+        1,
+        "{page}"
     );
 
     // What the marker cut off, from the view's cut to the marker, in the bytes Claude Code
@@ -445,7 +506,9 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
     // and its records taken off: each message is known as its entry, in order.
     let mut hashes: Vec<String> = cut_off
         .iter()
-        .map(|bytes| crate::claude_code::journal::message_hash(&serde_json::from_slice(bytes).unwrap()))
+        .map(|bytes| {
+            crate::claude_code::journal::message_hash(&serde_json::from_slice(bytes).unwrap())
+        })
         .collect();
     hashes.push(crate::claude_code::journal::message_hash(
         &json!({"role": "user", "content": blocks[skip..].to_vec()}),
@@ -479,7 +542,11 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
         .await;
     assert_eq!(status["state"], "completed", "{status}");
     let resumed = entries_read(&rig, &provider).await;
-    assert_eq!(resumed[..now.len()], now[..], "the entries kept their numbers");
+    assert_eq!(
+        resumed[..now.len()],
+        now[..],
+        "the entries kept their numbers"
+    );
     assert_eq!(resumed.len(), now.len() + 2, "{resumed:?}");
     let resumed_body: Value = serde_json::from_str(raw_bodies(&rig).last().unwrap()).unwrap();
     assert_eq!(
@@ -490,6 +557,9 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
     let index_resumed = indexed(&rig, &binding).await;
     assert_eq!(
         index_resumed,
-        resumed.iter().map(|entry| entry.0.clone()).collect::<Vec<_>>()
+        resumed
+            .iter()
+            .map(|entry| entry.0.clone())
+            .collect::<Vec<_>>()
     );
 }

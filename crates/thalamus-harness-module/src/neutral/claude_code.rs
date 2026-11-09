@@ -23,8 +23,9 @@
 //!   block is opaque.
 //! - A steer Claude Code merged into a tool result's message is a text part of that
 //!   message: the entry the runner recorded the steer's landing in.
-//! - Claude Code's own `system` message, empty once the module's mod has taken its
-//!   injections out, is an entry with no parts.
+//! - Claude Code's own `system` message, empty once the module's Claude Code plugin
+//!   (`claude-code-plugin/thalamus`) has taken out the text Claude Code adds there on
+//!   its own, is an entry with no parts.
 //!
 //! Part ids are each block's position in its message as served (string content is one
 //! block, at 0), and a tool part's is its `tool_use` id ([`part_ids`]).

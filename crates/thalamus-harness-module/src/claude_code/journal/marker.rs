@@ -3,9 +3,10 @@
 //!
 //! The host writes the marker as one stdin line, `/compact <marker>`, where the marker is
 //! `<thalamus-marker id="<id>" checkpoint="<n>"/>` ([`text`]). Claude Code runs the line as
-//! its `/compact` command, and the module's mod answers the command's hook with the marker
-//! as the compaction's only message. Claude Code then stores, after the history it keeps
-//! in the file:
+//! its `/compact` command, and the module's Claude Code plugin
+//! (`claude-code-plugin/thalamus`) answers the command's hook with the marker as the
+//! compaction's only message. Claude Code then stores, after the history it keeps in the
+//! file:
 //!
 //! - a `system` row of subtype `compact_boundary`;
 //! - a `user` row whose content is the marker string exactly;
@@ -49,8 +50,9 @@ pub fn command(marker: &str) -> String {
     format!("/compact {marker}")
 }
 
-/// Whether `id` can stand in a marker: the characters the module's mod accepts, which a
-/// UUID is made of.
+/// Whether `id` can stand in a marker: it is not empty and holds only ASCII letters and
+/// digits, `.`, `_`, `:` and `-`, as the module's Claude Code plugin requires. A UUID
+/// does.
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id

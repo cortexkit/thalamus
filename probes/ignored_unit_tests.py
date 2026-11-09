@@ -514,9 +514,10 @@ LOCAL_HOST_BINARY = {
     # holds an email address or a machine's home or temporary folder.
     "thalamus-harness-module runner::tests_claude_code_real::pages::real_claude_code_records_the_pages_apps_read",
     # Compaction on Claude Code: the host's table of model limits held to Claude Code
-    # 2.1.318's own get_context_usage window and journalled max_tokens; and the runner's
-    # marker written through /compact, counted written, with the history numbered on
-    # across it after a module restart and --resume.
+    # 2.1.318's own window (as its get_context_usage control request reports it) and the
+    # max_tokens its request journal records; and the runner's marker written through
+    # /compact, counted written, with the history numbered on across it after a module
+    # restart and --resume.
     "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_reports_the_model_limits_the_host_lists",
     "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_writes_the_runners_marker_and_numbers_on_across_it",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
