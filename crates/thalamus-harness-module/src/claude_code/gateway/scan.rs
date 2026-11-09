@@ -18,9 +18,11 @@ use std::ops::Range;
 /// A byte range of a document, end exclusive.
 pub(super) type Span = Range<usize>;
 
-/// One member of an object: its decoded key and where its value sits.
+/// One member of an object: its decoded key, where its key's literal starts, and where its
+/// value sits.
 pub(super) struct Member {
     pub key: String,
+    pub start: usize,
     pub value: Span,
 }
 
@@ -50,6 +52,7 @@ pub(super) fn object(doc: &[u8], span: &Span) -> Result<Vec<Member>, Malformed> 
         return Ok(members);
     }
     loop {
+        let key_start = at;
         let key_end = value_end(doc, at)?;
         let key = string(doc, &(at..key_end)).ok_or(Malformed(at))?;
         at = skip_ws(doc, key_end);
@@ -63,6 +66,7 @@ pub(super) fn object(doc: &[u8], span: &Span) -> Result<Vec<Member>, Malformed> 
         }
         members.push(Member {
             key,
+            start: key_start,
             value: value_start..value_stop,
         });
         at = skip_ws(doc, value_stop);
@@ -236,9 +240,44 @@ pub(super) fn removals(items: &[Span], removed: &[usize]) -> Vec<Span> {
         .collect()
 }
 
+/// The spans that take the members at `removed` (sorted indices into `members`) out of
+/// their object and leave valid JSON, as [`removals`] does for array items: each member
+/// runs from its key to the end of its value.
+pub(super) fn member_removals(members: &[Member], removed: &[usize]) -> Vec<Span> {
+    let whole: Vec<Span> = members
+        .iter()
+        .map(|member| member.start..member.value.end)
+        .collect();
+    removals(&whole, removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Taking members out of an object leaves valid JSON and every other byte, wherever
+    /// the member stands.
+    #[test]
+    fn removing_members_leaves_valid_json_and_every_other_byte() {
+        let doc = r#"{ "a":1, "b" : [2] ,"c":{"d":3} }"#;
+        let cases: &[(&[usize], &str)] = &[
+            (&[0], r#"{ "b" : [2] ,"c":{"d":3} }"#),
+            (&[1], r#"{ "a":1, "c":{"d":3} }"#),
+            (&[2], r#"{ "a":1, "b" : [2] }"#),
+            (&[0, 1, 2], "{  }"),
+        ];
+        for (removed, expected) in cases {
+            let bytes = doc.as_bytes();
+            let members = object(bytes, &root(bytes).unwrap()).unwrap();
+            let mut edits = Edits::default();
+            for span in member_removals(&members, removed) {
+                edits.remove(span);
+            }
+            let out = String::from_utf8(edits.apply(bytes).unwrap()).unwrap();
+            assert_eq!(&out, expected, "removing {removed:?}");
+            serde_json::from_str::<serde_json::Value>(&out).unwrap();
+        }
+    }
 
     fn remove(doc: &str, removed: &[usize]) -> String {
         let doc = doc.as_bytes();

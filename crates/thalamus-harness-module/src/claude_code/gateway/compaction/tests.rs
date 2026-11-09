@@ -1,0 +1,878 @@
+use super::*;
+use crate::claude_code::gateway::{render::render, LaunchSecret};
+use crate::claude_code::journal::Journal;
+use crate::neutral::plan::{host_plan, HostPlan};
+use async_trait::async_trait;
+use cortexkit_role_compaction::part::{
+    Opaque, OutputFormat, Part, PartBody, Seal, ToolPart, ToolStatus,
+};
+use cortexkit_role_compaction::read::{Entry, Role};
+use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// A stand-in for the module's side of the gateway: the session's history, by message
+/// hash, the messages a marker put back, and the step's plan.
+#[derive(Default)]
+struct Host {
+    known: Mutex<HashMap<String, KnownMessage>>,
+    /// Messages the history learns of only once this much time has passed since the
+    /// stand-in was made, by hash.
+    late: Mutex<HashMap<String, Duration>>,
+    made: Mutex<Option<Instant>>,
+    /// The marker the runner asked for, and the messages it puts back.
+    marker: Mutex<Option<(WrittenMarker, Vec<Vec<u8>>)>>,
+    /// The step's answer; `None` answers no compaction provider.
+    step: Mutex<Option<Result<HostPlan, String>>>,
+    /// Every step the gateway refused itself: its code and why.
+    refused: Mutex<Vec<(String, String)>>,
+    /// How many times the history was asked.
+    asked: Mutex<usize>,
+}
+
+impl Host {
+    fn knows(&self, raw: &[u8], message: KnownMessage) {
+        self.known.lock().unwrap().insert(hash(raw), message);
+    }
+}
+
+fn hash(raw: &[u8]) -> String {
+    message_hash(&serde_json::from_slice::<Value>(raw).unwrap())
+}
+
+#[async_trait]
+impl GatewaySessions for Host {
+    fn session(&self, _claude_session_id: &str) -> Option<HostedSession> {
+        None
+    }
+
+    async fn account_for(
+        &self,
+        _session_ref: &str,
+        _provider: &str,
+        _model: &str,
+        _hold_wait_max_s: u64,
+    ) -> crate::routing::Admission {
+        crate::routing::Admission::NoRouter
+    }
+
+    async fn route_account(&self, _session_ref: &str, _request: Value) -> Value {
+        Value::Null
+    }
+
+    async fn known_messages(
+        &self,
+        _session_ref: &str,
+        hashes: &[String],
+    ) -> Result<Vec<Option<KnownMessage>>, String> {
+        *self.asked.lock().unwrap() += 1;
+        let made = *self.made.lock().unwrap().get_or_insert_with(Instant::now);
+        let known = self.known.lock().unwrap();
+        let late = self.late.lock().unwrap();
+        Ok(hashes
+            .iter()
+            .map(|hash| {
+                let ready = late.get(hash).is_none_or(|after| made.elapsed() >= *after);
+                known.get(hash).filter(|_| ready).cloned()
+            })
+            .collect())
+    }
+
+    async fn marker_messages(
+        &self,
+        _session_ref: &str,
+        marker: &WrittenMarker,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        match &*self.marker.lock().unwrap() {
+            Some((asked, messages)) if asked == marker => Ok(messages.clone()),
+            _ => Err(format!("the runner never asked for marker {}", marker.id)),
+        }
+    }
+
+    async fn compaction_step(
+        &self,
+        _session_ref: &str,
+        _at_ms: u64,
+    ) -> Result<Option<HostPlan>, String> {
+        self.step.lock().unwrap().clone().transpose()
+    }
+
+    async fn compaction_refused(&self, _session_ref: &str, code: &str, why: &str) {
+        self.refused
+            .lock()
+            .unwrap()
+            .push((code.to_owned(), why.to_owned()));
+    }
+}
+
+fn hosted() -> HostedSession {
+    HostedSession {
+        session_ref: "ses_ref_1".to_owned(),
+        launch_secret: LaunchSecret::generate(),
+        image_notes: None,
+    }
+}
+
+const PLAN_TEXT: &str = "You are the plan runner.";
+
+fn rendering() -> Rendering {
+    Rendering {
+        plan_text: PLAN_TEXT.to_owned(),
+        plan_text_from: "the test",
+        system: PLAN_TEXT.to_owned(),
+        notes: Vec::new(),
+        sends: Vec::new(),
+        answers: Vec::new(),
+        max_tokens: None,
+    }
+}
+
+/// A main-thread request as Claude Code 2.1.318 writes one, holding `messages`, with the
+/// billing header's suffix `suffix`.
+fn request(suffix: &str, messages: &[&str]) -> String {
+    format!(
+        concat!(
+            r#"{{"model":"claude-haiku-5-5","messages":[{}],"#,
+            r#""system":[{{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.318.{}; cc_entrypoint=sdk-cli;"}},"#,
+            r#"{{"type":"text","text":"{}","cache_control":{{"type":"ephemeral"}}}}],"#,
+            r#""tools":[{{"name":"mcp__thalamus__echo","description":"Echo the given text back.","input_schema":{{"type":"object"}},"cache_control":{{"type":"ephemeral"}}}}],"#,
+            r#""max_tokens":32000}}"#
+        ),
+        messages.join(","),
+        suffix,
+        PLAN_TEXT
+    )
+}
+
+/// The request as the gateway sends it: its messages from the compaction view, then its
+/// plan text, as `serve` renders a request of a session that compacts.
+async fn sent(host: &Host, body: &str) -> Result<Option<String>, Refused> {
+    let Some(compacted) = messages(host, &hosted(), body.as_bytes(), &rendering()).await? else {
+        return Ok(None);
+    };
+    let top = Rendering {
+        notes: Vec::new(),
+        sends: Vec::new(),
+        ..rendering()
+    };
+    let rendered = render(&compacted.body, &Value::Null, &top).unwrap();
+    let text = String::from_utf8(rendered.body).unwrap();
+    super::super::outbound::check(text.as_bytes()).unwrap();
+    Ok(Some(text))
+}
+
+/// The marker text the runner writes for `id`.
+fn marker(id: &str, checkpoint: u64) -> WrittenMarker {
+    WrittenMarker {
+        id: id.to_owned(),
+        checkpoint,
+    }
+}
+
+/// A block holding `text` as Claude Code writes one, its JSON written out.
+fn text_block(text: &str) -> String {
+    json!({"type": "text", "text": text}).to_string()
+}
+
+/// The first message Claude Code 2.1.318 sends after `/compact <marker>`: the marker and
+/// the command's three records merged with the next prompt's blocks `next` (investigation
+/// `claude-code-2.1.318-compaction`, section 4).
+fn merged(marker: &WrittenMarker, next: &[String]) -> String {
+    let text = marker_text(marker);
+    let follows = next
+        .first()
+        .is_some_and(|block| block.contains(r#""type":"text""#));
+    let mut blocks = vec![
+        text_block(&format!("{text}\n")),
+        text_block(&format!("{CAVEAT_RECORD}\n")),
+        text_block(&format!("{}\n", command_record(&text))),
+        text_block(&format!(
+            "{COMPACTED_RECORD}{}",
+            if follows { "\n" } else { "" }
+        )),
+    ];
+    blocks.extend(next.iter().cloned());
+    format!(r#"{{"role":"user","content":[{}]}}"#, blocks.join(","))
+}
+
+/// The marker and its records come out of the first message exactly as Claude Code
+/// merges them, the next prompt's blocks left as they were, whatever the prompt starts
+/// with; a message that doesn't start with a marker is left alone.
+#[test]
+fn a_marker_and_its_three_records_come_out_of_the_first_message() {
+    let m1 = marker("m1", 4);
+    let prompt = r#"{"type":"text","text":"next","cache_control":{"type":"ephemeral"}}"#;
+    let taken = taken_marker(merged(&m1, &[prompt.to_owned()]).as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(taken.marker, m1);
+    assert_eq!(
+        String::from_utf8(taken.rest.unwrap()).unwrap(),
+        format!(r#"{{"role":"user","content":[{prompt}]}}"#)
+    );
+    // A prompt of an image alone: the output record gains no line feed.
+    let image =
+        r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA"}}"#;
+    let taken = taken_marker(merged(&m1, &[image.to_owned()]).as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(taken.rest.unwrap()).unwrap(),
+        format!(r#"{{"role":"user","content":[{image}]}}"#)
+    );
+    // Nothing after the records.
+    let taken = taken_marker(merged(&m1, &[]).as_bytes()).unwrap().unwrap();
+    assert_eq!(taken.rest, None);
+    for other in [
+        r#"{"role":"user","content":"a prompt"}"#,
+        r#"{"role":"assistant","content":[{"type":"text","text":"<thalamus-marker id=\"m1\" checkpoint=\"4\"/>\n"}]}"#,
+        r#"{"role":"user","content":[{"type":"image","source":{}},{"type":"text","text":"x"}]}"#,
+    ] {
+        assert_eq!(taken_marker(other.as_bytes()).unwrap(), None, "{other}");
+    }
+}
+
+/// Anything but the exact shape refuses: a marker the runner doesn't write, one without
+/// its line feed, the output record without the space Claude Code writes after
+/// `Compacted`, a command naming another marker, a record missing or extra spacing.
+#[test]
+fn a_marker_in_any_other_shape_refuses() {
+    let m1 = marker("m1", 4);
+    let good = merged(&m1, &[text_block("next")]);
+    let cases = [
+        good.replacen(r#"checkpoint=\"4\"/>\n""#, r#"checkpoint=\"04\"/>\n""#, 2),
+        good.replacen(r#"checkpoint=\"4\"/>\n""#, r#"checkpoint=\"4\"/>""#, 1),
+        good.replace("Compacted </local", "Compacted</local"),
+        good.replace(
+            r#"<command-args><thalamus-marker id=\"m1\""#,
+            r#"<command-args><thalamus-marker id=\"m2\""#,
+        ),
+        good.replace("\\n            <command-message>", "\\n<command-message>"),
+        good.replace(
+            &format!("{},", text_block(&format!("{CAVEAT_RECORD}\n"))),
+            "",
+        ),
+        good.replace(
+            r#"{"text":"<local-command-caveat>"#,
+            r#"{"citations":[],"text":"<local-command-caveat>"#,
+        ),
+        r#"{"role":"user","content":"<thalamus-marker id=\"m1\" checkpoint=\"4\"/>"}"#.to_owned(),
+    ];
+    for case in cases {
+        assert_ne!(case, good);
+        let refused = taken_marker(case.as_bytes()).unwrap_err();
+        assert!(
+            refused.contains("starts with a compaction marker"),
+            "{refused}"
+        );
+    }
+}
+
+/// The parts of `raw` a history that maps Claude Code's messages the way these tests
+/// assume numbers: each block by its position, a call by its `tool_use` id, a result and
+/// an empty text as no part.
+fn parts_of(message: &Value) -> Vec<Option<String>> {
+    let blocks = match &message["content"] {
+        Value::String(_) => vec![json!({"type": "text", "text": message["content"]})],
+        Value::Array(blocks) => blocks.clone(),
+        _ => Vec::new(),
+    };
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(at, block)| match block["type"].as_str() {
+            Some("tool_result") => None,
+            Some("tool_use") => block["id"].as_str().map(str::to_owned),
+            Some("text") if block["text"] == "" => None,
+            _ => Some(at.to_string()),
+        })
+        .collect()
+}
+
+/// The contract entries of `messages` (each its entry id and its message as the session's
+/// history serves it), mapped as [`parts_of`] numbers them: a call takes the result in
+/// the next message as its output, its text items joined by line feeds.
+fn entries_of(messages: &[(String, Value)]) -> Vec<Entry> {
+    let blocks = |message: &Value| match &message["content"] {
+        Value::String(text) => vec![json!({"type": "text", "text": text})],
+        Value::Array(blocks) => blocks.clone(),
+        _ => Vec::new(),
+    };
+    let mut entries: Vec<Entry> = messages
+        .iter()
+        .enumerate()
+        .map(|(at, (mid, message))| {
+            let role = match message["role"].as_str() {
+                Some("assistant") => Role::Assistant,
+                Some("system") => Role::System,
+                _ => Role::User,
+            };
+            let next = messages
+                .get(at + 1)
+                .map(|(_, next)| blocks(next))
+                .unwrap_or_default();
+            let ids = parts_of(message);
+            let parts = blocks(message)
+                .iter()
+                .zip(ids)
+                .filter_map(|(block, id)| {
+                    let id = id?;
+                    let body = match block["type"].as_str().unwrap_or_default() {
+                        "text" => {
+                            let text = block["text"].as_str().unwrap_or_default();
+                            PartBody::Text {
+                                text: if role == Role::Assistant {
+                                    cortexkit_compaction_view::clean::clean_reply(text).text
+                                } else {
+                                    text.to_owned()
+                                },
+                            }
+                        }
+                        "thinking" => {
+                            let text = block["thinking"].as_str().unwrap_or_default();
+                            return Some(
+                                Part::new(
+                                    id,
+                                    PartBody::Reasoning {
+                                        text: Some(text.to_owned()),
+                                        text_bytes: Some(text.len() as u64),
+                                    },
+                                )
+                                .with_seal(Seal::Signed),
+                            );
+                        }
+                        "tool_use" => {
+                            let result = next.iter().find(|result| {
+                                result["type"] == "tool_result"
+                                    && result["tool_use_id"] == block["id"]
+                            });
+                            let output = result.map(|result| match &result["content"] {
+                                Value::String(text) => text.clone(),
+                                Value::Array(items) => items
+                                    .iter()
+                                    .filter_map(|item| item["text"].as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                                _ => String::new(),
+                            });
+                            let status = if result.is_some() {
+                                ToolStatus::Completed
+                            } else {
+                                ToolStatus::Running
+                            };
+                            let mut tool = ToolPart::new(
+                                id.clone(),
+                                block["name"].as_str().unwrap_or_default(),
+                                block["input"].clone(),
+                                status,
+                            )
+                            .with_output_format(OutputFormat::Text);
+                            if let Some(output) = output {
+                                tool = tool
+                                    .with_output_bytes(output.len() as u64)
+                                    .with_output(output);
+                            }
+                            PartBody::Tool(tool)
+                        }
+                        other => PartBody::Opaque(Opaque::new(format!("anthropic.{other}"))),
+                    };
+                    Some(Part::new(id, body))
+                })
+                .collect();
+            Entry::new(at as u64 + 1, mid, role, 1_000 + at as u64, parts)
+        })
+        .collect();
+    crate::neutral::number(0, &mut entries);
+    entries
+}
+
+fn unbound() -> cortexkit_role_compaction::rules::ProviderRules {
+    cortexkit_role_compaction::rules::ProviderRules::new(
+        cortexkit_role_compaction::rules::SignedParts::None,
+        cortexkit_role_compaction::rules::EditCost::Suffix,
+    )
+}
+
+/// A view cutting through `through` behind a summary head, with `drops` (message, part).
+fn view(through: &str, drops: &[(&str, &str)]) -> View {
+    let mut edits = vec![
+        Edit::new(
+            1,
+            EditOp::Cut {
+                through: through.into(),
+            },
+        ),
+        Edit::new(
+            1,
+            EditOp::Insert {
+                at: InsertAt::Start,
+                message: InsertedMessage::new("head", Role::User, vec!["what came before".into()]),
+            },
+        ),
+    ];
+    edits.extend(drops.iter().map(|(mid, part)| {
+        Edit::new(
+            1,
+            EditOp::Drop {
+                mid: (*mid).into(),
+                part: Some((*part).into()),
+            },
+        )
+    }));
+    View::seal(1, edits)
+}
+
+fn plan_of(entries: &[Entry], view: &View) -> HostPlan {
+    host_plan(
+        entries,
+        Some(view),
+        cortexkit_compaction_view::PLAN_VERSION,
+        None,
+        &unbound(),
+    )
+    .unwrap()
+}
+
+/// The texts the model sees in `body`'s messages, one list per message the view library
+/// would render: each text block's text, a result's text (its text items joined by line
+/// feeds) counted with the answer holding its call. System messages and messages showing
+/// no text are left out, as the library renders no text for them.
+fn shown(body: &str) -> Vec<Vec<String>> {
+    let value: Value = serde_json::from_str(body).unwrap();
+    let mut shown: Vec<(String, Vec<String>)> = Vec::new();
+    for message in value["messages"].as_array().unwrap() {
+        let role = message["role"].as_str().unwrap().to_owned();
+        if role == "system" {
+            continue;
+        }
+        let blocks = match &message["content"] {
+            Value::String(text) => vec![json!({"type": "text", "text": text})],
+            Value::Array(blocks) => blocks.clone(),
+            _ => Vec::new(),
+        };
+        let mut own = Vec::new();
+        for block in &blocks {
+            match block["type"].as_str() {
+                Some("text") => own.push(block["text"].as_str().unwrap().to_owned()),
+                Some("tool_result") => {
+                    let text = match &block["content"] {
+                        Value::String(text) => text.clone(),
+                        Value::Array(items) => items
+                            .iter()
+                            .filter_map(|item| item["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        _ => String::new(),
+                    };
+                    let answer = shown
+                        .iter_mut()
+                        .rev()
+                        .find(|(role, _)| role == "assistant")
+                        .expect("a result follows its answer");
+                    answer.1.push(text);
+                }
+                _ => {}
+            }
+        }
+        shown.push((role, own));
+    }
+    shown
+        .into_iter()
+        .map(|(_, texts)| texts)
+        .filter(|texts| !texts.is_empty())
+        .collect()
+}
+
+/// What the view library renders for `entries` under `view`: each message's texts.
+fn expected(entries: &[Entry], view: &View) -> Vec<Vec<String>> {
+    cortexkit_compaction_view::render::apply(entries, view)
+        .unwrap()
+        .iter()
+        .map(|message| {
+            message
+                .parts
+                .iter()
+                .filter_map(|part| message.wire_text(part))
+                .collect::<Vec<String>>()
+        })
+        .filter(|texts| !texts.is_empty())
+        .collect()
+}
+
+const SESSION: &str = include_str!("../../fixtures/session-2.1.318.jsonl");
+const WIRE: &str = include_str!("../../fixtures/wire-2.1.318.json");
+
+/// The session file as it stood when Claude Code had sent request `k` of the capture: up
+/// to and with that request's journal line.
+fn session_at(k: usize) -> String {
+    let mut seen = 0;
+    let mut out = String::new();
+    for line in SESSION.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if line.contains(r#""type":"api-request""#) {
+            if seen == k {
+                return out;
+            }
+            seen += 1;
+        }
+    }
+    panic!("the capture holds no request {k}")
+}
+
+/// A stand-in whose history is a fresh read of the captured session file as it stood at
+/// request `k`, and whose step plans `view` over it. Answers the entries it read.
+fn read_at(k: usize, view: &View) -> (Host, Vec<Entry>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    std::fs::write(&path, session_at(k)).unwrap();
+    let mut journal = Journal::new(&path);
+    journal.refresh().unwrap();
+    let refs = journal.entries(false).unwrap();
+    let mids: Vec<&str> = refs.iter().map(|entry| entry.mid.as_str()).collect();
+    let bodies = journal.bodies(&mids).unwrap();
+    let messages: Vec<(String, Value)> = refs
+        .iter()
+        .map(|entry| (entry.mid.clone(), bodies[&entry.mid].clone()))
+        .collect();
+    let entries = entries_of(&messages);
+    let host = Host::default();
+    for (at, (entry, (mid, body))) in refs.iter().zip(&messages).enumerate() {
+        let known = KnownMessage {
+            mid: mid.clone(),
+            ordinal: at as u64 + 1,
+            parts: parts_of(body),
+        };
+        let earlier = host
+            .known
+            .lock()
+            .unwrap()
+            .insert(entry.body_hash.clone(), known);
+        assert!(earlier.is_none(), "the capture repeats a message");
+    }
+    *host.step.lock().unwrap() = Some(Ok(plan_of(&entries, view)));
+    (host, entries)
+}
+
+/// Request `k` of the capture, as Claude Code sent it.
+fn captured(k: usize) -> String {
+    let wire: Vec<Vec<Value>> = serde_json::from_str(WIRE).unwrap();
+    let messages: Vec<String> = wire[k].iter().map(Value::to_string).collect();
+    let messages: Vec<&str> = messages.iter().map(String::as_str).collect();
+    request("317", &messages)
+}
+
+/// The view each captured request is rendered under in [`every_request_shows_what_the_view_library_renders_over_a_fresh_journal_read`]:
+/// none before the turn it cuts through has ended, then a cut through that turn's answer,
+/// and once the next turn's answer exists, that answer's text dropped.
+fn view_at(k: usize) -> View {
+    match k {
+        0 | 1 => View::seal(1, Vec::new()),
+        2 => view("msg_standin_0002", &[]),
+        _ => view("msg_standin_0002", &[("msg_standin_0003", "0")]),
+    }
+}
+
+/// Lockstep: every request of a captured Claude Code session, rendered by the gateway
+/// from the step's plan, shows the model exactly what the view library renders for the
+/// same plan's view over a fresh read of the session file at that request: the same
+/// messages, texts, numbers and results in the same order.
+#[tokio::test]
+async fn every_request_shows_what_the_view_library_renders_over_a_fresh_journal_read() {
+    for k in 0..6 {
+        let view = view_at(k);
+        let (host, entries) = read_at(k, &view);
+        let sent = sent(&host, &captured(k)).await.unwrap().unwrap();
+        assert_eq!(shown(&sent), expected(&entries, &view), "request {k}");
+    }
+}
+
+/// The messages of `body` without any cache marker, each written as the history reads it.
+fn unmarked(body: &str) -> Vec<String> {
+    let value: Value = serde_json::from_str(body).unwrap();
+    let (_, items) = split(body.as_bytes()).unwrap();
+    assert_eq!(items.len(), value["messages"].as_array().unwrap().len());
+    items
+        .into_iter()
+        .map(|item| {
+            let message = Message::parse(item).unwrap();
+            let blocks: Vec<Vec<u8>> = message
+                .blocks
+                .iter()
+                .map(|block| anthropic::without_cache_marker(block).unwrap())
+                .collect();
+            String::from_utf8(message.with_blocks(&blocks).unwrap()).unwrap()
+        })
+        .collect()
+}
+
+/// The request's bytes up to and with the first cache marker on its messages: the prefix
+/// the provider's cache holds at the end of the settled part.
+fn settled_prefix(body: &str) -> &str {
+    let messages = body.find(r#""messages":["#).unwrap();
+    let marker = messages + body[messages..].find(r#""cache_control""#).unwrap();
+    let end = marker + body[marker..].find('}').unwrap() + 1;
+    &body[..end]
+}
+
+/// Lockstep: under one view, each request's messages are the earlier request's, byte for
+/// byte, but for the newest one, which Claude Code itself writes again (merged with what
+/// follows it, or no longer as the request's last); within one run the bytes up to the
+/// settled part's cache marker don't change at all.
+#[tokio::test]
+async fn under_one_view_each_request_keeps_the_earlier_ones_bytes() {
+    let view = view("msg_standin_0002", &[]);
+    let mut rendered = Vec::new();
+    for k in 2..6 {
+        let (host, _) = read_at(k, &view);
+        rendered.push(sent(&host, &captured(k)).await.unwrap().unwrap());
+    }
+    for pair in rendered.windows(2) {
+        let (earlier, later) = (unmarked(&pair[0]), unmarked(&pair[1]));
+        let kept = earlier.len() - 1;
+        assert!(later.len() > kept);
+        assert_eq!(earlier[..kept], later[..kept]);
+    }
+    // Requests 2 and 3 are one run: its prompt, then its tool's result.
+    assert_eq!(settled_prefix(&rendered[0]), settled_prefix(&rendered[1]));
+    assert!(settled_prefix(&rendered[0]).ends_with(
+        r#"{"role":"user","content":[{"type":"text","text":"what came before","cache_control":{"type":"ephemeral"}"#
+    ));
+}
+
+/// The messages of a short session, as Claude Code sends each when it isn't a request's
+/// last: two tool-free turns and a tool turn before them, then the turns after a marker.
+mod session {
+    pub const P1: &str = r#"{"role":"user","content":"[[script:tt-echo]] call echo please"}"#;
+    pub const S: &str = r#"{"role":"system","content":[],"output_config":{"effort":"medium"}}"#;
+    pub const A1: &str = r#"{"role":"assistant","content":[{"type":"text","text":"Calling echo."},{"type":"tool_use","id":"toolu_1","name":"mcp__thalamus__echo","input":{"text":"hi"}}]}"#;
+    pub const R1: &str = r#"{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":[{"type":"text","text":"echo: hi"}]}]}"#;
+    pub const A1B: &str =
+        r#"{"role":"assistant","content":[{"type":"text","text":"Echo said hi."}]}"#;
+    pub const P2: &str = r#"{"role":"user","content":"[[script:plain]] answer plainly"}"#;
+    pub const A2: &str =
+        r#"{"role":"assistant","content":[{"type":"text","text":"Plain answer."}]}"#;
+    pub const P3: &str =
+        r#"{"role":"user","content":"[[script:plain]] first prompt after the marker"}"#;
+    pub const A3: &str =
+        r#"{"role":"assistant","content":[{"type":"text","text":"Another answer."}]}"#;
+    pub const P4: &str = r#"{"role":"user","content":"[[script:plain]] the turn after"}"#;
+    pub const ALL: [&str; 10] = [P1, S, A1, R1, A1B, P2, A2, P3, A3, P4];
+}
+
+/// A prompt as Claude Code sends it as a request's last message: a text block carrying
+/// its cache marker.
+fn last(prompt: &str) -> String {
+    let value: Value = serde_json::from_str(prompt).unwrap();
+    format!(
+        r#"{{"role":"user","content":[{{"type":"text","text":{},"cache_control":{{"type":"ephemeral"}}}}]}}"#,
+        value["content"]
+    )
+}
+
+/// A stand-in whose history holds the session's first `count` messages and whose step
+/// cuts through the tool turn's answer, the marker `m1` having been written after the
+/// second turn.
+fn session_host(count: usize) -> Host {
+    let host = Host::default();
+    let mut messages = Vec::new();
+    for (at, raw) in session::ALL[..count].iter().enumerate() {
+        let value: Value = serde_json::from_str(raw).unwrap();
+        let mid = if value["role"] == "assistant" {
+            format!("msg_{at}")
+        } else {
+            hash(raw.as_bytes())
+        };
+        host.knows(
+            raw.as_bytes(),
+            KnownMessage {
+                mid: mid.clone(),
+                ordinal: at as u64 + 1,
+                parts: parts_of(&value),
+            },
+        );
+        let served = crate::claude_code::journal::served_form(&value);
+        messages.push((mid, served));
+    }
+    let entries = entries_of(&messages);
+    *host.step.lock().unwrap() = Some(Ok(plan_of(&entries, &view("msg_4", &[]))));
+    *host.marker.lock().unwrap() = Some((
+        marker("m1", 4),
+        vec![
+            session::P2.as_bytes().to_vec(),
+            session::A2.as_bytes().to_vec(),
+        ],
+    ));
+    host
+}
+
+/// Lockstep: the request after a marker is, byte for byte, the request Claude Code would
+/// have sent without the marker, rendered from the same plan, apart from the billing
+/// header's suffix, which Claude Code changes with its first message; and it holds the
+/// request before the marker, apart from that request's newest message.
+#[tokio::test]
+async fn the_request_after_a_marker_is_the_one_without_it() {
+    use session::*;
+    let m1 = marker("m1", 4);
+    // The second turn's request, the last before the marker.
+    let before = request("317", &[P1, S, A1, R1, A1B, &last(P2)]);
+    let before = sent(&session_host(6), &before).await.unwrap().unwrap();
+    // The third turn: Claude Code's request after the marker, and the one it would have
+    // sent without it.
+    let host = session_host(8);
+    let after = request(
+        "e3b",
+        &[
+            &merged(
+                &m1,
+                &[text_block_marked(
+                    "[[script:plain]] first prompt after the marker",
+                )],
+            ),
+            S,
+        ],
+    );
+    let without = request("317", &[P1, S, A1, R1, A1B, P2, A2, &last(P3)]);
+    let after = sent(&host, &after).await.unwrap().unwrap();
+    let without = sent(&host, &without).await.unwrap().unwrap();
+    assert_eq!(after, without.replace("2.1.318.317", "2.1.318.e3b"));
+    assert!(host.refused.lock().unwrap().is_empty());
+    let (before, after) = (unmarked(&before), unmarked(&after));
+    assert_eq!(after[..before.len() - 1], before[..before.len() - 1]);
+    assert_eq!(
+        after.len(),
+        4,
+        "the head, the second turn and the new prompt"
+    );
+    // The turn after it.
+    let host = session_host(10);
+    let p3 = serde_json::from_str::<Value>(P3).unwrap();
+    let after = request(
+        "e3b",
+        &[
+            &merged(&m1, &[text_block(p3["content"].as_str().unwrap())]),
+            S,
+            A3,
+            &last(P4),
+        ],
+    );
+    let without = request("317", &[P1, S, A1, R1, A1B, P2, A2, P3, A3, &last(P4)]);
+    let after = sent(&host, &after).await.unwrap().unwrap();
+    let without = sent(&host, &without).await.unwrap().unwrap();
+    assert_eq!(after, without.replace("2.1.318.317", "2.1.318.e3b"));
+}
+
+/// A text block carrying Claude Code's cache marker, as the last block of a request.
+fn text_block_marked(text: &str) -> String {
+    json!({"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}).to_string()
+}
+
+/// A message the session file doesn't hold yet is waited for, at most two seconds: one
+/// written in that time is rendered, one still unknown refuses the step with
+/// `compaction_unavailable`, which the module is told.
+#[tokio::test]
+async fn the_newest_messages_are_waited_for_and_an_unknown_one_refuses_the_step() {
+    use session::*;
+    let body = request("317", &[P1, S, A1, R1, A1B, &last(P2)]);
+    let host = session_host(6);
+    host.late
+        .lock()
+        .unwrap()
+        .insert(hash(P2.as_bytes()), Duration::from_millis(300));
+    let started = Instant::now();
+    assert!(sent(&host, &body).await.unwrap().is_some());
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(*host.asked.lock().unwrap() > 1);
+    assert!(host.refused.lock().unwrap().is_empty());
+
+    let host = session_host(6);
+    host.known.lock().unwrap().remove(&hash(P2.as_bytes()));
+    let started = Instant::now();
+    let refused = sent(&host, &body).await.unwrap_err();
+    assert!(started.elapsed() >= NEWEST_WAIT);
+    assert_eq!(refused.code, COMPACTION_UNAVAILABLE);
+    assert!(
+        refused.why.contains("message 6 of the request"),
+        "{}",
+        refused.why
+    );
+    assert_eq!(
+        *host.refused.lock().unwrap(),
+        [(COMPACTION_UNAVAILABLE.to_owned(), refused.why)]
+    );
+}
+
+/// The runner's refusal reaches Claude Code with the runner's code, which the runner has
+/// already recorded. A session whose plan names no compaction provider has its request
+/// rendered as any other, unless the request holds a marker, which nothing else can take
+/// out: that refuses the step.
+#[tokio::test]
+async fn the_runners_answer_decides_the_step() {
+    use session::*;
+    let body = request("317", &[P1, S, A1, R1, A1B, &last(P2)]);
+    let host = session_host(6);
+    *host.step.lock().unwrap() = Some(Err("compaction_unavailable".to_owned()));
+    let refused = sent(&host, &body).await.unwrap_err();
+    assert_eq!(refused.code, "compaction_unavailable");
+    assert!(
+        host.refused.lock().unwrap().is_empty(),
+        "the runner recorded it"
+    );
+
+    *host.step.lock().unwrap() = None;
+    assert_eq!(sent(&host, &body).await.unwrap(), None);
+    let host = session_host(8);
+    *host.step.lock().unwrap() = None;
+    let marked = request(
+        "e3b",
+        &[&merged(&marker("m1", 4), &[text_block_marked("x")]), S],
+    );
+    host.knows(
+        format!(r#"{{"role":"user","content":[{}]}}"#, text_block("x")).as_bytes(),
+        KnownMessage {
+            mid: "x".into(),
+            ordinal: 9,
+            parts: vec![Some("0".into())],
+        },
+    );
+    let refused = sent(&host, &marked).await.unwrap_err();
+    assert_eq!(refused.code, COMPACTION_UNAVAILABLE);
+    assert!(
+        refused.why.contains("names no compaction provider"),
+        "{}",
+        refused.why
+    );
+}
+
+/// A marker the runner didn't ask for, or one in a shape Claude Code doesn't write, refuses
+/// the step: the history before it can't be put back.
+#[tokio::test]
+async fn a_marker_that_cant_be_taken_out_refuses_the_step() {
+    use session::*;
+    let host = session_host(8);
+    let unknown = request(
+        "e3b",
+        &[&merged(&marker("m9", 4), &[text_block_marked("x")]), S],
+    );
+    let refused = sent(&host, &unknown).await.unwrap_err();
+    assert!(
+        refused.why.contains("before marker m9 can't be put back"),
+        "{}",
+        refused.why
+    );
+    let odd = request(
+        "e3b",
+        &[
+            &merged(&marker("m1", 4), &[text_block_marked("x")]).replace("Compacted ", "Compacted"),
+            S,
+        ],
+    );
+    let refused = sent(&host, &odd).await.unwrap_err();
+    assert!(
+        refused.why.contains("starts with a compaction marker"),
+        "{}",
+        refused.why
+    );
+    assert_eq!(host.refused.lock().unwrap().len(), 2);
+}

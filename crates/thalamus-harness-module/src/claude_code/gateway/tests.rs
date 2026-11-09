@@ -99,6 +99,16 @@ struct Sessions {
     answered: Mutex<Vec<(String, u16, Option<f64>)>>,
     /// Whether the session's process was started offering the model no tool.
     offers_none: std::sync::atomic::AtomicBool,
+    /// What the session's requests are rendered from; `None` sends them as written.
+    rendering: Mutex<Option<Rendering>>,
+    /// The compaction step's answer on a session that compacts; `None` for one that
+    /// doesn't.
+    step: Mutex<Option<Result<crate::neutral::plan::HostPlan, String>>>,
+    /// What the session's history knows, by message hash: an identical message repeated
+    /// is known once for each time it stands in the history, in order.
+    known: Mutex<HashMap<String, Vec<KnownMessage>>>,
+    /// Every compaction step the gateway refused itself: its code and why.
+    refused_steps: Mutex<Vec<(String, String)>>,
 }
 
 impl Sessions {
@@ -181,6 +191,51 @@ impl GatewaySessions for Sessions {
             .lock()
             .unwrap()
             .push((session_ref.to_owned(), status, retry_after_secs));
+    }
+
+    async fn render_plan(&self, _session_ref: &str, _request: &MainRequest<'_>) -> RenderPlan {
+        match self.rendering.lock().unwrap().clone() {
+            Some(rendering) => RenderPlan::Render(rendering),
+            None => RenderPlan::AsWritten,
+        }
+    }
+
+    async fn compacts(&self, _session_ref: &str) -> bool {
+        self.step.lock().unwrap().is_some()
+    }
+
+    async fn known_messages(
+        &self,
+        _session_ref: &str,
+        hashes: &[String],
+    ) -> Result<Vec<Option<KnownMessage>>, String> {
+        let known = self.known.lock().unwrap();
+        Ok(hashes
+            .iter()
+            .enumerate()
+            .map(|(at, hash)| {
+                let repeat = hashes[..at]
+                    .iter()
+                    .filter(|earlier| *earlier == hash)
+                    .count();
+                known.get(hash).and_then(|known| known.get(repeat)).cloned()
+            })
+            .collect())
+    }
+
+    async fn compaction_step(
+        &self,
+        _session_ref: &str,
+        _at_ms: u64,
+    ) -> Result<Option<crate::neutral::plan::HostPlan>, String> {
+        self.step.lock().unwrap().clone().transpose()
+    }
+
+    async fn compaction_refused(&self, _session_ref: &str, code: &str, why: &str) {
+        self.refused_steps
+            .lock()
+            .unwrap()
+            .push((code.to_owned(), why.to_owned()));
     }
 }
 
@@ -1428,4 +1483,151 @@ fn launch_secrets_are_random_and_match_only_themselves() {
     assert!(!a.matches(b.expose().as_bytes()));
     assert!(!a.matches(&a.expose().as_bytes()[1..]));
     assert!(!format!("{a:?}").contains(a.expose()));
+}
+
+/// Set `sessions` up to compact the captured request `captured`: rendered from the plan
+/// text it carries, every message known to the session's history (each block its own
+/// part, a call by its id, a result no part), and a plan keeping every entry as it is.
+fn compacting(sessions: &Sessions, captured: &Captured) {
+    let value: Value = serde_json::from_str(&captured.body).unwrap();
+    let plan_text = value["system"][2]["text"].as_str().unwrap().to_owned();
+    *sessions.rendering.lock().unwrap() = Some(Rendering {
+        plan_text: plan_text.clone(),
+        plan_text_from: "the test",
+        system: plan_text,
+        notes: Vec::new(),
+        sends: Vec::new(),
+        answers: Vec::new(),
+        max_tokens: None,
+    });
+    let mut items = Vec::new();
+    let mut known = sessions.known.lock().unwrap();
+    for (at, message) in value["messages"].as_array().unwrap().iter().enumerate() {
+        let mid = format!("m{at}");
+        let blocks = match &message["content"] {
+            Value::Array(blocks) => blocks.clone(),
+            _ => vec![message["content"].clone()],
+        };
+        let parts = blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| match block["type"].as_str() {
+                Some("tool_result") => None,
+                Some("tool_use") => block["id"].as_str().map(str::to_owned),
+                _ => Some(index.to_string()),
+            })
+            .collect();
+        known
+            .entry(crate::claude_code::journal::message_hash(message))
+            .or_default()
+            .push(KnownMessage {
+                mid: mid.clone(),
+                ordinal: at as u64 + 1,
+                parts,
+            });
+        items.push(json!({"item": "entry", "mid": mid, "ordinal": at + 1, "parts": []}));
+    }
+    *sessions.step.lock().unwrap() = Some(Ok(crate::neutral::plan::HostPlan {
+        items: serde_json::from_value(Value::Array(items)).unwrap(),
+        drop: Default::default(),
+        through: Some(format!(
+            "m{}",
+            value["messages"].as_array().unwrap().len() - 1
+        )),
+        last_tag: 0,
+    }));
+}
+
+/// A request rendered from the session's compaction view goes out with Claude Code's
+/// `system` blocks, billing header included, and its tool list's markers as Claude Code
+/// wrote them, and with the gateway's own two markers on its messages: at the end of the
+/// part before the newest run's prompt, and on the newest message. Every other byte of
+/// its messages is what Claude Code sends for them.
+#[tokio::test]
+async fn a_compacted_request_keeps_claude_codes_system_and_tools_and_carries_the_gateways_message_markers(
+) {
+    let rig = rig().await;
+    let captured = &main_requests()[3];
+    compacting(&rig.sessions, captured);
+    let answer = rig.send_captured(captured, |_| {}).await;
+    assert_eq!(
+        answer.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let sent: Value =
+        serde_json::from_slice(&rig.provider.received.lock().unwrap()[0].body).unwrap();
+    let written: Value = serde_json::from_str(&model_view(&captured.body)).unwrap();
+    assert_eq!(sent["system"], written["system"]);
+    assert!(sent["system"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("x-anthropic-billing-header: cc_version=2.1.318."));
+    assert_eq!(sent["tools"], written["tools"]);
+    let served = |body: &Value| -> Vec<Value> {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(crate::claude_code::journal::served_form)
+            .collect()
+    };
+    assert_eq!(served(&sent), served(&written));
+    let mut marked = Vec::new();
+    for (at, message) in sent["messages"].as_array().unwrap().iter().enumerate() {
+        for (index, block) in message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if block.get("cache_control").is_some() {
+                marked.push((at, index));
+            }
+        }
+    }
+    // Message 5 is the answer before the newest run's prompt (message 6), and message 10
+    // the request's last.
+    assert_eq!(marked, [(5, 0), (10, 0)]);
+    assert!(rig.sessions.refused_steps.lock().unwrap().is_empty());
+}
+
+/// A compaction step that is refused, by the runner or by the gateway, is answered at
+/// once with an invalid-request error naming the refusal, which Claude Code doesn't
+/// retry; nothing reaches the provider. A refusal the gateway makes itself is told to the
+/// module, which ends the run with its code.
+#[tokio::test]
+async fn a_refused_compaction_step_is_answered_with_an_error_claude_code_doesnt_retry() {
+    let rig = rig().await;
+    let captured = &main_requests()[0];
+    compacting(&rig.sessions, captured);
+    *rig.sessions.step.lock().unwrap() = Some(Err("compaction_unavailable".to_owned()));
+    let answer = rig.send_captured(captured, |_| {}).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.headers["x-should-retry"], "false");
+    let error: Value = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("refused (compaction_unavailable)"),
+        "{message}"
+    );
+    assert!(rig.sessions.refused_steps.lock().unwrap().is_empty());
+
+    // A message the session's history never learns of.
+    rig.sessions.known.lock().unwrap().clear();
+    let started = Instant::now();
+    let answer = rig.send_captured(captured, |_| {}).await;
+    assert!(started.elapsed() >= NEWEST_WAIT);
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.headers["x-should-retry"], "false");
+    let error: Value = serde_json::from_slice(&answer.body).unwrap();
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("isn't in the session file"), "{message}");
+    let refused = rig.sessions.refused_steps.lock().unwrap().clone();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].0, COMPACTION_UNAVAILABLE);
+    assert_eq!(rig.received(), 0);
+    assert!(rig.vault.reads.lock().unwrap().is_empty());
 }
