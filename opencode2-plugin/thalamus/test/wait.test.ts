@@ -42,6 +42,22 @@ test("the outage's bound is five minutes", () => {
   assert.equal(OUTAGE_MS, 5 * 60_000);
 });
 
+// A route with effects answers a repeat of a request id with the answer it gave, so a
+// request sent again after an outage must carry the same id, and the next request its own.
+test("each request carries a request id of its own, the same on every attempt", async (t) => {
+  const module = await holder(t, (_path, _body, attempt) => (attempt === 1 ? recovering : [200, { managed: true }]));
+  const call = createClient({ url: module.url, token: TOKEN }, fetch, { ...fast, outageMs: 2_000 });
+  await call("/oc2/surface", { session_id: "ses_1" }, 200);
+  await call("/oc2/surface", { session_id: "ses_1" }, 200);
+  const ids = module.received.map((seen) => JSON.parse(seen.text).request_id);
+  assert.equal(ids.length, 3);
+  assert.match(ids[0], /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  assert.equal(ids[1], ids[0], "a request sent again carried another request id");
+  assert.notEqual(ids[2], ids[0], "two requests shared a request id");
+  // The request's own fields go out as they were given, the id after them.
+  assert.deepEqual(Object.keys(JSON.parse(module.received[0]!.text)), ["session_id", "request_id"]);
+});
+
 test("each kind of outage is waited out on the same link with the same request", async (t) => {
   // 503 recovering, another 5xx, and an answer that never comes within the request's own
   // deadline, each followed by the module's answer.

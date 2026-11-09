@@ -7,6 +7,7 @@
 // inherited pipe (THALAMUS_BRIDGE_TOKEN_FD), never the environment, which the shell
 // tool would pass on. Every route names the OpenCode session it acts for; the module
 // answers only for sessions it hosts.
+import { randomUUID } from "node:crypto";
 import { closeSync, readSync } from "node:fs";
 import type {
   Context,
@@ -245,9 +246,20 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
       }
     }
   }
-  const call = (async (path: Route, body: unknown, ms = ROUTE_MS) => send(path, JSON.stringify(body), ms, retryOf(path, body))) as ModuleCall;
+  // Each request gets its own request id when it is made, and every attempt of it sends
+  // that same id: a route with effects answers a repeat of an id with the answer it gave
+  // (the module's `answer_once`) rather than acting twice. A body that already names one
+  // keeps it.
+  const call = (async (path: Route, body: unknown, ms = ROUTE_MS) =>
+    send(path, JSON.stringify(withRequestId(body)), ms, retryOf(path, body))) as ModuleCall;
   call.outageMs = () => pastOutages + (outage ? now() - outage.since : 0);
   return call;
+}
+
+// `body` with a fresh request id after its own fields, when it is an object without one.
+function withRequestId(body: unknown) {
+  if (body === null || typeof body !== "object" || Array.isArray(body) || "request_id" in body) return body;
+  return { ...body, request_id: randomUUID() };
 }
 
 // How a route's request is sent again when it meets an outage: `wait` sends it again
