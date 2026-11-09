@@ -308,12 +308,15 @@ export function outageCases(create: (options: RelayOptions) => VaultClient) {
     try {
       const scoped = client.watchScoped(() => {});
       const usage = client.insula.watchUsage(() => {});
+      // Taken now: the usage watch may end before the scoped one is read below, and a
+      // rejection no one was waiting for yet fails the test on its own.
+      const usageEnded = failure(usage.closed);
       await until("both watches are open", () => relay.count("auth.watch_scoped") === 1 && relay.count("usage.watch") === 1);
       await relay.stop();
       const ended = await scoped.closed;
       assert.equal(ended.kind, "transport_lost");
       assert.equal((ended as { error: VaultError }).error.code, "vault_unavailable");
-      assert.equal((await failure(usage.closed)).code, "vault_unavailable");
+      assert.equal((await usageEnded).code, "vault_unavailable");
     } finally {
       client.close();
       await relay.end();
