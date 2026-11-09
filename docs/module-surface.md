@@ -84,7 +84,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `host-supervisor/` | This build's pinned executable, on platforms that need one. |
 | `logs/` | The module's log files. |
 | `opencode2-server/`, `hosts/` | The shared server's private state and its process record, which names the server's holder as its owner. |
-| `holders/` | Owner-only, one set per held host (`<host id>` is `opencode2` for the shared server): `<host id>.json`, the holder record (the holder, keeper and host identities, the holder's control endpoint, the generation it was last attached at, and how the host ended); `<host id>.secret`, which a module instance proves itself with; `<host id>.stop-report`, the host's direct children before each signal of a stop; `<host id>.holder.log` and `<host id>.host.log`. |
+| `holders/` | Owner-only, one set per held host (`<host id>` is `opencode2` for the shared server and `pi-<name>` for a hosted Pi head): `<host id>.json`, the holder record (the holder, keeper and host identities, the holder's control endpoint, the generation it was last attached at, and how the host ended); `<host id>.secret`, which a module instance proves itself with; `<host id>.stop-report`, the host's direct children before each signal of a stop; `<host id>.holder.log` and `<host id>.host.log`. |
 | `opencode-sessions/roots.json` | The sessions Astrocyte reads for billing. |
 | `moved-views/` | First views placed by `install-moved-view`. |
 | `pi-heads.json` | The Pi attach endpoint's discovery file (§3.1). |
@@ -130,7 +130,8 @@ naming the file and setting, when any of that fails, and also refuses a name alr
 listed or a session file another head runs. A name is up to 40 lowercase letters, digits, `-` and
 `_`, starting with a letter or digit. The command works whether the module runs or
 not; a running module reads the list every two seconds, starts added heads and stops
-removed ones (stdin closed, then SIGTERM, then SIGKILL).
+removed ones through their holders (stdin closed; 5 s later SIGTERM to Pi's pid, then
+SIGKILL 500 ms after).
 
 For each listed head, the module runs
 
@@ -138,7 +139,12 @@ For each listed head, the module runs
 <pi> --mode rpc --session <session file> --no-extensions -e <data>/pi-extension-<commit>/index.ts -e <anthropic-auth>
 ```
 
-in the working directory the session file's header records. A build that names no
+in the working directory the session file's header records, under a holder: the
+module's own image in its holder mode, which keeps Pi's stdin and stdout, records Pi
+and its keeper in `holders/pi-<name>.json` (with the SHA-256 of Pi's launch token, never
+the token) and writes Pi's process record. A module start that finds a head's holder
+running adopts it and starts no second Pi; one whose holder doesn't answer leaves the
+head Unknown, named on health and asked again. A build that names no
 commit (a modified tree), or one with no extension folder placed for it, starts no head
 and logs why. `<anthropic-auth>` is the single entry ending in
 `@cortexkit/pi-anthropic-auth` in the `packages` of the person's
@@ -146,12 +152,18 @@ and logs why. `<anthropic-auth>` is the single entry ending in
 no head. The environment is built from nothing: `PATH` (the configured Node folder,
 then `/usr/bin:/bin`), `HOME` (the module process's own), `PI_CODING_AGENT_DIR` (the head's
 agent folder), `THALAMUS_HEAD_DISCOVERY_FILE`, `PI_ANTHROPIC_AUTH_FILE`
-(`~/.pi/agent/anthropic-auth.json`) and the configured `env`.
+(`~/.pi/agent/anthropic-auth.json`) and the configured `env`; the holder adds
+`THALAMUS_MANAGED_HEAD` (the head's name) and `THALAMUS_HOLDER_ENDPOINT` (its plugin
+listener, which takes no token yet: the extension doesn't use it).
 
 A head whose Pi exits is started again after one second, doubling with each start that
-fails or exits within a minute, to at most a minute. Pi's output is read while it runs,
-and an extension question is answered as cancelled, since no person is there to answer
-it. Pi is the only writer of its session file. Hosted heads run on Unix only.
+fails or exits within a minute, to at most a minute, and only once the old holder, keeper
+and Pi are proven gone. A Pi this module instance started whose attach doesn't come
+within 30 s is stopped and started again; a refused attach never stops a Pi. An attach of
+a held Pi the module hasn't adopted yet is answered `503 recovering`. Pi's output is read
+while it runs, and an extension question is answered as cancelled, since no person is
+there to answer it: by the module, or by the holder while no module is attached. Pi is the
+only writer of its session file. Hosted heads run on Unix only.
 
 Heads start only when the `pi` section has `hosted_heads`:
 

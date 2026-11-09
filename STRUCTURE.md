@@ -41,6 +41,7 @@ Inside `crates/thalamus-harness-module/src/`:
 | `runner.rs`, `runner/` | The llm-runner role: admission, sends, runs, reads, subscriptions, plan changes, retention, forks (`runner/fork*`), session exports (`runner/export.rs`) and stop everything (`runner/stop_all.rs`); `runner/store/` holds its records and the message index. |
 | `neutral/`, `runner/compaction.rs`, `compaction/` | The compaction contract: per-host entry mapping, Setup, notices, rides, views, render plans. |
 | `opencode2.rs`, `opencode2/` | The OpenCode 2 host: the shared server, the driver that ingests its messages, and the endpoint its plugin calls. |
+| `holder.rs`, `holder/` | Holders: the process that keeps a host (the OpenCode 2 server, each hosted Pi head) across module restarts, its control protocol, its host-call listener and plugin listener, and the module's attachment to it (`holder/attached.rs`). |
 | `pi_head.rs`, `pi_head/`, `pi_hosted.rs`, `pi_hosted/` | Pi heads: the host, the attach endpoint, core's plan at attach, and the supervisor for hosted heads. |
 | `head_tools.rs`, `native_tools.rs`, `native_tools/` | Plan tool catalogs and calls through tool providers. |
 | `routing.rs`, `routing/` | The routing relay for account choices. |
@@ -168,6 +169,16 @@ THALAMUS_OPENCODE2_BIN=<opencode> cargo test --locked -p thalamus-harness-module
 ```
 
 The module's feature-gated tests need `--features test-support`.
+
+The OpenCode 2 server and hosted Pi heads run under a holder, which is the module's own
+image in its holder mode, and a test binary can't run as one. A unit test that launches a
+held host builds `ck-thalamus-harness` into the same target folder once per test process;
+to skip that build, build it first and name it in `THALAMUS_TEST_HOLDER_IMAGE`:
+
+```sh
+cargo build --locked -p thalamus-harness-module --bin ck-thalamus-harness
+THALAMUS_TEST_HOLDER_IMAGE=$PWD/target/debug/ck-thalamus-harness cargo test ...
+```
 
 ### What the probes guard
 

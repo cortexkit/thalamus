@@ -127,7 +127,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_stop_cancels_the_turn_and_drops_a_queued_steer",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt",
-    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_whose_attach_is_refused_is_stopped",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_whose_attach_is_refused_runs_until_its_deadline",
     # The same setup: a tool call held by its provider when the module stops is answered
     # from its durable record after the module comes back, and reaches the provider once.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_held_tool_call_survives_a_module_restart",
@@ -279,9 +279,15 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_worker_rows_wait_for_astrocyte_then_go",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_slow_server_is_kept",
     # The same server: one that exits is started again with no operation asking, and one
-    # that answers no liveness probe for the (shortened) budget is replaced.
+    # that answers no liveness probe for the (shortened) budget is kept and named degraded.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_an_exited_server_is_started_again_unasked",
-    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_hung_server_is_replaced_after_its_probes_fail",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_hung_server_is_kept_and_named_degraded",
+    # The same server under its holder: a start adopts it, or leaves it Unknown when its
+    # holder doesn't answer; a stop ends only the server through its holder; and a launch
+    # on a state tree whose server still runs is refused.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_start_adopts_the_held_server_and_starts_none_while_it_is_unknown",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_stop_ends_only_the_server_through_its_holder",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_launch_on_a_held_state_tree_is_refused",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_model_switch_starts_no_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_selection",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_foreign_agent_is_refused_then_replaced",

@@ -131,17 +131,26 @@ A Pi head runs the same runner with a different host:
 
 - **Start.** `ck-thalamus-harness pi-head add` lists a head. The module starts each
   listed head headless, as `pi --mode rpc` on its session file with the Thalamus
-  extension loaded, and starts it again when it exits.
+  extension loaded, under a holder (`<data>/holders/pi-<name>.json`) that alone holds
+  Pi's stdin and stdout. A later module instance adopts the holder rather than starting
+  a second Pi; a holder that doesn't answer leaves the head Unknown (named on health,
+  asked again). The module starts Pi again once its holder reports Pi's end and the old
+  holder, keeper and Pi are proven gone.
 - **Attach.** The extension reads the discovery file the module publishes (its
   loopback address and a token) and opens the session (`POST /pi/open`) with Pi's
   session file, folder, version and model. The module asks core for the head's plan,
   admits and freezes it, and answers a session-scoped token.
 - **Sends.** The owner sends turns with `session.send`. The extension watches the
   module for deliveries, claims each one and gives it to Pi.
-- **Control.** The module drives each hosted Pi over Pi's RPC: it reads run state
+- **Control.** The module drives each hosted Pi over Pi's RPC, carried by its holder:
+  Pi's records come in as the holder's events, and each command goes out as one `mutate`
+  line whose id carries the module instance's generation. It reads run state
   (`get_state`), stops a turn (`clear_queue`, then `abort`), and sets a run's model
-  (`set_model`, `set_thinking_level`). A Pi whose attach is refused, or doesn't arrive
-  within 30 s of its start, is stopped and started again.
+  (`set_model`, `set_thinking_level`). A Pi this instance started whose attach doesn't
+  arrive within 30 s is stopped through its holder (stdin closed first) and started again;
+  a refused attach is logged and never stops a Pi. An attach names the Pi's launch token,
+  checked by its hash, which the holder's record keeps; before the module has adopted the
+  holder it is answered `503 recovering`.
 - **Model request.** The extension's `context` hook sends Pi's new session entries,
   then asks for the request's plan (`POST /pi/step`), renders the messages from Pi's
   own journal with it, and returns them to Pi.
@@ -236,11 +245,14 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   servers can't start, only Claude Code sessions are refused. A store that can't open
   leaves the module answering with `Degraded` health and no runner.
 - **Hosts.** The OpenCode 2 server starts when a session needs it, or at start when
-  live sessions are recorded. A watcher starts it again when its process exits, and
-  replaces it when it has answered no liveness probe for 120 s (at least 8 in a row); a
-  server that is only slow is kept, because stopping it ends every session's turn in
-  flight. A hosted Pi that exits is started again after one second; while starts keep
-  failing or ending within a minute, the wait doubles, to at most a minute.
+  live sessions are recorded, under a holder (`<data>/holders/opencode2.json`): the
+  module reaches it only through the holder's host-call listener and never learns its
+  address or password, and a later module instance adopts the holder. A watcher starts
+  it again once its holder reports its exit and is gone. A server that has answered no
+  liveness probe for 120 s (at least 8 in a row) is kept and named degraded on health,
+  because stopping it ends every session's turn in flight. A hosted Pi that exits is
+  started again after one second; while starts keep failing or ending within a minute,
+  the wait doubles, to at most a minute.
 - **Retention.** An idle session expires at its last activity plus its retention. The
   removal is journaled before its rows are erased. The harness's own copy of a finished
   session (its rows on the OpenCode 2 server, or its Claude Code folder) is erased only
