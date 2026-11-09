@@ -590,8 +590,9 @@ fn held_rpc(
             let mutation = Mutation {
                 op_id,
                 fingerprint: crate::pi_head::launch_hash(&line),
-                // A line only partly written corrupts the next one, so nothing more is
-                // written behind an `unknown` one.
+                // A line only partly written corrupts the next one. The holder records such
+                // a write as `unknown`, and refuses every later line naming this conflict
+                // key, so nothing more is written after it.
                 conflict: Some("stdin".into()),
                 method: "LINE".into(),
                 path: String::new(),

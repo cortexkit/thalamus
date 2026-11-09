@@ -9114,6 +9114,8 @@ async fn real_opencode2_a_hung_server_is_kept_and_named_degraded() {
 /// launches nothing: the same server process carries the next turn. A start whose holder
 /// doesn't answer leaves the server Unknown: health names it, no second holder or server
 /// starts, and nothing is signalled; once the holder answers again, a later ask adopts it.
+/// A holder that answers for a server that doesn't is Unknown the same way: a server
+/// counts as adopted only once it serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_start_adopts_the_held_server_and_starts_none_while_it_is_unknown() {
@@ -9216,6 +9218,30 @@ async fn real_opencode2_a_start_adopts_the_held_server_and_starts_none_while_it_
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
+
+    // A holder that answers, keeping a server that doesn't: Unknown too, and adopted only
+    // once the server answers.
+    let (paused, _) = rig.running.pause_server().await.expect("a running server");
+    let reached = rig
+        .restart_keeping_hosts(Some((Duration::from_secs(2), Duration::from_secs(2))))
+        .await;
+    assert!(
+        reached
+            .as_ref()
+            .is_err_and(|refusal| refusal["error"] == "host_unknown"),
+        "a start adopted a server that doesn't answer: {reached:?}"
+    );
+    assert_eq!(rig.running.server_pid().await, None);
+    drop(paused);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while rig.running.server_pid().await != Some(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held server wasn't adopted once it answered"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(record().holder, first.holder, "a second holder started");
     rig.running.shutdown().await;
     assert!(
         thalamus_harness::process_identity::proven_gone(&first.host.unwrap().identity),
@@ -9227,7 +9253,7 @@ async fn real_opencode2_a_start_adopts_the_held_server_and_starts_none_while_it_
 /// the stop fenced at this instance's generation, its keeper stops the server by its own
 /// pid with its ladder, writing a report of the server's direct children first, and the
 /// holder and keeper exit on their own. No signal reaches the module, the holder or any
-/// other group: the holder exits normally, and the module (this test) runs on. The
+/// other process group: the holder exits normally, and the module (this test) runs on. The
 /// server's inventory record names the holder as its owner while it runs, so a start that
 /// finds this module gone never reports a held server as an orphan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

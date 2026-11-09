@@ -940,8 +940,9 @@ impl Opencode2Host {
             inventory_dir: root.join("hosts"),
             data_root: root.to_path_buf(),
             holders_dir: crate::holder::holders_dir(root),
-            // A module start sets its lease epoch here ([`Self::set_generation`]); a
-            // generation must exceed 0, the one a new holder starts from.
+            // A module start sets its generation here ([`Self::set_generation`]): its store
+            // lease's epoch, which every start raises. It must exceed 0, the generation a
+            // new holder starts from.
             generation: std::sync::atomic::AtomicU64::new(1),
             plugin: OnceLock::new(),
             this: OnceLock::new(),
@@ -1597,6 +1598,22 @@ impl Opencode2Host {
                                 notice.reason.as_str()
                             ),
                         ));
+                    }
+                    // Adopted only once it serves. A holder that answers may hold a server
+                    // that never announced its listener (its keeper stopped between
+                    // recording it and starting it) or doesn't answer: it stays Unknown,
+                    // and no second server starts. The attachment closes with this answer.
+                    let wait = self.waits().0;
+                    let probe =
+                        tokio::time::timeout(wait, attached.client.get_bytes("/api/info")).await;
+                    if !matches!(probe, Ok(Ok(_))) {
+                        let why = match probe {
+                            Ok(Err(error)) => error.to_string(),
+                            _ => format!("no answer within {wait:?}"),
+                        };
+                        return Err(self.mark_unknown(format!(
+                            "the server its holder keeps isn't serving: {why}"
+                        )));
                     }
                     self.mark_known();
                     tracing::info!(target: "opencode2", holder = found.holder.identity.pid,
