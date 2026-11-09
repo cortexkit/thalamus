@@ -5953,6 +5953,94 @@ async fn real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs(
     rig.running.shutdown().await;
 }
 
+/// A call its run's owner stopped while its provider still ran it (`run.cancel`) finishes
+/// `cancelled` on the live stream, as the contract names a call stopped because a caller
+/// asked, whichever comes first of the run's end and the reply OpenCode stores with the
+/// call aborted. `run.tool_calls` still lists it `failed`: it was dispatched, and its stored
+/// result is an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_call_a_caller_stopped_finishes_cancelled() {
+    let rig = Rig::start("real-opencode2-stopped-call").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    // The provider holds the call until the test ends: it never answers it.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_stoppedcall01");
+    let reference = binding.session_ref().unwrap();
+    let mut live = rig
+        .runner
+        .subscribe(&binding, &json!({"from": "live"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
+    let send = json!({"prompt": "TOOL_TURN, then answer.", "send_id": "stopped-call-1",
+        "model": model(), "plan": plan(&["aft", "prefrontal-core"])});
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let run_id = loop {
+        let reply = rig.call(&binding, "session.send", send.clone()).await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no run started: {reply}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let mut events = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !events.iter().any(|e: &Value| e["type"] == "tool_started") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no tool start while the call ran: {events:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        typed_events(&rig.runner, &mut live, &mut events);
+    }
+    let started = events
+        .iter()
+        .find(|e| e["type"] == "tool_started")
+        .unwrap()
+        .clone();
+    let holder = started["mid"].as_str().unwrap().to_owned();
+    let call = started["tool_call_id"].clone();
+    rig.call(&binding, "run.cancel", json!({"run_id": run_id}))
+        .await;
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "cancelled", "{status}");
+    wait_until("the stopped reply was never stored", || {
+        rig.runner.message_stored(&reference, &holder).unwrap()
+    })
+    .await;
+    let finished = |events: &[Value]| -> Vec<Value> {
+        events
+            .iter()
+            .filter(|e| e["type"] == "tool_finished" && e["tool_call_id"] == call)
+            .cloned()
+            .collect()
+    };
+    for _ in 0..40 {
+        typed_events(&rig.runner, &mut live, &mut events);
+        if !finished(&events).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    typed_events(&rig.runner, &mut live, &mut events);
+    let finished = finished(&events);
+    assert_eq!(finished.len(), 1, "{events:?}");
+    assert_eq!(finished[0]["outcome"], "cancelled", "{}", finished[0]);
+    let calls = rig
+        .call(&binding, "run.tool_calls", json!({"run_id": run_id}))
+        .await;
+    assert_eq!(calls["calls"][0]["outcome"], "failed", "{calls}");
+    rig.running.shutdown().await;
+}
+
 /// The control frames among `frames`, each as its cursor and its event.
 fn control_frames(frames: &[Value]) -> Vec<(Value, Value)> {
     frames

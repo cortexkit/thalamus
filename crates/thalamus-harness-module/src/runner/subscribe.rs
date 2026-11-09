@@ -1014,9 +1014,15 @@ fn message_control(tx: &mut store::Tx<'_>, event: Value) {
 /// assigned and its role (runner contract `live_events`). A call OpenCode 2 left neither completed nor failed was cut off, so it
 /// finishes `interrupted`. A call whose start went out while it ran (`record_canonical`)
 /// doesn't start again, and one a run's end already finished doesn't finish again.
+/// A call that didn't complete in a run a caller stopped (`run.cancel`, `session.stop_all`
+/// or an interrupting send, all of which mark the run `cancel_requested`) finishes
+/// `cancelled`, as the contract's live outcome names a call stopped because a caller
+/// asked; OpenCode 2's own text for the stopped call says nothing the runner relies on.
+/// `owner` is the run the message belongs to, when the runner knows it.
 pub(super) fn record_stored_opencode2(
     tx: &mut store::Tx<'_>,
     message: &Value,
+    owner: Option<&str>,
     order: Option<u64>,
 ) -> rusqlite::Result<()> {
     // Its live text went out under earlier orders, so readers get it before these.
@@ -1068,8 +1074,18 @@ pub(super) fn record_stored_opencode2(
         if recorded.is_some_and(|recorded| recorded["finished"] == true) {
             continue;
         }
+        // The call's run: the one its start was kept under while it ran, else the
+        // message's own.
+        let run = recorded
+            .and_then(|recorded| recorded["run_id"].as_str())
+            .or(owner)
+            .map(|run| tx.run_state::<RunRecord>(run))
+            .transpose()?
+            .flatten();
+        let stopped = run.is_some_and(|run| run.cancel_requested || run.state == "cancelled");
         let outcome = match item["state"]["status"].as_str() {
             Some("completed") => "ok",
+            _ if stopped => "cancelled",
             Some("error") => "error",
             _ => "interrupted",
         };

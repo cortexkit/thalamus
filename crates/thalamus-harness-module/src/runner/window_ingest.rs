@@ -766,6 +766,7 @@ impl Runner {
                             super::subscribe::record_stored_opencode2(
                                 tx,
                                 &message.message,
+                                owner.as_deref(),
                                 stored_order,
                             )?;
                         } else {
