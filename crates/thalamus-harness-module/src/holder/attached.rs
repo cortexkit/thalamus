@@ -82,7 +82,9 @@ impl Attached {
     /// Attach to the holder `record` names (its secret is in `dir`) as this module
     /// instance at `generation`, waiting at most `wait` ([`crate::holder::hello_wait`]), and
     /// subscribe to the host's events from a full catch-up. Events go to `events`, and
-    /// plugin requests are answered by `plugin`.
+    /// plugin requests are answered by `plugin`. The holder's record as it stands at the
+    /// `hello` must pass `compat`: a holder this build can't serve is left unattached, with
+    /// its `highest_generation` as it was.
     pub(crate) async fn attach(
         dir: &Path,
         record: &HolderRecord,
@@ -90,12 +92,13 @@ impl Attached {
         wait: std::time::Duration,
         events: tokio::sync::mpsc::UnboundedSender<HeldEvent>,
         plugin: Option<PluginAnswerer>,
+        compat: &super::compat::Compat,
     ) -> Result<Self, String> {
         let credentials = Credentials::of(dir, record)
             .map_err(|error| format!("the holder's secret can't be read: {error}"))?;
         let attachment = tokio::time::timeout(
             wait,
-            holders::hello(&credentials, super::instance(), generation),
+            holders::hello_checked(&credentials, super::instance(), generation, compat),
         )
         .await
         .map_err(|_| {

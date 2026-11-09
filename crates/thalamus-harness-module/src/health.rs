@@ -33,6 +33,8 @@ struct Readiness {
     host: Option<String>,
     bridge: Option<String>,
     observation: Option<String>,
+    /// Why the start's compatibility preflight refused (`crate::preflight`), while it does.
+    preflight: Option<String>,
     host_errors: std::collections::BTreeMap<String, String>,
     bridge_errors: std::collections::BTreeMap<String, String>,
     native_tools_configured: bool,
@@ -66,6 +68,7 @@ impl Default for Health {
                 host: None,
                 bridge: None,
                 observation: None,
+                preflight: None,
                 host_errors: Default::default(),
                 bridge_errors: Default::default(),
                 native_tools_configured: false,
@@ -245,6 +248,13 @@ impl Health {
     pub fn observed(&self) {
         self.observed.fetch_add(1, Ordering::Relaxed);
     }
+    /// Record why the start's compatibility preflight refused, or `None` once it passes.
+    /// A refused instance serves nothing, so the refusal leads the reported reasons.
+    pub fn preflight(&self, refusal: Option<String>) {
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        log_error_change("preflight", &r.preflight, &refusal);
+        r.preflight = refusal;
+    }
     pub fn report(&self) -> (HealthStatus, Option<String>, Value) {
         let r = self.readiness.read().unwrap_or_else(|p| p.into_inner());
         let control = (!self.control.load(Ordering::Relaxed))
@@ -263,6 +273,7 @@ impl Health {
             .upgrade()
             .and_then(|runner| runner.held_stall_reason());
         let detail = [
+            &r.preflight,
             &r.store,
             &r.lease,
             &r.migration,
@@ -285,6 +296,7 @@ impl Health {
         // which independent component needs repair without expanding every metric.
         let mut metrics = json!({"reason":detail,"components":{
             "store":component(&r.store),"lease":component(&r.lease),"migration":component(&r.migration),
+            "preflight":component(&r.preflight),
             "engram_catalog":component(&r.catalog),
             "scan_cache":component(&r.scan_cache),
             "high_water":r.high_water,

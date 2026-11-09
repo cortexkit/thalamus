@@ -10,7 +10,7 @@ use super::host_calls::{ControlSpec, HostControl};
 use super::overrides;
 use super::plugin::{PluginAnswer, PluginLink};
 use super::protocol::{self, code, ExitNotice, FromHolder, OpRecord, OpState, ToHolder};
-use super::record::{self, ExitReason, HostEntry, KeeperEntry, RecordWriter};
+use super::record::{self, ExitReason, HolderRecord, HostEntry, KeeperEntry, RecordWriter};
 use super::rpc::{Rpc, Written};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -1302,8 +1302,26 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
         ToHolder::Hello {
             instance,
             generation,
+            confirm,
             ..
-        } => attach(holder, chosen, instance, generation, reader, write).await,
+        } => {
+            if confirm {
+                // The instance checks the record before this holder changes anything; it
+                // closes the connection when it can't serve the host.
+                let offered = FromHolder::Offered {
+                    protocol: chosen.clone(),
+                    record: Box::new(offered_record(&holder)),
+                };
+                if protocol::send(&mut write, &offered).await.is_err() {
+                    return;
+                }
+                match protocol::receive::<_, ToHolder>(&mut reader).await {
+                    Ok(Some(ToHolder::Confirm)) => {}
+                    _ => return,
+                }
+            }
+            attach(holder, chosen, instance, generation, reader, write).await
+        }
         ToHolder::ReadGrant { .. } => {
             let Some(proxy) = holder.proxy.clone() else {
                 answer_and_close(
@@ -1367,7 +1385,10 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
             };
             answer_and_close(&mut write, answer).await;
         }
-        ToHolder::Subscribe { .. } | ToHolder::Op { .. } | ToHolder::Resolve { .. } => {
+        ToHolder::Subscribe { .. }
+        | ToHolder::Op { .. }
+        | ToHolder::Resolve { .. }
+        | ToHolder::Confirm => {
             answer_and_close(
                 &mut write,
                 refused(code::BAD_REQUEST, "this request needs an attachment"),
@@ -1375,6 +1396,16 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
             .await;
         }
     }
+}
+
+/// The record a `hello` is offered: the record as written, with any plugin protocols the
+/// test-only override says a plugin negotiated after the last `describe`.
+fn offered_record(holder: &Holder) -> HolderRecord {
+    let mut record = holder.writer.snapshot();
+    if let Some(late) = &overrides::get().hello_plugin_protocols {
+        record.plugin.protocols_in_use.extend(late.iter().cloned());
+    }
+    record
 }
 
 /// A request on the attachment `connection`: answered at once, or by a task that sends its
@@ -1392,12 +1423,13 @@ fn on_attachment(
             generation,
             ..
         } => Some(stop(holder, id, &reason, generation)),
-        ToHolder::Describe { .. } | ToHolder::Hello { .. } | ToHolder::ReadGrant { .. } => {
-            Some(refused(
-                code::BAD_REQUEST,
-                "describe, hello and read_grant open a connection of their own",
-            ))
-        }
+        ToHolder::Describe { .. }
+        | ToHolder::Hello { .. }
+        | ToHolder::ReadGrant { .. }
+        | ToHolder::Confirm => Some(refused(
+            code::BAD_REQUEST,
+            "describe, hello and read_grant open a connection of their own",
+        )),
         ToHolder::Subscribe { from } => {
             holder.subscribe(connection, from);
             None

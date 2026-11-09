@@ -663,6 +663,54 @@ fn hello_takes_only_a_newer_generation_and_revokes_the_earlier_instance() {
     assert_eq!(rig.hosts().len(), 1);
 }
 
+/// A holder whose plugin protocols grow after the start's `describe` (the test-only
+/// override reports one more at `hello`) is checked again at `hello`: an instance that can't
+/// serve the new protocol never attaches, and the holder keeps its `highest_generation`. A
+/// build that serves it attaches as usual.
+#[test]
+fn a_holder_found_skewed_at_hello_stays_unattached_at_its_generation() {
+    let mut rig = Rig::new("holder-late-skew");
+    rig.standin_with(
+        Some(json!({"hello_plugin_protocols": ["pi-head/99"]})),
+        &["600"],
+        None,
+    );
+    wait_until(Duration::from_secs(10), "the host's record", || {
+        rig.record().is_some_and(|record| record.host.is_some())
+    });
+    let credentials = rig.credentials();
+    let runtime = runtime();
+    let this_build = thalamus_harness_module::holder::compat::Compat::this_build();
+    let described = runtime.block_on(client::describe(&credentials)).unwrap();
+    assert!(
+        this_build.problems(&described.record).is_empty(),
+        "the skew showed at describe already"
+    );
+    runtime.block_on(async {
+        match client::hello_checked(&credentials, "instance-a", 5, &this_build).await {
+            Err(client::ClientError::Skew(why)) => assert!(why.contains("pi-head/99"), "{why}"),
+            other => panic!(
+                "the skewed holder was attached: {:?}",
+                other.map(|a| a.generation)
+            ),
+        }
+        let record = rig.record().unwrap();
+        assert_eq!(
+            record.highest_generation, 0,
+            "the refused hello moved the generation"
+        );
+        assert_eq!(record.instance, None);
+        let mut serving = this_build.clone();
+        serving.plugin_protocols.insert("pi-head/99".into());
+        let attached = client::hello_checked(&credentials, "instance-a", 5, &serving)
+            .await
+            .unwrap();
+        assert_eq!(attached.generation, 5);
+    });
+    assert_eq!(rig.record().unwrap().highest_generation, 5);
+    assert_eq!(rig.hosts().len(), 1);
+}
+
 /// `stop` is fenced like any host call: below the attached generation it is refused
 /// `stale_generation`, above it `not_attached`, and the host keeps running. At the attached
 /// generation the keeper stops the host; the attached instance hears `exit` `stopped`, the

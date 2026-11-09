@@ -122,9 +122,21 @@ pub(crate) fn stop_deadline(
 }
 
 /// The drain notice this connection received, if any.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Drain {
     notice: Mutex<Option<Notice>>,
+    /// Whether a notice came, for a start that must not go on once one has
+    /// ([`Self::draining`]).
+    noticed: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for Drain {
+    fn default() -> Self {
+        Self {
+            notice: Mutex::new(None),
+            noticed: tokio::sync::watch::Sender::new(false),
+        }
+    }
 }
 
 impl Drain {
@@ -135,6 +147,13 @@ impl Drain {
     pub(crate) async fn on_draining(&self, reason: RouteCloseReason, deadline: SystemTime) {
         tracing::info!(target: "lifecycle", ?reason, "the daemon is draining this module");
         *self.notice.lock().unwrap_or_else(|p| p.into_inner()) = Some(Notice { reason, deadline });
+        self.noticed.send_replace(true);
+    }
+
+    /// Once the daemon has sent a drain notice.
+    pub(crate) async fn draining(&self) {
+        let mut noticed = self.noticed.subscribe();
+        let _ = noticed.wait_for(|noticed| *noticed).await;
     }
 
     /// The latest drain notice, or `None` when the daemon sent none.

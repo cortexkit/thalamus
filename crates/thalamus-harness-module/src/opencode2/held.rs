@@ -40,8 +40,10 @@ impl Held {
         wait: std::time::Duration,
         events: tokio::sync::mpsc::UnboundedSender<HeldEvent>,
         plugin: Option<PluginAnswerer>,
+        compat: &crate::holder::compat::Compat,
     ) -> Result<Self, String> {
-        let attached = Attached::attach(dir, record, generation, wait, events, plugin).await?;
+        let attached =
+            Attached::attach(dir, record, generation, wait, events, plugin, compat).await?;
         Self::from_attached(attached)
     }
 

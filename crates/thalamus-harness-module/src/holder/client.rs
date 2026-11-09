@@ -29,6 +29,9 @@ pub struct LaunchSpec {
     pub env_clear: bool,
     pub cwd: Option<PathBuf>,
     pub launch_digest: String,
+    /// The algorithm that computed `launch_digest` and the plugin's digest.
+    #[serde(default)]
+    pub digest_algorithm: Option<String>,
     pub plugin: PluginEntry,
     pub pi: Option<PiEntry>,
     /// Where the host's plugin finds the holder's plugin listener, for a host with a plugin.
@@ -229,6 +232,7 @@ pub fn launch(
             host: None,
             control_endpoint: ready.control_endpoint,
             launch_digest: spec.launch_digest.clone(),
+            digest_algorithm: spec.digest_algorithm.clone(),
             plugin: spec.plugin.clone(),
             highest_generation: 0,
             instance: None,
@@ -269,6 +273,9 @@ pub enum ClientError {
     },
     /// The holder answered something this build didn't expect.
     Unexpected(String),
+    /// The holder speaks or runs something this build can't serve
+    /// ([`super::compat::Compat::problems`]), so this instance didn't attach.
+    Skew(String),
 }
 
 impl std::fmt::Display for ClientError {
@@ -277,6 +284,7 @@ impl std::fmt::Display for ClientError {
             Self::Io(error) => write!(f, "{error}"),
             Self::Refused { code, message } => write!(f, "refused {code}: {message}"),
             Self::Unexpected(what) => write!(f, "unexpected answer: {what}"),
+            Self::Skew(what) => write!(f, "this build can't serve the host: {what}"),
         }
     }
 }
@@ -518,6 +526,28 @@ pub async fn hello(
     instance: &str,
     generation: u64,
 ) -> Result<Attachment, ClientError> {
+    hello_inner(credentials, instance, generation, None).await
+}
+
+/// [`hello`], attaching only if this build can serve the host as the holder records it
+/// now: the holder offers its record first and changes nothing until this instance
+/// confirms. A holder this build can't serve is left as it was, its `highest_generation`
+/// included, and the answer is [`ClientError::Skew`].
+pub async fn hello_checked(
+    credentials: &Credentials,
+    instance: &str,
+    generation: u64,
+    compat: &super::compat::Compat,
+) -> Result<Attachment, ClientError> {
+    hello_inner(credentials, instance, generation, Some(compat)).await
+}
+
+async fn hello_inner(
+    credentials: &Credentials,
+    instance: &str,
+    generation: u64,
+    compat: Option<&super::compat::Compat>,
+) -> Result<Attachment, ClientError> {
     let (mut reader, mut writer, protocol, proof) = open(credentials).await?;
     protocol::send(
         &mut writer,
@@ -526,10 +556,18 @@ pub async fn hello(
             proof,
             instance: instance.into(),
             generation,
+            confirm: compat.is_some(),
         },
     )
     .await?;
-    match expect(&mut reader).await? {
+    let mut answer = expect(&mut reader).await?;
+    if let (Some(compat), FromHolder::Offered { record, .. }) = (compat, &answer) {
+        // Dropping the connection here leaves the holder exactly as it was.
+        compat.check(record).map_err(ClientError::Skew)?;
+        protocol::send(&mut writer, &ToHolder::Confirm).await?;
+        answer = expect(&mut reader).await?;
+    }
+    match answer {
         FromHolder::Welcome {
             protocol,
             generation,
@@ -537,18 +575,25 @@ pub async fn hello(
             exit,
             ops,
             proxy,
-        } => Ok(Attachment {
-            reader,
-            writer,
-            protocol,
-            generation,
-            record: *record,
-            exit,
-            ops,
-            proxy,
-            inbox: VecDeque::new(),
-            next_id: 1,
-        }),
+        } => {
+            // A holder of a build without `offered` attached at once; this instance still
+            // won't serve a host it can't, though the holder has recorded its generation.
+            if let Some(compat) = compat {
+                compat.check(&record).map_err(ClientError::Skew)?;
+            }
+            Ok(Attachment {
+                reader,
+                writer,
+                protocol,
+                generation,
+                record: *record,
+                exit,
+                ops,
+                proxy,
+                inbox: VecDeque::new(),
+                next_id: 1,
+            })
+        }
         other => Err(ClientError::Unexpected(format!("{other:?}"))),
     }
 }

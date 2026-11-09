@@ -86,6 +86,9 @@ pub(crate) struct Settings {
     /// often an unknown head's holder is asked again ([`crate::holder::reask_every`]).
     pub hello_wait: Duration,
     pub reask: Duration,
+    /// What this build serves of a head an earlier instance left under its holder; a
+    /// holder whose record fails it at `hello` stays Unknown and unattached.
+    pub compat: crate::holder::compat::Compat,
     /// Ends the runs on a head's Pi, by the session file Pi ran on, with a run-ending
     /// reason; whether they were ended. `None` ends nothing (no runner, as in a test).
     pub end_runs: Option<EndRuns>,
@@ -209,6 +212,7 @@ pub fn start(
     host: Arc<PiHeadHost>,
     vault_relay: Option<crate::vault_relay::HostVault>,
     generation: u64,
+    compat: crate::holder::compat::Compat,
     endpoint: std::sync::Weak<crate::pi_head::open::Endpoint>,
     health: Arc<crate::health::Health>,
     runner: std::sync::Weak<crate::runner::Runner>,
@@ -244,6 +248,7 @@ pub fn start(
         health: Some(health),
         hello_wait: crate::holder::hello_wait(),
         reask: crate::holder::reask_every(),
+        compat,
         end_runs: Some(runner_ends(runner)),
     })
 }
@@ -721,6 +726,7 @@ async fn adopt(found: &HolderRecord, settings: &Settings) -> Result<HeldHead, St
         settings.hello_wait,
         sender,
         Some(plugin_answerer(settings, &hash)),
+        &settings.compat,
     )
     .await?;
     Ok(HeldHead {
@@ -747,6 +753,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         env_clear: true,
         cwd: Some(held.working_dir),
         launch_digest: String::new(),
+        digest_algorithm: None,
         plugin: Default::default(),
         pi: Some(PiEntry {
             head: record.name.clone(),
@@ -984,6 +991,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                     settings.hello_wait,
                     sender,
                     Some(plugin_answerer(&settings, &hash)),
+                    &settings.compat,
                 )
                 .await;
                 if let Classification::Live(attached) = classified {

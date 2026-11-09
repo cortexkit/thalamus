@@ -42,6 +42,7 @@ pub mod neutral;
 pub mod opencode2;
 pub mod pi_head;
 pub mod pi_hosted;
+pub mod preflight;
 pub mod removals;
 pub mod restore_install;
 mod routing;

@@ -453,6 +453,7 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
         health: None,
         hello_wait: Duration::from_secs(10),
         reask: Duration::from_secs(1),
+        compat: Default::default(),
         end_runs: None,
     }
 }

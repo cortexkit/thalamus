@@ -357,6 +357,7 @@ impl Rig {
             health: None,
             hello_wait: Duration::from_secs(10),
             reask: Duration::from_secs(1),
+            compat: Default::default(),
             end_runs: Some(super::super::supervise::runner_ends(
                 std::sync::Arc::downgrade(&open_tests::runner(&self.f)),
             )),
