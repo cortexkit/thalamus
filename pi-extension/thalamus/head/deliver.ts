@@ -254,12 +254,14 @@ export function registerDeliveries(pi: ExtensionAPI, { head, create, subscribe, 
     record.ctx = ctx;
     return record.window;
   }
-  for (const name of ["session_start", "context", "turn_end", "agent_start", "message_start", "message_end", "session_tree"]) {
+  // A session's window and watch are made when it attaches (`attached`, which compose.ts
+  // calls once per attach), or else at the first of these hooks that finds it attached.
+  for (const name of ["context", "turn_end", "agent_start", "message_start", "message_end", "session_tree"]) {
     (pi.on as AnyHook)(name, (_event, ctx) => { context = ctx; active(ctx); });
   }
   const windows = registerWindow(pi, { head, create: () => active(context), onError });
   pi.on("agent_start", (_event, ctx) => active(ctx)?.deliveries.started(ctx));
   pi.on("agent_settled", (_event, ctx) => { active(ctx)?.deliveries.settled(ctx).catch(onError); });
   pi.on("session_shutdown", (_event, ctx) => { sessions.delete(ctx.sessionManager.getSessionId()); });
-  return windows;
+  return { ...windows, attached(ctx: ExtensionContext) { context = ctx; active(ctx); } };
 }

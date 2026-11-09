@@ -21,14 +21,17 @@ function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0
   eventsDelayMs?: number;
 } = {}) {
   // What the extension sent on each route, and the order entries and controls arrived in.
-  const calls: { batch: Observed[]; claim: string[]; landed: Observed[]; state: Observed[]; tool: Observed[]; events: Observed[]; order: string[] } =
-    { batch: [], claim: [], landed: [], state: [], tool: [], events: [], order: [] };
+  const calls: { batch: Observed[]; claim: string[]; landed: Observed[]; state: Observed[]; tool: Observed[]; events: Observed[]; preUser: Observed[]; order: string[] } =
+    { batch: [], claim: [], landed: [], state: [], tool: [], events: [], preUser: [], order: [] };
   const waiters: ((reply: unknown) => void)[] = [];
   const replies: unknown[] = [];
   let closed = false;
+  let watches = 0;
   return {
     calls, initial: { lineage: "line", first_ordinal: 0, seq: 0 },
     get closed() { return closed; },
+    // How many watches the extension has made: a session's first comes once it is set up.
+    get watches() { return watches; },
     offer(reply: unknown) {
       const waiter = waiters.shift();
       if (waiter) waiter(reply); else replies.push(reply);
@@ -52,9 +55,14 @@ function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0
       outageMs: () => 0,
       marker: async () => ({}),
       reopen: async () => ({ lineage: "line", first_ordinal: 0, seq: 0 }),
-      watch: () => replies.length ? Promise.resolve(replies.shift()) : new Promise((resolve) => waiters.push(resolve)),
+      watch: () => {
+        watches++;
+        return replies.length ? Promise.resolve(replies.shift()) : new Promise((resolve) => waiters.push(resolve));
+      },
       claim: async (payload: { id: string }) => { calls.claim.push(payload.id); return { claim }; },
       landed: async (payload: Observed) => { calls.landed.push(payload); return {}; },
+      // A typed message through the session's pre-user hooks, which leave it as it is.
+      preUser: async (payload: Observed) => { calls.preUser.push(payload); return { blocks: payload.blocks }; },
       // No longer called: whether Pi runs a turn is the module's to read over Pi's RPC
       // pipe. Kept so a report would show up here rather than as a missing method.
       state: async (payload: Observed) => { calls.state.push(payload.state); return {}; },
@@ -81,30 +89,39 @@ async function until(check: () => unknown, what: string) {
   assert.fail(`timed out waiting for ${what}`);
 }
 
-async function managedPi(t: TestContext, { module = connector(), loadHelpers = async () => helpers(), env = {} }: {
+async function managedPi(t: TestContext, { module = connector(), loadHelpers = async () => helpers(), env = {}, settle = true }: {
   module?: ReturnType<typeof connector>;
   loadHelpers?: () => Promise<PiHelpers>;
   env?: NodeJS.ProcessEnv;
+  // Whether to wait for the attach to settle before handing the Pi to the test.
+  settle?: boolean;
 } = {}) {
   const host = await agentPi({ responses: async () => ({}) });
   const notices: { message: string; level: unknown }[] = [];
   // The tool definitions the extension registered, which the tests call as Pi would.
   const registered: Observed[] = [];
   let active: string[] | null = null;
+  let activations = 0;
   let shutdowns = 0;
   Object.assign(host.pi, { getSettings: () => ({ compaction: { enabled: false }, cacheWarming: "off" }),
     getAllTools: () => [], getCommands: () => [],
-    registerTool: (tool: Observed) => registered.push(tool), setActiveTools: (names: string[]) => { active = names; } });
+    registerTool: (tool: Observed) => registered.push(tool), setActiveTools: (names: string[]) => { active = names; activations++; } });
   Object.assign(host.ctx, { cwd: "/project", model: { provider: "test", id: "model", api: "test", contextWindow: 100_000, maxTokens: 8_000 },
     ui: { notify: (message: string, level: unknown) => notices.push({ message, level }) }, shutdown: () => { shutdowns++; } });
   host.manager.getSessionFile = () => "/project/session.jsonl";
   host.manager.sessionID = SESSION;
   const errors: unknown[] = [];
-  registerManagedHead(host.pi, { loadHelpers, onError: (error) => errors.push(error), retryMs: 5,
+  const head = registerManagedHead(host.pi, { loadHelpers, onError: (error) => errors.push(error), retryMs: 5,
     headOptions: { env, launch: "ab".repeat(32), readVersion: async () => "1.5.0", connect: () => module.connection } });
-  await host.pi.emit("session_start", {}, host.ctx);
+  // Pi reads nothing from its RPC pipe until every session_start handler has returned, so
+  // session_start must return whether or not the module has answered the open yet.
+  const returned = await Promise.race([host.pi.emit("session_start", {}, host.ctx).then(() => true),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 200))]);
+  // session_start only starts the attach; most tests begin once it has settled.
+  if (settle) await head.started(SESSION);
   t.after(() => host.pi.emit("session_shutdown", {}, host.ctx));
-  return { ...host, module, notices, errors, registered, get active() { return active; }, get shutdowns() { return shutdowns; } };
+  return { ...host, head, module, notices, errors, registered, returned, get active() { return active; },
+    get activations() { return activations; }, get shutdowns() { return shutdowns; } };
 }
 
 test("a turn's entries reach the module, and its run state is left to Pi's RPC pipe", async (t) => {
@@ -258,4 +275,119 @@ test("an attached managed head runs its agent and tools as usual", async (t) => 
   pi.start("hello");
   await pi.idle();
   await until(() => pi.module.calls.batch.flatMap((batch) => batch.messages).length >= 2, "both entries batched");
+});
+
+// An open the module answers only when the test says: `answer()` attaches the session with
+// `opened` in the reply, `refuse(code)` declines it.
+function heldOpen(module: ReturnType<typeof connector>, opened: object) {
+  let answer!: () => void;
+  let refuse!: (code: string) => void;
+  let opens = 0;
+  const settled = new Promise<void>((resolve, reject) => {
+    answer = resolve;
+    refuse = (code) => reject(Object.assign(new Error(code), { code }));
+  });
+  settled.catch(() => {});
+  Object.assign(module.connection, { open: async () => {
+    opens++;
+    await settled;
+    return { lineage: "line", first_ordinal: 0, seq: 0, run_control: "rpc", ...opened };
+  } });
+  return { answer, refuse, get opens() { return opens; } };
+}
+
+// Whether `promise` is still unsettled a little while later.
+function stillPending(promise: Promise<unknown>) {
+  return Promise.race([promise.then(() => false, () => false),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 50))]);
+}
+
+const PLAN = { system_text: "You are WERNI.", surface_generation: 0, tools: [
+  { name: "read", module_id: "aft", description: "Read a file", input_schema: { type: "object", properties: { path: { type: "string" } } } },
+] };
+
+// Pi reads its RPC pipe only once session_start has returned, and the module answers the
+// open only once it has heard from Pi over that pipe: session_start must not wait for the
+// open. The session is set up when the open is answered, and once for each attach.
+test("session_start returns before the open is answered; the session is set up once per attach, not before", async (t) => {
+  const module = connector();
+  const open = heldOpen(module, PLAN);
+  let loads = 0;
+  const pi = await managedPi(t, { module, settle: false, loadHelpers: async () => { loads++; return helpers(); } });
+  assert.equal(pi.returned, true, "session_start waited for the module to answer the open");
+  assert.equal(open.opens, 1);
+  assert.equal(await stillPending(pi.head.started(SESSION)), true);
+  assert.equal(loads, 0, "Pi's helpers loaded before the session attached");
+  assert.equal(pi.registered.length, 0, "the plan's tools were installed before the session attached");
+  assert.equal(pi.activations, 0);
+  assert.equal(pi.module.watches, 0, "the module's watch started before the session attached");
+
+  open.answer();
+  await pi.head.started(SESSION);
+  assert.equal(loads, 1);
+  assert.deepEqual(pi.registered.map((tool) => tool.name), ["read"]);
+  assert.deepEqual(pi.active, ["read"]);
+  assert.equal(pi.activations, 1);
+  await until(() => pi.module.watches === 1, "the module's watch");
+
+  // Another session_start of the attached session opens nothing and sets nothing up again.
+  await pi.pi.emit("session_start", {}, pi.ctx);
+  await pi.head.started(SESSION);
+  assert.equal(open.opens, 1);
+  assert.equal(loads, 1);
+  assert.equal(pi.activations, 1);
+
+  // Started again after its shutdown, the session attaches again and is set up once more.
+  await pi.pi.emit("session_shutdown", {}, pi.ctx);
+  await pi.pi.emit("session_start", {}, pi.ctx);
+  await pi.head.started(SESSION);
+  assert.equal(open.opens, 2);
+  assert.equal(loads, 2);
+  assert.equal(pi.activations, 2);
+  await until(() => pi.module.watches === 2, "the second attach's watch");
+  assert.deepEqual(pi.errors, []);
+});
+
+// While the attach is still settling, a managed head's run and any message sent to it wait
+// for it, its tool calls are blocked and the module's deliveries don't reach it. Declined,
+// the run is stopped with nothing sent; attached, the run goes on with the plan's text and
+// tools in place, and the message meets the session's pre-user hooks.
+test("until it attaches, a managed head's run waits, its tool calls are blocked and no delivery reaches it", async (t) => {
+  for (const outcome of ["declined", "attached"] as const) {
+    const module = connector();
+    const open = heldOpen(module, PLAN);
+    const pi = await managedPi(t, { module, settle: false, env: { THALAMUS_MANAGED_HEAD: "demo" } });
+    let aborts = 0;
+    Object.assign(pi.ctx, { abort: () => { aborts++; } });
+    pi.module.offer({ seq: 1, pushes: [{ kind: "deliver", id: "d1",
+      request: { delivery_id: "d1", class: "queue", text: "from the phone" } }] });
+    const run = pi.pi.emit("before_agent_start", {}, pi.ctx);
+    assert.equal(await stillPending(run), true, `a run started before the session attached (${outcome})`);
+    // A message sent over Pi's RPC pipe meets the session's pre-user hooks once it attached.
+    const typed = pi.pi.emit("input", { type: "input", text: "hello", source: "rpc" }, pi.ctx);
+    assert.equal(await stillPending(typed), true, `a message went on before the session attached (${outcome})`);
+    const answers: Observed[] = await pi.pi.emit("tool_call", { toolName: "read", toolCallId: "c1", input: {} }, pi.ctx);
+    assert.equal(answers.some((answer) => answer?.block === true), true, `a tool call ran before the session attached (${outcome})`);
+    assert.equal(aborts, 0);
+    assert.equal(pi.module.watches, 0);
+    assert.deepEqual(pi.sends, [], `a delivery reached Pi before the session attached (${outcome})`);
+
+    if (outcome === "declined") open.refuse("plan_refused");
+    else open.answer();
+    const results = await run;
+    await typed;
+    if (outcome === "declined") {
+      assert.equal(aborts, 1, "an unattached managed head's run went on");
+      assert.equal(pi.module.calls.preUser.length, 0);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(pi.module.watches, 0);
+      assert.deepEqual(pi.sends, []);
+    } else {
+      assert.equal(aborts, 0);
+      assert.deepEqual(results.filter(Boolean), [{ systemPrompt: "You are WERNI." }]);
+      assert.deepEqual(pi.active, ["read"], "the run started without the plan's tools");
+      assert.deepEqual(pi.module.calls.preUser.map((call) => call.blocks), [["hello"]], "the message passed by the pre-user hooks");
+      await until(() => pi.sends.length === 1, "the delivery, once attached");
+    }
+  }
 });

@@ -69,49 +69,87 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // Each session's live turn notes, from the module's answer to its newest model
   // request, for the routing accessor.
   const turnNotes = new Map<string, TurnNote[]>();
-  // Each session's attach as this composition finishes it, helpers included.
+  // Each session's attach as this composition finishes it: helpers loaded and the
+  // session set up.
   const starts = new Map<string | undefined, Promise<void>>();
   const managed = {
     session(id: string | undefined) {
       return helpers.has(id) ? head.session(id) : undefined;
     },
+    // Settles once this session's attach has settled: attached and set up, or declined.
+    // Never rejects.
+    started(id: string | undefined) {
+      return starts.get(id) ?? Promise.resolve();
+    },
   };
+  // What a session needs once it is attached, set up by `attached` below; each is
+  // registered further down, with its hooks.
+  let setUp: { tools: (id: string) => void; deliveries: (ctx: ExtensionContext) => void } | undefined;
 
-  // Registered after the bootstrap's own session_start handler, so it runs once
-  // the attach it started has settled.
-  pi.on("session_start", async (_event, ctx) => {
+  // Registered after the bootstrap's own session_start handler, which has started the
+  // attach by then. Neither waits for it: Pi reads nothing from its RPC pipe until
+  // session_start returns (bootstrap.ts). Once the attach settles, an attached session
+  // gets Pi's helpers and then everything that acts for it, in `attached`. Until then
+  // nothing acts for the session, and the fences below hold its runs and tool calls.
+  pi.on("session_start", (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
-    const start = (async () => {
+    if (starts.has(id)) return;
+    starts.set(id, (async () => {
       await head.opened(id);
       if (!head.session(id) || helpers.has(id)) return;
+      let loaded: PiHelpers;
       try {
-        helpers.set(id, await loadHelpers());
+        loaded = await loadHelpers();
       } catch (error) {
         onError(error);
         // The module has attached the session and controls its Pi, but this Pi couldn't
         // render a request, so it is asked to shut down and the module starts it again.
         ctx.ui.notify("Thalamus could not finish attaching this Pi: Pi's own helpers could not be loaded; Pi shuts down.", "error");
         ctx.shutdown();
+        return;
       }
-    })();
-    starts.set(id, start);
-    await start;
+      // A session shut down while its helpers loaded stays down.
+      if (!head.session(id)) return;
+      helpers.set(id, loaded);
+      attached(id!, ctx);
+      // Nothing awaits this attach in Pi any more, so a fault in it (such as a context Pi
+      // has since retired) is reported here rather than left unhandled.
+    })().catch(onError));
   });
 
-  // A Pi its holder marks as a managed head (`THALAMUS_MANAGED_HEAD`, which its holder
-  // sets and nothing removes) runs only attached: its turns and tools are the module's.
-  // Unattached (the attach was declined, failed, or outlasted the module's absence) it
-  // runs no agent and no tool, rather than acting as a Pi of its own. The marker is read
-  // from the environment at each hook, so it holds through an extension reload too. A Pi
-  // without the marker is left as it was.
+  // Sets up a session that has just attached: the plan's tools, which Pi offers from its
+  // next run on, and the delivery window with the module's watch. Runs once per attach,
+  // after the helpers loaded and before the attach counts as settled, so a run waiting on
+  // it starts with the tools in place.
+  function attached(id: string, ctx: ExtensionContext) {
+    try {
+      setUp!.tools(id);
+    } catch (error) { onError(error); }
+    try {
+      setUp!.deliveries(ctx);
+    } catch (error) { onError(error); }
+  }
+
+  // Every run and every typed message waits for the session's attach to settle, as it did
+  // when session_start awaited it. A Pi its holder marks as a managed head
+  // (`THALAMUS_MANAGED_HEAD`, which its holder sets and nothing removes) then runs only
+  // attached: its turns and tools are the module's. Unattached (the attach was declined,
+  // failed, or outlasted the module's absence) it runs no agent and no tool, rather than
+  // acting as a Pi of its own. The marker is read from the environment at each hook, so it
+  // holds through an extension reload too. A Pi without the marker is left as it was.
   const marked = () => typeof (headOptions?.env ?? process.env)[MANAGED_HEAD_ENV] === "string";
   pi.on("before_agent_start", async (_event, ctx) => {
-    if (!marked()) return undefined;
     const id = ctx.sessionManager.getSessionId();
-    await starts.get(id);
-    if (managed.session(id)) return undefined;
+    await managed.started(id);
+    if (!marked() || managed.session(id)) return undefined;
     ctx.abort();
     ctx.ui?.notify?.("Thalamus stopped this run: this managed Pi head isn't attached to its module; nothing was sent to the model.", "error");
+    return undefined;
+  });
+  // Registered ahead of the pre-user hooks (`registerPreUser` below), so a message that
+  // comes while the attach is still settling meets them attached, not passed by.
+  pi.on("input", async (_event, ctx) => {
+    await managed.started(ctx?.sessionManager?.getSessionId?.());
     return undefined;
   });
   pi.on("tool_call", (_event, ctx) => {
@@ -193,7 +231,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   const live = registerEvents(pi, { head: managed, create: ({ connection }) => createEvents({
     post: (payload) => connection.events(payload), identify: identifyStored,
   }) });
-  registerDeliveries(pi, { head: managed, create, subscribe, onError });
+  const deliveries = registerDeliveries(pi, { head: managed, create, subscribe, onError });
   // Registered after the window's turn_end handler, so the turn's entries are handed
   // over before a marker records its cut.
   const boundary = (event: BoundaryEvent, ctx: ExtensionContext) => markers.get(ctx.sessionManager.getSessionId())?.boundary(event, ctx.sessionManager);
@@ -201,9 +239,9 @@ export function registerManagedHead(pi: ExtensionAPI, {
   pi.on("agent_before_settle", boundary);
   // A managed session compacts only through its provider's view.
   pi.on("session_before_compact", (_event, ctx) => (managed.session(ctx.sessionManager.getSessionId()) ? refuseOwnCompaction() : undefined));
-  // Registered after the helpers' session_start handler above, so the plan's tools
-  // install only for a session that is fully attached.
-  registerPlanTools(pi, { session: (id) => managed.session(id), onError });
+  // The plan's tools install for a session once it is fully attached (`attached` above).
+  const tools = registerPlanTools(pi, { session: (id) => managed.session(id), onError });
+  setUp = { tools: tools.attached, deliveries: deliveries.attached };
   registerPreUser(pi, { session: (id) => managed.session(id), onError });
   // Auth plugins in Pi ask routing for an account through the same accessor our
   // OpenCode bridge plugin exposes, and read the session's turn notes there.
@@ -211,6 +249,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
 
   pi.on("session_shutdown", (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
+    starts.delete(id);
     helpers.delete(id);
     windows.delete(id);
     markers.delete(id);

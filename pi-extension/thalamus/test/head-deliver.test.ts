@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createDeliveries, createDeliveryWindow, registerDeliveries } from "../head/deliver.ts";
 import type { Claim, DeliveryOptions, DeliveryWindow } from "../head/deliver.ts";
 import type { HeadSession } from "../head/bootstrap.ts";
+import type { ExtensionContext } from "../host.ts";
 import type { QueueClient } from "../shim/queue.ts";
 import type { DeliveryRequest, LandedBody, WindowState } from "../wire.ts";
 import { agentPi, sessionPi, fakePi, FakeSessionManager, message } from "./fake-pi.ts";
@@ -97,7 +98,7 @@ async function rig(t: TestContext, options: { factory?: HostFactory; [option: st
   let attached = true;
   let subscriptions = 0;
   let unsubscribed = 0;
-  registerDeliveries(host.pi, {
+  const registrar = registerDeliveries(host.pi, {
     head: { session: () => attached ? fake<HeadSession>({ connection, initial: { lineage: "line", first_ordinal: 0, pushes: [] } }) : undefined },
     create: (session) => {
       // The seam answers claims and landings synchronously, which the deliveries await.
@@ -112,8 +113,13 @@ async function rig(t: TestContext, options: { factory?: HostFactory; [option: st
     },
     onError: (error) => errors.push(error),
   });
+  // The session attaches once it has started, and compose.ts then sets its deliveries up
+  // with session_start's context, as this does.
+  let started: ExtensionContext | undefined;
+  host.pi.on("session_start", (_event: unknown, ctx: ExtensionContext) => { started = ctx; });
   if (host.initialize) await host.initialize();
   else await host.pi.emit("session_start", {}, host.ctx);
+  registrar.attached(started!);
   t.after(() => { window?.queue.close(); host.session?.dispose(); });
   return { ...host, authority, errors, nativeErrors: host.errors,
     get window() { return window; },

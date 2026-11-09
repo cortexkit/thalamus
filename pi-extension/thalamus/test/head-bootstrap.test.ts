@@ -92,8 +92,14 @@ function fixture({ version = "1.5.0", settings = safe(), tools = [], commands = 
       close: () => { closes++; } });
   } });
   const head = register(pi, options);
-  return { pi, ctx, head, tools, commands, notices, opens, initial, start: () => hooks.get("session_start")!({}, ctx),
+  const f = { pi, ctx, head, tools, commands, notices, opens, initial,
+    // session_start, then the attach it started, which session_start doesn't wait for.
+    start: async (): Promise<void> => {
+      await hooks.get("session_start")!({}, ctx);
+      await f.head.opened("head-session");
+    },
     hooks, connections: () => connections, connected, closes: () => closes, aborts: () => aborts, shutdowns: () => shutdowns };
+  return f;
 }
 
 async function refused(f: ReturnType<typeof fixture>, reason: RegExp) {
@@ -254,13 +260,33 @@ test("shutdown_during_open_cannot_publish_an_attached_session", async () => {
   const head = registerHead(f.pi, { launch: LAUNCH, readVersion: async () => "1.5.0", connect: () => fake<HeadConnection>({
     open: () => new Promise((resolve) => { finish = resolve; }), close: () => { closes++; },
   }) });
-  const opening = f.start();
+  void f.start();
+  const opening = head.opened("head-session");
   await Promise.resolve();
   f.hooks.get("session_shutdown")!({}, f.ctx);
   finish(f.initial);
   await opening;
   assert.equal(head.session("head-session"), undefined);
   assert.equal(closes, 1);
+});
+
+// Pi reads nothing from its RPC pipe until session_start has returned, and the module
+// answers a held head's open only once it has heard from Pi over that pipe: the attach is
+// started, not awaited, and the session is attached once the module answers.
+test("session_start_starts_the_attach_and_returns_before_the_module_answers", async () => {
+  const f = fixture();
+  let finish: ((state: unknown) => void) | undefined;
+  const head = registerHead(f.pi, { launch: LAUNCH, readVersion: async () => "1.5.0", connect: () => fake<HeadConnection>({
+    open: () => new Promise((resolve) => { finish = resolve; }), close() {},
+  }) });
+  const returned = f.hooks.get("session_start")!({}, f.ctx);
+  assert.equal(returned, undefined, "session_start handed Pi the attach to wait for");
+  for (let i = 0; i < 100 && !finish; i++) await new Promise((resolve) => setTimeout(resolve, 1));
+  assert(finish, "the attach never reached the module");
+  assert.equal(head.session("head-session"), undefined);
+  finish(f.initial);
+  await head.opened("head-session");
+  assert.equal(head.session("head-session")!.initial, f.initial);
 });
 
 test("no_launch_descriptor_selects_head_mode", async () => {
@@ -281,6 +307,7 @@ test("no_launch_descriptor_selects_head_mode", async () => {
     compose: { loadHelpers: async () => ({ toMessages: () => [] }) } });
   assert.deepEqual(env, {}, "the launch token stays where Pi's tools would inherit it");
   await pi.emit("session_start", {}, ctx);
+  await head!.started("head-session");
   assert(head!.session("head-session"));
   assert.equal(opens.length, 1);
   assert.equal(opens[0]!.launch, LAUNCH);

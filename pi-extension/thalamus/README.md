@@ -51,7 +51,16 @@ deliveries it cleared (`cleared`), which Pi never stored, so the deliveries afte
 
 ## Head mode
 
-At `session_start`, `head/bootstrap.ts` checks before it attaches:
+At `session_start`, `head/bootstrap.ts` starts the attach and returns at once; the checks
+and the open run in the background. Pi in RPC mode reads no command from its RPC pipe until
+every `session_start` handler has returned
+([rpc-mode.js:289,644](https://unpkg.com/@earendil-works/pi-coding-agent@1.5.0/dist/modes/rpc/rpc-mode.js)),
+and the module answers a held head's open only once it has heard from Pi over that pipe,
+so an attach awaited there would wait on itself. Until the attach settles, every run and
+every message sent to Pi waits for it at its start (`before_agent_start`, `input`). Once
+the open is answered, `head/compose.ts` sets the session up, once per attach: it loads
+Pi's helpers, installs the plan's tools, which Pi offers from its next run on, and starts
+the delivery window and the module's watch. Before it opens, the attach checks:
 
 - Pi's version, read from the executing CLI's npm package metadata, resolving launcher
   symlinks first. An unknown layout, such as a bundled executable without that metadata,
@@ -99,7 +108,8 @@ until the module answers or five minutes have passed since the first failure; pa
 it fails `thalamus_unavailable`. A tool call is sent again only when it carries its
 durable key, and a cancel is kept and sent once the module answers again. A head marked
 `$THALAMUS_MANAGED_HEAD` (its holder sets it) runs no agent and no tool while it isn't
-attached.
+attached: a run that starts while the attach is still settling waits for it, and is
+stopped, with nothing sent to the model, if the attach doesn't come.
 
 A Pi with no holder reads the discovery file `$THALAMUS_HEAD_DISCOVERY_FILE` instead,
 falling back to

@@ -144,6 +144,7 @@ LOCAL_HOST_BINARY = {
     # runs no agent.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_waits_for_its_module_before_its_next_model_request",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_unattached_runs_no_agent",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_attaches_after_an_outage_at_its_start_and_offers_the_plans_tools",
     # The same setup: a steer Pi kept queued through an abort the module didn't make is
     # cleared once Pi settles and the next send completes; the live stream carries on
     # after a template send; after a restart a run with no thinking variant runs at Pi's

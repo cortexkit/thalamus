@@ -256,18 +256,22 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
     pi.setActiveTools(tools.map((tool) => tool.name));
   }
 
-  pi.on("session_start", (_event, ctx) => {
-    try {
-      const id = ctx.sessionManager.getSessionId();
-      const attached = session(id);
-      if (!attached) return;
-      const surface = readSurface({ generation: attached.initial?.surface_generation ?? 0,
-        tools: Array.isArray(attached.initial?.tools) ? attached.initial.tools : [],
-        system_text: attached.initial?.system_text });
-      install(surface!.tools);
-      surfaces.set(id, surface!);
-    } catch (error) { onError(error); }
-  });
+  // Installs the surface from the module's open answer for a session that has just
+  // attached, which compose.ts calls once per attach. Pi offers tools registered after
+  // session_start from its next run on: `registerTool` refreshes Pi's registry once Pi has
+  // bound the extension (Pi 1.5.0 core/extensions/loader.js:235-245,
+  // core/agent-session.js:2821,2888-2971), `setActiveTools` takes effect at the next run
+  // (agent-session.js:1126-1146), and a run takes the tools active at its start
+  // (agent-session.js:1505-1513).
+  function attached(id: string) {
+    const current = session(id);
+    if (!current) return;
+    const surface = readSurface({ generation: current.initial?.surface_generation ?? 0,
+      tools: Array.isArray(current.initial?.tools) ? current.initial.tools : [],
+      system_text: current.initial?.system_text });
+    install(surface!.tools);
+    surfaces.set(id, surface!);
+  }
 
   // The plan's system text replaces Pi's own prompt on every run of an attached session.
   // An unreachable module leaves the surface as it was; a pending change then waits.
@@ -381,4 +385,5 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
       surfaces.set(id, effective);
     }
   });
+  return { attached };
 }

@@ -126,10 +126,19 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
   // session_start is emitted after Pi has loaded every extension, so standalone
   // Magic Context's registrations are visible regardless of extension load order.
   // Pi 1.3: core/agent-session.js:2650-2653,2948-2959; 1.4:2679-2682,2977-2988.
-  pi.on("session_start", async (_event, ctx) => {
+  //
+  // The attach runs in the background: this handler starts it and returns. Pi in RPC mode
+  // reads no command from its RPC pipe until every session_start handler has returned
+  // (Pi 1.5.0 modes/rpc/rpc-mode.js:289 awaits the session's bind, whose
+  // core/agent-session.js:2698 awaits session_start; the pipe's reader is attached only at
+  // rpc-mode.js:644). The module answers this Pi's open only once it has adopted the Pi,
+  // which needs an answer over that pipe, so an attach awaited here would wait on itself
+  // for as long as the module's absence is waited out. What needs the attach waits for it
+  // through `opened`, and compose.ts sets the session up once it is attached.
+  pi.on("session_start", (_event, ctx) => {
     let id: string | undefined;
     try { id = ctx.sessionManager.getSessionId(); } catch { /* Report missing session metadata below. */ }
-    if (sessions.has(id)) return sessions.get(id)!.opening!;
+    if (sessions.has(id)) return;
     const session: { connection: HeadConnection | null; initial: OpenState | null; opening: Promise<void> | null } =
       { connection: null, initial: null, opening: null };
     sessions.set(id, session);
@@ -197,8 +206,9 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
         const code = named ? ` (${named})` : "";
         warn(ctx, `Could not verify Pi safety or connect to the Pi heads module${code}; check its private discovery file and module availability.`);
       }
-    })();
-    return session.opening;
+      // Nothing in Pi awaits this attach, and `opened` never rejects: a notice that can't be
+      // shown any more (Pi has retired the session's context) is dropped.
+    })().catch(() => {});
   });
   pi.on("session_shutdown", (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
@@ -210,7 +220,8 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
       const session = sessions.get(id);
       return session?.connection ? { connection: session.connection, initial: session.initial! } : undefined;
     },
-    // Settles once this session's attach finished or was declined; never rejects.
+    // Settles once this session's attach finished or was declined; never rejects. The
+    // attach is started by session_start and isn't awaited there.
     opened: (id: string | undefined) => sessions.get(id)?.opening ?? Promise.resolve(),
   };
 }

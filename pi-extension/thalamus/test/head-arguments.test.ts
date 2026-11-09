@@ -56,9 +56,8 @@ async function attached({ loadSchema = piSchema }: { loadSchema?: () => Promise<
     outageMs: () => 0,
   });
   const initial = fake<HeadSession["initial"]>({ surface_generation: 0, tools: [NOTE] });
-  registerPlanTools(pi, { session: (id) => (id === "s" ? { connection, initial } : undefined), loadSchema });
+  registerPlanTools(pi, { session: (id) => (id === "s" ? { connection, initial } : undefined), loadSchema }).attached("s");
   const ctx = { sessionManager: new FakeSessionManager([], "s"), ui: { notify() {} }, abort() {} };
-  await pi.emit("session_start", {}, ctx);
   await pi.emit("before_agent_start", { systemPrompt: "pi's own" }, ctx);
   return { definition: definitions.get(NOTE.name), forwarded, ctx };
 }

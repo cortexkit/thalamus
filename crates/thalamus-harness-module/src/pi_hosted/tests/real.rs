@@ -1012,6 +1012,91 @@ async fn real_hosted_pi_head_unattached_runs_no_agent() {
     hosted.shutdown().await;
 }
 
+/// A Pi whose module goes away while it starts attaches once a module instance is back,
+/// and its first turn is offered the plan's tools and system text. Pi reads nothing from
+/// its RPC pipe until the extension's session_start handlers have returned, and the new
+/// instance adopts the Pi only once the Pi answers over that pipe, so the extension's
+/// first open must not hold session_start up: it waits in the background, through the
+/// holder's `503 recovering`, and the session is set up once the open is answered.
+///
+/// The instance that launches the Pi never answers the open (its holder reaches no
+/// endpoint, so every plugin request is answered `503 recovering`), then goes; the next
+/// instance adopts the held Pi and answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_attaches_after_an_outage_at_its_start_and_offers_the_plans_tools() {
+    let mut rig = rig().await;
+    // The holder image is a cargo build of the module binary the first time a test asks
+    // for it; it is built before the head starts, so the Pi starts at once.
+    crate::holder::image().expect("the holder image");
+    let mut settings = rig.settings(open_tests::host(&rig.f));
+    settings.endpoint = Some(std::sync::Weak::new());
+    let hosted = start_with(settings);
+    until("the head's Pi to start", 30, &rig.stderr, || {
+        running_pid(&rig.data).is_some()
+    })
+    .await;
+    let pi = running_pid(&rig.data).unwrap();
+    let identity = read_identity(pi).unwrap().unwrap();
+    // Time for Pi to load the extension and send its first open, which no instance answers.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !open_tests::attached(&rig.f, &rig.session),
+        "the head attached with no endpoint to answer it"
+    );
+
+    rig.go_away(hosted).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let hosted = rig.come_back().await;
+    until(
+        "the head to attach once its module is back",
+        90,
+        &rig.stderr,
+        || open_tests::attached(&rig.f, &rig.session),
+    )
+    .await;
+    assert_eq!(
+        read_identity(pi).unwrap(),
+        Some(identity.clone()),
+        "Pi was replaced"
+    );
+
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "first", "prompt": "FIRST_AFTER_ATTACH"}),
+    )
+    .await;
+    rig.requested("FIRST_AFTER_ATTACH").await;
+    let first = open_tests::captures(rig.mock.1)
+        .into_iter()
+        .find(|capture| {
+            capture["body"]["messages"]
+                .to_string()
+                .contains("FIRST_AFTER_ATTACH")
+        })
+        .unwrap();
+    assert!(
+        first["body"]["tools"].to_string().contains("knowhow"),
+        "the first turn after attach wasn't offered the plan's tools: {first}"
+    );
+    assert!(
+        first["body"].to_string().contains("Frozen Pi system"),
+        "the first turn after attach didn't use the plan's system text: {first}"
+    );
+    let status = ended(&runner, &core, &turn["run_id"], 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(
+        read_identity(pi).unwrap(),
+        Some(identity),
+        "Pi was replaced"
+    );
+    hosted.shutdown().await;
+}
+
 /// A call the provider holds survives a module crash and restart on real Pi. The
 /// extension's `execute` records the held call under the key it derives from Pi's
 /// session entry (`<assistant entry id>/<call id>`); the module stops serving the head,

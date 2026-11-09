@@ -50,7 +50,7 @@ function rig({ surface, confirm, override, model }: {
     outageMs: () => 0,
   };
   const initial = { surface_generation: 0, system_text: "OLD SYSTEM", tools: [tool("read"), tool("knowhow")] };
-  registerPlanTools(pi, { session: (id) => (id === "s" ? fake<HeadSession>({ connection, initial }) : undefined), confirmRetryMs: 0 });
+  const plan = registerPlanTools(pi, { session: (id) => (id === "s" ? fake<HeadSession>({ connection, initial }) : undefined), confirmRetryMs: 0 });
   let systemPrompt: string | undefined;
   const ctx = {
     sessionManager: { getSessionId: () => "s" },
@@ -69,7 +69,8 @@ function rig({ surface, confirm, override, model }: {
         { role: "user", content: "hi" }];
       await pi.emit("context_with_system", { type: "context_with_system", messages }, ctx);
     },
-    async start() { await pi.emit("session_start", {}, ctx); },
+    // The session attaching, which compose.ts reports to the plan's tools.
+    async start() { plan.attached("s"); },
     async call(toolName: string) { return (await pi.emit("tool_call", { type: "tool_call", toolName, toolCallId: "c1", input: {} }, ctx))[0]; },
     // One run's start: Pi's before_agent_start, then agent_start once its options are set.
     async run() {
@@ -283,10 +284,10 @@ test("a_tool_calls_own_reply_limit_doesnt_count_an_outage", async () => {
     cancelTool: async (request: unknown) => { cancels.push(request); return { accepted: true }; },
     outageMs: () => away,
   });
-  registerPlanTools(pi, { session: () => fake<HeadSession>({ connection, initial: { surface_generation: 0, tools: [limited] } }),
+  const plan = registerPlanTools(pi, { session: () => fake<HeadSession>({ connection, initial: { surface_generation: 0, tools: [limited] } }),
     loadSchema: async () => fake({}), now: () => clock });
   const ctx = { sessionManager: { getSessionId: () => "s" }, ui: { notify() {} }, abort() {} };
-  await pi.emit("session_start", {}, ctx);
+  plan.attached("s");
   const result = await definitions.get("read").execute("c1", {}, undefined, undefined, ctx);
   assert.deepEqual(result.content, [{ type: "text", text: "done" }], "the outage didn't use up the call's limit");
   assert.equal(cancels.length, 0);
@@ -304,8 +305,7 @@ test("a_tool_calls_own_reply_limit_doesnt_count_an_outage", async () => {
   other.registerTool = ((definition: Observed) => { registered.set(definition.name, definition); }) as ExtensionAPI["registerTool"];
   other.setActiveTools = () => {};
   registerPlanTools(other, { session: () => fake<HeadSession>({ connection: reachable, initial: { surface_generation: 0, tools: [limited] } }),
-    loadSchema: async () => fake({}), now: () => clock });
-  await other.emit("session_start", {}, ctx);
+    loadSchema: async () => fake({}), now: () => clock }).attached("s");
   await assert.rejects(registered.get("read").execute("c1", {}, undefined, undefined, ctx), /deadline/);
   assert.equal(cancels.length, 1, "the call was cancelled at its limit");
 });
