@@ -1,7 +1,8 @@
 //! A step's fill reading through the runner (`crate::neutral::session::fill`): what a
 //! session's compaction provider is told about how full the window is, and what the
 //! session's runs are billed, when a step's usage sums its request's run on the requested
-//! model and its rerun on a fallback model.
+//! model and its rerun on a fallback model; and which view the request behind a reading
+//! was rendered with (`crate::neutral::session::prompt_view`).
 
 use std::sync::atomic::Ordering;
 
@@ -83,12 +84,21 @@ async fn noticed(rig: &Rig) -> Value {
     newest(rig, "compaction.notice")["conditions"]["last_prompt_tokens"].clone()
 }
 
+/// Have the rig's provider answer each ride from now on with view `version`, which has no
+/// edits and so leaves the request as it was. A step whose over-limit ride brings no view
+/// is withheld from the model, and a step must go out for its request to be sized.
+fn rides_bring_a_view(rig: &Rig, version: u64) {
+    let view = cortexkit_role_compaction::view::View::seal(version, Vec::new());
+    *rig.mc.ride_view.lock().unwrap() = Some(serde_json::to_value(view).unwrap());
+}
+
 /// A session on `shape` whose newest step the fallback model answered, then a later one
 /// marked only as where a fallback started, which keeps no run of its own on OpenCode 2:
 /// what the provider is told at each, by its notices and by the ride a changed system
 /// text makes the next request take. `expected` is the first step's fill reading, and
 /// `passed_over` says whether the later step has none, so that requests are still sized
-/// from the first.
+/// from the first. Each ride brings the provider a view that changes nothing, so the steps
+/// over the window still go out ([`rides_bring_a_view`]).
 async fn told_after_a_summed_step(shape: Shape, expected: u64, passed_over: bool) {
     let mut rig = Rig::new(shape, shape.turns(0, 1, 1, 1_000)).await;
     rig.mc.unrecorded.store(false, Ordering::Relaxed);
@@ -98,6 +108,7 @@ async fn told_after_a_summed_step(shape: Shape, expected: u64, passed_over: bool
     rig.push(summed(shape, rig.next(), rig.at_ms + 1, true, true));
     rig.prompt();
     assert_eq!(noticed(&rig).await, expected, "the notice after the step");
+    rides_bring_a_view(&rig, 1);
     let second = rig.step(&format!("{system} Updated."), &tools).await;
     let ride = newest(&rig, "compaction.ride");
     assert_eq!(ride["conditions"]["last_prompt_tokens"], expected, "{ride}");
@@ -114,6 +125,7 @@ async fn told_after_a_summed_step(shape: Shape, expected: u64, passed_over: bool
         expected,
         "the notice after the next step"
     );
+    rides_bring_a_view(&rig, 2);
     let third = rig.step(&format!("{system} Updated again."), &tools).await;
     let ride = newest(&rig, "compaction.ride");
     assert_eq!(ride["conditions"]["last_prompt_tokens"], expected, "{ride}");
@@ -128,14 +140,17 @@ async fn told_after_a_summed_step(shape: Shape, expected: u64, passed_over: bool
 
 /// On OpenCode 2, the provider is told the answering run's prompt size, never the billed
 /// sum, which would put the window past full; a later summed step with no runs of its own
-/// is passed over.
+/// is passed over. The provider answers each over-limit ride with a view that changes
+/// nothing: a ride answered with nothing would withhold the step from the model.
 #[tokio::test]
 async fn opencode2_tells_the_provider_the_answering_runs_prompt() {
     told_after_a_summed_step(Shape::Opencode2, FILL, true).await;
 }
 
 /// Pi keeps no step whose usage sums more than one run, so each of its steps tells the
-/// provider its usage, whatever its thinking is signed with.
+/// provider its usage, whatever its thinking is signed with. The provider answers each
+/// over-limit ride with a view that changes nothing: a ride answered with nothing would
+/// withhold the step from the model.
 #[tokio::test]
 async fn pi_tells_the_provider_its_steps_usage() {
     told_after_a_summed_step(Shape::Pi, BILLED, false).await;
@@ -180,4 +195,57 @@ fn a_summed_step_bills_both_runs() {
             .sum();
         assert_eq!(prompt, HANDOFF_BILLED, "{label}: {usage}");
     }
+}
+
+/// On `shape`, through the runner's own step and notice paths: the reading a notice
+/// carries names the view its request was rendered with, 0 for none. Once a newer view
+/// has applied at a later request whose reply isn't in yet, the ride before that request
+/// and the notice after it still name the view the reading's own request rendered with:
+/// a provider taking that reading as measured under its newest view would build another
+/// view for nothing. Taking the view applied now would name the newer one.
+async fn readings_name_the_view_of_their_request(shape: Shape) {
+    let mut rig = Rig::new(shape, shape.turns(0, 3, 2, 1_000)).await;
+    rig.mc.unrecorded.store(false, Ordering::Relaxed);
+    let (system, tools) = surface();
+
+    assert_eq!(rig.step(&system, &tools).await.view_version, None);
+    rig.reply();
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    let after = newest(&rig, "compaction.notice");
+    assert!(
+        after["conditions"]["last_prompt_tokens"].as_u64() > Some(0),
+        "{after}"
+    );
+    assert_eq!(after["conditions"]["last_prompt_view"], 0, "{after}");
+
+    rig.version = 4;
+    rig.hand_over(4).await;
+    assert_eq!(rig.step(&system, &tools).await.view_version, Some(5));
+    rig.reply();
+    rig.hand_over(4).await;
+    // A changed system text makes the request ride.
+    let step = rig.step(&format!("{system} Updated."), &tools).await;
+    assert_eq!(step.view_version, Some(6));
+    let ride = newest(&rig, "compaction.ride");
+    assert_eq!(ride["applied_view"]["version"], 6, "{ride}");
+    assert_eq!(ride["conditions"]["last_prompt_view"], 5, "{ride}");
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    let stale = newest(&rig, "compaction.notice");
+    assert_eq!(stale["applied_view"]["version"], 6, "{stale}");
+    assert_eq!(stale["conditions"]["last_prompt_view"], 5, "{stale}");
+
+    rig.reply();
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    let current = newest(&rig, "compaction.notice");
+    assert_eq!(current["conditions"]["last_prompt_view"], 6, "{current}");
+}
+
+#[tokio::test]
+async fn opencode2_readings_name_the_view_of_their_request() {
+    readings_name_the_view_of_their_request(Shape::Opencode2).await;
+}
+
+#[tokio::test]
+async fn pi_readings_name_the_view_of_their_request() {
+    readings_name_the_view_of_their_request(Shape::Pi).await;
 }

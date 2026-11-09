@@ -32,8 +32,18 @@ pub(super) struct Rig {
     // The scripted compaction provider, attached again after a restart as a module start
     // would find the real one.
     mc: Option<Arc<super::test_providers::Mc>>,
+    vault: Option<RigVault>,
     _model: Kill,
     _watcher: tokio::task::JoinHandle<()>,
+}
+
+/// The module's vault relay a rig's server reaches the vault through, with a stand-in vault
+/// behind it.
+struct RigVault {
+    relay: crate::vault_relay::Relay,
+    /// Whether the server loads the vault accessor plugin, as the module's servers do while
+    /// the relay is on. Without it the server lists its plugins as before there was one.
+    accessor: bool,
 }
 
 /// The stand-in model: an OpenAI-compatible server on loopback that answers each turn
@@ -146,22 +156,34 @@ impl Rig {
         mc: Option<Arc<super::test_providers::Mc>>,
         hosts: crate::opencode2::Hosts,
     ) -> Self {
-        Self::start_full(label, mc, hosts, false).await
+        Self::start_full(label, mc, hosts, false, None).await
     }
 
     /// A rig whose server also offers the stand-in as an Anthropic Messages provider,
     /// `claude`, under Claude model ids: `claude-opus-5-5`, which OpenCode 2.2.3 sends
     /// system messages to inside the conversation, and `claude-sonnet-4-5`, whose system
-    /// messages it folds into the user turn before them.
+    /// messages it folds into the user turn before them. It also lists `gpt-5.5`, a GPT
+    /// model id served over the same Anthropic Messages stand-in, which can call any tool
+    /// by name: OpenCode 2.2.3 decides from a model's id alone whether it is a GPT model.
     async fn start_claude(label: &str) -> Self {
-        Self::start_full(label, None, Default::default(), true).await
+        Self::start_full(label, None, Default::default(), true, None).await
     }
 
+    /// A rig whose server reaches the vault through the module's vault relay, with a
+    /// stand-in vault behind it, and loads the vault accessor plugin only when `accessor`
+    /// says.
+    async fn start_relayed(label: &str, accessor: bool) -> Self {
+        Self::start_full(label, None, Default::default(), false, Some(accessor)).await
+    }
+
+    /// `vault`: whether the server reaches the vault through the relay, and if so whether
+    /// it loads the vault accessor plugin.
     async fn start_full(
         label: &str,
         mc: Option<Arc<super::test_providers::Mc>>,
         hosts: crate::opencode2::Hosts,
         claude: bool,
+        vault: Option<bool>,
     ) -> Self {
         // The module's warnings, such as a failed read of the session, print with the
         // test output; `THALAMUS_TEST_LOG_LEVEL` (for example `info`) prints more.
@@ -209,6 +231,7 @@ impl Rig {
                     "claude-opus-5-5": {"name": "Opus 5.5", "limit": {"context": 32768, "output": 1024}},
                     "claude-sonnet-4-5": {"name": "Sonnet 4.5", "limit": {"context": 32768, "output": 1024}},
                     "claude-sonnet-4-6": {"name": "Sonnet 4.6", "limit": {"context": 32768, "output": 1024}},
+                    "gpt-5.5": {"name": "GPT 5.5", "limit": {"context": 32768, "output": 1024}},
                 },
             });
         }
@@ -225,6 +248,14 @@ impl Rig {
             .unwrap()
             .insert("prefrontal-core".into(), "Frozen OpenCode 2 system".into());
         let pushes = Arc::new(Pushes::default());
+        let vault = vault.map(|accessor| RigVault {
+            relay: crate::vault_relay::Relay::start(
+                &root,
+                crate::vault_relay::stand_in::StandIn::new(),
+            )
+            .expect("the vault relay started"),
+            accessor,
+        });
         let (runner, running, watcher) = Self::open(
             &store,
             &ledger,
@@ -233,6 +264,7 @@ impl Rig {
             &provider,
             &pushes,
             mc.as_ref(),
+            vault.as_ref(),
         )
         .await;
         Self {
@@ -246,6 +278,7 @@ impl Rig {
             ledger,
             config,
             mc,
+            vault,
             _model: model,
             _watcher: watcher,
         }
@@ -253,6 +286,7 @@ impl Rig {
 
     /// A runner, its OpenCode 2 host and the shared server over `store`, as a module
     /// start brings them up.
+    #[allow(clippy::too_many_arguments)]
     async fn open(
         store: &Arc<cortexkit_store::SqliteStore>,
         ledger: &crate::management::SharedLedger,
@@ -261,6 +295,7 @@ impl Rig {
         provider: &Arc<FakeProvider>,
         pushes: &Arc<Pushes>,
         mc: Option<&Arc<super::test_providers::Mc>>,
+        vault: Option<&RigVault>,
     ) -> (
         Arc<Runner>,
         crate::opencode2::Running,
@@ -271,6 +306,12 @@ impl Rig {
             config.clone(),
             root,
         ));
+        if let Some(vault) = vault {
+            host.set_vault_relay(crate::vault_relay::HostVault::Relay(vault.relay.launch()));
+            if !vault.accessor {
+                host.leave_out_vault_accessor();
+            }
+        }
         let runner = Runner::with_hosts(
             store.clone(),
             crate::high_water::test_handle(store),
@@ -312,6 +353,7 @@ impl Rig {
             &self.provider,
             &self.pushes,
             self.mc.as_ref(),
+            self.vault.as_ref(),
         )
         .await;
         runner.background_recovery().await;
@@ -417,6 +459,32 @@ impl Rig {
                     .map(|message| message.get().to_owned())
                     .collect()
             })
+            .collect()
+    }
+
+    /// Every request the stand-in model received, as it arrived: its path, its headers, and
+    /// its body as JSON text with every object's keys in the order the request carried them.
+    fn raw_captures(&self) -> Vec<(String, std::collections::BTreeMap<String, String>, String)> {
+        #[derive(serde::Deserialize)]
+        struct Captured {
+            captures: Vec<Capture>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Capture {
+            path: String,
+            headers: std::collections::BTreeMap<String, String>,
+            body: Box<serde_json::value::RawValue>,
+        }
+        let body = std::process::Command::new("curl")
+            .args(["-s", &format!("http://127.0.0.1:{}/", self.port)])
+            .output()
+            .unwrap()
+            .stdout;
+        serde_json::from_slice::<Captured>(&body)
+            .unwrap()
+            .captures
+            .into_iter()
+            .map(|capture| (capture.path, capture.headers, capture.body.get().to_owned()))
             .collect()
     }
 }
@@ -633,6 +701,105 @@ async fn real_opencode2_sessions_each_get_their_own_plan_tools() {
     assert!(
         last.contains("PROBE_TOOL"),
         "the module's tool result never reached the model: {last}"
+    );
+    rig.running.shutdown().await;
+}
+
+/// A plan that offers `apply_patch` and `write` but no `edit`, as the AFT tool provider's
+/// catalog does for GPT models, is admitted, and the model's `apply_patch` call runs in the
+/// module. The session runs on a GPT model id: OpenCode 2.2.3's patch plugin
+/// (`opencode.tool.patch`, removed with the other built-ins) drops a GPT session's `edit`
+/// and `write`, so the plan's `write` staying on offer shows that plugin is gone.
+/// OpenCode asks no permission for the call: the Thalamus plugin answers any permission
+/// prompt no, and the call would then fail with that answer instead of the tool's result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_plan_without_edit_runs_its_apply_patch() {
+    let rig = Rig::start_claude("real-opencode2-apply-patch").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "apply_patch".into()),
+        json!({"content": [{"type": "text", "text": "PATCH_APPLIED"}]}),
+    );
+    let mut plan = plan(&["aft", "prefrontal-core"]);
+    assert_eq!(plan["composition"]["providers"][0]["provider"], "aft");
+    plan["composition"]["providers"][0]["tools"] = json!([
+        {"name": "apply_patch", "capabilities": ["code.edit/v1"]},
+        {"name": "bash", "capabilities": ["shell.exec/v1"]},
+        {"name": "read", "capabilities": ["code.read/v1"]},
+        {"name": "write", "capabilities": ["code.edit/v1"]},
+    ]);
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+    let binding = rig.binding("ses_patch");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Patch the file. CALL_TOOL:apply_patch", "send_id": "patch-1",
+                "model": {"provider": "claude", "model": "gpt-5.5"}, "plan": plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let requests: Vec<Value> = claude_requests(&rig)
+        .into_iter()
+        .filter(|request| request.to_string().contains("Patch the file."))
+        .collect();
+    let offering: Vec<&Value> = requests
+        .iter()
+        .filter(|request| !claude_tools(request).is_empty())
+        .collect();
+    assert!(
+        !offering.is_empty(),
+        "no request offered tools: {requests:?}"
+    );
+    for request in &offering {
+        assert_eq!(request["model"], "gpt-5.5", "{request}");
+        let tools = claude_tools(request);
+        for name in ["apply_patch", "write"] {
+            assert!(
+                tools.iter().any(|tool| tool == name),
+                "the plan's {name} was not offered: {tools:?}"
+            );
+        }
+        for name in ["edit", "patch"] {
+            assert!(
+                !tools.iter().any(|tool| tool == name),
+                "{name}, which the plan doesn't name, was offered: {tools:?}"
+            );
+        }
+    }
+    let ran = rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(module, body)| module == "aft" && body["name"] == "apply_patch")
+        .count();
+    assert_eq!(ran, 1, "apply_patch didn't run once in the module");
+    let last = requests.last().unwrap();
+    let results: Vec<String> = last["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .map(|block| block["content"].to_string())
+        .collect();
+    assert_eq!(results.len(), 1, "{last}");
+    assert!(
+        results[0].contains("PATCH_APPLIED"),
+        "the module's apply_patch result never reached the model: {}",
+        results[0]
+    );
+    assert!(
+        !last
+            .to_string()
+            .contains("Thalamus answers permission prompts"),
+        "OpenCode asked a permission for the call: {last}"
     );
     rig.running.shutdown().await;
 }
@@ -965,6 +1132,213 @@ async fn real_opencode2_session_renders_its_compaction_view() {
         "the reply's digests changed when the pass moved it"
     );
     rig.running.shutdown().await;
+}
+
+/// On a real OpenCode 2.2.3 server, the prompt-size reading a notice carries names the
+/// view its model request was rendered with: 0 for a request rendered with none, else the
+/// view applied at it. A newer view, applied at a request whose reply isn't in yet,
+/// doesn't change that: a notice built while that request is in flight still reports the
+/// previous reply's reading and names the older view it was measured under. A provider
+/// that took the reading as measured under the newer view would build another one for
+/// nothing, and the next request would rewrite the prompt cache a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_reading_names_the_view_its_request_rendered_with() {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-prompt-view", Some(mc.clone())).await;
+    let binding = rig.binding("ses_promptview");
+    let reference = binding.session_ref().unwrap();
+    let mut managed = plan(&["prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    // The provider's own route, which reads the session and hands views over.
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let call = |method: &'static str, params: Value| {
+        let runner = rig.runner.clone();
+        let provider = provider.clone();
+        async move {
+            let body = json!({"method": method, "params": params}).to_string();
+            let answer = runner
+                .dispatch(&provider, body.as_bytes())
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+            serde_json::from_str::<Value>(&answer).unwrap()
+        }
+    };
+    // A view that only puts a summary first, so it cuts nothing and asks for no marker.
+    let hand_over = |version: u64| {
+        let view = View::seal(
+            version,
+            vec![Edit::new(
+                version,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec![format!("SUMMARY_{version} of what came before.")],
+                    ),
+                },
+            )],
+        );
+        let accepted = call("session.apply_view", json!({"view": view}));
+        async move {
+            let accepted = accepted.await;
+            assert_eq!(accepted["answer"], "accepted", "{accepted}");
+        }
+    };
+    // The session's newest entry as the provider reads it.
+    let newest_entry = || {
+        let page = call(
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        );
+        async move {
+            let page = page.await;
+            page["entries"]
+                .as_array()
+                .and_then(|entries| entries.last())
+                .cloned()
+                .unwrap_or_else(|| panic!("{page}"))
+        }
+    };
+
+    // A request rendered with no view applied.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "prompt-view-1",
+                "model": model(), "plan": managed}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let first = newest_entry().await;
+    assert_eq!(first["role"], "assistant", "{first}");
+    let notice = notice_where(&rig.runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == first["ordinal"]
+    })
+    .await;
+    assert!(
+        notice["conditions"]["last_prompt_tokens"].as_u64() > Some(0),
+        "{notice}"
+    );
+    assert_eq!(notice["conditions"]["last_prompt_view"], 0, "{notice}");
+
+    // A request rendered with view 1.
+    hand_over(1).await;
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Second turn.", "send_id": "prompt-view-2"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let second = newest_entry().await;
+    assert_eq!(second["role"], "assistant", "{second}");
+    let measured = notice_where(&rig.runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == second["ordinal"]
+    })
+    .await;
+    assert_eq!(measured["applied_view"]["version"], 1, "{measured}");
+    assert_eq!(measured["conditions"]["last_prompt_view"], 1, "{measured}");
+
+    // View 2 applies at the next request, which the stand-in model holds for half a
+    // minute: its reply isn't in while the notice below is built.
+    hand_over(2).await;
+    let send = json!({"prompt": "STALL_TURN third turn.", "send_id": "prompt-view-3"});
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let run_id = loop {
+        let reply = rig.call(&binding, "session.send", send.clone()).await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no run started: {reply}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    while !rig
+        .captures()
+        .iter()
+        .any(|request| request["body"].to_string().contains("STALL_TURN"))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the third request never reached the model"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let applied = call("session.applied_view", json!({})).await;
+    assert_eq!(applied["view"]["version"], 2, "{applied}");
+    let stale = notice_where(&rig.runner, &mc, &reference, &|params| {
+        params["applied_view"]["version"] == 2
+    })
+    .await;
+    let prompt = newest_entry().await;
+    assert_eq!(
+        (prompt["role"].as_str(), &stale["newest"]["ordinal"]),
+        (Some("user"), &prompt["ordinal"]),
+        "the held request's reply is in: {prompt} {stale}"
+    );
+    assert_eq!(
+        stale["conditions"]["last_prompt_tokens"], measured["conditions"]["last_prompt_tokens"],
+        "{stale}"
+    );
+    assert_eq!(
+        stale["conditions"]["last_prompt_view"], 1,
+        "the reading was taken on the request rendered with view 1: {stale}"
+    );
+
+    // Once the held request's reply is in, its reading names view 2.
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let third = newest_entry().await;
+    assert_eq!(third["role"], "assistant", "{third}");
+    let current = notice_where(&rig.runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == third["ordinal"]
+    })
+    .await;
+    assert_eq!(current["conditions"]["last_prompt_view"], 2, "{current}");
+    rig.running.shutdown().await;
+}
+
+/// Ask the runner for a notice of session `reference` until one that `mc`, the session's
+/// compaction provider, received passes `wanted`; answers its params. A notice the
+/// session's own writes started may be in flight meanwhile.
+async fn notice_where(
+    runner: &Runner,
+    mc: &super::test_providers::Mc,
+    reference: &str,
+    wanted: &dyn Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        runner.compaction_notify(reference).await.unwrap();
+        if let Some(notice) = mc
+            .calls_to("compaction.notice")
+            .into_iter()
+            .rev()
+            .map(|call| call["params"].clone())
+            .find(|params| wanted(params))
+        {
+            return notice;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no such notice: {:?}",
+            mc.calls_to("compaction.notice")
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
 
 /// A step that thinks before it answers, its thinking billed only inside its output
@@ -1521,6 +1895,72 @@ async fn real_opencode2_head_starts_without_a_turn_and_takes_its_first_send() {
     rig.running.shutdown().await;
 }
 
+/// A start refused after the shared server created the head's session (a refusal decided
+/// once host work began) deletes that session: neither the runner nor the server holds
+/// it, and the next start of the same session creates it afresh. A session the server
+/// already held when the start came (a head moved in with its history) is left as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_start_refused_after_launch_leaves_no_session_it_created() {
+    let rig = Rig::start("real-opencode2-refused-start").await;
+    let start = json!({"send_id": "start-1", "plan": plan(&["prefrontal-core"]), "model": model()});
+    let refused_start = |binding: &super::Binding| {
+        let body = json!({"method": "harness.host_start", "params": start}).to_string();
+        let runner = rig.runner.clone();
+        let binding = binding.clone();
+        async move {
+            super::send::refuse_after_launch(&binding.session_ref().unwrap());
+            runner
+                .dispatch(&binding, body.as_bytes())
+                .await
+                .expect_err("the start is refused after its launch")
+        }
+    };
+    let on_server =
+        |id: &str| server_api(&rig, "GET", &format!("/api/session/{id}"), None)["data"].clone();
+
+    let fresh = rig.binding("ses_refusedstartfresh1");
+    let refused = refused_start(&fresh).await;
+    assert_eq!(refused.code, "transient", "{refused:?}");
+    assert!(rig
+        .runner
+        .session(&fresh.session_ref().unwrap())
+        .unwrap()
+        .is_none());
+    let left = on_server("ses_refusedstartfresh1");
+    assert!(
+        left.is_null(),
+        "the refused start's session is still on the server: {left}"
+    );
+    let started = rig.call(&fresh, "harness.host_start", start.clone()).await;
+    assert_eq!(started["started"], true, "{started}");
+    assert_eq!(
+        on_server("ses_refusedstartfresh1")["id"],
+        "ses_refusedstartfresh1"
+    );
+
+    let moved = rig.binding("ses_refusedstartmoved1");
+    let directory = moved.project_root().unwrap().to_string_lossy().into_owned();
+    server_api(
+        &rig,
+        "POST",
+        "/api/session",
+        Some(&json!({"id": "ses_refusedstartmoved1", "location": {"directory": directory}})),
+    );
+    assert_eq!(
+        on_server("ses_refusedstartmoved1")["id"],
+        "ses_refusedstartmoved1"
+    );
+    let refused = refused_start(&moved).await;
+    assert_eq!(refused.code, "transient", "{refused:?}");
+    assert_eq!(
+        on_server("ses_refusedstartmoved1")["id"],
+        "ses_refusedstartmoved1",
+        "a session the server held before the start was deleted"
+    );
+    rig.running.shutdown().await;
+}
+
 /// OpenCode 2 sessions are described by what their host, plugin and the shared runner
 /// serve for them: the description is valid under the contract, and it leaves out every
 /// group whose OpenCode 2 path isn't built.
@@ -1546,19 +1986,26 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
         "message_marks",
         "history_intake",
         "call_yield",
+        "notice_yield",
         "stop_all",
+        // Each finished step's live hint (`runner::step_events`).
+        "step_events",
+        // The runner holds every routing admission of its runs and reports what blocks
+        // them itself (`crate::routing::Relay`).
+        "admission_reports",
+        // A run's calls listed with their keys, outcomes and stored result sizes.
+        "run_tool_calls",
     ] {
         assert!(
             capabilities.iter().any(|c| c == declared),
             "lacks {declared}"
         );
     }
-    for absent in [
-        "held_calls",
-        "step_events",
-        "run_tool_calls",
-        "structured_output",
-    ] {
+    assert_eq!(
+        value["step_events"],
+        json!({"granularity": "per_completed_step", "history_key": "harness"})
+    );
+    for absent in ["held_calls", "structured_output"] {
         assert!(
             !capabilities.iter().any(|c| c == absent),
             "declares {absent}"
@@ -1566,7 +2013,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
     }
     assert_eq!(
         value["delivery_order_modes"],
-        json!(["tool_result", "turn_system", "steer", "idle_start"])
+        json!(["tool_result", "turn_system_cleared", "steer", "idle_start"])
     );
     assert_eq!(value["extensions"], json!([super::HOST_START_EXTENSION]));
 }
@@ -2408,13 +2855,18 @@ const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkY
 
 /// Upload `bytes` on `binding`'s session, as Occipital does before a send.
 async fn upload(rig: &Rig, binding: &super::Binding, bytes: &[u8]) -> String {
+    upload_typed(rig, binding, "image/png", bytes).await
+}
+
+/// Upload `bytes` of type `mime` as `binding`, returning the committed upload's id.
+async fn upload_typed(rig: &Rig, binding: &super::Binding, mime: &str, bytes: &[u8]) -> String {
     use base64::Engine;
     let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(bytes);
     let begun = rig
         .call(
             binding,
             "session.upload_begin",
-            json!({"mime": "image/png", "bytes": bytes.len(), "sha256": sha256}),
+            json!({"mime": mime, "bytes": bytes.len(), "sha256": sha256}),
         )
         .await;
     let id = begun["upload_id"]
@@ -2670,6 +3122,181 @@ async fn real_opencode2_a_stored_photo_reads_as_a_media_ref_whose_bytes_media_re
         json!({"size": png.len(), "mime": "image/png", "data": PNG}),
         "{bytes}"
     );
+    rig.running.shutdown().await;
+}
+
+/// A person's message carrying a text file reaches the model as text. OpenCode 2.2.3 sends
+/// a `text/plain` file as text of its own (a line naming the file, then the file's text),
+/// on the OpenAI-compatible route and on Anthropic Messages alike, and under a compaction
+/// provider the plugin shows it under the number the runner gave the file's part, as it
+/// shows any text. So the runner takes a `text/plain` upload whatever other input kinds
+/// the session's model lists. Reads serve the file as they serve any upload: a
+/// `media_ref` on a media-refs read, the same one a descriptors read serves, whose bytes
+/// `session.media_read` serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text() {
+    use base64::Engine;
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_full(
+        "real-opencode2-text-file",
+        Some(mc),
+        Default::default(),
+        true,
+        None,
+    )
+    .await;
+    for (session, model) in [
+        ("ses_textfileprobe01", model()),
+        (
+            "ses_textfileclaude1",
+            json!({"provider": "claude", "model": "claude-sonnet-4-5"}),
+        ),
+        // A model that lists text as its only input kind still reads a text file.
+        (
+            "ses_textfileblind01",
+            json!({"provider": "probe", "model": "blind"}),
+        ),
+    ] {
+        let binding = rig.binding(session);
+        let reference = binding.session_ref().unwrap();
+        let mut managed = plan(&["prefrontal-core"]);
+        managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+        managed["senders"] = json!([{"module": "occipital", "idle_start": true, "person": true}]);
+        let first = rig
+            .turn(
+                &binding,
+                json!({"prompt": "First turn.", "send_id": format!("{session}-1"),
+                    "model": model, "plan": managed}),
+            )
+            .await;
+        assert_eq!(first["state"], "completed", "{session}: {first}");
+        // The person's words and note arrive from their app through its module.
+        let mut phone = binding.clone();
+        phone.principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "occipital".into(),
+        });
+        let note = format!("TEXT_NOTE kept for {session}");
+        let upload = upload_typed(&rig, &phone, "text/plain", note.as_bytes()).await;
+        let run_id = loop {
+            let reply = rig
+                .call(
+                    &phone,
+                    "session.send",
+                    json!({"prompt": "PERSON_WORDS with a note.",
+                        "send_id": format!("{session}-person"),
+                        "client_message_id": format!("{session}-app"),
+                        "delivery": ["idle_start"],
+                        "content": [{"type": "upload", "upload_id": upload}]}),
+                )
+                .await;
+            if !reply["run_id"].is_null() {
+                break reply["run_id"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        };
+        let person_turn = settle(&rig.runner, &binding, &run_id, 120).await;
+        assert_eq!(
+            person_turn["state"], "completed",
+            "{session}: {person_turn}"
+        );
+        let next = rig
+            .turn(
+                &binding,
+                json!({"prompt": "Next turn.", "send_id": format!("{session}-3")}),
+            )
+            .await;
+        assert_eq!(next["state"], "completed", "{session}: {next}");
+
+        let entry = |media: &'static str| {
+            let (rig, binding) = (&rig, &binding);
+            async move {
+                let page = rig
+                    .call(
+                        binding,
+                        "session.read",
+                        json!({"from_ordinal": 1, "limit": 50, "media": media}),
+                    )
+                    .await;
+                page["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["message"]["text"] == "PERSON_WORDS with a note.")
+                    .cloned()
+                    .unwrap_or_else(|| panic!("no person message: {page}"))
+            }
+        };
+        let referenced = entry("media_refs").await;
+        let mid = referenced["mid"].as_str().unwrap().to_owned();
+        let tag: u64 = rig
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT number FROM runner_part_number WHERE session_ref=?1 AND mid=?2 AND part='file:0'",
+                    rusqlite::params![reference, mid],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .unwrap_or_else(|error| panic!("{session}: the file was never numbered: {error}"))
+            as u64;
+        // The next turn's request shows the file as text under that number.
+        let request = rig
+            .captures()
+            .into_iter()
+            .rfind(|request| request["body"].to_string().contains("Next turn."))
+            .unwrap_or_else(|| panic!("{session}: the next turn never reached the model"));
+        fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+            match value {
+                Value::String(text) => out.push(text),
+                Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+                Value::Object(fields) => fields.values().for_each(|field| strings(field, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        strings(&request["body"], &mut texts);
+        let shown = texts
+            .iter()
+            .find(|text| text.contains(&note))
+            .unwrap_or_else(|| {
+                panic!("{session}: the file's text never reached the model: {request}")
+            });
+        // The OpenAI-compatible route joins a user message's texts into one string, the
+        // number prefix of each text where that text starts; Anthropic Messages sends each
+        // as a block of its own.
+        println!("REAL_OPENCODE2_TEXT_FILE {session} {}", json!(shown));
+        assert!(
+            shown.contains(&format!("\u{a7}{tag}\u{a7} \n\nAttached file: "))
+                && shown.ends_with(&note),
+            "{session}: the file's text isn't shown as numbered text {tag}: {shown:?}"
+        );
+
+        let sha256 = cortexkit_role_llm_runner::content_digest::sha256_hex(note.as_bytes());
+        let file_ref = &referenced["message"]["files"][0]["data"];
+        assert_eq!(file_ref["type"], "media_ref", "{session}: {referenced}");
+        assert_eq!(file_ref["mime"], "text/plain", "{session}: {referenced}");
+        assert_eq!(file_ref["byte_size"], note.len(), "{session}: {referenced}");
+        assert_eq!(file_ref["sha256"], sha256, "{session}: {referenced}");
+        let described = entry("descriptors").await;
+        assert_eq!(
+            *file_ref, described["message"]["files"][0]["data"],
+            "{session}: the ref differs from the one descriptors serve"
+        );
+        let bytes = rig
+            .call(
+                &binding,
+                "session.media_read",
+                json!({"sha256": sha256, "offset": 0, "length": note.len()}),
+            )
+            .await;
+        assert_eq!(
+            bytes,
+            json!({"size": note.len(), "mime": "text/plain",
+                "data": base64::engine::general_purpose::STANDARD.encode(note.as_bytes())}),
+            "{session}: {bytes}"
+        );
+    }
     rig.running.shutdown().await;
 }
 
@@ -3260,13 +3887,127 @@ async fn wait_until(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// A real OpenCode 2.2.3 turn of two model steps (a `bash` call, then the answer)
+/// publishes one step hint per step (`step.finished.v1`, `runner::step_events`), each a
+/// body a reader decodes from the live subject, naming the step's stored message and
+/// the nonzero token counts OpenCode stored for it, all ahead of the turn's end. Their
+/// counts add up to the run's own usage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_two_step_turn_publishes_a_step_hint_per_step() {
+    use crate::session_events::STEP_FINISHED;
+    let rig = Rig::start("real-opencode2-step-hints").await;
+    let publisher = crate::session_events::Publisher::open(
+        rig.store.clone(),
+        &crate::health::Health::default(),
+    )
+    .unwrap();
+    rig.runner.set_step_publisher(publisher.clone());
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let binding = rig.binding("ses_stephints01");
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN, then answer.", "send_id": "steps-1",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let ended = |queued: &[crate::session_events::Notice]| {
+        queued.iter().position(|n| n.event_name == "turn_ended")
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let queued = loop {
+        let queued = publisher.pending_for_test(0).await;
+        if ended(&queued).is_some() {
+            break queued;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn's end never reached the publisher: {queued:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    let end = ended(&queued).unwrap();
+    let steps: Vec<(usize, &crate::session_events::Notice)> = queued
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.event_name == STEP_FINISHED)
+        .collect();
+    assert_eq!(steps.len(), 2, "{queued:?}");
+    println!("REAL_OPENCODE2_STEP_FINISHED_BODY {}", steps[1].1.body);
+    let hints: Vec<cortexkit_role_llm_runner::step_events::StepFinished> = steps
+        .iter()
+        .map(|(position, notice)| {
+            assert!(
+                *position < end,
+                "a step hint after the turn's end: {queued:?}"
+            );
+            let subject = notice.subject_for("acme", crate::MODULE_ID).unwrap();
+            cortexkit_role_llm_runner::step_events::decode_step_finished(
+                &subject,
+                notice.body.as_bytes(),
+            )
+            .unwrap()
+        })
+        .collect();
+    for hint in &hints {
+        assert_eq!(hint.run_id, run_id.as_str().unwrap(), "{hint:?}");
+        assert_eq!(hint.session_ref, binding.session_ref().unwrap(), "{hint:?}");
+        assert_eq!(hint.harness, "opencode2", "{hint:?}");
+        assert_eq!(hint.terminal_status, "completed", "{hint:?}");
+        assert_eq!(
+            hint.harness_step_ref.as_ref(),
+            Some(&hint.step_id),
+            "{hint:?}"
+        );
+        assert!(
+            !hint.provider.is_empty() && !hint.model.is_empty(),
+            "{hint:?}"
+        );
+        assert!(hint.input_tokens.is_some_and(|n| n > 0), "{hint:?}");
+        assert!(hint.output_tokens.is_some_and(|n| n > 0), "{hint:?}");
+        assert!(
+            0 < hint.started_at_ms && hint.started_at_ms <= hint.finished_at_ms,
+            "{hint:?}"
+        );
+    }
+    assert!(hints[0].seq < hints[1].seq, "{hints:?}");
+    assert_ne!(hints[0].step_id, hints[1].step_id);
+    assert_eq!(hints[0].finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(hints[1].finish_reason.as_deref(), Some("stop"));
+    // The hints carry the counts the run's own usage sums.
+    assert_eq!(status["usage"]["steps"], 2, "{status}");
+    let total =
+        |field: &str,
+         hint: fn(&cortexkit_role_llm_runner::step_events::StepFinished) -> Option<u64>| {
+            assert_eq!(
+                status["usage"][field].as_u64(),
+                hints.iter().filter_map(hint).reduce(|a, b| a + b),
+                "{field}: {status}"
+            );
+        };
+    total("input_tokens", |h| h.input_tokens);
+    total("output_tokens", |h| h.output_tokens);
+    rig.running.shutdown().await;
+}
+
 /// An OpenCode 2 run's tool calls are its call records (`run.tool_calls`): OpenCode 2
 /// keeps a call in its reply's `content` items, and once the reply is stored the run
-/// lists the call with its outcome, its stored result and the key the plugin ran it by.
+/// lists the plan tool call with its outcome, its stored result's size, the module it
+/// went to and the key the plugin ran it by, the same key `session.read` serves for it.
+/// The list reads the same after a module restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_runs_tool_calls_are_listed() {
-    let rig = Rig::start("real-opencode2-run-tool-calls").await;
+    let mut rig = Rig::start("real-opencode2-run-tool-calls").await;
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
         json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
@@ -3304,6 +4045,30 @@ async fn real_opencode2_a_runs_tool_calls_are_listed() {
         !tool_call_id.is_empty() && key.ends_with(&format!("/{tool_call_id}")),
         "a call's key names its message and its call: {call}"
     );
+    assert_eq!(call["dispatched_to"], "aft", "{call}");
+    assert_eq!(call["position"], 0, "{call}");
+    assert_eq!(call["result_ordinal"], call["ordinal"], "{call}");
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": call["ordinal"], "limit": 1}),
+        )
+        .await;
+    assert_eq!(
+        read["messages"][0]["tool_calls"][0]["call_key"], key,
+        "{read}"
+    );
+    assert_eq!(
+        read["messages"][0]["tool_calls"][0]["dispatched_to"], "aft",
+        "{read}"
+    );
+
+    rig.restart().await;
+    let after = rig
+        .call(&binding, "run.tool_calls", json!({"run_id": run_id}))
+        .await;
+    assert_eq!(after, calls, "the list changed across a module restart");
     rig.running.shutdown().await;
 }
 
@@ -3756,6 +4521,132 @@ async fn real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it() {
     rig.running.shutdown().await;
 }
 
+/// Core's inbox bundles are the session owner's own sends marked `notice: true`
+/// (llm-runner `message_marks`). The compaction provider's `session.entries` serves each
+/// as a notice naming the owner, however it went out: steered into the running turn or
+/// started on the idle session, as a user entry whose notice origin names the owner;
+/// ridden on a tool result, as the carrying tool part's `delivered` item naming the
+/// owner, with no entry of its own. The owner's unmarked prompt stays a turn, with no
+/// origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_the_owners_notices_reach_compaction_as_notices() {
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-owner-notices", Some(mc.clone())).await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("ses_ownernotices1");
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN before the inbox.", "send_id": "owner-turn",
+                "model": model(), "plan": managed}),
+        )
+        .await;
+    let run_id = started["run_id"].clone();
+    assert!(!run_id.is_null(), "{started}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, body)| module == "aft" && body["name"] == "bash")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // While the call is held, one bundle rides its result and one is steered into the
+    // running turn.
+    for (prompt, send_id, delivery) in [
+        ("INBOX_RIDE", "inbox-ride", json!(["tool_result"])),
+        ("INBOX_STEER", "inbox-steer", json!(["steer"])),
+    ] {
+        let accepted = rig
+            .call(
+                &binding,
+                "session.send",
+                json!({"prompt": prompt, "send_id": send_id, "delivery": delivery,
+                    "notice": true}),
+            )
+            .await;
+        assert!(accepted.get("code").is_none(), "{accepted}");
+    }
+    // About twice a second, the runner decides again how a waiting send goes out: the
+    // steer goes in at the first of those checks, while the call is still held.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // Idle now: the next bundle starts a run of its own.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "INBOX_IDLE", "send_id": "inbox-idle",
+                "delivery": ["idle_start"], "notice": true}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+
+    let mut provider = binding.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    let page = rig
+        .call(
+            &provider,
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        )
+        .await;
+    let entries = page["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"));
+    let user = |text: &str| -> Vec<&Value> {
+        entries
+            .iter()
+            .filter(|entry| entry["role"] == "user" && entry["parts"].to_string().contains(text))
+            .collect()
+    };
+    for text in ["INBOX_STEER", "INBOX_IDLE"] {
+        let found = user(text);
+        assert_eq!(found.len(), 1, "{text}: {page}");
+        assert_eq!(
+            found[0]["notice"],
+            json!({"sender": "prefrontal-core"}),
+            "{text}: {page}"
+        );
+    }
+    let turn = user("TOOL_TURN before the inbox.");
+    assert_eq!(turn.len(), 1, "{page}");
+    assert!(turn[0].get("notice").is_none(), "{page}");
+    // The ride is an item of the carrying tool part, and no entry of its own.
+    assert!(user("INBOX_RIDE").is_empty(), "{page}");
+    let ridden: Vec<&Value> = entries
+        .iter()
+        .flat_map(|entry| entry["parts"].as_array().into_iter().flatten())
+        .flat_map(|part| part["delivered"].as_array().into_iter().flatten())
+        .collect();
+    assert_eq!(ridden.len(), 1, "{page}");
+    assert_eq!(ridden[0]["sender"], "prefrontal-core", "{page}");
+    assert_eq!(ridden[0]["text"], "INBOX_RIDE", "{page}");
+    rig.running.shutdown().await;
+}
 /// A tool call its provider holds, as Basal's codemode holds a call until a person
 /// consents, completes on OpenCode 2 once the provider settles it: the module keeps the
 /// call open, collects the provider's late result, and the model's next request carries
@@ -3990,6 +4881,21 @@ async fn real_opencode2_held_tool_call_survives_a_module_restart() {
     rig.running.stop_serving();
     rig.restart().await;
 
+    // The plugin's request for the call failed as the old server stopped, and OpenCode
+    // stored the call as failed in its reply. The new start takes that reply in before
+    // the provider settles the call: a read brings the host's changes in first, as every
+    // operation on the session does. A host-stored result ends a call's record once the
+    // call is done (`call_records::results_stored`), so with the two the other way round
+    // the record went from done to a tombstone before this test could see it done. Which
+    // came first was left to timing in this in-process restart, where the first start's
+    // runner keeps running beside the new one.
+    rig.call(&binding, "session.read", json!({"from_ordinal": 1}))
+        .await;
+    let reply = call_key.split('/').next().unwrap().to_owned();
+    assert!(
+        rig.runner.stored_mids(&reference).unwrap().contains(&reply),
+        "the read didn't take the call's reply in"
+    );
     // The provider settles the call after the restart, for the scope it was sent under.
     let owner = match &scope.owner {
         subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
@@ -5318,7 +6224,7 @@ async fn real_opencode2_records_the_pages_apps_read() {
     // The owner is granted only the delivery modes OpenCode 2 sessions take.
     assert_eq!(
         head["sender"]["modes"],
-        json!(["tool_result", "turn_system", "steer", "idle_start"]),
+        json!(["tool_result", "turn_system_cleared", "steer", "idle_start"]),
         "{head}"
     );
 
@@ -8347,6 +9253,41 @@ async fn real_opencode2_foreign_agent_is_refused_then_replaced() {
     rig.running.shutdown().await;
 }
 
+/// A module that has stopped its shared server starts no other, even for an operation still
+/// in flight from before the stop, such as a delivery its runner hadn't sent yet. Such a
+/// server held the record of the server's folder, and the module started next refused to
+/// resume the folder ("resume host still inventoried"). The late operation here comes
+/// between the old module's stop and the next start, where a restart's in-flight work can
+/// land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_stopped_module_starts_no_server_for_a_late_operation() {
+    let rig = Rig::start("real-opencode2-late-operation").await;
+    assert!(rig.running.server_pid().await.is_some());
+    rig.running.shutdown().await;
+    let late = rig.running.reach_server().await;
+    let late_server = rig.running.server_pid().await;
+    // The next module start over the same store and folder, as `Rig::restart` brings up
+    // after its own stop.
+    let (_runner, running, watcher) = Rig::open(
+        &rig.store,
+        &rig.ledger,
+        &rig.config,
+        &rig.root,
+        &rig.provider,
+        &rig.pushes,
+        rig.mc.as_ref(),
+        rig.vault.as_ref(),
+    )
+    .await;
+    assert!(!late, "the stopped module handed out a server");
+    assert_eq!(late_server, None, "the stopped module started a server");
+    assert!(running.server_pid().await.is_some());
+    running.shutdown().await;
+    watcher.abort();
+    rig._watcher.abort();
+}
+
 /// Head selection (llm-runner `head_selection`) on a real OpenCode 2 server. The plan's
 /// model is the model of runs whose send names none; a send's own model holds for its run
 /// only; a refresh that changes the plan's model selects it at once, before any run; a
@@ -9302,8 +10243,8 @@ async fn a_step_needs_a_pass_unless_its_newest_message_is_stored_and_no_rewrite_
 /// shared server (`tests/fixtures/turn-notes-auth-opencode2`): it reports whether the
 /// request's model takes notes and places each note `turn_notes()` lists as a system
 /// message right after its call's result. While the stand-in reports the model
-/// unsupported, a template reminder listing `turn_system` first rides its tool result
-/// instead. Once it reports the model supported, the next one lands as a note on the
+/// unsupported, a template reminder listing `turn_system_cleared` first rides its tool
+/// result instead. Once it reports the model supported, the next one lands as a note on the
 /// call whose result that request sends first, and every later request of the session
 /// lists it with the same anchor and text and carries it at the same place, never
 /// appended to the result. A plain-prompt reminder with the same list still rides, and the
@@ -9342,7 +10283,7 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
         module_id: "magic-context".into(),
     });
     let note = |n: u64| {
-        json!({"send_id": format!("note-{n}"), "delivery": ["turn_system", "tool_result"],
+        json!({"send_id": format!("note-{n}"), "delivery": ["turn_system_cleared", "tool_result"],
             "template": {"id": "note", "digest": digest, "slots": {"n": n}}})
     };
     let bash_calls = || {
@@ -9427,7 +10368,7 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
     assert!(accepted.get("code").is_none(), "{accepted}");
     // Free text never takes system authority: the same list falls through to a ride.
     let plain = json!({"prompt": "PLAIN_REMINDER", "send_id": "plain-1",
-        "delivery": ["turn_system", "tool_result"]});
+        "delivery": ["turn_system_cleared", "tool_result"]});
     let accepted = rig.call(&mc, "session.send", plain).await;
     assert!(accepted.get("code").is_none(), "{accepted}");
     gate.add_permits(1);
@@ -9445,9 +10386,9 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
         )
         .await;
     assert_eq!(third["state"], "completed", "{third}");
-    // The reminder rendered from a plan template went out as a turn note (turn_system); the
-    // one sent as plain prompt text can't take system authority, so it rode its tool result
-    // (tool_result).
+    // The reminder rendered from a plan template went out as a turn note
+    // (turn_system_cleared); the one sent as plain prompt text can't take system authority,
+    // so it rode its tool result (tool_result).
     let sends: Vec<super::SendRecord> = rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
     let how: Vec<(String, String)> = sends
         .iter()
@@ -9455,7 +10396,7 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
         .collect();
     for (id, expected) in [
         ("note-1", "tool_result"),
-        ("note-2", "turn_system"),
+        ("note-2", "turn_system_cleared"),
         ("plain-1", "tool_result"),
     ] {
         assert!(
@@ -9536,10 +10477,12 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
         .collect();
     assert_eq!(notices.len(), 1, "{facts}");
     assert_eq!(notices[0]["call_key"], call_key.as_str(), "{facts}");
-    assert_eq!(notices[0]["delivered_as"], "turn_system", "{facts}");
+    assert_eq!(notices[0]["delivered_as"], "turn_system_cleared", "{facts}");
     assert_eq!(notices[0]["text"], "NOTE 2", "{facts}");
     assert!(
-        !facts.to_string().contains("\"mode\":\"turn_system\""),
+        !facts
+            .to_string()
+            .contains("\"mode\":\"turn_system_cleared\""),
         "the note became a message of its own: {facts}"
     );
     rig.running.shutdown().await;
@@ -9920,6 +10863,258 @@ async fn real_opencode2_tool_result_image_stored_without_a_media_record_gets_one
         json!({"size": png.len(), "mime": "image/png", "data": PNG}),
         "{read}"
     );
+    rig.running.shutdown().await;
+}
+
+/// One entry of a descriptors read page as [`descriptor_rows_checked`] reports it.
+type CheckedEntry = (String, String, Vec<String>, Result<(), String>);
+
+/// Each entry of a descriptors read page as a provider checks it under the OpenCode 2
+/// profile: its message id, its row's type, the part keys it serves and the verdict of
+/// `ReadMessage::check_descriptor_rows`.
+fn descriptor_rows_checked(page: &Value) -> Vec<CheckedEntry> {
+    page["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no entries read: {page}"))
+        .iter()
+        .map(|entry| {
+            let keys = entry["part_digests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| row["part"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            let checked = serde_json::from_value::<cortexkit_role_llm_runner::read::ReadMessage>(
+                entry.clone(),
+            )
+            .map_err(|error| format!("decode: {error}"))
+            .and_then(|read| {
+                read.check_descriptor_rows(crate::compaction::OPENCODE2_SERIALIZER_PROFILE)
+            });
+            (
+                entry["mid"].as_str().unwrap_or_default().to_owned(),
+                entry["message"]["type"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                keys,
+                checked,
+            )
+        })
+        .collect()
+}
+
+/// Every OpenCode 2 row kind the runner contract counts parts for, as OpenCode 2.2.3
+/// stores it, imported through the server's own session import as OpenCode itself, a
+/// person's attached client or another plugin writes them: a prompt, a synthetic notice,
+/// an instructions notice, an activated skill, a folder switch and a foreground shell
+/// run, beside a background shell run, which is no entry. Once the session is adopted, a
+/// descriptors read serves every entry with a part digest for each part the contract
+/// counts, keyed `text` as the runner keys the row's one text, and a provider's check
+/// accepts each. Records an earlier build stored with too few (none for a notice, skill,
+/// folder-switch or shell row, a prompt's files alone) fail that check; the next start
+/// replaces them, raising the session's history version exactly once, while a session
+/// with nothing to replace keeps its version, and the read passes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_every_row_kind_reads_a_part_digest_per_part_and_old_records_are_replaced() {
+    let mut rig = Rig::start("real-opencode2-part-digests").await;
+    let start_ms = 1_790_000_000_000u64;
+    let mid = |session: u64, k: u64| {
+        format!(
+            "msg_{:012x}PDGS{:010}",
+            (start_ms + session * 100 + k) * 0x1000,
+            session * 10 + k
+        )
+    };
+    let import = |id: &str, rows: Vec<Value>| {
+        let mut info = server_api(
+            &rig,
+            "POST",
+            "/api/session",
+            Some(&json!({"location": {"directory": rig.root.join(format!("project-{id}"))}})),
+        )["data"]
+            .clone();
+        info["id"] = json!(id);
+        let imported = server_api(
+            &rig,
+            "POST",
+            "/api/experimental/session/import",
+            Some(&json!({"info": info, "messages": rows})),
+        );
+        assert_eq!(imported["data"]["id"], json!(id), "{imported}");
+    };
+    let kinds_id = "ses_partdigests01";
+    let kinds = rig.binding(kinds_id);
+    let folder = rig.root.join(format!("project-{kinds_id}"));
+    let at = |k: u64| start_ms + 100 + k;
+    // The system and synthetic rows follow the OpenCode 2.2.3 rows recorded in the
+    // cortexkit-role-llm-runner crate's display vectors (`display-opencode-v2.json`), the
+    // skill, folder-switch and shell rows that file's hand-made ones.
+    let rows = vec![
+        json!({"id": mid(1, 0), "type": "user", "text": "PART_DIGESTS_PROMPT",
+            "time": {"created": at(0)}}),
+        json!({"id": mid(1, 1), "type": "synthetic", "text": "PART_DIGESTS synthetic notice",
+            "time": {"created": at(1)}}),
+        json!({"id": mid(1, 2), "type": "system",
+            "text": "<context key=\"parts\">\nPART_DIGESTS_INSTRUCTION\n</context>",
+            "description": "Instructions updated: api/parts",
+            "metadata": {"notice": "instructions", "instructionSources": ["api/parts"]},
+            "time": {"created": at(2)}}),
+        json!({"id": mid(1, 3), "type": "skill", "skill": "fixture", "name": "fixture",
+            "text": "PART_DIGESTS skill text", "time": {"created": at(3)}}),
+        json!({"id": mid(1, 4), "type": "location-switched",
+            "location": {"directory": folder}, "time": {"created": at(4)}}),
+        json!({"id": mid(1, 5), "type": "shell", "shellID": "sh_partsfg",
+            "command": "echo parts", "status": "exited", "exit": 0,
+            "output": {"output": "parts\n", "cursor": 6, "size": 6, "truncated": false},
+            "time": {"created": at(5), "completed": at(6)}}),
+        json!({"id": mid(1, 6), "type": "shell", "shellID": "sh_partsbg",
+            "command": "echo background", "status": "exited", "exit": 0,
+            "metadata": {"background": true},
+            "output": {"output": "background\n", "cursor": 11, "size": 11, "truncated": false},
+            "time": {"created": at(7), "completed": at(8)}}),
+        json!({"id": mid(1, 7), "type": "user", "text": "PART_DIGESTS_AFTER",
+            "time": {"created": at(9)}}),
+    ];
+    import(kinds_id, rows);
+    // A session whose every record is right.
+    let plain_id = "ses_partdigests02";
+    let plain = rig.binding(plain_id);
+    import(
+        plain_id,
+        vec![
+            json!({"id": mid(2, 0), "type": "user", "text": "PART_DIGESTS_PLAIN",
+            "time": {"created": start_ms + 200}}),
+        ],
+    );
+    for (n, binding) in [&kinds, &plain].into_iter().enumerate() {
+        let started = rig
+            .call(
+                binding,
+                "harness.host_start",
+                json!({"send_id": format!("parts-start-{n}"), "plan": plan(&["prefrontal-core"]),
+                    "model": model()}),
+            )
+            .await;
+        assert_eq!(started["started"], true, "{started}");
+        rig.call(
+            binding,
+            "session.adopt",
+            json!({"send_id": format!("parts-adopt-{n}"), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    }
+    let described = json!({"from_ordinal": 1, "limit": 50, "media": "descriptors"});
+    let expected: Vec<(String, &str)> = [
+        (0, "user"),
+        (1, "synthetic"),
+        (2, "system"),
+        (3, "skill"),
+        (4, "location-switched"),
+        (5, "shell"),
+        (7, "user"),
+    ]
+    .into_iter()
+    .map(|(k, kind)| (mid(1, k), kind))
+    .collect();
+    // Every entry passes a provider's check, and each imported row serves its one part.
+    let all_pass = |page: &Value| {
+        let checked = descriptor_rows_checked(page);
+        for (mid, kind, keys, verdict) in &checked {
+            assert_eq!(verdict, &Ok(()), "{kind} {mid}: {page}");
+            if let Some((_, expected)) = expected.iter().find(|(id, _)| id == mid) {
+                assert_eq!(kind, expected, "{page}");
+                assert_eq!(keys, &["text"], "{kind} {mid}: {page}");
+            }
+        }
+        for (id, kind) in &expected {
+            assert!(
+                checked.iter().any(|(mid, ..)| mid == id),
+                "the {kind} row {id} was not read: {page}"
+            );
+        }
+        assert!(
+            !checked.iter().any(|(id, ..)| *id == mid(1, 6)),
+            "a background shell run was read as an entry: {page}"
+        );
+    };
+    all_pass(&rig.call(&kinds, "session.read", described.clone()).await);
+    for (_, _, _, verdict) in
+        descriptor_rows_checked(&rig.call(&plain, "session.read", described.clone()).await)
+    {
+        assert_eq!(verdict, Ok(()));
+    }
+
+    // The records an earlier build stored: no part digest for the notice, skill,
+    // folder-switch and shell rows, and a prompt's files alone (here none), as a build
+    // that didn't yet list a part digest for every part these rows have stored them.
+    let reference = kinds.session_ref().unwrap();
+    let plain_reference = plain.session_ref().unwrap();
+    rig.store
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE harness_runner_entry_media SET parts='[]'
+                 WHERE (session_ref, lineage, ordinal) IN (
+                     SELECT session_ref, lineage, ordinal FROM harness_runner_entry
+                     WHERE session_ref=?1 AND role IN ('user','system'))",
+                [reference.as_str()],
+            )?;
+            c.execute_batch(
+                "UPDATE harness_runner_display_rules SET applied=4;
+                 UPDATE harness_runner_media_backfill_totals SET finished=1;",
+            )
+        })
+        .unwrap();
+    let short = descriptor_rows_checked(&rig.call(&kinds, "session.read", described.clone()).await);
+    for (id, kind) in &expected {
+        let (_, _, keys, verdict) = short.iter().find(|(mid, ..)| mid == id).unwrap();
+        assert!(keys.is_empty(), "{kind} {id} {keys:?}");
+        assert_eq!(
+            verdict.as_ref().unwrap_err(),
+            "part_digests row count 0 does not match top-level part count 1",
+            "{kind} {id}"
+        );
+    }
+    let version = |rig: &Rig, reference: &str| {
+        rig.runner
+            .session(reference)
+            .unwrap()
+            .unwrap()
+            .history_version
+    };
+    let before = (version(&rig, &reference), version(&rig, &plain_reference));
+
+    rig.restart().await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    for reference in [&reference, &plain_reference] {
+        while rig
+            .runner
+            .store
+            .snapshot(reference, |tx| tx.media_backfill_step())
+            .unwrap()
+            .is_some()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the backfill never finished"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    // A few more sweeps change nothing.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(
+        version(&rig, &reference),
+        before.0 + 1,
+        "the fixed session's history version must rise exactly once"
+    );
+    assert_eq!(
+        version(&rig, &plain_reference),
+        before.1,
+        "a session with nothing to replace was raised"
+    );
+    all_pass(&rig.call(&kinds, "session.read", described.clone()).await);
     rig.running.shutdown().await;
 }
 
@@ -10806,3 +12001,296 @@ async fn real_opencode2_a_gone_or_undeletable_fork_child_is_settled() {
     assert!(!declared(&failing), "a deleted child is still declared");
     rig.running.shutdown().await;
 }
+
+/// llm-runner `tag_read` on a real OpenCode 2.2.3 server, under a compaction provider. A
+/// person's message, sent by the plan's `person: true` sender with the app's
+/// `client_message_id`, is shown to the model under a number; a later turn's plan tool
+/// call cites it, and `session.read {tag, call_key}` answers that message exactly as an
+/// opted-in read serves it, with that sender and the same `client_message_id`. After the
+/// provider cuts the message out of later requests, the same citation still resolves,
+/// and a call made after the cut, whose request no longer showed the number, is refused
+/// `unknown_tag`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_tag_read_answers_a_person_message_through_a_cut() {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let mc = Arc::new(super::test_providers::Mc::default());
+    let rig = Rig::start_with("real-opencode2-tag-read", Some(mc.clone())).await;
+    let binding = rig.binding("ses_tagreadperson1");
+    let reference = binding.session_ref().unwrap();
+    let mut managed = plan(&["aft", "prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    managed["senders"] = json!([{"module": "occipital", "idle_start": true, "person": true}]);
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "tag-1", "model": model(),
+                "plan": managed}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    // The person's words arrive from their app through its module, as on a phone.
+    let mut phone = binding.clone();
+    phone.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "occipital".into(),
+    });
+    let run_id = loop {
+        let reply = rig
+            .call(
+                &phone,
+                "session.send",
+                json!({"prompt": "PERSON_WORDS to cite.", "send_id": "person-1",
+                    "client_message_id": "app-person-1", "delivery": ["idle_start"]}),
+            )
+            .await;
+        if !reply["run_id"].is_null() {
+            break reply["run_id"].clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let person_turn = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(person_turn["state"], "completed", "{person_turn}");
+    let citing = rig
+        .turn(
+            &binding,
+            json!({"prompt": "TOOL_TURN cite the person.", "send_id": "tag-3"}),
+        )
+        .await;
+    assert_eq!(citing["state"], "completed", "{citing}");
+
+    let facts = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let entries = facts["messages"].as_array().unwrap().clone();
+    let person = entries
+        .iter()
+        .find(|entry| {
+            entry["role"] == "user" && entry["message"].to_string().contains("PERSON_WORDS")
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no person entry: {facts}"));
+    let person_mid = person["mid"].as_str().unwrap().to_owned();
+    let tag: u64 = rig
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT number FROM runner_part_number WHERE session_ref=?1 AND mid=?2 AND part='text'",
+                rusqlite::params![reference, person_mid],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap() as u64;
+    // The citing turn's request showed the person's words under that number.
+    let shown = rig
+        .captures()
+        .into_iter()
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("TOOL_TURN cite the person.")
+        })
+        .expect("the citing turn's request");
+    assert!(
+        shown["body"]["messages"]
+            .to_string()
+            .contains(&format!("\u{a7}{tag}\u{a7}")),
+        "the request didn't show number {tag}: {shown}"
+    );
+    let keys = |rig: &Rig| -> Vec<String> {
+        rig.store
+            .with_read(|conn| {
+                conn.prepare(
+                    "SELECT call_key FROM harness_runner_tool_call WHERE session_ref=?1 ORDER BY changed_at",
+                )?
+                .query_map([&reference], |row| row.get(0))?
+                .collect()
+            })
+            .unwrap()
+    };
+    let cited_by = keys(&rig);
+    assert_eq!(cited_by.len(), 1, "{cited_by:?}");
+    let answer = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"tag": tag, "call_key": cited_by[0]}),
+        )
+        .await;
+    assert_eq!(answer["entry"], person, "{answer}");
+    assert_eq!(answer["entry"]["client_message_id"], "app-person-1");
+    assert_eq!(answer["entry"]["sender"], "occipital");
+    assert_eq!(answer["part"], 0, "{answer}");
+
+    // The provider cuts through the reply to the person's message, so later requests no
+    // longer carry it. The stand-in model makes a call in a `TOOL_TURN` only in a
+    // session's first turn with one; `EACH_TOOL` asks for one in any turn.
+    let person_ordinal = person["ordinal"].as_u64().unwrap();
+    let through = entries
+        .iter()
+        .find(|entry| entry["ordinal"].as_u64() == Some(person_ordinal + 1))
+        .unwrap_or_else(|| panic!("no reply after the person's message: {facts}"))["mid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut provider = binding.clone();
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec!["SUMMARY_MARKER of what came before.".into()],
+                    ),
+                },
+            ),
+            Edit::new(1, EditOp::Cut { through }),
+        ],
+    );
+    let accepted = rig
+        .call(&provider, "session.apply_view", json!({"view": view}))
+        .await;
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+    let after = rig
+        .turn(
+            &binding,
+            json!({"prompt": "EACH_TOOL after the cut.", "send_id": "tag-4"}),
+        )
+        .await;
+    assert_eq!(after["state"], "completed", "{after}");
+    let cut_request = rig
+        .captures()
+        .into_iter()
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("EACH_TOOL after the cut.")
+        })
+        .expect("the turn after the cut");
+    let carried = cut_request["body"]["messages"].to_string();
+    assert!(
+        carried.contains("SUMMARY_MARKER") && !carried.contains("PERSON_WORDS"),
+        "the cut didn't take the person's message out: {carried}"
+    );
+    // The citation made before the cut resolves as it did.
+    let again = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"tag": tag, "call_key": cited_by[0]}),
+        )
+        .await;
+    assert_eq!(again, answer);
+    // The call made after it never saw the number.
+    let after_cut = keys(&rig)
+        .into_iter()
+        .find(|key| *key != cited_by[0])
+        .expect("the call after the cut is recorded");
+    let body = json!({"method": "session.read",
+        "params": {"tag": tag, "call_key": after_cut}})
+    .to_string();
+    let refused = rig
+        .runner
+        .dispatch(&binding, body.as_bytes())
+        .await
+        .expect_err("a number the call's request never showed was answered");
+    assert_eq!(refused.code, "unknown_tag", "{refused:?}");
+    rig.running.shutdown().await;
+}
+
+/// A server reaching the vault through the module's relay loads the vault accessor plugin
+/// first, before the auth plugins and the Thalamus plugin. That plugin registers no hook,
+/// so it can't change a model request: the same turns, on a server with it and on one
+/// listing its plugins as before, send the stand-in model the same requests, path, headers
+/// and body (as JSON with its keys in order) alike. Only the headers no plugin sets and no
+/// two servers share are left out: the stand-in's own address (`host`), the trace ids
+/// OpenCode makes afresh for every request (`b3`, `traceparent`), and the project id
+/// (`x-opencode-project`), which OpenCode derives from the server's own session folder, a
+/// new folder for each server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_the_vault_accessor_plugin_changes_no_model_request() {
+    let mut sent = Vec::new();
+    for accessor in [false, true] {
+        let rig = Rig::start_relayed(if accessor { "vb-on" } else { "vb-off" }, accessor).await;
+        rig.provider.tool_replies.lock().unwrap().insert(
+            ("aft".into(), "bash".into()),
+            json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+        );
+        // OpenCode lists the plugins it loaded: the accessor plugin is there, active, only
+        // on the server that should load it.
+        let listed: Vec<Value> = server_api(&rig, "GET", "/api/plugin", None)["data"]
+            .as_array()
+            .cloned()
+            .expect("OpenCode lists its plugins")
+            .into_iter()
+            .filter(|plugin| plugin["id"] == "thalamus-vault-accessor")
+            .collect();
+        if accessor {
+            assert_eq!(listed.len(), 1, "{listed:?}");
+            assert_eq!(listed[0]["state"]["status"], "active", "{listed:?}");
+        } else {
+            assert!(listed.is_empty(), "{listed:?}");
+        }
+        let binding = rig.binding("ses_vaultbytes");
+        for (send_id, prompt) in [
+            ("bytes-1", "Say hello."),
+            ("bytes-2", "TOOL_TURN, then answer."),
+        ] {
+            let status = rig
+                .turn(
+                    &binding,
+                    json!({"prompt": prompt, "send_id": send_id, "model": model(),
+                        "plan": plan(&["aft", "prefrontal-core"])}),
+                )
+                .await;
+            assert_eq!(status["state"], "completed", "{status}");
+        }
+        sent.push(
+            rig.raw_captures()
+                .into_iter()
+                .map(|(path, mut headers, body)| {
+                    for own in ["host", "b3", "traceparent", "x-opencode-project"] {
+                        assert!(
+                            headers.remove(own).is_some(),
+                            "no {own} header: {headers:?}"
+                        );
+                    }
+                    (path, headers, body)
+                })
+                .collect::<Vec<_>>(),
+        );
+        rig.running.shutdown().await;
+    }
+    assert!(
+        sent[0].len() >= 3,
+        "the turns made fewer model requests than they should: {:?}",
+        sent[0]
+    );
+    assert_eq!(sent[0].len(), sent[1].len());
+    for (at, (before, with)) in sent[0].iter().zip(&sent[1]).enumerate() {
+        assert_eq!(
+            before, with,
+            "request {at} differs with the vault accessor plugin loaded"
+        );
+    }
+}
+
+// Sessions whose compaction provider has no view for the request a step would send.
+#[path = "tests_compaction_moved.rs"]
+mod compaction_moved;

@@ -65,12 +65,19 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::a_plan_named_sender_stops_a_running_pi_turn",
     # The same on a Pi head: each module-sent message names its send's own key.
     "thalamus-harness-module pi_head::open::tests::real_pi_module_messages_name_their_send_ids",
+    # The same Pi: a plan tool call's tag read answers the person's message its request
+    # showed under that number, with the app's client_message_id.
+    "thalamus-harness-module pi_head::open::tests::real_pi_tag_read_answers_a_person_message",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_plan_change_at_the_next_run",
     # The same Pi: a deferred plan change keeps the old surface on the same model and
     # applies at the run after the person switches Pi to another model.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_applies_a_deferred_plan_change_when_the_model_changes",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_passes_typed_and_sent_prompts_through_pre_user",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_renders_its_compaction_view_and_writes_a_marker",
+    # The same Pi: the prompt-size reading a notice carries names the view its request was
+    # rendered with, and still names the older view while a request rendered under a
+    # newer one is held in flight (`Conditions.last_prompt_view`).
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_a_reading_names_the_view_its_request_rendered_with",
     # The same Pi: a head adopted without a compaction provider gains one by a plan
     # change; the next run's first request asks the module again, Setup reaches the new
     # provider for the history already there, and the provider's view renders after.
@@ -81,6 +88,9 @@ LOCAL_HOST_BINARY = {
     # them (`token_family`).
     "thalamus-harness-module pi_head::open::tests::real_pi_head_pages_carry_a_steps_reasoning_estimate",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_sends_a_reminder_with_the_next_tool_result",
+    # The same Pi: a turn of two model steps queues one step hint per step, with the
+    # token counts Pi stored, ahead of the turn's end.
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step",
     # The same Pi: a head held and idle is exported for its move to Broca, as a copy of
     # its journal to the last complete line beside a side file of its sends; a waiting
     # send or a running turn refuses the export with nothing written.
@@ -88,6 +98,7 @@ LOCAL_HOST_BINARY = {
     # The same Pi: each tool call is served with its key and the times Pi stored its reply
     # and its result, and a ride is a notice on the result entry that carried it.
     "thalamus-harness-module pi_head::open::tests::real_pi_head_serves_call_keys_times_and_ride_notices",
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_lists_a_runs_tool_calls",
     # The same Pi: a live attach while a call runs first replays the running step's
     # controls (the reply's start and the call's start) before the display snapshot, and
     # a live attach with the run over replays nothing.
@@ -141,13 +152,23 @@ LOCAL_HOST_BINARY = {
     # tools, and reads them back.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sessions_each_get_their_own_plan_tools",
+    # A plan offering apply_patch and write but no edit, as the AFT tool provider's catalog
+    # does for GPT models, is admitted on a GPT model id, and its apply_patch call runs in
+    # the module with no permission prompt and its result reaching the model.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_without_edit_runs_its_apply_patch",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_renders_its_compaction_view",
+    # The prompt-size reading a notice carries names the view its request was rendered
+    # with, and still names the older view while a request rendered under a newer one is
+    # in flight (`Conditions.last_prompt_view`).
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_reading_names_the_view_its_request_rendered_with",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_every_row_kind_reads_a_part_digest_per_part_and_old_records_are_replaced",
     # A step whose thinking is billed only inside its output tokens (OpenCode 2 stores
     # `reasoning: 0`) reads on the provider's page with a reasoning estimate, the output
     # less its counted reply, and the page and every notice carrying token counts name the
     # tokenizer that counted them (`token_family`).
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_pages_carry_a_steps_reasoning_estimate",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_starts_without_a_turn_and_takes_its_first_send",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_start_refused_after_launch_leaves_no_session_it_created",
     # A head moved in with a long history is adopted within a few seconds while its
     # history is still being taken in, and the history then arrives whole and in order.
     # The head and a send after adopt answer within a few seconds too, and the send's run
@@ -182,7 +203,12 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_persons_steer_hands_back_a_waiting_call",
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_stop_all_ends_the_turn_and_stops_every_provider",
     "thalamus-harness-module runner::tests_call_yield::real_pi_the_persons_steer_hands_back_a_waiting_call",
+    "thalamus-harness-module runner::tests_call_yield::real_pi_a_steer_hands_back_a_waiting_call_only_once_pi_has_claimed_it",
     "thalamus-harness-module runner::tests_call_yield::real_pi_stop_all_ends_the_turn_and_stops_every_provider",
+    # The same hosts: the scope owner's urgent message (`yield: true`) hands back a waiting
+    # call with reason `urgent_notice`, whose late result then comes as a notice.
+    "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_owners_urgent_message_hands_back_a_waiting_call",
+    "thalamus-harness-module runner::tests_call_yield::real_pi_the_owners_urgent_message_hands_back_a_waiting_call",
     # PI_BIN (Pi 1.5.0) and python3: a Stop while a plan tool call is out answers within
     # seconds, rather than waiting on Pi's next model step until its deadline.
     "thalamus-harness-module runner::tests_call_yield::real_pi_stop_with_a_tool_call_out_ends_the_turn_promptly",
@@ -193,6 +219,10 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_step_with_nothing_new_asks_the_server_nothing",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_replay_reads_tool_calls_by_page",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_step_ends_its_run_without_a_model_call",
+    # A moved head whose applied view was dropped, and a request over the model's window
+    # whose ride brought no view, end `compaction_unavailable` with no model request.
+    "thalamus-harness-module runner::tests_opencode2_real::compaction_moved::real_opencode2_a_moved_head_whose_view_was_dropped_sends_the_model_nothing",
+    "thalamus-harness-module runner::tests_opencode2_real::compaction_moved::real_opencode2_a_request_over_the_window_a_ride_brought_no_view_for_sends_nothing",
     # A turn OpenCode itself fails after a model step, with a send queued behind it, ends
     # `error` with OpenCode's message within seconds, and the queued run completes; so
     # does a person's turn on a head, which has no send behind it.
@@ -218,6 +248,10 @@ LOCAL_HOST_BINARY = {
     # and a run lists its tool calls from its stored replies.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_send_listing_tool_result_first_rides_the_held_calls_result",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_runs_tool_calls_are_listed",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_persons_text_file_reaches_the_model_as_numbered_text",
+    # The same server: a turn of two model steps queues one step hint per step, with the
+    # token counts OpenCode stored, ahead of the turn's end.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_two_step_turn_publishes_a_step_hint_per_step",
     # The same server: a background command's completion a tool provider pushes, for a
     # session started by a send, reaches the model as AFT's notice text, riding the next
     # tool result or starting a run on an idle session, never as raw JSON.
@@ -239,12 +273,29 @@ LOCAL_HOST_BINARY = {
     # behind it: a stand-in auth plugin reads its share through the accessor the bridge
     # plugin installs, gets the vault's receipt field for field and not_found outside it.
     "thalamus-harness-module vault_relay::real_tests::real_opencode2_auth_plugin_reads_its_share_through_the_vault_relay",
+    # With the relay on, the vault accessor plugin loads first: in the logins the module runs
+    # before the server starts (a stand-in login method lists its share through it and is
+    # recorded done), and in the server, where a stand-in auth plugin finds the accessor while
+    # it loads and the Thalamus plugin installs no second one.
+    "thalamus-harness-module vault_relay::real_tests::real_opencode2_a_login_reaches_the_vault_through_the_accessor_plugin",
+    "thalamus-harness-module vault_relay::real_tests::real_opencode2_auth_plugins_find_the_vault_accessor_while_they_load",
+    # The same turns on a relayed server with and without the vault accessor plugin send the
+    # stand-in model the same requests: path, headers and body.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_the_vault_accessor_plugin_changes_no_model_request",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_marks_are_served_and_refused_before_any_write",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_view_dropping_a_ride_sends_its_result_without_it",
+    # The same server with the stand-in compaction provider: the session owner's sends
+    # marked notice (core's inbox bundles), steered in, started on an idle session or
+    # ridden on a tool result, reach session.entries as notices naming the owner.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_the_owners_notices_reach_compaction_as_notices",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",
     # Each module-sent message names its send's own key beside its sender on opted-in
     # reads and raw history, and an unkeyed send from a plan-named sender is refused.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_module_messages_name_their_send_ids",
+    # A plan tool call's tag read answers the person's message its request showed under
+    # that number, with the app's client_message_id, also after a cut took the message
+    # out of later requests; a call made after the cut gets unknown_tag.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tag_read_answers_a_person_message_through_a_cut",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back",
     # A stored photo reads back with media: "media_refs" as the descriptors media_ref, on
     # session.read and raw session.history, and its bytes by that ref's digest.
@@ -264,6 +315,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_model_switch_starts_no_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_selection",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_foreign_agent_is_refused_then_replaced",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_stopped_module_starts_no_server_for_a_late_operation",
     # The same server: an undo is confirmed by reading the runner's newest message by id
     # before history is rewritten, and a reply's streamed text starts no driver pass while
     # every event type a turn publishes is one the driver lists.
@@ -314,6 +366,7 @@ LOCAL_HOST_BINARY = {
     # takes its first message from a plan-named sender as an ordered delivery list, read
     # back by a plan-named reader.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_head_starts_idle_and_takes_its_first_message_from_a_plan_sender",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_start_refused_after_launch_leaves_no_session",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_head_refuses_another_plan_as_plan_drift",
     # The same rig with the module's gateway between Claude Code and an in-process stand-in
     # model, a stand-in vault and a stand-in router, as a module start wires them: a run's
@@ -547,6 +600,11 @@ LOCAL_BENCHMARKS = {
     # How long the media backfill's scan of OpenCode 2's own database takes, page by page,
     # over one session of 160,000 messages in OpenCode 2.2.3's shape, with --nocapture.
     "thalamus-harness-module opencode2::stored_media::tests::scan_cost_on_a_160000_message_session",
+    # What the media backfill costs when it gives OpenCode 2 records short of part digests
+    # the ones intake gives now, over one session of 100,000 messages: the start's naming,
+    # each step and the whole pass, and the longest read of the session meanwhile, with
+    # --nocapture.
+    "thalamus-harness-module runner::store::media_backfill::tests::part_digest_backfill_cost_on_100000_messages",
     # What reading a Pi head's journal costs at 1,000 and 150,000 entries, read by read:
     # time and bytes read, in release mode with --nocapture.
     "thalamus-harness-pi content::tests::journal_read_cost_at_1k_and_150k_entries",

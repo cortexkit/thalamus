@@ -193,7 +193,11 @@ impl Endpoint {
         value: Value,
     ) -> Result<Value, &'static str> {
         match path {
-            shim_v4::PI_PUSH_CLAIM => return self.push(reference, session, path, &value),
+            shim_v4::PI_PUSH_CLAIM => {
+                #[cfg(test)]
+                self.host.claim_held_for_test().await;
+                return self.push(reference, session, path, &value);
+            }
             // Pi's run state comes from Pi's own RPC events, but a stored entry can start
             // or end a run too, so the reports that bring entries make the runner look
             // again: a landed delivery, and each batch of stored entries (a prompt's entry
@@ -412,7 +416,7 @@ impl Endpoint {
         }
         // The session's live turn notes, which the extension hands to the auth plugin;
         // their rides leave the plan, so none is appended to its result.
-        if let Err(error) = self.runner.answer_turn_notes(reference, &mut answer) {
+        if let Err(error) = self.runner.answer_turn_notes(reference, &mut answer, model) {
             tracing::warn!(target: "pi_head", session = %reference, %error,
                 "a model step was refused: its turn notes could not be read");
             return Ok(json!({"refused": "tool_result_unrecorded"}));

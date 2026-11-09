@@ -609,6 +609,7 @@ struct Beside {
     send_id: Option<String>,
     speaks_for: Option<cortexkit_role_llm_runner::message_marks::SpeaksFor>,
     notice: bool,
+    keep: bool,
     tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
     notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
 }
@@ -650,6 +651,10 @@ pub(super) struct Entry<'a> {
     pub speaks_for: Option<cortexkit_role_llm_runner::message_marks::SpeaksFor>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub notice: bool,
+    /// The owner marked the notice as carrying the person's own words (llm-runner
+    /// `notice_keep`), served beside `notice` wherever it is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep: bool,
     /// The sends that rode this message's tool results, served only when the read asks
     /// for display facts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -715,7 +720,8 @@ impl RunMeta {
 /// The attested caller's grant on its next send (the `head_sender` group): every mode
 /// with interruption for the owner, the plan's grant for a sender the plan names, and
 /// none for anyone else. Only modes the session's runner takes are granted (`declared`,
-/// its `delivery_order_modes`).
+/// its `delivery_order_modes`), so the turn-note mode granted is the one it declares:
+/// `turn_system_cleared` or `turn_system` (`TURN_SYSTEM_CLEARED`).
 fn head_sender(
     binding: &Binding,
     session: &SessionRecord,
@@ -723,12 +729,18 @@ fn head_sender(
 ) -> Option<cortexkit_role_llm_runner::read::HeadSender> {
     use cortexkit_role_llm_runner::read::HeadSender;
     let modes = |idle_start: bool| {
-        ["tool_result", "turn_system", "steer", "idle_start"]
-            .into_iter()
-            .filter(|mode| idle_start || *mode != "idle_start")
-            .filter(|mode| declared.iter().any(|declared| declared == mode))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+        [
+            "tool_result",
+            "turn_system",
+            "turn_system_cleared",
+            "steer",
+            "idle_start",
+        ]
+        .into_iter()
+        .filter(|mode| idle_start || *mode != "idle_start")
+        .filter(|mode| declared.iter().any(|declared| declared == mode))
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
     };
     if session.owner.admits(binding) {
         return Some(HeadSender::for_owner(modes(true)));
@@ -794,6 +806,24 @@ fn encoded(delivery: &cortexkit_role_llm_runner::delivery_order::EntryDelivery) 
     serde_json::to_string(delivery).expect("an entry delivery is JSON")
 }
 
+/// How a legacy string send (one without a list) went in, as the contract maps the
+/// string onto its list (`delivery_order::legacy_equivalent`): a steer that joined the
+/// run in progress as `steer`; a queued send, or a steer that found no run and started
+/// one, as `idle_start`. Whether a steer joined is what the runner recorded when it took
+/// the send, in the send's delivery id (ending `:join` or `:start`). An interrupt has no list
+/// form, so it goes in under its own name. `None` for any other send.
+fn legacy_delivery(
+    send: &SendRecord,
+) -> Option<cortexkit_role_llm_runner::delivery_order::EntryDelivery> {
+    use cortexkit_role_llm_runner::delivery_order::{EntryDelivery, Mode};
+    match send.delivery.as_str() {
+        "steer" if send.delivery_id.ends_with(":join") => Some(EntryDelivery::new(Mode::Steer)),
+        "steer" | "queue" => Some(EntryDelivery::new(Mode::IdleStart)),
+        "interrupt" => serde_json::from_value(serde_json::json!({"mode": "interrupt"})).ok(),
+        _ => None,
+    }
+}
+
 /// Looks up the rich UI stamp an entry carries from its run id and role (llm-runner
 /// §9.17), `None` unless the read asked for stamps.
 type EntryStamp<'a> = dyn Fn(
@@ -824,8 +854,10 @@ impl Runner {
 
 impl Runner {
     /// How every delivered send of the session appears on a page, by the message id it
-    /// was written under: a send delivered with a tool result as its own entry, and an
-    /// ordered send the host wrote as the message its receipt names.
+    /// was written under: a send delivered with a tool result as its own entry, and any
+    /// other send, ordered or a legacy string, as the message its receipt names. Read only
+    /// when the host's messages are first stored, which is when an entry's delivery is
+    /// written; an entry already stored keeps the delivery it was stored with.
     pub(super) fn entry_deliveries(
         &self,
         sends: &[SendRecord],
@@ -847,10 +879,14 @@ impl Runner {
                 );
                 continue;
             }
-            if let Some(mode) = send.ordered.as_ref().and_then(|o| o.landed_as) {
+            let delivery = match send.ordered.as_ref() {
+                Some(ordered) => ordered.landed_as.map(EntryDelivery::new),
+                None => legacy_delivery(send),
+            };
+            if let Some(delivery) = delivery {
                 if let Ok(Some(receipt)) = ledger.record(&DeliveryId(send.delivery_id.clone())) {
                     if let Some(meta) = receipt.host_metadata {
-                        deliveries.insert(meta.message_id.0, encoded(&EntryDelivery::new(mode)));
+                        deliveries.insert(meta.message_id.0, encoded(&delivery));
                     }
                 }
             }
@@ -886,6 +922,11 @@ impl Runner {
     }
 
     pub(super) async fn read(&self, binding: &Binding, params: &Value) -> Result<String, Refusal> {
+        // A body carrying `tag` is the call-fixed tag selector (llm-runner `tag_read`),
+        // never a page request.
+        if super::tag_read::is_selector(params) {
+            return self.tag_read(binding, params).await;
+        }
         // A caller written for llm-runner 0.7 still names the history line it read from
         // (`lineage_id`); it is ignored, and an `after_mid` without `history_version` is
         // refused like any other stale cursor.
@@ -1177,6 +1218,7 @@ impl Runner {
                 send_id: beside.send_id,
                 speaks_for: beside.speaks_for,
                 notice: beside.notice,
+                keep: beside.keep,
                 notices: beside.notices,
                 tool_times: beside.tool_times,
                 completed_at: completed_at.or(beside.completed_at),
@@ -1578,6 +1620,7 @@ impl Runner {
             }
             beside.speaks_for = facts.marks.speaks_for;
             beside.notice = facts.marks.notice;
+            beside.keep = facts.marks.keep;
         }
         if !options.display_facts {
             return Ok(beside);
@@ -1770,6 +1813,7 @@ impl Runner {
             send_id: beside.send_id,
             speaks_for: beside.speaks_for,
             notice: beside.notice,
+            keep: beside.keep,
             notices: beside.notices,
             tool_times: beside.tool_times,
             completed_at: completed_at.or(beside.completed_at),
@@ -1939,7 +1983,8 @@ impl Runner {
         if let Some(model) = self.head_model(&session_ref, &session).await? {
             meta = meta.with_model(model);
         }
-        let declared = super::delivery_describe(&session.harness)
+        let declared = self
+            .delivery_describe(&session.harness)
             .delivery_order_modes
             .unwrap_or_default();
         if let Some(sender) = head_sender(binding, &session, &declared) {

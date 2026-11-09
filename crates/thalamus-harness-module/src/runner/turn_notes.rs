@@ -1,21 +1,24 @@
-//! Turn notes: the `turn_system` delivery mode (llm-runner `delivery_order`) on a host
-//! whose plugin renders each model request itself and asks the module first (OpenCode 2,
-//! Pi), and whose Anthropic auth plugin writes the provider request.
+//! Turn notes: the turn-scoped system reminder a send can go out as (llm-runner
+//! `delivery_order`) on a host whose plugin renders each model request itself and asks
+//! the module first (OpenCode 2, Pi), and whose Anthropic auth plugin writes the provider
+//! request. Its delivery list mode is `turn_system_cleared`, the contract's name for it
+//! since llm-runner 0.8.29, while `TURN_SYSTEM_CLEARED` is on, as it ships, and
+//! `turn_system` while it is off; the note itself is the same either way.
 //!
 //! A note is a send's text that goes out as a turn-scoped system message placed right
 //! after the tool results a model request carries; the provider clears it at the next
 //! user message. The runner decides and remembers; the auth plugin renders. At a model
 //! request that sends a tool result for the first time, a send whose list reaches
-//! `turn_system` before any other mode possible there lands as a note when all of these
+//! the note mode before any other mode possible there lands as a note when all of these
 //! hold: the send's text was rendered from a plan template (only plan-vouched text may go
 //! out with system authority), the text fits the auth plugin's limit
 //! ([`MAX_TEXT_BYTES`]), and the auth plugin has reported that the request's model takes
 //! turn notes. Otherwise the list falls through to its next mode, as
-//! `delivery_order::choose` does, and a list naming only `turn_system` stays queued.
+//! `delivery_order::choose` does, and a list naming only the note mode stays queued.
 //!
 //! A landed note keeps the same record a `tool_result` send keeps (`request_rides`): the
-//! tool call it follows, its exact text and when it landed, with `landed_as:
-//! "turn_system"`. It writes no transcript entry, and its record is never changed
+//! tool call it follows, its exact text and when it landed, with `landed_as` naming the
+//! note mode. It writes no transcript entry, and its record is never changed
 //! afterwards, so every later request lists the same note after the same call with the
 //! same bytes. The earlier part of each request then stays byte for byte what the
 //! provider already saw, which its prompt cache, and the signatures it puts on a model's
@@ -29,7 +32,10 @@
 //! request, so a note missing from a later list would vanish from that request and break
 //! its cache. A note stops being listed only once the request no longer renders its call's
 //! result (a compaction view dropped that turn), or once the auth plugin reported it
-//! skipped. Notes are never appended to the tool result as a ride's text is.
+//! skipped. Notes are never appended to the tool result as a ride's text is. A note that
+//! landed as `turn_system_cleared` also follows the compaction view library's rule for
+//! that form (`render::cleared_ride`): a request to a model the auth plugin reported
+//! takes no notes leaves it out ([`lists_note`]).
 //!
 //! The auth plugin reports through the routing accessor's `report`, which the plugin
 //! forwards with the session's id: `{kind: "turn_notes_supported", model, supported}`,
@@ -83,6 +89,12 @@ impl Support {
     pub(crate) fn supports_current(&self) -> bool {
         self.supports(self.current.as_deref())
     }
+
+    /// Whether the auth plugin reported that `model` takes no turn notes. A model it
+    /// never reported, or no model at all, is not known to take none.
+    pub(crate) fn takes_none(&self, model: Option<&str>) -> bool {
+        model.and_then(|model| self.models.get(model)) == Some(&false)
+    }
 }
 
 /// The auth plugin left a note out of a request, as it reported: `reason` exactly as
@@ -111,9 +123,39 @@ pub(crate) fn eligible(ordered: &super::delivery::OrderedSend, text: &str) -> bo
 
 /// Whether a landed send went out as a note rather than appended to its tool result.
 pub(crate) fn is_note(send: &SendRecord) -> bool {
+    note_mode(send).is_some()
+}
+
+/// The mode a note landed as, recorded once when it landed: `turn_system_cleared`, the
+/// name OpenCode 2 and Pi give their notes while `TURN_SYSTEM_CLEARED` is on, or
+/// `turn_system` while it is off. `None` for a send that isn't a note. Both are the
+/// same cleared system message, placed the same way; only the name a reader is served
+/// differs, and a note keeps the name it landed under.
+pub(crate) fn note_mode(send: &SendRecord) -> Option<Mode> {
     send.ordered
         .as_ref()
-        .is_some_and(|ordered| ordered.landed_as == Some(Mode::TurnSystem))
+        .and_then(|ordered| ordered.landed_as)
+        .filter(|mode| matches!(mode, Mode::TurnSystem | Mode::TurnSystemCleared))
+}
+
+/// Whether a request lists the note `send` landed as, by the compaction view library's
+/// rule for a ride delivered as `turn_system_cleared` (`render::cleared_ride`): listed,
+/// for the auth plugin to place as a cleared system message, where the route may clear
+/// it (`route_clears`), and left out everywhere else, never appended to its result or
+/// sent as a lasting system message. Whether a route clears is finally the auth plugin's
+/// call as it writes the request: it places a listed note only on a model it confirms.
+/// A note that landed as `turn_system` is listed as it always was, so a request carries
+/// exactly the notes earlier requests carried; the auth plugin places it the same way.
+fn lists_note(send: &SendRecord, route_clears: bool) -> bool {
+    use cortexkit_compaction_view::render::{cleared_ride, RideRender};
+    use cortexkit_role_compaction::part::RideForm;
+    match note_mode(send) {
+        Some(Mode::TurnSystemCleared) => {
+            cleared_ride(RideForm::TurnSystemCleared, route_clears) == RideRender::Cleared
+        }
+        Some(_) => true,
+        None => false,
+    }
 }
 
 /// The provider's id for the tool call a landing follows, as the request body carries
@@ -183,11 +225,16 @@ fn ride_send_ids(items: &Value) -> std::collections::BTreeSet<String> {
 }
 
 /// The notes a request lists, in landing order: those of `sends` (the session's note
-/// sends) that the request's plan rendered and that no skip ended.
-fn listed(sends: &[SendRecord], rendered: &std::collections::BTreeSet<String>) -> Vec<TurnNote> {
+/// sends) that the request's plan rendered, that no skip ended, and that the request's
+/// route renders ([`lists_note`], `route_clears`).
+fn listed(
+    sends: &[SendRecord],
+    rendered: &std::collections::BTreeSet<String>,
+    route_clears: bool,
+) -> Vec<TurnNote> {
     let mut notes: Vec<(&SendRecord, &Landing)> = sends
         .iter()
-        .filter(|send| is_note(send) && rendered.contains(&send.send_id))
+        .filter(|send| lists_note(send, route_clears) && rendered.contains(&send.send_id))
         .filter(|send| {
             send.ordered
                 .as_ref()
@@ -207,19 +254,22 @@ fn listed(sends: &[SendRecord], rendered: &std::collections::BTreeSet<String>) -
 }
 
 impl Runner {
-    /// The live notes a model request lists, in landing order, given the items of the
-    /// plan it renders from (its compaction plan, or the rides-only plan of a session
-    /// without one). The notes' own rides are taken out of those items: the auth plugin
-    /// places a note itself, and the host plugin must not also append it to the tool
-    /// result as it appends a ride's text. A note is listed only while the plan renders
-    /// it as a ride on its call's result, so only the sends the plan's rides name are
-    /// read: what a request reads follows its plan, never the notes and tool-result sends
-    /// the session gathered over its life. A request with no plan, or a plan with no
-    /// rides, reads nothing.
+    /// The live notes a model request to `model` lists, in landing order, given the items
+    /// of the plan it renders from (its compaction plan, or the rides-only plan of a
+    /// session without one). The notes' own rides are taken out of those items: the auth
+    /// plugin places a note itself, and the host plugin must not also append it to the
+    /// tool result as it appends a ride's text. A note is listed only while the plan
+    /// renders it as a ride on its call's result, so only the sends the plan's rides name
+    /// are read: what a request reads follows its plan, never the notes and tool-result
+    /// sends the session gathered over its life. A request with no plan, or a plan with no
+    /// rides, reads nothing. A note that landed as `turn_system_cleared` is left out of a
+    /// request to a model the auth plugin reported takes no notes ([`lists_note`]); only
+    /// then is the session record read.
     pub(crate) fn request_turn_notes(
         &self,
         session_ref: &str,
         items: Option<&mut Value>,
+        model: Option<&str>,
     ) -> Result<Vec<TurnNote>, Error> {
         let Some(items) = items else {
             return Ok(Vec::new());
@@ -238,17 +288,26 @@ impl Runner {
         let ids: std::collections::BTreeSet<&str> =
             sends.iter().map(|send| send.send_id.as_str()).collect();
         let rendered = take_note_rides(items, &ids);
-        Ok(listed(&sends, &rendered))
+        let cleared = sends
+            .iter()
+            .any(|send| note_mode(send) == Some(Mode::TurnSystemCleared));
+        let route_clears = !cleared
+            || !self
+                .session(session_ref)
+                .map_err(|refusal| refusal.message)?
+                .is_some_and(|session| session.turn_notes.takes_none(model));
+        Ok(listed(&sends, &rendered, route_clears))
     }
 
-    /// Puts the live notes a model request lists in its answer, `turn_notes`, given the
-    /// answer's plan (`plan` or `ride_plan`), whose own note rides are taken out. A step
-    /// answer always carries the member, an empty list when there are none, so the
-    /// plugin's per-session copy never outlives a note's end.
+    /// Puts the live notes a model request to `model` lists in its answer, `turn_notes`,
+    /// given the answer's plan (`plan` or `ride_plan`), whose own note rides are taken
+    /// out. A step answer always carries the member, an empty list when there are none,
+    /// so the plugin's per-session copy never outlives a note's end.
     pub(crate) fn answer_turn_notes(
         &self,
         session_ref: &str,
         answer: &mut Value,
+        model: Option<&str>,
     ) -> Result<(), Error> {
         let items = if answer.get("plan").is_some() {
             answer["plan"].get_mut("items")
@@ -257,7 +316,7 @@ impl Runner {
                 .get_mut("ride_plan")
                 .and_then(|plan| plan.get_mut("items"))
         };
-        let notes = self.request_turn_notes(session_ref, items)?;
+        let notes = self.request_turn_notes(session_ref, items, model)?;
         answer["turn_notes"] = serde_json::to_value(notes)?;
         Ok(())
     }
@@ -424,7 +483,7 @@ mod tests {
         let sends = [note("waited", "toolu_2", 20), note("landed", "toolu_1", 10)];
         let rendered = std::collections::BTreeSet::from(["waited".to_owned(), "landed".to_owned()]);
         assert_eq!(
-            listed(&sends, &rendered),
+            listed(&sends, &rendered, true),
             [
                 TurnNote {
                     after_tool_use_id: "toolu_1".into(),
@@ -438,7 +497,7 @@ mod tests {
         );
         // A note the request's plan no longer renders (its turn left the view) is not listed.
         let only = std::collections::BTreeSet::from(["waited".to_owned()]);
-        assert_eq!(listed(&sends, &only).len(), 1);
+        assert_eq!(listed(&sends, &only, true).len(), 1);
     }
 
     /// A model request reads only the notes its plan renders as rides. Notes whose turns
@@ -480,7 +539,10 @@ mod tests {
         let mut items = json!([{"item": "entry", "mid": "e1", "parts": [{"id": "1", "rides": [
             {"index": 0, "send_id": "note-49"}, {"index": 1, "send_id": "ride"}]}]}]);
         crate::runner::store::records::take_cost();
-        let notes = f.runner.request_turn_notes(&key, Some(&mut items)).unwrap();
+        let notes = f
+            .runner
+            .request_turn_notes(&key, Some(&mut items), None)
+            .unwrap();
         let decoded = crate::runner::store::records::take_cost().decoded[0];
         assert_eq!(
             notes,
@@ -495,7 +557,11 @@ mod tests {
             json!([{"item": "entry", "mid": "e1", "parts": [{"id": "1", "rides": [
                 {"index": 1, "send_id": "ride"}]}]}])
         );
-        assert!(f.runner.request_turn_notes(&key, None).unwrap().is_empty());
+        assert!(f
+            .runner
+            .request_turn_notes(&key, None, None)
+            .unwrap()
+            .is_empty());
         assert_eq!(crate::runner::store::records::take_cost().decoded[0], 0);
     }
 

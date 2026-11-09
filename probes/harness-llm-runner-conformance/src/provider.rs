@@ -164,6 +164,50 @@ fn system_text_of(text: &str, tools: &Value) -> Value {
     json!({"text":text,"item_digest":digest,"preflight_digest":digest,"tool_names":names})
 }
 
+/// Write a module's daemon-attested identity (its id and launch nonce) to `path`, owner
+/// only, for the test process to open routes in that module's name.
+fn write_identity(
+    path: &std::path::Path,
+    id: &str,
+    nonce: Value,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(
+        serde_json::to_string(&json!({"module_id":id,"launch_nonce":nonce}))?.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// The module the owner's scope admits as a carrier to the harness, beside the owner
+/// itself (the adapter's `scoped_session_start_stamps` names it).
+const SCOPE_CARRIER: &str = "conformance-sender";
+
+/// The compaction provider's answer to one compaction-provider (v2) request, which the
+/// runner sends on the route it opens for a session whose plan names this module in its
+/// `compaction_item`. It is the smallest faithful provider: Setup is answered `ready`, so
+/// the provider manages the session and its model requests show part numbers; a notice
+/// is acknowledged; a ride brings no view, so each request goes out with the view the
+/// runner already has. It never summarizes. Any other method is refused by name.
+fn compaction_answer(body: &Value, ty: &mut FrameType) -> Value {
+    match body["method"].as_str() {
+        Some("compaction.setup") => json!({"answer": "ready"}),
+        Some("compaction.notice") => json!({"answer": "received"}),
+        Some("compaction.ride") => json!({"answer": "nothing"}),
+        other => {
+            *ty = FrameType::Error;
+            json!({"code": "invalid_request",
+                "message": format!("the conformance compaction provider serves no {other:?}")})
+        }
+    }
+}
+
 fn scripted_tool_result(result: Value) -> Value {
     if let Some(result) = result.get(MCP_RESULT) {
         return result.clone();
@@ -223,7 +267,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Under protocol 0.34 a route bind carries no project, and the runner takes a
         // new session's folder only from its scope, so the owner's scope names it.
         let workdir = std::env::var("CONFORMANCE_WORKDIR")?;
-        let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":"conformance","scope_epoch":1,"kind":"head","workdir":workdir,"carriers":[{"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction"]}]}]});
+        let mut carriers = vec![
+            json!({"principal":{"kind":"reserved","module_id":"thalamus-harness"},"targets":["conformance-tools","conformance-compaction"]}),
+        ];
+        // The owner's scope also admits one other module as a carrier to the harness, so
+        // a case can open a non-owner's route under the owner's plain scope (the adapter's
+        // `scoped_session_start_stamps`). The daemon stamps that route with the carrier as
+        // its principal and the owner's scope. The compaction provider is admitted to the
+        // harness too, as a session's compaction provider calls back the runner under the
+        // session's scope (`compaction-runner/v1`, such as `session.entries`).
+        if id == "conformance-owner" {
+            carriers.push(json!({"principal":{"kind":"reserved","module_id":SCOPE_CARRIER},"targets":["thalamus-harness"]}));
+            carriers.push(json!({"principal":{"kind":"reserved","module_id":"conformance-compaction"},"targets":["thalamus-harness"]}));
+        }
+        let sync = json!({"op":"scope.sync","generation":1,"scopes":[{"ref":"conformance","scope_epoch":1,"kind":"head","workdir":workdir,"carriers":carriers}]});
         write_frame(
             &mut stream,
             &Frame::build(
@@ -236,6 +293,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             )?,
         )
         .await?;
+    }
+    // The compaction provider publishes its daemon-attested identity as the scope owners
+    // do, so the adapter can make the provider's `compaction-runner/v1` reads in its name.
+    if id == "conformance-compaction" {
+        if let Ok(path) = std::env::var("CONFORMANCE_IDENTITY") {
+            write_identity(&PathBuf::from(path), &id, json!(nonce.value()))?;
+        }
     }
     let (mut reader, writer) = stream.into_split();
     let writer = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
@@ -253,18 +317,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             if response["results"][0]["outcome"] != "created" {
                 return Err(format!("scope sync failed: {response}").into());
             }
-            let path = PathBuf::from(std::env::var("CONFORMANCE_IDENTITY")?);
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(path)?;
-            file.write_all(
-                serde_json::to_string(&json!({"module_id":id,"launch_nonce":nonce.value()}))?
-                    .as_bytes(),
+            write_identity(
+                &PathBuf::from(std::env::var("CONFORMANCE_IDENTITY")?),
+                &id,
+                json!(nonce.value()),
             )?;
             continue;
         }
@@ -332,6 +388,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 json!({"status":"ok","reason":null,"metrics":{}})
             } else if id == "conformance-tools" && body["name"] == "late_results.ack" {
                 json!({})
+            } else if id == "conformance-tools" && body["name"] == "tool.yield" {
+                // A hand-back of a held call: the test process keeps the request and
+                // answers it, after the case's release when the fixture withholds it.
+                match post("/tool-yield", &json!({"request": body})).await {
+                    Ok((true, answer)) => answer,
+                    _ => {
+                        ty = FrameType::Error;
+                        json!({"code":"invalid_request","message":"scripted call-yield fixture unavailable"})
+                    }
+                }
+            } else if id == "conformance-tools" && body["name"] == "tool.withdraw" {
+                // Kept for the call-yield observations; the answer stays the empty one
+                // this provider gives any request it doesn't serve.
+                let _ = post("/tool-withdraw", &json!({"request": body})).await;
+                json!({})
+            } else if id == "conformance-compaction" && body["method"].is_string() {
+                compaction_answer(&body, &mut ty)
             } else if matches!(
                 body["name"].as_str(),
                 Some("user_command.invoke" | "late_results")
@@ -385,6 +458,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     catalog["tools"][0]["result_format"] = json!(
                         cortexkit_role_tool_provider::result::ResultFormat::ToolResultV1.as_str()
                     );
+                    // A call-yield case's plan asks for tools that can hand back: each
+                    // carries the `call.yield/v1` tag, as the plan's composition lists it.
+                    if body["arguments"]["params"]["call_yield"] == true {
+                        catalog["tools"][0]["capabilities"] =
+                            json!([cortexkit_role_tool_provider::CALL_YIELD_TOOL_TAG]);
+                    }
                     // A tool item listing `tool_names` gets exactly those tools, in the
                     // scripted tool's shape: the kit's structured output cases offer
                     // `submit_result` beside it to see the runner refuse that name.
@@ -472,8 +551,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{http_body, scripted_tool_result, MCP_RESULT};
+    use super::{compaction_answer, http_body, scripted_tool_result, MCP_RESULT};
     use serde_json::json;
+    use subc_protocol::FrameType;
+
+    #[test]
+    fn the_compaction_provider_is_ready_acknowledges_and_brings_no_view() {
+        for (method, answer) in [
+            ("compaction.setup", json!({"answer": "ready"})),
+            ("compaction.notice", json!({"answer": "received"})),
+            ("compaction.ride", json!({"answer": "nothing"})),
+        ] {
+            let mut ty = FrameType::Response;
+            assert_eq!(
+                compaction_answer(&json!({"method": method, "params": {}}), &mut ty),
+                answer
+            );
+            assert_eq!(ty, FrameType::Response);
+        }
+        let mut ty = FrameType::Response;
+        let refusal = compaction_answer(&json!({"method": "compaction.fold"}), &mut ty);
+        assert_eq!(ty, FrameType::Error);
+        assert_eq!(refusal["code"], "invalid_request");
+    }
 
     #[test]
     fn scripted_string_outputs_keep_exact_bytes_and_marker_prefixes() {

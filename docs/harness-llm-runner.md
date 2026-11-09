@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.8.19` in `Cargo.toml`), for OpenCode 2
+`cortexkit-role-llm-runner` (pinned at `=0.8.31` in `Cargo.toml`), for OpenCode 2
 sessions and Pi heads alike. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
@@ -25,13 +25,14 @@ from that harness's lists in `runner.rs`, and the `role.describe` tests pin them
 | Member | OpenCode 2 sessions | Pi heads |
 |---|---|---|
 | major | `llm-runner/v1`, stability `alpha` | the same |
-| ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `session.export`, `session.stop_all`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.export`, `session.stop_all` |
-| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `history_intake`, `call_yield`, `stop_all`, `fork_answer` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `finish_reason`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `notices`, `message_marks`, `head_selection`, `call_yield`, `stop_all` |
-| `delivery_order_modes` | `tool_result`, `turn_system`, `steer`, `idle_start` | the same |
+| ops | `role.describe`, `session.baseline`, `session.send`, `session.send_status`, `send.status`, `session.read`, `session.history`, `session.head`, `run.result`, `run.status`, `run.cancel`, `session.retract`, `session.subscribe`, `session.user_command`, `session.user_command_status`, `session.adopt`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `session.upload_begin`, `session.upload_append`, `session.upload_status`, `session.upload_commit`, `session.media_read`, `session.output_refs`, `session.output_ref_read`, `run.tool_calls`, `session.export`, `session.stop_all`, `session.fork_prepare`, `session.fork_ask`, `session.fork_end` | `role.describe`, `session.baseline`, `session.adopt`, `session.send`, `session.send_status`, `send.status`, `run.status`, `run.result`, `session.read`, `session.head`, `session.history`, `session.subscribe`, `run.cancel`, `session.refresh`, `session.refresh_policy`, `session.flush_prefix`, `run.tool_calls`, `session.export`, `session.stop_all` |
+| capabilities | `plans`, `adopt`, `queue`, `steer`, `interrupt`, `interrupt_reason`, `retract`, `send_status`, `run_status`, `run_ops`, `run_usage`, `session_usage`, `finish_reason`, `step_events`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `head_sender`, `sender_succession`, `app_readers`, `transcript_reads`, `host_history`, `history_display`, `read_display_facts`, `client_message_id`, `streaming`, `live_events`, `message_senders`, `send_ids`, `call_identity`, `run_tool_calls`, `attachments`, `media_only_send`, `media_refs`, `output_refs`, `max_steps`, `max_output_tokens`, `no_tools`, `turn_directives`, `user_commands`, `rich_ui_stamp`, `system_text_default`, `retention`, `session_change`, `refresh_relaunch`, `plan_notes`, `head_selection`, `notices`, `message_marks`, `notice_keep`, `tag_read`, `history_intake`, `call_yield`, `notice_yield`, `stop_all`, `fork_answer`, `admission_reports` | `plans`, `adopt`, `queue`, `send_status`, `run_status`, `run_ops`, `transcript_reads`, `host_history`, `history_display`, `app_readers`, `sender_succession`, `read_display_facts`, `client_message_id`, `finish_reason`, `step_events`, `live_events`, `live_ids`, `message_senders`, `send_ids`, `steer`, `run_cancel`, `run_cancel_by_interrupt`, `delivery_order`, `session_change`, `refresh_relaunch`, `call_identity`, `run_tool_calls`, `notices`, `message_marks`, `notice_keep`, `tag_read`, `head_selection`, `call_yield`, `notice_yield`, `stop_all`, `admission_reports` |
+| `delivery_order_modes` | `tool_result`, `turn_system_cleared`, `steer`, `idle_start` (`turn_system` in place of `turn_system_cleared` only with `runner::TURN_SYSTEM_CLEARED` off; see Sends and runs) | the same |
 | `max_bytes` | default 1 MiB, maximum 3 MiB | the same |
 | `session_capabilities_from` | `admission` | the same |
 | `retention` | `max_seconds` 31,536,000 (one year), `delete_within_ms` 300,000 | not declared |
 | `fork_idle_s` | 600 | not declared |
+| `step_events` | `{granularity: "per_completed_step", history_key: "harness"}` (see [Step hints](harness-session-events.md#step-hints-stepfinishedv1)) | the same |
 | `step_hooks` | `["pre_user"]` | `["pre_user"]` |
 | `extensions` | `["harness.host_start"]` | none |
 
@@ -55,10 +56,19 @@ auth plugin reads the policy, which none does by default (see
 - **OpenCode 2 workers.** The first `session.send` admits the session: the runner checks
   and fetches the plan (below), creates the native session on the shared server and
   freezes the plan in the session record.
-- **OpenCode 2 heads.** `harness.host_start {send_id, plan, model}`, an extension outside
-  the role, starts the head for the native session the route is bound to and applies
-  its plan. It records the caller as owner, writes no message and starts no run;
-  `session.adopt` then confirms the same plan. An exact repeat replays the first reply.
+- **OpenCode 2 heads.** `harness.host_start {send_id, plan, model}` (llm-runner §9.5.1),
+  a harness operation outside the role's ops that `role.describe` advertises in its
+  `extensions`, starts the head for the native session the route is bound to and
+  applies its plan. It records the caller as owner, writes no message and starts no
+  run; `session.adopt` then confirms the same plan. An exact repeat replays the first
+  reply, and an identical start sent while the first is still under way waits for it
+  and replays its reply too: starts and sends of one session are taken one at a time.
+  Claude Code heads start the same way; Pi heads never do (their Pi attaches itself).
+- **Refused starts.** A refused start records nothing. When the refusal comes after the
+  host launched the session (Claude Code couldn't declare it for billing, say), the
+  launch is undone: a host session the launch created is deleted, and one the host
+  already held (a head moved in with its history) is left as it was, for the next start
+  to take up.
 - **Pi heads.** The module runs each listed head's Pi headless, and the Thalamus
   extension in it opens the session (see the
   [architecture](../ARCHITECTURE.md#a-pi-head)); the module asks core for its plan then.
@@ -146,13 +156,27 @@ prompt.
   none is running. On OpenCode 2, `interrupt` stops the running turn and starts the
   message. A delivery list may put `tool_result` first: the send then rides the next tool
   result a model request carries and is served as a notice on the message holding that
-  result, with no transcript entry of its own. A list may put `turn_system` first: at
-  that same request, a send rendered from a plan template goes out as a turn note, a
-  turn-scoped system message the session's Anthropic auth plugin places after that
-  tool result, once the plugin has reported that the request's model takes notes;
-  otherwise the list falls through to its next mode. A note is also served as a notice
-  on that message, with `delivered_as: "turn_system"`, and the plugins list every live
-  note through the routing accessor's `turn_notes()`.
+  result, with no transcript entry of its own. A list may put `turn_system_cleared`
+  first: at that same request, a send rendered from a plan template goes out as a turn
+  note, a turn-scoped system message the session's Anthropic auth plugin places after
+  that tool result and the provider clears at the next user message, once the plugin has
+  reported that the request's model takes notes; otherwise the list falls through to its
+  next mode. A note is also served as a notice on that message, with
+  `delivered_as: "turn_system_cleared"`, and its live `notice_delivered` event carries
+  the same `delivered_as`; a ride's event leaves the member out, which means
+  `tool_result`. The plugins list every live note through the routing accessor's
+  `turn_notes()`, except on a request to a model the auth plugin reported takes no
+  notes, which leaves the note out.
+- **`turn_system_cleared` and `turn_system`.** OpenCode 2 and Pi declare
+  `turn_system_cleared`, llm-runner 0.8.29's name for the turn note, and not
+  `turn_system` (`runner::TURN_SYSTEM_CLEARED`, on), and the owner's `session.head`
+  grant lists the same modes. A list naming `turn_system` goes out by its next mode, and
+  one naming only `turn_system` is refused `delivery_unsupported`. Notes that landed as
+  `turn_system` on a build with the switch off keep that name and are listed as before.
+  Send records store the name `turn_system_cleared`, so a build with the switch on may
+  roll back only to a build with llm-runner 0.8.29's decoders or later. With the switch
+  off, these hosts declare `turn_system` in its place, and a send naming
+  `turn_system_cleared` before a declared mode is admitted and stored without that name.
 - **Hooks.** The plan's `pre_user` hooks run in plan order on every prompt the runner
   writes, and on every message a person types into the host, before it is stored.
 - **Receipts.** Each send is a delivery in the module's ledger (see the
@@ -166,8 +190,11 @@ prompt.
 - **Uploads** (OpenCode 2). `session.upload_begin`, `_append`, `_status` and `_commit`
   stage a file for a send, verified by size and SHA-256 before it can be sent. A send's
   uploads go into its prompt as OpenCode's inline files, refused by name when the model's
-  listed input kinds lack their type. `session.media_read` reads stored media by digest,
-  only for digests the session's history references.
+  listed input kinds lack their type. A `text/plain` file is the exception: OpenCode sends
+  it to the model as text (a line naming the file, then its text), so every model takes
+  one, and under a compaction provider it is numbered as any text part is.
+  `session.media_read` reads stored media by digest, only for digests the session's
+  history references.
 - **Media references** (OpenCode 2). A `session.read` or raw `session.history` read with
   `media: "media_refs"` serves each message as an inline read does, with the same pages
   and limits, except that a photo or file holding its own bytes becomes, in place, the
@@ -188,6 +215,19 @@ prompt.
   session as a notice from that provider naming the call, and a restarted module still
   delivers it. A queued message, a notice, a relayed peer message or a message from an
   unmarked sender never hands a call back. Stop still reaches the provider as a cancel.
+- **Urgent hand-back** (`notice_yield`, both hosts). The session's scope owner, which
+  composes the plan, may mark its own sender entry `yields: true`; the mark on any other
+  entry is refused `invalid_params` naming `plan.senders[i].yields`, whether the plan comes
+  with the session's first send, a `session.refresh` or a Pi head's start, before the
+  plan's providers are asked for anything. A send carrying `yield: true` from that sender,
+  steering first (`"steer"`, or a list starting with it), hands back the session's waiting
+  calls exactly as the person's steer does, with `tool.yield` reason `urgent_notice`; it
+  may also carry `notice: true` or `speaks_for`. From any other sender, or with any other
+  delivery, `yield: true` is refused `invalid_params` naming `yield` before anything is
+  written. A call already asked to hand back, for either reason, is never asked again.
+  With no call waiting, the send is an ordinary steer. A handed-back call's late result
+  reaches the model as the same notice for either reason, which says the call was handed
+  back so a new message could go in.
 - **Stop everything** (`stop_all`, both hosts). `session.stop_all {request_id, run_id?}`,
   from the owner or a plan sender granted `interrupt`, ends the addressed run (or the
   running one) as an immediate `run.cancel` does. Once that run's end is stored, it asks
@@ -208,8 +248,22 @@ prompt.
   most recent admission. Its `retry_at_ms` is the run's recorded end plus the wait the
   provider asked for, or plus 5 seconds when it named none, read only from the error's
   structured class, status and wait, never from its text. That holds for every sign-in
-  method. The run's end then releases each of its admissions with `run_finished`. A run
-  routing admitted nothing for sends nothing.
+  method. A run that ends on a rate limit (an HTTP 429, or OpenCode 2's rate-limit type)
+  sends nothing more when routing already heard of it as `account_limit_exhausted` on
+  that admission. When it didn't, as when an auth plugin reports no limit for a plain
+  rate limit (its `exhausted` report counts only when it names a 5-hour or 7-day
+  window), the run's end sends `transient_backoff` on that admission instead, timed the
+  same way, and the module logs which session, run and provider it was for. A run that ends because the provider refused its credential (class
+  `auth_required` with an HTTP 401 or 403, or OpenCode 2's `provider.auth` type) becomes
+  `credential_refused` on that same admission, only when routing's `account_for` answer
+  named the admitted credential's method as `apikey` (pooled keys included), so routing
+  stops handing that key out. A refused subscription sign-in (`oauth`, `chatgpt`,
+  `antigravity`) needs signing in again and sends nothing, and so does an admission whose
+  answer named no method, since its kind can't be told. The run's end then releases each
+  of its admissions with `run_finished`. A run routing admitted nothing for sends nothing.
+  Since every admission is the runner's own and routing hears each of these from it,
+  OpenCode 2, Pi and Claude Code sessions declare `admission_reports` (llm-runner
+  contract §9.3.3, in `cortexkit-role-llm-runner`'s CONTRACT.md), so the session's owner need not report them or wall the accounts off itself.
 
 ## Session cache policy (`cache_policy`)
 
@@ -265,7 +319,7 @@ reports move.
   the next touch, and a session that expires, is deleted or ends for good drops them. A
   `warm` touch moves only that clock: it is never a step, a notice or spend, and never
   moves `last_prompt_tokens`. The runner doesn't yet put cache facts on
-  `step.finished.v1`, which it doesn't publish.
+  `step.finished.v1`.
 - **Cache expiry for compaction.** For a session whose model's provider is listed, the
   compaction Setup lists `cache_expired` among the ride causes the runner detects (the
   compaction contract's rule RD5), and a step rides with `cache_expired` exactly when the
@@ -310,6 +364,21 @@ moved here from another runner with `move-sessions` keeps that runner's keys for
 calls it held, and each such call is served with `call_carrier` naming that runner (`call_identity`, `imported_call_carrier`). A call made after the move has this
 module's key and no carrier.
 
+`run.tool_calls` (`run_tool_calls`, both hosts) lists a run's calls in the order the
+model made them, each at its reply's ordinal and its position among that reply's calls,
+with its `call_key`, its outcome, the module it was dispatched to and, once its result
+is stored, that result's size and ordinal. On OpenCode 2 the list is the run's call
+records, taken from each reply's tool items as the reply is stored, and the result is in
+the reply's own tool item. On Pi it is rebuilt at each read from the run's stored replies
+and the `toolResult` entry Pi stores after each reply for each of its calls; a call Pi
+reports running from a reply not stored yet is listed `indeterminate` at the ordinal that
+reply will take. A Pi call is `succeeded` or `failed` once its result is stored,
+`indeterminate` while it is out or if its turn ended without a result, and
+`not_executed` when its reply stopped for any reason other than to use tools, since Pi
+never runs those calls. On both hosts the list reads the same after a module restart:
+OpenCode 2's call records and Pi's journal are durable, and on Pi the list keeps nothing
+of its own but the paging cursors it hands out.
+
 ## Subscriptions
 
 `session.subscribe` replays the session's durable control events from `from`
@@ -333,7 +402,10 @@ ends `error` with `compaction_unavailable` before any model call.
 
 A Pi session's Setup names `child_harness: "opencode2"`, so the provider creates the
 sessions it runs for the session's work (its summarizers) on OpenCode 2: Pi's host can't
-create sessions. OpenCode 2 sessions name none. `session.applied_view` answers
+create sessions. OpenCode 2 sessions name none. Every Setup sends `view_anchor: true`:
+the runner checks a view's checksum over its `built_through` and `new_signed` and plans
+a `new_signed: "strip"` view through the view library's `plan_view`, so the provider may
+send both members. `session.applied_view` answers
 `applied_by`, the module the daemon attested for the call that handed the applied view
 over, or the session's provider for a view a ride answered; a view applied by an earlier
 build, and a moved session's first view, answer without it. A plan change may add a
@@ -435,7 +507,8 @@ may call it, and `session_ref` must be the route's own session.
     sending module's id; `marks` holds only `speaks_for {agent_id}` and `notice`;
     `delivered_as` is `queue` (a plain or interrupting send), `steer`, `idle_start` or
     `tool_result`; `template` names the plan template a send was rendered from. Only
-    messages and calls the history still holds are listed. A turn note (`turn_system`)
+    messages and calls the history still holds are listed. A turn note
+    (`turn_system_cleared`, or `turn_system` for one landed with that switch off)
     has no row: it is shown only until the next user message, and the first request
     after the move starts with one.
 - **Answer.** `{path, sha256, messages, newest_mid, tag_floor}` on OpenCode 2, where
@@ -479,4 +552,5 @@ The codes are the contract's. The ones this runner gives most often:
 | `unknown_fork`, `fork_ended`, `fork_busy`, `ask_id_reuse` | A fork that isn't the caller's (or expired, or revoked), an ended fork, a question already in flight on the fork, or an `ask_id` reused with another question. |
 | `fork_base_unavailable` | No served request to fork from, or a head request that can no longer be rebuilt exactly. |
 | `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. |
-| `transient` | The host is unavailable or its transport failed; retrying may succeed. |
+| `transient` | The host is unavailable or its transport failed; retrying may succeed. When the host's launch failed, `detail.host_error` names the host's own code, including one this runner doesn't know. |
+| `host_unavailable` | The host can't start sessions until an operator fixes it: its configuration is invalid, its version or platform is unsupported, or its executable is missing. `detail.host_error` names the host's code (`host_configuration_invalid`, `host_version_unsupported`, `host_platform_unsupported`, `host_executable_missing`). Not retried. When a session's host is relaunched after a module restart and meets one of these faults, the runner stops retrying: it parks the session, recording why the relaunch failed, and the session's next send tries the relaunch again. |

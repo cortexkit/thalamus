@@ -336,7 +336,9 @@ impl Provider for SubcProvider {
 mod bash_notices;
 pub use bash_notices::ProviderNotice;
 mod call_yield;
-pub(crate) use call_yield::{deliver_late_notice, hand_back, HandedBack, NoticeDone};
+pub(crate) use call_yield::{
+    deliver_late_notice, hand_back, HandedBack, NoticeDone, PERSON_MESSAGE, URGENT_NOTICE,
+};
 
 /// List call `call_key` of session `session`, sent to `module_id` on `route`, as a waiting
 /// call that can be handed back, as a running call of a tagged tool is: for tests of what
@@ -385,6 +387,75 @@ pub trait NoticeSender: Send + Sync {
     /// Send `notice` as provider `module_id`'s own. Answers whether the runner took the
     /// send, or already held it.
     async fn send(&self, module_id: &str, notice: &ProviderNotice) -> bool;
+}
+
+/// How many of a route's pushes wait in memory for their notices to be sent. A notice can
+/// wait up to half an hour for the session's plan to name its provider, and the route's
+/// later pushes wait behind it here; past this many, the newest are dropped, so a plan
+/// that never names the provider can't grow memory without limit.
+const QUEUED_PUSHES: usize = 256;
+
+/// Turn the pushes a route to `module_id` hands over for session `bound` into notices sent
+/// through `runner`, one at a time and in the order they came. One task only takes each
+/// push off the route as it arrives: the route's own push queue is small, and a route
+/// whose queue is full stops serving its tool calls until there is room, so the route
+/// must never wait on a notice being sent. A second task sends the notices. Both end once
+/// the route closes and every push it handed over has been sent or dropped.
+fn forward_notices(
+    mut pushes: mpsc::Receiver<Value>,
+    runner: NoticeTarget,
+    bound: String,
+    module_id: String,
+    notified: Arc<std::sync::Mutex<HashSet<String>>>,
+) {
+    let (queue, mut queued) = mpsc::channel(QUEUED_PUSHES);
+    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let overflow = dropped.clone();
+    tokio::spawn(async move {
+        while let Some(push) = pushes.recv().await {
+            match queue.try_send(push) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    overflow.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return,
+            }
+        }
+    });
+    tokio::spawn(async move {
+        // How many pushes were dropped while the queue was full: told once the sending
+        // that held the queue up is over, as one count rather than a warning per push.
+        let report_dropped = || {
+            let lost = dropped.swap(0, std::sync::atomic::Ordering::Relaxed);
+            if lost > 0 {
+                tracing::warn!(target: "native_tools", module_id = %module_id, session = %bound,
+                    dropped = lost, queued = QUEUED_PUSHES,
+                    "a provider's pushes were dropped: its notices waited and the queue was full");
+            }
+        };
+        while let Some(first) = queued.recv().await {
+            // Every push already waiting is one batch, and each kind of push in it becomes
+            // one notice, so completions that finished together reach the model together.
+            let mut batch = vec![first];
+            while let Ok(push) = queued.try_recv() {
+                batch.push(push);
+            }
+            report_dropped();
+            let notices = {
+                let notified = notified.lock().unwrap_or_else(|p| p.into_inner());
+                bash_notices::notices(&bound, &batch, |key| notified.contains(key))
+            };
+            for notice in notices {
+                if runner.send(&module_id, &notice).await {
+                    notified
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .extend(notice.keys);
+                }
+            }
+        }
+        report_dropped();
+    });
 }
 
 pub struct Lane {
@@ -1604,36 +1675,17 @@ impl OwnerLane {
         }
         let opened = self.open_for(&session).await?;
         let route = opened.route.clone();
-        let mut pushes = opened.pushes;
         // A provider names the session a push is for by the identity the route was bound
         // with, which it echoes; for a session the runner started from a send, the host's
         // own session id is a different one.
         let bound = tool_bind(&session.native_id.0, self.bind.as_ref()).session;
-        let module_id = self.module_id.clone();
-        let notified = self.notified.clone();
-        tokio::spawn(async move {
-            while let Some(first) = pushes.recv().await {
-                // Every push already waiting is one batch, and each kind in it one notice,
-                // as AFT's own plugin showed together what one drain of its completions
-                // returned.
-                let mut batch = vec![first];
-                while let Ok(push) = pushes.try_recv() {
-                    batch.push(push);
-                }
-                let notices = {
-                    let notified = notified.lock().unwrap_or_else(|p| p.into_inner());
-                    bash_notices::notices(&bound, &batch, |key| notified.contains(key))
-                };
-                for notice in notices {
-                    if runner.send(&module_id, &notice).await {
-                        notified
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .extend(notice.keys);
-                    }
-                }
-            }
-        });
+        forward_notices(
+            opened.pushes,
+            runner,
+            bound,
+            self.module_id.clone(),
+            self.notified.clone(),
+        );
         *slot = Some(route.clone());
         Ok(route)
     }
@@ -1727,13 +1779,35 @@ impl OwnerLane {
                     route.clone(),
                 )
             });
+            let request = tokio::time::timeout(budget, route.request(body, budget));
+            tokio::pin!(request);
             let reply = tokio::select! {
                 biased;
                 _ = &mut cancelled => None,
-                result = tokio::time::timeout(budget, route.request(body, budget)) => Some(result),
+                result = &mut request => Some(result),
+            };
+            // A stop (the turn ended) takes the call off the list. One a message asked to
+            // hand back first is not given up while its provider may still answer the
+            // yield ([`call_yield::final_frame`]): only a reply that hands it back counts
+            // then, and any other ending is the stop's.
+            let stopped = reply.is_none();
+            let reply = match reply {
+                Some(reply) => Some(reply),
+                None => match listed.as_ref().and_then(call_yield::Listed::stopped) {
+                    Some(ask) => {
+                        let reply = call_yield::final_frame(ask, &mut request).await;
+                        tracing::debug!(target: "native_tools", call_key = call_id,
+                            answered = reply.is_some(),
+                            "a call stopped after it was asked to hand back waited for its provider");
+                        reply
+                    }
+                    None => None,
+                },
             };
             // The request ended, so the call can't be handed back any more.
             let asked = listed.is_some_and(|listed| listed.asked());
+            tracing::debug!(target: "native_tools", call_key = call_id, stopped, asked,
+                ended = reply.is_some(), "a call's request ended");
             match reply {
                 None => Outcome::Cancelled,
                 Some(Ok(Ok(result))) => {
@@ -1751,6 +1825,13 @@ impl OwnerLane {
                             identity.log,
                             &result,
                         )
+                    } else if stopped {
+                        // The provider held the call instead: the held reply ended the
+                        // request, so the stop reaches the call only by withdrawing it.
+                        match held_reason(tool, value) {
+                            Some(_) => self.withdraw(&route, &session, call_id, identity.log).await,
+                            None => Outcome::Cancelled,
+                        }
                     } else if let Some(reason) = held_reason(tool, value) {
                         self.held.lock().unwrap_or_else(|p| p.into_inner()).insert(
                             call_id.into(),
@@ -1785,6 +1866,7 @@ impl OwnerLane {
                         Outcome::Completed { result }
                     }
                 }
+                Some(_) if stopped => Outcome::Cancelled,
                 Some(Ok(Err(outcome))) => outcome,
                 Some(Err(_)) => Outcome::DeadlineExceeded,
             }

@@ -1,31 +1,58 @@
 //! Handing a waiting call back when the person writes (llm-runner `call_yield`,
-//! tool-provider `call-yield/v1`), and the notice its later result becomes.
+//! tool-provider `call-yield/v1`) or the scope owner sends an urgent message (llm-runner
+//! `notice_yield`), and the notice its later result becomes.
 //!
 //! A long tool call (a `work` wait, a consult, a room wait) would otherwise keep the
-//! person's message out of the turn until the call ends. While a call that can hand back
-//! waits on its provider, it is listed here under its session. When the person's own steer
-//! arrives, the runner asks each listed call's provider to hand it back (`tool.yield`). A
-//! provider that accepts answers the call within five seconds, usually with a held reply
-//! marked `yielded`: the call then ends at once on that reply's interim content, and the
-//! work carries on at the provider. Its real result comes later on the provider's
-//! late-results feed and reaches the session as a notice from the provider naming the call.
+//! person's message, or the owner's urgent one, out of the turn until the call ends. While
+//! a call that can hand back waits on its provider, it is listed here under its session.
+//! When either message arrives, the runner asks each listed call's provider to hand it
+//! back (`tool.yield`), giving the reason. A provider that accepts answers the call within
+//! five seconds, usually with a held reply marked `yielded`: the call then ends at once on
+//! that reply's interim content, and the work carries on at the provider. Its real result
+//! comes later on the provider's late-results feed and reaches the session as a notice
+//! from the provider naming the call.
 use super::*;
 use cortexkit_role_llm_runner::call_yield::YieldedCall;
+pub(crate) use cortexkit_role_tool_provider::call_yield::PERSON_MESSAGE;
 use cortexkit_role_tool_provider::{
-    call_yield::{YieldAnswer, YieldArguments, PERSON_MESSAGE},
+    call_yield::{YieldAnswer, YieldArguments},
     ops::TOOL_YIELD,
     CALL_YIELD_DEADLINE_MS, CALL_YIELD_TOOL_TAG, CALL_YIELD_V1,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The `tool.yield` reason for a hand-back the scope owner asked for with an urgent
+/// message (llm-runner `notice_yield`). The provider contract's reasons are an open
+/// vocabulary and name only `person_message`; the runner contract names this one.
+pub(crate) const URGENT_NOTICE: &str = "urgent_notice";
 
 /// A call that may be handed back, while its request waits on its provider.
 struct Waiting {
     module_id: String,
     call_key: String,
     route: Arc<dyn Route>,
-    /// Set when a yield is sent for the call. A second steer never asks again, and only a
-    /// call that was asked may end on a held reply marked `yielded`.
+    /// Set when a yield is sent for the call, for either reason. No later message asks
+    /// again, whichever reason it has, and only a call that was asked may end on a held
+    /// reply marked `yielded`.
     asked: AtomicBool,
+    /// What became of the yield sent for the call, for a stop that reaches the call
+    /// while the provider may still hand it back ([`final_frame`]).
+    ask: tokio::sync::watch::Sender<Ask>,
+}
+
+/// What became of the yield sent for a listed call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Ask {
+    /// No yield was sent for the call.
+    Unasked,
+    /// A yield for the call went out at this time; its answer hasn't come.
+    Sent(tokio::time::Instant),
+    /// The provider accepted the yield sent at this time, so the call's final frame is
+    /// due within five seconds of it.
+    Accepted(tokio::time::Instant),
+    /// The yield was refused or went unanswered, or was never sent after all (the
+    /// provider doesn't serve `tool.yield`): the call waits under its ordinary limits.
+    Declined,
 }
 
 /// Listed calls by runner and session, each by call key. A process may run several
@@ -56,6 +83,51 @@ impl Listed {
     /// Whether a yield was sent for the call.
     pub(super) fn asked(&self) -> bool {
         self.call.asked.load(Ordering::Acquire)
+    }
+
+    /// The call was stopped (its turn ended) while its request waits: take it off the
+    /// list, so no later message asks it, and answer where the yield sent for it stands,
+    /// `None` when none was. Both happen under the list's lock, as a message's ask does,
+    /// so an ask either came first and is answered here, or never goes out.
+    pub(super) fn stopped(&self) -> Option<tokio::sync::watch::Receiver<Ask>> {
+        let mut registry = registry();
+        if let Some(calls) = registry.get_mut(&self.key) {
+            if calls
+                .get(&self.call.call_key)
+                .is_some_and(|listed| Arc::ptr_eq(listed, &self.call))
+            {
+                calls.remove(&self.call.call_key);
+            }
+            if calls.is_empty() {
+                registry.remove(&self.key);
+            }
+        }
+        self.asked().then(|| self.call.ask.subscribe())
+    }
+}
+
+/// For a call stopped after a yield was sent for it ([`Listed::stopped`]), the reply that
+/// ends its `request`, if the provider gives one before refusing the yield and within
+/// the five seconds it has from the yield; `None` once the stop may end the call.
+///
+/// A stop ends the turn, never a handed-back call: the provider that accepts carries on
+/// with the work and sends its result later, which must still reach the session as a
+/// notice. Stopped at once, the call would be cancelled at its provider, and the
+/// handed-back reply that answers the yield would find no request to end, so nothing
+/// would be recorded to turn that later result into a notice.
+pub(super) async fn final_frame<F: std::future::Future + Unpin>(
+    mut ask: tokio::sync::watch::Receiver<Ask>,
+    request: &mut F,
+) -> Option<F::Output> {
+    let sent = match *ask.borrow() {
+        Ask::Sent(at) | Ask::Accepted(at) => at,
+        Ask::Unasked | Ask::Declined => return None,
+    };
+    tokio::select! {
+        biased;
+        reply = request => Some(reply),
+        _ = ask.wait_for(|ask| *ask == Ask::Declined) => None,
+        _ = tokio::time::sleep_until(sent + Duration::from_millis(CALL_YIELD_DEADLINE_MS)) => None,
     }
 }
 
@@ -91,6 +163,7 @@ pub(super) fn list(
         call_key: call_key.to_owned(),
         route,
         asked: AtomicBool::new(false),
+        ask: tokio::sync::watch::Sender::new(Ask::Unasked),
     });
     registry()
         .entry(key.clone())
@@ -136,9 +209,10 @@ pub(super) fn interim(reply: &Value) -> Value {
 }
 
 /// Ask the provider of every call of session `session` still waiting, and not asked
-/// before, to hand it back now because the person wrote (`tool.yield`, reason
-/// `person_message`). The asks go out in parallel on a task of their own, so nothing waits
-/// on them: each provider has five seconds to answer. A call whose provider accepts ends
+/// before, to hand it back now (`tool.yield`) for `reason`: `person_message` because the
+/// person wrote, `urgent_notice` because the scope owner sent an urgent message. The asks
+/// go out in parallel on a task of their own, so nothing waits on them: each provider has
+/// five seconds to answer. A call whose provider accepts ends
 /// on its own request once the provider answers it; one refused, unknown or unanswered
 /// keeps waiting under its ordinary limits, and is never cancelled or sent again here.
 /// `provider` is the runner's tool provider, which the session's calls were sent through.
@@ -146,14 +220,27 @@ pub(super) fn interim(reply: &Value) -> Value {
 pub(crate) fn hand_back(
     provider: &Arc<dyn Provider>,
     session: &str,
+    reason: &'static str,
 ) -> tokio::task::JoinHandle<()> {
     let calls: Vec<Arc<Waiting>> = registry()
         .get(&(provider_key(provider), session.to_owned()))
         .into_iter()
         .flat_map(|calls| calls.values())
-        .filter(|call| !call.asked.swap(true, Ordering::AcqRel))
+        .filter(|call| {
+            let first = !call.asked.swap(true, Ordering::AcqRel);
+            if first {
+                call.ask
+                    .send_replace(Ask::Sent(tokio::time::Instant::now()));
+            }
+            first
+        })
         .cloned()
         .collect();
+    // One line per message that could hand calls back, with how many waiting calls it
+    // still had to ask (a call is asked at most once), so a hand-back that found nothing
+    // to ask shows in the log, not only one that asked.
+    tracing::info!(target: "native_tools", session, reason, waiting = calls.len(),
+        "a message could hand back waiting calls");
     let provider = provider.clone();
     let session = session.to_owned();
     tokio::spawn(async move {
@@ -167,30 +254,45 @@ pub(crate) fn hand_back(
             Err(outcome) => {
                 tracing::warn!(target: "native_tools", session, ?outcome,
                     "no call was handed back: the daemon's catalog could not be read");
+                for call in &calls {
+                    call.ask.send_replace(Ask::Declined);
+                }
                 return;
             }
         };
         let asks = calls
             .into_iter()
-            .filter(|call| serving.contains(&call.module_id))
+            .filter(|call| {
+                let serves = serving.contains(&call.module_id);
+                if !serves {
+                    call.ask.send_replace(Ask::Declined);
+                }
+                serves
+            })
             .map(|call| {
                 let session = session.clone();
                 async move {
-                    let answer = ask(&call).await;
+                    let answer = ask(&call, reason).await;
+                    call.ask.send_modify(|ask| {
+                        *ask = match (*ask, &answer) {
+                            (Ask::Sent(at), Some(YieldAnswer::Accepted)) => Ask::Accepted(at),
+                            _ => Ask::Declined,
+                        }
+                    });
                     tracing::info!(target: "native_tools", session, module_id = %call.module_id,
-                        call_key = %call.call_key, ?answer, "a waiting call was asked to hand back");
+                        call_key = %call.call_key, reason, ?answer, "a waiting call was asked to hand back");
                 }
             });
         futures_util::future::join_all(asks).await;
     })
 }
 
-/// Send one call's yield and read the answer, within the five seconds a provider has to
-/// answer it. `None` when it gave no answer this side can read.
-async fn ask(call: &Waiting) -> Option<YieldAnswer> {
+/// Send one call's yield for `reason` and read the answer, within the five seconds a
+/// provider has to answer it. `None` when it gave no answer this side can read.
+async fn ask(call: &Waiting, reason: &str) -> Option<YieldAnswer> {
     let budget = Duration::from_millis(CALL_YIELD_DEADLINE_MS);
     let body = json!({"name": TOOL_YIELD,
-        "arguments": YieldArguments::new(&call.call_key, PERSON_MESSAGE)});
+        "arguments": YieldArguments::new(&call.call_key, reason)});
     let answer = tokio::time::timeout(budget, call.route.request(body, budget))
         .await
         .ok()?
@@ -203,9 +305,9 @@ async fn ask(call: &Waiting) -> Option<YieldAnswer> {
     serde_json::from_value(answer).ok()
 }
 
-/// A call handed back on the person's steer, with what its late result needs to reach
-/// the session as a notice. Stored with the call ([`CallLog::yielded`]), so the result is
-/// still recognized after a restart.
+/// A call handed back early for a message (the person's steer or the owner's urgent one),
+/// with what its late result needs to reach the session as a notice. Stored with the call
+/// ([`CallLog::yielded`]), so the result is still recognized after a restart.
 #[derive(Clone, Debug)]
 pub(crate) struct HandedBack {
     /// The call as the provider knows it: the module that sent it to the provider (its
@@ -269,7 +371,9 @@ pub(crate) async fn deliver_late_notice(
 }
 
 /// The notice text a handed-back call's late result reaches the model with. It names the
-/// call and says the work went on, so the model doesn't start the same work again.
+/// call and says the work went on, so the model doesn't start the same work again. The
+/// reason the call was handed back is not kept with it, so the text says only that a new
+/// message went in, which is true of either reason.
 pub(crate) fn notice_text(tool: &str, call_key: &str, outcome: &Outcome) -> String {
     let (failed, body) = match outcome {
         Outcome::Completed { result } => {
@@ -289,7 +393,7 @@ pub(crate) fn notice_text(tool: &str, call_key: &str, outcome: &Outcome) -> Stri
     };
     format!(
         "<system-reminder>\n[HANDED-BACK CALL FINISHED]\nThe `{tool}` call {call_key} was handed \
-         back early so the person's message could go in. It kept running, and {ending}\n\n\
+         back early so a new message could go in. It kept running, and {ending}\n\n\
          {body}\n</system-reminder>"
     )
 }

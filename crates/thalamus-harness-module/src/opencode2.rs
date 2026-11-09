@@ -45,6 +45,11 @@ pub(crate) mod stored_media;
 /// The harness name OpenCode 2 sessions carry on the wire and in the store.
 pub const HARNESS: &str = "opencode2";
 
+/// The folder in the plugin directory (`opencode2-plugin/thalamus/vault-accessor`) holding
+/// the plugin that only installs the vault relay's accessor for the auth plugins, and
+/// registers nothing.
+pub const VAULT_ACCESSOR_PLUGIN: &str = "vault-accessor";
+
 /// The encoding recorded with an OpenCode 2 landing: the receipt's message id is the id
 /// the runner chose for the message and posted it under, and there is no part id.
 pub const MESSAGE_ENCODING: &str = "host-message-v1";
@@ -536,6 +541,10 @@ pub struct Opencode2Host {
     /// What the server's auth plugins get instead of a vault connection, while the
     /// vault relay is switched on.
     vault_relay: OnceLock<crate::vault_relay::HostVault>,
+    /// Set by a test to start servers without the vault accessor plugin while the relay
+    /// is on, as servers started before there was one, to compare the two.
+    #[cfg(test)]
+    without_vault_accessor: std::sync::atomic::AtomicBool,
     /// The driver that brings each session's finished messages into the runner.
     driver: OnceLock<std::sync::Weak<driver::Driver>>,
     server: tokio::sync::Mutex<Option<Server>>,
@@ -543,6 +552,13 @@ pub struct Opencode2Host {
     /// the module shuts it down. Changed only under `server`'s lock. The watcher keeps a
     /// wanted server up ([`watch`]).
     wanted: std::sync::atomic::AtomicBool,
+    /// Set for good by [`Self::shutdown`]. An operation still in flight then (a delivery
+    /// the old runner hadn't sent yet, a read of the session) must not start a new server.
+    /// A server's launch record in its data folder marks the folder as in use, and the
+    /// next module refuses to resume a folder whose recorded server is still running, so
+    /// a server started during shutdown would leave the next module unable to start its
+    /// own. Changed only under `server`'s lock.
+    shut_down: std::sync::atomic::AtomicBool,
     /// How the watcher keeps the server up; tests shorten it.
     watch: Mutex<Watch>,
     attached: Mutex<BTreeMap<String, Attached>>,
@@ -587,7 +603,7 @@ struct FailedTurn {
 /// A session head's `input` facts for a model taking the input kinds `input`, or unknown
 /// when the server listed none. Images and PDF documents are the attachment types the
 /// prompt carries; other kinds are not inferred.
-fn head_input(input: Option<&[String]>) -> Value {
+pub(crate) fn head_input(input: Option<&[String]>) -> Value {
     let Some(input) = input else {
         return json!({"attachments": "unknown"});
     };
@@ -848,6 +864,26 @@ fn refusal(code: &str, message: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": code, "message": message.to_string()})
 }
 
+/// The host code a failed server start answers with, decided from the launcher's own
+/// error. A fault only an operator can fix has a code of its own, the one Claude Code uses
+/// for the same fault, so the runner refuses the start `host_unavailable` and its restart
+/// recovery stops retrying. Every other failure is `host_unavailable`, which may pass by
+/// itself, so the runner answers it `transient`. A missing file counts as a missing
+/// executable only when the configured executable is in fact gone.
+fn start_failure(error: &launcher::HostError, executable: &std::path::Path) -> &'static str {
+    use launcher::HostError as E;
+    match error {
+        E::VersionRefused(_) => "host_version_unsupported",
+        E::UnsupportedPlatform => "host_platform_unsupported",
+        E::InvalidLaunch(_) | E::BridgeInactive(_) => "host_configuration_invalid",
+        E::Io(io) if io.kind() == std::io::ErrorKind::NotFound && !executable.exists() => {
+            "host_executable_missing"
+        }
+        E::ReadinessFailed { cause, .. } => start_failure(cause, executable),
+        _ => "host_unavailable",
+    }
+}
+
 impl Opencode2Host {
     /// The key this host's server is known by in content locators: its state folder,
     /// which stays the same across server and module restarts.
@@ -879,9 +915,12 @@ impl Opencode2Host {
             attach_file: root.join("opencode2-attach.json"),
             link: OnceLock::new(),
             vault_relay: OnceLock::new(),
+            #[cfg(test)]
+            without_vault_accessor: std::sync::atomic::AtomicBool::new(false),
             driver: OnceLock::new(),
             server: tokio::sync::Mutex::new(None),
             wanted: std::sync::atomic::AtomicBool::new(false),
+            shut_down: std::sync::atomic::AtomicBool::new(false),
             watch: Mutex::new(Watch::default()),
             attached: Mutex::new(BTreeMap::new()),
             transcripts: tokio::sync::Mutex::new(Transcripts::default()),
@@ -1275,6 +1314,45 @@ impl Opencode2Host {
         crate::vault_relay::host_environment(&self.config.hosts.env, self.vault_relay.get())
     }
 
+    /// The vault accessor plugin the server and its logins load before the auth plugins,
+    /// while the vault relay is switched on: [`VAULT_ACCESSOR_PLUGIN`] in the plugin
+    /// directory. Off, there is none, and both load the plugins they always have.
+    fn vault_accessor(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if self
+            .without_vault_accessor
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        self.vault_relay
+            .get()
+            .map(|_| self.config.plugin.join(VAULT_ACCESSOR_PLUGIN))
+    }
+
+    /// Start every later server without the vault accessor plugin, even while the relay is
+    /// on, as a server started before there was one.
+    #[cfg(test)]
+    pub(crate) fn leave_out_vault_accessor(&self) {
+        self.without_vault_accessor
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// What the launcher starts a server with: its folders and the host side of the
+    /// configuration.
+    fn host_config(&self) -> launcher::HostConfig {
+        launcher::HostConfig {
+            executable: self.config.executable.clone(),
+            state_dir: self.state_dir.clone(),
+            inventory_dir: self.inventory_dir.clone(),
+            plugins: self.config.hosts.plugins.clone(),
+            vault_accessor: self.vault_accessor(),
+            env: self.host_env(),
+            auth: self.config.hosts.auth.clone(),
+            logins: self.config.hosts.logins.clone(),
+        }
+    }
+
     /// Whether a model request's step of `native` needs [`Self::bring_in`] before it
     /// reads the session, given `newest`, the newest message the request renders:
     /// `false` only when that message is already stored and no rewrite of a stored
@@ -1311,6 +1389,12 @@ impl Opencode2Host {
     /// it has answered no probe for long ([`watch`]).
     async fn client(&self) -> Result<Arc<Client>, Value> {
         let mut server = self.server.lock().await;
+        if self.shut_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(refusal(
+                "host_unavailable",
+                "the module has stopped its OpenCode 2 server and starts no other",
+            ));
+        }
         self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(current) = server.as_ref() {
             if !current.handle.has_exited() {
@@ -1390,15 +1474,7 @@ impl Opencode2Host {
         // The launcher creates the server's folder itself on a first start, and resumes
         // the database inside it after that.
         let resume = self.state_dir.exists();
-        let host = launcher::HostConfig {
-            executable: self.config.executable.clone(),
-            state_dir: self.state_dir.clone(),
-            inventory_dir: self.inventory_dir.clone(),
-            plugins: self.config.hosts.plugins.clone(),
-            env: self.host_env(),
-            auth: self.config.hosts.auth.clone(),
-            logins: self.config.hosts.logins.clone(),
-        };
+        let host = self.host_config();
         let bridge = launcher::BridgeLaunch {
             resume_session: None,
             system: None,
@@ -1420,7 +1496,7 @@ impl Opencode2Host {
         }
         .map_err(|error| {
             tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server did not start");
-            refusal("host_unavailable", error)
+            refusal(start_failure(&error, &self.config.executable), error)
         })?;
         let endpoint = ServerEndpoint {
             base_url: handle.endpoint().base_url.clone(),
@@ -1527,9 +1603,12 @@ impl Opencode2Host {
             .map_err(|error| error.to_string())
     }
 
-    /// Stop the server, for module shutdown. The watcher starts no other.
+    /// Stop the server, for module shutdown. Neither the watcher nor an operation still in
+    /// flight starts another.
     pub async fn shutdown(&self) {
         let mut server = self.server.lock().await;
+        self.shut_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.wanted
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.stop_server(&mut server).await;
@@ -1987,6 +2066,7 @@ impl Host for Opencode2Host {
             .await
             .map_err(|error| refusal("host_unavailable", error))?;
         let model = model_ref(launch.model.as_ref(), launch.variant.as_deref());
+        let created = existing.is_none();
         match existing {
             None => {
                 client
@@ -2036,6 +2116,7 @@ impl Host for Opencode2Host {
                 session: native.0,
                 server: self.server_key(),
             }),
+            created,
         })
     }
 
@@ -2339,6 +2420,51 @@ mod tests {
 
     fn row(id: &str, text: &str) -> Value {
         json!({"id": id, "type": "user", "text": text})
+    }
+
+    /// While the vault relay is switched on, the server and its logins load the vault
+    /// accessor plugin from the plugin directory before the auth plugins, whether the relay
+    /// started or not. Off, the launch names none and loads only the configured plugins.
+    #[test]
+    fn the_vault_accessor_plugin_loads_only_while_the_relay_is_on() {
+        let host = |label: &str| {
+            let root = crate::tests::scratch::scratch(label);
+            let (_store, ledger) = crate::tests::open(&root.join("store.db"));
+            Opencode2Host::new(
+                ledger,
+                Config {
+                    executable: root.join("opencode"),
+                    plugin: root.join("plugin"),
+                    providers: json!({}),
+                    hosts: Hosts {
+                        plugins: vec![root.join("auth")],
+                        ..Default::default()
+                    },
+                },
+                &root,
+            )
+        };
+        let off = host("opencode2-accessor-off");
+        let launch = off.host_config();
+        assert_eq!(launch.vault_accessor, None);
+        assert_eq!(launch.plugins, off.config.hosts.plugins);
+        for vault in [
+            crate::vault_relay::HostVault::Relay(crate::vault_relay::Launch {
+                address: "/relay.sock".into(),
+                token: "t".repeat(64),
+            }),
+            crate::vault_relay::HostVault::Unavailable,
+        ] {
+            let on = host("opencode2-accessor-on");
+            on.set_vault_relay(vault.clone());
+            let launch = on.host_config();
+            assert_eq!(
+                launch.vault_accessor,
+                Some(on.config.plugin.join("vault-accessor")),
+                "{vault:?}"
+            );
+            assert_eq!(launch.plugins, on.config.hosts.plugins);
+        }
     }
 
     /// A session OpenCode 2.2.3 put on a model with no variant reports it as variant
@@ -2932,5 +3058,128 @@ mod tests {
             grown as f64 / (encoded * COPIES) as f64,
             grown as f64 / estimated as f64,
         );
+    }
+}
+
+/// Which host code each way the OpenCode 2 server can fail to start answers with: an
+/// operator fault its own code, everything else `host_unavailable`.
+#[cfg(test)]
+mod start_failure_tests {
+    use super::{launcher::HostError, start_failure};
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn each_start_failure_answers_its_own_code() {
+        let present = std::env::current_exe().unwrap();
+        let missing = std::path::Path::new("/nonexistent/opencode-for-a-test");
+        let readiness = |cause: HostError| HostError::ReadinessFailed {
+            cause: Box::new(cause),
+            log_path: "/tmp/startup.log".into(),
+        };
+        for (error, executable, code) in [
+            (
+                HostError::VersionRefused("9.9.9".into()),
+                present.as_path(),
+                "host_version_unsupported",
+            ),
+            (
+                HostError::UnsupportedPlatform,
+                present.as_path(),
+                "host_platform_unsupported",
+            ),
+            (
+                HostError::InvalidLaunch("a launch rule".into()),
+                present.as_path(),
+                "host_configuration_invalid",
+            ),
+            (
+                HostError::BridgeInactive("not loaded".into()),
+                present.as_path(),
+                "host_configuration_invalid",
+            ),
+            (
+                HostError::Io(Error::from(ErrorKind::NotFound)),
+                missing,
+                "host_executable_missing",
+            ),
+            // A missing file while the executable is there is some other file, which may
+            // come back.
+            (
+                HostError::Io(Error::from(ErrorKind::NotFound)),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::Io(Error::from(ErrorKind::PermissionDenied)),
+                missing,
+                "host_unavailable",
+            ),
+            (
+                readiness(HostError::VersionRefused("9.9.9".into())),
+                present.as_path(),
+                "host_version_unsupported",
+            ),
+            (
+                readiness(HostError::StartupTimeout),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::StartupTimeout,
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::ChildExited,
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::AuthenticationRejected,
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::Health("no answer".into()),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::IdentityMismatch(1),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::InvalidRecord("torn".into()),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::ShutdownTimeout(1),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::Worker("gone".into()),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::BootstrapUnsupported("system".into()),
+                present.as_path(),
+                "host_unavailable",
+            ),
+            (
+                HostError::ForeignServer {
+                    port: 1,
+                    launched: 2,
+                    answered: Some(3),
+                },
+                present.as_path(),
+                "host_unavailable",
+            ),
+        ] {
+            assert_eq!(start_failure(&error, executable), code, "{error:?}");
+        }
     }
 }

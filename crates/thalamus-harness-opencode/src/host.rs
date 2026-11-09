@@ -80,6 +80,14 @@ pub struct HostConfig {
     /// person's auth plugins, so the bridge's hooks see what they add. They supply
     /// credentials, never tools: a host's tools still come only from its plan.
     pub plugins: Vec<PathBuf>,
+    /// The plugin folder that only installs the vault accessor
+    /// (`globalThis[Symbol.for("cortexkit.vault")]`) from the relay settings in `env`. It
+    /// is set while the host's auth plugins reach the vault through the module's vault
+    /// relay. It loads before `plugins` in every login and in the server, so an auth plugin
+    /// that reaches the vault while it loads finds the accessor there. Logins don't load the
+    /// bridge, which installs the accessor too. The folder registers no hooks, so loading it
+    /// first doesn't change the order the other plugins' hooks run in.
+    pub vault_accessor: Option<PathBuf>,
     /// Variables set in the host's environment after the private roots, for those
     /// plugins, such as an auth plugin's connection and enrollment files.
     pub env: std::collections::BTreeMap<String, String>,
@@ -144,6 +152,13 @@ pub enum HostError {
     InvalidLaunch(String),
     /// OpenCode 2 did not load the bridge plugin as `active`.
     BridgeInactive(String),
+    /// The server that answered readiness on the announced port is not the launched one:
+    /// its `/api/info` names another process, or none.
+    ForeignServer {
+        port: u16,
+        launched: u32,
+        answered: Option<u32>,
+    },
     ReadinessFailed {
         cause: Box<HostError>,
         log_path: PathBuf,
@@ -173,6 +188,22 @@ impl fmt::Display for HostError {
             Self::Worker(e) => write!(f, "OpenCode lifecycle worker: {e}"),
             Self::InvalidLaunch(e) => write!(f, "invalid OpenCode bridge launch: {e}"),
             Self::BridgeInactive(e) => write!(f, "OpenCode bridge plugin is not active: {e}"),
+            Self::ForeignServer {
+                port,
+                launched,
+                answered: Some(answered),
+            } => write!(
+                f,
+                "port {port} is served by process {answered}, not by the launched OpenCode (process {launched})"
+            ),
+            Self::ForeignServer {
+                port,
+                launched,
+                answered: None,
+            } => write!(
+                f,
+                "port {port} is served by a server that names no process, not by the launched OpenCode (process {launched})"
+            ),
             Self::ReadinessFailed { cause, log_path } => {
                 write!(f, "{cause}; startup diagnostics: {}", log_path.display())
             }
@@ -260,10 +291,12 @@ impl Drop for Paused {
 
 struct OwnedProcess {
     child: identity::OwnedChild,
+    /// Port 0 until the server has announced the port it bound, then written to
+    /// `record_path` ([`Self::listening`]).
     record: HostRecord,
     record_path: PathBuf,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    _log: logging::StartupLog,
+    log: logging::StartupLog,
 }
 
 impl HostHandle {
@@ -351,6 +384,32 @@ impl OwnedProcess {
         self.child.wait()?;
         remove_record(&self.record_path)
     }
+
+    /// The port the server announced it is listening on, if it has yet.
+    fn announced_port(&self) -> Option<u16> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return self.log.announced_port();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        None
+    }
+
+    /// The server announced that it listens on `port`: complete the record with it and
+    /// write it, before readiness can admit the host. The record lists `--port <port>`
+    /// among its arguments, although the server was started with `--port 0`: that is the
+    /// form every build reads, so a build rolled back to still knows the record as its own
+    /// and can resume this server's folder after it.
+    fn listening(&mut self, port: u16) -> Result<(), HostError> {
+        if port == 9999 {
+            return Err(HostError::Health(
+                "the server bound the operator's port 9999".into(),
+            ));
+        }
+        self.record.port = port;
+        self.record.arguments = serve_arguments(port);
+        // Written here, not on a blocking task: a start cancelled meanwhile could otherwise
+        // have the write land after the stop that removes the record.
+        persist_record(&self.record_path, &self.record)
+    }
 }
 
 /// Starts only a new owned server, never an attachment or the operator's port 9999.
@@ -408,6 +467,11 @@ async fn start_managed_mode(
     let probed = probe_version(&config, deadline).await?;
     validate_bridge(&bridge)?;
     let plugin = fs::canonicalize(&bridge.plugin)?;
+    let accessor = config
+        .vault_accessor
+        .as_ref()
+        .map(fs::canonicalize)
+        .transpose()?;
     let spawned = tokio::task::spawn_blocking(move || {
         prepare_spawn_mode(
             config,
@@ -423,7 +487,11 @@ async fn start_managed_mode(
         .map_err(|_| HostError::StartupTimeout)?
         .map_err(|e| HostError::Worker(e.to_string()))??;
     let mut handle = admit(handle, deadline).await?;
-    if let Err(error) = handle.endpoint.bridge_active(&plugin, deadline).await {
+    if let Err(error) = handle
+        .endpoint
+        .bridge_active(&plugin, accessor.as_deref(), deadline)
+        .await
+    {
         let log_path = handle
             .log_path()
             .expect("a spawned host has a private log path");
@@ -569,11 +637,32 @@ async fn wait_ready(handle: &mut HostHandle) -> Result<(), HostError> {
         if process.child.peek_exit()?.is_some() {
             return Err(HostError::ChildExited);
         }
-        match handle.endpoint.health_version().await {
-            Ok(version) => {
+        if process.record.port == 0 {
+            let Some(port) = process.announced_port() else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            process.listening(port)?;
+            handle.endpoint.base_url = format!("http://127.0.0.1:{port}");
+            continue;
+        }
+        let launched = process.record.process.pid;
+        let port = process.record.port;
+        match handle.endpoint.server_info().await {
+            Ok(info) => {
+                // The answer must come from the launched process itself. With the port the
+                // server bound and announced, nothing else should answer there; if anything
+                // does, it is named here rather than used as if it were ours.
+                if info.pid != Some(launched) {
+                    return Err(HostError::ForeignServer {
+                        port,
+                        launched,
+                        answered: info.pid,
+                    });
+                }
                 // The server must report exactly the accepted version its executable printed.
-                if version != handle.version {
-                    return Err(HostError::VersionRefused(version));
+                if info.version != handle.version {
+                    return Err(HostError::VersionRefused(info.version));
                 }
                 if handle
                     .process
@@ -594,6 +683,15 @@ async fn wait_ready(handle: &mut HostHandle) -> Result<(), HostError> {
     }
 }
 
+/// What authenticated `/api/info` says about the server: OpenCode 2 reports its version
+/// and its own process id.
+#[derive(Deserialize)]
+struct ServerInfo {
+    version: String,
+    #[serde(default)]
+    pid: Option<u32>,
+}
+
 /// The plugin id the bridge entry declares in its `{id, setup}` default export.
 pub const V2_BRIDGE_PLUGIN_ID: &str = "thalamus";
 
@@ -602,29 +700,30 @@ impl ServerEndpoint {
     /// `/global/health` is the unauthenticated web app on OpenCode 2, so the version comes
     /// from authenticated `/api/info`.
     pub async fn health_version(&self) -> Result<String, HostError> {
+        Ok(self.server_info().await?.version)
+    }
+
+    async fn server_info(&self) -> Result<ServerInfo, HostError> {
         tokio::time::timeout(Duration::from_secs(5), self.read_health())
             .await
             .unwrap_or_else(|_| Err(HostError::Health("health request timed out".into())))
     }
 
-    async fn read_health(&self) -> Result<String, HostError> {
-        #[derive(Deserialize)]
-        struct Info {
-            version: String,
-        }
-        let info: Info = serde_json::from_slice(&self.get("/api/info").await?)
-            .map_err(|e| HostError::Health(e.to_string()))?;
-        Ok(info.version)
+    async fn read_health(&self) -> Result<ServerInfo, HostError> {
+        serde_json::from_slice(&self.get("/api/info").await?)
+            .map_err(|e| HostError::Health(e.to_string()))
     }
 
     /// Polls `GET /api/plugin` until the one plugin loaded from `bridge_dir` is the bridge
     /// and `active`, refusing at once on any other state and at `deadline` if it never
-    /// appears. OpenCode 2 answers `/api/info` about a second before the configured plugin is
-    /// listed, and a turn sent in that window runs without the bridge, so a single check that
-    /// finds the plugin absent must never count as ready.
+    /// appears. The vault accessor plugin, in its own folder `accessor` inside the bridge's,
+    /// is not counted. OpenCode 2 answers `/api/info` about a second before the configured
+    /// plugin is listed, and a turn sent in that window runs without the bridge, so a single
+    /// check that finds the plugin absent must never count as ready.
     async fn bridge_active(
         &self,
         bridge_dir: &Path,
+        accessor: Option<&Path>,
         deadline: tokio::time::Instant,
     ) -> Result<(), HostError> {
         #[derive(Deserialize)]
@@ -670,7 +769,10 @@ impl ServerEndpoint {
                         .as_ref()
                         .and_then(|source| source.path.as_ref())
                         .and_then(|path| fs::canonicalize(path).ok())
-                        .is_some_and(|path| path.starts_with(bridge_dir))
+                        .is_some_and(|path| {
+                            path.starts_with(bridge_dir)
+                                && !accessor.is_some_and(|accessor| path.starts_with(accessor))
+                        })
                 })
                 .collect();
             match ours.as_slice() {
@@ -762,8 +864,9 @@ const LOGINS_DONE: &str = "logins-done.json";
 
 /// Run the `config.logins` that haven't succeeded in this host's folder yet, with
 /// OpenCode's `auth login` under the host's private roots. The command loads only the
-/// host's own plugins, so the login method comes from the auth plugin and nothing else;
-/// each login must exit 0 within [`LOGIN_DEADLINE`], and is recorded once it has.
+/// host's own plugins ([`host_plugin_entries`]: the vault accessor, when the host has one,
+/// then the auth plugins), so the login method comes from the auth plugin and nothing
+/// else; each login must exit 0 within [`LOGIN_DEADLINE`], and is recorded once it has.
 ///
 /// Answers the logins that failed. One provider's login failing (its vault account
 /// gone, its enrollment not approved yet) leaves only that provider unusable, so it
@@ -794,11 +897,7 @@ fn login(
         return Ok(Vec::new());
     }
     let mut failed = Vec::new();
-    let plugins = config
-        .plugins
-        .iter()
-        .map(|plugin| Ok(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?)))
-        .collect::<Result<Vec<_>, HostError>>()?;
+    let plugins = host_plugin_entries(config)?;
     let login_config = state_dir.join("login-opencode.json");
     // Files these logins write are new each time: one an interrupted start left behind
     // is removed first, since they are created only if absent.
@@ -888,6 +987,17 @@ fn login(
     }
     fs::remove_file(&login_config)?;
     Ok(failed)
+}
+
+/// The `plugin` entries for the host's own plugins, in the order OpenCode loads them: the
+/// vault accessor first, when the host has one, then `config.plugins`.
+fn host_plugin_entries(config: &HostConfig) -> Result<Vec<serde_json::Value>, HostError> {
+    config
+        .vault_accessor
+        .iter()
+        .chain(&config.plugins)
+        .map(|plugin| Ok(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?)))
+        .collect()
 }
 
 /// The end of what a login printed, as one line for the log: its last 600 bytes of
@@ -1004,6 +1114,24 @@ fn launch_settings(bridge: Option<&BridgeLaunch>) -> Result<serde_json::Value, H
             .map(|id| format!("-{id}"))
             .collect();
         settings["plugins"] = serde_json::json!(removals);
+    }
+    Ok(settings)
+}
+
+/// The server's configuration file, without its instructions: [`launch_settings`], with the
+/// host's own plugins ([`host_plugin_entries`]) loaded before the bridge.
+fn server_settings(
+    config: &HostConfig,
+    bridge: Option<&BridgeLaunch>,
+) -> Result<serde_json::Value, HostError> {
+    let mut settings = launch_settings(bridge)?;
+    if let Some(list) = settings["plugin"].as_array_mut() {
+        // OpenCode runs each hook in plugin order. The bridge freezes the system text
+        // a model step sends, so it must run after every plugin that adds to it (an
+        // auth plugin's system prompt, say), or the step it composed is not the one sent.
+        // The vault accessor goes first: it registers no hook, so the hooks' order
+        // stays the same.
+        list.splice(0..0, host_plugin_entries(config)?);
     }
     Ok(settings)
 }
@@ -1139,18 +1267,7 @@ fn prepare_spawn_mode(
         private_dir(&state_dir.join("tmp"))?;
         let config_path = state_dir.join("opencode.json");
         let mut file = private_file(&config_path)?;
-        let mut settings = launch_settings(bridge.as_ref())?;
-        if let Some(list) = settings["plugin"].as_array_mut() {
-            // OpenCode runs each hook in plugin order. The bridge freezes the system text
-            // a model step sends, so it must run after every plugin that adds to it (an
-            // auth plugin's system prompt, say), or the step it composed is not the one sent.
-            let host_plugins = config
-                .plugins
-                .iter()
-                .map(|plugin| Ok(serde_json::json!(file_uri(&fs::canonicalize(plugin)?)?)))
-                .collect::<Result<Vec<_>, HostError>>()?;
-            list.splice(0..0, host_plugins);
-        }
+        let mut settings = server_settings(&config, bridge.as_ref())?;
         if !config.auth.is_empty() {
             let path = state_dir.join("data/opencode/auth.json");
             if !path.exists() {
@@ -1175,12 +1292,11 @@ fn prepare_spawn_mode(
             .as_ref()
             .map(|launch| token_pipe(&launch.token))
             .transpose()?;
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-        let port = listener.local_addr()?.port();
-        if port == 9999 {
-            return Err(HostError::Health("reserved operator port".into()));
-        }
-        let arguments = serve_arguments(port);
+        // The server binds a port of its own choosing and announces it once it listens
+        // ([`OwnedProcess::listening`]). A port chosen here and released for the server to
+        // bind could be taken by any other process in between: the server then fails to
+        // start, or readiness reaches the other process's server.
+        let arguments = serve_arguments(0);
         let password = random_token();
         let launch = random_token();
         let log_path = state_dir.join(STARTUP_LOG_FILE);
@@ -1288,10 +1404,6 @@ fn prepare_spawn_mode(
                     "a provider login failed; that provider is unusable until a later start's login succeeds");
             }
         }
-        // OpenCode cannot inherit our temporary listening socket, so release its chosen port
-        // before spawn. If another listener claims the port, it cannot pass authenticated
-        // readiness without this launch's unpredictable password.
-        drop(listener);
         let inherited_fds: Vec<_> = token_fd.iter().map(AsRawFd::as_raw_fd).collect();
         let spawned = identity::OwnedChild::spawn_watched_with(
             &mut command,
@@ -1334,13 +1446,18 @@ fn prepare_spawn_mode(
             owner,
             executable,
             arguments,
-            port,
+            // Learned from the server's announcement; the record is written only then.
+            port: 0,
             state_dir,
         };
         let record_path = inventory_dir.join(format!("{RECORD_PREFIX}{}.json", record.launch));
-        let mut handle = HostHandle {
+        // The handle owns the process from here: a launch interrupted before admission
+        // still stops it when the handle drops, and the host's supervisor stops it if this
+        // module dies. The record is written once the server has announced its port, before
+        // readiness can admit the host ([`OwnedProcess::listening`]).
+        Ok(HostHandle {
             endpoint: ServerEndpoint {
-                base_url: format!("http://127.0.0.1:{port}"),
+                base_url: String::new(),
                 password,
             },
             version,
@@ -1348,20 +1465,9 @@ fn prepare_spawn_mode(
                 child,
                 record,
                 record_path,
-                _log: log,
+                log,
             }),
-        };
-        let process = handle.process.as_ref().unwrap();
-        // The record is written before readiness can admit the host. A launch interrupted
-        // here still stops its process: the handle owns it and stops it when dropped.
-        if let Err(error) = persist_record(&process.record_path, &process.record) {
-            // An inventory write failure must never admit an untracked host.
-            if let Some(process) = handle.process.take() {
-                process.stop()?;
-            }
-            return Err(error);
-        }
-        Ok(handle)
+        })
     }
 }
 

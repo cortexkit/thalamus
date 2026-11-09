@@ -2,6 +2,8 @@ pub use super::crash::private_dir;
 use super::{crash, model, native, route};
 #[path = "captures.rs"]
 mod capture;
+#[path = "shown.rs"]
+mod shown;
 use cortexkit_role_harness::{
     Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, ScopeStamp, Trigger,
 };
@@ -48,6 +50,58 @@ fn structured_result(texts: &[String]) -> Value {
     })
 }
 
+/// The top-level parts of an OpenCode 2 message as the runner keys them, in message
+/// order, one for every native unit the runner contract counts for the row (its
+/// OpenCode 2 parts section): an assistant row's `content` items by position; a user
+/// row's skills that carry text as `skill:<i>`, then its own text as `text` unless it is
+/// empty, then its attached files as `file:<i>`; one `text` part for a synthetic,
+/// system, skill, location-switched or foreground shell row; none for a model switch, a
+/// background shell or a row OpenCode never sends. A `media: "descriptors"` read, which
+/// replaces large payloads with references, may serve a long text as a `text_ref`; that
+/// is still the part. The value of a location-switched or shell row's part is the text
+/// the contract has the model see, since the row holds it in no single member.
+fn opencode2_parts(message: &Value) -> Vec<(String, Value)> {
+    let text = |value: Value| vec![("text".to_owned(), value)];
+    match message["type"].as_str() {
+        Some("assistant") => message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, part)| (index.to_string(), part.clone()))
+            .collect(),
+        Some("user") => {
+            let skills = message["skills"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, skill)| skill.get("text").is_some_and(|text| !text.is_null()))
+                .map(|(index, skill)| (format!("skill:{index}"), skill.clone()));
+            let own = message
+                .get("text")
+                .filter(|text| !text.is_null() && text.as_str() != Some(""))
+                .map(|text| ("text".to_owned(), text.clone()));
+            let files = message["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(index, file)| (format!("file:{index}"), file.clone()));
+            skills.chain(own).chain(files).collect()
+        }
+        Some("synthetic" | "system" | "skill") => text(message["text"].clone()),
+        Some("shell") if message["metadata"]["background"] == true => Vec::new(),
+        Some("location-switched" | "shell") => text(
+            cortexkit_role_llm_runner::serializer_profile::opencode_v2_projected_content(message)
+                .ok()
+                .and_then(|units| units.as_array()?.first().cloned())
+                .unwrap_or(Value::Null),
+        ),
+        _ => Vec::new(),
+    }
+}
+
 /// The supervised modules that authenticate management routes: the session owner, a
 /// stranger the runner must refuse, and two sender modules. The kit's cases name the
 /// senders in the plans they send, and its sender, reader and succession cases need
@@ -67,6 +121,61 @@ fn stamp(id: &str) -> RouteStamp {
             scope_ref: "conformance".into(),
             scope_epoch: 1,
         }),
+    }
+}
+
+/// The module the owner's scope admits as a carrier to the harness (the provider's
+/// `SCOPE_CARRIER`, which lists it in the owner's `scope.sync`).
+const SCOPE_CARRIER: &str = "conformance-sender";
+
+/// The compaction provider the output-reference fixture plans name: it answers Setup
+/// `ready`, acknowledges notices and brings no view (`src/provider.rs`,
+/// `compaction_answer`), so those sessions' model requests show part numbers.
+const COMPACTION_PROVIDER: &str = "conformance-compaction";
+
+/// The sender the tag-read sessions' plans mark `person: true`: the app that carries a
+/// person's own messages, which the person-message fixture sends through.
+const PERSON_SENDER: &str = "conformance-sender-b";
+
+/// Whether `session` belongs to one of the kit's tag-read cases. The kit names each
+/// session `cf-<case label>-<n>`, and those cases' labels are their names.
+fn tag_read_case(session: &str) -> bool {
+    session.starts_with("cf-tag_read_")
+}
+
+/// Whether `session` belongs to one of the kit's call-yield or notice-yield cases, whose
+/// plans offer the scripted tool as one that can hand back. The kit names each session
+/// `cf-<case label>-<n>`, and those cases' labels are their names. A call-yield case
+/// opens its session before it installs the fixture, so the plan can't wait for that.
+fn call_yield_case(session: &str) -> bool {
+    session.starts_with("cf-call_yield_") || session.starts_with("cf-notice_yield_")
+}
+
+/// `plan` with the scripted tool tagged `call.yield/v1`, in the tool item's params the
+/// provider reads (`call_yield`) and in the composition, as the provider's catalog
+/// answer then lists it.
+fn yielding_plan(plan: &mut Value) {
+    plan["tool_items"][0]["params"]["call_yield"] = json!(true);
+    plan["composition"]["providers"][0]["tools"][0]["capabilities"] =
+        json!([cortexkit_role_tool_provider::CALL_YIELD_TOOL_TAG]);
+    plan["composition_digest"] = json!(cortexkit_role_tool_provider::catalog::composition_digest(
+        &plan["composition"]
+    )
+    .unwrap());
+}
+
+/// Name the tools provider among `plan`'s senders, as a deployment's plan names a
+/// provider whose notices may join the session: the runner sends a handed-back call's
+/// late result as a notice from that provider only when the plan names it. It gets no
+/// grant to start a run.
+fn with_provider_sender(plan: &mut Value) {
+    let sender = serde_json::to_value(cortexkit_role_llm_runner::delivery_order::PlanSender::new(
+        "conformance-tools",
+    ))
+    .unwrap();
+    match plan["senders"].as_array_mut() {
+        Some(senders) => senders.push(sender),
+        None => plan["senders"] = json!([sender]),
     }
 }
 
@@ -127,6 +236,61 @@ async fn wait_file(path: &Path) -> Result<(), HarnessError> {
             path.display()
         ))
     })
+}
+
+/// Run `future` to its end on a thread and runtime of its own, for a synchronous kit hook
+/// the kit calls from async code. `None` if that thread panicked.
+fn blocking<T: Send + 'static>(
+    future: impl std::future::Future<Output = Result<T, HarnessError>> + Send + 'static,
+) -> Option<Result<T, HarnessError>> {
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(error)?
+            .block_on(future)
+    })
+    .join()
+    .ok()
+}
+
+/// The tag number the runner gives each part of message `mid` of kit session `session`,
+/// by part id, read the way the session's compaction provider reads it: a
+/// `session.entries` request (compaction-runner v1) on a route the daemon attests as that
+/// provider, under the session's scope. The runner numbers a part when it stores its
+/// message, before any request shows it.
+async fn compaction_part_tags(
+    root: &Path,
+    session: &str,
+    mid: &str,
+) -> Result<Vec<(String, Option<u64>)>, HarnessError> {
+    let identity = root.join(format!("{COMPACTION_PROVIDER}.json"));
+    wait_file(&identity).await?;
+    let consumer: Value =
+        serde_json::from_slice(&std::fs::read(&identity).map_err(error)?).map_err(error)?;
+    let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},
+        "identity":{"project_root":root.join("project"),"harness":"opencode2","session":native::bound_name(session)},
+        "consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":"conformance-owner"},"ref":"conformance","scope_epoch":1},
+        "role_versions":{"compaction-runner":"v1"}});
+    let route = route::Route::open(&root.join("runtime/subc-connection.json"), request).await?;
+    let mut stream = route.stream.lock().await;
+    let read = json!({"method":"session.entries",
+        "params":{"select":{"by":"mids","mids":[mid]},"detail":"compact"}});
+    let page = match route::rpc(&mut stream, route.channel, route.epoch, 1, read)
+        .await
+        .map_err(|failure| error(failure.message))?
+    {
+        cortexkit_role_llm_runner_conformance::Reply::Response(page) => page,
+        refusal => return Err(error(format!("session.entries: {refusal:?}"))),
+    };
+    Ok(page["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["mid"] == mid)
+        .flat_map(|entry| entry["parts"].as_array().into_iter().flatten())
+        .filter_map(|part| Some((part["id"].as_str()?.to_owned(), part["tag"].as_u64())))
+        .collect())
 }
 
 pub struct Instance {
@@ -204,6 +368,17 @@ pub struct Subject {
     captures: Mutex<capture::Captures>,
     instances: Arc<Mutex<Vec<Weak<InstanceState>>>>,
     shutdown_failures: Arc<Mutex<Vec<String>>>,
+    /// The folder the cleared-note auth stand-in reads its routes from
+    /// ([`model::ClearedRoutes`]), when the run opts into the cleared-ride cases.
+    cleared_routes: Option<tempfile::TempDir>,
+}
+
+/// Whether this run opts into the kit's cleared-ride cases: its environment sets
+/// `KIT_CLEARED_RIDES` to `1`. The module declares `turn_system_cleared` as it ships; the
+/// opt-in only loads the cleared-note auth stand-in into the server, so ordinary runs
+/// leave it out and report those cases N/A.
+fn cleared_rides_opted_in() -> bool {
+    std::env::var_os("KIT_CLEARED_RIDES").is_some_and(|value| value == "1")
 }
 
 /// The OpenCode provider that reaches the loopback model over the Anthropic Messages
@@ -348,8 +523,14 @@ impl Subject {
         ));
         let harness = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
         let provider = ckdev_binary(env!("CARGO_BIN_EXE_conformance-provider"));
+        let model = model::Model::start();
+        let cleared_routes = cleared_rides_opted_in().then(|| tempfile::tempdir().unwrap());
+        if let Some(folder) = &cleared_routes {
+            let mut state = model.shared.0.lock().unwrap();
+            state.cleared.folder = Some(folder.path().to_owned());
+        }
         Self {
-            model: model::Model::start(),
+            model,
             daemon,
             harness,
             provider,
@@ -358,10 +539,41 @@ impl Subject {
             captures: Mutex::new(capture::Captures::default()),
             instances: Default::default(),
             shutdown_failures: Default::default(),
+            cleared_routes,
         }
     }
     fn model(&self, session: &str) -> String {
         model::model_id(&mut self.model.shared.0.lock().unwrap(), session)
+    }
+    /// Have the tools provider declare exactly `provides` as its module capabilities in the
+    /// daemon catalog, through a `catalog.update` the provider sends, and wait until the
+    /// daemon has installed them.
+    async fn declare_tools_capabilities(&self, provides: &[String]) -> Result<(), HarnessError> {
+        let version = {
+            let mut state = self.model.shared.0.lock().unwrap();
+            state.catalog.version += 1;
+            state.catalog.provides = provides.to_vec();
+            state.catalog.version
+        };
+        self.model.shared.1.notify_all();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let answered = self.model.shared.0.lock().unwrap().catalog.answered.clone();
+            match answered {
+                Some((seen, true, _)) if seen >= version => return Ok(()),
+                Some((seen, false, reply)) if seen == version => {
+                    return Err(error(format!(
+                        "the daemon refused the tools provider's capabilities {provides:?}: {reply}"
+                    )))
+                }
+                _ if tokio::time::Instant::now() > deadline => {
+                    return Err(error(format!(
+                        "the tools provider never declared the capabilities {provides:?}"
+                    )))
+                }
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
     }
     fn plan(&self) -> Value {
         let composition = json!({"providers":[{"provider":"conformance-tools","tools":[{"name":"conformance_echo","capabilities":[]}]}],"step_transform_items":[]});
@@ -412,11 +624,25 @@ impl Subject {
         }
         start_fork_clock(root)?;
         let harness_config = root.join("harness.json");
-        json_file(
-            &harness_config,
-            &json!({"opencode2":{"executable":self.opencode,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}}}),
-        )?;
+        let mut opencode2 = json!({"executable":self.opencode,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}});
+        // A run opted into the cleared-ride cases loads the cleared-note auth stand-in
+        // into the server, reading its routes from the rig's folder.
+        if let Some(folder) = &self.cleared_routes {
+            opencode2["hosts"] = json!({
+                "plugins": [self.repo.join("probes/harness-llm-runner-conformance/tests/support/cleared-auth")],
+                "env": {"THALAMUS_TEST_TURN_NOTES": folder.path()},
+            });
+        }
+        json_file(&harness_config, &json!({ "opencode2": opencode2 }))?;
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
+        let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
+        // The daemon starts modules with only the environment its config names, so a
+        // run that needs the harness module's finer log levels (say `debug` while a
+        // case is investigated) names them in `KIT_MODULE_CK_LOG`, which the module
+        // gets as `CK_LOG`, the level filter of its log files (`RUST_LOG`'s grammar).
+        if let Ok(filter) = std::env::var("KIT_MODULE_CK_LOG") {
+            harness_env["CK_LOG"] = json!(filter);
+        }
         json_file(
             &root.join("config/cortexkit/subc.jsonc"),
             &json!({"version":1,"scope_authority_owners":SCOPE_OWNERS,"storage":{"backend":"sqlite","data_home":root.join("data")},"modules":{
@@ -425,8 +651,8 @@ impl Subject {
                 "conformance-sender":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender")},
                 "conformance-sender-b":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender-b")},
                 "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
-                "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views")}},
-                "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":{"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)}}
+                "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views"),"CONFORMANCE_IDENTITY":root.join(format!("{COMPACTION_PROVIDER}.json"))}},
+                "thalamus-harness":{"program":self.harness,"reserved":true,"args":[],"env":harness_env}
             }}),
         )?;
         // A restart reuses the root: files the previous daemon and its scope owners
@@ -435,6 +661,7 @@ impl Subject {
             .into_iter()
             .map(String::from)
             .chain(SCOPE_OWNERS.iter().map(|id| format!("{id}.json")))
+            .chain([format!("{COMPACTION_PROVIDER}.json")])
         {
             match std::fs::remove_file(root.join(stale)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(error(e)),
@@ -510,11 +737,21 @@ impl Subject {
         if !SCOPE_OWNERS.contains(&id) {
             return Err(error("unknown fixture principal"));
         }
+        // The route opens under the stamp's scope. Its owner is the principal itself,
+        // except for a carrier the owner's scope admits (`scoped_session_start_stamps`).
+        let owner = match &stamp.scope {
+            Some(scope) => scope
+                .owner
+                .strip_prefix("reserved:")
+                .filter(|owner| SCOPE_OWNERS.contains(owner))
+                .ok_or_else(|| error("unknown fixture scope owner"))?,
+            None => id,
+        };
         let consumer: Value =
             serde_json::from_slice(&std::fs::read(root.join(format!("{id}.json"))).map_err(error)?)
                 .map_err(error)?;
         // The principal and scope in the bind are produced by the daemon, not injected into the runner.
-        let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":"opencode2","session":native::bound_name(session)},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":id},"ref":"conformance","scope_epoch":1}});
+        let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":"opencode2","session":native::bound_name(session)},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":owner},"ref":"conformance","scope_epoch":1}});
         let route = route::Route::open(&root.join("runtime/subc-connection.json"), request).await?;
         self.captures.lock().unwrap().routed(session, root)?;
         Ok(route)
@@ -741,6 +978,99 @@ impl LlmRunnerSubject for Subject {
     fn runner_id(&self) -> &str {
         thalamus_harness_module::MODULE_ID
     }
+    /// The run opted into the cleared-ride cases: the module declares
+    /// `turn_system_cleared`, and the cleared-note auth stand-in confirms the routes the
+    /// kit asks for.
+    fn turn_system_cleared_supported(&self) -> bool {
+        cleared_rides_opted_in()
+    }
+    /// With no session, every scripted model the next fixture is given gets a route that
+    /// clears a turn note at the next user message (`confirmed`) or one that doesn't. With
+    /// a session, the session moves to another scripted model with that route through
+    /// the runner's plan path: a `session.refresh` applied at once, whose plan names the
+    /// new model, so its next request goes to that model with its prompt rebuilt.
+    async fn configure_turn_system_cleared_route(
+        &self,
+        session: Option<&str>,
+        confirmed: bool,
+    ) -> Result<(), HarnessError> {
+        use cortexkit_role_llm_runner_conformance::{Reply, RunnerRoute as _};
+        if !cleared_rides_opted_in() {
+            return Err(error("the run did not opt into the cleared-ride cases"));
+        }
+        let Some(session) = session else {
+            self.model.shared.0.lock().unwrap().cleared.pending = Some(confirmed);
+            return Ok(());
+        };
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        let route = self.bound_root(&root, session, &self.owner_stamp()).await?;
+        let baseline = match route.request("session.baseline", json!({})).await {
+            Ok(Reply::Response(value)) => value,
+            other => {
+                return Err(error(format!(
+                    "baseline before the route switch: {other:?}"
+                )))
+            }
+        };
+        let generation = baseline["baseline"]["accepted_generation"]
+            .as_u64()
+            .ok_or_else(|| error(format!("no accepted_generation: {baseline}")))?;
+        let (model, plan) = {
+            let mut state = self.model.shared.0.lock().unwrap();
+            let old = model::model_id(&mut state, session);
+            if old.starts_with("claude-") {
+                return Err(error("a route switch needs a scripted model with a twin"));
+            }
+            // The session's model's text-only twin, which every provider lists beside it,
+            // or back: the scripted model answers it from the same script.
+            let model = match old.strip_suffix("-text") {
+                Some(base) => base.to_owned(),
+                None => format!("{}-text", old.trim_end_matches("-media")),
+            };
+            let script = state
+                .scripts
+                .get(&old)
+                .cloned()
+                .ok_or_else(|| error("model script not installed"))?;
+            state.scripts.insert(model.clone(), script);
+            if let Some(answered) = state.answered.get(&old).copied() {
+                state.answered.insert(model.clone(), answered);
+            }
+            state.sessions.insert(session.into(), model.clone());
+            state.cleared.set(&model, confirmed);
+            let plan = state
+                .plans
+                .get(session)
+                .cloned()
+                .ok_or_else(|| error("the session's first plan was not recorded"))?;
+            (model, plan)
+        };
+        let provider = if self
+            .model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .uses_anthropic_protocol(&model)
+        {
+            ANTHROPIC_PROVIDER
+        } else {
+            "conformance"
+        };
+        let mut plan = plan;
+        plan["model"] = json!({"provider": provider, "model": model});
+        let reply = route
+            .request(
+                "session.refresh",
+                json!({"plan": plan, "policy": "immediately", "generation": generation + 1}),
+            )
+            .await
+            .map_err(|failure| error(failure.message))?;
+        match reply {
+            Reply::Response(value) if value["accepted_generation"] == generation + 1 => Ok(()),
+            other => Err(error(format!("the route switch's refresh: {other:?}"))),
+        }
+    }
     fn owner_stamp(&self) -> RouteStamp {
         stamp("conformance-owner")
     }
@@ -810,6 +1140,17 @@ impl LlmRunnerSubject for Subject {
     fn stranger_stamp(&self) -> RouteStamp {
         stamp("conformance-stranger")
     }
+    /// The carrier is a module the owner's scope admits to the harness without owning
+    /// the scope: the daemon stamps its route with the carrier as principal and the
+    /// owner's plain scope (no flow or run), the same scope as the owner's own route.
+    fn scoped_session_start_stamps(&self) -> Option<(RouteStamp, RouteStamp)> {
+        let owner = self.owner_stamp();
+        let carrier = RouteStamp {
+            principal: format!("reserved:{SCOPE_CARRIER}"),
+            scope: owner.scope.clone(),
+        };
+        Some((carrier, owner))
+    }
     fn plan_sender(&self) -> Option<cortexkit_role_llm_runner_conformance::PlanSenderIdentity> {
         Some(
             cortexkit_role_llm_runner_conformance::PlanSenderIdentity::new(
@@ -844,6 +1185,18 @@ impl LlmRunnerSubject for Subject {
         let plan = fields.get_mut("plan")?.as_object_mut()?;
         for (name, value) in members {
             plan.insert(name.clone(), value.clone());
+        }
+        if call_yield_case(session) {
+            with_provider_sender(fields.get_mut("plan")?);
+        }
+        if first {
+            self.model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .plans
+                .insert(session.into(), fields.get("plan")?.clone());
         }
         Some(if first { fields } else { Map::new() })
     }
@@ -888,6 +1241,16 @@ impl LlmRunnerSubject for Subject {
             plan["tool_items"][0]["params"] = json!({"plan_variant": "alternate"});
         }
         plan.as_object().cloned()
+    }
+    /// The scripted model a head starts on, as `start_host_session` names it.
+    fn host_start_model(
+        &self,
+        session: &str,
+    ) -> Option<cortexkit_role_llm_runner::host_start::HostStartModel> {
+        Some(cortexkit_role_llm_runner::host_start::HostStartModel::new(
+            "conformance",
+            self.model(session),
+        ))
     }
     /// Starts the session the way core starts a head: `harness.host_start` creates it on
     /// the shared OpenCode 2 server with `plan`, and the person's turn, if any, goes
@@ -973,9 +1336,14 @@ impl LlmRunnerSubject for Subject {
             let plan = self.plan();
             // A session whose script reports usage, or writes two text parts in one
             // turn, runs on the Anthropic-protocol provider; see
-            // `model::uses_anthropic_protocol`.
+            // `model::uses_anthropic_protocol`. So does a tag-read session: Anthropic
+            // Messages sends each of a user message's texts as a block of its own, so the
+            // number of a person's attached text file starts a block, where the requests'
+            // numbers are read ([`shown`]); the OpenAI-compatible route joins them into
+            // one string.
             let model = self.model(session);
             let provider = if model.starts_with("claude-")
+                || tag_read_case(session)
                 || self
                     .model
                     .shared
@@ -989,6 +1357,17 @@ impl LlmRunnerSubject for Subject {
                 "conformance"
             };
             let mut fields = json!({"model":{"provider":provider,"model":model},"plan":plan});
+            if call_yield_case(session) {
+                yielding_plan(&mut fields["plan"]);
+            }
+            // A tag-read session shows its part numbers to the model, which needs a
+            // compaction provider, and names the person's app among its senders.
+            if tag_read_case(session) {
+                fields["plan"]["compaction_item"] =
+                    json!({"provider": COMPACTION_PROVIDER, "preset": "conformance"});
+                fields["plan"]["senders"] =
+                    json!([{"module": PERSON_SENDER, "idle_start": true, "person": true}]);
+            }
             // The final allowed step refuses ordinary tools through the runner's
             // own pre-dispatch gate while retaining their denied display entries.
             if self
@@ -1002,6 +1381,13 @@ impl LlmRunnerSubject for Subject {
             {
                 fields["stop_when"] = json!({"max_steps": 1});
             }
+            self.model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .plans
+                .insert(session.into(), fields["plan"].clone());
             fields.as_object().unwrap().clone()
         } else {
             Map::new()
@@ -1014,6 +1400,10 @@ impl LlmRunnerSubject for Subject {
         }
         fields["plan"]["tool_items"][0]["output_refs"] = json!(true);
         fields["plan"]["tool_items"][0]["params"]["output_refs"] = json!(true);
+        // Part numbers are shown only to a session with a compaction provider, and the
+        // numbered reference cases resolve against them.
+        fields["plan"]["compaction_item"] =
+            json!({"provider": COMPACTION_PROVIDER, "preset": "conformance"});
         Ok(fields)
     }
     async fn install_output_ref_held(
@@ -1179,34 +1569,14 @@ impl LlmRunnerSubject for Subject {
         provides: &[String],
         item: &Value,
     ) -> Result<Map<String, Value>, HarnessError> {
-        let version = {
-            let mut state = self.model.shared.0.lock().unwrap();
-            state
-                .system_text_default
-                .insert(session.into(), Default::default());
-            state.catalog.version += 1;
-            state.catalog.provides = provides.to_vec();
-            state.catalog.version
-        };
-        self.model.shared.1.notify_all();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let answered = self.model.shared.0.lock().unwrap().catalog.answered.clone();
-            match answered {
-                Some((seen, true, _)) if seen >= version => break,
-                Some((seen, false, reply)) if seen == version => {
-                    return Err(error(format!(
-                        "the daemon refused the tools provider's capabilities {provides:?}: {reply}"
-                    )))
-                }
-                _ if tokio::time::Instant::now() > deadline => {
-                    return Err(error(format!(
-                        "the tools provider never declared the capabilities {provides:?}"
-                    )))
-                }
-                _ => tokio::time::sleep(Duration::from_millis(50)).await,
-            }
-        }
+        self.model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .system_text_default
+            .insert(session.into(), Default::default());
+        self.declare_tools_capabilities(provides).await?;
         let mut fields = self.send_fields(session, true);
         let plan = fields
             .get_mut("plan")
@@ -1255,26 +1625,196 @@ impl LlmRunnerSubject for Subject {
     fn multipart_tool_result(&self, texts: &[String]) -> Option<Value> {
         Some(structured_result(texts))
     }
-    /// The runner keys an OpenCode 2 message's parts as its digest rows name them: an
-    /// assistant row's `content` items by position, a user row's attached files as
-    /// `file:<i>`.
+    /// The part keys the runner serves in a read's `part_digests` for an OpenCode 2
+    /// message, in message order ([`opencode2_parts`]).
     fn read_parts(&self, message: &Value) -> Vec<(String, Value)> {
-        if message["type"] == "assistant" {
-            return message["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .enumerate()
-                .map(|(index, part)| (index.to_string(), part.clone()))
-                .collect();
+        opencode2_parts(message)
+    }
+    /// A person's message for the tag-read cases, sent the way a person's app sends one:
+    /// through the plan's `person: true` sender, with the app's own id for the message as
+    /// `client_message_id`. Its text names `marker`, and it carries an uploaded text file
+    /// naming `marker` too: OpenCode 2 stores a user message's text before its files, so
+    /// the file is the message's part 1, the nonzero part the cases cite, and the model
+    /// is shown it as text with a number of its own. The send starts a turn, which the
+    /// model answers from a turn put in the session's script for it, so the turns the
+    /// case scripted still answer the requests it made them for.
+    async fn seed_tag_read_person(
+        &self,
+        handle: &Instance,
+        session: &str,
+        marker: &str,
+    ) -> Result<Option<(String, u32)>, HarnessError> {
+        use base64::Engine as _;
+        use cortexkit_role_llm_runner_conformance::Reply;
+        use sha2::Digest as _;
+        if !tag_read_case(session) {
+            return Ok(None);
         }
-        message["files"]
-            .as_array()
+        let person = self.bound(handle, session, &stamp(PERSON_SENDER)).await?;
+        let owner = self.bound(handle, session, &self.owner_stamp()).await?;
+        async fn ask(
+            route: &route::Route,
+            method: &str,
+            params: Value,
+        ) -> Result<Value, HarnessError> {
+            match route
+                .request(method, params)
+                .await
+                .map_err(|failure| error(failure.message))?
+            {
+                Reply::Response(body) => Ok(body),
+                Reply::Error(body) => Err(error(format!("{method} refused: {body:?}"))),
+            }
+        }
+        let note = format!("attached note {marker}");
+        let sha256: String = sha2::Sha256::digest(note.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let begun = ask(
+            &person,
+            "session.upload_begin",
+            json!({"mime": "text/plain", "bytes": note.len(), "sha256": sha256}),
+        )
+        .await?;
+        let upload = begun["upload_id"]
+            .as_str()
+            .ok_or_else(|| error(format!("session.upload_begin named no upload: {begun}")))?
+            .to_owned();
+        ask(
+            &person,
+            "session.upload_append",
+            json!({"upload_id": upload, "offset": 0,
+                "data": base64::engine::general_purpose::STANDARD.encode(note.as_bytes())}),
+        )
+        .await?;
+        ask(
+            &person,
+            "session.upload_commit",
+            json!({"upload_id": upload}),
+        )
+        .await?;
+        model::insert_next(
+            &self.model.shared,
+            session,
+            ScriptedTurn::new(vec![ScriptedPart::Text("person words noted".into())]),
+        );
+        let sent = ask(
+            &person,
+            "session.send",
+            json!({"send_id": format!("person-{marker}"), "prompt": format!("person words {marker}"),
+                "client_message_id": marker, "delivery": ["idle_start"],
+                "content": [{"type": "upload", "upload_id": upload}]}),
+        )
+        .await?;
+        let run = sent["run_id"]
+            .as_str()
+            .ok_or_else(|| error(format!("the person's send started no run: {sent}")))?
+            .to_owned();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = ask(&owner, "run.status", json!({"run_id": run})).await?;
+            match status["state"].as_str() {
+                Some("completed") => break,
+                Some("pending" | "active") if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                _ => {
+                    return Err(error(format!(
+                        "the person's turn didn't complete: {status}"
+                    )))
+                }
+            }
+        }
+        let stored = native::stored_messages(&handle.root, session).await?;
+        let row = stored
+            .iter()
+            .find(|row| {
+                row["type"] == "user"
+                    && row["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(marker))
+            })
+            .ok_or_else(|| error("OpenCode stored no message for the person's send"))?;
+        let part = opencode2_parts(row)
+            .iter()
+            .position(|(id, _)| id == "file:0")
+            .ok_or_else(|| error(format!("the person's message holds no file: {row}")))?;
+        let mid = row["id"]
+            .as_str()
+            .ok_or_else(|| error("the person's message has no id"))?;
+        Ok(Some((mid.to_owned(), part as u32)))
+    }
+    /// The part's model-visible number. A number a model request showed is read from the
+    /// requests as the scripted model received them and attributed to the part OpenCode 2
+    /// stores ([`shown::number`]). A part no request has shown yet, such as a run's final
+    /// reply, has the number the runner gave it when it stored the message, which the next
+    /// request shows; it is read the way the session's compaction provider learns it
+    /// ([`compaction_part_tags`]).
+    fn shown_part_number(&self, session: &str, mid: &str, part: &str) -> Option<u64> {
+        let root = self.captures.lock().unwrap().root_for(session).ok()?;
+        let model = self.model(session);
+        let requests: Vec<Value> = self
+            .model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|request| request["model"] == model.as_str())
+            .cloned()
+            .collect();
+        let stored = blocking({
+            let (root, name) = (root.clone(), session.to_owned());
+            async move { native::stored_messages(&root, &name).await }
+        })?
+        .ok()?;
+        let message = stored.iter().find(|message| message["id"] == mid);
+        if let Some(number) = message.and_then(|message| shown::number(&requests, message, part)) {
+            return Some(number);
+        }
+        if message.is_some_and(|message| shown::unshown(&requests, message)) {
+            let tags = blocking({
+                let (root, name, mid) = (root, session.to_owned(), mid.to_owned());
+                async move { compaction_part_tags(&root, &name, &mid).await }
+            })?;
+            match tags {
+                Ok(tags) => {
+                    return tags
+                        .into_iter()
+                        .find(|(id, _)| id == part)
+                        .and_then(|(_, tag)| tag)
+                }
+                Err(error) => eprintln!("KIT_COMPACTION_ENTRIES_UNREAD {}", error.message),
+            }
+        }
+        // What the latest request showed, so a part the attribution missed can be told
+        // from one that was never numbered.
+        let latest: Vec<_> = requests
+            .last()
+            .map(shown::shown)
+            .unwrap_or_default()
             .into_iter()
-            .flatten()
-            .enumerate()
-            .map(|(index, file)| (format!("file:{index}"), file.clone()))
-            .collect()
+            .map(|shown| {
+                let text: String = shown.text.chars().take(48).collect();
+                json!([shown.number, shown.call, text])
+            })
+            .collect();
+        eprintln!(
+            "KIT_SHOWN_PART_UNSEEN {}",
+            json!({"session": session, "mid": mid, "part": part,
+                "stored": message.map(|message| {
+                    let item = if message["type"] == "assistant" {
+                        message["content"][part.parse::<usize>().unwrap_or(usize::MAX)].to_string()
+                    } else {
+                        message["text"].to_string()
+                    };
+                    item.chars().take(600).collect::<String>()
+                }),
+                "requests": requests.len(), "latest": latest})
+        );
+        None
     }
     async fn install_script(&self, session: &str, script: Script) -> Result<(), HarnessError> {
         progress("SESSION_SCRIPT", session);
@@ -1483,6 +2023,120 @@ impl LlmRunnerSubject for Subject {
         self.model.shared.1.notify_all();
         Ok(())
     }
+    /// The scripted tool's held call waits at the tools provider, which can hand it back:
+    /// the provider declares `call-yield/v1` in the daemon catalog (a `catalog.update`),
+    /// the session's plan tags the tool `call.yield/v1` (`yielding_plan`), and the
+    /// runner's route to the provider declares `call-yield/v1` itself. A `tool.yield` for
+    /// the call is answered `accepted` and the call then ends on a held reply marked
+    /// `yielded`; with `block_answer` both wait for [`Self::release_call_yield`].
+    async fn install_call_yield(
+        &self,
+        session: &str,
+        arguments: &Value,
+        block_answer: bool,
+    ) -> Result<bool, HarnessError> {
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        let provides = {
+            let state = self.model.shared.0.lock().unwrap();
+            let mut provides = state.catalog.provides.clone();
+            if provides
+                .iter()
+                .any(|capability| capability == cortexkit_role_tool_provider::CALL_YIELD_V1)
+            {
+                None
+            } else {
+                provides.push(cortexkit_role_tool_provider::CALL_YIELD_V1.into());
+                Some(provides)
+            }
+        };
+        if let Some(provides) = provides {
+            self.declare_tools_capabilities(&provides).await?;
+        }
+        model::call_yield::install(&self.model.shared, session, root, arguments, block_answer);
+        Ok(true)
+    }
+    /// What reached the tools provider for the call, and what the module's store holds:
+    /// the log position at which the store was first seen holding the send, and every
+    /// notice a module sent into the session ([`native::provider_notices`]).
+    async fn observe_call_yield(
+        &self,
+        session: &str,
+        arguments: &Value,
+        send_id: &str,
+    ) -> Result<cortexkit_role_llm_runner_conformance::CallYieldObservation, HarnessError> {
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        let mut observation = {
+            let mut state = self.model.shared.0.lock().unwrap();
+            model::call_yield::observe_store(&mut state, &root, session).map_err(error)?;
+            let fixture = state
+                .call_yields
+                .get(&arguments.to_string())
+                .ok_or_else(|| error("the call-yield fixture is not installed"))?;
+            let mut observation =
+                cortexkit_role_llm_runner_conformance::CallYieldObservation::default();
+            observation.call_key = fixture.call_key.clone().unwrap_or_default();
+            observation.yield_requests = fixture.yields.clone();
+            observation.withdraw_requests = fixture.withdrawals.clone();
+            observation.first_yield_answer_sequence = fixture.answered_at;
+            observation.steer_stored_sequence = state
+                .observed
+                .stored
+                .get(&(session.to_owned(), send_id.to_owned()))
+                .copied();
+            observation
+        };
+        observation.notices = native::provider_notices(&root, session).await?;
+        Ok(observation)
+    }
+    /// The module's store rows for the session, and how many plan fetches (`tool.catalog`
+    /// requests) the tools provider has received in all.
+    async fn call_yield_admission_state(
+        &self,
+        session: &str,
+    ) -> Result<Option<Vec<u8>>, HarnessError> {
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        let mut state = native::session_rows(&root, session)?;
+        let fetches = self.model.shared.0.lock().unwrap().catalog_requests;
+        state.extend_from_slice(format!("tool.catalog requests: {fetches}\n").as_bytes());
+        Ok(Some(state))
+    }
+    async fn release_call_yield(&self, arguments: &Value) -> Result<(), HarnessError> {
+        if self
+            .model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .call_yields
+            .contains_key(&arguments.to_string())
+        {
+            model::call_yield::release(&self.model.shared, arguments);
+            Ok(())
+        } else {
+            self.release_tool_call(arguments).await
+        }
+    }
+    /// The module holds an accepted send in its store before it renders any request
+    /// with it, and the plugin asks the module for it at each request, so the send is
+    /// staged once the store holds it. Logs the position at which it was first seen.
+    async fn send_staged(&self, session: &str, send_id: &str) -> Result<(), HarnessError> {
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        let id = (session.to_owned(), send_id.to_owned());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            {
+                let mut state = self.model.shared.0.lock().unwrap();
+                model::call_yield::observe_store(&mut state, &root, session).map_err(error)?;
+                if state.observed.stored.contains_key(&id) {
+                    return Ok(());
+                }
+            }
+            if tokio::time::Instant::now() > deadline {
+                return Err(error("the module's store never held the send"));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
     fn retention_probe_params(
         &self,
         _session: &str,
@@ -1599,6 +2253,84 @@ fn media_fixtures_are_mcp_results_the_provider_answers_verbatim() {
     let multi = structured_result(&texts);
     assert_eq!(multi[MCP_RESULT]["structuredContent"], json!(["a", "b"]));
     assert_eq!(multi[MCP_RESULT]["content"], json!([]));
+}
+
+/// The adapter names one part for every unit the contract counts in each OpenCode 2 row
+/// kind, keyed as the runner keys it, whether a long text is served inline or as a
+/// `text_ref`.
+#[test]
+fn opencode2_parts_are_the_units_the_contract_counts_for_every_row_kind() {
+    let text_ref = json!({"type": "text_ref", "sha256": "0".repeat(64), "byte_size": 300_000,
+        "head": "x"});
+    let file = json!({"mime": "text/plain", "name": "a.txt", "uri": "file:///a.txt"});
+    let rows = [
+        (
+            json!({"type": "user", "text": "Read this.", "files": [file],
+                "skills": [{"name": "review", "text": "Review it."}, {"name": "bare"}]}),
+            vec!["skill:0", "text", "file:0"],
+        ),
+        (
+            json!({"type": "user", "text": text_ref, "skills": [{"name": "r", "text": text_ref}]}),
+            vec!["skill:0", "text"],
+        ),
+        (
+            json!({"type": "user", "text": "", "files": [file]}),
+            vec!["file:0"],
+        ),
+        (
+            json!({"type": "synthetic", "text": "A notice."}),
+            vec!["text"],
+        ),
+        (json!({"type": "synthetic", "text": text_ref}), vec!["text"]),
+        (
+            json!({"type": "system", "text": "<context key=\"k\">\nRules.\n</context>",
+                "metadata": {"notice": "instructions"}}),
+            vec!["text"],
+        ),
+        (
+            json!({"type": "skill", "skill": "s", "name": "s", "text": ""}),
+            vec!["text"],
+        ),
+        (
+            json!({"type": "location-switched", "location": {"directory": "/work"}}),
+            vec!["text"],
+        ),
+        (
+            json!({"type": "shell", "command": "echo hi", "output": {"output": "hi\n"}}),
+            vec!["text"],
+        ),
+        (
+            json!({"type": "shell", "command": "echo hi", "metadata": {"background": true}}),
+            vec![],
+        ),
+        (
+            json!({"type": "model-switched", "model": {"id": "m"}}),
+            vec![],
+        ),
+        (
+            json!({"type": "assistant", "content": [{"type": "reasoning", "text": "hm"},
+                {"type": "text", "text": ""}]}),
+            vec!["0", "1"],
+        ),
+    ];
+    for (row, keys) in rows {
+        let parts = opencode2_parts(&row);
+        let named: Vec<&str> = parts.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(named, keys, "{row}");
+        assert_eq!(
+            cortexkit_role_llm_runner::serializer_profile::top_level_part_count(
+                "opencode-v2",
+                &row
+            ),
+            Ok(parts.len()),
+            "{row}"
+        );
+    }
+    let shell = json!({"type": "shell", "command": "echo hi", "output": {"output": "hi\n"}});
+    assert_eq!(
+        opencode2_parts(&shell)[0].1["text"],
+        "The following shell command was executed by the user:\n\nCommand:\necho hi\n\nOutput:\nhi\n"
+    );
 }
 
 #[test]

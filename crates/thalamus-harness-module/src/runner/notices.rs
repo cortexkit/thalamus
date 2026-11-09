@@ -96,9 +96,11 @@ pub(super) fn fact(
     if let Some(carrier) = &call.carrier {
         fact = fact.with_call_carrier(carrier);
     }
-    // A turn note shows where a ride shows, on its call, but says how it went out.
-    if super::turn_notes::is_note(send) {
-        fact.delivered_as = cortexkit_role_llm_runner::delivery_order::modes::TURN_SYSTEM.into();
+    // A turn note shows where a ride shows, on its call, but says how it went out: under
+    // the mode it landed as (`turn_system_cleared`, or `turn_system` for a note landed while
+    // the runner named its notes so), recorded once at delivery and never changed.
+    if let Some(mode) = super::turn_notes::note_mode(send) {
+        fact.delivered_as = mode.as_str().into();
     }
     if let Some(speaks_for) = send.marks.speaks_for.clone() {
         fact = fact.with_speaks_for(speaks_for);
@@ -123,6 +125,14 @@ pub(super) fn delivered_event(fact: &NoticeFact, mid: &str) -> Value {
     }
     if let Some(carrier) = &fact.call_carrier {
         event = event.with_call_carrier(carrier);
+    }
+    // The event says how the send went out exactly where its read fact says something
+    // other than a ride's `tool_result` (a turn note's `turn_system` or
+    // `turn_system_cleared`), so a live reader can tell a note that clears after the next
+    // user message from an ordinary notice without waiting for a read. A ride's event
+    // leaves the member out, which means `tool_result`.
+    if fact.delivered_as != cortexkit_role_llm_runner::delivery_order::modes::TOOL_RESULT {
+        event = event.with_delivered_as(&fact.delivered_as);
     }
     let mut event = serde_json::to_value(event).expect("a notice event is JSON");
     event["type"] = json!(cortexkit_role_llm_runner::live::event_types::NOTICE_DELIVERED);
@@ -390,6 +400,8 @@ mod tests {
         );
         assert_eq!(delivered.text, "status\nline");
         assert_eq!(delivered.speaks_for.unwrap().agent_id, "agent-a");
+        // A ride's event leaves its form out, which means `tool_result`.
+        assert_eq!(delivered.delivered_as, None, "{event}");
     }
 
     /// A send record's key holds the sender and the sender's own key; readers are served

@@ -438,6 +438,13 @@ impl Runner {
             super::groups_for_harness(&session.harness),
             self.declares_cache_policy(&session.harness),
         )?;
+        // Only the scope owner's own sender entry may carry `yields` (`notice_yield`),
+        // refused before the plan is fetched or stored.
+        super::delivery::check_yields_owner(
+            &request.plan,
+            groups,
+            session.launch.scope.as_ref().map(|scope| &scope.owner),
+        )?;
         // The plan's model is checked before anything is accepted (`head_selection`).
         let plan_model = self
             .check_plan_model(

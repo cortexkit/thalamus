@@ -383,6 +383,22 @@ test("the plan and its rides render what the library renders", async () => {
   }
 });
 
+// The vendored library is the view library 0.2 build: a ride delivered as
+// `turn_system_cleared` renders cleared only on a route that clears it at the next user
+// message and is left out on any other, and every other form renders as before. The
+// module applies this rule with the same library before it answers a request's turn notes
+// (`runner::turn_notes`), so a cleared note never reaches the plugin as a ride to append.
+test("the library renders a cleared ride only on a route that clears it", async () => {
+  const library = await load();
+  assert.deepEqual(library.call("cleared_ride", { form: "turn_system_cleared", route_clears: true }), { ok: { render: "cleared" } });
+  assert.deepEqual(library.call("cleared_ride", { form: "turn_system_cleared", route_clears: false }), { ok: { render: "omit" } });
+  for (const form of ["tool_result", "turn_system"]) {
+    for (const route_clears of [true, false]) {
+      assert.deepEqual(library.call("cleared_ride", { form, route_clears }), { ok: { render: "form", form } });
+    }
+  }
+});
+
 test("rides land where the shared helper puts them, on the helper's own vectors", () => {
   const rows = fake<StoredRow[]>([{ id: "a", type: "assistant", content: [{ type: "tool", id: "call" }] }]);
   // The tool part at position 0 of `a` carries the case's rides.

@@ -1342,3 +1342,89 @@ async fn a_selection_names_a_full_model_id_and_a_named_effort() {
         );
     }
 }
+
+/// A launch the runner refused to record leaves nothing of itself once abandoned: the
+/// session is no longer hosted, and a folder the launch made is removed while Astrocyte
+/// was never told of it. A folder the launch found (a session that ran before), or one
+/// already declared for billing, stays for the next start of the same session.
+#[tokio::test]
+async fn abandoning_a_refused_launch_removes_only_the_folder_it_made() {
+    use crate::claude_code::process::tests::script;
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let executable = script(
+        dir.path(),
+        "claude",
+        &format!("echo '{} (Claude Code)'", process::PINNED_VERSION),
+    );
+    let host = ClaudeCodeHost::new(
+        ledger,
+        crate::claude_code::Config {
+            executable,
+            version: process::PINNED_VERSION.into(),
+            plugin: Some(repo_plugin()),
+        },
+        dir.path(),
+    );
+    let folder = |id: &str| dir.path().join("claude-code/sessions").join(id);
+    let launched = |key: &'static str, native: &'static str| {
+        let host = host.clone();
+        let launch = launch(dir.path(), Some(native));
+        async move {
+            // The version check runs the script just written; another test's process
+            // started meanwhile may still hold it open for writing (`ETXTBSY`).
+            for _ in 0..50 {
+                match host.launch(key, &launch, None).await {
+                    Err(refused) if refused.to_string().contains("os error 26") => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    other => return other.unwrap(),
+                }
+            }
+            panic!("the version check never ran");
+        }
+    };
+
+    let made = launched("made", "cctest-abandon-made").await;
+    assert!(made.created);
+    assert!(folder(&made.session.id.0).exists());
+    host.abandon("made", &made).await;
+    assert!(
+        host.session("made").is_none(),
+        "the session is still hosted"
+    );
+    assert!(
+        !folder(&made.session.id.0).exists(),
+        "the folder the launch made was left behind"
+    );
+
+    let ran_before = session_uuid("cctest-abandon-found").to_string();
+    std::fs::create_dir_all(folder(&ran_before)).unwrap();
+    let found = launched("found", "cctest-abandon-found").await;
+    assert!(!found.created);
+    host.abandon("found", &found).await;
+    assert!(host.session("found").is_none());
+    assert!(
+        folder(&ran_before).exists(),
+        "a folder the launch found was removed"
+    );
+
+    let declared = launched("declared", "cctest-abandon-declared").await;
+    assert!(declared.created);
+    host.session_recorded(
+        "declared",
+        "ref",
+        &declared.session.id,
+        &subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        },
+        true,
+    )
+    .unwrap();
+    host.abandon("declared", &declared).await;
+    assert!(host.session("declared").is_none());
+    assert!(
+        folder(&declared.session.id.0).exists(),
+        "a folder declared for billing was removed"
+    );
+}

@@ -12,6 +12,7 @@ use crate::runner::media::{json_path, MediaPart, StoredPart};
 use crate::runner::usage::EntryFacts;
 use cortexkit_role_llm_runner::content_digest::content_digest;
 use serde_json::Value;
+use std::borrow::Cow;
 
 /// The `metadata` member that marks a message the runner delivered, holding the
 /// delivery as the contract records it (`delivery_order::EntryDelivery`).
@@ -180,7 +181,11 @@ impl EntryCodec for OpenCode2 {
     }
 
     fn describe(&self, value: &Value, _tag_rendered: bool) -> super::Description {
-        let parts: Vec<(String, &Value)> = described_parts(value);
+        let listed = described_parts(value);
+        let parts: Vec<(String, &Value)> = listed
+            .iter()
+            .map(|(key, part)| (key.clone(), part.as_ref()))
+            .collect();
         let payloads = payloads(value);
         let media = payloads
             .iter()
@@ -245,27 +250,59 @@ fn parts(row: &Value) -> Vec<(String, &Value)> {
         .collect()
 }
 
-/// A row's parts as a read's part digests list them, each with the JSON value the row
-/// holds it in: [`parts`], with a user row's skills and text ahead of its files, as
-/// `skill:<i>` and `text`. These are the contract entry parts `neutral::opencode2` maps a
-/// user row to, in the same order, so every part a reader can address by id is digested:
-/// a skill that carries text, and the row's text when it isn't empty.
-fn described_parts(row: &Value) -> Vec<(String, &Value)> {
-    if row["type"] != "user" {
-        return parts(row);
+/// A row's top-level parts as a descriptors read's part digests list them, in message
+/// order, each with the JSON value its digest is taken over. The runner contract requires
+/// one digest row for every native unit it counts for an OpenCode 2 row (its OpenCode 2
+/// parts section, `serializer_profile::top_level_part_count`), and a reader refuses an
+/// entry whose rows don't match that count. The keys are the part ids the rest of the
+/// runner gives the same parts (`neutral::opencode2`, and the plugin's rendering):
+/// - a user row: `skill:<i>` for each skill carrying text, then `text` when its text
+///   isn't empty, then `file:<i>` for each attached file;
+/// - an assistant row: each `content` item, keyed by its position;
+/// - a synthetic, system or skill row: one `text` part, over the row's `text`;
+/// - a location-switched row and a foreground shell row: one `text` part, over the text
+///   the contract has the model see for it, since the row holds that text in no single
+///   member (a malformed row the contract can't project is digested as `null`, keeping
+///   the count);
+/// - a model-switched row, a background shell row and the rows OpenCode never sends
+///   (compaction markers, idle and agent-switch rows): no parts.
+///
+/// Only reads see this list. The positions [`parts`] gives stay as stored rows were
+/// written.
+fn described_parts(row: &Value) -> Vec<(String, Cow<'_, Value>)> {
+    let text = |value| vec![("text".to_owned(), value)];
+    match row["type"].as_str() {
+        Some("assistant") => parts(row)
+            .into_iter()
+            .map(|(key, part)| (key, Cow::Borrowed(part)))
+            .collect(),
+        Some("user") => {
+            let skills = row["skills"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, skill)| skill["text"].is_string())
+                .map(|(index, skill)| (format!("skill:{index}"), Cow::Borrowed(skill)));
+            let own = row["text"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(|_| ("text".to_owned(), Cow::Borrowed(&row["text"])));
+            let files = parts(row)
+                .into_iter()
+                .map(|(key, file)| (key, Cow::Borrowed(file)));
+            skills.chain(own).chain(files).collect()
+        }
+        Some("synthetic" | "system" | "skill") => text(Cow::Borrowed(&row["text"])),
+        Some("shell") if row["metadata"]["background"] == true => Vec::new(),
+        Some("location-switched" | "shell") => text(Cow::Owned(
+            cortexkit_role_llm_runner::serializer_profile::opencode_v2_projected_content(row)
+                .ok()
+                .and_then(|units| units.as_array()?.first().cloned())
+                .unwrap_or(Value::Null),
+        )),
+        _ => Vec::new(),
     }
-    let skills = row["skills"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter(|(_, skill)| skill["text"].is_string())
-        .map(|(index, skill)| (format!("skill:{index}"), skill));
-    let text = row["text"]
-        .as_str()
-        .filter(|text| !text.is_empty())
-        .map(|_| ("text".to_owned(), &row["text"]));
-    skills.chain(text).chain(parts(row)).collect()
 }
 
 /// Every payload location of `row`: inline file data and tool arguments, reasoning and
@@ -382,7 +419,54 @@ mod tests;
 mod described_parts_tests {
     use super::*;
     use cortexkit_role_llm_runner::read::descriptors::PartDigest;
+    use cortexkit_role_llm_runner::read::ReadMessage;
     use serde_json::json;
+
+    /// `row` described and served as a descriptors read serves it, checked the way a
+    /// provider checks an entry (`check_descriptor_rows` under the OpenCode 2 profile),
+    /// with the part rows the record stores, which must be the ones the read serves.
+    fn checked(row: &Value) -> Vec<(String, String)> {
+        let (described, stored, _) = OpenCode2.describe(row, false).unwrap();
+        let served: Vec<(String, String)> = described
+            .part_digests
+            .iter()
+            .map(|part| (part.part.clone(), part.digest.clone()))
+            .collect();
+        let listed: Vec<(String, String)> = stored
+            .iter()
+            .map(|part| (part.part.clone(), part.digest.clone()))
+            .collect();
+        assert_eq!(
+            listed, served,
+            "the record stores other parts than it serves"
+        );
+        let mut read =
+            ReadMessage::new(1, row["id"].as_str().unwrap(), described.serve(0).unwrap());
+        read.digest = Some(described.digest.clone());
+        // The descriptor code's part digests, in the contract's own type: both serialize
+        // as `{part, digest}`.
+        read.part_digests = Some(
+            served
+                .iter()
+                .map(|(part, digest)| {
+                    serde_json::from_value(json!({"part": part, "digest": digest})).unwrap()
+                })
+                .collect(),
+        );
+        read.check_descriptor_rows(crate::compaction::OPENCODE2_SERIALIZER_PROFILE)
+            .unwrap_or_else(|error| panic!("{error}: {row}"));
+        served
+    }
+
+    fn digests(parts: &[(&str, &Value)]) -> Vec<(String, String)> {
+        parts
+            .iter()
+            .map(|(part, value)| {
+                let digest = PartDigest::new(*part, value);
+                (digest.part, digest.digest)
+            })
+            .collect()
+    }
 
     /// A user row's skills and text are parts a reader addresses by id, so a read's part
     /// digests list them ahead of its files, in the order the model sees them, each over
@@ -397,34 +481,18 @@ mod described_parts_tests {
             "files": [{"mime": "text/plain", "name": "a.txt", "data": "aGk=",
                 "source": {"type": "inline"}}],
         });
-        let (described, stored, _) = OpenCode2.describe(&row, false).unwrap();
-        let expected: Vec<(String, String)> = [
-            ("skill:0", &row["skills"][0]),
-            ("text", &row["text"]),
-            ("file:0", &row["files"][0]),
-        ]
-        .into_iter()
-        .map(|(part, value)| {
-            let digest = PartDigest::new(part, value);
-            (digest.part, digest.digest)
-        })
-        .collect();
-        let listed: Vec<(String, String)> = stored
-            .iter()
-            .map(|part| (part.part.clone(), part.digest.clone()))
-            .collect();
-        assert_eq!(listed, expected);
-        let described: Vec<(String, String)> = described
-            .part_digests
-            .into_iter()
-            .map(|part| (part.part, part.digest))
-            .collect();
-        assert_eq!(described, expected);
+        assert_eq!(
+            checked(&row),
+            digests(&[
+                ("skill:0", &row["skills"][0]),
+                ("text", &row["text"]),
+                ("file:0", &row["files"][0]),
+            ])
+        );
 
         let mut bare = row.clone();
         bare["text"] = json!("");
-        let (_, stored, _) = OpenCode2.describe(&bare, false).unwrap();
-        let ids: Vec<&str> = stored.iter().map(|part| part.part.as_str()).collect();
+        let ids: Vec<String> = checked(&bare).into_iter().map(|(part, _)| part).collect();
         assert_eq!(ids, ["skill:0", "file:0"]);
 
         let native: Vec<String> = OpenCode2
@@ -435,5 +503,109 @@ mod described_parts_tests {
             .map(|part| part.id)
             .collect();
         assert_eq!(native, ["file:0"]);
+    }
+
+    /// A user row with only text has that one part; one with none, such as an empty
+    /// prompt, has no parts.
+    #[test]
+    fn a_user_rows_text_alone_is_its_one_part() {
+        let row = json!({"id": "msg_u", "type": "user", "time": {"created": 1},
+            "text": "Hello."});
+        assert_eq!(checked(&row), digests(&[("text", &row["text"])]));
+        let empty = json!({"id": "msg_e", "type": "user", "time": {"created": 1}, "text": ""});
+        assert_eq!(checked(&empty), []);
+    }
+
+    /// A text too large to serve inline is served as a `text_ref`; the part is still
+    /// counted and digested over the inline text.
+    #[test]
+    fn a_large_notice_text_is_still_its_one_part() {
+        let row = json!({"id": "msg_s", "type": "synthetic", "time": {"created": 1},
+            "text": "x".repeat(300 * 1024)});
+        assert_eq!(checked(&row), digests(&[("text", &row["text"])]));
+        let (described, _, _) = OpenCode2.describe(&row, false).unwrap();
+        assert_eq!(described.serve(0).unwrap()["text"]["type"], "text_ref");
+    }
+
+    /// A synthetic row (a template send the model reads as user text) is one `text` part,
+    /// over the row's text.
+    #[test]
+    fn a_synthetic_row_is_one_text_part() {
+        let row = json!({"id": "msg_s", "type": "synthetic", "time": {"created": 1},
+            "text": "A notice."});
+        assert_eq!(checked(&row), digests(&[("text", &row["text"])]));
+    }
+
+    /// A system row (OpenCode's instructions notice) is one `text` part, over its text.
+    #[test]
+    fn a_system_row_is_one_text_part() {
+        let row = json!({"id": "msg_y", "type": "system", "time": {"created": 1},
+            "text": "<context key=\"k\">\nInstructions.\n</context>",
+            "description": "Instructions updated: api/k",
+            "metadata": {"notice": "instructions", "instructionSources": ["api/k"]}});
+        assert_eq!(checked(&row), digests(&[("text", &row["text"])]));
+    }
+
+    /// A skill row (a skill activated in the session) is one `text` part, over its text,
+    /// even when that text is empty.
+    #[test]
+    fn a_skill_row_is_one_text_part() {
+        let row = json!({"id": "msg_k", "type": "skill", "time": {"created": 1},
+            "skill": "fixture", "name": "fixture", "text": "Skill text."});
+        assert_eq!(checked(&row), digests(&[("text", &row["text"])]));
+        let mut empty = row.clone();
+        empty["text"] = json!("");
+        assert_eq!(checked(&empty), digests(&[("text", &json!(""))]));
+    }
+
+    /// A location-switched row is one `text` part, over the text the model sees for it:
+    /// the row holds the new folder, not the sentence naming it.
+    #[test]
+    fn a_location_switched_row_is_one_text_part() {
+        let row = json!({"id": "msg_l", "type": "location-switched", "time": {"created": 1},
+            "location": {"directory": "/work/next"}});
+        let seen = json!({"type": "text",
+            "text": "The working directory has been changed to /work/next."});
+        assert_eq!(checked(&row), digests(&[("text", &seen)]));
+    }
+
+    /// A foreground shell row is one `text` part, over the text the model sees for it,
+    /// made of the command and its output. A background shell is never sent: no parts.
+    #[test]
+    fn a_foreground_shell_row_is_one_text_part_and_a_background_one_none() {
+        let row = json!({"id": "msg_h", "type": "shell", "time": {"created": 1, "completed": 2},
+            "shellID": "sh_1", "command": "echo hi", "status": "exited", "exit": 0,
+            "output": {"output": "hi\n", "cursor": 3, "size": 3, "truncated": false}});
+        let seen = json!({"type": "text", "text":
+            "The following shell command was executed by the user:\n\nCommand:\necho hi\n\nOutput:\nhi\n"});
+        assert_eq!(checked(&row), digests(&[("text", &seen)]));
+        let mut background = row.clone();
+        background["metadata"] = json!({"background": true});
+        assert_eq!(checked(&background), []);
+    }
+
+    /// A model-switched row is an entry the contract counts no parts for, whatever the
+    /// session's model.
+    #[test]
+    fn a_model_switched_row_has_no_parts() {
+        let row = json!({"id": "msg_m", "type": "model-switched", "time": {"created": 1},
+            "model": {"id": "m", "providerID": "p"}});
+        assert_eq!(checked(&row), []);
+    }
+
+    /// An assistant row's parts are its content items by position, every slot counted.
+    #[test]
+    fn an_assistant_rows_parts_are_its_content_items_by_position() {
+        let row = json!({"id": "msg_a", "type": "assistant", "time": {"created": 1, "completed": 2},
+            "content": [{"type": "reasoning", "text": "hm"}, {"type": "text", "text": ""},
+                {"type": "text", "text": "Done."}]});
+        assert_eq!(
+            checked(&row),
+            digests(&[
+                ("0", &row["content"][0]),
+                ("1", &row["content"][1]),
+                ("2", &row["content"][2]),
+            ])
+        );
     }
 }

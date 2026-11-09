@@ -10,6 +10,8 @@ use std::{
 #[path = "user_commands.rs"]
 mod user_commands;
 pub use user_commands::UserCommandScript;
+#[path = "call_yield.rs"]
+pub mod call_yield;
 #[path = "held.rs"]
 pub mod held;
 
@@ -41,6 +43,49 @@ pub struct State {
     pub raw: Vec<RawRequest>,
     /// Per scripted model id, the highest turn index any request was answered from.
     pub answered: BTreeMap<String, usize>,
+    /// Held calls that can be handed back, by the arguments each is made with
+    /// ([`call_yield::Fixture`]).
+    pub call_yields: BTreeMap<String, call_yield::Fixture>,
+    /// The adapter's one observation log of yield answers and stored sends
+    /// ([`call_yield::Log`]).
+    pub observed: call_yield::Log,
+    /// How many `tool.catalog` requests (the plan fetches) the tools provider received.
+    pub catalog_requests: u64,
+    /// Which scripted models clear a turn note at the next user message, for the
+    /// cleared-note auth stand-in ([`ClearedRoutes`]).
+    pub cleared: ClearedRoutes,
+    /// The plan each session's first send carried, so a route switch can send it again
+    /// with another model (`configure_turn_system_cleared_route`).
+    pub plans: BTreeMap<String, Value>,
+}
+
+/// The clearing marker a provider route puts on a turn-scoped system message it clears
+/// at the next user message, as Anthropic's `clear_at` names it.
+pub const CLEAR_AT_NEXT_USER_MESSAGE: &str = "next_user_message";
+
+/// The scripted models whose route the cleared-note auth stand-in
+/// (`tests/support/cleared-auth`) confirms clears a turn note at the next user message,
+/// kept as the `supported.json` file it reads in `folder`: `{"<model id>": true}` for a
+/// confirmed route, `false` for one that isn't. `pending` is the confirmation the kit
+/// chose for its next fixture: every model id assigned after the choice takes it, until
+/// the next one. Unused, with no folder, unless the run opts into the cleared-ride cases.
+#[derive(Default)]
+pub struct ClearedRoutes {
+    pub folder: Option<std::path::PathBuf>,
+    pub pending: Option<bool>,
+    pub routes: BTreeMap<String, bool>,
+}
+
+impl ClearedRoutes {
+    /// Records `model`'s route as `clears`, in memory and in the stand-in's file.
+    pub fn set(&mut self, model: &str, clears: bool) {
+        self.routes.insert(model.to_owned(), clears);
+        if let Some(folder) = &self.folder {
+            let file = folder.join("supported.json");
+            let written = std::fs::write(&file, serde_json::to_vec(&self.routes).unwrap());
+            written.unwrap_or_else(|e| panic!("writing {}: {e}", file.display()));
+        }
+    }
 }
 
 /// One model request as it arrived (`raw_model_requests`).
@@ -178,6 +223,9 @@ pub fn model_id(state: &mut State, session: &str) -> String {
         format!("script-{n}")
     };
     state.sessions.insert(session.into(), id.clone());
+    if let Some(clears) = state.cleared.pending {
+        state.cleared.set(&id, clears);
+    }
     id
 }
 
@@ -214,6 +262,23 @@ pub fn append(shared: &Shared, session: &str, turns: Vec<ScriptedTurn>) {
         .or_insert_with(|| Script { turns: Vec::new() })
         .turns
         .extend(turns);
+}
+
+/// Puts `turn` into `session`'s script where the model answers the session's next head
+/// request: right after the latest turn any of its requests was answered from. A fixture
+/// that makes a turn of its own, such as a person's message that starts a run, has it
+/// answered from here, and the turns the case scripted after it still answer the requests
+/// the case made them for.
+pub fn insert_next(shared: &Shared, session: &str, turn: ScriptedTurn) {
+    let mut state = shared.0.lock().unwrap();
+    let id = model_id(&mut state, session);
+    let at = state.answered.get(&id).map_or(0, |last| last + 1);
+    let script = state
+        .scripts
+        .entry(id)
+        .or_insert_with(|| Script { turns: Vec::new() });
+    let at = at.min(script.turns.len());
+    script.turns.insert(at, turn);
 }
 
 /// The request's output cap, as both OpenAI-compatible and Anthropic requests name it.
@@ -299,8 +364,12 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
             texts(&request["messages"], &mut rendered);
             let mut observation = ModelRequestObservation::new(tools).with_rendered(rendered);
             // The texts the request carried with system authority: Anthropic's `system`,
-            // and system or developer messages on the OpenAI-compatible protocol.
+            // and system or developer messages on the OpenAI-compatible protocol. A system
+            // message carrying the provider's clearing marker (`clear_at:
+            // "next_user_message"`, which the cleared-note auth stand-in puts on the notes
+            // it places) is a cleared one, observed apart from the lasting ones.
             let mut system = Vec::new();
+            let mut cleared = Vec::new();
             texts(&request["system"], &mut system);
             for message in request["messages"]
                 .as_array()
@@ -308,9 +377,14 @@ pub fn observations(state: &State, session: &str) -> Vec<ModelRequestObservation
                 .flatten()
                 .filter(|message| matches!(message["role"].as_str(), Some("system" | "developer")))
             {
-                texts(&message["content"], &mut system);
+                if message["clear_at"] == CLEAR_AT_NEXT_USER_MESSAGE {
+                    texts(&message["content"], &mut cleared);
+                } else {
+                    texts(&message["content"], &mut system);
+                }
             }
             observation.system_text = Some(system);
+            observation.cleared_system_text = Some(cleared);
             // The submit_result tool's input schema as the request sent it, in either the
             // OpenAI-compatible (`function.parameters`) or Anthropic (`input_schema`) shape.
             if let Some(schema) =
@@ -366,15 +440,42 @@ pub fn turn_index(state: &State, model: &str, fork: bool, request: &Value) -> Op
     Some(messages.iter().filter(|m| m["role"] == "assistant").count())
 }
 
+/// The id each part of `turn` that is a tool call goes out under, by part index (`None`
+/// for any other part). The kit's call ids are display only, and a case may mint several
+/// calls of one answer under one label; but the calls of one model answer need ids of
+/// their own: OpenCode refuses an answer whose calls share an id ("Duplicate tool input
+/// start") and runs none of them. So a repeat within the turn goes out as the first
+/// unused `<id>-<n>`, from `n` = 2. A call's first use of an id keeps it, and ids are
+/// never changed across turns, which cases reuse on purpose.
+pub fn wire_call_ids(turn: &ScriptedTurn) -> Vec<Option<String>> {
+    let mut used = std::collections::BTreeSet::new();
+    turn.parts
+        .iter()
+        .map(|part| match part {
+            ScriptedPart::ToolCall(call) => {
+                let mut id = call.tool_call_id.clone();
+                let mut n = 2;
+                while !used.insert(id.clone()) {
+                    id = format!("{}-{n}", call.tool_call_id);
+                    n += 1;
+                }
+                Some(id)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn chunks(turn: &ScriptedTurn, cut: bool) -> Vec<Value> {
     let mut chunks = Vec::new();
     let mut tool_index = 0;
-    for part in &turn.parts {
+    let ids = wire_call_ids(turn);
+    for (part, id) in turn.parts.iter().zip(&ids) {
         let delta = match part {
             ScriptedPart::Text(text) => json!({"content":text}),
             ScriptedPart::Reasoning(text) => json!({"reasoning_content":text}),
             ScriptedPart::ToolCall(call) => {
-                let value = json!({"tool_calls":[{"index":tool_index,"id":call.tool_call_id,"type":"function","function":{"name":call.tool,"arguments":call.arguments.to_string()}}]});
+                let value = json!({"tool_calls":[{"index":tool_index,"id":id,"type":"function","function":{"name":call.tool,"arguments":call.arguments.to_string()}}]});
                 tool_index += 1;
                 value
             }
@@ -443,6 +544,7 @@ pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Va
         json!({"type":"message_start","message":{"id":"msg_conformance","type":"message","role":"assistant","model":"conformance","content":[],"stop_reason":null,"stop_sequence":null,"usage":usage}}),
     )];
     let mut tools = false;
+    let ids = wire_call_ids(turn);
     for (index, part) in turn.parts.iter().enumerate() {
         let (block, deltas) = match part {
             ScriptedPart::Text(text) => (
@@ -459,7 +561,7 @@ pub fn anthropic_events(turn: &ScriptedTurn, cut: bool) -> Vec<(&'static str, Va
             ScriptedPart::ToolCall(call) => {
                 tools = true;
                 (
-                    json!({"type":"tool_use","id":call.tool_call_id,"name":call.tool,"input":{}}),
+                    json!({"type":"tool_use","id":ids[index],"name":call.tool,"input":{}}),
                     vec![
                         json!({"type":"input_json_delta","partial_json":call.arguments.to_string()}),
                     ],
@@ -624,10 +726,20 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
     } else if request.url().starts_with("/user-command/") {
         user_commands::serve(request.url(), &body, &mut shared.0.lock().unwrap())
             .map(|answer| (answer.to_string(), "application/json"))
+    } else if request.url() == "/tool-yield" {
+        Ok((
+            call_yield::answer(&shared, &body["request"]).to_string(),
+            "application/json",
+        ))
+    } else if request.url() == "/tool-withdraw" {
+        call_yield::withdrawn(&shared, &body["request"]);
+        Ok(("{}".to_owned(), "application/json"))
     } else if request.url() == "/tool-definition" {
         use cortexkit_role_llm_runner_conformance::call_identity::{
             CHANGED_DEFINITION, DISPATCHED_DEFINITION,
         };
+        // The tools provider asks for the definition once per `tool.catalog` request.
+        shared.0.lock().unwrap().catalog_requests += 1;
         let definition = if shared.0.lock().unwrap().changed_tool_definition {
             CHANGED_DEFINITION
         } else {
@@ -654,6 +766,7 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                 .map(str::to_owned),
         );
         *state.counts.entry(key.clone()).or_default() += 1;
+        call_yield::received(&mut state, &key, &body);
         shared.1.notify_all();
         if let Some(answer) = held::first(&mut state, &body) {
             Ok((answer.to_string(), "application/json"))
@@ -661,18 +774,24 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
             match state.calls.get(&key).cloned() {
                 None => Err(format!("unconfigured conformance tool arguments: {body}")),
                 Some(call) => {
+                    // A held call ends when the kit releases it or, for a call that can
+                    // hand back, once its yield is answered (`call_yield::ending`).
                     let deadline = std::time::Instant::now() + Duration::from_secs(120);
-                    while call.hold
-                        && !state.released.contains(&key)
-                        && std::time::Instant::now() < deadline
-                    {
+                    let waits = |state: &State| {
+                        call.hold
+                            && !state.released.contains(&key)
+                            && call_yield::ending(state, &key).is_none()
+                    };
+                    while waits(&state) && std::time::Instant::now() < deadline {
                         state = shared
                             .1
                             .wait_timeout(state, Duration::from_millis(100))
                             .unwrap()
                             .0;
                     }
-                    if call.hold && !state.released.contains(&key) {
+                    if call_yield::ending(&state, &key) == Some(true) {
+                        Ok((call_yield::interim().to_string(), "application/json"))
+                    } else if waits(&state) {
                         Err("held tool timed out without release".into())
                     } else {
                         Ok((call.result.to_string(), "application/json"))
@@ -854,6 +973,54 @@ fn codec_preserves_text_reasoning_tool_ids_arguments_and_missing_usage() {
         "{\"x\":\"é\"}"
     );
     assert!(encoded.last().unwrap().get("usage").is_none());
+}
+
+/// Calls of one answer sharing a kit id go out under distinct ids, both in the OpenAI
+/// chat stream and in the Anthropic messages stream, the first keeping the kit's id; a
+/// lone call keeps its id unchanged.
+#[test]
+fn calls_of_one_answer_sharing_an_id_go_out_under_distinct_ids() {
+    let call = |id: &str, marker: &str| {
+        ScriptedPart::ToolCall(ScriptedToolCall {
+            tool_call_id: id.into(),
+            tool: "conformance_echo".into(),
+            arguments: json!({"marker": marker}),
+            result: json!("unused"),
+            hold: true,
+        })
+    };
+    let turn = ScriptedTurn::new(vec![
+        call("same", "a"),
+        ScriptedPart::Text("between".into()),
+        call("same", "b"),
+        call("same-2", "c"),
+    ]);
+    let expected = [
+        Some("same".to_owned()),
+        None,
+        Some("same-2".to_owned()),
+        Some("same-2-2".to_owned()),
+    ];
+    assert_eq!(wire_call_ids(&turn), expected);
+    let openai: Vec<Value> = chunks(&turn, false)
+        .iter()
+        .filter_map(|chunk| {
+            chunk["choices"][0]["delta"]["tool_calls"][0]
+                .get("id")
+                .cloned()
+        })
+        .collect();
+    assert_eq!(openai, [json!("same"), json!("same-2"), json!("same-2-2")]);
+    let anthropic: Vec<Value> = anthropic_events(&turn, false)
+        .iter()
+        .filter(|(event, data)| {
+            *event == "content_block_start" && data["content_block"]["type"] == "tool_use"
+        })
+        .map(|(_, data)| data["content_block"]["id"].clone())
+        .collect();
+    assert_eq!(anthropic, openai);
+    let lone = ScriptedTurn::new(vec![call("same", "d")]);
+    assert_eq!(wire_call_ids(&lone), [Some("same".to_owned())]);
 }
 
 #[test]

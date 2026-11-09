@@ -534,6 +534,24 @@ impl CompactionStore {
         self.write(session_ref, None, None, at_ms, numbers)
     }
 
+    /// When a request first showed any part of message `mid` under a number, or `None`
+    /// when no request numbered it yet. A reply is first numbered by the request after
+    /// the one that wrote it, so this bounds when that writing request was rendered.
+    pub fn first_numbered_at(
+        &self,
+        session_ref: &str,
+        mid: &str,
+    ) -> Result<Option<u64>, crate::Error> {
+        let first: Option<i64> = self.0.with_read(|conn| {
+            conn.query_row(
+                "SELECT min(since_ms) FROM runner_part_number WHERE session_ref=?1 AND mid=?2",
+                params![session_ref, mid],
+                |row| row.get(0),
+            )
+        })?;
+        Ok(first.map(|at| u64::try_from(at).unwrap_or(0)))
+    }
+
     /// The message and part `number` named for a request rendered at `at_ms`: the
     /// latest part it was given at or before then.
     pub fn numbered(

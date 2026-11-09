@@ -14,6 +14,22 @@ struct Source {
     senders: AtomicBool,
     /// Whether the plan subscribes Magic Context's `pre_user` hook (see `with_pre_user`).
     pre_user: AtomicBool,
+    /// Whether the plan also names `occipital`, the person's own sender (see
+    /// `with_person_sender`).
+    person: AtomicBool,
+}
+
+/// `plan` with `occipital` named as the person's own sender (llm-runner `call_yield`'s
+/// `person`), which may start a run, as the phone's module is.
+fn with_person_sender(mut plan: Value) -> Value {
+    use cortexkit_role_llm_runner::delivery_order::PlanSender;
+    plan["senders"]
+        .as_array_mut()
+        .expect("the plan names senders")
+        .push(json!(PlanSender::new("occipital")
+            .with_idle_start()
+            .with_person()));
+    plan
 }
 
 /// `plan` with Magic Context's `pre_user` hook subscribed, prepending and appending.
@@ -71,6 +87,9 @@ impl HeadPlanSource for Source {
         );
         if self.pre_user.load(Ordering::SeqCst) {
             plan = with_pre_user(plan);
+        }
+        if self.person.load(Ordering::SeqCst) {
+            plan = with_person_sender(plan);
         }
         Ok(HeadPlan {
             plan: plan.as_object().unwrap().clone(),
@@ -137,6 +156,7 @@ fn fixture_in(
         render_tags: AtomicBool::new(false),
         senders: AtomicBool::new(false),
         pre_user: AtomicBool::new(false),
+        person: AtomicBool::new(false),
     });
     let health = Arc::new(crate::health::Health::default());
     let endpoint = Endpoint::new(
@@ -654,6 +674,90 @@ async fn compaction_plan_without_service_reports_admission_refusal() {
         .is_none());
     assert!(f.endpoint.host.attached.lock().unwrap().is_empty());
     assert!(f.provider.requests.lock().unwrap().is_empty());
+}
+
+/// Core's plan for a head may mark only its own sender entry `yields` (llm-runner
+/// `notice_yield`), core being the head's scope owner. A plan marking another sender's
+/// entry is refused naming it, before any provider is asked for the plan or the session is
+/// stored; the owner's own mark is taken.
+#[tokio::test]
+async fn a_head_plan_marking_another_senders_yields_is_refused_before_it_is_fetched() {
+    /// The plan [`head_plan`] makes with senders, plus `module`'s entry marked `yields`.
+    struct Marking(&'static str);
+    #[async_trait]
+    impl HeadPlanSource for Marking {
+        async fn plan(
+            &self,
+            _request: &crate::pi_head::OpenRequest,
+        ) -> Result<HeadPlan, crate::runner::Refusal> {
+            use cortexkit_role_llm_runner::delivery_order::PlanSender;
+            let mut plan = head_plan(false, false, true);
+            plan["senders"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(PlanSender::new(self.0).with_yields()));
+            Ok(HeadPlan {
+                plan: plan.as_object().unwrap().clone(),
+                scope: crate::management::SessionScope {
+                    owner: subc_protocol::Principal::Reserved {
+                        module_id: "core".into(),
+                    },
+                    scope_ref: "pi-head-test".into(),
+                    epoch: 1,
+                    project_id: None,
+                },
+            })
+        }
+    }
+    let f = fixture();
+    let marking = |module: &'static str| {
+        Endpoint::new(
+            f.endpoint.runner.clone(),
+            f.endpoint.host.clone(),
+            Arc::new(Marking(module)),
+            Arc::new(HealthLiveness(f.health.clone())),
+        )
+    };
+    let peer = marking("peer");
+    let (_, reply) = peer
+        .exchange(&peer.boot, shim_v4::PI_OPEN, payload("pi-one"))
+        .await;
+    assert_eq!(reply["accepted"], false, "{reply}");
+    assert_eq!(reply["reason"], "invalid_params", "{reply}");
+    assert_eq!(
+        reply["detail"]["field"], "plan.senders[2].yields",
+        "{reply}"
+    );
+    assert!(f
+        .endpoint
+        .runner
+        .session(&reference("pi-one"))
+        .unwrap()
+        .is_none());
+    assert!(f.endpoint.host.attached.lock().unwrap().is_empty());
+    assert!(
+        f.provider.requests.lock().unwrap().is_empty(),
+        "the refused plan was fetched"
+    );
+    let core = marking("core");
+    let (_, reply) = core
+        .exchange(&core.boot, shim_v4::PI_OPEN, payload("pi-one"))
+        .await;
+    assert!(reply["session_token"].as_str().is_some(), "{reply}");
+    let record = f
+        .endpoint
+        .runner
+        .session(&reference("pi-one"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        record
+            .senders
+            .iter()
+            .any(|sender| sender.module == "core" && sender.yields),
+        "{:?}",
+        record.senders
+    );
 }
 
 /// The runner's newest transcript page for the session, or its refusal, for a failure
@@ -2008,6 +2112,254 @@ fn runs_of(f: &Fixture, key: &str, mids: &[&str]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// A Pi reply `id` written by model step `stop`, holding `content`.
+fn pi_step(id: &str, after_ms: u64, stop: &str, content: Value) -> Value {
+    pi_entry(
+        id,
+        after_ms,
+        json!({"role": "assistant", "content": content, "stopReason": stop,
+            "provider": "test", "model": "pi-model", "timestamp": 2,
+            "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 15}}),
+    )
+}
+
+/// A `bash` call `id` running `command`, as a Pi reply holds it.
+fn pi_call(id: &str, command: &str) -> Value {
+    json!({"type": "toolCall", "id": id, "name": "bash", "arguments": {"command": command}})
+}
+
+/// The `toolResult` entry `entry` Pi stores for call `id`, answering `text`.
+fn pi_tool_result(entry: &str, after_ms: u64, id: &str, text: &str, error: bool) -> Value {
+    pi_entry(
+        entry,
+        after_ms,
+        json!({"role": "toolResult", "toolCallId": id, "toolName": "bash",
+            "content": [{"type": "text", "text": text}], "isError": error, "timestamp": 3}),
+    )
+}
+
+/// Every entry `session.read` serves on `core`'s session, by message id.
+async fn served_entries(
+    runner: &crate::runner::Runner,
+    core: &crate::runner::Binding,
+) -> std::collections::BTreeMap<String, Value> {
+    let read = call_as(
+        runner,
+        core,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 50}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.read refused: {refusal:?}"));
+    read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| (entry["mid"].as_str().unwrap().to_owned(), entry.clone()))
+        .collect()
+}
+
+/// A page of a run's calls can need one reply for several of its calls. Read back from
+/// Pi's journal, the reply is found for every id it is named by: the body read hands out
+/// each message it returns once, so a message is read once however often it is named.
+/// Reading it once per name found it gone the second time, which refused the page
+/// `served_bytes_changed` as if the host no longer held it.
+#[tokio::test]
+async fn a_message_named_twice_is_read_back_for_both() {
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    let key = handed.key.clone();
+    land(&f, &handed, "entry-user").await;
+    store_entries(
+        &f,
+        &key,
+        &[
+            pi_user("entry-user", 10, "hello"),
+            pi_reply("entry-reply", 20),
+        ],
+    )
+    .await;
+    let runner = f.endpoint.runner.clone();
+    runner.forget_cached_bodies(&key);
+    let lineage = runner.session(&key).unwrap().unwrap().lineage;
+    let messages = runner
+        .messages_by_mid(
+            &key,
+            &lineage,
+            &["entry-reply", "entry-user", "entry-reply"],
+        )
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    for mid in ["entry-user", "entry-reply"] {
+        assert_eq!(
+            messages[mid].as_ref().map(|message| message["id"].clone()),
+            Some(json!(mid)),
+            "{messages:?}"
+        );
+    }
+}
+
+/// `run.tool_calls` on a Pi head lists every call of the run's stored replies, rebuilt
+/// from Pi's journal at each read: in reply order, then block order, each at its reply's
+/// ordinal and its position among the reply's calls, under the key `session.read` serves
+/// for it. A call whose `toolResult` entry Pi stored is `succeeded`, or `failed` when Pi
+/// marked the result an error, with that result's size and ordinal; a call Pi ran with no
+/// stored result is `indeterminate`; a call of a reply that stopped for another reason
+/// than to use tools never ran, so it is `not_executed` and has no key, even when its
+/// model id repeats an earlier call's. A call Pi reports running from a reply not stored
+/// yet follows, `indeterminate`, at the ordinal that reply takes once stored, and keeps
+/// its place, key and ordinal when it is. A call is dispatched to the module its dispatch
+/// record names. Pages follow `next`, and the list and its cursors read the same from a
+/// restarted module.
+#[tokio::test]
+async fn a_pi_runs_tool_calls_are_listed_from_its_replies_and_results() {
+    use crate::bridge::shim_v4::{EventBatch, WindowIngest};
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    let key = handed.key.clone();
+    let runner = f.endpoint.runner.clone();
+    land(&f, &handed, "entry-user").await;
+    store_entries(
+        &f,
+        &key,
+        &[
+            pi_user("entry-user", 10, "hello"),
+            pi_step(
+                "entry-a",
+                20,
+                "toolUse",
+                json!([{"type": "text", "text": "running"}, pi_call("call_1", "one"),
+                    pi_call("call_2", "two"), pi_call("call_3", "three")]),
+            ),
+            pi_tool_result("entry-r1", 30, "call_1", "ONE", false),
+            pi_tool_result("entry-r2", 40, "call_2", "TWO FAILED", true),
+        ],
+    )
+    .await;
+    // The module records where it sends each plan call. `call_2` has no record, as a call
+    // of one of Pi's own tools has none.
+    for call in [
+        "pi-one/entry-a/call_1",
+        "pi-one/entry-a/call_3",
+        "pi-one/entry-c/call_9",
+    ] {
+        runner
+            .record_call_dispatch(&key, call, "aft", "pin-1")
+            .unwrap();
+    }
+    // Pi runs its next reply's call before that reply is stored.
+    let started = json!({"kind": "control", "event": {"type": "tool_started", "mid": "entry-c",
+        "tool_call_id": "call_9", "name": "bash", "arguments": {"command": "nine"}}});
+    runner
+        .events(
+            &key,
+            EventBatch {
+                batch: vec![started],
+                gap: false,
+            },
+        )
+        .await
+        .unwrap();
+    let list = |runner: Arc<crate::runner::Runner>, params: Value| {
+        let core = handed.core.clone();
+        async move {
+            call_as(&runner, &core, "run.tool_calls", params)
+                .await
+                .unwrap_or_else(|refusal| panic!("run.tool_calls refused: {refusal:?}"))
+        }
+    };
+    let size = |text: &str| json!([{"type": "text", "text": text}]).to_string().len();
+
+    let entries = served_entries(&runner, &handed.core).await;
+    let ordinal = |mid: &str| entries[mid]["ordinal"].as_u64().unwrap();
+    let mut expected = json!([
+        {"tool_call_id": "call_1", "call_key": "pi-one/entry-a/call_1", "name": "bash",
+         "args": {"command": "one"}, "outcome": "succeeded", "result_bytes": size("ONE"),
+         "dispatched_to": "aft", "ordinal": ordinal("entry-a"), "position": 0,
+         "result_ordinal": ordinal("entry-r1")},
+        {"tool_call_id": "call_2", "call_key": "pi-one/entry-a/call_2", "name": "bash",
+         "args": {"command": "two"}, "outcome": "failed", "result_bytes": size("TWO FAILED"),
+         "ordinal": ordinal("entry-a"), "position": 1, "result_ordinal": ordinal("entry-r2")},
+        {"tool_call_id": "call_3", "call_key": "pi-one/entry-a/call_3", "name": "bash",
+         "args": {"command": "three"}, "outcome": "indeterminate", "dispatched_to": "aft",
+         "ordinal": ordinal("entry-a"), "position": 2},
+        {"tool_call_id": "call_9", "call_key": "pi-one/entry-c/call_9", "name": "bash",
+         "args": {"command": "nine"}, "outcome": "indeterminate", "dispatched_to": "aft",
+         "ordinal": ordinal("entry-r2") + 1, "position": 0},
+    ]);
+    // The keys are the ones `session.read` serves for the same calls.
+    let served: Vec<&Value> = entries["entry-a"]["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|call| &call["call_key"])
+        .collect();
+    assert_eq!(
+        served,
+        [
+            &expected[0]["call_key"],
+            &expected[1]["call_key"],
+            &expected[2]["call_key"]
+        ],
+        "{entries:?}"
+    );
+    let running = list(runner.clone(), json!({"run_id": handed.run})).await;
+    assert_eq!(running["calls"], expected, "{running}");
+
+    // Pi stores the reply and its call's result: the call keeps its place, key and
+    // ordinal, and is now `succeeded`. A later reply cut off at its length limit holds a
+    // call that never ran, under a model id an earlier call had.
+    store_entries(
+        &f,
+        &key,
+        &[
+            pi_step("entry-c", 60, "toolUse", json!([pi_call("call_9", "nine")])),
+            pi_tool_result("entry-r9", 70, "call_9", "NINE", false),
+            pi_step("entry-d", 80, "length", json!([pi_call("call_1", "cut")])),
+        ],
+    )
+    .await;
+    let entries = served_entries(&runner, &handed.core).await;
+    let ordinal = |mid: &str| entries[mid]["ordinal"].as_u64().unwrap();
+    assert_eq!(expected[3]["ordinal"], ordinal("entry-c"));
+    expected[3]["outcome"] = json!("succeeded");
+    expected[3]["result_bytes"] = json!(size("NINE"));
+    expected[3]["result_ordinal"] = json!(ordinal("entry-r9"));
+    expected.as_array_mut().unwrap().push(
+        json!({"tool_call_id": "call_1", "name": "bash", "args": {"command": "cut"},
+            "outcome": "not_executed", "ordinal": ordinal("entry-d"), "position": 0}),
+    );
+    let whole = list(runner.clone(), json!({"run_id": handed.run})).await;
+    assert_eq!(whole["calls"], expected, "{whole}");
+    assert!(whole.get("next").is_none(), "{whole}");
+    let first = list(runner.clone(), json!({"run_id": handed.run, "limit": 2})).await;
+    assert_eq!(
+        first["calls"],
+        json!(expected.as_array().unwrap()[..2]),
+        "{first}"
+    );
+    let after = first["next"].clone();
+    assert!(after.is_string(), "{first}");
+    let rest = json!({"run_id": handed.run, "after": after});
+    let second = list(runner.clone(), rest.clone()).await;
+    assert_eq!(
+        second["calls"],
+        json!(expected.as_array().unwrap()[2..]),
+        "{second}"
+    );
+    assert!(second.get("next").is_none(), "{second}");
+
+    // A restarted module reads the same list, and takes the cursor handed out before.
+    let restarted = restarted(&f);
+    restarted.runner.forget_cached_bodies(&key);
+    assert_eq!(
+        list(restarted.runner.clone(), json!({"run_id": handed.run})).await,
+        whole
+    );
+    assert_eq!(list(restarted.runner.clone(), rest).await, second);
+}
+
 /// The extension reports Pi's journal entries and the landing of core's delivery on two
 /// requests that nothing orders, so the module can store the delivery's entry before it
 /// learns that entry is the delivery's. Whichever comes first, the entry and its reply
@@ -2704,12 +3056,14 @@ async fn a_plan_named_sender_delivers_ordered_and_template_sends() {
 
     // Pi takes turn-scoped system text as a turn note, which the Anthropic auth plugin
     // places only once it reports that the session's model takes notes. Pi's stand-in
-    // model reported nothing, so a list naming only `turn_system` is accepted and waits,
-    // queued, never refused for the route.
+    // model reported nothing, so a list naming only `turn_system_cleared` is accepted and
+    // waits, queued, never refused for the route.
     let waiting =
-        send(json!({"send_id": "system-only", "prompt": "x", "delivery": ["turn_system"]}))
+        send(json!({"send_id": "system-only", "prompt": "x", "delivery": ["turn_system_cleared"]}))
             .await
-            .unwrap_or_else(|refusal| panic!("a turn_system send was refused: {refusal:?}"));
+            .unwrap_or_else(|refusal| {
+                panic!("a turn_system_cleared send was refused: {refusal:?}")
+            });
     assert_eq!(waiting["state"], "pending", "{waiting}");
 
     // A template send that may start a run starts one.
@@ -3566,6 +3920,218 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
     }
 }
 
+/// Ask the runner for a notice of session `reference` until one that `mc`, the session's
+/// compaction provider, received passes `wanted`; answers its params. A notice the
+/// session's own writes started may be in flight meanwhile.
+async fn notice_where(
+    runner: &crate::runner::Runner,
+    mc: &crate::runner::test_providers::Mc,
+    reference: &str,
+    wanted: &dyn Fn(&Value) -> bool,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        runner.compaction_notify(reference).await.unwrap();
+        if let Some(notice) = mc
+            .calls_to("compaction.notice")
+            .into_iter()
+            .rev()
+            .map(|call| call["params"].clone())
+            .find(|params| wanted(params))
+        {
+            return notice;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no such notice: {:?}",
+            mc.calls_to("compaction.notice")
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Real Pi under a compaction provider: the prompt-size reading a notice carries names the
+/// view its model request was rendered with, 0 for a request rendered with none, else the
+/// view applied at it. A newer view, applied at a request the stand-in model holds in
+/// flight, doesn't change that: a notice built meanwhile still reports the previous
+/// reply's reading and names the older view it was measured under, so the provider doesn't
+/// take it as measured under the newer one and build another view for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_a_reading_names_the_view_its_request_rendered_with() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let mut pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let reference = core.session_ref().unwrap();
+    let runner = f.endpoint.runner.clone();
+    let call = |binding: crate::runner::Binding, method: &'static str, params: Value| {
+        let runner = runner.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            let reply = runner
+                .dispatch(&binding, &body)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+            serde_json::from_str::<Value>(&reply).unwrap()
+        }
+    };
+    let plan = head_plan(true, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call(
+        core.clone(),
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await;
+    // The provider's own route, which reads the session and hands views over.
+    let mut provider = core.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    // A view that only puts a summary first, so it cuts nothing and asks for no marker.
+    let hand_over = |version: u64| {
+        let view = View::seal(
+            version,
+            vec![Edit::new(
+                version,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec![format!("SUMMARY_{version} of what came before.")],
+                    ),
+                },
+            )],
+        );
+        let accepted = call(
+            provider.clone(),
+            "session.apply_view",
+            json!({"view": view}),
+        );
+        async move {
+            let accepted = accepted.await;
+            assert_eq!(accepted["answer"], "accepted", "{accepted}");
+        }
+    };
+    // The session's newest entry as the provider reads it.
+    let newest_entry = || {
+        let page = call(
+            provider.clone(),
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        );
+        async move {
+            let page = page.await;
+            page["entries"]
+                .as_array()
+                .and_then(|entries| entries.last())
+                .cloned()
+                .unwrap_or_else(|| panic!("{page}"))
+        }
+    };
+
+    // A request rendered with no view applied.
+    core_turn(&runner, &core, &mut pi, "first", "FIRST_TURN").await;
+    let first = newest_entry().await;
+    assert_eq!(first["role"], "assistant", "{first}");
+    let notice = notice_where(&runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == first["ordinal"]
+    })
+    .await;
+    assert!(
+        notice["conditions"]["last_prompt_tokens"].as_u64() > Some(0),
+        "{notice}"
+    );
+    assert_eq!(notice["conditions"]["last_prompt_view"], 0, "{notice}");
+
+    // A request rendered with view 1.
+    hand_over(1).await;
+    core_turn(&runner, &core, &mut pi, "second", "SECOND_TURN").await;
+    let second = newest_entry().await;
+    assert_eq!(second["role"], "assistant", "{second}");
+    let measured = notice_where(&runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == second["ordinal"]
+    })
+    .await;
+    assert_eq!(measured["applied_view"]["version"], 1, "{measured}");
+    assert_eq!(measured["conditions"]["last_prompt_view"], 1, "{measured}");
+
+    // View 2 applies at the next request, whose reply the stand-in model holds until it
+    // is released: that reply isn't in while the notice below is built.
+    hand_over(2).await;
+    let mark = pi.events.len();
+    call(
+        core.clone(),
+        "session.send",
+        json!({"send_id": "third", "prompt": "THIRD_TURN HOLD_TURN"}),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !captures(port)
+        .iter()
+        .any(|request| request["body"].to_string().contains("HOLD_TURN"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the third request never reached the model"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let applied = call(provider.clone(), "session.applied_view", json!({})).await;
+    assert_eq!(applied["view"]["version"], 2, "{applied}");
+    let stale = notice_where(&runner, &mc, &reference, &|params| {
+        params["applied_view"]["version"] == 2
+    })
+    .await;
+    let prompt = newest_entry().await;
+    assert_eq!(
+        (prompt["role"].as_str(), &stale["newest"]["ordinal"]),
+        (Some("user"), &prompt["ordinal"]),
+        "the held request's reply is in: {prompt} {stale}"
+    );
+    assert_eq!(
+        stale["conditions"]["last_prompt_tokens"], measured["conditions"]["last_prompt_tokens"],
+        "{stale}"
+    );
+    assert_eq!(
+        stale["conditions"]["last_prompt_view"], 1,
+        "the reading was taken on the request rendered with view 1: {stale}"
+    );
+
+    // Once the held reply is in, its reading names view 2.
+    release_held_reply(port);
+    {
+        let RealPi { rx, events, .. } = &mut pi;
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "THIRD_TURN",
+            mark,
+        );
+    }
+    let third = newest_entry().await;
+    assert_eq!(third["role"], "assistant", "{third}");
+    let current = notice_where(&runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == third["ordinal"]
+    })
+    .await;
+    assert_eq!(current["conditions"]["last_prompt_view"], 2, "{current}");
+}
+
 /// Real Pi under a compaction provider: a step that thinks before it answers, its
 /// thinking billed only inside its output tokens as Anthropic reports it
 /// (`THINK_USAGE`), so Pi stores no reasoning count. The provider's page carries the
@@ -3859,6 +4425,164 @@ async fn core_turn(
     );
 }
 
+/// Real Pi 1.5.0: a turn of two model steps (a `bash` call, then the answer) publishes
+/// one step hint per step (`step.finished.v1`, `runner::step_events`), each a body a
+/// reader decodes from the live subject, naming the step's journal entry, keyed as the
+/// usage feed records it (`pi_step_ref`), and the nonzero token counts Pi stored for it,
+/// all ahead of the turn's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
+    use crate::session_events::STEP_FINISHED;
+    let f = fixture();
+    let publisher =
+        crate::session_events::Publisher::open(f.store.clone(), &crate::health::Health::default())
+            .unwrap();
+    f.endpoint.runner.set_step_publisher(publisher.clone());
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let mut pi = start_real_pi(&f).await;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let mark = pi.events.len();
+    let sent = went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "steps", "prompt": "TOOL_TURN go"}),
+    )
+    .await;
+    {
+        let RealPi { rx, events, .. } = &mut pi;
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "TOOL_TURN go",
+            mark,
+        );
+    }
+    let status = run_end(&runner, &core, &sent["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let ended = |queued: &[crate::session_events::Notice]| {
+        queued.iter().position(|n| n.event_name == "turn_ended")
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let queued = loop {
+        let queued = publisher.pending_for_test(0).await;
+        if ended(&queued).is_some() {
+            break queued;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the turn's end never reached the publisher: {queued:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let end = ended(&queued).unwrap();
+    let steps: Vec<(usize, &crate::session_events::Notice)> = queued
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.event_name == STEP_FINISHED)
+        .collect();
+    assert_eq!(steps.len(), 2, "{queued:?}");
+    println!("REAL_PI_STEP_FINISHED_BODY {}", steps[1].1.body);
+    let hints: Vec<cortexkit_role_llm_runner::step_events::StepFinished> = steps
+        .iter()
+        .map(|(position, notice)| {
+            assert!(
+                *position < end,
+                "a step hint after the turn's end: {queued:?}"
+            );
+            let subject = notice.subject_for("acme", crate::MODULE_ID).unwrap();
+            cortexkit_role_llm_runner::step_events::decode_step_finished(
+                &subject,
+                notice.body.as_bytes(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let journal: Vec<Value> = std::fs::read_to_string(session_file(pi.root.path()))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for hint in &hints {
+        assert_eq!(hint.run_id, sent["run_id"].as_str().unwrap(), "{hint:?}");
+        assert_eq!(hint.session_ref, core.session_ref().unwrap(), "{hint:?}");
+        assert_eq!(
+            (hint.harness.as_str(), hint.session.as_str()),
+            ("pi", session.as_str())
+        );
+        assert_eq!(hint.terminal_status, "completed", "{hint:?}");
+        // The hint names its step by the key the usage feed records the step under, the
+        // shared derivation over the journal entry Pi wrote, never the bare entry id,
+        // which is unique only within one session file.
+        let entry = journal
+            .iter()
+            .find(|entry| entry["id"] == hint.step_id.as_str())
+            .unwrap_or_else(|| panic!("no journal entry {}: {journal:?}", hint.step_id));
+        let message = &entry["message"];
+        let usage = &message["usage"];
+        let mut recorded =
+            cortexkit_usage_steps::PiEntry::new(message["provider"].as_str().unwrap());
+        recorded.id = entry["id"].as_str();
+        recorded.timestamp = entry["timestamp"].as_str();
+        recorded.is_assistant_message = true;
+        recorded.response_id = message["responseId"].as_str();
+        recorded.model = message["model"].as_str();
+        recorded.input = usage["input"].as_u64();
+        recorded.output = usage["output"].as_u64();
+        recorded.cache_read = usage["cacheRead"].as_u64();
+        recorded.cache_write = usage["cacheWrite"].as_u64();
+        recorded.reasoning = usage["reasoning"].as_u64();
+        let key = cortexkit_usage_steps::pi_step_ref(&recorded);
+        assert!(
+            key.as_ref().is_some_and(|key| key.starts_with("pi:")),
+            "{entry}"
+        );
+        assert_eq!(hint.harness_step_ref, key, "{hint:?}");
+        assert_ne!(hint.harness_step_ref.as_ref(), Some(&hint.step_id));
+        assert_eq!(
+            (hint.provider.as_str(), hint.model.as_str()),
+            ("probe", "probe")
+        );
+        assert!(hint.input_tokens.is_some_and(|n| n > 0), "{hint:?}");
+        assert!(hint.output_tokens.is_some_and(|n| n > 0), "{hint:?}");
+        // The stand-in model reports no cache or reasoning counts, which Pi stores as
+        // zero: the hint leaves them out rather than send a zero nobody measured.
+        assert_eq!(
+            (
+                hint.cached_input_tokens,
+                hint.cache_write_tokens,
+                hint.reasoning_tokens
+            ),
+            (None, None, None),
+            "{hint:?}"
+        );
+        assert!(
+            0 < hint.started_at_ms && hint.started_at_ms <= hint.finished_at_ms,
+            "{hint:?}"
+        );
+    }
+    assert!(hints[0].seq < hints[1].seq, "{hints:?}");
+    assert_ne!(hints[0].step_id, hints[1].step_id);
+    assert_eq!(hints[0].finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(hints[1].finish_reason.as_deref(), Some("stop"));
+}
+
 /// Real Pi with a plan-named sender, under a compaction provider (a stand-in Magic
 /// Context). A send whose delivery list is `tool_result` waits while Pi is idle, then
 /// goes out with the first request that sends a tool result: its text follows that
@@ -4038,12 +4762,12 @@ async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
 /// (`tests/fixtures/turn-notes-auth-pi.mjs`), which reports whether the request's model
 /// takes turn notes and places each note the routing accessor's `turn_notes()` lists as a
 /// system message right after its call's result. While the stand-in reports the model
-/// unsupported, a template reminder listing `turn_system` first rides its tool result.
-/// Once it reports the model supported, the next one lands as a note on the call whose
-/// result the next request sends first, anchored by Pi's `toolCallId`, and every later
-/// request lists it with the same anchor and text and carries it at the same place, never
-/// appended to the result. A plain-prompt reminder with the same list still rides, and
-/// the note shows to readers as a notice on its call's result.
+/// unsupported, a template reminder listing `turn_system_cleared` first rides its tool
+/// result. Once it reports the model supported, the next one lands as a note on the call
+/// whose result the next request sends first, anchored by Pi's `toolCallId`, and every
+/// later request lists it with the same anchor and text and carries it at the same place,
+/// never appended to the result. A plain-prompt reminder with the same list still rides,
+/// and the note shows to readers as a notice on its call's result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() {
@@ -4075,7 +4799,7 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
     .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
     let digest = cortexkit_role_llm_runner::delivery_order::template_digest(&note_template());
     let note = |n: u64| {
-        json!({"send_id": format!("note-{n}"), "delivery": ["turn_system", "tool_result"],
+        json!({"send_id": format!("note-{n}"), "delivery": ["turn_system_cleared", "tool_result"],
             "template": {"id": "note", "digest": digest, "slots": {"n": n}}})
     };
     let send = |params: Value| {
@@ -4126,7 +4850,7 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
     assert_eq!(send(note(2)).await["state"], "pending");
     // Free text never takes system authority: the same list falls through to a ride.
     let plain = json!({"send_id": "plain-1", "prompt": "PLAIN_REMINDER",
-        "delivery": ["turn_system", "tool_result"]});
+        "delivery": ["turn_system_cleared", "tool_result"]});
     assert_eq!(send(plain).await["state"], "pending");
     core_turn(&runner, &core, &mut pi, "tool-2", "TOOL_TURN two").await;
     core_turn(&runner, &core, &mut pi, "after", "AFTER_TURN").await;
@@ -4211,10 +4935,12 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
         .filter(|notice| notice["send_id"] == "note-2")
         .collect();
     assert_eq!(notices.len(), 1, "{facts}");
-    assert_eq!(notices[0]["delivered_as"], "turn_system", "{facts}");
+    assert_eq!(notices[0]["delivered_as"], "turn_system_cleared", "{facts}");
     assert_eq!(notices[0]["text"], "NOTE 2", "{facts}");
     assert!(
-        !facts.to_string().contains("\"mode\":\"turn_system\""),
+        !facts
+            .to_string()
+            .contains("\"mode\":\"turn_system_cleared\""),
         "the note became a message of its own: {facts}"
     );
 }
@@ -4384,6 +5110,90 @@ async fn real_pi_head_serves_call_keys_times_and_ride_notices() {
         ],
         "{events:?}"
     );
+}
+
+/// Real Pi 1.5.0: a run that calls a plan tool lists the call on `run.tool_calls` with its
+/// key, `<Pi session id>/<reply entry id>/<call id>` (the key `session.read` serves for
+/// it), the module it ran in, its outcome and the size of the result Pi stored for it, at
+/// the ordinals of the reply making it and of that result. A restarted module, reading
+/// Pi's journal cold, lists it the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_lists_a_runs_tool_calls() {
+    let f = fixture();
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let mut pi = start_real_pi(&f).await;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    core_turn(&runner, &core, &mut pi, "tool", "TOOL_TURN go").await;
+
+    let head = call_as(&runner, &core, "session.head", json!({}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.head refused: {refusal:?}"));
+    let run_id = head["last_run_state"]["run_id"].clone();
+    assert!(run_id.is_string(), "{head}");
+    let entries = served_entries(&runner, &core).await;
+    let reply = entries
+        .values()
+        .find(|entry| {
+            entry["message"]["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "toolCall"))
+        })
+        .unwrap_or_else(|| panic!("no reply made a call: {entries:?}"));
+    let call = reply["message"]["message"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|block| block["type"] == "toolCall")
+        .unwrap();
+    let call_id = call["id"].as_str().unwrap();
+    let result = entries
+        .values()
+        .find(|entry| entry["message"]["message"]["toolCallId"] == call_id)
+        .unwrap_or_else(|| panic!("no result entry for {call_id}: {entries:?}"));
+    let key = format!("{session}/{}/{call_id}", reply["mid"].as_str().unwrap());
+    assert_eq!(reply["tool_calls"][0]["call_key"], key, "{reply}");
+    let result_bytes = serde_json::to_vec(&result["message"]["message"]["content"])
+        .unwrap()
+        .len();
+    let listed = call_as(&runner, &core, "run.tool_calls", json!({"run_id": run_id}))
+        .await
+        .unwrap_or_else(|refusal| panic!("run.tool_calls refused: {refusal:?}"));
+    assert_eq!(
+        listed,
+        json!({"run_id": run_id, "calls": [{"tool_call_id": call_id, "call_key": key,
+            "name": "bash", "args": call["arguments"], "outcome": "succeeded",
+            "result_bytes": result_bytes, "dispatched_to": "aft", "ordinal": reply["ordinal"],
+            "position": 0, "result_ordinal": result["ordinal"]}]}),
+        "{listed}"
+    );
+
+    let restarted = restarted(&f);
+    restarted.runner.forget_cached_bodies(&reference(&session));
+    let again = call_as(
+        &restarted.runner,
+        &core,
+        "run.tool_calls",
+        json!({"run_id": run_id}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("run.tool_calls refused after a restart: {refusal:?}"));
+    assert_eq!(again, listed);
 }
 
 /// Real Pi: a reader that opens a session while one of its calls runs attaches `"live"`,
@@ -5883,4 +6693,134 @@ async fn a_pi_entry_is_indexed_without_its_body_and_read_back_from_the_journal()
             panic!("session.read refused an earlier build's row: {refusal:?}")
         });
     assert!(page.to_string().contains("\"done\""), "{page}");
+}
+
+/// llm-runner `tag_read` on a real Pi head under a compaction provider: a person's
+/// message, sent by the plan's `person: true` sender with the app's `client_message_id`,
+/// is shown to the model under a number; core's next turn makes a plan tool call, and
+/// `session.read {tag, call_key}` answers that message exactly as an opted-in read
+/// serves it, with that sender and the same `client_message_id`, and the position of the
+/// numbered part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_tag_read_answers_a_person_message() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    let f = fixture();
+    f.source.senders.store(true, Ordering::SeqCst);
+    f.source.person.store(true, Ordering::SeqCst);
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    f.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"PROBE_TOOL"}]}),
+    );
+    let mut pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let runner = f.endpoint.runner.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let phone = head_binding(&session, "occipital");
+    let reference = core.session_ref().unwrap();
+    let plan = with_person_sender(head_plan(true, false, true));
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    core_turn(&runner, &core, &mut pi, "first", "FIRST_TURN").await;
+    // The person's words arrive from their app through its module, as on a phone. Pi's
+    // settling of that turn is waited for, so the next turn's own settling is the one
+    // `core_turn` sees.
+    let mark = pi.events.len();
+    let sent = went_out(
+        &runner,
+        &phone,
+        &json!({"send_id": "person-1", "prompt": "PERSON_WORDS",
+            "client_message_id": "app-person-1", "delivery": ["idle_start"]}),
+    )
+    .await;
+    let status = run_end(&runner, &core, &sent["run_id"]).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    {
+        let RealPi { rx, events, .. } = &mut pi;
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "PERSON_WORDS",
+            mark,
+        );
+    }
+    core_turn(&runner, &core, &mut pi, "tool", "TOOL_TURN cite").await;
+
+    let facts = call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 100, "include_display_facts": true}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.read refused: {refusal:?}"));
+    let person = facts["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["role"] == "user" && entry["message"].to_string().contains("PERSON_WORDS")
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no person entry: {facts}"));
+    let person_mid = person["mid"].as_str().unwrap().to_owned();
+    let tag: u64 = f
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT number FROM runner_part_number WHERE session_ref=?1 AND mid=?2 ORDER BY number LIMIT 1",
+                rusqlite::params![reference, person_mid],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap() as u64;
+    let requests = captures(port);
+    let citing = requests
+        .iter()
+        .find(|request| {
+            request["body"]["messages"]
+                .to_string()
+                .contains("TOOL_TURN cite")
+        })
+        .unwrap_or_else(|| panic!("no request carried the citing turn: {requests:?}"));
+    assert!(
+        citing["body"]["messages"]
+            .to_string()
+            .contains(&format!("\u{a7}{tag}\u{a7}")),
+        "the request didn't show number {tag}: {citing}"
+    );
+    let call_key: String = f
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT call_key FROM harness_runner_tool_call WHERE session_ref=?1",
+                [&reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    let answer = call_as(
+        &runner,
+        &core,
+        "session.read",
+        json!({"tag": tag, "call_key": call_key}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the tag read was refused: {refusal:?}"));
+    assert_eq!(answer["entry"], person, "{answer}");
+    assert_eq!(answer["entry"]["client_message_id"], "app-person-1");
+    assert_eq!(answer["entry"]["sender"], "occipital");
+    assert_eq!(answer["part"], 0, "{answer}");
 }

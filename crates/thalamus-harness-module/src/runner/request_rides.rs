@@ -217,8 +217,8 @@ fn ride_plan(
 }
 
 impl Runner {
-    /// Land the `tool_result` and `turn_system` sends waiting for this model request (see
-    /// the module's doc and `turn_notes`). `model` is the model the request goes to, as
+    /// Land the `tool_result` and turn-note sends waiting for this model request (see the
+    /// module's doc and `turn_notes`). `model` is the model the request goes to, as
     /// the plugin names it. Called before the request's plan is built, so the plan lists
     /// each send on the tool part it landed on. A landing changes the carrying entry (its
     /// tool part's `delivered` list), so the session's compaction provider hears of it in a
@@ -323,7 +323,7 @@ impl Runner {
         })
     }
 
-    /// Lands the waiting `tool_result` and `turn_system` sends the request's fresh tool
+    /// Lands the waiting `tool_result` and turn-note sends the request's fresh tool
     /// results can carry, and says whether any landed. Callers hold the session's lock.
     ///
     /// The session keeps the model of its newest request (`turn_notes::Support::current`),
@@ -380,7 +380,7 @@ impl Runner {
         // A turn note is possible here only for a send whose own text may take system
         // authority, and only on a model the auth plugin said takes notes.
         let notes_supported = session.turn_notes.supports(model);
-        let describe = super::delivery_describe(&session.harness);
+        let describe = self.delivery_describe(&session.harness);
         // Only sends still waiting can land.
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
         let waiting: Vec<(usize, Mode)> = sends
@@ -403,7 +403,7 @@ impl Runner {
                         .as_deref()
                         .is_some_and(|text| super::turn_notes::eligible(ordered, text));
                 let boundary = if note {
-                    boundary.with_turn_system()
+                    super::delivery::turn_note_boundary(boundary)
                 } else {
                     boundary
                 };
@@ -411,7 +411,9 @@ impl Runner {
                     &super::delivery::declared_modes(&ordered.modes, &describe),
                     &boundary,
                 ) {
-                    Some(mode @ (Mode::ToolResult | Mode::TurnSystem)) => Some((index, mode)),
+                    Some(
+                        mode @ (Mode::ToolResult | Mode::TurnSystem | Mode::TurnSystemCleared),
+                    ) => Some((index, mode)),
                     _ => None,
                 }
             })
@@ -662,7 +664,7 @@ mod tests {
         );
     }
 
-    /// A send lands with its ride forms, its delivery list restricted to the two forms
+    /// A send lands with its ride forms, its delivery list restricted to the three forms
     /// a ride can take, in list order.
     #[test]
     fn a_landing_records_the_sends_ride_forms() {
@@ -672,9 +674,14 @@ mod tests {
                 Mode::Steer,
                 Mode::TurnSystem,
                 Mode::IdleStart,
+                Mode::TurnSystemCleared,
                 Mode::ToolResult
             ]),
-            [RideForm::TurnSystem, RideForm::ToolResult]
+            [
+                RideForm::TurnSystem,
+                RideForm::TurnSystemCleared,
+                RideForm::ToolResult
+            ]
         );
     }
 

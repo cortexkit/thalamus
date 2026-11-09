@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """An authenticated health-only OpenCode 2 stand-in used by lifecycle tests, not a model runner.
 
-It answers `--version` as `opencode v<version>`, reads OPENCODE_PASSWORD, serves authenticated
-`/api/info`, `/global/health` as unauthenticated HTML and a `/api/plugin` listing built from
-the configured plugin directory.
+It answers `--version` as `opencode v<version>`, reads OPENCODE_PASSWORD, binds the port it
+is told (0, so the kernel picks one) and announces it as OpenCode 2 does, serves authenticated
+`/api/info` (its version and process id), `/global/health` as unauthenticated HTML and a
+`/api/plugin` listing built from the configured plugin directory.
 """
 import base64
 import json
@@ -148,8 +149,19 @@ class Health(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+if options.get("bind_gate"):
+    # Stop between being told a port and binding it, so a test can take that port first,
+    # as any other process could in that moment. The test opens the gate by creating it.
+    (root / "told_port").write_text(str(port))
+    while not (root / "bind_gate").exists():
+        time.sleep(0.01)
+# The port is 0 unless a test passes another: the server then binds a free port of the
+# kernel's choosing and announces it on stdout, as OpenCode 2 does.
 server = HTTPServer(("127.0.0.1", port), Health)
-print("opencode server listening on http://127.0.0.1:%d" % server.server_port, flush=True)
+# `announce_port` makes the announcement name another listener's port instead, for a
+# test of what readiness does when the announced port isn't this server's.
+announced = options.get("announce_port", server.server_port)
+print("server listening on http://127.0.0.1:%d" % announced, flush=True)
 startup_noise()
 time.sleep(options.get("delay", 0))
 server.serve_forever()

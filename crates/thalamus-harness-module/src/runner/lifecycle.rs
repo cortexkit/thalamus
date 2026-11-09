@@ -99,6 +99,13 @@ impl Runner {
                         self.implements_compaction_for("pi"),
                         super::GROUPS_PI,
                     )?;
+                    // Only the scope owner's own sender entry may carry `yields`
+                    // (`notice_yield`), refused before the plan is fetched or stored.
+                    super::delivery::check_yields_owner(
+                        &selected.plan,
+                        super::GROUPS_PI,
+                        Some(&selected.scope.owner),
+                    )?;
                     let provider = self.plans.clone().ok_or_else(|| {
                         Refusal::new(
                             errors::FETCH_UNAVAILABLE,

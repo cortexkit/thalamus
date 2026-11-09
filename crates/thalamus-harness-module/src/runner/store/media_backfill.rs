@@ -29,6 +29,15 @@
 //!    never sees a message's description change within one history version
 //!    ([`Tx::finish_media_backfill`]). A session with nothing staged keeps its version.
 //!
+//! The same pass also describes again the OpenCode 2 messages whose records list fewer
+//! part digests than the runner contract counts parts for them. Earlier builds listed
+//! none for a synthetic, system, skill, location-switched or foreground shell row (each
+//! one part), and only the files of a user row (not its skills and text), so a reader
+//! checking the rows refuses those entries. Which messages may hold such a record is
+//! known from the runner's own store: [`queue_part_digests`] names them at start, and
+//! steps 3 and 4 then read each back and replace the record only where the stored count
+//! differs from the contract's.
+//!
 //! Builds from before this pass don't know its tables and leave them alone; the records
 //! it rewrites have the shape every build reads.
 use super::*;
@@ -72,6 +81,31 @@ pub(crate) const CANDIDATE_ENTRIES: &str =
      WHERE l.session_ref=?1 AND e.session_ref=l.session_ref AND e.lineage=l.lineage AND e.mid=?2
      ORDER BY e.lineage, e.ordinal";
 
+/// The messages of every live OpenCode 2 session whose descriptor records may list fewer
+/// part digests than the contract counts parts, for [`queue_part_digests`]. Only a user or
+/// system row can: an assistant row's record has always listed each content item, and
+/// every row the model never sees has no parts. Of those, every record describing a
+/// row's text has a `text` part; earlier builds gave a user row's skills a part in the
+/// same build that gave its text one. A record without one may be short: a notice
+/// row's record listing nothing, or a user row's listing only its files. Some such
+/// records are right (a model switch has no parts, an empty prompt none for its text);
+/// the pass reads them back and leaves them as they are. A record stored with spacing
+/// the `instr` test below doesn't expect is named too, which costs one needless read
+/// back, never a missed record. The runner's own index of entries by role finds the
+/// rows, so a session's assistant rows are never visited.
+pub(crate) const PART_DIGEST_CANDIDATES: &str =
+    "INSERT OR IGNORE INTO harness_runner_media_backfill_candidate(session_ref, mid)
+     SELECT e.session_ref, e.mid
+     FROM harness_runner_session s
+     CROSS JOIN harness_runner_lineage l
+     CROSS JOIN harness_runner_entry e INDEXED BY harness_runner_entry_role
+     CROSS JOIN harness_runner_entry_media m
+     WHERE json_extract(s.record,'$.harness')=?1 AND json_extract(s.record,'$.expired_at') IS NULL
+       AND l.session_ref=s.session_ref
+       AND e.session_ref=l.session_ref AND e.lineage=l.lineage AND e.role IN ('user','system')
+       AND m.session_ref=e.session_ref AND m.lineage=e.lineage AND m.ordinal=e.ordinal
+       AND instr(m.parts, '\"part\":\"text\"') = 0";
+
 pub(crate) fn enable(db: &SqliteStore) -> Result<(), Error> {
     if db.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
         return Err("runner media backfill schema ahead".into());
@@ -99,6 +133,28 @@ pub(super) fn queue(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<usize> {
         [!pending],
     )?;
     Ok(queued)
+}
+
+/// Name the messages whose records may list too few part digests
+/// ([`PART_DIGEST_CANDIDATES`]), inside the start's display-rules transaction `tx`, and
+/// put each session holding one on the pass's list. A session put on the list only for
+/// these is recorded as scanned: the scan of OpenCode 2's database looks for tool-result
+/// images, which an earlier start already had the pass check. A session still on the
+/// list keeps where it stands. Returns how many messages were named.
+pub(super) fn queue_part_digests(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<usize> {
+    let named = tx.execute(PART_DIGEST_CANDIDATES, [crate::opencode2::HARNESS])?;
+    let queued = tx.execute(
+        "INSERT OR IGNORE INTO harness_runner_media_backfill(session_ref, scanned)
+         SELECT DISTINCT session_ref, 1 FROM harness_runner_media_backfill_candidate",
+        [],
+    )?;
+    if queued > 0 {
+        tx.execute(
+            "UPDATE harness_runner_media_backfill_totals SET finished=0",
+            [],
+        )?;
+    }
+    Ok(named)
 }
 
 /// What the pass did: sessions whose history version it raised, messages given a new
@@ -338,11 +394,12 @@ impl Tx<'_> {
 
     /// Describe each entry of `batch` again from its body, held or read back (`bodies`,
     /// by mid, as the harness stores them), and stage each record that differs from the
-    /// stored one or whose media the index lacks. A body is described in the served form
-    /// whose digest the entry was stored under, as intake described it; a message the
-    /// harness no longer holds, or holds changed, keeps its record and is counted unread.
-    /// The batch's mids leave the list in the same transaction. Returns how many records
-    /// were staged.
+    /// stored one or whose media the index lacks, and each that lists another number of
+    /// part digests than the contract counts parts for the message, when the new record
+    /// lists that number. A body is described in the served form whose digest the entry
+    /// was stored under, as intake described it; a message the harness no longer holds,
+    /// or holds changed, keeps its record and is counted unread. The batch's mids leave
+    /// the list in the same transaction. Returns how many records were staged.
     pub(crate) fn stage_media_records(
         &self,
         codec: &dyn super::entry_codec::EntryCodec,
@@ -368,22 +425,20 @@ impl Tx<'_> {
                 }),
             };
             // A message that can't be read back unchanged, or described, keeps its record.
-            let Some((described, parts, media)) =
-                served.and_then(|served| codec.describe(&served, entry.tag_rendered).ok())
-            else {
+            let Some((served, (described, parts, media))) = served.and_then(|served| {
+                let description = codec.describe(&served, entry.tag_rendered).ok()?;
+                Some((served, description))
+            }) else {
                 unread += 1;
                 continue;
             };
-            if media.is_empty() {
-                continue;
-            }
             let payloads = encode(&described.stored())?;
-            let stored: Option<String> = self
+            let stored: Option<(String, String)> = self
                 .tx
                 .query_row(
-                    "SELECT payloads FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                    "SELECT parts, payloads FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
                     params![self.session_ref, entry.lineage, entry.ordinal],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
             let mut indexed = true;
@@ -394,7 +449,24 @@ impl Tx<'_> {
                     |r| r.get::<_, bool>(0),
                 )?;
             }
-            if indexed && stored.as_deref() == Some(payloads.as_str()) {
+            let media_unrecorded = !media.is_empty()
+                && !(indexed
+                    && stored.as_ref().map(|(_, payloads)| payloads.as_str())
+                        == Some(payloads.as_str()));
+            // A record a read computes from the body (none is stored) is computed by this
+            // build, so only a stored one can be short; and it is replaced only by one
+            // that lists what the contract counts.
+            let miscounted = stored.as_ref().is_some_and(|(stored_parts, _)| {
+                let counted = cortexkit_role_llm_runner::serializer_profile::top_level_part_count(
+                    codec.profile(),
+                    &served,
+                );
+                let listed =
+                    serde_json::from_str::<Vec<Value>>(stored_parts).map(|rows| rows.len());
+                matches!((counted, listed), (Ok(counted), Ok(listed))
+                    if listed != counted && parts.len() == counted)
+            });
+            if !media_unrecorded && !miscounted {
                 continue;
             }
             self.tx.execute(
@@ -557,6 +629,30 @@ mod plans {
             plan.iter().any(|step| step.starts_with(
                 "SEARCH harness_runner_entry USING INDEX harness_runner_entry_held (session_ref=?)"
             )),
+            "{plan:#?}"
+        );
+    }
+
+    /// The start finds the records that may be short of part digests through the index
+    /// of entries by role, each record by its key, never walking a session's replies.
+    #[test]
+    fn short_records_are_found_through_the_index_of_entries_by_role() {
+        let plan = plan(super::PART_DIGEST_CANDIDATES);
+        assert!(
+            plan.iter().any(|step| step.starts_with(
+                "SEARCH e USING INDEX harness_runner_entry_role (session_ref=? AND lineage=? AND role=?)"
+            )),
+            "{plan:#?}"
+        );
+        assert!(
+            plan.iter().any(|step| step
+                == "SEARCH m USING PRIMARY KEY (session_ref=? AND lineage=? AND ordinal=?)"),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.starts_with("SCAN e") || step.starts_with("SCAN m")),
             "{plan:#?}"
         );
     }

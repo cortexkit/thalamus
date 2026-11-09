@@ -1300,6 +1300,8 @@ impl Runner {
         // from the harness only once a send's delivery choice needs it, and at most once
         // a pass. `Some(None)` when the harness couldn't serve that reply.
         let mut newest_reply_due: Option<Option<bool>> = None;
+        // The delivery modes the session's harness takes, as this runner names turn notes.
+        let describe = self.delivery_describe(&session.harness);
         for (index, send) in sends.iter_mut().enumerate() {
             if send.lineage != session.lineage || send.state != SendState::Accepted {
                 continue;
@@ -1355,14 +1357,14 @@ impl Runner {
                 // and only while the session's model takes notes; such a send is held
                 // for that model request, which lands it (`land_request_rides`). A
                 // request on another model falls through there instead.
-                let turn_system = tool_due
+                let turn_note = tool_due
                     && session.turn_notes.supports_current()
                     && send
                         .prompt
                         .as_deref()
                         .is_some_and(|text| super::turn_notes::eligible(ordered, text));
                 let Some(mode) =
-                    super::delivery::choose(ordered, busy, tool_due, turn_system, &session.harness)
+                    super::delivery::choose(ordered, busy, tool_due, turn_note, &describe)
                 else {
                     continue;
                 };
@@ -1370,6 +1372,7 @@ impl Runner {
                     mode,
                     cortexkit_role_llm_runner::delivery_order::Mode::ToolResult
                         | cortexkit_role_llm_runner::delivery_order::Mode::TurnSystem
+                        | cortexkit_role_llm_runner::delivery_order::Mode::TurnSystemCleared
                 ) {
                     // Held for the model step that sends the tool result, which lands
                     // it (`tool_result_step`); a step without one leaves it here, and
@@ -2972,7 +2975,8 @@ impl Runner {
     }
 
     /// One step of the media backfill for an OpenCode 2 session that may hold tool-result
-    /// images stored without media records ([`store::media_backfill`]): a page of the
+    /// images stored without media records, or messages whose records list fewer part
+    /// digests than the message has parts ([`store::media_backfill`]): a page of the
     /// scan of OpenCode 2's own database, a batch of the messages it named read back from
     /// the server and described again, or, once none is left, the session's new records
     /// put in place with one history-version raise. One step per sweep, so a long
@@ -3018,7 +3022,7 @@ impl Runner {
                         if fixed.messages > 0 {
                             tracing::info!(target: "runner", session = session_ref, messages = fixed.messages,
                                 media = fixed.media, raised = fixed.sessions > 0,
-                                "tool-result images stored without media records now have them");
+                                "messages described again: media records and part digests now match their bodies");
                         }
                     })
                     .map_err(|error| error.to_string())
@@ -3133,7 +3137,7 @@ impl Runner {
             Ok(store::media_backfill::Settled::Finished(fixed)) => {
                 tracing::info!(target: "runner", sessions_raised = fixed.sessions, messages = fixed.messages,
                     media = fixed.media, unread = fixed.unread,
-                    "media backfill finished: OpenCode 2 tool-result images stored without media records");
+                    "media backfill finished: OpenCode 2 media records and part digests match their bodies");
                 self.media_backfill_done.store(true, Ordering::Relaxed);
             }
             Ok(store::media_backfill::Settled::Done) => {

@@ -19,7 +19,9 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "app_readers",
         "sender_succession",
         "read_display_facts",
+        "client_message_id",
         "finish_reason",
+        "step_events",
         "live_events",
         "live_ids",
         "message_senders",
@@ -31,11 +33,16 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "session_change",
         "refresh_relaunch",
         "call_identity",
+        "run_tool_calls",
         "notices",
         "message_marks",
+        "notice_keep",
+        "tag_read",
         "head_selection",
         "call_yield",
+        "notice_yield",
         "stop_all",
+        "admission_reports",
     ];
     assert_eq!(GROUPS_PI, declared);
     let mut capabilities: Vec<String> =

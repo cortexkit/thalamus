@@ -416,8 +416,9 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
 /// and the run limits the module holds itself (`max_steps`, `max_output_tokens`,
 /// `no_tools`) with `system_text_default`, stopping everything a session runs
 /// (`stop_all`) with its op, photos and files: uploads on sends, sends of files alone and
-/// media references on reads, with the upload ops and `session.media_read`, and a
-/// session's retention with the runner's limits.
+/// media references on reads, with the upload ops and `session.media_read`, a session's
+/// retention with the runner's limits, and the reports of what blocks the gateway's
+/// admissions (`admission_reports`).
 #[test]
 fn the_claude_code_describe_declares_what_a_head_needs() {
     use cortexkit_role_llm_runner::capabilities as groups;
@@ -464,6 +465,8 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::MEDIA_ONLY_SEND,
         groups::MEDIA_REFS,
         groups::RETENTION,
+        // The gateway's admissions are the runner's own, and it reports what blocks them.
+        groups::ADMISSION_REPORTS,
     ] {
         assert!(decoded.declares(group), "{group}");
     }
@@ -922,6 +925,7 @@ impl host::Host for ReportingHost {
             registrations: Vec::new(),
             model: launch.model.clone(),
             content: None,
+            created: true,
         })
     }
     async fn deliver(

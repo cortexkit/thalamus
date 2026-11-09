@@ -62,6 +62,10 @@ pub struct Launched {
     pub model: Option<OpenModel>,
     /// Where the host keeps this session's messages, when it knows.
     pub content: Option<crate::runner::store::harness_content::ContentLocator>,
+    /// Whether this launch created the host's session, as opposed to finding one the host
+    /// already held (a relaunch, or a head moved in with its history). A start refused
+    /// after the launch removes the session only when the launch created it.
+    pub created: bool,
 }
 
 /// Which per-send run limits the host can enforce for a new run. A limit the host
@@ -472,6 +476,16 @@ pub trait Host: Send + Sync {
     }
     /// Erase the session's private host history. True when it is gone.
     async fn delete(&self, key: &str, session: &SessionId) -> bool;
+    /// Undo `launched`, a launch whose session the runner refused before recording it, so
+    /// the refusal leaves no host session behind (llm-runner §9.5.1). A session the launch
+    /// created is deleted. One it found is left as it was, since its history isn't the
+    /// runner's to erase, and the next start of the same session finds it again.
+    async fn abandon(&self, key: &str, launched: &Launched) {
+        if launched.created && !self.delete(key, &launched.session.id).await {
+            tracing::warn!(target: "runner", session = %launched.session.id.0,
+                "a refused start's host session could not be deleted");
+        }
+    }
     /// Stop the private process and remove its inventory, retaining native history.
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error>;
     /// Store host messages verbatim in the host's own history: OpenCode's native

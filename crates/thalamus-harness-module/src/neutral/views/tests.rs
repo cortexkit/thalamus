@@ -303,13 +303,12 @@ fn a_view_may_leave_out_newer_signed_thinking_only_when_it_says_strip_and_names_
     assert_eq!(unbound.drop.get("a1"), None);
 }
 
-/// The applied view renders from its edits alone, as it always has, unless it says `strip`
-/// and leaving out the invalidated thinking is allowed. Where it isn't (a revert removed
-/// the view's anchor after it applied), the view still renders, keeping the thinking as a
-/// view without the permission does: refusing would drop the applied view and send the
-/// whole history at once.
+/// A `strip` view whose strip no longer holds (its anchor is gone) is refused with the
+/// library's reason rather than rendered from its edits, which would send a signature the
+/// model provider rejects. A view without the permission still plans from its edits alone,
+/// as it always has; its signed parts were checked when it arrived.
 #[test]
-fn an_applied_view_whose_strip_no_longer_holds_renders_from_its_edits() {
+fn an_applied_view_whose_strip_no_longer_holds_is_refused() {
     let entries = entries();
     let rules = rules(SignedParts::Bound);
     let edits = vec![drop(1, "u1", "text")];
@@ -327,15 +326,20 @@ fn an_applied_view_whose_strip_no_longer_holds_renders_from_its_edits() {
         "a view without the permission"
     );
     let anchorless = View::seal_with_policy(1, edits, Some("gone".into()), Some("strip".into()));
-    let plan = crate::neutral::plan::host_plan(
+    let refused = crate::neutral::plan::host_plan(
         &entries,
         Some(&anchorless),
         cortexkit_compaction_view::PLAN_VERSION,
         None,
         &rules,
-    )
-    .unwrap();
-    assert_eq!(plan, edits_only);
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(ViewRefusal::Rule(RuleBreak::SignedPartInvalid { .. }))
+        ),
+        "{refused:?}"
+    );
 }
 
 /// A view's checksum covers its `built_through` and `new_signed` (W7): one whose policy
@@ -362,6 +366,66 @@ fn a_view_whose_policy_its_checksum_doesnt_cover_is_refused() {
         );
         assert_eq!(views, Views::default());
     }
+}
+
+/// This runner's Setup opts in to anchored views (`view_anchor`), so a provider that
+/// seals for the latest Setup (`View::seal_for_setup`, as Magic Context does) puts
+/// `built_through` and `new_signed` in the view and its checksum. Such a view verifies
+/// and applies with both members, and each request leaves out the newer signed thinking
+/// its edits invalidate. Without the opt-in the provider seals the same view without
+/// them, and the runner has to refuse it for the signed part its edits invalidate.
+#[test]
+fn a_view_sealed_for_this_runners_setup_keeps_its_anchor_and_applies() {
+    let entries = entries();
+    let model = cortexkit_role_compaction::setup::ModelRef::new("anthropic", "claude-opus-5-5");
+    let setup = crate::neutral::setup::request(
+        &crate::neutral::setup::Session {
+            preset: "head",
+            model: &model,
+            context_window: 1_000_000,
+            output_reserve: 32_000,
+            detects_cache_expiry: false,
+            child_harness: None,
+        },
+        None,
+        None,
+        42,
+    );
+    // Dropping the first question invalidates the signed thinking of the reply after it.
+    let view = View::seal_for_setup(
+        &setup,
+        1,
+        vec![drop(1, "u1", "text")],
+        Some("u1".into()),
+        Some("strip".into()),
+    );
+    let mut views = Views::default();
+    views
+        .accept(view.clone(), &entries, None, &setup.rules)
+        .unwrap_or_else(|refused| panic!("the view sealed for this Setup: {refused:?}"));
+    assert_eq!(views.at_step_boundary(&entries, None, &setup.rules), None);
+    assert_eq!(views.applied, Some(view.clone()));
+    assert_eq!(
+        (view.built_through.as_deref(), view.new_signed.as_deref()),
+        (Some("u1"), Some("strip"))
+    );
+    assert!(view.verify());
+    let plan = crate::neutral::plan::host_plan(
+        &entries,
+        views.applied.as_ref(),
+        views.applied_plan_version(),
+        None,
+        &setup.rules,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.drop.get("a1").map(Vec::as_slice),
+        Some(&["0".to_owned()][..]),
+        "{:?}",
+        plan.drop
+    );
+    // The flag goes out on the wire as `true`.
+    assert_eq!(serde_json::to_value(&setup).unwrap()["view_anchor"], true);
 }
 
 /// The module that handed a view over goes with it from pending to applied, and leaves

@@ -27,7 +27,7 @@ import { carriesRides, placePlanNotes, renderWithPlan, UNRECORDED_RENDER_EPOCH, 
 import type { Message } from "./render.ts";
 import { restoreRow } from "./restore.ts";
 import { installRouting, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
-import { installVault } from "./vault.ts";
+import { installVaultOnce } from "./vault-accessor/index.ts";
 import { load } from "./vendor/compaction-view/index.mjs";
 import type {
   ConfirmAnswer,
@@ -758,7 +758,9 @@ export default {
   id: "thalamus",
   async setup(ctx: Context) {
     // The server's auth plugins reach the vault through the module's relay, when it runs one.
-    installVault(process.env);
+    // The vault accessor plugin, listed before them, has installed the accessor already;
+    // that one is kept.
+    installVaultOnce(process.env);
     await Promise.all(setupWith(ctx, () => createClient(linkFromEnv(process.env))));
   },
 } satisfies PluginDefinition;

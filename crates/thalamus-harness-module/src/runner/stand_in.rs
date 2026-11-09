@@ -52,6 +52,12 @@ pub(crate) struct StandInHost {
     pub launches: Mutex<Vec<Launch>>,
     /// The reply the next launch refuses with, if any.
     pub refuse: Mutex<Option<Value>>,
+    /// While set, a launch reports the session as one it found rather than created, as a
+    /// host does for a head moved in with its history.
+    pub found: std::sync::atomic::AtomicBool,
+    /// The error the next `session_recorded` answers with, refusing the start after the
+    /// launch, as Claude Code's does when it can't declare the session for billing.
+    pub refuse_record: Mutex<Option<String>>,
     /// Handed prompts the host holds to run later without having stored them, as OpenCode
     /// 2 parks prompts in a session's inbox; `withdraw_unstored` removes them.
     pub parked: Mutex<BTreeSet<String>>,
@@ -93,6 +99,8 @@ impl StandInHost {
             keys: Mutex::default(),
             launches: Mutex::default(),
             refuse: Mutex::default(),
+            found: std::sync::atomic::AtomicBool::new(false),
+            refuse_record: Mutex::default(),
             parked: Mutex::default(),
             fail_withdraw: Mutex::new(false),
             hold_next_handoff: Mutex::new(false),
@@ -170,7 +178,7 @@ impl StandInHost {
         );
     }
     /// End the running turn with a finished assistant message holding `content`.
-    fn reply(&self, session: &str, content: Value) {
+    pub fn reply(&self, session: &str, content: Value) {
         let n = self.tick();
         let mut sessions = self.sessions.lock().unwrap();
         let s = sessions.get_mut(session).unwrap();
@@ -359,6 +367,7 @@ impl host::Host for StandInHost {
                 native_id: NativeSessionId(native),
             },
             registrations,
+            created: !self.found.load(Ordering::SeqCst),
         })
     }
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
@@ -562,6 +571,19 @@ impl host::Host for StandInHost {
             s.rows.clear();
         }
         true
+    }
+    fn session_recorded(
+        &self,
+        _key: &str,
+        _session_ref: &str,
+        _session: &SessionId,
+        _owner: &subc_protocol::Principal,
+        _head: bool,
+    ) -> Result<(), String> {
+        match self.refuse_record.lock().unwrap().take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
         if let Some(host) = self.sessions.lock().unwrap().get_mut(&session.0) {

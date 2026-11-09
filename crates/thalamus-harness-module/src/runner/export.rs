@@ -327,10 +327,11 @@ fn delivered_as(send: &SendRecord) -> Option<&'static str> {
 /// `call_key` serves it under, with the text it carried). `mid_of` names the message a
 /// send wrote, from its delivery's receipt.
 ///
-/// A turn note (`turn_system`) is left out: it is shown only until the next user message,
-/// and an export happens only while the session is idle, so the first request after the
-/// move starts with a new user message and would never show it again. Listing it as a
-/// ride would make text the model saw for one turn a lasting part of the history.
+/// A turn note (`turn_system_cleared` or `turn_system`) is left out: it is shown only until
+/// the next user message, and an export happens only while the session is idle, so the
+/// first request after the move starts with a new user message and would never show it
+/// again. Listing it as a ride would make text the model saw for one turn a lasting part
+/// of the history.
 fn side_rows(
     call_key: impl Fn(&super::tool_result::Landing) -> String,
     lineage: &str,

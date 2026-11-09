@@ -70,6 +70,12 @@ const ACCEPTED_FIELDS: &[&str] = &[
     // Display marks, refused by `message_marks` unless the runner declares the group.
     "speaks_for",
     "notice",
+    // The scope owner's urgent hand-back, refused by `delivery::prepare` unless the runner
+    // declares `notice_yield` and the sender and delivery qualify.
+    "yield",
+    // A notice's keep mark, refused by `message_marks` unless the runner declares
+    // `notice_keep`.
+    "keep",
 ];
 /// Members frozen at admission that a later send must repeat exactly or omit.
 const FROZEN_FIELDS: &[&str] = &[
@@ -145,19 +151,30 @@ fn unkeyed(binding: &Binding, session: Option<&SessionRecord>) -> Refusal {
 /// The send's display marks (llm-runner `message_marks`): whose words it carries
 /// (`speaks_for`) or that it is the module's own automatic message (`notice`). Both are
 /// refused, naming the member, unless the session's runner declares the group, and
-/// `speaks_for` only from the owner of the route's scope. The sender and the scope owner
-/// are the ones the daemon attested on the route, never a request field. Nothing is
-/// written here, so a refusal leaves no trace.
+/// `speaks_for` only from the owner of the route's scope. A notice's `keep` mark
+/// (llm-runner `notice_keep`: the notice carries the person's own words, so compaction
+/// never drops it on its own) is admitted only on a runner declaring that group, only
+/// beside `notice: true`, only from the owner of the route's scope, and never on a send
+/// whose delivery list names `tool_result`: a ride belongs to a tool part, and keeping it
+/// would pin that tool's output too. The sender and the scope owner are the ones the
+/// daemon attested on the route, never a request field. Nothing is written here, so a
+/// refusal leaves no trace.
 pub(super) fn message_marks(
     binding: &Binding,
     groups: &[&str],
     object: &Map<String, Value>,
 ) -> Result<cortexkit_role_llm_runner::message_marks::MessageMarks, Refusal> {
     let mut request = cortexkit_role_llm_runner::send::SendRequest::new("", "");
-    for name in ["speaks_for", "notice"] {
+    for name in ["speaks_for", "notice", "keep"] {
         if let Some(value) = object.get(name) {
             request.runner_params.insert(name.to_owned(), value.clone());
         }
+    }
+    // Only whether the list names `tool_result` matters to the keep check. A list that
+    // doesn't decode is left out here: the send's own decoding refuses it naming
+    // `delivery`, as it refuses the legacy string `"tool_result"`, which is no mode.
+    if let Some(modes) = object.get("delivery").filter(|value| value.is_array()) {
+        request.delivery_order = serde_json::from_value(modes.clone()).ok();
     }
     fn module(principal: &Principal) -> Option<&str> {
         match principal {
@@ -170,9 +187,13 @@ pub(super) fn message_marks(
         .stamp
         .as_ref()
         .and_then(|stamp| module(&stamp.owner));
-    request
+    let mut marks = request
         .message_marks(groups.contains(&groups::MESSAGE_MARKS), scope_owner, sender)
-        .map_err(Refusal::invalid)
+        .map_err(Refusal::invalid)?;
+    marks.keep = request
+        .check_notice_keep(groups.contains(&groups::NOTICE_KEEP), scope_owner, sender)
+        .map_err(Refusal::invalid)?;
+    Ok(marks)
 }
 
 /// A delivery's deadline is not part of a send's identity (llm-runner 0.7.42): a retry
@@ -195,13 +216,27 @@ fn field_digests(object: &Map<String, Value>) -> Result<BTreeMap<String, String>
     Ok(fields)
 }
 
-/// The first member, by name, whose digest differs between two sends.
+/// The first member, by name, whose digest differs between two sends. A `notice` or
+/// `keep` mark that is `false` is the same send as one without it (llm-runner
+/// `message_marks`, `notice_keep`), so a retry that flips between the two replays.
+/// Records hold such a mark's digest as it was sent, so it is set aside here, on both
+/// sides, never left out of what is stored: a record kept before this rule still
+/// matches its exact retry.
 fn reused_field(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Option<String> {
+    let unset = composition_digest(&Value::Bool(false)).ok();
+    let member = |fields: &BTreeMap<String, String>, name: &str| -> Option<String> {
+        fields
+            .get(name)
+            .filter(|digest| {
+                !(matches!(name, "notice" | "keep") && Some(*digest) == unset.as_ref())
+            })
+            .cloned()
+    };
     // Records stored before deadlines left the comparison still hold one.
     old.keys()
         .chain(new.keys())
         .filter(|k| k.as_str() != DEADLINE_FIELD)
-        .filter(|k| old.get(*k) != new.get(*k))
+        .filter(|k| member(old, k) != member(new, k))
         .min()
         .cloned()
 }
@@ -353,9 +388,24 @@ fn bootstrap(object: &Map<String, Value>) -> Result<Bootstrap, Refusal> {
     Ok(bootstrap)
 }
 
-/// Map a manager open refusal onto the role's codes.
+/// The launch codes a host answers with for a fault only an operator can fix: an invalid
+/// configuration, a host version or platform it can't run on, or its executable gone.
+/// Retrying can't clear any of them.
+pub(super) const OPERATOR_FAULTS: &[&str] = &[
+    "host_configuration_invalid",
+    "host_version_unsupported",
+    "host_platform_unsupported",
+    "host_executable_missing",
+];
+
+/// Map a host's launch refusal onto the role's codes. A host's own code never reaches the
+/// caller as the refusal's code: an operator fault is `host_unavailable`, which callers
+/// don't retry, and any other failure, including a code this runner doesn't know, is
+/// `transient`, which they do (llm-runner §9.5.1). Either way `detail.host_error` names
+/// the host's code.
 fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
-    let error = reply["error"].as_str().unwrap_or("transient").to_owned();
+    let error = reply["error"].as_str().unwrap_or_default().to_owned();
+    let host_message = reply["message"].as_str().unwrap_or_default();
     match error.as_str() {
         "native_catalog_unavailable" => Refusal::new(
             errors::FETCH_UNAVAILABLE,
@@ -385,14 +435,21 @@ fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
         "bootstrap_unsupported" | "bootstrap_invalid" => {
             Refusal::invalid(reply["field"].as_str().unwrap_or("system"))
         }
-        "host_lost" => Refusal::new(
-            &error,
-            "This session cannot continue because its host was lost; start a new session.",
-            Some(json!({"host_error": error})),
+        // The folder the route's scope names isn't there: the request's to fix, not the
+        // host's, and the same request meets the same answer.
+        "project_root_missing" => Refusal::new(
+            errors::INVALID_PARAMS,
+            "the folder the route's scope names doesn't exist",
+            Some(json!({"field": "scope", "problem": "workdir_missing"})),
         ),
-        "session_gone" => Refusal::new(
-            &error,
-            "This session cannot continue because its saved host session is unavailable; start a new session.",
+        "model_required" => Refusal::new(
+            errors::INVALID_PARAMS,
+            "this host runs a session only under a model, and neither the request nor its plan names one",
+            Some(json!({"field": "model"})),
+        ),
+        code if OPERATOR_FAULTS.contains(&code) => Refusal::new(
+            errors::HOST_UNAVAILABLE,
+            &format!("the host can't start sessions until an operator fixes it: {host_message}"),
             Some(json!({"host_error": error})),
         ),
         "host_supervisor_startup_failed" => Refusal::new(
@@ -400,13 +457,32 @@ fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
             "the private host supervisor failed to start",
             Some(json!({"host_error": error, "supervisor_detail": reply["detail"]})),
         ),
-        "host_unavailable" | "transport_unavailable" | "startup_timeout" | "host_supervisor_version_skew" => Refusal::new(
+        "" => Refusal::new(
             errors::TRANSIENT,
-            "the private host could not start or be reached",
+            "the host couldn't start the session and gave no reason",
+            None,
+        ),
+        _ => Refusal::new(
+            errors::TRANSIENT,
+            &format!("the host couldn't start the session: {host_message}"),
             Some(json!({"host_error": error})),
         ),
-        _ => Refusal::new(&error, "the private host refused the session", Some(reply)),
     }
+}
+
+/// For tests: the sessions whose next start is refused just after its host launched it,
+/// standing in for any refusal decided once host work began.
+#[cfg(test)]
+static REFUSE_AFTER_LAUNCH: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Refuse `session_ref`'s next start just after its host launched it.
+#[cfg(test)]
+pub(crate) fn refuse_after_launch(session_ref: &str) {
+    REFUSE_AFTER_LAUNCH
+        .lock()
+        .unwrap()
+        .insert(session_ref.to_owned());
 }
 
 impl Runner {
@@ -586,6 +662,68 @@ impl Runner {
             })
     }
 
+    /// Ask the waiting calls of the host's session `host_session` to hand back for the
+    /// steer `send_id`, once the steer can reach the model request that follows their
+    /// interim results. On OpenCode 2 it can at once: the prompt is in the server's inbox
+    /// before the send is answered. Pi queues a steer only once the extension has claimed
+    /// its push, which moves its receipt past `accepted`, the module's own record of the
+    /// handoff. A call handed back sooner can end on its interim result before then, and
+    /// Pi's next request goes out without the person's message. So on Pi the asks wait
+    /// for the claim, on a task of their own, at most the five seconds a provider has to
+    /// answer a yield. Past that they go out anyway: a yield that finds the steer one step
+    /// late beats a call that is never handed back.
+    fn hand_back_once_the_steer_can_reach(
+        &self,
+        binding: &Binding,
+        session_ref: &str,
+        send_id: &str,
+        provider: Arc<dyn Provider>,
+        host_session: String,
+        reason: &'static str,
+    ) {
+        if binding.harness() != crate::pi_head::HARNESS {
+            crate::native_tools::hand_back(&provider, &host_session, reason);
+            return;
+        }
+        let delivery = self
+            .store
+            .snapshot(session_ref, |tx| tx.send::<SendRecord>(send_id))
+            .ok()
+            .flatten()
+            .map(|send| DeliveryId(send.delivery_id));
+        let receipts = self.receipts.clone();
+        let session_ref = session_ref.to_owned();
+        let send_id = send_id.to_owned();
+        tokio::spawn(async move {
+            let budget = std::time::Duration::from_millis(
+                cortexkit_role_tool_provider::CALL_YIELD_DEADLINE_MS,
+            );
+            let deadline = tokio::time::Instant::now() + budget;
+            loop {
+                let unclaimed = match &delivery {
+                    Some(id) => matches!(
+                        receipts
+                            .record(id)
+                            .map(|receipt| receipt.map(|receipt| receipt.state)),
+                        Ok(None) | Ok(Some(ReceiptState::Accepted))
+                    ),
+                    // The send can't be read: nothing to wait for.
+                    None => false,
+                };
+                if !unclaimed {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(target: "runner", session = %session_ref, send_id, reason,
+                        "steer_unclaimed_at_hand_back: Pi had not claimed the steer within the yield's five seconds; the waiting calls are asked to hand back anyway, and the steer may reach the model a step after their interim results");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            crate::native_tools::hand_back(&provider, &host_session, reason);
+        });
+    }
+
     pub(super) fn delivery_request(
         session: &SessionRecord,
         send: &SendRecord,
@@ -721,16 +859,21 @@ impl Runner {
             });
             super::cache_policy::check_send(&object, creating)?;
         }
+        let describe = self.delivery_describe(binding.harness());
         let mut prepared =
-            delivery::prepare(binding, record.as_ref(), &request, || numbering.clone())?;
+            delivery::prepare(binding, record.as_ref(), &request, &describe, || {
+                numbering.clone()
+            })?;
         if record
             .as_ref()
             .is_some_and(|session| session.parked || session.parked_recovery)
         {
             record = self.awaken_guarded(&session_ref, &mut _guard).await?;
-            prepared = delivery::prepare(binding, record.as_ref(), &request, || numbering.clone())?;
+            prepared = delivery::prepare(binding, record.as_ref(), &request, &describe, || {
+                numbering.clone()
+            })?;
         }
-        let (prompt, delivery, ordered) = prepared;
+        let (prompt, delivery, ordered, urgent) = prepared;
         super::directives::requested(&object)?;
         client_message_id(&object)?;
         // A runner declaring `cache_policy` takes `cache`, checked above.
@@ -830,15 +973,17 @@ impl Runner {
                 .await
             }
             Some(session) => {
-                // The person's own steer asks the session's waiting calls to hand back
-                // (`call_yield`). That goes out only once the send is stored, on a task of
-                // its own: the reply never waits on a provider, and no provider is called
-                // under the session's lock.
+                // The person's own steer, or the scope owner's urgent message, asks the
+                // session's waiting calls to hand back (`call_yield`, `notice_yield`). That
+                // goes out only once the send is stored, on a task of its own: the reply
+                // never waits on a provider, and no provider is called under the session's
+                // lock. With no call waiting (no run, say), the send is an ordinary steer.
                 let (session, hand_back) = delivery::hand_back_target(
                     binding,
                     session,
                     &object,
                     super::groups_for_harness(binding.harness()),
+                    urgent,
                 );
                 let reply = self
                     .follow(
@@ -855,8 +1000,17 @@ impl Runner {
                         &mut _guard,
                     )
                     .await?;
-                if let (Some(host_session), Some(provider)) = (hand_back, self.plan_provider()) {
-                    crate::native_tools::hand_back(&provider, &host_session);
+                if let (Some((host_session, reason)), Some(provider)) =
+                    (hand_back, self.plan_provider())
+                {
+                    self.hand_back_once_the_steer_can_reach(
+                        binding,
+                        &session_ref,
+                        &send_id,
+                        provider,
+                        host_session,
+                        reason,
+                    );
                 }
                 self.await_steer_row(&session_ref, &send_id, &mut _guard, send_gate, reply)
                     .await
@@ -1073,6 +1227,14 @@ impl Runner {
                     super::groups_for_harness(&binding.identity.harness),
                     cache_policy,
                 )?;
+                // A head started from its host (`host_start`) reaches here without a
+                // send's checks, so who may carry `yields` is checked here too, before the
+                // plan's providers are asked for anything.
+                delivery::check_yields_owner(
+                    plan,
+                    super::groups_for_harness(&binding.identity.harness),
+                    binding.stamp.as_ref().map(|stamp| &stamp.owner),
+                )?;
                 cache = spec.cache.clone();
                 compaction_item = spec.compaction.clone();
                 interactive = spec.interactive;
@@ -1202,14 +1364,37 @@ impl Runner {
             .as_ref()
             .map(|a| a.tools.clone())
             .unwrap_or_default();
-        let launched = self
-            .session_io(
-                session_ref,
-                guard,
-                selected_host.launch(&key, &launch, binding.stamp.as_ref()),
-            )
-            .await?
-            .map_err(|reply| launch_refusal(reply, &offered))?;
+        // The plan's senders and readers are checked before the host is asked for anything,
+        // so a plan refused for them leaves no host session behind.
+        let senders = delivery::plan_senders(
+            &object,
+            super::groups_for_harness(&binding.identity.harness),
+        )?;
+        let readers = delivery::plan_readers(&object)?;
+        // The launch's outcome is kept even when the session changed while the host
+        // launched it, so a session the launch made is not left behind by the refusal.
+        let mut outcome = None;
+        let launching = self
+            .session_io(session_ref, guard, async {
+                outcome = Some(
+                    selected_host
+                        .launch(&key, &launch, binding.stamp.as_ref())
+                        .await,
+                );
+            })
+            .await;
+        let launched = match (launching, outcome) {
+            (Ok(()), Some(launched)) => {
+                launched.map_err(|reply| launch_refusal(reply, &offered))?
+            }
+            (Err(error), Some(Ok(launched))) => {
+                self.abandon_launch(session_ref, guard, selected_host, &key, &launched)
+                    .await;
+                return Err(error.into());
+            }
+            (Err(error), _) => return Err(error.into()),
+            (Ok(()), None) => unreachable!("session_io awaits the launch to its end"),
+        };
         // A host that installs the plan's tools itself (`reinstalls_in_place`) is given
         // admission's own tools, which the module runs: there is no second fetch to drift.
         let in_place = selected_host.reinstalls_in_place();
@@ -1255,12 +1440,7 @@ impl Runner {
                 .collect::<std::collections::BTreeSet<_>>()
                 != names.iter().map(String::as_str).collect()
             {
-                let _ = self
-                    .session_io(
-                        session_ref,
-                        guard,
-                        selected_host.delete(&key, &launched.session.id),
-                    )
+                self.abandon_launch(session_ref, guard, selected_host, &key, &launched)
                     .await;
                 return Err(Refusal::new(
                     errors::PLAN_STALE,
@@ -1271,6 +1451,8 @@ impl Runner {
                 ));
             }
         }
+        // What a refusal before the record is written undoes (`abandon_launch`).
+        let undo = launched.clone();
         let rich_ui = admitted
             .as_ref()
             .and_then(|admitted| admitted.rich_ui.clone());
@@ -1348,12 +1530,8 @@ impl Runner {
             content: launched.content,
             registrations: launched.registrations,
             plan_identity,
-            senders: delivery::plan_senders(
-                &object,
-                super::groups_for_harness(&binding.identity.harness),
-            )?
-            .into(),
-            readers: delivery::plan_readers(&object)?,
+            senders: senders.into(),
+            readers,
             baseline,
             admission_send_id: send_id.clone(),
             frozen: frozen.into(),
@@ -1389,10 +1567,19 @@ impl Runner {
             imported_calls: Vec::new(),
         };
         if head.is_some() {
+            // Until the record is written, a refusal undoes the launch, so a refused start
+            // leaves no host session behind (llm-runner §9.5.1).
+            let mut declared = Ok(());
+            #[cfg(test)]
+            if REFUSE_AFTER_LAUNCH.lock().unwrap().remove(session_ref) {
+                declared = Err(Refusal::transient(
+                    "a test refused the start after its host launched it",
+                ));
+            }
             // A host that declares its sessions elsewhere does so before the record lands,
             // so a failed declaration leaves nothing recorded and a retried start redoes it.
-            if let Some(handle) = &session.host {
-                selected_host
+            if let (Ok(()), Some(handle)) = (&declared, &session.host) {
+                declared = selected_host
                     .session_recorded(
                         &session.key,
                         session_ref,
@@ -1404,12 +1591,17 @@ impl Runner {
                         Refusal::transient(&format!(
                             "the host couldn't declare the session: {error}"
                         ))
-                    })?;
+                    });
+            }
+            if let Err(refusal) = declared {
+                self.abandon_launch(session_ref, guard, selected_host, &session.key, &undo)
+                    .await;
+                return Err(refusal);
             }
             // Host start applies the plan and starts the host; it writes no message and
             // starts no run.
             let now = self.now();
-            self.store.write(session_ref, |tx| {
+            let written = self.store.write(session_ref, |tx| {
                 tx.activate_setup_lifetime(&session.lineage)?;
                 tx.put_session(&session, now)?;
                 tx.put_output_ref_catalog(
@@ -1419,7 +1611,12 @@ impl Runner {
                 tx.reset_user_commands(interactive)?;
                 tx.event(json!({"event": "host_started", "lineage_id": session.lineage}));
                 Ok(())
-            })?;
+            });
+            if let Err(error) = written {
+                self.abandon_launch(session_ref, guard, selected_host, &session.key, &undo)
+                    .await;
+                return Err(error.into());
+            }
             self.publish_billing(None)?;
             return Ok(json!({"started": true}));
         }
@@ -1841,6 +2038,7 @@ impl Runner {
             client_message_id,
             route_decision_id: route_decision_id.clone(),
             model: (!joins).then(|| run_model.clone()).flatten(),
+            notice_maps: marks.notice,
             marks,
             redelivered: false,
         };
@@ -2117,6 +2315,27 @@ impl Runner {
         Ok(())
     }
 
+    /// Undo `launched` for a start refused before its record was written, so the refusal
+    /// leaves no host session behind ([`host::Host::abandon`]). The host is asked without
+    /// the session's lock, as every call to it is; a failure is only logged, since the
+    /// refusal stands either way.
+    async fn abandon_launch(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        selected_host: &Arc<dyn host::Host>,
+        key: &str,
+        launched: &host::Launched,
+    ) {
+        if let Err(error) = self
+            .session_io_host(session_ref, guard, selected_host.abandon(key, launched))
+            .await
+        {
+            tracing::info!(target: "runner", session = %session_ref, %error,
+                "the session changed while a refused start's host session was undone");
+        }
+    }
+
     /// `harness.host_start {send_id, plan, model}`: start the head instance for
     /// the native OpenCode session the route is bound to, from the database seeded into
     /// its head folder, and apply `plan` there exactly as first-send admission applies
@@ -2157,6 +2376,11 @@ impl Runner {
         let sent = plan::identity(&plan)?;
         let request = digest("params", &Value::Object(object.clone()))?;
         let session_ref = binding.session_ref()?;
+        // Starts and sends of one session are taken one at a time, across the waits on the
+        // plan's providers and the host as well: a second start under the same `send_id`
+        // then finds the first one's head and replays its reply, instead of launching a
+        // second host session beside it.
+        let _gate = self.send_gate(&session_ref).await;
         let mut guard = Some(self.lock(&session_ref).await);
         if binding.attested().is_none() || binding.stamp.is_none() {
             return Err(Refusal::not_owner(None));
@@ -2717,5 +2941,215 @@ mod unkeyed_tests {
         keyed["send_id"] = json!("wake-1");
         f.call(&aft, "session.send", keyed).await.unwrap();
         assert_eq!(traces(&f, &reference).0, before.0 + 1);
+    }
+}
+
+/// The llm-runner contract's own retry cases for message marks (`message-marks-retry.json`):
+/// a resend under an accepted send's `send_id` whose marks differ is refused naming the
+/// differing mark, with `speaks_for` compared as a whole object and a false `notice` or
+/// `keep` the same as none. Each case's two sends are otherwise identical, so the member
+/// this runner's retry identity names is the one the contract names.
+#[cfg(test)]
+mod mark_retry_vectors {
+    use super::*;
+
+    #[test]
+    fn retry_identity_names_the_mark_the_contracts_cases_name() {
+        let file: Value = serde_json::from_str(
+            cortexkit_role_llm_runner::vectors::file("message-marks-retry.json")
+                .expect("the contract publishes its mark retry cases"),
+        )
+        .unwrap();
+        let cases = file["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        let digests = |marks: &Value| {
+            let mut object = json!({"send_id": "same", "prompt": "the same words"})
+                .as_object()
+                .unwrap()
+                .clone();
+            object.extend(marks.as_object().unwrap().clone());
+            field_digests(&object).unwrap()
+        };
+        for case in cases {
+            assert_eq!(
+                reused_field(&digests(&case["accepted"]), &digests(&case["resent"])).as_deref(),
+                case["field"].as_str(),
+                "{}",
+                case["name"]
+            );
+        }
+    }
+}
+
+/// How a host's launch refusal is answered: always under one of the codes llm-runner
+/// §9.5.1 has a start expect, never under the host's own code, which is kept in
+/// `detail.host_error` instead.
+#[cfg(test)]
+mod launch_refusal_tests {
+    use super::*;
+    use cortexkit_role_llm_runner::errors::is_retryable;
+
+    fn refused(host_code: &str) -> Refusal {
+        launch_refusal(
+            json!({"ok": false, "error": host_code, "message": "the host says no"}),
+            &[],
+        )
+    }
+
+    /// An invalid configuration, a host version or platform the host can't run on, or a
+    /// missing executable: `host_unavailable`, which callers don't retry, naming the
+    /// host's code.
+    #[test]
+    fn an_operator_fault_is_host_unavailable_naming_the_hosts_code() {
+        for host_code in [
+            "host_configuration_invalid",
+            "host_version_unsupported",
+            "host_platform_unsupported",
+            "host_executable_missing",
+        ] {
+            let refusal = refused(host_code);
+            assert_eq!(refusal.code, errors::HOST_UNAVAILABLE, "{host_code}");
+            assert_eq!(refusal.detail, Some(json!({"host_error": host_code})));
+            assert!(refusal.message.contains("the host says no"), "{refusal:?}");
+            assert!(!is_retryable(&refusal.code));
+        }
+    }
+
+    /// A host that couldn't start or be reached for now, or a Pi head whose Pi hasn't
+    /// attached yet: `transient`, which callers retry, naming the host's code.
+    #[test]
+    fn a_failure_that_may_pass_is_transient_naming_the_hosts_code() {
+        for host_code in [
+            "host_unavailable",
+            "transport_unavailable",
+            "startup_timeout",
+            "host_supervisor_version_skew",
+            "resume_unsupported",
+            "host_lost",
+            "session_gone",
+        ] {
+            let refusal = refused(host_code);
+            assert_eq!(refusal.code, errors::TRANSIENT, "{host_code}");
+            assert_eq!(refusal.detail, Some(json!({"host_error": host_code})));
+            assert!(is_retryable(&refusal.code));
+        }
+    }
+
+    /// A code this runner has no mapping for is still never the refusal's code.
+    #[test]
+    fn a_host_code_the_runner_does_not_know_is_transient_naming_it() {
+        let refusal = refused("a_code_no_runner_knows");
+        assert_eq!(refusal.code, errors::TRANSIENT);
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"host_error": "a_code_no_runner_knows"}))
+        );
+        let silent = launch_refusal(json!({"ok": false}), &[]);
+        assert_eq!(
+            (silent.code.as_str(), silent.detail),
+            (errors::TRANSIENT, None)
+        );
+    }
+
+    #[test]
+    fn a_supervisor_that_failed_to_start_is_transient_with_its_detail() {
+        let refusal = launch_refusal(
+            json!({"ok": false, "error": "host_supervisor_startup_failed", "detail": "exec"}),
+            &[],
+        );
+        assert_eq!(refusal.code, errors::TRANSIENT);
+        assert_eq!(
+            refusal.detail,
+            Some(
+                json!({"host_error": "host_supervisor_startup_failed", "supervisor_detail": "exec"})
+            )
+        );
+    }
+
+    /// The folder the scope names missing, or no model for a host that needs one: the
+    /// request's fault, `invalid_params`, and the same request meets the same answer.
+    #[test]
+    fn a_missing_folder_or_model_is_invalid_params() {
+        let folder = refused("project_root_missing");
+        assert_eq!(folder.code, errors::INVALID_PARAMS);
+        assert_eq!(
+            folder.detail,
+            Some(json!({"field": "scope", "problem": "workdir_missing"}))
+        );
+        let model = refused("model_required");
+        assert_eq!(model.code, errors::INVALID_PARAMS);
+        assert_eq!(model.detail, Some(json!({"field": "model"})));
+    }
+
+    #[test]
+    fn a_plan_item_the_host_could_not_fetch_or_combine_keeps_its_admission_code() {
+        let offered = [
+            ("aft".to_owned(), vec!["read".to_owned()]),
+            ("mc".to_owned(), vec!["read".to_owned()]),
+        ];
+        let catalog = launch_refusal(
+            json!({"error": "native_catalog_unavailable", "module_id": "aft"}),
+            &offered,
+        );
+        assert_eq!(catalog.code, errors::FETCH_UNAVAILABLE);
+        let preset = launch_refusal(
+            json!({"error": "native_preset_invalid", "module_id": "aft"}),
+            &offered,
+        );
+        assert_eq!(preset.code, errors::FETCH_UNAVAILABLE);
+        let collision = launch_refusal(
+            json!({"error": "native_tool_name_collision", "name": "read"}),
+            &offered,
+        );
+        assert_eq!(collision.code, errors::TOOL_NAME_COLLISION);
+        assert_eq!(
+            collision.detail,
+            Some(json!({"name": "read", "providers": ["aft", "mc"]}))
+        );
+        let bootstrap = launch_refusal(
+            json!({"error": "bootstrap_unsupported", "field": "agent"}),
+            &offered,
+        );
+        assert_eq!(bootstrap.code, errors::INVALID_PARAMS);
+        assert_eq!(bootstrap.detail, Some(json!({"field": "agent"})));
+    }
+
+    /// Every code a host's launch answers with today (OpenCode 2's, Claude Code's and
+    /// Pi's), and one no host uses, is answered under a code a start expects.
+    #[test]
+    fn every_host_launch_code_is_answered_with_a_code_a_start_expects() {
+        const EXPECTED: &[&str] = &[
+            errors::INVALID_PARAMS,
+            errors::SCOPE_OWNER_MISMATCH,
+            errors::SEND_ID_REUSE,
+            errors::PLAN_DRIFT,
+            errors::TRANSIENT,
+            errors::FETCH_UNAVAILABLE,
+            errors::TOOL_NAME_COLLISION,
+            errors::PLAN_STALE,
+            errors::HOST_UNAVAILABLE,
+        ];
+        for host_code in [
+            // OpenCode 2
+            "host_unavailable",
+            "host_version_unsupported",
+            "host_platform_unsupported",
+            "host_configuration_invalid",
+            "host_executable_missing",
+            // Claude Code
+            "model_required",
+            "project_root_missing",
+            // Pi
+            "resume_unsupported",
+            // no host
+            "a_code_no_runner_knows",
+        ] {
+            let refusal = refused(host_code);
+            assert!(
+                EXPECTED.contains(&refusal.code.as_str()),
+                "{host_code} answered {}",
+                refusal.code
+            );
+        }
     }
 }

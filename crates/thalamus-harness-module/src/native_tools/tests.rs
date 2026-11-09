@@ -820,6 +820,8 @@ struct Recording {
     sent: std::sync::Mutex<Vec<(String, ProviderNotice)>>,
     accept: bool,
     gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// How many notices it was asked to send, counted before the gate.
+    asked: std::sync::atomic::AtomicUsize,
 }
 
 impl Recording {
@@ -828,6 +830,7 @@ impl Recording {
             sent: Default::default(),
             accept,
             gate,
+            asked: Default::default(),
         })
     }
 
@@ -847,11 +850,32 @@ impl Recording {
         .await
         .unwrap_or_else(|_| panic!("no notice {count} came: {:?}", self.send_ids()));
     }
+
+    /// Wait until it was asked to send `count` notices, whether or not they got past the
+    /// gate.
+    async fn asked_for(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.asked.load(Ordering::SeqCst) < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("notice {count} was never asked for"));
+    }
+
+    /// The keys of every notice recorded, in the order they were sent.
+    fn keys(&self) -> Vec<String> {
+        let sent = self.sent.lock().unwrap();
+        sent.iter()
+            .flat_map(|(_, notice)| notice.keys.iter().cloned())
+            .collect()
+    }
 }
 
 #[async_trait]
 impl NoticeSender for Recording {
     async fn send(&self, module_id: &str, notice: &ProviderNotice) -> bool {
+        self.asked.fetch_add(1, Ordering::SeqCst);
         if let Some(gate) = &self.gate {
             gate.acquire().await.unwrap().forget();
         }
@@ -985,5 +1009,89 @@ async fn pushes_waiting_together_make_one_notice() {
         text.contains("- task task-second (exit 0)\n    NOTICE_MARKER\n- task task-third"),
         "{text}"
     );
+    lane.close().await;
+}
+
+/// Run `bash` as call `n`, whose command, and so its completion's task, is `c{n}`. The
+/// call must answer within five seconds.
+async fn run_numbered(lane: &Lane, target: &Arc<Recording>, session: &SessionHandle, n: usize) {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_bash(
+            lane,
+            target,
+            session,
+            &format!("call-{n}"),
+            &format!("c{n}"),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("call {n} got no answer while a notice waited"));
+}
+
+/// The keys of the completions of the calls [`run_numbered`] ran as `0..=last`, in order.
+fn completions(last: usize) -> Vec<String> {
+    (0..=last)
+        .map(|n| format!("bash_completed:task-c{n}"))
+        .collect()
+}
+
+/// Wait until the notices `target` recorded report `count` keys between them.
+async fn keys_until(target: &Recording, count: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while target.keys().len() < count {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("only {} keys came", target.keys().len()));
+}
+
+/// A notice being sent never holds up its route. The route hands each push over as it
+/// comes, so its tool calls keep answering while a notice waits (as one does for the
+/// session's plan to name its provider), even when more pushes come meanwhile than the
+/// route's own push queue holds (64). Once the wait is over, the pushes that came
+/// meanwhile are sent after the notice that waited, in the order they came.
+#[tokio::test]
+async fn tool_calls_keep_answering_while_a_notice_waits() {
+    let (_root, _provider, lane, session) = pushing_lane().await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let target = Recording::new(true, Some(gate.clone()));
+    run_numbered(&lane, &target, &session, 0).await;
+    target.asked_for(1).await;
+    for n in 1..=100 {
+        run_numbered(&lane, &target, &session, n).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        target.sent.lock().unwrap().is_empty(),
+        "a notice got past the gate"
+    );
+    gate.add_permits(1000);
+    keys_until(&target, 101).await;
+    assert_eq!(target.send_ids()[0], "bash_completed:task-c0");
+    assert_eq!(target.keys(), completions(100));
+    lane.close().await;
+}
+
+/// While a notice waits, the route's later pushes wait in memory, up to
+/// [`QUEUED_PUSHES`] of them; past that the newest are dropped, so a plan that never names
+/// the provider can't grow memory without limit. The route keeps answering throughout,
+/// and the pushes kept are sent once the wait is over.
+#[tokio::test]
+async fn pushes_past_the_queue_bound_are_dropped_while_a_notice_waits() {
+    let (_root, _provider, lane, session) = pushing_lane().await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let target = Recording::new(true, Some(gate.clone()));
+    run_numbered(&lane, &target, &session, 0).await;
+    target.asked_for(1).await;
+    for n in 1..=QUEUED_PUSHES + 4 {
+        run_numbered(&lane, &target, &session, n).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gate.add_permits(1000);
+    keys_until(&target, 1 + QUEUED_PUSHES).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(target.keys(), completions(QUEUED_PUSHES));
     lane.close().await;
 }

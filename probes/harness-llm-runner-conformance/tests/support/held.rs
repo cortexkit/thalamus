@@ -52,20 +52,28 @@ pub fn call_key(shared: &Shared, arguments: &Value) -> Option<String> {
 }
 
 /// Add the held call's late answer to the provider's one late-results feed
-/// ([`super::LateFeed`]), which the runner reads through any of its routes.
+/// ([`super::LateFeed`]), which the runner reads through any of its routes. The call is a
+/// held reply's or a call-yield fixture's ([`super::call_yield`]), by the key it reached
+/// the provider under.
 pub fn publish(shared: &Shared, arguments: &Value, late: ScriptedLateEntry) -> Result<(), String> {
     let mut state = shared.0.lock().unwrap();
-    let script = state
-        .held
-        .get(&arguments.to_string())
-        .ok_or("held call was not installed")?;
-    let call = script
-        .call
-        .as_ref()
-        .ok_or("provider has not received the held call")?;
-    let key = call["call_key"]
-        .as_str()
-        .ok_or("incoming call has no call_key")?;
+    let key = match state.held.get(&arguments.to_string()) {
+        Some(script) => script
+            .call
+            .as_ref()
+            .ok_or("provider has not received the held call")?["call_key"]
+            .as_str()
+            .ok_or("incoming call has no call_key")?
+            .to_owned(),
+        None => state
+            .call_yields
+            .get(&arguments.to_string())
+            .ok_or("held call was not installed")?
+            .call_key
+            .clone()
+            .ok_or("provider has not received the held call")?,
+    };
+    let key = key.as_str();
     let mut entry = LateEntry::new(
         late.kind(),
         "reserved:conformance-owner",
