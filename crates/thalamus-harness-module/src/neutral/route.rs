@@ -201,4 +201,15 @@ impl Route for ProviderRoute {
             other => CallError::Failed(other.to_string()),
         })
     }
+
+    /// Reads the daemon's catalog (`catalog.list`) through the same connection file the
+    /// routes use, as the tool providers' capability checks do.
+    async fn provides(&self, capability: &str) -> Result<bool, String> {
+        let catalog =
+            crate::native_tools::SubcProvider::shared(self.routes.connection_file.clone());
+        crate::native_tools::Provider::modules_providing(&*catalog, capability)
+            .await
+            .map(|modules| modules.contains(&self.provider))
+            .map_err(|outcome| format!("the daemon's catalog is unreadable: {outcome:?}"))
+    }
 }

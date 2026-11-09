@@ -363,6 +363,11 @@ pub const GROUPS_PI: &[&str] = &[
     // A send may say whose words it carries (`speaks_for`) or that it is the module's own
     // automatic message (`notice`); the marks are kept with the send's record.
     groups::MESSAGE_MARKS,
+    // A send may carry both marks at once, an agent's words relayed as an automatic
+    // message, and name the agent (`speaks_for.name`); the name is kept with the mark and
+    // served wherever the mark is, and a compaction provider that declares
+    // `compaction-entry-speaks-for/v1` gets the mark on the message's entry.
+    groups::NOTICE_WITH_SPEAKS_FOR,
     // The scope owner may mark its notice as carrying the person's own words (`keep`),
     // kept with the send's marks and served beside `notice`, and on the compaction entry,
     // so a compaction provider never drops it on its own.
@@ -609,6 +614,11 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     // A send may say whose words it carries (`speaks_for`) or that it is the module's own
     // automatic message (`notice`); the marks are kept with the send's record.
     groups::MESSAGE_MARKS,
+    // A send may carry both marks at once, an agent's words relayed as an automatic
+    // message, and name the agent (`speaks_for.name`); the name is kept with the mark and
+    // served wherever the mark is, and a compaction provider that declares
+    // `compaction-entry-speaks-for/v1` gets the mark on the message's entry.
+    groups::NOTICE_WITH_SPEAKS_FOR,
     // The scope owner may mark its notice as carrying the person's own words (`keep`),
     // kept with the send's marks and served beside `notice`, and on the compaction entry,
     // so a compaction provider never drops it on its own.

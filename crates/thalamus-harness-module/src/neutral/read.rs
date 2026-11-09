@@ -15,7 +15,9 @@ use super::counts::{carries_counts, Counting};
 /// Answer `request` from `entries`, the session's entries on the active path in
 /// transcript order, numbered. `applied_view` is the view the runner renders with now.
 /// With `counting`, the page's entries get their token counts, and a page carrying any
-/// names their family.
+/// names their family. `speaks_for` is whether the provider declared entry attribution
+/// at its last Setup: without it the page's entries leave out whose words they carry
+/// ([`super::speaks_for_as_declared`]), before their sizes are weighed.
 ///
 /// `max_bytes` bounds a page read `after` an ordinal: entries are added while the page
 /// stays within it, and `next_after` says where to continue. The page always holds at
@@ -26,12 +28,14 @@ pub fn read(
     applied_view: Option<AppliedView>,
     request: &ReadRequest,
     counting: Option<&Counting<'_>>,
+    speaks_for: bool,
 ) -> ReadPage {
     let form = |entry: &Entry| {
         let mut formed = match request.detail {
             Detail::Full => entry.clone(),
             Detail::Compact => super::compact(entry),
         };
+        super::speaks_for_as_declared(&mut formed, speaks_for);
         if let Some(counting) = counting {
             counting.add(entry, &mut formed);
         }

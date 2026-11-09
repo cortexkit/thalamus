@@ -109,6 +109,10 @@ pub fn entry(
         Role::User => known.notices.get(mid).cloned(),
         _ => None,
     };
+    let speaks_for = match role {
+        Role::User => known.speaks_for.get(mid).cloned(),
+        _ => None,
+    };
     let (usage, generated_under) = match role {
         Role::Assistant => (
             usage(&row["message"]),
@@ -120,6 +124,7 @@ pub fn entry(
     if let Some(notice) = notice {
         entry = entry.with_notice(notice);
     }
+    entry.speaks_for = speaks_for;
     if let Some(usage) = usage {
         entry = entry.with_usage(usage);
     }
@@ -129,11 +134,11 @@ pub fn entry(
     Ok(Some(entry))
 }
 
-/// What mapping row `mid` to `entry` read besides the row: its notice origin and the
-/// view its reply was written under from `known`, and for each tool call, the sends
-/// delivered with its result and the result itself from `results`, under the ids
-/// [`part`] and [`tool`] read them by: a tool part's id is the call's result id, and its
-/// call id the key of its delivered sends.
+/// What mapping row `mid` to `entry` read besides the row: its notice origin, the agent
+/// it speaks for and the view its reply was written under from `known`, and for each
+/// tool call, the sends delivered with its result and the result itself from `results`,
+/// under the ids [`part`] and [`tool`] read them by: a tool part's id is the call's
+/// result id, and its call id the key of its delivered sends.
 pub fn inputs<'a>(
     mid: &str,
     entry: Option<&Entry>,
@@ -142,6 +147,7 @@ pub fn inputs<'a>(
 ) -> InputsRef<'a> {
     InputsRef {
         notice: known.notices.get(mid),
+        speaks_for: known.speaks_for.get(mid),
         generated_under: known.generated_under.get(mid),
         calls: tool_parts(entry)
             .map(|(id, call_id)| (known.delivered.get(call_id), results.get(id).copied()))

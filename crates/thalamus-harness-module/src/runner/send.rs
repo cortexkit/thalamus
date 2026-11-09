@@ -149,9 +149,14 @@ fn unkeyed(binding: &Binding, session: Option<&SessionRecord>) -> Refusal {
 }
 
 /// The send's display marks (llm-runner `message_marks`): whose words it carries
-/// (`speaks_for`) or that it is the module's own automatic message (`notice`). Both are
-/// refused, naming the member, unless the session's runner declares the group, and
-/// `speaks_for` only from the owner of the route's scope. A notice's `keep` mark
+/// (`speaks_for`) or that it is an automatic message (`notice`). Both are refused, naming
+/// the member, unless the session's runner declares the group, and `speaks_for` only from
+/// the owner of the route's scope. Under `notice_with_speaks_for` a send may carry both
+/// marks at once (an agent's words relayed as an automatic message) and name the agent
+/// (`speaks_for.name`, for display only); without that group both marks together are
+/// refused naming `notice`, as before, and a name naming `speaks_for.name`. The name is
+/// stored with the mark and is part of the send's retry identity, as the whole
+/// `speaks_for` member is. A notice's `keep` mark
 /// (llm-runner `notice_keep`: the notice carries the person's own words, so compaction
 /// never drops it on its own) is admitted only on a runner declaring that group, only
 /// beside `notice: true`, only from the owner of the route's scope, and never on a send
@@ -188,7 +193,12 @@ pub(super) fn message_marks(
         .as_ref()
         .and_then(|stamp| module(&stamp.owner));
     let mut marks = request
-        .message_marks(groups.contains(&groups::MESSAGE_MARKS), scope_owner, sender)
+        .message_marks_with_notice_speaks_for(
+            groups.contains(&groups::MESSAGE_MARKS),
+            groups.contains(&groups::NOTICE_WITH_SPEAKS_FOR),
+            scope_owner,
+            sender,
+        )
         .map_err(Refusal::invalid)?;
     marks.keep = request
         .check_notice_keep(groups.contains(&groups::NOTICE_KEEP), scope_owner, sender)
