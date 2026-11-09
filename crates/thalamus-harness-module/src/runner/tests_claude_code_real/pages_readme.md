@@ -53,12 +53,13 @@ the body of the error frame the wire ends it with,
 reader opens again, live, which starts with a `display_reset` when a reply is in
 flight. `{"closed": ...}` means the module stopped and its connection closed.
 
-The module stores a Claude Code answer only once Claude Code has journalled the model
-request after it, which carries the answer and its calls' results (ARCHITECTURE.md,
-Claude Code). So an answer's `message_started`, its calls' `tool_started` and its
-`message_finished` go out together when it is stored, after its calls ran and after
-the text and reasoning deltas streamed live; a run's `run_finished` goes out once its
-last rows are stored.
+Claude Code runs an answer's calls as soon as the model has written them, then writes the
+answer to its session file, while the calls run. The module stores the answer as soon as
+all of its rows are written, so an answer's `message_started`, its calls' `tool_started`
+and its `message_finished` go out together then, after the text and reasoning deltas
+streamed live and while the calls run. Each call's `tool_finished` goes out when the
+message holding its result is stored, and a run's `run_finished` once its last rows are
+stored.
 
 ## Cases
 
@@ -183,14 +184,18 @@ row has no `send_id`). `session-send-status-core.json` and
 An `echo` call its provider holds while the session is read:
 `session-read-mid-call.json`, `session-history-display-mid-call.json`,
 `session-head-mid-call.json` and `run-status-mid-call.json` (the run `active`) are taken
-mid-call, and `subscribe-frames-opened-mid-call.json` is a `session.subscribe {from:
-"live"}` opened then; its `frames_while_call_ran` counts the frames it was sent before
-the call was let finish. The module stores the answer that made the call, and the call's
-start with it, only once the call has run (see above), so mid-call the reads hold only
-the prompt, and the attach is sent a `display_reset` and the answer's streamed words but
-no `tool_started`: it is sent the call's `tool_started` together with the answer once the
-call returns. A `tool_started` replayed to a subscription opened while the call runs (as
-OpenCode 2 sends one) can't be produced on Claude Code.
+mid-call, once the module has stored the answer that made the call, and
+`subscribe-frames-opened-mid-call.json` is a `session.subscribe {from: "live"}` opened
+then; its `frames_while_call_ran` counts the frames it was sent before the call was let
+finish. Mid-call the reads hold the prompt and the answer with its call, which has no
+result yet. The attach is replayed the answer's `message_started`, the call's
+`tool_started` and the answer's `message_finished`, then a `display_reset`, as OpenCode 2
+replays a running call; the call's `tool_finished` follows once it returns.
+
+The published `runner-pages-claude-code-v1` set was recorded before the module stored an
+answer while its calls ran: there, the mid-call reads hold only the prompt, and the attach
+is sent the call's `tool_started` only once the call returns (`frames_while_call_ran` is
+2).
 
 ### 11-long-payloads
 
