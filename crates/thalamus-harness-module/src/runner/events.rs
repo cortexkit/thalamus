@@ -376,6 +376,35 @@ impl Runner {
         Ok(())
     }
 
+    /// Record the open runs on `session_ref`'s held host that the host has gone quiet on
+    /// for `stall_ms`, or that none is, as this observation found them.
+    fn note_held_stalls(&self, session_ref: &str, runs: Vec<String>, stall_ms: Option<u64>) {
+        let mut stalls = self.held_stalls.lock().unwrap_or_else(|p| p.into_inner());
+        if runs.is_empty() {
+            stalls.remove(session_ref);
+        } else {
+            stalls.insert(session_ref.to_owned(), (runs, stall_ms.unwrap_or(0)));
+        }
+    }
+
+    /// Why health is degraded by runs on held hosts gone quiet: each such run is left open
+    /// for its host to end, and named here meanwhile. `None` while there is none.
+    pub(crate) fn held_stall_reason(&self) -> Option<String> {
+        let stalls = self.held_stalls.lock().unwrap_or_else(|p| p.into_inner());
+        let named: Vec<String> = stalls
+            .iter()
+            .map(|(session, (runs, stall_ms))| {
+                format!("{session} (runs {}, quiet {stall_ms} ms)", runs.join(", "))
+            })
+            .collect();
+        (!named.is_empty()).then(|| {
+            format!(
+                "runs on a held host stay open while the host is quiet: {}",
+                named.join("; ")
+            )
+        })
+    }
+
     pub(super) fn defer_recovery(&self, session_ref: &str, error: &Error) {
         let reason = error
             .downcast_ref::<super::recovery::Failure>()
@@ -2225,6 +2254,8 @@ impl Runner {
             },
         );
         let mut idle_abandoned = false;
+        // The open runs a held host has gone quiet on past the idle backstop's wait.
+        let mut held_stalls: Vec<String> = Vec::new();
         // A run whose prompt was handed over but never stored, and which the idle host
         // says it refused (OpenCode 2 refuses a prompt whose agent or model it lacks before
         // storing it), never starts: it ends now with the host's error instead of waiting
@@ -2533,12 +2564,19 @@ impl Runner {
                         {
                             Some(("interrupted".to_owned(), None))
                         }
-                        None if idle_stall_ms.is_some() => {
+                        None if idle_stall_ms.is_some() && !holder_managed => {
                             idle_abandoned = true;
                             run.end_detail = Some(
                                 json!({"cause":"idle_backstop", "stall_ms":idle_stall_ms.unwrap()}),
                             );
                             Some(("interrupted".to_owned(), None))
+                        }
+                        // A host its holder keeps ends its runs only from its own evidence:
+                        // a run it has gone quiet on stays open, named on health until the
+                        // host reports the turn's end or its holder reports the host's.
+                        None if idle_stall_ms.is_some() => {
+                            held_stalls.push(run.run_id.clone());
+                            None
                         }
                         _ => None,
                     }
@@ -2623,6 +2661,7 @@ impl Runner {
             session.parked = true;
             self.forget_host_activity(session_ref);
         }
+        self.note_held_stalls(session_ref, held_stalls, idle_stall_ms);
         for run in runs.iter_mut().filter(|r| r.lineage == session.lineage) {
             let calls = if run.state == "active" {
                 held.clone()

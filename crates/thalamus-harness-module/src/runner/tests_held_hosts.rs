@@ -204,6 +204,57 @@ async fn an_unknown_delivery_on_a_held_host_outlives_the_reconcile_deadline() {
     assert_eq!(delivered(&f, &sent["run_id"]).as_deref(), Some("turn"));
 }
 
+/// A held host that goes quiet on a run, idle with no answer, doesn't have that run ended
+/// by the idle backstop: the run stays open, health is degraded naming it, and the host's
+/// own answer ends it later.
+#[tokio::test]
+async fn a_quiet_held_hosts_run_stays_open_and_health_names_it() {
+    use crate::health::Health;
+    use subc_protocol::session::HealthStatus;
+    let f = held_fixture();
+    let health = Arc::new(Health::default());
+    health.connected(true);
+    health.storage(None);
+    health.runner(&f.runner);
+    let sent = f
+        .call(&owner(), "session.send", send("hello", "quiet"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    f.observe(&key).await;
+    assert_eq!(status(&f, &sent["run_id"]).await["state"], "active");
+    // The host is idle and wrote no answer.
+    let native = f.host.only();
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&native)
+        .unwrap()
+        .busy = false;
+    f.runner.sweep().await;
+    f.clock
+        .fetch_add(300_001, std::sync::atomic::Ordering::SeqCst);
+    f.runner.sweep().await;
+    let quiet = status(&f, &sent["run_id"]).await;
+    assert_eq!(
+        quiet["state"], "active",
+        "the idle backstop ended a held host's run: {quiet}"
+    );
+    let (state, detail, _) = health.report();
+    assert_eq!(state, HealthStatus::Degraded);
+    let detail = detail.expect("health names the quiet run");
+    assert!(
+        detail.contains(sent["run_id"].as_str().unwrap()),
+        "{detail}"
+    );
+
+    f.host.answer(&native, "answer");
+    f.observe(&key).await;
+    assert_eq!(status(&f, &sent["run_id"]).await["state"], "completed");
+    assert_eq!(health.report().0, HealthStatus::Ok);
+}
+
 /// A held host's end, as its holder proves it, ends its runs with the holder's reason, and
 /// settles what was handed to it: the delivery in flight has an unknown outcome now, and
 /// the run whose prompt it was ends too rather than staying pending for ever.
