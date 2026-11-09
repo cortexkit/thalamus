@@ -38,11 +38,11 @@ use std::{
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use thalamus_harness::process_identity::{
-    read_identity, signal_child, signal_process, ProcessIdentity, KILL, TERM,
+    proven_gone, read_identity, signal_child, signal_process, ProcessIdentity, KILL, TERM,
 };
 use thalamus_harness_module::holder::{
     holders_dir,
-    record::{read_record, record_path, HolderRecord},
+    record::{read_record, record_path, ExitReason, HolderRecord},
 };
 use thalamus_harness_module::MODULE_ID;
 use tokio::{
@@ -375,6 +375,22 @@ impl Rig {
             sleep(Duration::from_millis(500)).await;
             last = self.health().await;
         }
+    }
+
+    /// Enable or disable the module, as `ck module enable` and `ck module disable` do. The
+    /// daemon answers once it has acted, which for a disable is after the module's drain,
+    /// so the request runs on its own task and only a refusal is reported.
+    async fn set_enabled(&self, enabled: bool) {
+        let mut control = self.control().await;
+        tokio::spawn(async move {
+            let body =
+                json!({"op": "supervisor.set_enabled", "module_id": MODULE_ID, "enabled": enabled});
+            if let Err(refusal) =
+                request_within(&mut control, 1, body, Duration::from_secs(300)).await
+            {
+                eprintln!("supervisor.set_enabled {enabled} was refused: {refusal}");
+            }
+        });
     }
 
     /// The module's data folder, once its Pi attach endpoint has published its discovery
@@ -1153,4 +1169,112 @@ async fn a_start_leaves_paused_holders_unknown_within_one_bound_and_starts_no_se
         !names_unknown(health, "first") && !names_unknown(health, "second")
     })
     .await;
+}
+
+/// Wait up to `seconds` until the daemon runs no module from the rig's copy.
+async fn no_module(rig: &Rig, seconds: u64) {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while processes_running(&rig.module_exe)
+        .iter()
+        .any(|(_, parent)| *parent == rig.daemon_pid())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the module still runs {seconds} s after its disable"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The holder, keeper and host `record` names, each by pid and start time.
+fn held_processes(record: &HolderRecord) -> Vec<ProcessIdentity> {
+    let mut processes = vec![record.holder.identity.clone()];
+    processes.extend(record.keeper.as_ref().map(|keeper| keeper.identity.clone()));
+    processes.extend(record.host.as_ref().map(|host| host.identity.clone()));
+    processes
+}
+
+/// Case 9, the process half. A disable while the module lives is terminal: the module
+/// stops the head through its holder's fenced stop, and the holder, its keeper and Pi are
+/// all proven gone by pid and start time before the module itself exits; the holder
+/// records the stop. The next start launches exactly one fresh Pi through a new holder,
+/// and health names nothing Unknown. A disable while the module can't act (paused, so the
+/// drain's deadline passes and the daemon kills the whole containment) leaves no holder,
+/// keeper or Pi either, and a record with no stop recorded: the next start finds it gone,
+/// ends its runs `host_gone_at_start`, and launches one fresh Pi again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the pinned daemon and real OpenCode 2, Claude Code and Pi; linux-kit.sh's restart-survival step stages them"]
+async fn a_disable_leaves_no_held_process_and_the_next_start_launches_one_fresh_pi() {
+    let mock = Mock::start();
+    let rig = Rig::start_with_env("restart-survival-case-9", pi_config(), json!({})).await;
+    let data = rig.module_data().await;
+    let head = rig.add_head(&data, &mock, "demo");
+    let first = head.running().await;
+
+    // A disable while the module lives.
+    rig.set_enabled(false).await;
+    no_module(&rig, 60).await;
+    for process in held_processes(&first) {
+        assert!(
+            proven_gone(&process),
+            "{process:?} outlived the module's disable"
+        );
+    }
+    assert_eq!(
+        head.record().unwrap().exit_reason,
+        Some(ExitReason::Stopped),
+        "the holder didn't record the module's stop"
+    );
+    rig.set_enabled(true).await;
+    rig.module().await;
+    let second = head
+        .until("a fresh Pi after the enable", 90, |record| {
+            record.holder.identity != first.holder.identity && record.host.is_some()
+        })
+        .await;
+    let second = head
+        .until("the fresh Pi to run under its holder", 60, |record| {
+            record.holder.identity == second.holder.identity && record.highest_generation > 0
+        })
+        .await;
+    let pi = second.host.clone().unwrap().identity;
+    assert_eq!(head.pis(&rig.module_exe), [pi.pid], "not exactly one Pi");
+    let health = rig.health_until("the module's health", 30, |_| true).await;
+    assert!(
+        !names_unknown(&health, "demo"),
+        "the fresh start names the head unknown: {health}"
+    );
+
+    // A disable while the module can't act: the daemon ends the containment itself.
+    let module = rig.module().await;
+    assert!(
+        signal_process(&module, libc::SIGSTOP).unwrap(),
+        "{module:?}"
+    );
+    rig.set_enabled(false).await;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !held_processes(&second).iter().all(proven_gone) {
+        assert!(
+            Instant::now() < deadline,
+            "a held process outlived the containment's end: {second:?}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+    no_module(&rig, 60).await;
+    assert_eq!(
+        head.record().unwrap().exit_reason,
+        None,
+        "a stop was recorded with no module to send it"
+    );
+    rig.set_enabled(true).await;
+    rig.module().await;
+    let third = head
+        .until("a fresh Pi after the second enable", 90, |record| {
+            record.holder.identity != second.holder.identity
+                && record.highest_generation > 0
+                && record.host.is_some()
+        })
+        .await;
+    let pi = third.host.unwrap().identity;
+    assert_eq!(head.pis(&rig.module_exe), [pi.pid], "not exactly one Pi");
 }
