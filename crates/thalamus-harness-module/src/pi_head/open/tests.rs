@@ -5289,11 +5289,12 @@ fn pi_written_at(entry: &Value) -> u64 {
 }
 
 /// Real Pi: each tool call is served with its key, `<Pi session id>/<reply entry
-/// id>/<call id>`, the schema pin it ran under (the digest of the tool definition the
-/// plan froze for it), and its two times, when Pi stored the
-/// reply making the call and when it stored the call's result, on read display facts,
-/// display rows and live tool events. A send that rode the call's result is served as a notice on the result
-/// entry that carried it, under the same key, and announced live when it landed.
+/// id>/<call id>`, on read display facts, display rows and live tool events. Read display
+/// facts and display rows also carry the schema pin it ran under (the digest of the tool
+/// definition the plan froze for it) and its two times, when Pi stored the reply making
+/// the call and when it stored the call's result. A send that rode the call's result is
+/// served as a notice on the result entry that carried it, under the same key, and
+/// announced live when it landed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_serves_call_keys_times_and_ride_notices() {
