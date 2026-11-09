@@ -876,3 +876,57 @@ async fn a_marker_that_cant_be_taken_out_refuses_the_step() {
     );
     assert_eq!(host.refused.lock().unwrap().len(), 2);
 }
+
+/// On a session whose host-text rules take Claude Code's image notes out, the notes are out
+/// of the messages before the plan is applied, as the session's history reads them, so the
+/// parts it names are those of the messages without them. Each message is still found by
+/// Claude Code's hash of it as sent, notes and all.
+#[tokio::test]
+async fn image_notes_are_out_before_the_plan_applies() {
+    let folder = "/data/claude-code/sessions/s";
+    let note = format!("[Image: source: {folder}/tmp/claude-999/-p/s/images/1.png]");
+    let image = r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}"#;
+    let raw = format!(
+        r#"{{"role":"user","content":[{{"type":"text","text":"Look."}},{image},{{"type":"text","text":"{note}","cache_control":{{"type":"ephemeral"}}}}]}}"#
+    );
+    let host = Host::default();
+    host.knows(
+        raw.as_bytes(),
+        KnownMessage {
+            mid: "u0".into(),
+            ordinal: 1,
+            parts: vec![Some("0".into()), Some("1".into())],
+        },
+    );
+    *host.step.lock().unwrap() = Some(Ok(HostPlan {
+        items: serde_json::from_value(json!([{"item": "entry", "mid": "u0", "ordinal": 1,
+            "parts": [{"id": "0", "tag": 1, "prefix": true}]}]))
+        .unwrap(),
+        drop: Default::default(),
+        through: Some("u0".into()),
+        last_tag: 1,
+    }));
+    let hosted = HostedSession {
+        image_notes: Some(crate::claude_code::journal::image_note::Notes::new(
+            std::path::Path::new(folder),
+        )),
+        ..hosted()
+    };
+    let compacted = messages(
+        &host,
+        &hosted,
+        request("317", &[&raw]).as_bytes(),
+        &rendering(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (_, items) = split(&compacted.body).unwrap();
+    let image_marked = image.replacen("}}", r#"},"cache_control":{"type":"ephemeral"}}"#, 1);
+    assert_eq!(
+        String::from_utf8(items[0].clone()).unwrap(),
+        format!(
+            r#"{{"role":"user","content":[{{"type":"text","text":"§1§ Look."}},{image_marked}]}}"#
+        )
+    );
+}

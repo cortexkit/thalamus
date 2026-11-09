@@ -543,8 +543,8 @@ pub(super) fn render_anthropic(
     }
     // A message holding the results of calls the plan keeps goes right after their answer,
     // even when the plan doesn't keep it.
-    for at in 1..messages.len() {
-        if modes.contains_key(&at) || !messages[at].has_results() {
+    for (at, message) in messages.iter().enumerate().skip(1) {
+        if modes.contains_key(&at) || !message.has_results() {
             continue;
         }
         let answer = slots
