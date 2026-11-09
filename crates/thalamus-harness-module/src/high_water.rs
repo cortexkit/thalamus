@@ -168,8 +168,8 @@ pub fn open(store: Arc<SqliteStore>, path: &Path) -> Result<Arc<HighWater>, crat
 pub struct Transition<'a>(pub &'a crate::runner::Runner);
 impl RunnerStateLost for Transition<'_> {
     type Error = crate::Error;
-    fn runner_state_lost(&mut self, lost: &LostSession) -> Result<(), Self::Error> {
-        self.0.continue_after_restore(lost)
+    fn runner_state_lost(&mut self, lost: &LostSession) -> Result<runner_state::Lost, Self::Error> {
+        self.0.restore_lost(lost)
     }
 }
 

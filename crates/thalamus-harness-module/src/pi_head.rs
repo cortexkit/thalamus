@@ -1366,6 +1366,57 @@ impl Host for PiHeadHost {
             .any(|pi| &pi.session_file == file || canonical.as_ref() == Some(&pi.session_file))
     }
 
+    /// A session kept in a Pi session file: its Pi may be one this module hosts under a
+    /// holder, which the start registers only after the store opened.
+    fn may_be_held(
+        &self,
+        content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> bool {
+        matches!(
+            content,
+            Some(crate::runner::store::harness_content::ContentLocator::Pi { .. })
+        )
+    }
+
+    /// The entries of the session file's active branch the runner numbers as its entries
+    /// (messages, custom messages and branch summaries), newest first, in one page: the
+    /// file is local and read whole anyway.
+    async fn history_ids(
+        &self,
+        _native: &str,
+        content: Option<&crate::runner::store::harness_content::ContentLocator>,
+        _cursor: Option<String>,
+    ) -> Result<crate::runner::restored::HistoryPage, String> {
+        let Some(crate::runner::store::harness_content::ContentLocator::Pi { file, session }) =
+            content
+        else {
+            return Err("the session has no Pi session file".into());
+        };
+        let (file, session) = (file.clone(), session.clone());
+        let rows = tokio::task::spawn_blocking(move || {
+            crate::runner::store::harness_content::pi_journal(&file, &session).transcript()
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let ids = rows
+            .iter()
+            .rev()
+            .filter(|row| {
+                matches!(
+                    row["type"].as_str(),
+                    Some("message" | "custom_message" | "branch_summary")
+                )
+            })
+            .map(|row| {
+                row["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "an entry without an id".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((ids, None))
+    }
+
     /// The extension renders each model request from the view's render plan.
     fn renders_compaction(&self) -> bool {
         true

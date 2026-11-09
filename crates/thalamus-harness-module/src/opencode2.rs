@@ -756,6 +756,11 @@ pub(crate) fn head_input(input: Option<&[String]>) -> Value {
 /// Messages per page when reading a session's transcript from the server.
 const TRANSCRIPT_PAGE: u32 = 200;
 
+/// Messages per page when a restored store's session is checked against the server's
+/// history ([`crate::runner::restored`]). Small, since the check usually stops within the
+/// first page: it reads only back to the newest message the store holds.
+const HISTORY_PAGE: u32 = 20;
+
 /// The most one session's kept transcript takes, in bytes of JSON as [`json_size`] counts
 /// them. A window larger than this keeps only its newest messages, and a read reaching
 /// further back reads the server again.
@@ -2351,6 +2356,40 @@ impl Host for Opencode2Host {
         _content: Option<&crate::runner::store::harness_content::ContentLocator>,
     ) -> bool {
         true
+    }
+
+    fn may_be_held(
+        &self,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    ) -> bool {
+        true
+    }
+
+    /// The server's own list of the session's messages, newest first.
+    async fn history_ids(
+        &self,
+        native: &str,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+        cursor: Option<String>,
+    ) -> Result<crate::runner::restored::HistoryPage, String> {
+        let client = self
+            .running_client()
+            .await
+            .ok_or("the server isn't running")?;
+        let (rows, cursors) = client
+            .messages(native, "desc", cursor.as_deref(), HISTORY_PAGE)
+            .await
+            .map_err(|error| error.to_string())?;
+        let ids = rows
+            .iter()
+            .map(|row| {
+                row["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or("a message without an id")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((ids, cursors["next"].as_str().map(str::to_owned)))
     }
 
     fn renders_compaction(&self) -> bool {

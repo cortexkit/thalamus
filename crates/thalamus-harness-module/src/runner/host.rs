@@ -216,6 +216,29 @@ pub trait Host: Send + Sync {
     ) -> bool {
         false
     }
+    /// Whether the session the runner keeps under `content` may turn out to run on a host a
+    /// holder keeps ([`Host::holder_managed`]) once the start has adopted its held hosts,
+    /// which it does only after the store opened. A restored store's repair of such a
+    /// session waits until then ([`super::Runner::restore_lost`]), so that it can be checked
+    /// against the host's history first.
+    fn may_be_held(
+        &self,
+        _content: Option<&super::store::harness_content::ContentLocator>,
+    ) -> bool {
+        false
+    }
+    /// One page of the native session `native`'s history on this host, newest first, read
+    /// from `cursor` (`None` for the newest page): what a session of a restored store is
+    /// checked against ([`super::restored::reconcile`]). A host that can't list a
+    /// session's history answers an error, and the session waits until it can.
+    async fn history_ids(
+        &self,
+        _native: &str,
+        _content: Option<&super::store::harness_content::ContentLocator>,
+        _cursor: Option<String>,
+    ) -> Result<super::restored::HistoryPage, String> {
+        Err("this host can't list a session's history".into())
+    }
     /// Whether this host renders each step from a compaction view's render plan, so a
     /// session whose plan names a compaction provider can run on it
     /// (`cortexkit-role-compaction`).

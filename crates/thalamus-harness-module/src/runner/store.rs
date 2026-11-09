@@ -1038,6 +1038,25 @@ impl Store {
             .as_ref()
             .map_or(0, |h| h.floor(thalamus_high_water::LINEAGES.name))
     }
+    /// Record that session `lost` of a restored store is repaired, so later starts no longer
+    /// list it ([`crate::high_water::runner_state::settle_lost_sessions`]).
+    pub fn settle_restored(
+        &self,
+        lost: &crate::high_water::runner_state::LostSession,
+    ) -> Result<(), Error> {
+        if let Some(high_water) = &self.high_water {
+            high_water
+                .settle(
+                    crate::high_water::runner_state::OWNER,
+                    &thalamus_high_water::Affected {
+                        subject: lost.session.clone(),
+                        generation: lost.generation,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
     pub fn moved_tags(&self, reference: &str) -> Result<bool, Error> {
         Ok(self
             .db

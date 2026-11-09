@@ -46,6 +46,7 @@ pub(crate) mod read;
 mod record_patch;
 mod recovery;
 pub(crate) mod request_rides;
+pub(crate) mod restored;
 mod retention;
 mod rich_ui;
 mod routing;
@@ -1572,6 +1573,9 @@ pub struct Runner {
     /// On such a host the backstop doesn't end the run, since only the host's own evidence
     /// may; health names it instead ([`Runner::held_stall_reason`]).
     held_stalls: Mutex<BTreeMap<String, (Vec<String>, u64)>>,
+    /// Sessions of a restored store whose repair waits until their host's history can be
+    /// read ([`Runner::restore_lost`]); recovery repairs each ([`restored`]).
+    restore_pending: Mutex<BTreeMap<String, restored::Pending>>,
     resync_windows: Mutex<BTreeMap<String, lineage::ResyncWindow>>,
     wake: Arc<tokio::sync::Notify>,
     clock: Clock,
@@ -1854,6 +1858,7 @@ impl Runner {
             send_gates: Mutex::new(BTreeMap::new()),
             observation_errors: Mutex::new(BTreeMap::new()),
             held_stalls: Mutex::new(BTreeMap::new()),
+            restore_pending: Mutex::new(BTreeMap::new()),
             model_inputs: Mutex::new(BTreeMap::new()),
             model_limits: Mutex::new(BTreeMap::new()),
             step_refusals: Mutex::new(BTreeMap::new()),

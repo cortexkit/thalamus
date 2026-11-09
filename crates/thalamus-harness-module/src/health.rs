@@ -272,6 +272,14 @@ impl Health {
             .unwrap_or_else(|p| p.into_inner())
             .upgrade()
             .and_then(|runner| runner.held_stall_reason());
+        // Sessions of a restored store still gated because their held host's history
+        // couldn't be read.
+        let restored = self
+            .runner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .upgrade()
+            .and_then(|runner| runner.restore_unreadable_reason());
         let detail = [
             &r.preflight,
             &r.store,
@@ -283,6 +291,7 @@ impl Health {
             &r.observation,
             &billing,
             &held_runs,
+            &restored,
         ]
         .into_iter()
         .find_map(|e| e.clone());
