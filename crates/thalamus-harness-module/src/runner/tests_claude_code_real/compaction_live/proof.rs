@@ -154,8 +154,13 @@ fn sh_quote(text: &str) -> String {
 }
 
 /// Write the script the host starts as Claude Code: `claude` itself, signed in with the
-/// sign-in under `home` (the module's doc says how and why).
-fn write_wrapper(root: &Path, claude: &Path, home: &Path) -> PathBuf {
+/// sign-in under `home` (the module's doc says how and why). `user` is the account name
+/// for a live run: 2.1.318 looks its keychain item up under `$USER`, which the host's
+/// environment doesn't set, so without it a live run reads as not logged in.
+fn write_wrapper(root: &Path, claude: &Path, home: &Path, user: Option<&str>) -> PathBuf {
+    let user = user
+        .map(|user| format!("export USER={}\n", sh_quote(user)))
+        .unwrap_or_default();
     let script = root.join("claude-signed-in");
     std::fs::write(
         &script,
@@ -166,6 +171,7 @@ fn write_wrapper(root: &Path, claude: &Path, home: &Path) -> PathBuf {
              export ANTHROPIC_CUSTOM_HEADERS=\"{header}: $launch_key\"\n\
              export CLAUDE_SECURESTORAGE_CONFIG_DIR=\n\
              export HOME={home}\n\
+             {user}\
              exec {claude} \"$@\"\n",
             header = gateway::LAUNCH_KEY_HEADER,
             home = sh_quote(&home.to_string_lossy()),
@@ -416,7 +422,10 @@ pub(super) async fn run() {
     } else {
         stand_in_login(&root.join("login-home"))
     };
-    let wrapper = write_wrapper(&root, &claude, &home);
+    let user = target
+        .live()
+        .then(|| std::env::var("USER").expect("USER names the account Claude Code's sign-in is under"));
+    let wrapper = write_wrapper(&root, &claude, &home, user.as_deref());
     let rig = Rig::start_running(root.clone(), None, &stand_in_plans(), wrapper).await;
     let mc = Arc::new(Mc::default());
     attach_to_runner(&rig.runner, &rig.store, &mc);
