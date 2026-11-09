@@ -301,6 +301,26 @@ impl Endpoint {
             if self.runner.fork_child(&session) {
                 return (StatusCode::OK, fork_idle(path));
             }
+            // A stored session this instance hasn't recovered yet, on a server it adopted:
+            // the plugin waits out `503 recovering` and asks again once recovery has
+            // resumed the session here. "Not managed" would send its model requests
+            // without the module. The plugin's step reports are admitted.
+            if !matches!(path, STEP_REFUSED | STEP_RENDERED) {
+                let recovering = self
+                    .runner
+                    .recovering_native(crate::opencode2::HARNESS, &session)
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(target: "opencode2", %session, %error,
+                            "could not tell whether a session is still recovering; it waits");
+                        true
+                    });
+                if recovering {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error": "recovering"}),
+                    );
+                }
+            }
             // Not a session the module hosts: the plugin leaves it alone.
             return (StatusCode::OK, json!({"managed": false}));
         };

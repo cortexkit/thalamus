@@ -760,6 +760,50 @@ impl Runner {
         Ok(())
     }
 
+    /// Marks the startup scan as needed before [`Self::background_recovery`] marks it, for
+    /// a start that adopts a held host first: requests for that host's sessions wait for
+    /// the scan instead of finding them neither recovered nor hosted. The scan
+    /// `background_recovery` runs clears the mark.
+    pub(crate) fn expect_recovery(&self) {
+        self.recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .scan_needed = true;
+    }
+
+    /// Whether a live stored `harness` session, the one whose host names it `native`, is
+    /// still waiting for this instance's recovery: the startup scan hasn't run, or the
+    /// session's recovery hasn't finished. While nothing is left to recover this answers
+    /// at once, without reading the store.
+    pub(crate) fn recovering_native(&self, harness: &str, native: &str) -> Result<bool, Error> {
+        {
+            let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
+            if !state.scan_needed && state.pending.is_empty() {
+                return Ok(false);
+            }
+        }
+        for session_ref in self.store.session_refs()? {
+            // A record that doesn't read is not this session's: recovery deals with it.
+            let Ok(Some(session)) = self
+                .store
+                .snapshot(&session_ref, |tx| tx.session::<SessionRecord>())
+            else {
+                continue;
+            };
+            let Some(host) = &session.host else {
+                continue;
+            };
+            if session.harness != harness || host.id.0 != native {
+                continue;
+            }
+            if session.ended_reason.is_some() || session.expired_at.is_some() {
+                return Ok(false);
+            }
+            return Ok(self.recovery_ready(&session_ref).is_err());
+        }
+        Ok(false)
+    }
+
     /// A requested session moves ahead of unstarted background work, never ahead
     /// of an already-running host. Notifications, not a timer, signal its completion.
     pub(super) async fn wait_for_recovery(

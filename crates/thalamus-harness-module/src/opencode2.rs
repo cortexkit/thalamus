@@ -262,6 +262,13 @@ pub async fn start(
     );
     match runner.holds_live_session(HARNESS) {
         Ok(live) if live || recorded => {
+            // Adopting the server lets its plugin ask about stored sessions before this
+            // instance's recovery has resumed them on it: they are answered `503
+            // recovering` until then ([`endpoint::Endpoint::exchange`]), never "not
+            // managed", which would send their model requests without the module.
+            if live {
+                runner.expect_recovery();
+            }
             if let Err(error) = host.start_server().await {
                 tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server isn't reachable; reads of its sessions are refused until it is");
             }
