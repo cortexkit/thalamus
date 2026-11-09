@@ -33,6 +33,10 @@ struct Readiness {
     host: Option<String>,
     bridge: Option<String>,
     observation: Option<String>,
+    /// Why the routing outbox is degraded: how many account observations it has parked
+    /// because routing's answer couldn't be read, and the oldest one's event id. Cleared
+    /// once none is parked.
+    routing_outbox: Option<String>,
     host_errors: std::collections::BTreeMap<String, String>,
     bridge_errors: std::collections::BTreeMap<String, String>,
     native_tools_configured: bool,
@@ -66,6 +70,7 @@ impl Default for Health {
                 host: None,
                 bridge: None,
                 observation: None,
+                routing_outbox: None,
                 host_errors: Default::default(),
                 bridge_errors: Default::default(),
                 native_tools_configured: false,
@@ -235,6 +240,13 @@ impl Health {
     pub fn observed(&self) {
         self.observed.fetch_add(1, Ordering::Relaxed);
     }
+    /// Record the routing outbox's parked observations (`Some` naming them) or that none
+    /// is parked (`None`).
+    pub(crate) fn routing_outbox(&self, error: Option<String>) {
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        log_error_change("routing_outbox", &r.routing_outbox, &error);
+        r.routing_outbox = error;
+    }
     pub fn report(&self) -> (HealthStatus, Option<String>, Value) {
         let r = self.readiness.read().unwrap_or_else(|p| p.into_inner());
         let control = (!self.control.load(Ordering::Relaxed))
@@ -254,6 +266,7 @@ impl Health {
             &r.bridge,
             &r.observation,
             &billing,
+            &r.routing_outbox,
         ]
         .into_iter()
         .find_map(|e| e.clone());
@@ -273,6 +286,7 @@ impl Health {
             "control":component(&control),
             "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),
             "observation_quality":component(&r.observation),
+            "routing_outbox":component(&r.routing_outbox),
             "opencode_billing":component(&billing),
         },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed)});
         if r.native_tools_configured {
@@ -364,6 +378,30 @@ mod tests {
         );
         health.storage(Some("schema ahead".into()));
         assert_eq!(health.report().1.as_deref(), Some("schema ahead"));
+    }
+
+    /// Parked routing observations degrade the module, naming how many and the oldest,
+    /// and the module is healthy again once none is parked.
+    #[test]
+    fn parked_routing_observations_degrade_until_none_is_left() {
+        let health = Health::default();
+        health.storage(None);
+        health.connected(true);
+        assert_eq!(
+            health.report().2["components"]["routing_outbox"]["ready"],
+            true
+        );
+        let parked = "2 routing observations parked; first a:1:attempt";
+        health.routing_outbox(Some(parked.into()));
+        let (status, reason, metrics) = health.report();
+        assert_eq!(status, HealthStatus::Degraded);
+        assert_eq!(reason.as_deref(), Some(parked));
+        assert_eq!(
+            metrics["components"]["routing_outbox"],
+            json!({"ready":false,"reason":parked})
+        );
+        health.routing_outbox(None);
+        assert_eq!(health.report().0, HealthStatus::Ok);
     }
 
     /// Stamp `epoch` into the store's writer fence from a second connection, as a newer

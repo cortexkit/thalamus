@@ -313,7 +313,7 @@ pub(crate) struct OpenedRunner {
     pub claude_code: Option<Arc<crate::claude_code::host::ClaudeCodeHost>>,
     /// The Pi host and the configuration's `pi` section, when it has one.
     pub pi: Option<(Arc<crate::pi_head::PiHeadHost>, crate::config::PiConfig)>,
-    /// The runner's routing relay, whose observation queue the stop drains.
+    /// The runner's routing relay, whose observation outbox the stop drains.
     pub routing: Arc<crate::routing::Relay>,
 }
 
@@ -382,8 +382,16 @@ pub(crate) fn open_runner(
         )),
     )?;
     runner.set_step_publisher(events.clone());
-    let routing =
-        crate::routing::Relay::live(connection_file_path.to_path_buf(), nonce, crate::MODULE_ID);
+    // The relay's observations wait in the store's routing outbox until routing has them;
+    // rows it parks degrade the module's health until they are sent.
+    let parked_health = health.clone();
+    let routing = crate::routing::Relay::live(
+        connection_file_path.to_path_buf(),
+        nonce,
+        crate::MODULE_ID,
+        store.clone(),
+        Arc::new(move |reason: Option<String>| parked_health.routing_outbox(reason)),
+    )?;
     runner.set_routing(routing.clone());
     let routes = crate::compaction::client::SubcRoutes::new(
         connection_file_path.to_path_buf(),
@@ -662,10 +670,10 @@ async fn run_inner(
     if tokio::time::timeout_at(stop_deadline, stop).await.is_err() {
         tracing::warn!(target: "runner", reason = "host_shutdown_budget_exhausted", "shutdown sealing or host teardown exhausted the stop budget");
     }
-    // The observations still queued for routing, the run endings sealing queued among
+    // The observations not yet sent to routing, the run endings sealing stored among
     // them, go out before the module exits. The wait comes out of the stop budget: a stop
     // that left less than the drain's own bound waits only until the budget ends, and
-    // the drain logs whatever it couldn't send.
+    // whatever the drain couldn't send stays in the outbox for the next start.
     if let Some(routing) = &routing {
         let drain_deadline =
             stop_deadline.min(tokio::time::Instant::now() + crate::routing::DRAIN_BUDGET);

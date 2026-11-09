@@ -1,0 +1,342 @@
+//! The routing observation outbox. Every `route.account_observe` the relay sends is
+//! stored here first, keyed by its event id, in one short transaction of its own, and is
+//! deleted once routing has it (its answer, a duplicate answer included) or has refused
+//! it. Rows wait here while routing is away, across a stop that couldn't send them and
+//! across a crash; the next start sends what an earlier run left, oldest first.
+//!
+//! The table has a namespace of its own, so a build without it ignores it and a rollback
+//! stays a plain swap of binaries.
+//!
+//! The relay holds only the outbox's oldest rows in memory, at most [`QUEUE_CAPACITY`]
+//! of them, in the order they were stored. Rows stored while that many are held stay in
+//! the store alone and are read back, in order, once the ones held are sent.
+use super::{Queued, QUEUE_CAPACITY};
+use crate::Error;
+use cortexkit_store::{Migration, SqliteStore};
+use rusqlite::params;
+use serde_json::Value;
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+};
+
+pub(crate) const NAMESPACE: &str = "runner_routing_outbox";
+pub(crate) const VERSION: u32 = 1;
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: VERSION,
+    // `seq` is the order rows were stored in, which is the order they are sent in.
+    // AUTOINCREMENT keeps it from reusing the number of a row already deleted, so a row
+    // stored later always sorts after every row stored before it. `parked` is why a send
+    // set the row aside (see [`Outbox::park`]), null while it waits to be sent.
+    statements: "CREATE TABLE harness_runner_routing_outbox (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_id TEXT NOT NULL UNIQUE,
+        module TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        params TEXT NOT NULL,
+        stored_at_ms INTEGER NOT NULL,
+        parked TEXT
+    );",
+}];
+
+/// An outbox holding more rows than this is logged at warning with its row count, at
+/// the start and each time the count passes another multiple of it while it grows.
+/// Nothing is dropped to keep it under this.
+pub(super) const WARN_ROWS: u64 = 10_000;
+
+/// Hears the outbox's parked rows for the module's health: a reason naming how many
+/// rows are parked and the event id of the oldest, or `None` once none is.
+pub(crate) type ParkedSink = Arc<dyn Fn(Option<String>) + Send + Sync>;
+
+/// One stored observation, as the sending task takes it.
+#[derive(Clone)]
+pub(super) struct Row {
+    /// Where the row stands in the outbox: rows are sent in this order.
+    pub seq: i64,
+    pub observation: Queued,
+    /// Why a send parked the row in an earlier run, when one did.
+    pub parked: Option<String>,
+}
+
+/// What storing an observation did.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Pushed {
+    /// Stored, behind every row stored before it.
+    Stored,
+    /// Stored after a stop closed the outbox: the stop's drain may still send it, and
+    /// otherwise the next start does.
+    StoredAfterStop,
+    /// The outbox already holds an observation with the same event id: the same report
+    /// came twice while the first was still unsent, and routing needs it once.
+    Repeat,
+}
+
+/// What the sending task does next.
+pub(super) enum Next {
+    /// Send this row, the oldest still unsent. It stays the oldest until it is removed or
+    /// parked.
+    Send(Row),
+    /// Nothing is left to send: wait until another observation is stored.
+    Wait,
+    /// A stop closed the outbox and nothing is left to send.
+    Done,
+}
+
+struct Pending {
+    /// The oldest unsent rows, in the order they were stored, at most
+    /// [`QUEUE_CAPACITY`].
+    rows: VecDeque<Row>,
+    /// The `seq` of the newest row `rows` has taken: rows after it that the store holds
+    /// were stored while `rows` was full, or before this run began.
+    last_seq: i64,
+    /// Whether the store may hold unsent rows after `last_seq`.
+    spilled: bool,
+    /// Whether a stop has closed the outbox.
+    closed: bool,
+}
+
+pub(super) struct Outbox {
+    store: Arc<SqliteStore>,
+    /// Taken while a row is stored, so the rows held in memory keep the store's order.
+    pending: Mutex<Pending>,
+    /// How many rows the store holds, parked ones included. Read without the lock above,
+    /// so a health report never waits on a write.
+    held: AtomicU64,
+    /// Wakes the sending task when a row is stored or the outbox is closed.
+    stored: tokio::sync::Notify,
+    parked_sink: Option<ParkedSink>,
+}
+
+impl Outbox {
+    /// The outbox in `store`, its migration applied. Every row an earlier run left is
+    /// sent before any this run stores, parked rows included: each start gives a parked
+    /// row one more try.
+    pub(super) fn open(
+        store: Arc<SqliteStore>,
+        parked_sink: Option<ParkedSink>,
+    ) -> Result<Self, Error> {
+        if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
+            return Err("routing observation outbox schema ahead".into());
+        }
+        let held: i64 = store.with_read(|connection| {
+            connection.query_row(
+                "SELECT count(*) FROM harness_runner_routing_outbox",
+                [],
+                |row| row.get(0),
+            )
+        })?;
+        let held = held as u64;
+        if held > WARN_ROWS {
+            tracing::warn!(target: "routing", held, "the routing observation outbox holds more than 10,000 observations");
+        }
+        if held > 0 {
+            tracing::info!(target: "routing", held, "account observations an earlier run left unsent are sent first");
+        }
+        let outbox = Self {
+            store,
+            pending: Mutex::new(Pending {
+                rows: VecDeque::new(),
+                last_seq: 0,
+                spilled: true,
+                closed: false,
+            }),
+            held: AtomicU64::new(held),
+            stored: tokio::sync::Notify::new(),
+            parked_sink,
+        };
+        outbox.report_parked();
+        Ok(outbox)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Pending> {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Store `observation` behind every row stored before it, in one short transaction
+    /// of its own, and wake the sending task. The memory queue takes it only while it
+    /// has room and no older row waits in the store alone.
+    pub(super) fn push(&self, observation: &Queued, now_ms: u64) -> Result<Pushed, Error> {
+        let mut pending = self.lock();
+        let seq = self.store.with_conn_fenced(|tx| {
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO harness_runner_routing_outbox(event_id,module,kind,params,stored_at_ms) VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    observation.event_id,
+                    observation.module,
+                    observation.kind,
+                    observation.params.to_string(),
+                    now_ms as i64
+                ],
+            )?;
+            Ok((inserted == 1).then(|| tx.last_insert_rowid()))
+        })?;
+        let Some(seq) = seq else {
+            return Ok(Pushed::Repeat);
+        };
+        let held = self.held.fetch_add(1, Ordering::Relaxed) + 1;
+        if held > WARN_ROWS && held % WARN_ROWS == 1 {
+            tracing::warn!(target: "routing", held, "the routing observation outbox holds more than 10,000 observations");
+        }
+        if !pending.spilled && pending.rows.len() < QUEUE_CAPACITY {
+            pending.rows.push_back(Row {
+                seq,
+                observation: observation.clone(),
+                parked: None,
+            });
+            pending.last_seq = seq;
+        } else {
+            pending.spilled = true;
+        }
+        let closed = pending.closed;
+        drop(pending);
+        self.stored.notify_one();
+        Ok(if closed {
+            Pushed::StoredAfterStop
+        } else {
+            Pushed::Stored
+        })
+    }
+
+    /// The row to send next: the oldest unsent one, read back from the store when the
+    /// memory queue has run dry and the store holds more.
+    pub(super) fn next(&self) -> Result<Next, Error> {
+        let mut pending = self.lock();
+        if pending.rows.is_empty() && pending.spilled {
+            let after = pending.last_seq;
+            let rows: Vec<Row> = self.store.with_read(|connection| {
+                connection
+                    .prepare(
+                        "SELECT seq,event_id,module,kind,params,parked FROM harness_runner_routing_outbox \
+                         WHERE seq>?1 ORDER BY seq LIMIT ?2",
+                    )?
+                    .query_map(params![after, QUEUE_CAPACITY as i64], |row| {
+                        let params: String = row.get(4)?;
+                        Ok(Row {
+                            seq: row.get(0)?,
+                            observation: Queued {
+                                event_id: row.get(1)?,
+                                module: row.get(2)?,
+                                kind: row.get(3)?,
+                                // Only the relay writes this column, always as JSON. Text
+                                // that isn't would be sent as null, which routing refuses,
+                                // so the row is logged and deleted rather than stuck.
+                                params: serde_json::from_str(&params).unwrap_or(Value::Null),
+                            },
+                            parked: row.get(5)?,
+                        })
+                    })?
+                    .collect()
+            })?;
+            pending.spilled = rows.len() == QUEUE_CAPACITY;
+            if let Some(last) = rows.last() {
+                pending.last_seq = last.seq;
+            }
+            pending.rows.extend(rows);
+        }
+        Ok(match pending.rows.front() {
+            Some(row) => Next::Send(row.clone()),
+            None if pending.closed => Next::Done,
+            None => Next::Wait,
+        })
+    }
+
+    /// Delete `row`, the one [`Outbox::next`] gave, once routing has it or refused it, and
+    /// move on to the row after it. The memory queue moves on even when the delete fails:
+    /// the row then stays in the store, and the next start sends it again, which routing
+    /// answers as a duplicate.
+    pub(super) fn remove(&self, row: &Row) -> Result<(), Error> {
+        let deleted = self.store.with_conn_fenced(|tx| {
+            tx.execute(
+                "DELETE FROM harness_runner_routing_outbox WHERE event_id=?1",
+                [&row.observation.event_id],
+            )
+        });
+        self.pop(row);
+        if matches!(deleted, Ok(1)) {
+            self.held.fetch_sub(1, Ordering::Relaxed);
+        }
+        if row.parked.is_some() {
+            self.report_parked();
+        }
+        deleted?;
+        Ok(())
+    }
+
+    /// Set `row`, the one [`Outbox::next`] gave, aside: it stays in the store marked with
+    /// `reason`, and sending moves on to the row after it. The next start sends it again.
+    pub(super) fn park(&self, row: &Row, reason: &str) -> Result<(), Error> {
+        let marked = self.store.with_conn_fenced(|tx| {
+            tx.execute(
+                "UPDATE harness_runner_routing_outbox SET parked=?2 WHERE event_id=?1",
+                params![row.observation.event_id, reason],
+            )
+        });
+        self.pop(row);
+        self.report_parked();
+        marked?;
+        Ok(())
+    }
+
+    fn pop(&self, row: &Row) {
+        let mut pending = self.lock();
+        if pending
+            .rows
+            .front()
+            .is_some_and(|front| front.seq == row.seq)
+        {
+            pending.rows.pop_front();
+        }
+    }
+
+    /// Close the outbox for a stop: once nothing is left to send, [`Outbox::next`]
+    /// answers [`Next::Done`] instead of [`Next::Wait`]. Rows are still stored after it.
+    pub(super) fn close(&self) {
+        self.lock().closed = true;
+        self.stored.notify_one();
+    }
+
+    /// Resolves once a row has been stored, or the outbox closed, since the sending task
+    /// last waited here.
+    pub(super) async fn stored(&self) {
+        self.stored.notified().await;
+    }
+
+    /// How many rows the store holds, parked ones included.
+    pub(super) fn held(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// How many rows the memory queue holds.
+    #[cfg(test)]
+    pub(super) fn in_memory(&self) -> usize {
+        self.lock().rows.len()
+    }
+
+    /// Tell the module's health how many rows are parked, naming the oldest.
+    fn report_parked(&self) {
+        let Some(sink) = &self.parked_sink else {
+            return;
+        };
+        let parked = self.store.with_read(|connection| {
+            connection.query_row(
+                "SELECT count(*), (SELECT event_id FROM harness_runner_routing_outbox WHERE parked IS NOT NULL ORDER BY seq LIMIT 1) \
+                 FROM harness_runner_routing_outbox WHERE parked IS NOT NULL",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+        });
+        match parked {
+            Ok((0, _)) => sink(None),
+            Ok((count, first)) => sink(Some(format!(
+                "{count} routing observations parked; first {}",
+                first.unwrap_or_default()
+            ))),
+            Err(error) => {
+                tracing::warn!(target: "routing", %error, "could not count the parked routing observations");
+            }
+        }
+    }
+}

@@ -15,6 +15,8 @@ enum Reply {
     Fail(Failure),
     Wait(Arc<tokio::sync::Notify>, Failure),
     Hang,
+    /// These bytes come back as the reply.
+    Bytes(Vec<u8>),
 }
 
 struct Fake {
@@ -89,6 +91,7 @@ impl Connection for Fake {
                 Err(error)
             }
             Some(Reply::Hang) => std::future::pending().await,
+            Some(Reply::Bytes(bytes)) => Ok(bytes),
             None => Ok(
                 json!({"result":{"account":{"account_id":"a","credential_id":"c"}}})
                     .to_string()
@@ -168,7 +171,8 @@ async fn provider_receives_attested_runner_route_without_scope_or_caller() {
     assert_eq!(
         live.call("router", "route.account_for", params.clone())
             .await
-            .unwrap_err()["detail"]["until_ms"],
+            .unwrap_err()
+            .into_refusal()["detail"]["until_ms"],
         5000
     );
     let requests = fake.requests.lock().unwrap();
@@ -233,7 +237,7 @@ async fn transport_failure_reconnects_and_rediscovers_without_retrying_the_call(
     assert_eq!(
         live.call("old-router", "route.account_for", json!({}))
             .await,
-        Err(Value::Null)
+        Err(CallFailure::Unreachable)
     );
     assert_eq!(connections.load(Ordering::SeqCst), 1);
     assert_eq!(live.discover().await.as_deref(), Ok("new-router"));
@@ -263,12 +267,48 @@ async fn application_refusals_keep_the_consumer_and_discovered_provider() {
         assert_eq!(
             live.call("router", "route.account_for", json!({}))
                 .await
-                .unwrap_err()["code"],
+                .unwrap_err()
+                .into_refusal()["code"],
             code
         );
     }
     assert_eq!(connections.load(Ordering::SeqCst), 1);
     assert_eq!(fake.discoveries.load(Ordering::SeqCst), 1);
+}
+
+/// A reply that came back but can't be read as a result is unreadable, never a
+/// refusal or a call nothing answered, and it keeps the consumer. A call no module could
+/// take is one nothing answered.
+#[tokio::test]
+async fn an_unreadable_reply_is_told_apart_from_one_that_never_came() {
+    let fake = Fake::new("router");
+    let (live, connections) = live(vec![Ok(fake.clone())]);
+    for reply in [
+        b"not json".to_vec(),
+        json!([1]).to_string().into_bytes(),
+        json!({"result":{},"extra":1}).to_string().into_bytes(),
+        json!({"error":{}}).to_string().into_bytes(),
+    ] {
+        fake.replies.lock().unwrap().push_back(Reply::Bytes(reply));
+        assert_eq!(
+            live.call("router", "route.account_observe", json!({}))
+                .await,
+            Err(CallFailure::Unreadable)
+        );
+    }
+    for failure in [
+        Failure::Unprovided,
+        Failure::Refusal(Value::Null),
+        Failure::Transport,
+    ] {
+        fake.replies.lock().unwrap().push_back(Reply::Fail(failure));
+        assert_eq!(
+            live.call("router", "route.account_observe", json!({}))
+                .await,
+            Err(CallFailure::Unreachable)
+        );
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

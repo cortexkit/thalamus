@@ -231,9 +231,12 @@ impl Provider for Live {
         Ok(module)
     }
 
-    async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, Value> {
-        let identity = self.identity.clone().ok_or(Value::Null)?;
-        let connection = self.connection().await.map_err(|_| Value::Null)?;
+    async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
+        let identity = self.identity.clone().ok_or(CallFailure::Unreachable)?;
+        let connection = self
+            .connection()
+            .await
+            .map_err(|_| CallFailure::Unreachable)?;
         let mut flight = InFlight {
             live: self,
             connection: connection.clone(),
@@ -259,19 +262,25 @@ impl Provider for Live {
             .await;
         flight.armed = matches!(&result, Err(Failure::Transport));
         let reply = result.map_err(|error| match error {
-            Failure::Refusal(body) => {
+            // A refusal naming a code is routing's, or the daemon's on its behalf.
+            Failure::Refusal(body) if body["code"].is_string() => {
                 if body["code"] == "unknown_module" {
                     self.forget_provider(&connection, module);
                 }
-                body
+                CallFailure::Refused(body)
             }
-            Failure::Transport | Failure::Unprovided => Value::Null,
+            // No module, or more than one, could take the call: nothing answered it.
+            Failure::Refusal(_) | Failure::Transport | Failure::Unprovided => {
+                CallFailure::Unreachable
+            }
         })?;
-        let body: Value = serde_json::from_slice(&reply).map_err(|_| Value::Null)?;
+        // From here an answer came back, so one that can't be read is unreadable, not
+        // unanswered.
+        let body: Value = serde_json::from_slice(&reply).map_err(|_| CallFailure::Unreadable)?;
         if body.as_object().is_none_or(|o| o.len() != 1) {
-            return Err(Value::Null);
+            return Err(CallFailure::Unreadable);
         }
-        body.get("result").cloned().ok_or(Value::Null)
+        body.get("result").cloned().ok_or(CallFailure::Unreadable)
     }
 }
 

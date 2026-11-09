@@ -631,6 +631,10 @@ LOCAL_BENCHMARKS = {
     # What reading a Pi head's stdout costs for a reply streamed as 1,000 and 150,000
     # text-update records, in release mode with --nocapture.
     "thalamus-harness-module pi_hosted::rpc::tests::stdout_read_cost_at_1k_and_150k_records",
+    # What the routing observation outbox adds to each account observation: one insert
+    # when it is made and one delete once routing has it, each in its own transaction on
+    # a file-backed store, over 5,000 observations, in release mode with --nocapture.
+    "thalamus-harness-module routing::tests::outbox_write_cost_per_observation",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
