@@ -1,5 +1,6 @@
 pub use super::crash::private_dir;
-use super::{crash, model, native, route};
+use super::host::Host;
+use super::{claude_code, crash, model, native, route};
 #[path = "captures.rs"]
 mod capture;
 #[path = "shown.rs"]
@@ -291,7 +292,7 @@ async fn compaction_part_tags(
     let consumer: Value =
         serde_json::from_slice(&std::fs::read(&identity).map_err(error)?).map_err(error)?;
     let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},
-        "identity":{"project_root":root.join("project"),"harness":"opencode2","session":native::bound_name(session)},
+        "identity":{"project_root":root.join("project"),"harness":Host::selected().harness(),"session":native::bound_name(session)},
         "consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":"conformance-owner"},"ref":"conformance","scope_epoch":1},
         "role_versions":{"compaction-runner":"v1"}});
     let route = route::Route::open(&root.join("runtime/subc-connection.json"), request).await?;
@@ -382,10 +383,14 @@ fn host_inventories(dir: &Path, depth: usize) -> Vec<PathBuf> {
 }
 pub struct Subject {
     pub model: model::Model,
+    /// The host the run's sessions are on ([`Host`]).
+    host: Host,
     daemon: PathBuf,
     harness: PathBuf,
     provider: PathBuf,
-    opencode: PathBuf,
+    /// The host's executable: stock OpenCode 2.2.3, or Claude Code at the version the
+    /// module pins.
+    executable: PathBuf,
     repo: PathBuf,
     captures: Mutex<capture::Captures>,
     instances: Arc<Mutex<Vec<Weak<InstanceState>>>>,
@@ -393,6 +398,50 @@ pub struct Subject {
     /// The folder the cleared-note auth stand-in reads its routes from
     /// ([`model::ClearedRoutes`]), when the run opts into the cleared-ride cases.
     cleared_routes: Option<tempfile::TempDir>,
+}
+
+/// The host's `--version` answer, asked with nothing of the machine's own setup.
+fn version_of(executable: &Path) -> String {
+    let home = tempfile::tempdir().unwrap();
+    let version = Command::new(executable)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", home.path())
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(
+        version.status.success(),
+        "{} --version failed",
+        executable.display()
+    );
+    String::from_utf8(version.stdout).unwrap().trim().to_owned()
+}
+
+/// Stock OpenCode 2.2.3, named by `THALAMUS_OPENCODE2_BIN`.
+fn opencode2_executable() -> PathBuf {
+    let opencode = PathBuf::from(
+        std::env::var_os("THALAMUS_OPENCODE2_BIN")
+            .expect("set THALAMUS_OPENCODE2_BIN to private stock OpenCode 2.2.3"),
+    );
+    assert_eq!(version_of(&opencode), "opencode v2.2.3");
+    opencode
+}
+
+/// Claude Code at the one version the module's host accepts, named by
+/// `THALAMUS_CLAUDE_CODE_BIN` (`probes/claude-code-linux/fetch.sh` stages it).
+fn claude_code_executable() -> PathBuf {
+    use thalamus_harness_module::claude_code::process::PINNED_VERSION;
+    let claude = PathBuf::from(
+        std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap_or_else(|| {
+            panic!("set THALAMUS_CLAUDE_CODE_BIN to Claude Code {PINNED_VERSION}")
+        }),
+    );
+    assert_eq!(
+        version_of(&claude),
+        format!("{PINNED_VERSION} (Claude Code)")
+    );
+    claude
 }
 
 /// Whether this run opts into the kit's cleared-ride cases: its environment sets
@@ -406,12 +455,30 @@ fn cleared_rides_opted_in() -> bool {
 /// The OpenCode provider that reaches the loopback model over the Anthropic Messages
 /// protocol, for sessions whose script needs it (`model::uses_anthropic_protocol`).
 const ANTHROPIC_PROVIDER: &str = "conformance-anthropic";
+/// The provider a Claude Code session's model is named under: Claude Code serves
+/// Anthropic's models only.
+const CLAUDE_CODE_PROVIDER: &str = "anthropic";
 /// The plan-note fixture's replacement system text, its owner's short note about it, and
 /// the tool its plan offers in place of `conformance_echo`.
 const PLAN_NOTES_SYSTEM_TEXT: &str =
     "Conformance plan-notes system text: review every change before it lands, and report each finding.";
 const PLAN_NOTES_NOTE: &str = "Review changes before they land.";
 const PLAN_NOTES_KEPT_TOOL: &str = "conformance_kept";
+
+/// The system text a Claude Code session's default plan carries ([`Subject::plan`]), which
+/// the tools provider answers verbatim from the item's params.
+const CLAUDE_CODE_SYSTEM_TEXT: &str = "Conformance system text: answer as the script says.";
+
+/// Whether this run gives Claude Code sessions the default plan as OpenCode 2 sessions
+/// get it, with no system text: its environment sets `KIT_CLAUDE_CODE_PLAIN_PLAN` to `1`.
+/// The module holds every model request of a Claude Code session whose plan has no system
+/// text (`plan_text_missing`: the gateway finds no `system` block equal to the empty text
+/// Claude Code was launched with), so its turns end `error`. By default the adapter's
+/// plan carries [`CLAUDE_CODE_SYSTEM_TEXT`], so the cases test everything else; this
+/// switch runs them on the plain plan, where that defect shows.
+fn claude_code_plain_plan() -> bool {
+    std::env::var_os("KIT_CLAUDE_CODE_PLAIN_PLAN").is_some_and(|value| value == "1")
+}
 
 /// The plan a session's first send carries unless its case needs another: the scripted
 /// tool from `conformance-tools`, and no compaction item.
@@ -530,23 +597,12 @@ impl Subject {
             pin,
             "private daemon source does not match root workspace pin"
         );
-        let opencode = PathBuf::from(
-            std::env::var_os("THALAMUS_OPENCODE2_BIN")
-                .expect("set THALAMUS_OPENCODE2_BIN to private stock OpenCode 2.2.3"),
-        );
-        let version_root = tempfile::tempdir().unwrap();
-        let version = Command::new(&opencode)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", version_root.path())
-            .arg("--version")
-            .output()
-            .unwrap();
-        assert!(version.status.success());
-        assert_eq!(
-            String::from_utf8(version.stdout).unwrap().trim(),
-            "opencode v2.2.3"
-        );
+        let host = Host::selected();
+        let executable = match host {
+            Host::OpenCode2 => opencode2_executable(),
+            Host::ClaudeCode => claude_code_executable(),
+        };
+        eprintln!("KIT_HOST {}", host.harness());
         let daemon = ckdev_binary(PathBuf::from(
             std::env::var_os("CK_SUBC_BIN").expect("set CK_SUBC_BIN to the pinned build artifact"),
         ));
@@ -560,15 +616,25 @@ impl Subject {
         }
         Self {
             model,
+            host,
             daemon,
             harness,
             provider,
-            opencode,
+            executable,
             repo,
             captures: Mutex::new(capture::Captures::default()),
             instances: Default::default(),
             shutdown_failures: Default::default(),
             cleared_routes,
+        }
+    }
+    /// The provider a session's model is named under when its script needs nothing of the
+    /// Anthropic protocol: OpenCode 2's OpenAI-compatible loopback provider, or Claude
+    /// Code's only provider.
+    fn text_provider(&self) -> &'static str {
+        match self.host {
+            Host::OpenCode2 => "conformance",
+            Host::ClaudeCode => CLAUDE_CODE_PROVIDER,
         }
     }
     fn model(&self, session: &str) -> String {
@@ -605,7 +671,52 @@ impl Subject {
         }
     }
     fn plan(&self) -> Value {
-        default_plan()
+        let mut plan = default_plan();
+        if self.host == Host::ClaudeCode && !claude_code_plain_plan() {
+            plan["system_text_items"] = json!([{"provider": "conformance-tools",
+                "preset": "conformance", "params": {"plan_notes_text": CLAUDE_CODE_SYSTEM_TEXT}}]);
+        }
+        plan
+    }
+    /// The module's configuration file for the run's host: OpenCode 2's section, whose
+    /// providers reach the loopback model, or Claude Code's, whose gateway the module
+    /// points at the loopback model ([`Self::launch`] names it in the module's
+    /// environment).
+    fn harness_config(&self) -> Value {
+        if self.host == Host::ClaudeCode {
+            return json!({"claude_code": {
+                "executable": self.executable,
+                "version": thalamus_harness_module::claude_code::process::PINNED_VERSION,
+                "plugin": self.repo.join("claude-code-plugin/thalamus"),
+            }});
+        }
+        let models: Map<String, Value> = (0..1024).flat_map(|n| {
+            [None,Some(true),Some(false)].into_iter().map(move |media| {
+                let suffix = match media {None => "",Some(true) => "-media",Some(false) => "-text"};
+                let mut model = json!({"name":format!("Script {n}{suffix}"),"limit":{"context":1048576,"output":32768}});
+                if let Some(accepts) = media { model["attachment"] = json!(accepts); model["modalities"] = json!({"input":if accepts {vec!["text","image","pdf"]} else {vec!["text"]},"output":["text"]}); }
+                (format!("script-{n}{suffix}"), model)
+            })
+        }).collect();
+        // The Anthropic-protocol provider also lists each script under a Claude 5 id, which
+        // the plan-note cases run on (`model::model_id`).
+        let mut anthropic_models = models.clone();
+        for n in 0..1024 {
+            anthropic_models.insert(
+                model::claude_id(n),
+                json!({"name":format!("Claude script {n}"),"limit":{"context":1048576,"output":32768}}),
+            );
+        }
+        let mut opencode2 = json!({"executable":self.executable,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}});
+        // A run opted into the cleared-ride cases loads the cleared-note auth stand-in
+        // into the server, reading its routes from the rig's folder.
+        if let Some(folder) = &self.cleared_routes {
+            opencode2["hosts"] = json!({
+                "plugins": [self.repo.join("probes/harness-llm-runner-conformance/tests/support/cleared-auth")],
+                "env": {"THALAMUS_TEST_TURN_NOTES": folder.path()},
+            });
+        }
+        json!({ "opencode2": opencode2 })
     }
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
         private_dir(root)?;
@@ -633,37 +744,17 @@ impl Subject {
         if !initialized.success() {
             return Err(error("could not isolate the scratch project repository"));
         }
-        let models: Map<String, Value> = (0..1024).flat_map(|n| {
-            [None,Some(true),Some(false)].into_iter().map(move |media| {
-                let suffix = match media {None => "",Some(true) => "-media",Some(false) => "-text"};
-                let mut model = json!({"name":format!("Script {n}{suffix}"),"limit":{"context":1048576,"output":32768}});
-                if let Some(accepts) = media { model["attachment"] = json!(accepts); model["modalities"] = json!({"input":if accepts {vec!["text","image","pdf"]} else {vec!["text"]},"output":["text"]}); }
-                (format!("script-{n}{suffix}"), model)
-            })
-        }).collect();
-        // The Anthropic-protocol provider also lists each script under a Claude 5 id, which
-        // the plan-note cases run on (`model::model_id`).
-        let mut anthropic_models = models.clone();
-        for n in 0..1024 {
-            anthropic_models.insert(
-                model::claude_id(n),
-                json!({"name":format!("Claude script {n}"),"limit":{"context":1048576,"output":32768}}),
-            );
-        }
         start_fork_clock(root)?;
         let harness_config = root.join("harness.json");
-        let mut opencode2 = json!({"executable":self.opencode,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}});
-        // A run opted into the cleared-ride cases loads the cleared-note auth stand-in
-        // into the server, reading its routes from the rig's folder.
-        if let Some(folder) = &self.cleared_routes {
-            opencode2["hosts"] = json!({
-                "plugins": [self.repo.join("probes/harness-llm-runner-conformance/tests/support/cleared-auth")],
-                "env": {"THALAMUS_TEST_TURN_NOTES": folder.path()},
-            });
-        }
-        json_file(&harness_config, &json!({ "opencode2": opencode2 }))?;
+        json_file(&harness_config, &self.harness_config())?;
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
         let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
+        // Claude Code's gateway sends every model request to the loopback model, signed
+        // with the module's fixed test account, in place of Anthropic and the vault; only
+        // a module built with `test-support` reads this.
+        if self.host == Host::ClaudeCode {
+            harness_env["THALAMUS_TEST_CLAUDE_CODE_UPSTREAM"] = json!(self.model.address);
+        }
         // The daemon starts modules with only the environment its config names, so a
         // run that needs the harness module's finer log levels (say `debug` while a
         // case is investigated) names them in `KIT_MODULE_CK_LOG`, which the module
@@ -785,7 +876,7 @@ impl Subject {
             serde_json::from_slice(&std::fs::read(root.join(format!("{id}.json"))).map_err(error)?)
                 .map_err(error)?;
         // The principal and scope in the bind are produced by the daemon, not injected into the runner.
-        let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":"opencode2","session":native::bound_name(session)},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":owner},"ref":"conformance","scope_epoch":1}});
+        let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},"identity":{"project_root":root.join("project"),"harness":self.host.harness(),"session":native::bound_name(session)},"consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":owner},"ref":"conformance","scope_epoch":1}});
         let route = route::Route::open(&root.join("runtime/subc-connection.json"), request).await?;
         self.captures.lock().unwrap().routed(session, root)?;
         Ok(route)
@@ -799,14 +890,15 @@ impl Harness for Subject {
     fn declared_points(&self) -> Vec<PointDeclaration> {
         use cortexkit_role_llm_runner::points::*;
         // The runner's crash hooks (compiled with its `runner-crash-hooks` feature)
-        // sit at these points. StepRecorded and DispatchIntent have none: OpenCode
-        // runs the model step and the tool dispatch itself, and the runner only sees
-        // them afterwards in host history. This adapter does not yet arm the
-        // FoldRecorded and CompactionApplied cuts for its compaction fixtures.
+        // sit at these points, in the runner every host shares. StepRecorded and
+        // DispatchIntent have none: the host (OpenCode, or Claude Code) runs the model
+        // step and the tool dispatch itself, and the runner only sees them afterwards in
+        // host history. This adapter does not yet arm the FoldRecorded and
+        // CompactionApplied cuts for its compaction fixtures.
         [
             (ADMITTED, "after the transaction holding the new session, its send and run"),
             (SEND_RECORDED, "after the send's transaction, before the host receives the prompt"),
-            (TOOL_RESULT_RECORDED, "after the transaction ingesting a finished host row that closes a tool call; OpenCode may already be past it"),
+            (TOOL_RESULT_RECORDED, "after the transaction ingesting a finished host row that closes a tool call; the host may already be past it"),
             (TERMINAL, "after the transaction recording the run's terminal state"),
             (RETENTION_TOMBSTONED, "after the tombstone and content erasure, before the host copy is deleted"),
             (USER_COMMAND_FORWARDED, "after the durable command reservation and provider request, before storing the first reply"),
@@ -897,7 +989,7 @@ impl LlmRunnerSubject for Subject {
         let reference =
             cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
                 runner: self.runner_id(),
-                harness: "opencode2",
+                harness: self.host.harness(),
                 session,
             });
         Ok((reference, fields))
@@ -927,7 +1019,15 @@ impl LlmRunnerSubject for Subject {
             }
             other => return Err(error(format!("baseline read failed: {other:?}"))),
         };
-        let host_commands = native::runner_commands(&root, session, &frozen).await?;
+        let host_commands = match self.host {
+            Host::OpenCode2 => native::runner_commands(&root, session, &frozen).await?,
+            Host::ClaudeCode => claude_code::runner_commands(
+                &root,
+                session,
+                &frozen,
+                &self.repo.join("claude-code-plugin/thalamus"),
+            )?,
+        };
         let (calls, requests) = {
             let state = self.model.shared.0.lock().unwrap();
             let calls = state
@@ -957,7 +1057,10 @@ impl LlmRunnerSubject for Subject {
             .user_commands(session, calls, requests, host_commands)
     }
     fn capabilities(&self) -> BTreeSet<Capability> {
-        let mut declared = advertised(thalamus_harness_module::runner::GROUPS_OPENCODE2);
+        let mut declared = advertised(match self.host {
+            Host::OpenCode2 => thalamus_harness_module::runner::GROUPS_OPENCODE2,
+            Host::ClaudeCode => thalamus_harness_module::runner::GROUPS_CLAUDE_CODE,
+        });
         // The one fixture capability the rig implements: the provider holds a call
         // with `hold: true` until the case releases it.
         declared.insert(Capability::HoldToolCalls);
@@ -1016,7 +1119,7 @@ impl LlmRunnerSubject for Subject {
     /// `turn_system_cleared`, and the cleared-note auth stand-in confirms the routes the
     /// kit asks for.
     fn turn_system_cleared_supported(&self) -> bool {
-        cleared_rides_opted_in()
+        self.host == Host::OpenCode2 && cleared_rides_opted_in()
     }
     /// With no session, every scripted model the next fixture is given gets a route that
     /// clears a turn note at the next user message (`confirmed`) or one that doesn't. With
@@ -1137,6 +1240,17 @@ impl LlmRunnerSubject for Subject {
         model::held::publish(&self.model.shared, arguments, entry).map_err(error)
     }
     fn attachment_model_fields(&self, session: &str, accepts: bool) -> Option<Map<String, Value>> {
+        if self.host == Host::ClaudeCode {
+            // The module's Claude Code host takes images and PDFs on every Anthropic model;
+            // a model id can't make one take text only.
+            let model = self.model(session);
+            return accepts.then(|| {
+                json!({"model": {"provider": CLAUDE_CODE_PROVIDER, "model": model}})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            });
+        }
         let mut state = self.model.shared.0.lock().unwrap();
         let old = model::model_id(&mut state, session);
         let base = old.trim_end_matches("-media").trim_end_matches("-text");
@@ -1145,7 +1259,7 @@ impl LlmRunnerSubject for Subject {
         state.scripts.insert(id.clone(), script);
         state.sessions.insert(session.into(), id.clone());
         Some(
-            json!({"model":{"provider":"conformance","model":id}})
+            json!({"model":{"provider":self.text_provider(),"model":id}})
                 .as_object()
                 .unwrap()
                 .clone(),
@@ -1282,7 +1396,7 @@ impl LlmRunnerSubject for Subject {
         session: &str,
     ) -> Option<cortexkit_role_llm_runner::host_start::HostStartModel> {
         Some(cortexkit_role_llm_runner::host_start::HostStartModel::new(
-            "conformance",
+            self.text_provider(),
             self.model(session),
         ))
     }
@@ -1304,12 +1418,19 @@ impl LlmRunnerSubject for Subject {
             .request(
                 "harness.host_start",
                 json!({"send_id": format!("host-start-{native}"), "plan": plan,
-                    "model": {"provider": "conformance", "model": model}}),
+                    "model": {"provider": self.text_provider(), "model": model}}),
             )
             .await
             .map_err(|failure| error(failure.message))?;
         if let cortexkit_role_llm_runner_conformance::Reply::Error(body) = started {
             return Err(error(format!("harness.host_start refused: {body:?}")));
+        }
+        if let (Some(_), Host::ClaudeCode) = (prompt, self.host) {
+            // The module runs Claude Code headless, one process per session, started by the
+            // runner's own sends: there is no app a person could type a turn into.
+            return Err(error(
+                "a headless Claude Code session takes no turn a person types outside the runner",
+            ));
         }
         if let Some(prompt) = prompt {
             native::person_turn(&handle.root, session, prompt).await?;
@@ -1376,7 +1497,11 @@ impl LlmRunnerSubject for Subject {
             // numbers are read ([`shown`]); the OpenAI-compatible route joins them into
             // one string.
             let model = self.model(session);
-            let provider = if model.starts_with("claude-")
+            let provider = if self.host == Host::ClaudeCode {
+                // Claude Code reaches the loopback model only through the module's gateway,
+                // which speaks Anthropic Messages for every session.
+                CLAUDE_CODE_PROVIDER
+            } else if model.starts_with("claude-")
                 || tag_read_case(session)
                 || self
                     .model
@@ -1500,6 +1625,11 @@ impl LlmRunnerSubject for Subject {
         session: &str,
         mid: &str,
     ) -> Result<(), HarnessError> {
+        if self.host == Host::ClaudeCode {
+            return Err(error(
+                "a headless Claude Code session has no undo the adapter could make",
+            ));
+        }
         // bound() may launch a stopped instance; an observer must not restart
         // the runner, so open only the public reader's binding here.
         let route = match tokio::time::timeout(
@@ -1538,7 +1668,14 @@ impl LlmRunnerSubject for Subject {
         session: &str,
         arguments: &Value,
     ) -> Result<(String, u32, String, String), HarnessError> {
-        native::notices_stored_output(&handle.root, session, arguments).await
+        match self.host {
+            Host::OpenCode2 => {
+                native::notices_stored_output(&handle.root, session, arguments).await
+            }
+            Host::ClaudeCode => {
+                claude_code::notices_stored_output(&handle.root, session, arguments)
+            }
+        }
     }
     /// The seeded call is one the session's history holds from before it moved here: the
     /// model makes it in one more turn, and the session's record then marks the call as
@@ -1555,6 +1692,11 @@ impl LlmRunnerSubject for Subject {
         call_carrier: &str,
         call_key: &str,
     ) -> Result<bool, HarnessError> {
+        if self.host == Host::ClaudeCode {
+            // The mark is written beside the call's own key, which this adapter reads only
+            // from OpenCode 2's store.
+            return Ok(false);
+        }
         let route = self.bound(handle, session, &self.owner_stamp()).await?;
         let last_run = |head: &Value| head["last_run_state"]["run_id"].as_str().map(str::to_owned);
         let before = last_run(&session_head(&route).await?);
@@ -1682,7 +1824,10 @@ impl LlmRunnerSubject for Subject {
     /// The part keys the runner serves in a read's `part_digests` for an OpenCode 2
     /// message, in message order ([`opencode2_parts`]).
     fn read_parts(&self, message: &Value) -> Vec<(String, Value)> {
-        opencode2_parts(message)
+        match self.host {
+            Host::OpenCode2 => opencode2_parts(message),
+            Host::ClaudeCode => anthropic_parts(message),
+        }
     }
     /// A person's message for the tag-read cases, sent the way a person's app sends one:
     /// through the plan's `person: true` sender, with the app's own id for the message as
@@ -1927,6 +2072,16 @@ impl LlmRunnerSubject for Subject {
         // OpenCode 2 stores a call the module refused before it ran (in the run's last
         // allowed step) as an `error` tool item whose error message is the module's
         // reason, `not_executed_at_step_limit` (the module's NOT_EXECUTED_AT_STEP_LIMIT).
+        if self.host == Host::ClaudeCode {
+            // Claude Code stores the module's refusal as an error `tool_result` whose text
+            // is the same reason.
+            let (is_error, text) = anthropic_tool_result(message, tool_call_id)?;
+            return Some(if is_error && text == "not_executed_at_step_limit" {
+                ToolResultObservation::new(false, "max_steps")
+            } else {
+                ToolResultObservation::new(true, "")
+            });
+        }
         let (status, text) = tool_error(message, tool_call_id)?;
         match status {
             "error" if text == Some("not_executed_at_step_limit") => {
@@ -1945,6 +2100,22 @@ impl LlmRunnerSubject for Subject {
         // `error` tool item. Its error message is the module's outcome as JSON:
         // `{"outcome":"provider_error","code":"tool_result_too_large","message":…,
         // "detail":{"reason","bytes","limit"}}`, and the model reads that same text.
+        if self.host == Host::ClaudeCode {
+            // Claude Code stores the module's outcome as the text of an error `tool_result`.
+            let (is_error, text) = anthropic_tool_result(message, tool_call_id)?;
+            if !is_error {
+                return None;
+            }
+            let outcome: Value = serde_json::from_str(&text).ok()?;
+            let detail = &outcome["detail"];
+            return Some(ToolResultLimitObservation::new(
+                detail["reason"].as_str()?,
+                detail["bytes"].as_u64()?,
+                detail["limit"].as_u64()?,
+                &text,
+                true,
+            ));
+        }
         let (status, text) = tool_error(message, tool_call_id)?;
         if status != "error" {
             return None;
@@ -2573,4 +2744,46 @@ fn tool_error<'a>(message: &'a Value, tool_call_id: &str) -> Option<(&'a str, Op
         state["status"].as_str()?,
         state["error"]["message"].as_str(),
     ))
+}
+
+/// The parts of a message read from a Claude Code session, keyed as the kit keys a body
+/// with no host-specific layout: each `content` block (or `parts` item) by its `id`, else
+/// by its decimal index; a message with neither, whole, as part `0`.
+fn anthropic_parts(message: &Value) -> Vec<(String, Value)> {
+    let Some(parts) = message["parts"]
+        .as_array()
+        .or_else(|| message["content"].as_array())
+    else {
+        return vec![("0".to_owned(), message.clone())];
+    };
+    parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let key = part["id"]
+                .as_str()
+                .map_or_else(|| index.to_string(), str::to_owned);
+            (key, part.clone())
+        })
+        .collect()
+}
+
+/// Whether the `tool_result` block answering call `tool_call_id` in Anthropic Messages
+/// message `message` is an error, and its text: a string `content`, or the text of its
+/// text blocks.
+fn anthropic_tool_result(message: &Value, tool_call_id: &str) -> Option<(bool, String)> {
+    let block = message["content"]
+        .as_array()?
+        .iter()
+        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == tool_call_id)?;
+    let text = match &block["content"] {
+        Value::String(text) => text.clone(),
+        blocks => blocks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .collect(),
+    };
+    Some((block["is_error"] == true, text))
 }

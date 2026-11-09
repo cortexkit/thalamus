@@ -13,6 +13,11 @@ use thalamus_harness_opencode::v2::Client;
 fn error(e: impl std::fmt::Display) -> HarnessError {
     HarnessError::new(e.to_string())
 }
+
+/// The harness the run's sessions are bound under (`KIT_HOST`, [`super::host::Host`]).
+fn harness() -> &'static str {
+    super::host::Host::selected().harness()
+}
 /// The session a kit session's route is bound to. The adopt cases start their sessions
 /// the way a person's own OpenCode does, and the host-start cases start theirs with
 /// `harness.host_start`: either way the route is bound to a head's native-style session
@@ -30,7 +35,7 @@ pub fn bound_name(session: &str) -> String {
 pub fn session(root: &Path, name: &str) -> Result<Value, HarnessError> {
     let name = bound_name(name);
     let binding = thalamus_harness_module::runner::Binding {
-        identity: subc_protocol::BindIdentity::new("opencode2", &name),
+        identity: subc_protocol::BindIdentity::new(harness(), &name),
         principal: None,
         stamp: None,
         role_versions: None,
@@ -57,7 +62,7 @@ pub fn session(root: &Path, name: &str) -> Result<Value, HarnessError> {
 pub fn session_rows(root: &Path, name: &str) -> Result<Vec<u8>, HarnessError> {
     let name = bound_name(name);
     let binding = thalamus_harness_module::runner::Binding {
-        identity: subc_protocol::BindIdentity::new("opencode2", &name),
+        identity: subc_protocol::BindIdentity::new(harness(), &name),
         principal: None,
         stamp: None,
         role_versions: None,
@@ -121,7 +126,7 @@ pub fn import_call(
 ) -> Result<(), HarnessError> {
     let name = bound_name(name);
     let binding = thalamus_harness_module::runner::Binding {
-        identity: subc_protocol::BindIdentity::new("opencode2", &name),
+        identity: subc_protocol::BindIdentity::new(harness(), &name),
         principal: None,
         stamp: None,
         role_versions: None,
@@ -266,7 +271,7 @@ pub async fn runner_commands(
     runner_command_names(&menu, frozen)
 }
 
-fn runner_command_names(
+pub fn runner_command_names(
     menu: &Value,
     frozen: &[cortexkit_role_llm_runner::user_commands::FrozenUserCommand],
 ) -> Result<Vec<String>, HarnessError> {
@@ -539,7 +544,7 @@ pub async fn stored_messages(root: &Path, name: &str) -> Result<Vec<Value>, Harn
 /// The module store's reference for kit session `name`.
 fn session_reference(name: &str) -> Result<String, HarnessError> {
     let binding = thalamus_harness_module::runner::Binding {
-        identity: subc_protocol::BindIdentity::new("opencode2", bound_name(name)),
+        identity: subc_protocol::BindIdentity::new(harness(), bound_name(name)),
         principal: None,
         stamp: None,
         role_versions: None,

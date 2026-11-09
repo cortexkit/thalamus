@@ -2,15 +2,35 @@
 set -euo pipefail
 umask 077
 
+# KIT_HOST=claude-code runs the kit's sessions on Claude Code; HOST_BINARY is then Claude
+# Code 2.1.318 (probes/claude-code-linux/fetch.sh) instead of OpenCode 2.2.3.
 if [[ $# -lt 2 || $# -gt 3 || $(uname -s) != Linux ]]; then
-    echo "Usage (Linux only): $0 SUBCONSCIOUS_REPOSITORY OPENCODE_BINARY [DAEMON_PIN]" >&2
+    echo "Usage (Linux only): [KIT_HOST=claude-code] $0 SUBCONSCIOUS_REPOSITORY HOST_BINARY [DAEMON_PIN]" >&2
     exit 2
 fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 repository="$(cd "$1" && pwd)"
-THALAMUS_OPENCODE2_BIN="$(realpath "$2")"
-export THALAMUS_OPENCODE2_BIN
+host_binary="$(realpath "$2")"
+export KIT_HOST="${KIT_HOST:-opencode2}"
+case "$KIT_HOST" in
+opencode2)
+    export THALAMUS_OPENCODE2_BIN="$host_binary"
+    host_version="opencode v2.2.3"
+    real_tests=runner::tests_opencode2_real::
+    real_label=OpenCode
+    ;;
+claude-code)
+    export THALAMUS_CLAUDE_CODE_BIN="$host_binary"
+    host_version="2.1.318 (Claude Code)"
+    real_tests=runner::tests_claude_code_real::
+    real_label=Claude-Code
+    ;;
+*)
+    echo "KIT_HOST=$KIT_HOST: name opencode2 or claude-code" >&2
+    exit 2
+    ;;
+esac
 pin="$(python3 - "$root/Cargo.toml" <<'PY'
 import sys, tomllib
 with open(sys.argv[1], 'rb') as f:
@@ -22,7 +42,7 @@ if [[ ${3:-$pin} != "$pin" ]]; then
     exit 2
 fi
 [[ $(git -C "$repository" rev-parse "$pin^{commit}") == "$pin" ]]
-[[ $("$THALAMUS_OPENCODE2_BIN" --version) == "opencode v2.2.3" ]]
+[[ $("$host_binary" --version) == "$host_version" ]]
 export RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER=''
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target/linux-kit}"
 mkdir -p "$CARGO_TARGET_DIR"
@@ -61,8 +81,8 @@ export THALAMUS_SUBCONSCIOUS_ROOT="$sub"
 {
     printf 'Runner revision: '; git rev-parse HEAD
     printf 'Daemon revision: '; git -C "$sub" rev-parse HEAD
-    printf 'OpenCode: '; "$THALAMUS_OPENCODE2_BIN" --version
-    sha256sum "$THALAMUS_OPENCODE2_BIN"
+    printf '%s: ' "$real_label"; "$host_binary" --version
+    sha256sum "$host_binary"
     rustc --version
     cargo --version
     python3 --version
@@ -167,13 +187,14 @@ for p in pathlib.Path(sys.argv[1]).glob('run-*'):
         shutil.move(str(p), str(pathlib.Path(sys.argv[3]) / p.name))
 PY
 set +e
+# The module's own real-host tests for the same host, serially.
 cargo test --locked -p thalamus-harness-module --lib -j "$jobs" -- \
-    runner::tests_opencode2_real:: --ignored --nocapture --test-threads=1 \
-    2>&1 | tee "$evidence/real-opencode.log"
+    "$real_tests" --ignored --nocapture --test-threads=1 \
+    2>&1 | tee "$evidence/real-${real_label,,}.log"
 real_status=${PIPESTATUS[0]}
 set -e
-printf 'Exit statuses: kit=%s counts=%s real-OpenCode=%s\n' \
-    "$kit_status" "$counts_status" "$real_status" | tee "$evidence/status.txt"
+printf 'Exit statuses: kit=%s counts=%s real-%s=%s\n' \
+    "$kit_status" "$counts_status" "$real_label" "$real_status" | tee "$evidence/status.txt"
 echo "Evidence retained under $evidence (copy it out before an ephemeral job is removed)."
 if (( kit_status != 0 || counts_status != 0 || real_status != 0 )); then
     exit 1
