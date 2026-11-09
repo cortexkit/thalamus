@@ -72,7 +72,9 @@ fn answer(id: &str, say: Say<'_>) -> Reply {
         if !thinking.is_empty() {
             deltas.push(json!({"type": "thinking_delta", "thinking": thinking}));
         }
-        deltas.push(json!({"type": "signature_delta", "signature": format!("standin-signature-{id}")}));
+        deltas.push(
+            json!({"type": "signature_delta", "signature": format!("standin-signature-{id}")}),
+        );
         blocks.push((json!({"type": "thinking", "thinking": ""}), deltas));
     }
     if let Some(text) = say.text {
@@ -98,9 +100,11 @@ fn answer(id: &str, say: Say<'_>) -> Reply {
         "stop_reason": null, "usage": {"input_tokens": 10, "output_tokens": 1}}})];
     for (index, (start, deltas)) in blocks.into_iter().enumerate() {
         events.push(json!({"type": "content_block_start", "index": index, "content_block": start}));
-        events.extend(deltas.into_iter().map(
-            |delta| json!({"type": "content_block_delta", "index": index, "delta": delta}),
-        ));
+        events.extend(
+            deltas.into_iter().map(
+                |delta| json!({"type": "content_block_delta", "index": index, "delta": delta}),
+            ),
+        );
         events.push(json!({"type": "content_block_stop", "index": index}));
     }
     let stop = if say.calls.is_empty() {
@@ -108,8 +112,10 @@ fn answer(id: &str, say: Say<'_>) -> Reply {
     } else {
         "tool_use"
     };
-    events.push(json!({"type": "message_delta", "delta": {"stop_reason": stop,
-        "stop_sequence": null}, "usage": {"output_tokens": 5}}));
+    events.push(
+        json!({"type": "message_delta", "delta": {"stop_reason": stop,
+        "stop_sequence": null}, "usage": {"output_tokens": 5}}),
+    );
     events.push(json!({"type": "message_stop"}));
     let mut reply = text_reply("");
     reply.body = events
@@ -199,9 +205,7 @@ async fn caught_up(rig: &Rig, binding: &Binding) -> Option<String> {
             return None;
         }
         if tokio::time::Instant::now() >= deadline {
-            return Some(format!(
-                "the runner holds {stored:?}; the file {held:?}"
-            ));
+            return Some(format!("the runner holds {stored:?}; the file {held:?}"));
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
@@ -243,9 +247,10 @@ struct Opened {
     params: Value,
     subscription: Option<super::super::Subscription>,
     frames: Vec<Value>,
-    /// Why the stream ended, when it did: the runner's error, which the wire sends as a
-    /// `transient` error frame, or the module stopping.
-    ended: Option<String>,
+    /// How the stream ended, when it did: `{"error": <body>}` with the body of the error
+    /// frame the wire ends it with (`code` and `message`), or `{"closed": <why>}` when the
+    /// module stopped and its connection closed.
+    ended: Option<Value>,
 }
 
 /// A reader's live view of a session: its subscription, opened again as a reader does
@@ -284,7 +289,7 @@ impl Live {
     fn close(&mut self, why: &str) {
         let current = self.opened.last_mut().expect("a subscription");
         current.subscription = None;
-        current.ended = Some(why.to_owned());
+        current.ended = Some(json!({"closed": why}));
     }
 
     /// Take everything the subscription sent since. A stream the runner ends (the
@@ -299,7 +304,10 @@ impl Live {
                 Ok(frames) if frames.is_empty() => return,
                 Ok(frames) => current.frames.extend(frames),
                 Err(error) => {
-                    current.ended = Some(error.to_string());
+                    // The wire ends the stream with a `transient` error frame
+                    // (`wire::subscribe_stream`), and a reader subscribes again.
+                    current.ended = Some(json!({"error": {"code": "transient",
+                        "message": error.to_string()}}));
                     current.subscription = None;
                     self.attach(rig, json!({})).await;
                 }
@@ -425,7 +433,8 @@ impl Case {
         self.call_as(rig, &binding, name, method, params).await
     }
 
-    /// Call `method` with `params` as `binding`, and record the reply as `name`.
+    /// Call `method` with `params` as `binding`, and record the reply as `name`: the reply,
+    /// or for a refusal, the body of the error frame the wire answers it with.
     async fn call_as(
         &mut self,
         rig: &Rig,
@@ -438,15 +447,11 @@ impl Case {
         let reply = match rig.runner.dispatch(binding, body.as_bytes()).await {
             Ok(text) => serde_json::from_str(&text).unwrap(),
             Err(refusal) => {
-                let reference = binding.session_ref().unwrap();
                 self.expect(
                     false,
-                    format!(
-                        "{name}: {method} {params} refused: {refusal:?}; the runner holds {:?}",
-                        rig.runner.stored_mids(&reference)
-                    ),
+                    format!("{name}: {method} {params} refused: {refusal:?}"),
                 );
-                json!({"refused": format!("{refusal:?}")})
+                serde_json::to_value(&refusal).unwrap()
             }
         };
         self.keep(name, &reply);
@@ -472,7 +477,10 @@ impl Case {
             let status = rig
                 .call(&binding, "run.status", json!({"run_id": run}))
                 .await;
-            if !matches!(status["state"].as_str(), Some("pending" | "active" | "paused")) {
+            if !matches!(
+                status["state"].as_str(),
+                Some("pending" | "active" | "paused")
+            ) {
                 break;
             }
             assert!(
@@ -490,8 +498,9 @@ impl Case {
     }
 
     /// Record the pages a reader reads at the case's end: `session.read` with display
-    /// facts, and `session.history` raw and in display form, in each media mode; the
-    /// session's head; and every frame the subscription was sent.
+    /// facts and raw `session.history`, each in every media mode, and `session.history` in
+    /// display form, which takes no `media` (display rows describe media and never inline
+    /// it); the session's head; and every frame the subscription was sent.
     async fn pages(&mut self, rig: &Rig) {
         for (mode, media) in MEDIA {
             let with = |mut params: Value| {
@@ -514,14 +523,14 @@ impl Case {
                 with(json!({"limit": 100})),
             )
             .await;
-            self.call(
-                rig,
-                &format!("session-history-display-{mode}.json"),
-                "session.history",
-                with(json!({"limit": 100, "form": "display"})),
-            )
-            .await;
         }
+        self.call(
+            rig,
+            "session-history-display.json",
+            "session.history",
+            json!({"limit": 100, "form": "display"}),
+        )
+        .await;
         self.call(rig, "session-head.json", "session.head", json!({}))
             .await;
         self.live.take(rig).await;
@@ -576,7 +585,10 @@ async fn text_and_reasoning(rig: &Rig, routed: &Routed) -> Case {
             json!({"prompt": "Answer again, briefly.", "send_id": "text-2"}),
         )
         .await;
-    case.expect(second["state"] == "completed", format!("second run: {second}"));
+    case.expect(
+        second["state"] == "completed",
+        format!("second run: {second}"),
+    );
     case.pages(rig).await;
     let read = case.entries_of("session-read-inline.json");
     let stored = read.iter().find(|entry| entry["mid"] == "msg_text_unshown");
@@ -590,7 +602,7 @@ async fn text_and_reasoning(rig: &Rig, routed: &Routed) -> Case {
         }),
         format!("no read entry holds the empty thinking block: {stored:?}"),
     );
-    let rows = case.entries_of("session-history-display-inline.json");
+    let rows = case.entries_of("session-history-display.json");
     let row = rows.iter().find(|entry| entry["mid"] == "msg_text_unshown");
     case.expect(
         row.is_some_and(|entry| {
@@ -608,7 +620,8 @@ async fn text_and_reasoning(rig: &Rig, routed: &Routed) -> Case {
 /// Case 2: a call of each outcome, one run each, on a session whose step limit is two: a
 /// call that runs and succeeds, a call of a tool the session doesn't offer (Claude Code
 /// answers it with an error), a run whose second step's call is refused unrun at the
-/// step limit, and a call stopped while it runs.
+/// step limit, and a call stopped while it runs, read before and after a further run
+/// sends what Claude Code stored for it.
 async fn tool_outcomes(rig: &Rig, routed: &Routed) -> Case {
     let mut case = Case::open(rig, "02-tool-outcomes", "cc-pages-tools").await;
     let owner = case.owner();
@@ -630,7 +643,10 @@ async fn tool_outcomes(rig: &Rig, routed: &Routed) -> Case {
                 "plan": plan(), "stop_when": {"max_steps": 2}}),
         )
         .await;
-    case.expect(status["state"] == "completed", format!("succeeded: {status}"));
+    case.expect(
+        status["state"] == "completed",
+        format!("succeeded: {status}"),
+    );
     runs.push(("succeeded", run));
     routed.answer([
         answer(
@@ -653,8 +669,18 @@ async fn tool_outcomes(rig: &Rig, routed: &Routed) -> Case {
     case.expect(status["state"] == "completed", format!("failed: {status}"));
     runs.push(("failed", run));
     routed.answer([
-        calls_echo("msg_tools_step_one", None, "toolu_tools_step_one", json!({"text": "one"})),
-        calls_echo("msg_tools_step_two", None, "toolu_tools_step_two", json!({"text": "two"})),
+        calls_echo(
+            "msg_tools_step_one",
+            None,
+            "toolu_tools_step_one",
+            json!({"text": "one"}),
+        ),
+        calls_echo(
+            "msg_tools_step_two",
+            None,
+            "toolu_tools_step_two",
+            json!({"text": "two"}),
+        ),
     ]);
     let (run, status) = case
         .run(
@@ -663,7 +689,10 @@ async fn tool_outcomes(rig: &Rig, routed: &Routed) -> Case {
             json!({"prompt": "Call echo as often as you can.", "send_id": "tools-step-limit"}),
         )
         .await;
-    case.expect(status["state"] == "max_steps", format!("step limit: {status}"));
+    case.expect(
+        status["state"] == "max_steps",
+        format!("step limit: {status}"),
+    );
     runs.push(("step-limit", run));
     let gate = hold_echo(rig);
     routed.answer([calls_echo(
@@ -687,6 +716,27 @@ async fn tool_outcomes(rig: &Rig, routed: &Routed) -> Case {
     release_echo(rig);
     case.expect(status["state"] == "cancelled", format!("stopped: {status}"));
     runs.push(("stopped", run));
+    // Read right after the stop: the stopped call is stored, its result not yet.
+    case.call(
+        rig,
+        "session-read-after-stop.json",
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 100, "include_display_facts": true}),
+    )
+    .await;
+    // The next run's request carries what Claude Code stored for the stopped call.
+    routed.answer([says("msg_tools_after_stop", "Stopped, as asked.")]);
+    let (_, status) = case
+        .run(
+            rig,
+            &owner,
+            json!({"prompt": "Did that stop?", "send_id": "tools-after-stop"}),
+        )
+        .await;
+    case.expect(
+        status["state"] == "completed",
+        format!("after the stop: {status}"),
+    );
     let mut listed = Vec::new();
     for (label, run) in &runs {
         let calls = settled_calls(rig, &owner, run).await;
@@ -707,17 +757,53 @@ async fn tool_outcomes(rig: &Rig, routed: &Routed) -> Case {
                 vec![json!("succeeded")],
                 vec![json!("failed")],
                 vec![json!("succeeded"), json!("not_executed")],
-                vec![json!("cancelled")],
+                vec![json!("failed")],
             ],
         format!("the runs' calls: {listed:?}"),
     );
     case.pages(rig).await;
-    let rows = case.kept("session-history-display-inline.json").to_string();
+    // Only the calls no tool answered say why, on reads and display rows alike.
+    let expected = vec![
+        (json!("toolu_tools_echo"), Value::Null),
+        (json!("toolu_tools_missing"), Value::Null),
+        (json!("toolu_tools_step_one"), Value::Null),
+        (json!("toolu_tools_step_two"), json!("not_executed")),
+        (json!("toolu_tools_held"), json!("cancelled")),
+    ];
+    let read = unanswered_marks(&case.kept("session-read-inline.json"));
+    case.expect(read == expected, format!("tool times: {read:?}"));
+    let rows = unanswered_marks(&case.kept("session-history-display.json"));
+    case.expect(rows == expected, format!("display rows: {rows:?}"));
+    let stopped: Vec<&Value> = case
+        .live
+        .events()
+        .into_iter()
+        .filter(|event| {
+            event["type"] == "tool_finished" && event["tool_call_id"] == "toolu_tools_held"
+        })
+        .collect();
     case.expect(
-        rows.contains("\"unanswered\""),
-        "no display row names a call `unanswered`",
+        stopped.len() == 1 && stopped[0]["outcome"] == "cancelled",
+        format!("the stopped call's live finish: {stopped:?}"),
     );
     case
+}
+
+/// Each tool call `page` shows and its `unanswered` mark, as `(tool_call_id, unanswered)`:
+/// from a read's tool times, or a display page's tool call parts.
+fn unanswered_marks(page: &Value) -> Vec<(Value, Value)> {
+    let mut marks = Vec::new();
+    for entry in page["messages"].as_array().into_iter().flatten() {
+        for time in entry["tool_times"].as_array().into_iter().flatten() {
+            marks.push((time["tool_call_id"].clone(), time["unanswered"].clone()));
+        }
+        for part in entry["row"]["parts"].as_array().into_iter().flatten() {
+            if part["type"] == "tool_call" {
+                marks.push((part["tool_call_id"].clone(), part["unanswered"].clone()));
+            }
+        }
+    }
+    marks
 }
 
 /// Case 3: a photo and a file, each uploaded as Occipital uploads them and sent with a
@@ -737,7 +823,10 @@ async fn photo_and_file(rig: &Rig, routed: &Routed) -> Case {
     case.expect(status["state"] == "completed", format!("hello: {status}"));
     let photo = decoded(PNG);
     let id = upload(rig, &owner, "image/png", &photo).await;
-    routed.answer([says("msg_media_photo", "A tiny test image, two pixels square.")]);
+    routed.answer([says(
+        "msg_media_photo",
+        "A tiny test image, two pixels square.",
+    )]);
     let (_, status) = case
         .run(
             rig,
@@ -826,7 +915,10 @@ async fn notes(rig: &Rig, routed: &Routed) -> Case {
     let asked = received(routed).len();
     let echoes = rig.echo_keys().len();
     let run = rig
-        .start_run(&owner, json!({"prompt": "Call echo.", "send_id": "notes-run"}))
+        .start_run(
+            &owner,
+            json!({"prompt": "Call echo.", "send_id": "notes-run"}),
+        )
         .await;
     rig.wait_for_echoes(echoes + 1).await;
     case.call_as(
@@ -840,7 +932,10 @@ async fn notes(rig: &Rig, routed: &Routed) -> Case {
     gate.add_permits(1);
     let status = case.ended(rig, &run).await;
     release_echo(rig);
-    case.expect(status["state"] == "completed", format!("noted run: {status}"));
+    case.expect(
+        status["state"] == "completed",
+        format!("noted run: {status}"),
+    );
     let sent = received(routed)[asked..].to_vec();
     case.expect(
         sent.first()
@@ -904,7 +999,10 @@ async fn model_switch(rig: &Rig, routed: &Routed) -> Case {
             send["plan"] = plan();
         }
         let (run, status) = case.run(rig, &owner, send).await;
-        case.expect(status["state"] == "completed", format!("run {}: {status}", at + 1));
+        case.expect(
+            status["state"] == "completed",
+            format!("run {}: {status}", at + 1),
+        );
         case.keep(&format!("run-status-{}.json", at + 1), &status);
         case.call(
             rig,
@@ -955,7 +1053,10 @@ async fn legacy_upgrade(rig: &mut Rig) -> Case {
                 "model": model(), "plan": plan()}),
         )
         .await;
-    case.expect(status["state"] == "completed", format!("echo run: {status}"));
+    case.expect(
+        status["state"] == "completed",
+        format!("echo run: {status}"),
+    );
     let (_, status) = case
         .run(
             rig,
@@ -963,7 +1064,10 @@ async fn legacy_upgrade(rig: &mut Rig) -> Case {
             json!({"prompt": "[[script:plain]] Now answer plainly.", "send_id": "legacy-2"}),
         )
         .await;
-    case.expect(status["state"] == "completed", format!("plain run: {status}"));
+    case.expect(
+        status["state"] == "completed",
+        format!("plain run: {status}"),
+    );
     let before = case
         .call(
             rig,
@@ -981,7 +1085,7 @@ async fn legacy_upgrade(rig: &mut Rig) -> Case {
     .await;
     case.call(
         rig,
-        "session-history-display-inline-before-upgrade.json",
+        "session-history-display-before-upgrade.json",
         "session.history",
         json!({"limit": 100, "form": "display"}),
     )
@@ -1122,7 +1226,10 @@ async fn notices_and_marks(rig: &Rig, routed: &Routed) -> Case {
     gate.add_permits(1);
     let status = case.ended(rig, &run).await;
     release_echo(rig);
-    case.expect(status["state"] == "completed", format!("ridden run: {status}"));
+    case.expect(
+        status["state"] == "completed",
+        format!("ridden run: {status}"),
+    );
     for (send_id, text, marks) in [
         (
             "core-notice",
@@ -1144,7 +1251,10 @@ async fn notices_and_marks(rig: &Rig, routed: &Routed) -> Case {
             send[mark] = value.clone();
         }
         let (_, status) = case.run(rig, &owner, send).await;
-        case.expect(status["state"] == "completed", format!("{send_id}: {status}"));
+        case.expect(
+            status["state"] == "completed",
+            format!("{send_id}: {status}"),
+        );
     }
     case.pages(rig).await;
     let read = case.entries_of("session-read-inline.json");
@@ -1284,13 +1394,19 @@ async fn long_call(rig: &Rig, routed: &Routed) -> Case {
             json!({"run_id": run}),
         )
         .await;
-    case.expect(status["state"] == "active", format!("mid-call run: {status}"));
+    case.expect(
+        status["state"] == "active",
+        format!("mid-call run: {status}"),
+    );
     let mut mid = Live::open(rig, &owner, json!({"from": "live"})).await;
     mid.take(rig).await;
     gate.add_permits(1);
     let status = case.ended(rig, &run).await;
     release_echo(rig);
-    case.expect(status["state"] == "completed", format!("long call: {status}"));
+    case.expect(
+        status["state"] == "completed",
+        format!("long call: {status}"),
+    );
     mid.until_ended(rig, &run).await;
     let replayed = mid
         .events()
@@ -1303,48 +1419,73 @@ async fn long_call(rig: &Rig, routed: &Routed) -> Case {
     case
 }
 
-/// Case 11: a call whose arguments are over 2,048 bytes and whose output is about 100 KB,
-/// read in display form with the app limits, and each of the two messages read exactly.
-async fn long_payloads(rig: &Rig, routed: &Routed) -> Case {
-    let mut case = Case::open(rig, "11-long-payloads", "cc-pages-long-payloads").await;
-    let owner = case.owner();
+/// The text of a tool's output of at least `bytes` bytes, in numbered lines.
+fn long_output(bytes: usize) -> String {
     let mut output = String::new();
     let mut line = 1;
-    while output.len() < 100_000 {
+    while output.len() < bytes {
         output.push_str(&format!(
             "line {line:05}: the tool's output goes on, and on, and on.\n"
         ));
         line += 1;
     }
+    output
+}
+
+/// Case 11: long payloads, in two runs. The first calls `echo` with arguments over 2,048
+/// bytes, and the tool answers about 100 KB: more than the module's tool lane takes back
+/// for a tool that doesn't answer in `tool-result/v1` (64 KiB), so the call's result is the
+/// lane's `tool_result_too_large` error. The second's tool answers about 60 KB, which is
+/// stored whole. Both are read in display form with the app limits, and the long call, the
+/// refused result and the stored long result are each read exactly.
+async fn long_payloads(rig: &Rig, routed: &Routed) -> Case {
+    let mut case = Case::open(rig, "11-long-payloads", "cc-pages-long-payloads").await;
+    let owner = case.owner();
     let argument = "a long argument, word after word; ".repeat(90);
     assert!(argument.len() > 2_048);
     let key = ("prefrontal-core".to_owned(), "echo".to_owned());
     let usual = rig.provider.tool_replies.lock().unwrap().get(&key).cloned();
-    rig.provider.tool_replies.lock().unwrap().insert(
-        key.clone(),
-        json!({"content": [{"type": "text", "text": output}]}),
-    );
-    routed.answer([
-        calls_echo(
+    let runs = [
+        (
+            "long-args",
+            100_000,
             "msg_long_args",
-            Some("Calling echo with a long argument."),
             "toolu_long_args",
             json!({"text": argument}),
+            "Call echo with a long argument.",
         ),
-        says("msg_long_output_read", "That output was long."),
-    ]);
-    let (_, status) = case
-        .run(
-            rig,
-            &owner,
-            json!({"prompt": "Call echo with a long argument.", "send_id": "long-payloads",
-                "model": model(), "plan": plan()}),
-        )
-        .await;
+        (
+            "long-output",
+            60_000,
+            "msg_long_output",
+            "toolu_long_output",
+            json!({"text": "print a lot"}),
+            "Call echo for a long output.",
+        ),
+    ];
+    for (at, (send_id, bytes, id, call, input, prompt)) in runs.into_iter().enumerate() {
+        rig.provider.tool_replies.lock().unwrap().insert(
+            key.clone(),
+            json!({"content": [{"type": "text", "text": long_output(bytes)}]}),
+        );
+        routed.answer([
+            calls_echo(id, Some("Calling echo."), call, input),
+            says(&format!("{id}_read"), "That output was long."),
+        ]);
+        let mut send = json!({"prompt": prompt, "send_id": send_id});
+        if at == 0 {
+            send["model"] = model();
+            send["plan"] = plan();
+        }
+        let (_, status) = case.run(rig, &owner, send).await;
+        case.expect(
+            status["state"] == "completed",
+            format!("{send_id}: {status}"),
+        );
+    }
     if let Some(usual) = usual {
         rig.provider.tool_replies.lock().unwrap().insert(key, usual);
     }
-    case.expect(status["state"] == "completed", format!("long payloads: {status}"));
     case.pages(rig).await;
     let limited = case
         .call(
@@ -1361,26 +1502,30 @@ async fn long_payloads(rig: &Rig, routed: &Routed) -> Case {
     );
     case.expect(
         limited.contains("\"truncated\":true"),
-        "the call's result wasn't cut at the app limits",
+        "the long result wasn't cut at the app limits",
     );
     let read = case.entries_of("session-read-inline.json");
-    let call = read
-        .iter()
-        .find(|entry| entry["mid"] == "msg_long_args")
-        .map(|entry| entry["ordinal"].clone());
-    let result = read
-        .iter()
-        .find(|entry| {
+    let ordinal_of = |find: &dyn Fn(&Value) -> bool| {
+        read.iter()
+            .find(|entry| find(entry))
+            .map(|entry| entry["ordinal"].clone())
+    };
+    let result_of = |call: &'static str| {
+        move |entry: &Value| {
             entry["message"]["content"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|block| block["tool_use_id"] == "toolu_long_args")
-        })
-        .map(|entry| entry["ordinal"].clone());
-    case.expect(call.is_some(), "the long call's message wasn't read");
-    case.expect(result.is_some(), "the long result's message wasn't read");
-    for (name, ordinal) in [("call", call), ("result", result)] {
+                .any(|block| block["tool_use_id"] == call)
+        }
+    };
+    let exact = [
+        ("call", ordinal_of(&|entry| entry["mid"] == "msg_long_args")),
+        ("refused-result", ordinal_of(&result_of("toolu_long_args"))),
+        ("result", ordinal_of(&result_of("toolu_long_output"))),
+    ];
+    for (name, ordinal) in exact {
+        case.expect(ordinal.is_some(), format!("no {name} message was read"));
         if let Some(ordinal) = ordinal {
             case.call(
                 rig,
@@ -1391,6 +1536,18 @@ async fn long_payloads(rig: &Rig, routed: &Routed) -> Case {
             .await;
         }
     }
+    let refused = case
+        .kept("session-read-exact-refused-result.json")
+        .to_string();
+    case.expect(
+        refused.contains("tool_result_too_large"),
+        "the 100 KB output wasn't refused as too large",
+    );
+    let stored = case.kept("session-read-exact-result.json").to_string();
+    case.expect(
+        stored.contains("line 00001") && stored.len() > 60_000,
+        "the 60 KB output wasn't stored whole",
+    );
     case
 }
 
@@ -1539,7 +1696,10 @@ async fn stop_all(rig: &Rig, routed: &Routed) -> Case {
     rig.provider.stop_session.lock().unwrap().clear();
     rig.provider.stop_replies.lock().unwrap().clear();
     case.keep("run-status.json", &status);
-    case.expect(status["state"] == "cancelled", format!("stopped run: {status}"));
+    case.expect(
+        status["state"] == "cancelled",
+        format!("stopped run: {status}"),
+    );
     case.expect(
         reply["providers"][0]["outcome"] == "answered",
         format!("the stop's reply: {reply}"),
@@ -1587,6 +1747,9 @@ fn write_set(cases: Vec<Case>) {
         .iter()
         .flat_map(|case| case.failed.iter().cloned())
         .collect();
+    for failure in &failed {
+        eprintln!("expected and not seen: {failure}");
+    }
     let mut files: Vec<(String, String)> = cases
         .into_iter()
         .flat_map(|case| {
