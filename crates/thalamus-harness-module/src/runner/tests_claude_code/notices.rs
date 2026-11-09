@@ -199,10 +199,11 @@ async fn a_send_rides_the_result_a_request_first_sends_and_reads_serve_it_as_a_n
         json!({"type": "notice_delivered", "mid": result_mid, "part": 0, "call_key": CALL_KEY,
             "send_id": send_id, "sender": "notifier", "text": text})
     };
-    assert_eq!(
-        delivered,
-        [event("ride-1", "RIDE TEXT"), event("note-1", "NOTE TEXT")]
-    );
+    // A turn note's event names the form it went out in, as its read fact does; a ride's
+    // leaves it out, which means `tool_result`.
+    let mut note = event("note-1", "NOTE TEXT");
+    note["delivered_as"] = json!("turn_system");
+    assert_eq!(delivered, [event("ride-1", "RIDE TEXT"), note]);
     let display = rig
         .call("session.history", json!({"form": "display", "limit": 50}))
         .await;
