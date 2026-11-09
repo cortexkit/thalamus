@@ -238,10 +238,12 @@ fn schema_ahead_is_refused_without_opening_ledger() {
         .err()
         .expect("schema-ahead store was admitted")
         .to_string();
+    // The start's compatibility preflight reads the chain versions before the ledger
+    // opens, so the refusal names the chain and both versions in its words.
     assert!(
-        error.contains("SchemaAhead")
-            && error.contains("recorded: 6")
-            && error.contains("supported: 5"),
+        error.contains("harness_ledger")
+            && error.contains("version 6")
+            && error.contains("up to 5"),
         "{error}"
     );
 }
