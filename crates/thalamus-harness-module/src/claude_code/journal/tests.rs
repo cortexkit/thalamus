@@ -224,6 +224,42 @@ fn a_reader_following_the_file_as_it_grows_gives_the_same_ids() {
     assert_eq!(seen_requests, 6);
 }
 
+/// Lines one reader's refresh took in are still news to the host's pass over the journal
+/// ([`Journal::take_grown`]): a read for the gateway or the session's compaction that
+/// refreshes first doesn't hide a new prompt from the pass that hands it to the runner.
+/// A line cut in two is no news until its end is written, and news is told once.
+#[test]
+fn lines_another_reader_took_in_are_news_to_the_next_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read-by-others.jsonl");
+    let mut journal = Journal::new(&path);
+    assert!(!journal.take_grown(), "no file yet");
+    let mut out = std::fs::File::create(&path).unwrap();
+    let (first, rest) = SESSION.split_at(SESSION.find('\n').unwrap() + 1);
+    out.write_all(first.as_bytes()).unwrap();
+    out.write_all(&rest.as_bytes()[..5]).unwrap();
+    out.flush().unwrap();
+    // Another reader refreshes first; the pass's own refresh then reads nothing new.
+    assert!(journal.refresh().unwrap());
+    assert!(!journal.refresh().unwrap());
+    assert!(
+        journal.take_grown(),
+        "the pass missed the line another reader read"
+    );
+    assert!(!journal.take_grown(), "the same lines were news twice");
+    // More of the cut line, still without its end: no news.
+    out.write_all(&rest.as_bytes()[5..6]).unwrap();
+    out.flush().unwrap();
+    assert!(!journal.refresh().unwrap());
+    assert!(!journal.take_grown(), "half a line was news");
+    // The rest of the cut line, read by another reader first again.
+    let end = rest.find('\n').unwrap() + 1;
+    out.write_all(&rest.as_bytes()[6..end]).unwrap();
+    out.flush().unwrap();
+    assert!(journal.refresh().unwrap());
+    assert!(journal.take_grown());
+}
+
 #[test]
 fn a_prompt_lands_in_the_first_request_that_carried_it() {
     let dir = tempfile::tempdir().unwrap();

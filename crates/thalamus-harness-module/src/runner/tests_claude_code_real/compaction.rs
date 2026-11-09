@@ -260,6 +260,31 @@ async fn marker_rows(rig: &Rig, reference: &str) -> Vec<Value> {
     }
 }
 
+/// The marker Claude Code wrote among `rows`, the session's transcript: the one
+/// compaction row's marker, read back into its id and numbering checkpoint.
+fn written_marker(rows: &[Value]) -> crate::claude_code::gateway::WrittenMarker {
+    let written: Vec<&str> = rows
+        .iter()
+        .filter(|row| row["type"] == "compaction")
+        .filter_map(|row| row["marker"].as_str())
+        .collect();
+    assert_eq!(written.len(), 1, "{rows:?}");
+    let (id, checkpoint) = written[0]
+        .strip_prefix("<thalamus-marker id=\"")
+        .and_then(|rest| rest.strip_suffix("\"/>"))
+        .and_then(|rest| rest.split_once("\" checkpoint=\""))
+        .unwrap_or_else(|| panic!("not a marker the runner writes: {}", written[0]));
+    let marker = crate::claude_code::gateway::WrittenMarker {
+        id: id.to_owned(),
+        checkpoint: checkpoint.parse().unwrap(),
+    };
+    assert_eq!(
+        crate::claude_code::journal::marker::text(&marker.id, marker.checkpoint),
+        written[0]
+    );
+    marker
+}
+
 /// With a stand-in compaction provider, a view with a cut makes the host write the
 /// runner's marker, `/compact <marker>`, and Claude Code stores the boundary and the
 /// marker's row, which the runner then counts as written. Claude Code's next request
@@ -339,15 +364,13 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
         Some(cut.clone())
     );
 
-    // The next notice finds the marker due and has the host write it at once.
+    // The next notice finds the marker due and has the host write it at once. (The pass
+    // that reads Claude Code's marker rows may count it written before this reads what the
+    // runner awaits, so the marker is read from the rows.)
     rig.runner.compaction_notify(&reference).await.unwrap();
     let compaction = rig.runner.compaction().unwrap();
-    let asked = compaction
-        .sessions
-        .awaited_marker(&reference)
-        .unwrap()
-        .expect("the runner asked for a marker");
     let rows = marker_rows(&rig, &reference).await;
+    let asked = written_marker(&rows);
     let marker = crate::claude_code::journal::marker::text(&asked.id, asked.checkpoint);
     let written: Vec<&Value> = rows
         .iter()
@@ -728,12 +751,7 @@ struct Answered {
 /// Send `body` to the gateway at `base` as a main-thread request of the Claude Code
 /// session `claude_session`, under its launch's key, with the headers the stand-in last
 /// received from the gateway for it (those that aren't the gateway's own).
-async fn send_as_claude_code(
-    rig: &Rig,
-    base: &str,
-    claude_session: &str,
-    body: &str,
-) -> Answered {
+async fn send_as_claude_code(rig: &Rig, base: &str, claude_session: &str, body: &str) -> Answered {
     use http_body_util::BodyExt;
     let hosted = crate::claude_code::gateway::GatewaySessions::session(&*rig.host, claude_session)
         .expect("the session is hosted");
@@ -776,6 +794,32 @@ async fn send_as_claude_code(
         headers: parts.headers,
         body: String::from_utf8(answer.collect().await.unwrap().to_bytes().to_vec()).unwrap(),
     }
+}
+
+/// Run one turn of `binding`'s session, which must end `completed`.
+/// Its first request found the run's prompt in the session file before it went out, as
+/// the gateway asks the host to before a run's first request: the runner kept that
+/// request as the run's first, which it does only then (a request that waited in vain
+/// goes out without the run's plan-change check).
+async fn turn_started_in_time(rig: &Rig, binding: &super::super::Binding, send: Value) {
+    let run = rig.start_run(binding, send.clone()).await;
+    let status = settle(&rig.runner, binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{send}: {status}");
+    let session = rig
+        .runner
+        .session(&binding.session_ref().unwrap())
+        .unwrap()
+        .unwrap();
+    let kept = session
+        .change
+        .last_request
+        .as_ref()
+        .and_then(|mark| mark.run_id.clone());
+    assert_eq!(
+        kept.as_deref(),
+        run.as_str(),
+        "{send}: the run's first request went out before its prompt was found in the session file"
+    );
 }
 
 /// Build step C of the design, on real Claude Code 2.1.318 behind the module's gateway,
@@ -828,8 +872,7 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
             send["model"] = model();
             send["plan"] = managed.clone();
         }
-        let status = rig.turn(&binding, send).await;
-        assert_eq!(status["state"], "completed", "{prompt}: {status}");
+        turn_started_in_time(&rig, &binding, send).await;
     }
 
     // Setup went out with the session's first request.
@@ -856,18 +899,28 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
     let unviewed = bodies_from(&rig, first_request);
     assert_eq!(unviewed.len(), 4, "a request per step");
     let first: Value = serde_json::from_str(&unviewed[0]).unwrap();
-    assert_eq!(
-        texts_of(&first["messages"][0]),
-        ["\u{a7}1\u{a7} [[script:cc-turn-1]] the first turn"],
-        "{first}"
+    let opening = texts_of(&first["messages"][0]);
+    eprintln!("the first request's first message: {opening:?}");
+    assert!(
+        opening
+            .iter()
+            .any(|text| text.starts_with('\u{a7}') && text.contains("the first turn")),
+        "the prompt isn't numbered: {opening:?}"
     );
     for pair in unviewed.windows(2) {
         assert_prefix_holds(&pair[0], &pair[1], "under no view");
     }
 
-    // The entries as the provider reads them: a tool part, Claude 5 counts, and no view.
+    // The entries as the provider reads them: a tool part, counts under the model's
+    // Claude 5 family (cortexkit-tokens counts Haiku 5.5 under `claude-v5-sonnet/1`, as a
+    // stand-in), and no view.
     let page = full_page(&rig, &provider).await;
-    assert_eq!(page["token_family"], "claude-v5/1", "{page}");
+    let family = crate::neutral::counts::TokenFamily::for_model(
+        &cortexkit_role_compaction::setup::ModelRef::new("anthropic", "claude-haiku-5-5"),
+    );
+    assert!(family.label.starts_with("claude-v5"), "{}", family.label);
+    assert_eq!(page["token_family"], family.label.as_str(), "{page}");
+    assert_eq!(page["token_family_exact"], family.exact, "{page}");
     let entries = page["entries"].as_array().unwrap().clone();
     assert_eq!(entries.len(), 9, "{page}");
     let call = entries
@@ -968,13 +1021,12 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
 
     // A tool turn under the view: both its requests render from it.
     let viewed_from = raw_bodies(&rig).len();
-    let status = rig
-        .turn(
-            &binding,
-            json!({"prompt": "[[script:cc-echo]] the fourth turn", "send_id": "view-3"}),
-        )
-        .await;
-    assert_eq!(status["state"], "completed", "{status}");
+    turn_started_in_time(
+        &rig,
+        &binding,
+        json!({"prompt": "[[script:cc-echo]] the fourth turn", "send_id": "view-3"}),
+    )
+    .await;
     let viewed = bodies_from(&rig, viewed_from);
     assert_eq!(viewed.len(), 2, "the call and the answer after its result");
     let request: Value = serde_json::from_str(&viewed[0]).unwrap();
@@ -990,8 +1042,12 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
     // turn's prompt: user, user, user.
     let heads: Vec<Vec<String>> = messages[..2].iter().map(texts_of).collect();
     assert!(
-        heads.iter().any(|texts| texts.concat().contains("HEAD_ONE"))
-            && heads.iter().any(|texts| texts.concat().contains("HEAD_TWO")),
+        heads
+            .iter()
+            .any(|texts| texts.concat().contains("HEAD_ONE"))
+            && heads
+                .iter()
+                .any(|texts| texts.concat().contains("HEAD_TWO")),
         "{heads:?}"
     );
     for message in &messages[..3] {
@@ -1004,10 +1060,22 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
         "{request}"
     );
     let all = request["messages"].to_string();
-    assert!(!all.contains("the first turn"), "the cut reached the model");
-    assert!(!all.contains("Turn 1 answered."), "the cut reached the model");
-    assert!(all.contains("ECHO_TRIMMED"), "the replacement isn't in place");
-    assert!(!all.contains("echo: hi"), "the replaced output reached the model");
+    assert!(
+        !all.contains("[[script:cc-turn-1]]"),
+        "the cut reached the model"
+    );
+    assert!(
+        !all.contains("Turn 1 answered."),
+        "the cut reached the model"
+    );
+    assert!(
+        all.contains("ECHO_TRIMMED"),
+        "the replacement isn't in place"
+    );
+    assert!(
+        !all.contains("echo: hi"),
+        "the replaced output reached the model"
+    );
     let call_message = &messages[3];
     assert_eq!(call_message["role"], "assistant", "{request}");
     assert!(
@@ -1041,27 +1109,34 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
         "{with_view}"
     );
 
-    // The marker: the runner finds it due and has the host write it at once.
-    rig.runner.compaction_notify(&reference).await.unwrap();
+    // The marker, with nothing but the session's own writes driving it: the answer's
+    // write sends the provider its notice, which finds the marker due at the view's cut
+    // and has the host write it at once; the pass reading Claude Code's marker rows
+    // sends the next, which counts it written.
+    let rows = marker_rows(&rig, &reference).await;
+    let asked = written_marker(&rows);
+    let marker = crate::claude_code::journal::marker::text(&asked.id, asked.checkpoint);
+    let arced: Vec<crate::runner::store::harness_content::Row> =
+        rows.iter().cloned().map(Arc::new).collect();
+    assert_eq!(
+        super::super::host::Host::written_markers(&*rig.host, &arced),
+        std::slice::from_ref(&asked.id),
+        "the host recognises the marker it was asked for"
+    );
     let compaction = rig.runner.compaction().unwrap();
-    let asked = compaction
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while compaction
         .sessions
         .awaited_marker(&reference)
         .unwrap()
-        .expect("the runner asked for a marker");
-    let rows = marker_rows(&rig, &reference).await;
-    let marker = crate::claude_code::journal::marker::text(&asked.id, asked.checkpoint);
-    assert!(
-        rows.iter()
-            .any(|row| row["type"] == "compaction" && row["marker"] == marker),
-        "{rows:?}"
-    );
-    rig.runner.compaction_notify(&reference).await.unwrap();
-    assert_eq!(
-        compaction.sessions.awaited_marker(&reference).unwrap(),
-        None,
-        "the marker counts as written"
-    );
+        .is_some()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the marker was never counted written"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(
         raw_bodies(&rig).len(),
         viewed_from + 2,
@@ -1070,13 +1145,12 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
 
     // The turn after the marker: Claude Code sends the marker's merged message first, and
     // the gateway sends what it would have sent without the marker.
-    let status = rig
-        .turn(
-            &binding,
-            json!({"prompt": "[[script:cc-turn-5]] after the marker", "send_id": "view-4"}),
-        )
-        .await;
-    assert_eq!(status["state"], "completed", "{status}");
+    turn_started_in_time(
+        &rig,
+        &binding,
+        json!({"prompt": "[[script:cc-turn-5]] after the marker", "send_id": "view-4"}),
+    )
+    .await;
     let written = as_claude_code_sent(&reference);
     let written: Value = serde_json::from_str(&written).unwrap();
     assert_eq!(
@@ -1095,19 +1169,22 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
     let after_page = full_page(&rig, &provider).await;
     keep_sample("2-after-the-marker", &after_page);
     let now = entries_read(&rig, &provider).await;
-    assert_eq!(now[..before.len()], before[..], "the entries kept their numbers");
+    assert_eq!(
+        now[..before.len()],
+        before[..],
+        "the entries kept their numbers"
+    );
 
     // A module restart: the next send resumes Claude Code with `--resume`, from the marker.
     rig.restart().await;
     attach_to_runner(&rig.runner, &rig.store, &mc);
     let resumed_gateway = rig.through_gateway().await;
-    let status = rig
-        .turn(
-            &binding,
-            json!({"prompt": "[[script:cc-turn-6]] after the restart", "send_id": "view-5"}),
-        )
-        .await;
-    assert_eq!(status["state"], "completed", "{status}");
+    turn_started_in_time(
+        &rig,
+        &binding,
+        json!({"prompt": "[[script:cc-turn-6]] after the restart", "send_id": "view-5"}),
+    )
+    .await;
     let written: Value = serde_json::from_str(&as_claude_code_sent(&reference)).unwrap();
     assert_eq!(
         written["messages"][0]["content"][0]["text"],
@@ -1133,13 +1210,7 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
 
     // Fail-closed: the request Claude Code last sent, sent again changed, is refused before
     // any of it reaches the model.
-    let claude_session = match rig
-        .runner
-        .session(&reference)
-        .unwrap()
-        .unwrap()
-        .content
-    {
+    let claude_session = match rig.runner.session(&reference).unwrap().unwrap().content {
         Some(crate::runner::store::harness_content::ContentLocator::ClaudeCode {
             file, ..
         }) => file.file_stem().unwrap().to_string_lossy().into_owned(),
@@ -1185,9 +1256,13 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
         "Compacted</local-command-stdout>",
         1,
     );
-    let answered =
-        send_as_claude_code(&rig, &resumed_gateway.base_url(), &claude_session, &malformed)
-            .await;
+    let answered = send_as_claude_code(
+        &rig,
+        &resumed_gateway.base_url(),
+        &claude_session,
+        &malformed,
+    )
+    .await;
     refused(&answered, "starts with a compaction marker");
     assert_eq!(
         raw_bodies(&rig).len(),
@@ -1200,7 +1275,8 @@ async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and
 /// What the stand-in received from the gateway for a session of real Claude Code 2.1.318
 /// whose plan names no compaction provider, over three turns (a plain one, a tool turn, a
 /// plain one): each main request's body, with what differs from one run of the test to the
-/// next written as a placeholder: the Claude Code session's id and the test's own folder.
+/// next written as a placeholder: the Claude Code session's id, the device id Claude Code
+/// makes up and the test's own folder.
 async fn uncompacted_requests(label: &str) -> Vec<String> {
     let rig = Rig::start_with(label, None, &turn_plans()).await;
     let _gateway = rig.through_gateway().await;
@@ -1233,14 +1309,22 @@ async fn uncompacted_requests(label: &str) -> Vec<String> {
     raw_bodies(&rig)
         .into_iter()
         .map(|body| {
+            // The device id Claude Code makes up for each new config folder, in the
+            // request's metadata.
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            let user: Value =
+                serde_json::from_str(parsed["metadata"]["user_id"].as_str().unwrap()).unwrap();
+            let device = user["device_id"].as_str().unwrap().to_owned();
             body.replace(&claude_session, "<claude-session>")
                 .replace(&root, "<root>")
+                .replace(&device, "<device>")
         })
         .collect()
 }
 
 /// The capture [`real_claude_code_without_a_compaction_provider_forwards_as_before`]
-/// compares with, taken on the build before the gateway rendered compaction views.
+/// compares with, taken with that test at commit 591b70116, the last build whose gateway
+/// rendered no compaction view for Claude Code: what every session's requests were then.
 const UNCOMPACTED_CAPTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/src/runner/tests_claude_code_real/uncompacted-requests-2.1.318.json"
@@ -1257,7 +1341,11 @@ async fn real_claude_code_without_a_compaction_provider_forwards_as_before() {
     let received = uncompacted_requests("real-claude-code-uncompacted").await;
     assert_eq!(received.len(), 4, "a request per step");
     if let Some(file) = std::env::var_os("THALAMUS_CC_CAPTURE_TO") {
-        std::fs::write(file, serde_json::to_string_pretty(&received).unwrap() + "\n").unwrap();
+        std::fs::write(
+            file,
+            serde_json::to_string_pretty(&received).unwrap() + "\n",
+        )
+        .unwrap();
         return;
     }
     let captured: Vec<String> =

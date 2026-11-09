@@ -1816,8 +1816,9 @@ impl ClaudeCodeHost {
             (state.busy, std::mem::take(&mut state.dirty), state.turns)
         };
         let mut journal = session.journal.lock().await;
+        // Lines another reader's refresh took in since the last pass are new to this pass.
         let grew = match journal.refresh() {
-            Ok(grew) => grew,
+            Ok(_) => journal.take_grown(),
             Err(error) => return self.hold_up(&runner, session, &error.to_string()),
         };
         // Checked on every pass, file grown or not: a journal entry that never comes is
@@ -2032,6 +2033,10 @@ impl ClaudeCodeHost {
         self.release(&runner, session);
         runner.host_reported(&session.reference).await;
         runner.settle_held_starts(&session.reference);
+        // The session's compaction provider hears of what the file holds now, as on the
+        // other hosts, and a marker due at its view's cut is asked for. A pass that read
+        // Claude Code's marker rows has the runner count that marker written.
+        runner.compaction_wrote(&session.reference);
     }
 
     /// The runner now holds the messages carrying the results of `session`'s calls among

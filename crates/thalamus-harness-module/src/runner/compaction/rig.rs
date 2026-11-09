@@ -449,7 +449,9 @@ impl Rig {
         let call_key = match self.shape {
             Shape::Opencode2 => format!("{}/call_{n}", mid(n)),
             Shape::Pi => format!("call_{n}"),
-            Shape::ClaudeCode => crate::neutral::claude_code::call_key(&mid(n), &format!("toolu_{n}")),
+            Shape::ClaudeCode => {
+                crate::neutral::claude_code::call_key(&mid(n), &format!("toolu_{n}"))
+            }
         };
         let send = json!({
             "send_id": send_id, "lineage": session.lineage, "fields": {},
@@ -723,7 +725,12 @@ impl crate::runner::host::Host for WindowHost {
             .unwrap()
             .iter()
             .filter(|row| mids.iter().any(|mid| row["id"] == *mid))
-            .map(|row| (row["id"].as_str().unwrap_or_default().to_owned(), row.clone()))
+            .map(|row| {
+                (
+                    row["id"].as_str().unwrap_or_default().to_owned(),
+                    row.clone(),
+                )
+            })
             .collect();
         self.messages.fetch_add(found.len(), Ordering::Relaxed);
         Ok(found)

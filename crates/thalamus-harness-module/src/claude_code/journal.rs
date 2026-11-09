@@ -240,6 +240,9 @@ pub struct Journal {
     read_to: u64,
     /// How many complete lines were read.
     lines: u64,
+    /// Whether lines were read since the host's last pass over the journal took them
+    /// ([`Self::take_grown`]), whoever's refresh read them.
+    grown: bool,
     messages: HashMap<Hash, Indexed>,
     /// Provider identities remain distinct even when their bodies are identical.
     assistant_ids: HashMap<Hash, Vec<String>>,
@@ -385,6 +388,20 @@ fn as_blocks(content: &Value) -> Vec<Value> {
         Value::Null => Vec::new(),
         other => vec![other.clone()],
     }
+}
+
+/// The hash the session's history names `message` by, a message of a request as Claude
+/// Code sent it: its [`message_hash`], or for the first message Claude Code sends after a
+/// compaction marker, the hash of that message without the marker and the command's
+/// records merged in front of it ([`marker::split`]), which is how the journal indexes it.
+pub fn entry_hash(message: &Value) -> String {
+    if message["role"] == "user" {
+        let blocks = as_blocks(&message["content"]);
+        if let Some((_, skip)) = marker::split(&blocks) {
+            return message_hash(&json!({"role": "user", "content": blocks[skip..].to_vec()}));
+        }
+    }
+    message_hash(message)
 }
 
 /// Claude Code's content hash of `message`: SHA-256 over its canonical JSON without cache
@@ -654,6 +671,7 @@ impl Journal {
             path,
             read_to: 0,
             lines: 0,
+            grown: false,
             messages: HashMap::new(),
             assistant_ids: HashMap::new(),
             assistant_bodies: HashMap::new(),
@@ -734,7 +752,17 @@ impl Journal {
             self.lines += 1;
         }
         self.read_to = start + complete as u64;
+        self.grown = true;
         Ok(true)
+    }
+
+    /// Whether any refresh read lines since this was last asked. Every reader of the
+    /// session refreshes the one journal (a read for the gateway, the history or the
+    /// session's compaction among them), so a refresh's own answer tells only the reader
+    /// that made it of new lines; the host's pass over the journal asks here, so lines
+    /// another reader took in are still news to it.
+    pub fn take_grown(&mut self) -> bool {
+        std::mem::take(&mut self.grown)
     }
 
     fn take_line(&mut self, bytes: &[u8], span: Span) {

@@ -37,7 +37,7 @@
 
 use super::request::encoded;
 use super::scan::{self, Edits, Malformed, Span};
-use crate::claude_code::journal::message_hash;
+use crate::claude_code::journal::entry_hash;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -496,7 +496,9 @@ fn plan_text_block(
 
 /// Each message's entry id and role, in order: Claude Code's content hash of the
 /// message, with `.<n>` for the n-th repeat of an identical earlier message, as the
-/// session file's request journal names them.
+/// session file's request journal names them. The first message after a compaction marker
+/// is named without the marker and the records merged into it ([`entry_hash`]), so the
+/// prompt it carries is named as the entry it is.
 fn entry_ids(sent: &Value) -> Vec<(String, String)> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     sent["messages"]
@@ -505,7 +507,7 @@ fn entry_ids(sent: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
         .iter()
         .map(|message| {
-            let hash = message_hash(message);
+            let hash = entry_hash(message);
             let repeats = seen.entry(hash.clone()).or_default();
             let id = if *repeats == 0 {
                 hash
@@ -711,7 +713,7 @@ mod tests {
     }
 
     fn id(message: &Value) -> String {
-        message_hash(message)
+        crate::claude_code::journal::message_hash(message)
     }
 
     fn rendered(body: &str, rendering: &Rendering) -> Result<(String, Vec<String>), Unrendered> {
@@ -1247,5 +1249,36 @@ mod tests {
             .unwrap()
             .push(json!({"role":"user","content":"next"}));
         assert_eq!(fresh_result(&prompt), None);
+    }
+
+    /// The first message Claude Code sends after a compaction marker merges the marker and
+    /// the command's records in front of the next prompt. The prompt it carries is named
+    /// as the session's history names it, without them: the run's prompt and the request's
+    /// first entry are that prompt's entry, so the run's start is found in the session file.
+    #[test]
+    fn the_prompt_merged_after_a_marker_is_named_as_its_entry() {
+        use crate::claude_code::journal::marker;
+        let text = marker::text("m1", 4);
+        let block = |text: String| json!({"type": "text", "text": text});
+        let prompt = json!({"type": "text", "text": "after the marker",
+            "cache_control": {"type": "ephemeral"}});
+        let sent = json!({"messages": [
+            {"role": "user", "content": [
+                block(format!("{text}\n")),
+                block(format!("{}\n", marker::CAVEAT)),
+                block(format!("{}\n", marker::command_record(&text))),
+                block(format!("{}\n", marker::COMPACTED)),
+                prompt.clone(),
+            ]},
+            {"role": "system", "content": []},
+        ]});
+        let entry = id(&json!({"role": "user", "content": [prompt]}));
+        assert_eq!(turn_prompt(&sent), Some(entry.clone()));
+        assert_eq!(first_entry(&sent), Some(entry));
+        // A message that only looks like one, its records not Claude Code's, is named whole.
+        let mut other = sent.clone();
+        other["messages"][0]["content"][3] =
+            block("<local-command-stdout>Compacted</local-command-stdout>\n".into());
+        assert_eq!(first_entry(&other), Some(id(&other["messages"][0])));
     }
 }
