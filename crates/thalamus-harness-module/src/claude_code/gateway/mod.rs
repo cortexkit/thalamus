@@ -23,12 +23,19 @@
 //!    the usage it reports (`stream.rs`).
 //!
 //! The module tells the gateway about its sessions through [`GatewaySessions`].
+//!
+//! A build with the `test-support` feature also has a pass-through mode for live tests
+//! (`pass_through.rs`): each request goes out with the credential Claude Code itself
+//! sent, from its own sign-in, in place of step 4. Every other step runs as above. A
+//! shipped build doesn't have the mode.
 
 mod anthropic;
 mod compaction;
 mod credential;
 mod forward;
 mod outbound;
+#[cfg(feature = "test-support")]
+mod pass_through;
 mod render;
 mod request;
 mod scan;
@@ -42,6 +49,10 @@ pub(crate) mod tests;
 
 pub use credential::Vault;
 pub use forward::Upstream;
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) use pass_through::ANSWERED;
+#[cfg(feature = "test-support")]
+pub use pass_through::LAUNCH_KEY_HEADER;
 pub use render::{
     answers_to_tell, first_entry, fresh_result, turn_prompt, FreshResult, Note, Rendering,
     ResultSend, PLAN_TEXT_MISSING,
@@ -99,6 +110,12 @@ pub(crate) static FORWARDED: std::sync::Mutex<Vec<Forwarded>> = std::sync::Mutex
 /// apart from tool names.
 #[cfg(test)]
 pub(crate) static HELD: std::sync::Mutex<Vec<(String, Vec<u8>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Every request of a hosted session a test's gateways refused themselves: the session,
+/// the status answered and why.
+#[cfg(test)]
+pub(crate) static REFUSED: std::sync::Mutex<Vec<(String, u16, String)>> =
     std::sync::Mutex::new(Vec::new());
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -411,15 +428,22 @@ pub struct Gateway {
 impl Gateway {
     /// Listen on a free loopback port.
     pub async fn start(config: GatewayConfig) -> std::io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let address = listener.local_addr()?;
-        let state = Arc::new(State {
+        Self::listen(State {
             sessions: config.sessions,
             vault: config.vault,
             sender: forward::Sender::new(config.upstream)?,
             sequence: AtomicU64::new(0),
-        });
-        let accept = tokio::spawn(accept(listener, state));
+            #[cfg(feature = "test-support")]
+            pass_through: false,
+        })
+        .await
+    }
+
+    /// Listen on a free loopback port and serve each request with `state`.
+    async fn listen(state: State) -> std::io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let accept = tokio::spawn(accept(listener, Arc::new(state)));
         Ok(Self { address, accept })
     }
 
@@ -441,6 +465,10 @@ struct State {
     sender: forward::Sender,
     /// Numbers routing reports, which routing tells apart by it.
     sequence: AtomicU64,
+    /// Whether requests go out with Claude Code's own credential instead of one from the
+    /// vault (`pass_through.rs`).
+    #[cfg(feature = "test-support")]
+    pass_through: bool,
 }
 
 async fn accept(listener: TcpListener, state: Arc<State>) {
@@ -477,7 +505,15 @@ async fn accept(listener: TcpListener, state: Arc<State>) {
 
 async fn handle(state: Arc<State>, request: Request<Incoming>) -> Response<GatewayBody> {
     let (parts, body) = request.into_parts();
-    let hosted = match authenticate(&*state.sessions, &parts.headers) {
+    #[cfg(feature = "test-support")]
+    let authenticated = if state.pass_through {
+        pass_through::authenticate(&*state.sessions, &parts.headers)
+    } else {
+        authenticate(&*state.sessions, &parts.headers)
+    };
+    #[cfg(not(feature = "test-support"))]
+    let authenticated = authenticate(&*state.sessions, &parts.headers);
+    let hosted = match authenticated {
         Ok(hosted) => hosted,
         Err(refusal) => {
             // Read the upload before answering, so the client gets the answer rather
@@ -493,6 +529,12 @@ async fn handle(state: Arc<State>, request: Request<Incoming>) -> Response<Gatew
     result.unwrap_or_else(|refusal| {
         tracing::info!(target: "claude_code", session = %hosted.session_ref,
             status = refusal.status.as_u16(), reason = %refusal.message, "the gateway refused a request");
+        #[cfg(test)]
+        REFUSED.lock().unwrap_or_else(|p| p.into_inner()).push((
+            hosted.session_ref.clone(),
+            refusal.status.as_u16(),
+            refusal.message.clone(),
+        ));
         refusal.response()
     })
 }
@@ -502,14 +544,6 @@ fn authenticate(
     sessions: &dyn GatewaySessions,
     headers: &HeaderMap,
 ) -> Result<HostedSession, Refusal> {
-    let claude_session = headers
-        .get(SESSION_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| Refusal::unauthorized("the request names no Claude Code session"))?;
-    let hosted = sessions
-        .session(claude_session)
-        .ok_or_else(|| Refusal::unauthorized("the session is not hosted by this module"))?;
     let presented = headers
         .get("x-api-key")
         .map(HeaderValue::as_bytes)
@@ -518,6 +552,24 @@ fn authenticate(
                 .get("authorization")
                 .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
         });
+    hosted_with_key(sessions, headers, presented)
+}
+
+/// The hosted session a request names in its session header, if `presented` is the
+/// secret that session's Claude Code was launched with.
+fn hosted_with_key(
+    sessions: &dyn GatewaySessions,
+    headers: &HeaderMap,
+    presented: Option<&[u8]>,
+) -> Result<HostedSession, Refusal> {
+    let claude_session = headers
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| Refusal::unauthorized("the request names no Claude Code session"))?;
+    let hosted = sessions
+        .session(claude_session)
+        .ok_or_else(|| Refusal::unauthorized("the session is not hosted by this module"))?;
     if !presented.is_some_and(|key| hosted.launch_secret.matches(key)) {
         return Err(Refusal::unauthorized(
             "the request does not carry the session's launch key",
@@ -682,13 +734,20 @@ async fn serve(
         sent.clone(),
     ));
 
-    let mut chosen =
-        credential::choose(&*state.sessions, &state.vault, &hosted.session_ref, model).await?;
     let path = parts
         .uri
         .path_and_query()
         .map_or("/v1/messages", |path| path.as_str());
     let outbound = Bytes::from(sent);
+    // A live test's gateway sends the request with Claude Code's own credential, read from
+    // no vault and chosen by no routing; the checks above have run all the same.
+    #[cfg(feature = "test-support")]
+    if state.pass_through {
+        let response = pass_through::send(state, hosted, parts, path, outbound).await?;
+        return respond(state, hosted, response, request.offered);
+    }
+    let mut chosen =
+        credential::choose(&*state.sessions, &state.vault, &hosted.session_ref, model).await?;
     let mut renewed = false;
     let response = loop {
         let headers = forward::upstream_headers(&parts.headers, &chosen.lease.token)?;
@@ -740,6 +799,19 @@ async fn serve(
             });
         }
     }
+    respond(state, hosted, response, request.offered)
+}
+
+/// The provider's `response` as Claude Code gets it: streamed through with the tool calls
+/// renamed to Claude Code's names (`offered` holds the plan's), and the session told of
+/// each call, each finished answer and each live frame as it passes.
+fn respond(
+    state: &State,
+    hosted: &HostedSession,
+    response: Response<Incoming>,
+    offered: std::collections::BTreeSet<String>,
+) -> Result<Response<GatewayBody>, Refusal> {
+    let status = response.status();
     let encoded = response
         .headers()
         .get("content-encoding")
@@ -765,7 +837,7 @@ async fn serve(
         response.into_body(),
         status.as_u16(),
         &content_type,
-        Arc::new(request.offered),
+        Arc::new(offered),
         Box::new(move |outcome| sessions.response_finished(&session_ref, &outcome)),
     )
     .with_calls(Box::new(move |message, tool_use| {

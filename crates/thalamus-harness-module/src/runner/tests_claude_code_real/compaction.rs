@@ -152,7 +152,7 @@ async fn real_claude_code_reports_the_model_limits_the_host_lists() {
 
 /// The session's compaction provider's binding: the owner's, as `magic-context` on its
 /// `compaction-runner/v1` route.
-fn provider(binding: &super::super::Binding) -> super::super::Binding {
+pub(super) fn provider(binding: &super::super::Binding) -> super::super::Binding {
     let mut provider = binding.clone();
     provider.role_versions = Some(BTreeMap::from([(
         "compaction-runner".to_owned(),
@@ -241,7 +241,7 @@ fn raw_bodies(rig: &Rig) -> Vec<String> {
 
 /// Wait until the session file holds a compaction marker Claude Code wrote, and answer
 /// its rows.
-async fn marker_rows(rig: &Rig, reference: &str) -> Vec<Value> {
+pub(super) async fn marker_rows(rig: &Rig, reference: &str) -> Vec<Value> {
     let session = rig.runner.session(reference).unwrap().unwrap();
     let handle = session.host.unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -262,7 +262,7 @@ async fn marker_rows(rig: &Rig, reference: &str) -> Vec<Value> {
 
 /// The marker Claude Code wrote among `rows`, the session's transcript: the one
 /// compaction row's marker, read back into its id and numbering checkpoint.
-fn written_marker(rows: &[Value]) -> crate::claude_code::gateway::WrittenMarker {
+pub(super) fn written_marker(rows: &[Value]) -> crate::claude_code::gateway::WrittenMarker {
     let written: Vec<&str> = rows
         .iter()
         .filter(|row| row["type"] == "compaction")
@@ -665,7 +665,7 @@ fn assert_prefix_holds(earlier: &str, later: &str, when: &str) {
 
 /// The texts of a request's message, as the model reads them: string content, or each
 /// text block's text and each tool result's text.
-fn texts_of(message: &Value) -> Vec<String> {
+pub(super) fn texts_of(message: &Value) -> Vec<String> {
     match &message["content"] {
         Value::String(text) => vec![text.clone()],
         Value::Array(blocks) => blocks

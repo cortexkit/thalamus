@@ -527,6 +527,12 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_writes_the_runners_marker_and_numbers_on_across_it",
     "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_renders_each_request_from_its_view_across_a_marker_and_a_resume",
     "thalamus-harness-module runner::tests_claude_code_real::compaction::real_claude_code_without_a_compaction_provider_forwards_as_before",
+    # The same rig with --features test-support, run by hand: THALAMUS_CC_LIVE=1 sends one
+    # short session to Anthropic (claude-haiku-5-5) on Claude Code's own sign-in, through
+    # the gateway's pass-through mode, with a compaction view handed over mid tool loop;
+    # THALAMUS_TEST_CLAUDE_CODE_UPSTREAM=standin sends it to the stand-in model instead.
+    # Without either it refuses to run.
+    "thalamus-harness-module runner::tests_claude_code_real::compaction_live::real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model",
     # THALAMUS_OMP_BIN names private OMP 18.11.1 dist/cli.js; THALAMUS_BUN_BIN names
     # Bun 1.4.2. Empty private HOME/cwd, no tools, loopback fake model; never user quota.
     "thalamus-harness-omp host::tests::real_omp_private_host",
