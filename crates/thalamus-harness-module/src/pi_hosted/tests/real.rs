@@ -980,6 +980,9 @@ async fn real_hosted_pi_head_unattached_runs_no_agent() {
     // long Pi takes to start.
     let mut settings = rig.settings(host.clone());
     settings.attach_within = Duration::from_secs(120);
+    // The holder image is a cargo build of the module binary the first time a test asks
+    // for it, which can take more than the wait below; it is built before the head starts.
+    crate::holder::image().expect("the holder image");
     let hosted = start_with(settings);
     until("the Pi's attach to be refused", 30, &rig.stderr, || {
         host.attach_states()
