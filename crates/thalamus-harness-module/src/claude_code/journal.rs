@@ -930,6 +930,37 @@ impl Journal {
         mid: &str,
         tool_use: &str,
     ) -> Result<Option<StoredResult>, JournalError> {
+        let Some((row, block)) = self.result_row(mid, tool_use)? else {
+            return Ok(None);
+        };
+        // Claude Code marks the call's permission on the result's row; a decision other
+        // than `accept` means the tool never ran.
+        let refused = row
+            .get("permissionDecision")
+            .filter(|decision| !decision.is_null())
+            .is_some_and(|decision| decision["decision"] != "accept");
+        Ok(Some(if refused {
+            StoredResult::NotExecuted
+        } else if block["is_error"] == true {
+            StoredResult::Failed
+        } else {
+            StoredResult::Succeeded
+        }))
+    }
+
+    /// The `tool_result` block the file holds for call `tool_use` of answer `mid`, as
+    /// Claude Code stored it, or `None` while it holds none.
+    pub fn result_block(&self, mid: &str, tool_use: &str) -> Result<Option<Value>, JournalError> {
+        Ok(self.result_row(mid, tool_use)?.map(|(_, block)| block))
+    }
+
+    /// The user row holding the result of call `tool_use` of answer `mid`, and that
+    /// result's `tool_result` block, or `None` while the file holds no result for it.
+    fn result_row(
+        &self,
+        mid: &str,
+        tool_use: &str,
+    ) -> Result<Option<(Value, Value)>, JournalError> {
         let Some(span) = self
             .tool_result_rows
             .get(&(mid.to_owned(), tool_use.to_owned()))
@@ -946,19 +977,7 @@ impl Journal {
                 span.offset
             )));
         };
-        // Claude Code marks the call's permission on the result's row; a decision other
-        // than `accept` means the tool never ran.
-        let refused = row
-            .get("permissionDecision")
-            .filter(|decision| !decision.is_null())
-            .is_some_and(|decision| decision["decision"] != "accept");
-        Ok(Some(if refused {
-            StoredResult::NotExecuted
-        } else if block["is_error"] == true {
-            StoredResult::Failed
-        } else {
-            StoredResult::Succeeded
-        }))
+        Ok(Some((row, block)))
     }
 
     /// The calls whose results the file holds, as `(answer id, tool_use id)`, among the

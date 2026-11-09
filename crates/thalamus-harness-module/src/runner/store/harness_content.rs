@@ -58,6 +58,13 @@ pub(crate) trait HarnessContent: Send + Sync {
     ) -> Result<HashMap<String, crate::bridge::shim_v4::StepFacts>, String> {
         Ok(HashMap::new())
     }
+    /// The result the harness stored for each of `calls` (tool call ids of message `mid`)
+    /// apart from that message, keyed by call id: for Claude Code, the `tool_result` block
+    /// of the user row it wrote for the call. A call with no stored result is absent, and
+    /// so is every call of a harness that keeps a call's result on the message making it.
+    fn call_results(&self, _mid: &str, _calls: &[&str]) -> Result<HashMap<String, Value>, String> {
+        Ok(HashMap::new())
+    }
     /// [`Self::messages`], awaited instead of blocking the calling thread. A harness read
     /// over HTTP (OpenCode 2's) runs on its own runtime and is awaited here. By default
     /// the read happens before the answer is returned, which suits a local file read.
@@ -568,6 +575,20 @@ impl HarnessContent for ClaudeCodeJournal {
                     .map_err(|error| error.to_string())
             })
             .collect()
+    }
+    fn call_results(&self, mid: &str, calls: &[&str]) -> Result<HashMap<String, Value>, String> {
+        let mut journal = self.journal.lock().map_err(|_| "journal mutex poisoned")?;
+        journal.refresh().map_err(|error| error.to_string())?;
+        let mut results = HashMap::new();
+        for call in calls {
+            if let Some(block) = journal
+                .result_block(mid, call)
+                .map_err(|error| error.to_string())?
+            {
+                results.insert((*call).to_owned(), block);
+            }
+        }
+        Ok(results)
     }
     fn profile(&self) -> &'static str {
         crate::compaction::ANTHROPIC_SERIALIZER_PROFILE

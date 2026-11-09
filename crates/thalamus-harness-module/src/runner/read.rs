@@ -1627,6 +1627,7 @@ impl Runner {
         }
         if session.harness == crate::claude_code::HARNESS {
             let facts = self.claude_display_facts(session_ref, mid)?;
+            let unanswered = self.claude_unanswered(session_ref, mid, &facts)?;
             beside.completed_at = facts.completed_at_ms;
             beside.tool_times = facts
                 .tool_calls
@@ -1645,10 +1646,8 @@ impl Runner {
                     if let Some(at) = call.finished_at_ms {
                         time = time.with_finished_at(at);
                     }
-                    if claude_denied(call) {
-                        time = time.with_unanswered(
-                            cortexkit_role_llm_runner::live::tool_outcomes::DENIED,
-                        );
+                    if let Some(why) = unanswered.get(&call.call_id) {
+                        time = time.with_unanswered(*why);
                     }
                     Ok(time)
                 })
@@ -1707,6 +1706,51 @@ impl Runner {
                     .map_err(rusqlite::Error::InvalidParameterName)
             })
             .map_err(Into::into)
+    }
+
+    /// Why each call of Claude Code answer `mid` that `facts` name ended with no tool
+    /// answering it, by call id, from what Claude Code stored for the call: `denied` when
+    /// its permission was refused, else the gate's own refusal its stored result holds
+    /// ([`super::tool_calls::gate_refusal`]): `not_executed` for the call the run's last
+    /// allowed step made, `denied` for a tool the plan doesn't name. These are the marks an
+    /// OpenCode 2 call carries for the same cases ([`opencode2_unanswered`]). A call that
+    /// ran, or has no result yet, is absent.
+    pub(super) fn claude_unanswered(
+        &self,
+        session_ref: &str,
+        mid: &str,
+        facts: &crate::bridge::shim_v4::StepFacts,
+    ) -> Result<BTreeMap<String, &'static str>, Refusal> {
+        let mut unanswered = BTreeMap::new();
+        let mut asked = Vec::new();
+        for call in facts
+            .tool_calls
+            .iter()
+            .filter(|call| call.started_at_ms.is_some())
+        {
+            if claude_denied(call) {
+                unanswered.insert(
+                    call.call_id.clone(),
+                    cortexkit_role_llm_runner::live::tool_outcomes::DENIED,
+                );
+            } else {
+                asked.push(call.call_id.as_str());
+            }
+        }
+        if asked.is_empty() {
+            return Ok(unanswered);
+        }
+        let results = self.store.snapshot(session_ref, |tx| {
+            tx.content_reader()?
+                .call_results(mid, &asked)
+                .map_err(rusqlite::Error::InvalidParameterName)
+        })?;
+        for (call, result) in &results {
+            if let Some(why) = super::tool_calls::gate_refusal(result) {
+                unanswered.insert(call.clone(), why);
+            }
+        }
+        Ok(unanswered)
     }
 
     /// One descriptors-mode page entry, from the entry's envelope columns and its

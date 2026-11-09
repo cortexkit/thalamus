@@ -533,6 +533,8 @@ impl Runner {
         }
         if profile == crate::compaction::ANTHROPIC_SERIALIZER_PROFILE && role == "assistant" {
             let facts = self.claude_display_facts(reference, &entry.mid)?;
+            // A call no tool answered says why, as its tool time on a read does.
+            let unanswered = self.claude_unanswered(reference, &entry.mid, &facts)?;
             if row.model.is_none() && facts.model != "<synthetic>" && !facts.model.is_empty() {
                 row.model = Some(facts.model);
             }
@@ -547,10 +549,11 @@ impl Runner {
                 {
                     call.started_at = call.started_at.or(facts.started_at_ms);
                     call.finished_at = call.finished_at.or(facts.finished_at_ms);
-                    if call.unanswered.is_none() && super::read::claude_denied(facts) {
-                        call.unanswered =
-                            Some(cortexkit_role_llm_runner::live::tool_outcomes::DENIED.to_owned());
-                    }
+                }
+                if call.unanswered.is_none() {
+                    call.unanswered = unanswered
+                        .get(&call.tool_call_id)
+                        .map(|why| (*why).to_owned());
                 }
             }
         }
