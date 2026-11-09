@@ -12331,6 +12331,72 @@ async fn real_opencode2_fork_refuses_tool_calls_and_answers_model_failures() {
     rig.running.shutdown().await;
 }
 
+/// A fork's question in flight when the module stops keeping its hosts carries on after
+/// the next start: its turn runs on the server its holder kept, and the same ask, asked
+/// again of the new instance, answers what that turn came to. The turn is never stopped
+/// and stored as `model_error`, and the fork's model is asked the question once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_forks_question_in_flight_carries_on_across_a_restart() {
+    let rig = Rig::start("real-opencode2-fork-across-restart").await;
+    let binding = rig.binding("ses_fork_restart");
+    let mut head_plan = plan(&["prefrontal-core"]);
+    head_plan["fork_callers"] = json!(["reserved:prefrontal-core"]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Head turn.", "send_id": "head-1", "model": model(), "plan": head_plan}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let fork = rig.call(&binding, "session.fork_prepare", json!({})).await["fork_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The question's answer takes 30 s (`STALL_TURN`); the module stops once the fork's
+    // model has been asked, and the call in flight goes with it, as in a crash.
+    let question = "STALL_TURN across a restart";
+    let asking = {
+        let (runner, binding, fork) = (rig.runner.clone(), binding.clone(), fork.clone());
+        tokio::spawn(async move {
+            let body = json!({"method": "session.fork_ask",
+                "params": {"fork_id": fork, "ask_id": "across", "question": question}})
+            .to_string();
+            let _ = runner.dispatch(&binding, body.as_bytes()).await;
+        })
+    };
+    let asked = |rig: &Rig| {
+        rig.captures()
+            .iter()
+            .filter(|capture| capture["body"].to_string().contains(question))
+            .count()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while asked(&rig) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fork's model was never asked"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    asking.abort();
+    let _ = asking.await;
+
+    let (rig, reached) = rig.reopened(None).await;
+    reached.unwrap_or_else(|error| panic!("the held server wasn't adopted: {error}"));
+    let answer = fork_ask(&rig, &binding, &fork, "across", question)
+        .await
+        .unwrap_or_else(|refusal| panic!("the ask was refused after the restart: {refusal:?}"));
+    assert_eq!(answer["finish"], "end_turn", "{answer}");
+    assert_ne!(answer["answer"], "", "{answer}");
+    assert_eq!(
+        asked(&rig),
+        1,
+        "the fork's model was asked the question again"
+    );
+    rig.running.shutdown().await;
+}
+
 /// A fork of a head past a compaction marker. OpenCode builds the head's requests only
 /// from the marker on, and the plugin rebuilds the rows the view keeps below it in front
 /// of them; a fork rebuilds both from the head's stored rows. Its request is still the

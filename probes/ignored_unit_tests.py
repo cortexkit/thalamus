@@ -332,6 +332,10 @@ LOCAL_HOST_BINARY = {
     # host_exited, host_gone_at_start).
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_turn_in_flight_finishes_under_its_run_id_across_a_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_runs_end_by_their_holders_evidence_with_its_reason",
+    # A fork's question in flight when the module stops keeping its hosts carries on
+    # after the next start, on the server its holder kept, and answers what its turn
+    # came to rather than `model_error`.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_forks_question_in_flight_carries_on_across_a_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_model_switch_starts_no_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_selection",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_foreign_agent_is_refused_then_replaced",
