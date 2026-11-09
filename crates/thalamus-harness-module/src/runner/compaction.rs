@@ -523,6 +523,9 @@ impl Runner {
         let mapped = match session.harness.as_str() {
             crate::opencode2::HARNESS => crate::neutral::opencode2::entries(rows, first, &known),
             "pi" => crate::neutral::pi::entries(rows, first, &known),
+            crate::claude_code::HARNESS => {
+                crate::neutral::claude_code::entries(rows, first, &known)
+            }
             other => {
                 return Err(unavailable(format!(
                     "no compaction entry mapping for harness {other}"
@@ -614,6 +617,20 @@ impl Runner {
                     },
                 )
             }
+            crate::claude_code::HARNESS => {
+                let results = crate::neutral::claude_code::results(rows);
+                mapped.entries_sized(
+                    session_ref,
+                    &scope,
+                    rows,
+                    first,
+                    base.checkpoint,
+                    |mid, entry| crate::neutral::claude_code::inputs(mid, entry, &known, &results),
+                    |index, row, ordinal| {
+                        crate::neutral::claude_code::entry(index, row, ordinal, &known, &results)
+                    },
+                )
+            }
             other => {
                 return Err(unavailable(format!(
                     "no compaction entry mapping for harness {other}"
@@ -669,6 +686,7 @@ impl Runner {
         }
         // Each host stamps a reply when its model starts writing it, after its request
         // was rendered: OpenCode 2 as the row's creation, Pi as the message's own time.
+        // Claude Code's is stamped when its last row is written, once its response came.
         let replies: Vec<(String, u64)> = match session.harness.as_str() {
             crate::opencode2::HARNESS => rows
                 .iter()
@@ -687,6 +705,16 @@ impl Runner {
                     Some((
                         row["id"].as_str()?.to_owned(),
                         row["message"]["timestamp"].as_u64()?,
+                    ))
+                })
+                .collect(),
+            crate::claude_code::HARNESS => rows
+                .iter()
+                .filter(|row| row["type"] == "message" && row["role"] == "assistant")
+                .filter_map(|row| {
+                    Some((
+                        row["id"].as_str()?.to_owned(),
+                        row["time"]["created"].as_u64()?,
                     ))
                 })
                 .collect(),
@@ -941,6 +969,26 @@ impl Runner {
                 "session": session.session,
             },
         })))
+    }
+
+    /// The id of the last message the session's applied view cuts, `None` when it has no
+    /// view applied or its view cuts nothing: where the messages a host's compaction
+    /// marker cut off start being kept again.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the gateway calls it once it renders requests from the session's compaction view"
+        )
+    )]
+    pub(crate) fn compaction_cut(&self, session_ref: &str) -> Result<Option<String>, Refusal> {
+        let compaction = self
+            .compaction()
+            .ok_or_else(|| unavailable("this module holds no compaction state"))?;
+        compaction
+            .sessions
+            .applied_cut(session_ref)
+            .map_err(unavailable)
     }
 
     /// The host's stored messages below compaction marker `marker` that the applied

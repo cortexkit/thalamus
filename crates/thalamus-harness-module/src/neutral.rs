@@ -19,6 +19,7 @@ use cortexkit_role_compaction::part::{Delivered, Part};
 use cortexkit_role_compaction::read::{Entry, NoticeOrigin};
 use cortexkit_role_compaction::view::AppliedView;
 
+pub mod claude_code;
 pub mod counts;
 pub mod notices;
 pub mod opencode2;
@@ -45,7 +46,8 @@ pub struct Known {
     pub generated_under: HashMap<String, AppliedView>,
     /// Sends delivered with a tool result, by the carrying call's key, in delivery order:
     /// `<message id>/<call id>` on OpenCode 2, which keeps no id of its own for a call
-    /// and lets a model reuse a call id in a later step; the call's id on Pi, whose
+    /// and lets a model reuse a call id in a later step, and on Claude Code, whose call
+    /// ids the host keys by the answer that made them; the call's id on Pi, whose
     /// provider ids are unique.
     pub delivered: HashMap<String, Vec<Delivered>>,
 }

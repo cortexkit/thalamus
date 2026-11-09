@@ -1536,3 +1536,149 @@ async fn abandoning_a_refused_launch_removes_only_the_folder_it_made() {
         "a folder declared for billing was removed"
     );
 }
+
+/// A host whose session `ref` (key `key`) reads `file` as its session file.
+fn compacted_session(
+    host: &ClaudeCodeHost,
+    dir: &std::path::Path,
+    file: &crate::claude_code::journal::compaction_tests::SessionFile,
+) -> Arc<Session> {
+    std::fs::write(dir.join("s.jsonl"), file.text()).unwrap();
+    session(host, dir)
+}
+
+/// The compaction reads the session's history from its file: the marker's row where it
+/// stands, which names the marker the runner asked for, and only what follows a message
+/// when asked so. The gateway learns each request message's entry from its hash.
+#[tokio::test]
+async fn the_history_and_its_markers_are_read_from_the_session_file() {
+    use crate::claude_code::journal::compaction_tests::{compacted, expected_mids, hash};
+    let (dir, host) = host();
+    let (file, history) = compacted();
+    let session = compacted_session(&host, dir.path(), &file);
+    let rows = host.transcript("key", &session.handle()).await.unwrap();
+    let rows: Vec<crate::runner::store::harness_content::Row> =
+        rows.into_iter().map(Arc::new).collect();
+    assert_eq!(host.written_markers(&rows), ["m1"]);
+    let mids = expected_mids(&history);
+    let after = host
+        .transcript_after("key", &session.handle(), Some(&mids[6]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after[0]["type"], "compaction");
+    assert_eq!(after[1]["id"], mids[7]);
+    assert_eq!(after.len(), 4);
+    let gone = host
+        .transcript_after("key", &session.handle(), Some("nowhere"))
+        .await
+        .unwrap();
+    assert!(gone.is_none());
+    assert!(matches!(
+        host.transcript("other", &session.handle()).await,
+        Err(ReadError::SessionGone)
+    ));
+    let hashes: Vec<String> = history[7..].iter().map(hash).collect();
+    let known = host.known_messages("ref", &hashes).await.unwrap();
+    assert_eq!(
+        known,
+        [
+            Some(KnownMessage {
+                mid: mids[7].clone(),
+                ordinal: 8,
+                parts: vec![Some("0".into())],
+            }),
+            Some(KnownMessage {
+                mid: mids[8].clone(),
+                ordinal: 9,
+                parts: vec![],
+            }),
+            Some(KnownMessage {
+                mid: mids[9].clone(),
+                ordinal: 10,
+                parts: vec![Some("0".into())],
+            }),
+        ]
+    );
+    assert!(host.known_messages("nobody", &hashes).await.is_err());
+}
+
+/// A model's limits are Claude Code 2.1.318's own from the host's table; a model the
+/// table doesn't list, or another provider's, has none, so its compaction is refused
+/// rather than sized by a guess.
+#[tokio::test]
+async fn model_limits_come_from_the_pinned_claude_codes_table_alone() {
+    let (_dir, host) = host();
+    let model = |provider: &str, id: &str| crate::management::OpenModel {
+        provider: provider.into(),
+        id: id.into(),
+    };
+    let session = SessionId("s".into());
+    let limits = |model| {
+        let host = host.clone();
+        let session = session.clone();
+        async move { host.model_limits("key", &session, &model).await.unwrap() }
+    };
+    assert_eq!(
+        limits(model("anthropic", "claude-haiku-5-5")).await,
+        Some((1_000_000, Some(128_000)))
+    );
+    assert_eq!(
+        limits(model("anthropic", "claude-opus-5")).await,
+        Some((1_000_000, Some(64_000)))
+    );
+    assert_eq!(limits(model("anthropic", "claude-opus-4-5")).await, None);
+    assert_eq!(limits(model("openai", "claude-haiku-5-5")).await, None);
+    for (id, window, output) in MODEL_LIMITS {
+        assert!(full_model_id(id), "{id}");
+        assert!(*output <= *window / 2, "{id}");
+    }
+}
+
+/// The host renders no compaction view until the gateway does: a plan naming a
+/// compaction provider stays refused at admission. A test can turn it on.
+#[tokio::test]
+async fn compaction_rendering_stays_off_until_turned_on() {
+    let (dir, host) = host();
+    assert!(!host.renders_compaction());
+    host.set_renders_compaction(true);
+    assert!(host.renders_compaction());
+    // Without a runner the session's compaction can't be asked for anything.
+    let (file, _) = crate::claude_code::journal::compaction_tests::compacted();
+    let session = compacted_session(&host, dir.path(), &file);
+    assert!(!host.compacts("ref"));
+    assert!(host.compaction_step("ref", 1).await.is_err());
+    let marker = WrittenMarker {
+        id: "m1".into(),
+        checkpoint: 7,
+    };
+    assert!(host.marker_messages("ref", &marker).await.is_err());
+    host.compaction_refused("ref", "compaction_unavailable", "no view");
+    assert!(host
+        .place_marker("key", &session.handle(), "m1")
+        .await
+        .is_err());
+}
+
+/// The `/compact` line the host writes for a marker: Claude Code's command, unescaped, so
+/// Claude Code runs it, under a uuid the marker's id gives.
+#[test]
+fn a_markers_line_is_the_unescaped_compact_command() {
+    let text = crate::claude_code::journal::marker::text("m1", 7);
+    let line: Value = serde_json::from_str(&stream::command_line(
+        &marker_uuid("m1"),
+        &crate::claude_code::journal::marker::command(&text),
+    ))
+    .unwrap();
+    assert_eq!(
+        line["message"]["content"],
+        "/compact <thalamus-marker id=\"m1\" checkpoint=\"7\"/>"
+    );
+    assert_eq!(line["type"], "user");
+    assert_eq!(line["uuid"], marker_uuid("m1"));
+    assert_ne!(marker_uuid("m1"), marker_uuid("m2"));
+    // A person's text of the same form goes escaped.
+    let person: Value =
+        serde_json::from_str(&stream::prompt_line("u", &format!("/compact {text}"), &[])).unwrap();
+    assert_ne!(person["message"]["content"], line["message"]["content"]);
+}

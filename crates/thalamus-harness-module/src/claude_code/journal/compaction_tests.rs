@@ -1,0 +1,470 @@
+//! The journal across the compaction markers the runner has Claude Code write, on session
+//! files laid out as Claude Code 2.1.318 writes them (`marker`'s module doc, and the
+//! measurements in `investigations/claude-code-2.1.318-compaction.md`).
+use super::*;
+
+pub(crate) const MARKER: &str = "<thalamus-marker id=\"m1\" checkpoint=\"7\"/>";
+
+/// A session file being written, one line at a time.
+#[derive(Default)]
+pub(crate) struct SessionFile {
+    pub(crate) lines: Vec<String>,
+    clock: u64,
+}
+
+fn stamp(second: u64) -> String {
+    format!("2026-11-09T10:00:{second:02}.000Z")
+}
+
+pub(crate) fn hash(message: &Value) -> String {
+    message_hash(message)
+}
+
+/// Claude Code's empty `system` message, as every request after a launch's first prompt
+/// carries it.
+fn system() -> Value {
+    json!({"role": "system", "content": [], "output_config": {"effort": "medium"}})
+}
+
+impl SessionFile {
+    fn push(&mut self, line: Value) {
+        self.lines.push(line.to_string());
+    }
+
+    fn tick(&mut self) -> String {
+        self.clock += 1;
+        stamp(self.clock)
+    }
+
+    /// A user row under `uuid`, child of `parent`.
+    fn user(&mut self, uuid: &str, parent: Option<&str>, content: Value) {
+        let at = self.tick();
+        self.push(
+            json!({"parentUuid": parent, "type": "user", "uuid": uuid, "timestamp": at,
+            "message": {"role": "user", "content": content}}),
+        );
+    }
+
+    /// An answer's row (one per block, as Claude Code writes them), for request `request`.
+    fn answer(&mut self, id: &str, request: &str, blocks: &[Value]) {
+        for block in blocks {
+            let at = self.tick();
+            // Members in Claude Code's order, not sorted: what the wire bytes keep.
+            self.lines.push(format!(
+                "{{\"parentUuid\":null,\"type\":\"assistant\",\"uuid\":\"{id}-{}\",\"timestamp\":\"{at}\",\"requestRef\":\"{request}\",\"message\":{{\"id\":\"{id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-5-5\",\"content\":[{}],\"stop_reason\":null,\"usage\":{{\"input_tokens\":4,\"cache_read_input_tokens\":900,\"cache_creation_input_tokens\":100,\"output_tokens\":50}}}}}}",
+                self.lines.len(),
+                ordered(block)
+            ));
+        }
+    }
+
+    /// A request blob, its message's members in Claude Code's order: role, content, then
+    /// any other.
+    fn blob(&mut self, message: &Value) {
+        let mut members = vec![
+            format!("\"role\":{}", message["role"]),
+            format!("\"content\":{}", message["content"]),
+        ];
+        for (key, value) in message.as_object().unwrap() {
+            if key != "role" && key != "content" {
+                members.push(format!("{}:{value}", Value::String(key.clone())));
+            }
+        }
+        self.lines.push(format!(
+            "{{\"type\":\"api-request-blob\",\"hash\":\"{}\",\"message\":{{{}}}}}",
+            hash(message),
+            members.join(",")
+        ));
+    }
+
+    fn request(&mut self, id: &str, base: Option<&str>, keep: usize, tail: &[&Value]) {
+        let at = self.tick();
+        let tail: Vec<String> = tail.iter().map(|message| hash(message)).collect();
+        self.push(
+            json!({"type": "api-request", "id": id, "base": base, "keep": keep,
+            "tail": tail, "timestamp": at, "params": {"max_tokens": 128000}}),
+        );
+    }
+
+    /// `/compact <marker>` as Claude Code 2.1.318 stores it once the mod answered it: the
+    /// boundary, the marker's row, and the command's three records.
+    fn compact(&mut self, boundary: &str, marker: &str) {
+        let at = self.tick();
+        self.push(
+            json!({"parentUuid": null, "type": "system", "subtype": "compact_boundary",
+            "uuid": boundary, "timestamp": at, "content": "Conversation compacted"}),
+        );
+        self.user(&format!("{boundary}-marker"), Some(boundary), json!(marker));
+        self.user(&format!("{boundary}-caveat"), None, json!(marker::CAVEAT));
+        self.user(
+            &format!("{boundary}-command"),
+            None,
+            json!(marker::command_record(marker)),
+        );
+        self.user(
+            &format!("{boundary}-stdout"),
+            None,
+            json!(marker::COMPACTED),
+        );
+    }
+
+    pub(crate) fn text(&self) -> String {
+        self.lines.iter().map(|line| format!("{line}\n")).collect()
+    }
+
+    fn journal(&self, dir: &tempfile::TempDir) -> Journal {
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, self.text()).unwrap();
+        let mut journal = Journal::new(&path);
+        journal.refresh().unwrap();
+        journal
+    }
+}
+
+/// `block` as JSON text with its members in the order a Claude Code block has them.
+fn ordered(block: &Value) -> String {
+    match block["type"].as_str() {
+        Some("tool_use") => format!(
+            "{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{}}}",
+            block["id"], block["name"], block["input"]
+        ),
+        _ => format!("{{\"type\":\"text\",\"text\":{}}}", block["text"]),
+    }
+}
+
+fn text(text: &str) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+fn assistant(blocks: &[Value]) -> Value {
+    json!({"role": "assistant", "content": blocks})
+}
+
+fn user(content: Value) -> Value {
+    json!({"role": "user", "content": content})
+}
+
+/// The first message Claude Code sends after `marker`, merged with the command's records
+/// and the next prompt.
+fn merged(marker: &str, prompt: &str) -> Value {
+    user(json!([
+        text(&format!("{marker}\n")),
+        text(&format!("{}\n", marker::CAVEAT)),
+        text(&format!("{}\n", marker::command_record(marker))),
+        text(&format!("{}\n", marker::COMPACTED)),
+        text(prompt),
+    ]))
+}
+
+/// A session of three turns (the second calling a tool), then the runner's marker, then a
+/// turn after it. Answers the file and the messages, in history order.
+pub(crate) fn compacted() -> (SessionFile, Vec<Value>) {
+    let mut file = SessionFile::default();
+    let u1 = user(json!("first prompt"));
+    let a1 = assistant(&[text("Answer one.")]);
+    let u2 = user(json!("second prompt"));
+    let call = json!({"type": "tool_use", "id": "toolu_1", "name": "mcp__thalamus__echo", "input": {"text": "hi"}});
+    let a2 = assistant(&[text("Calling."), call.clone()]);
+    let result = user(json!([{"type": "tool_result", "tool_use_id": "toolu_1",
+        "content": [{"type": "text", "text": "echo: hi"}]}]));
+    let a3 = assistant(&[text("Done.")]);
+    let m = merged(MARKER, "after the marker");
+    let u4 = user(json!("after the marker"));
+    let a4 = assistant(&[text("Answer four.")]);
+    file.user("u1", None, json!("first prompt"));
+    file.blob(&system());
+    file.request("r1", None, 0, &[&u1, &system()]);
+    file.answer("msg_1", "r1", &[text("Answer one.")]);
+    file.user("u2", None, json!("second prompt"));
+    file.request("r2", Some("r1"), 2, &[&a1, &u2]);
+    file.answer("msg_2", "r2", &[text("Calling."), call]);
+    file.user("tr", None, result["content"].clone());
+    file.request("r3", Some("r2"), 4, &[&a2, &result]);
+    file.answer("msg_3", "r3", &[text("Done.")]);
+    file.compact("b1", MARKER);
+    file.user("u4", None, json!("after the marker"));
+    file.blob(&m);
+    file.request("r4", None, 0, &[&m, &system()]);
+    file.answer("msg_4", "r4", &[text("Answer four.")]);
+    let history = vec![u1, system(), a1, u2, a2, result, a3, u4, system(), a4];
+    (file, history)
+}
+
+fn mids(entries: &[EntryRef]) -> Vec<String> {
+    entries.iter().map(|entry| entry.mid.clone()).collect()
+}
+
+/// The ids the compacted session's history names its messages by: answers by their
+/// provider ids, other messages by content hash, a repeat counted across the marker.
+pub(crate) fn expected_mids(history: &[Value]) -> Vec<String> {
+    let mut mids: Vec<String> = history.iter().map(hash).collect();
+    for (at, id) in [(2, "msg_1"), (4, "msg_2"), (6, "msg_3"), (9, "msg_4")] {
+        mids[at] = id.to_owned();
+    }
+    mids[8] = format!("{}.1", hash(&system()));
+    mids
+}
+
+/// After the marker, the newest request carries only what follows it, yet the history
+/// still holds every message before it with the ids and positions it had, then the first
+/// prompt after it without the marker and the command's records, numbered on.
+#[test]
+fn the_history_runs_on_across_a_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, history) = compacted();
+    let journal = file.journal(&dir);
+    let entries = journal.entries(true).unwrap();
+    assert_eq!(mids(&entries), expected_mids(&history));
+    let hashes: Vec<String> = entries
+        .iter()
+        .map(|entry| entry.body_hash.clone())
+        .collect();
+    assert_eq!(hashes, history.iter().map(hash).collect::<Vec<_>>());
+    // Before the turn's answer is taken, the history ends with the request.
+    assert_eq!(
+        mids(&journal.entries(false).unwrap()),
+        expected_mids(&history)[..9]
+    );
+    // What the history held before the marker is what it holds now.
+    let before = file
+        .lines
+        .iter()
+        .take_while(|line| !line.contains("compact_boundary"))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    let dir_before = tempfile::tempdir().unwrap();
+    std::fs::write(dir_before.path().join("session.jsonl"), before).unwrap();
+    let mut earlier = Journal::new(dir_before.path().join("session.jsonl"));
+    earlier.refresh().unwrap();
+    assert_eq!(
+        earlier.entries(true).unwrap(),
+        entries[..7].to_vec(),
+        "the entries before the marker kept their ids"
+    );
+    // The prompt after the marker is served as it was sent, never with the marker.
+    let first = &entries[7].mid;
+    let bodies = journal.bodies(&[first]).unwrap();
+    assert_eq!(
+        bodies[first],
+        json!({"role": "user", "content": "after the marker"})
+    );
+    let all: Vec<&str> = entries.iter().map(|entry| entry.mid.as_str()).collect();
+    let served = journal
+        .bodies(&all)
+        .unwrap()
+        .values()
+        .map(Value::to_string)
+        .collect::<String>();
+    assert!(!served.contains("thalamus-marker"), "{served}");
+    assert!(!served.contains("local-command"), "{served}");
+}
+
+/// A reader started afresh (a module restart) and one that read the file as it was
+/// written name the same history, and a `--resume` after the marker, which starts its
+/// request from the boundary again, adds only its new messages.
+#[test]
+fn the_history_is_named_alike_read_whole_or_line_by_line_and_after_a_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut file, mut history) = compacted();
+    let path = dir.path().join("session.jsonl");
+    let mut live = Journal::new(&path);
+    let mut written = String::new();
+    for line in &file.lines {
+        written.push_str(line);
+        written.push('\n');
+        std::fs::write(&path, &written).unwrap();
+        live.refresh().unwrap();
+    }
+    let whole = file.journal(&tempfile::tempdir().unwrap());
+    assert_eq!(live.entries(true).unwrap(), whole.entries(true).unwrap());
+    // The resumed process's first request starts from the boundary: the merged message,
+    // the system message, the turn after the marker and the new prompt.
+    let m = merged(MARKER, "after the marker");
+    let a4 = assistant(&[text("Answer four.")]);
+    let u5 = user(json!("after the resume"));
+    file.user("u5", None, json!("after the resume"));
+    file.request("r5", None, 0, &[&m, &system(), &a4, &u5]);
+    history.push(u5);
+    let resumed = file.journal(&tempfile::tempdir().unwrap());
+    let mut expected = expected_mids(&history[..10]);
+    expected.push(hash(&history[10]));
+    assert_eq!(mids(&resumed.entries(false).unwrap()), expected);
+}
+
+/// The compaction's transcript: one row per message, with its served body and time (and
+/// an answer's usage), and the marker's row where the marker stands, which names the
+/// marker Claude Code wrote. A read after a message starts after it.
+#[test]
+fn the_transcript_holds_the_marker_where_it_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, history) = compacted();
+    let journal = file.journal(&dir);
+    let rows = journal.transcript(true, None).unwrap().unwrap();
+    let ids: Vec<&str> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+    let mut expected = expected_mids(&history);
+    expected.insert(7, "b1".to_owned());
+    assert_eq!(ids, expected);
+    assert_eq!(rows[7]["type"], "compaction");
+    assert_eq!(rows[7]["marker"], MARKER);
+    assert_eq!(journal.markers(), [MARKER]);
+    for row in rows.iter().filter(|row| row["type"] == "message") {
+        assert!(row["time"]["created"].as_u64().is_some(), "{row}");
+    }
+    assert_eq!(
+        rows[8]["message"],
+        json!({"role": "user", "content": "after the marker"})
+    );
+    assert_eq!(
+        rows[2]["usage"]["cache_read_input_tokens"], 900,
+        "{}",
+        rows[2]
+    );
+    assert_eq!(rows[2]["model"], "claude-haiku-5-5");
+    // The answer's tool call under the name the model sees.
+    assert_eq!(rows[4]["message"]["content"][1]["name"], "echo");
+    let after = journal.transcript(true, Some("msg_3")).unwrap().unwrap();
+    assert_eq!(after[..], rows[7..]);
+    let after_marker = journal.transcript(true, Some("b1")).unwrap().unwrap();
+    assert_eq!(after_marker[..], rows[8..]);
+    assert_eq!(journal.transcript(true, Some("nowhere")).unwrap(), None);
+    // Mapped, the marker is no entry, and the entries run on.
+    let entries =
+        crate::neutral::claude_code::entries(&rows, 1, &crate::neutral::Known::default()).unwrap();
+    assert_eq!(entries.len(), 10);
+    assert_eq!(entries[7].ordinal, 8);
+    assert_eq!(entries[7].mid, expected_mids(&history)[7]);
+}
+
+/// A prompt sent after the marker lands in the entry the history names it by, not in the
+/// merged message Claude Code sent.
+#[test]
+fn a_prompt_after_the_marker_lands_in_its_own_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, history) = compacted();
+    let journal = file.journal(&dir);
+    assert_eq!(
+        journal.landing("u4", "after the marker", &[]).unwrap(),
+        Some(hash(&history[7]))
+    );
+    assert_eq!(
+        journal.landing("u2", "second prompt", &[]).unwrap(),
+        Some(hash(&history[3]))
+    );
+}
+
+/// The gateway's question: which entry each message of a request is. The request after
+/// the marker, with the messages before it put back, lines up with the history's end; its
+/// newest message, not journalled yet, is unknown.
+#[test]
+fn a_requests_messages_are_known_by_their_hashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, history) = compacted();
+    let mut journal = file.journal(&dir);
+    let mut hashes: Vec<String> = history[4..9].iter().map(hash).collect();
+    hashes.push(hash(&user(json!("not journalled yet"))));
+    let known = journal.known(false, &hashes).unwrap();
+    let mids = expected_mids(&history);
+    let found: Vec<Option<(String, u64)>> = known
+        .iter()
+        .map(|entry| {
+            entry
+                .as_ref()
+                .map(|entry| (entry.mid.clone(), entry.ordinal))
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            Some((mids[4].clone(), 5)),
+            Some((mids[5].clone(), 6)),
+            Some((mids[6].clone(), 7)),
+            Some((mids[7].clone(), 8)),
+            Some((mids[8].clone(), 9)),
+            None,
+        ]
+    );
+    let parts: Vec<Vec<Option<String>>> = known
+        .iter()
+        .flatten()
+        .map(|entry| entry.parts.clone())
+        .collect();
+    assert_eq!(parts[0], [Some("0".to_owned()), Some("toolu_1".to_owned())]);
+    assert_eq!(parts[1], [None]);
+    assert_eq!(parts[3], [Some("0".to_owned())]);
+    assert_eq!(parts[4], Vec::<Option<String>>::new());
+    // The system message's repeat before the marker is another entry: a request holding
+    // only the first one lines up there.
+    let early = journal
+        .known(false, &[hash(&history[0]), hash(&system())])
+        .unwrap();
+    assert_eq!(early[1].as_ref().unwrap().mid, hash(&system()));
+    assert_eq!(early[1].as_ref().unwrap().ordinal, 2);
+}
+
+/// What a request after the marker no longer carries, from the applied view's cut to the
+/// marker, in the bytes Claude Code sends those messages in: members in its order, its
+/// tool names, a one-text user message as its text.
+#[test]
+fn the_messages_a_marker_cut_off_are_served_in_claude_codes_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, _) = compacted();
+    let journal = file.journal(&dir);
+    let messages = journal
+        .marker_messages(MARKER, Some("msg_1"))
+        .unwrap()
+        .unwrap();
+    let texts: Vec<String> = messages
+        .iter()
+        .map(|bytes| String::from_utf8(bytes.clone()).unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            r#"{"role":"user","content":"second prompt"}"#,
+            r#"{"role":"assistant","content":[{"type":"text","text":"Calling."},{"type":"tool_use","id":"toolu_1","name":"mcp__thalamus__echo","input":{"text":"hi"}}]}"#,
+            // This file's row holds its members sorted, and so do these bytes.
+            r#"{"role":"user","content":[{"content":[{"text":"echo: hi","type":"text"}],"tool_use_id":"toolu_1","type":"tool_result"}]}"#,
+            r#"{"role":"assistant","content":[{"type":"text","text":"Done."}]}"#,
+        ]
+    );
+    // From the history's start when no view cuts, nothing when the cut is past the
+    // marker, and refused for a cut the history doesn't hold or a marker never written.
+    let all = journal.marker_messages(MARKER, None).unwrap().unwrap();
+    assert_eq!(all.len(), 7);
+    assert_eq!(
+        String::from_utf8(all[1].clone()).unwrap(),
+        r#"{"role":"system","content":[],"output_config":{"effort":"medium"}}"#
+    );
+    assert_eq!(
+        journal.marker_messages(MARKER, Some("msg_4")).unwrap(),
+        Some(Vec::new())
+    );
+    assert!(journal.marker_messages(MARKER, Some("nowhere")).is_err());
+    let other = "<thalamus-marker id=\"m2\" checkpoint=\"7\"/>";
+    assert_eq!(journal.marker_messages(other, None).unwrap(), None);
+}
+
+/// A boundary with no request since the one before it keeps nothing twice; a boundary
+/// whose first message isn't the runner's marker form leaves that message as Claude Code
+/// sent it, and names no marker.
+#[test]
+fn a_second_boundary_keeps_nothing_twice_and_a_foreign_one_names_no_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut file, history) = compacted();
+    let second = "<thalamus-marker id=\"m2\" checkpoint=\"9\"/>";
+    file.compact("b2", second);
+    file.compact("b3", "a summary of Claude Code's own");
+    let summary = user(json!([
+        text("a summary of Claude Code's own\n"),
+        text("next")
+    ]));
+    file.blob(&summary);
+    file.request("r5", None, 0, &[&summary, &system()]);
+    let journal = file.journal(&dir);
+    let entries = journal.entries(false).unwrap();
+    let mut expected = expected_mids(&history);
+    expected.push(hash(&summary));
+    expected.push(format!("{}.2", hash(&system())));
+    assert_eq!(mids(&entries), expected);
+    assert_eq!(journal.markers(), [MARKER, second]);
+}

@@ -87,10 +87,40 @@ pub struct Tools {
     pub lane: Arc<super::mcp::ModuleLane>,
 }
 
+/// The entry a message of a model request is ([`ClaudeCodeHost::known_messages`]): its id,
+/// its ordinal in the session's history, and the part id of each of its blocks as served
+/// (`None` for a block that is no part of its own, such as a `tool_result`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownMessage {
+    pub mid: String,
+    pub ordinal: u64,
+    pub parts: Vec<Option<String>>,
+}
+
+/// A compaction marker a request's first message starts with, as its text names it
+/// ([`super::journal::marker::text`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrittenMarker {
+    pub id: String,
+    pub checkpoint: u64,
+}
+
 /// The stdin `uuid` of a delivery: derived from the delivery's id, so the conversation row
 /// Claude Code writes for it is found again whoever asks, a restarted module included.
 pub fn delivery_uuid(id: &DeliveryId) -> String {
     let digest = Sha256::digest(format!("claude-code delivery {}", id.0).as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+/// The stdin `uuid` of the `/compact` line writing compaction marker `id`: derived from the
+/// marker's id, as a delivery's is from the delivery's ([`delivery_uuid`]), so the command's
+/// row Claude Code writes under it names the marker it wrote.
+pub fn marker_uuid(id: &str) -> String {
+    let digest = Sha256::digest(format!("claude-code marker {id}").as_bytes());
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     uuid::Builder::from_random_bytes(bytes)
@@ -462,6 +492,38 @@ const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// The wire API every model of a Claude Code session is driven with.
 const ROUTE: &str = "anthropic.messages";
 
+/// The context window and output limit, in tokens, of each Claude 5 or later model Claude
+/// Code 2.1.318 runs, as that release itself gives them: the window is what its
+/// `get_context_usage` control request reports as `maxTokens` for the model, and the output
+/// limit is the `max_tokens` it puts on the model's requests (its request journal records
+/// it). The models are the Claude 5 and later ids the 2.1.318 binary names. The real test
+/// `real_claude_code_reports_the_model_limits_the_host_lists` holds the table to the
+/// pinned release, so moving the pin fails it until the table is read again. A model the
+/// table doesn't list has no limits ([`Host::model_limits`]): its session's compaction is
+/// refused, never sized by a guess.
+pub const MODEL_LIMITS: &[(&str, u64, u64)] = &[
+    ("claude-fable-5", 1_000_000, 64_000),
+    ("claude-fable-5-1", 1_000_000, 64_000),
+    ("claude-haiku-5-5", 1_000_000, 128_000),
+    ("claude-mythos-5", 1_000_000, 64_000),
+    ("claude-mythos-5-1", 1_000_000, 64_000),
+    ("claude-opus-5", 1_000_000, 64_000),
+    ("claude-opus-5-5", 1_000_000, 128_000),
+    ("claude-sonnet-5", 1_000_000, 64_000),
+    ("claude-sonnet-5-5", 1_000_000, 128_000),
+];
+
+/// `model`'s window and output limit ([`MODEL_LIMITS`]), when the table lists it.
+fn model_limits(model: &crate::management::OpenModel) -> Option<(u64, u64)> {
+    if model.provider != PROVIDER {
+        return None;
+    }
+    MODEL_LIMITS
+        .iter()
+        .find(|(id, _, _)| *id == model.id)
+        .map(|(_, window, output)| (*window, *output))
+}
+
 /// Whether `id` names an Anthropic model by its full id (`claude-opus-4-5`), not by one
 /// of Claude Code's aliases (`sonnet`, `opus[1m]`, `best`): Claude Code resolves an alias
 /// to an id of its own choosing, which the gateway couldn't check a request against.
@@ -700,6 +762,10 @@ pub struct ClaudeCodeHost {
     /// The time a test sets in the clock's place.
     #[cfg(test)]
     clock: Mutex<Option<u64>>,
+    /// A test's switch for [`Host::renders_compaction`], which stays off in a build until
+    /// the gateway renders each request from the session's compaction view.
+    #[cfg(test)]
+    renders_compaction: AtomicBool,
     ledger: SharedLedger,
     gateway: RwLock<Option<String>>,
     tools: RwLock<Option<Tools>>,
@@ -719,6 +785,8 @@ impl ClaudeCodeHost {
             health: OnceLock::new(),
             #[cfg(test)]
             clock: Mutex::new(None),
+            #[cfg(test)]
+            renders_compaction: AtomicBool::new(false),
             ledger,
             gateway: RwLock::new(None),
             tools: RwLock::new(None),
@@ -785,6 +853,14 @@ impl ClaudeCodeHost {
     #[cfg(test)]
     pub(crate) fn set_clock(&self, now: Option<u64>) {
         *self.clock.lock().unwrap_or_else(|p| p.into_inner()) = now;
+    }
+
+    /// Have this host say it renders each request from its session's compaction view
+    /// ([`Host::renders_compaction`]), so a test runs the session's compaction before the
+    /// gateway does.
+    #[cfg(test)]
+    pub(crate) fn set_renders_compaction(&self, on: bool) {
+        self.renders_compaction.store(on, Ordering::SeqCst);
     }
 
     /// Declare `session` to Astrocyte, owned by `owner`, then `start` its process. The
@@ -937,6 +1013,206 @@ impl ClaudeCodeHost {
     /// `key`'s session, when it is the one named `session`.
     fn matching(&self, key: &str, session: &SessionId) -> Option<Arc<Session>> {
         self.session(key).filter(|found| found.handle() == *session)
+    }
+
+    /// The rows of `session`'s history after message `after` (all of them when `None`), as
+    /// its compaction reads them ([`Journal::transcript`]): only finished messages, so the
+    /// answer of a turn still running counts once all its rows are written, as a pass
+    /// hands it to the runner ([`Self::sync`]). `None` when `after` isn't in the history.
+    async fn history_rows(
+        &self,
+        key: &str,
+        session: &SessionId,
+        after: Option<&str>,
+    ) -> Result<Option<Vec<Value>>, ReadError> {
+        let found = self.matching(key, session).ok_or(ReadError::SessionGone)?;
+        let busy = found.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+        let mut journal = found.journal.lock().await;
+        let unreadable = |error: JournalError| {
+            tracing::warn!(target: "claude_code", session = %found.reference, %error,
+                "the session's history couldn't be read for its compaction");
+            ReadError::TransportUnavailable
+        };
+        journal.refresh().map_err(unreadable)?;
+        let reply_whole = busy
+            && journal.latest_reply().is_some_and(|(mid, rows)| {
+                found
+                    .steps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .whole(mid, rows)
+            });
+        journal
+            .transcript(!busy || reply_whole, after)
+            .map_err(unreadable)
+    }
+
+    /// Whether `session_ref`'s model requests render from its compaction view: its plan
+    /// names a compaction provider, and this host renders views ([`Host::renders_compaction`]).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the gateway calls it once it renders requests from the session's compaction view"
+        )
+    )]
+    pub(crate) fn compacts(&self, session_ref: &str) -> bool {
+        let Some(runner) = self.runner() else {
+            return false;
+        };
+        runner.implements_compaction_for(super::HARNESS)
+            && runner
+                .session(session_ref)
+                .ok()
+                .flatten()
+                .is_some_and(|session| session.compaction.is_some())
+    }
+
+    /// The entry each message of a model request of `session_ref` is, given `hashes`, each
+    /// message's content hash as Claude Code sends it ([`super::journal::message_hash`]), in
+    /// request order: its id, its ordinal in the session's history and the part id of each
+    /// of its blocks (`None` for a `tool_result`, part of its call's tool part). `None` for
+    /// a message the history doesn't hold yet: a request's journal entry, which names its
+    /// newest messages, comes a moment after the request.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the gateway calls it once it renders requests from the session's compaction view"
+        )
+    )]
+    pub(crate) async fn known_messages(
+        &self,
+        session_ref: &str,
+        hashes: &[String],
+    ) -> Result<Vec<Option<KnownMessage>>, String> {
+        let session = self
+            .by_reference(session_ref)
+            .ok_or("the session is no longer hosted")?;
+        let busy = session.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+        let mut journal = session.journal.lock().await;
+        journal.refresh().map_err(|error| error.to_string())?;
+        let reply_whole = busy
+            && journal.latest_reply().is_some_and(|(mid, rows)| {
+                session
+                    .steps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .whole(mid, rows)
+            });
+        Ok(journal
+            .known(!busy || reply_whole, hashes)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|known| {
+                known.map(|known| KnownMessage {
+                    mid: known.mid,
+                    ordinal: known.ordinal,
+                    parts: known.parts,
+                })
+            })
+            .collect())
+    }
+
+    /// The messages of `session_ref`'s history from after its applied view's cut up to
+    /// compaction marker `marker`, oldest first, each in the bytes Claude Code sends it in
+    /// when it isn't a request's last message: what a request after the marker no longer
+    /// carries. Refused for a marker the session file holds no compaction of: only the
+    /// runner has Claude Code write one ([`Host::place_marker`]).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the gateway calls it once it renders requests from the session's compaction view"
+        )
+    )]
+    pub(crate) async fn marker_messages(
+        &self,
+        session_ref: &str,
+        marker: &WrittenMarker,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let session = self
+            .by_reference(session_ref)
+            .ok_or("the session is no longer hosted")?;
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let cut = runner
+            .compaction_cut(session_ref)
+            .map_err(|refusal| refusal.message)?;
+        let text = super::journal::marker::text(&marker.id, marker.checkpoint);
+        let mut journal = session.journal.lock().await;
+        journal.refresh().map_err(|error| error.to_string())?;
+        journal
+            .marker_messages(&text, cut.as_deref())
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("the session holds no compaction marker {}", marker.id))
+    }
+
+    /// The render plan of `session_ref`'s next model request, rendered at `at_ms` by the
+    /// host's clock: the runner's compaction step over the surface in effect
+    /// ([`Runner::compaction_step`]). `None` for a session whose plan names no compaction
+    /// provider; `Err` with the refusal's code when the step is refused, which the runner
+    /// has then recorded against the session's run.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the gateway calls it once it renders requests from the session's compaction view"
+        )
+    )]
+    pub(crate) async fn compaction_step(
+        &self,
+        session_ref: &str,
+        at_ms: u64,
+    ) -> Result<Option<crate::neutral::plan::HostPlan>, String> {
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let surface = runner
+            .surface_in_effect(session_ref)
+            .await
+            .map_err(|refusal| refusal.code)?;
+        let digest = crate::runner::store::transcript::digest(
+            &json!({"system": surface["system_text"], "tools": surface["tools"]}),
+        );
+        let system = surface["system_text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let tools = surface["tools"].to_string();
+        match runner
+            .compaction_step(
+                session_ref,
+                &digest,
+                Some((&system, &tools)),
+                Some(at_ms),
+                // A plan change goes in effect between runs on this host, never offered
+                // at a run's first request.
+                None,
+            )
+            .await
+        {
+            Ok(step) => Ok(step.map(|step| step.plan)),
+            Err(refusal) => {
+                tracing::warn!(target: "claude_code", session = %session_ref, code = %refusal.code,
+                    message = %refusal.message, "a model step was refused");
+                Err(refusal.code)
+            }
+        }
+    }
+
+    /// A model request of `session_ref` was refused for its compaction (`code`, `why`):
+    /// never sent, so its run ends `error`, `compaction_unavailable`, once its turn ends.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the gateway calls it once it renders requests from the session's compaction view"
+        )
+    )]
+    pub(crate) fn compaction_refused(&self, session_ref: &str, code: &str, why: &str) {
+        tracing::warn!(target: "claude_code", session = %session_ref, code, why,
+            "a model request was refused for its session's compaction; its run ends compaction_unavailable");
+        if let Some(runner) = self.runner() {
+            runner.refuse_step(session_ref, crate::runner::steps::COMPACTION_UNAVAILABLE);
+        }
     }
 
     async fn checked_version(&self) -> Result<(), String> {
@@ -3468,6 +3744,102 @@ impl Host for ClaudeCodeHost {
     /// readers see ([`super::journal::image_note`]).
     fn host_text_rules(&self) -> Option<u32> {
         Some(super::journal::image_note::SINCE)
+    }
+
+    /// Not yet: the gateway renders each request from the session's plan but not from a
+    /// compaction view, so a plan naming a compaction provider is refused at admission
+    /// until it does. A test turns it on ([`ClaudeCodeHost::set_renders_compaction`]) to
+    /// run a session's compaction on this host ahead of the gateway.
+    fn renders_compaction(&self) -> bool {
+        #[cfg(test)]
+        if self.renders_compaction.load(Ordering::SeqCst) {
+            return true;
+        }
+        false
+    }
+
+    /// The markers Claude Code wrote at the runner's request: each compaction row of the
+    /// session's transcript ([`super::journal::Journal::transcript`]), which stands once
+    /// Claude Code wrote the marker's own row after its boundary, by the id its marker
+    /// text names.
+    fn written_markers(&self, rows: &[crate::runner::store::harness_content::Row]) -> Vec<String> {
+        rows.iter()
+            .filter(|row| row["type"] == "compaction")
+            .filter_map(|row| row["marker"].as_str())
+            .filter_map(super::journal::marker::id_of)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A UUID, which the marker's text and the module's mod both take as a marker id
+    /// ([`super::journal::marker::valid_id`]).
+    fn marker_id(&self) -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+
+    /// Write `/compact <marker>` to the session's process at once, the marker's text and
+    /// checkpoint being the runner's marker `id` ([`Runner::compaction_marker`]). Claude
+    /// Code runs the line as its `/compact` command, and the module's mod stores the marker
+    /// as the compaction's only message. A line written while a turn runs is queued by
+    /// Claude Code, which runs it once that turn's `result` is out and before any later
+    /// prompt, so the marker never waits for the session to go idle. The line is written
+    /// unescaped, as no person's text ever is ([`stream::prompt_text`]). With no process
+    /// running nothing is written, and the runner asks again later.
+    async fn place_marker(&self, key: &str, session: &SessionId, id: &str) -> Result<(), String> {
+        let found = self
+            .matching(key, session)
+            .ok_or("the session isn't hosted")?;
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let marker = runner
+            .compaction_marker(&found.reference)
+            .map_err(|refusal| refusal.message)?
+            .filter(|marker| marker["id"] == id)
+            .ok_or("the runner holds no marker of that id to write")?;
+        let checkpoint = marker["checkpoint"]["checkpoint"]
+            .as_u64()
+            .ok_or("the runner's marker names no checkpoint")?;
+        if !super::journal::marker::valid_id(id) {
+            return Err(format!("{id:?} can't stand in a marker"));
+        }
+        let text = super::journal::marker::text(id, checkpoint);
+        let line = stream::command_line(&marker_uuid(id), &super::journal::marker::command(&text));
+        self.write(&found, &line)
+            .await
+            .map_err(|error| error.to_string())?;
+        tracing::info!(target: "claude_code", session = %found.reference, marker = %id, checkpoint,
+            "wrote a compaction marker's /compact line");
+        Ok(())
+    }
+
+    async fn transcript(&self, key: &str, session: &SessionId) -> Result<Vec<Value>, ReadError> {
+        Ok(self
+            .history_rows(key, session, None)
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// Only the rows after `after` are read from the session file.
+    async fn transcript_after(
+        &self,
+        key: &str,
+        session: &SessionId,
+        after: Option<&str>,
+    ) -> Result<Option<Vec<crate::runner::store::harness_content::Row>>, ReadError> {
+        Ok(self
+            .history_rows(key, session, after)
+            .await?
+            .map(|rows| rows.into_iter().map(Arc::new).collect()))
+    }
+
+    /// The model's window and output limit as Claude Code 2.1.318 gives them
+    /// ([`MODEL_LIMITS`]); `None` for a model the table doesn't list.
+    async fn model_limits(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        model: &crate::management::OpenModel,
+    ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
+        Ok(model_limits(model).map(|(window, output)| (window, Some(output))))
     }
 
     /// Model requests go to Anthropic, through the module's gateway.

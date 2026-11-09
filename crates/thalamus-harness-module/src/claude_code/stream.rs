@@ -80,6 +80,20 @@ pub fn interrupt_line(request: &str) -> String {
         .to_string()
 }
 
+/// The stdin line running `command`, one of Claude Code's own commands (a line starting
+/// with `/`), under `uuid`. Written as it is: only the host ever writes a command, and a
+/// person's text goes through [`prompt_line`], which keeps it from being taken for one.
+pub fn command_line(uuid: &str, command: &str) -> String {
+    json!({
+        "type": "user",
+        "message": {"role": "user", "content": command},
+        "parent_tool_use_id": null,
+        "session_id": "",
+        "uuid": uuid,
+    })
+    .to_string()
+}
+
 /// How far Claude Code got with a prompt (`command_lifecycle.state`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress {
