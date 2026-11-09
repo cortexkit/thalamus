@@ -134,9 +134,14 @@ impl super::Runner {
             Some((provider, id)) => {
                 let host = self.host_for_harness(harness)?;
                 let model = crate::management::OpenModel { provider, id };
-                self.session_io(session_ref, guard, host.model_route(&model, directory))
+                let route = self
+                    .session_io(session_ref, guard, host.model_route(&model, directory))
                     .await?
-                    .map_err(models_unknown)?
+                    .map_err(models_unknown)?;
+                // A variant the host can't run the model in can't be selected either.
+                route.filter(|_| {
+                    named_variant(plan).is_none_or(|variant| host.selects_variant(&model, variant))
+                })
             }
             None => None,
         };
@@ -216,6 +221,9 @@ impl super::Runner {
         if route.is_none() {
             return Err(send_model_refusal());
         }
+        if let Some(variant) = variant.as_deref() {
+            check_variant(&**host, &model, variant)?;
+        }
         Ok(Some(RunModel {
             provider: model.provider,
             model: model.id,
@@ -253,6 +261,30 @@ pub(crate) fn send_model_refusal() -> Refusal {
             serde_json::json!({"field": "model", "reason": cortexkit_role_llm_runner::head_selection::UNSUPPORTED_MODEL}),
         ),
     )
+}
+
+/// Refuse a send whose model names `variant`, when `host` can't run `model` in it (on
+/// Claude Code, an effort level it doesn't name). Nothing is written before.
+pub(crate) fn check_variant(
+    host: &dyn super::host::Host,
+    model: &crate::management::OpenModel,
+    variant: &str,
+) -> Result<(), Refusal> {
+    if host.selects_variant(model, variant) {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        errors::INVALID_PARAMS,
+        "the send's model variant can't be selected on this host",
+        Some(
+            serde_json::json!({"field": "model.variant", "reason": cortexkit_role_llm_runner::head_selection::UNSUPPORTED_MODEL}),
+        ),
+    ))
+}
+
+/// The variant a raw `plan.model` names, when it names one as a string.
+fn named_variant(plan: &Value) -> Option<&str> {
+    plan.get("model")?.get("variant")?.as_str()
 }
 
 /// The `{provider, model}` a raw `plan.model` names, read before the contract's check so

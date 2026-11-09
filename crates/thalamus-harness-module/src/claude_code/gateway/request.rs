@@ -9,9 +9,13 @@
 //! each plan tool by its MCP name, and the gateway renames it (in the tool list, in every
 //! earlier tool call of the history, and in `tool_choice`) by the rule in
 //! [`crate::claude_code::tool_names`]. The `DeferredToolPlaceholder` tool Claude Code
-//! always offers is taken out. Every other byte goes on as Claude Code wrote it.
+//! always offers is taken out. A person's prompt or steer that Claude Code holds with the
+//! mark the host put in front of it, so Claude Code wouldn't take it for one of its
+//! commands, loses that mark ([`crate::claude_code::stream::prompt_text`]). Every other
+//! byte goes on as Claude Code wrote it.
 
 use super::scan::{self, Edits, Malformed, Span};
+use crate::claude_code::stream::prompt_text;
 use crate::claude_code::tool_names;
 use hyper::{http::request::Parts, HeaderMap, Method};
 use serde_json::Value;
@@ -26,14 +30,21 @@ pub(super) const MAIN_LOOP_BETA: &str = "claude-code-20250219";
 
 /// The stub tool Claude Code offers to keep deferred tool loading on. It is never meant
 /// to be called, and the plan doesn't offer it, so the model doesn't see it.
-pub(super) const PLACEHOLDER_TOOL: &str = "DeferredToolPlaceholder";
+pub(crate) const PLACEHOLDER_TOOL: &str = "DeferredToolPlaceholder";
 
 /// Why a request is not one the gateway serves.
 pub(super) type NotServed = &'static str;
 
 /// Whether this is a main-thread model request: a `POST` to the Messages endpoint, from
 /// the main thread (no subagent header), carrying the main-loop beta and offering tools.
-pub(super) fn main_thread(parts: &Parts, body: &Value) -> Result<(), NotServed> {
+/// A session whose process offers the model no tool at all (`offers_tools` false: one
+/// admitted with `tools: []`) sends its main requests with none, so for it the beta alone
+/// tells them from its side requests.
+pub(super) fn main_thread(
+    parts: &Parts,
+    body: &Value,
+    offers_tools: bool,
+) -> Result<(), NotServed> {
     if parts.method != Method::POST || parts.uri.path() != "/v1/messages" {
         return Err("only Claude Code's main-thread model requests are served");
     }
@@ -43,10 +54,11 @@ pub(super) fn main_thread(parts: &Parts, body: &Value) -> Result<(), NotServed> 
     if !betas(&parts.headers).any(|beta| beta == MAIN_LOOP_BETA) {
         return Err("only Claude Code's main-loop requests are served, not its side requests");
     }
-    if !body
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| !tools.is_empty())
+    if offers_tools
+        && !body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty())
     {
         return Err("a request that offers no tools is not a main-loop request");
     }
@@ -73,8 +85,9 @@ pub(super) struct ModelRequest {
     pub offered: BTreeSet<String>,
 }
 
-/// Rename the plan's tools to the names the model sees and take the placeholder tool
-/// out, changing only those spans of `body`.
+/// Rename the plan's tools to the names the model sees, take the placeholder tool out, and
+/// take the host's mark off each message's first text, changing only those spans of
+/// `body`.
 pub(super) fn to_model_names(body: &[u8]) -> Result<ModelRequest, String> {
     let walk = |Malformed(at)| format!("the request body could not be walked at byte {at}");
     let top = scan::object(body, &scan::root(body).map_err(walk)?).map_err(walk)?;
@@ -132,21 +145,56 @@ pub(super) fn to_model_names(body: &[u8]) -> Result<ModelRequest, String> {
                 continue;
             }
             let fields = scan::object(body, &message).map_err(walk)?;
-            let Some(content) =
-                scan::member(&fields, "content").filter(|m| scan::is_array(body, &m.value))
-            else {
+            // A person's prompt is a user message's string content or its first text
+            // block, and a steer stands at the start of a message's first text: the places
+            // the host's mark can stand. The model's own messages hold none.
+            let role = scan::member(&fields, "role")
+                .and_then(|role| scan::string(body, &role.value))
+                .unwrap_or_default();
+            let Some(content) = scan::member(&fields, "content") else {
                 continue;
             };
+            if !scan::is_array(body, &content.value) {
+                unmark(body, &role, &content.value, &mut edits);
+                continue;
+            }
+            let mut first_text = true;
             for block in scan::array(body, &content.value).map_err(walk)? {
                 if !scan::is_object(body, &block) {
                     continue;
                 }
                 let fields = scan::object(body, &block).map_err(walk)?;
-                let is_call = scan::member(&fields, "type")
-                    .and_then(|kind| scan::string(body, &kind.value))
-                    .is_some_and(|kind| kind == "tool_use");
-                if is_call {
-                    rename(body, &fields, &mut edits);
+                let kind =
+                    scan::member(&fields, "type").and_then(|kind| scan::string(body, &kind.value));
+                match kind.as_deref() {
+                    Some("tool_use") => rename(body, &fields, &mut edits),
+                    // Claude Code names a tool it was told was added by its own name.
+                    Some("tool_addition") => {
+                        if let Some(tool) = scan::member(&fields, "tool")
+                            .filter(|tool| scan::is_object(body, &tool.value))
+                        {
+                            let tool = scan::object(body, &tool.value).map_err(walk)?;
+                            let reference = scan::member(&tool, "type")
+                                .and_then(|kind| scan::string(body, &kind.value))
+                                .is_some_and(|kind| kind == "tool_reference");
+                            if reference {
+                                rename(body, &tool, &mut edits);
+                            }
+                        }
+                    }
+                    Some("text") => {
+                        let text = scan::member(&fields, "text");
+                        if first_text {
+                            first_text = false;
+                            if let Some(text) = text {
+                                unmark(body, &role, &text.value, &mut edits);
+                            }
+                        }
+                        if let Some(text) = text.filter(|_| role == "system") {
+                            rename_added(body, &text.value, &mut edits);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -154,6 +202,76 @@ pub(super) fn to_model_names(body: &[u8]) -> Result<ModelRequest, String> {
 
     let body = edits.apply(body).map_err(walk)?;
     Ok(ModelRequest { body, offered })
+}
+
+/// Take the host's mark off the string literal at `literal`, the first text of a message
+/// of `role`, removing only the mark's own bytes.
+fn unmark(body: &[u8], role: &str, literal: &Span, edits: &mut Edits) {
+    if let Some(mark) = body
+        .get(literal.clone())
+        .and_then(|literal| prompt_text::marked_literal(role, literal))
+    {
+        edits.remove(literal.start + mark.start..literal.start + mark.end);
+    }
+}
+
+/// The start of the system text Claude Code 2.1.318 sends once tools were added through
+/// MCP's `list_changed`: the added tools follow, by Claude Code's names, one per line, then
+/// a blank line and the rest of the text. Measured on 2.1.318, in a request sent after
+/// Claude Code listed the module's MCP tools again.
+const TOOLS_ADDED: &str = "The following tools just became available and are ready to use:\n";
+
+/// Rename the tools a system text at the string literal `literal` lists as added
+/// ([`TOOLS_ADDED`]): each listed line that is exactly a Claude Code name of one of the
+/// module's MCP tools ([`tool_names::model_name`]) becomes the name the model sees, and
+/// every other byte stays. A system text that names such a tool by its Claude Code name in
+/// any other shape is left as it is, and logged.
+fn rename_added(body: &[u8], literal: &Span, edits: &mut Edits) {
+    let header = encoded(TOOLS_ADDED);
+    // The literal's opening quote and the header, without the header's closing quote.
+    let header = &header[..header.len() - 1];
+    let Some(raw) = body.get(literal.clone()) else {
+        return;
+    };
+    if !raw.starts_with(header) {
+        if scan::string(body, literal)
+            .is_some_and(|text| text.contains(&tool_names::claude_name("")))
+        {
+            tracing::warn!(target: "claude_code", shape = "TOOLS_ADDED",
+                "a system text names a plan tool by Claude Code's name, but not in the shape known to list added tools; it goes to the model unchanged");
+        }
+        return;
+    }
+    // Each line runs to the next escape (the `\n` that ends it) or the closing quote; a
+    // tool name holds neither. The list ends at a blank line.
+    let mut at = literal.start + header.len();
+    loop {
+        let Some(length) = body
+            .get(at..literal.end)
+            .and_then(|rest| rest.iter().position(|byte| matches!(byte, b'\\' | b'"')))
+        else {
+            return;
+        };
+        let end = at + length;
+        if end == at {
+            return;
+        }
+        // A line with an escape in it isn't a tool name: the list is left from there.
+        let newline = body.get(end..end + 2) == Some(b"\\n");
+        if !newline && body.get(end) != Some(&b'"') {
+            return;
+        }
+        if let Some(model) = std::str::from_utf8(&body[at..end])
+            .ok()
+            .and_then(tool_names::model_name)
+        {
+            edits.replace(at..end, model.as_bytes().to_vec());
+        }
+        if !newline {
+            return;
+        }
+        at = end + 2;
+    }
 }
 
 /// The span and value of the `name` member of the object at `item`, if it has a string
@@ -233,5 +351,85 @@ mod tests {
     fn a_name_written_with_escapes_is_still_renamed() {
         let out = renamed(r#"{"tools":[{"name":"mcp__thalamus__\u0065cho"}]}"#);
         assert_eq!(out, r#"{"tools":[{"name":"echo"}]}"#);
+    }
+
+    /// After a re-list adds tools, Claude Code names them by its own names twice: in each
+    /// `tool_addition` block's reference, and in the system text listing them. Both reach
+    /// the model by the names its tool list carries; every other byte is as written,
+    /// another server's tool and a name after the list included.
+    #[test]
+    fn the_tools_a_relist_added_reach_the_model_by_their_own_names() {
+        let body = r#"{"tools":[{"name":"mcp__thalamus__echo"},{"name":"mcp__thalamus__shout","defer_loading":true}],
+ "messages":[{"role":"user","content":"go"},
+  {"role":"system","content":[{"type":"text","text":"The following tools just became available and are ready to use:\nmcp__thalamus__shout\nmcp__other__x\nmcp__thalamus__whisper\n\n<total_tokens>15000000 tokens left</total_tokens> mcp__thalamus__shout"},
+   {"type":"tool_addition","tool":{"type":"tool_reference","name":"mcp__thalamus__shout"},"cache_control":{"type":"ephemeral"}}]},
+  {"role":"system","content":[{"type":"text","text":"The following tools just became available and are ready to use:\nmcp__thalamus__whisper"}]}]}"#;
+        let expected = r#"{"tools":[{"name":"echo"},{"name":"shout","defer_loading":true}],
+ "messages":[{"role":"user","content":"go"},
+  {"role":"system","content":[{"type":"text","text":"The following tools just became available and are ready to use:\nshout\nmcp__other__x\nwhisper\n\n<total_tokens>15000000 tokens left</total_tokens> mcp__thalamus__shout"},
+   {"type":"tool_addition","tool":{"type":"tool_reference","name":"shout"},"cache_control":{"type":"ephemeral"}}]},
+  {"role":"system","content":[{"type":"text","text":"The following tools just became available and are ready to use:\nwhisper"}]}]}"#;
+        assert_eq!(renamed(body), expected);
+        serde_json::from_str::<Value>(expected).unwrap();
+    }
+
+    /// Only the measured shape is renamed: a system text listing tools some other way, the
+    /// same text in a user message, a listed line with an escape in it, and a reference
+    /// that isn't a tool reference all go to the model as written.
+    #[test]
+    fn text_in_another_shape_keeps_claude_codes_names() {
+        let body = r#"{"tools":[],"messages":[
+  {"role":"system","content":[{"type":"text","text":"Tools added: mcp__thalamus__shout"}]},
+  {"role":"user","content":[{"type":"text","text":"The following tools just became available and are ready to use:\nmcp__thalamus__shout"}]},
+  {"role":"system","content":[{"type":"text","text":"The following tools just became available and are ready to use:\nmcp__thalamus__sh\u006fut\nmcp__thalamus__echo"}]},
+  {"role":"system","content":[{"type":"tool_addition","tool":{"type":"other","name":"mcp__thalamus__shout"}}]}]}"#;
+        assert_eq!(renamed(body), body);
+    }
+
+    /// The host's mark comes off each message's first text where it stands (written as
+    /// itself or escaped): at the start of a user message's text, and right after Claude
+    /// Code's steer wrapper. A later text block, a tool result, the model's own text and a
+    /// system message's leading mark keep it, and every other byte is as Claude Code wrote
+    /// it. The session-file reader restores the same messages the same way, so what the
+    /// model is sent and what readers are served agree.
+    #[test]
+    fn the_mark_comes_off_each_messages_first_text_and_nowhere_else() {
+        use crate::claude_code::stream::prompt_text::restore_message;
+        let m = "\u{E000}";
+        let w = r"The user sent a new message while you were working:\n";
+        let body = format!(
+            r#"{{"tools":[],"messages":[
+ {{"role":"user","content":"{m}/clear"}},
+ {{"role":"system","content":[{{"type":"text","text":"{m}/kept"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"{m}/kept"}}]}},
+ {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":[{{"type":"text","text":"{m}/kept"}}]}},
+   {{"type":"text", "text" : "{m}{m}/once", "cache_control":{{"type":"ephemeral"}}}},{{"type":"text","text":"{m}/kept"}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"\uE000/escaped \u00e9"}}]}},
+ {{"role":"system","content":[{{"type":"text","text":"{w}{m}/steer\n\nThis is how"}}]}},
+ {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":"r"}},{{"type":"text","text":"{w}\ue000/steer"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"{w}{m}/kept"}}]}},
+ {{"role":"user","content":"x{w}{m}/kept"}},
+ {{"role":"user","content":"a /clear later"}}]}}"#
+        );
+        let expected = format!(
+            r#"{{"tools":[],"messages":[
+ {{"role":"user","content":"/clear"}},
+ {{"role":"system","content":[{{"type":"text","text":"{m}/kept"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"{m}/kept"}}]}},
+ {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":[{{"type":"text","text":"{m}/kept"}}]}},
+   {{"type":"text", "text" : "{m}/once", "cache_control":{{"type":"ephemeral"}}}},{{"type":"text","text":"{m}/kept"}}]}},
+ {{"role":"user","content":[{{"type":"text","text":"/escaped \u00e9"}}]}},
+ {{"role":"system","content":[{{"type":"text","text":"{w}/steer\n\nThis is how"}}]}},
+ {{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":"r"}},{{"type":"text","text":"{w}/steer"}}]}},
+ {{"role":"assistant","content":[{{"type":"text","text":"{w}{m}/kept"}}]}},
+ {{"role":"user","content":"x{w}{m}/kept"}},
+ {{"role":"user","content":"a /clear later"}}]}}"#
+        );
+        assert_eq!(renamed(&body), expected);
+        let mut read: Value = serde_json::from_str(&body).unwrap();
+        for message in read["messages"].as_array_mut().unwrap() {
+            restore_message(message);
+        }
+        assert_eq!(read, serde_json::from_str::<Value>(&expected).unwrap());
     }
 }

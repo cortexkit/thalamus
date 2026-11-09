@@ -19,6 +19,10 @@ function hooks() {
 const unreached = () => assert.fail("Claude Code's own behaviour ran");
 const failing = () => { throw new Error("next failed"); };
 
+// The hooks that hand Claude Code's own behaviour on as it comes, failures included: they
+// only watch, or set a run's model and effort.
+const PASSED_ON = new Set(["session.append", "turn.start", "turn.step"]);
+
 // The attachments a Claude Code 2.1.318 session injects, as recorded from a real session
 // run against a stand-in model service.
 const INJECTED = [
@@ -89,6 +93,8 @@ test("no hook throws, whatever its input", async () => {
   const hostile = [undefined, null, 0, "text", [], {}, { type: null }, { type: "queued_command" },
     { type: "queued_command", text: 7 }, { get type() { throw new Error("getter"); } }];
   for (const [event, handler] of hooks()) {
+    // The hooks that hand Claude Code's own behaviour on are checked below.
+    if (PASSED_ON.has(event)) continue;
     for (const e of hostile) {
       for (const next of [failing, async () => { throw new Error("async next failed"); }, async () => null]) {
         const answer = await handler({}, e, next);
@@ -98,13 +104,145 @@ test("no hook throws, whatever its input", async () => {
   }
 });
 
+const HOSTILE = [undefined, null, 0, "text", [], {}, { door: "prompt" }, { turnId: 7 },
+  { door: "prompt", uuid: 7, message: { type: "user" } }, { agentId: "a", turnId: "t" },
+  { get door() { throw new Error("getter"); }, get turnId() { throw new Error("getter"); } }];
+
+test("the watching hooks hand on Claude Code's own behaviour, whatever their input", async () => {
+  const registered = hooks();
+  for (const event of ["session.append", "turn.start"]) {
+    for (const e of HOSTILE) {
+      const handed = [];
+      const answer = await registered.get(event)({}, e, async (input) => { handed.push(input); return { stored: true }; });
+      assert.deepEqual(answer, { stored: true }, event);
+      assert.equal(handed.length, 1, event);
+      assert.equal(handed[0], e, event);
+    }
+    // Claude Code's own failure reaches Claude Code, which then runs its own behaviour.
+    await assert.rejects(registered.get(event)({}, { door: "prompt" }, failing), /next failed/);
+  }
+});
+
+// Where the module names the run selection file in these tests.
+const SELECTION_FILE = "/sessions/s/run-selection.json";
+
+// Claude Code's interface as the `turn.step` hook uses it: the environment names the run
+// selection file, and `read()` answers reading it.
+function interface_(read, file = SELECTION_FILE) {
+  return {
+    env: { get: async (name) => (name === "THALAMUS_RUN_SELECTION" ? file : undefined) },
+    fs: { read: async (path) => { assert.equal(path, file); return read(); } },
+  };
+}
+
+// Start a main-loop turn `turnId` as Claude Code does: the row of its prompt `uuid` is
+// appended, then the turn starts.
+async function startTurn(registered, uuid, turnId) {
+  const pass = async (input) => input;
+  await registered.get("session.append")({}, { door: "prompt", uuid, message: { type: "user", role: "user" } }, pass);
+  await registered.get("turn.start")({}, { turnId, text: "a prompt" }, pass);
+}
+
+// Run the `turn.step` hook on `e` as Claude Code does, with `$` as given: answers the step
+// Claude Code's own behaviour was handed, and what the hook passed back of it.
+async function step(registered, $, e) {
+  const handed = [];
+  async function* next(input) {
+    handed.push(input);
+    yield { text: "a delta" };
+    return { answer: "done", toolUses: [] };
+  }
+  const chunks = [];
+  const steps = registered.get("turn.step")($, e, next);
+  let item;
+  while (!(item = await steps.next()).done) chunks.push(item.value);
+  assert.deepEqual(chunks, [{ text: "a delta" }]);
+  assert.deepEqual(item.value, { answer: "done", toolUses: [] });
+  assert.equal(handed.length, 1);
+  return handed[0];
+}
+
+const STEP = { turnId: "turn-1", index: 0, model: "claude-haiku-5-5", effort: "medium", messageCount: 6 };
+
+test("every step of a run's turn goes out on the run's model and effort", async () => {
+  const registered = hooks();
+  await startTurn(registered, "prompt-1", "turn-1");
+  const file = JSON.stringify({ prompts: ["prompt-1"], model: "claude-opus-4-5", effort: "high" });
+  for (const index of [0, 1, 2]) {
+    const e = { ...STEP, index };
+    assert.deepEqual(await step(registered, interface_(() => file), e),
+      { ...e, model: "claude-opus-4-5", effort: "high" });
+  }
+  // A run naming no effort keeps the effort Claude Code renders.
+  const unnamed = JSON.stringify({ prompts: ["prompt-1"], model: "claude-opus-4-5" });
+  assert.deepEqual(await step(registered, interface_(() => unnamed), STEP), { ...STEP, model: "claude-opus-4-5" });
+  // A steer that came after the running turn ended starts a turn of the same run.
+  await startTurn(registered, "steer-1", "turn-2");
+  const steered = JSON.stringify({ prompts: ["prompt-1", "steer-1"], model: "claude-opus-4-5", effort: "low" });
+  const e = { ...STEP, turnId: "turn-2" };
+  assert.deepEqual(await step(registered, interface_(() => steered), e), { ...e, model: "claude-opus-4-5", effort: "low" });
+});
+
+test("a step is left as Claude Code built it when the run's selection is missing, malformed or another run's", async () => {
+  const registered = hooks();
+  await startTurn(registered, "prompt-2", "turn-3");
+  const e = { ...STEP, turnId: "turn-3" };
+  const missing = [
+    interface_(() => { throw new Error("ENOENT: no such file"); }),
+    interface_(() => { throw new Error("unreadable"); }),
+    { env: { get: async () => undefined }, fs: { read: () => assert.fail("read without a file") } },
+    { env: { get: async () => "" }, fs: { read: () => assert.fail("read without a file") } },
+    { env: { get: async () => { throw new Error("env failed"); } }, fs: {} },
+    {},
+  ];
+  const malformed = ["", "not json", "null", "[]", "7", JSON.stringify({ model: "claude-opus-4-5" }),
+    JSON.stringify({ prompts: "prompt-2", model: "claude-opus-4-5" }),
+    JSON.stringify({ prompts: ["prompt-2"] }),
+    JSON.stringify({ prompts: ["prompt-2"], model: "" }),
+    JSON.stringify({ prompts: ["prompt-2"], model: 7 }),
+    // An effort Claude Code doesn't name would make its own `next()` refuse the step.
+    JSON.stringify({ prompts: ["prompt-2"], model: "claude-opus-4-5", effort: "turbo" }),
+    JSON.stringify({ prompts: ["prompt-2"], model: "claude-opus-4-5", effort: 4000 }),
+    JSON.stringify({ prompts: ["prompt-2"], model: "claude-opus-4-5", effort: null })];
+  const anotherRun = [JSON.stringify({ prompts: ["prompt-1"], model: "claude-opus-4-5", effort: "high" }),
+    JSON.stringify({ prompts: [], model: "claude-opus-4-5" })];
+  const cases = [...missing, ...[...malformed, ...anotherRun].map((text) => interface_(() => text))];
+  for (const $ of cases) {
+    assert.equal(await step(registered, $, e), e);
+  }
+});
+
+test("a turn the hook saw no prompt start is left alone, its selection never read", async () => {
+  const registered = hooks();
+  const unread = interface_(() => assert.fail("the selection was read"));
+  // A turn started with no prompt appended since the last turn started.
+  await startTurn(registered, "prompt-3", "turn-4");
+  await registered.get("turn.start")({}, { turnId: "turn-5" }, async (input) => input);
+  for (const e of [{ ...STEP, turnId: "turn-5" }, { ...STEP, turnId: "never-started" },
+    { ...STEP, turnId: "turn-4", agentId: "agent-1" }]) {
+    assert.equal(await step(registered, unread, e), e);
+  }
+  // A prompt row appended under another door starts no turn the hook knows.
+  await registered.get("session.append")({}, { door: "queue", uuid: "queued-1", message: { type: "user" } },
+    async (input) => input);
+  await registered.get("turn.start")({}, { turnId: "turn-6" }, async (input) => input);
+  const queued = { ...STEP, turnId: "turn-6" };
+  assert.equal(await step(registered, unread, queued), queued);
+  for (const e of HOSTILE) {
+    assert.equal(await step(registered, unread, e), e);
+  }
+});
+
 test("the hooks reach nothing Claude Code's worker lacks", () => {
   // Claude Code runs the module in a worker without Node's APIs and refuses some forms
-  // of `$` at load; the module needs neither imports nor `$`.
+  // of `$` at load; the module needs no imports, and its only use of `$` is the
+  // `turn.step` hook's read of the run's selection.
   const source = readFileSync(new URL("../hooks/thalamus.mjs", import.meta.url), "utf8");
   const code = source.split("\n").filter((line) => !line.trimStart().startsWith("//")).join("\n");
   assert.doesNotMatch(code, /^\s*import\b/m);
-  assert.doesNotMatch(code, /\$\./);
+  const reads = ['$.env.get("THALAMUS_RUN_SELECTION")', "$.fs.read(file)"];
+  for (const read of reads) assert.equal(code.split(read).length, 2, read);
+  assert.doesNotMatch(reads.reduce((rest, read) => rest.replace(read, ""), code), /\$\./);
   assert.doesNotMatch(code, /\bprocess\b|\brequire\(/);
 });
 

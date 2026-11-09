@@ -15,7 +15,22 @@ impl Runner {
         // Reads can ingest newly finished host messages while installing a shorter
         // context window. Heap-allocate intake's large future so those nested async
         // calls do not overflow the executor thread's stack.
-        Box::pin(self.batch_locked_inner(session_ref, batch, observe, guard)).await
+        Box::pin(self.batch_locked_inner(session_ref, batch, observe, guard, None)).await
+    }
+
+    /// [`Self::batch_locked`] for a host that rewrote the session's history after its
+    /// first `rewrite.count` entries, `batch` holding every message after those: the move
+    /// to a line holding only the survivors ([`super::lineage::SurvivorMove`]) and the
+    /// intake of `batch` are one write, so no reader sees the survivors without what
+    /// follows them, and a write that doesn't finish changes nothing.
+    pub(super) async fn batch_locked_after_prefix(
+        &self,
+        session_ref: &str,
+        rewrite: super::lineage::PrefixRewrite,
+        batch: Batch,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<BatchAck, &'static str> {
+        Box::pin(self.batch_locked_inner(session_ref, batch, true, guard, Some(rewrite))).await
     }
 
     async fn batch_locked_inner(
@@ -24,8 +39,9 @@ impl Runner {
         mut batch: Batch,
         observe: bool,
         guard: &mut Option<super::session_lock::SessionGuard>,
+        rewrite: Option<super::lineage::PrefixRewrite>,
     ) -> Result<BatchAck, &'static str> {
-        let session = self
+        let mut session = self
             .session(session_ref)
             .map_err(unreadable!())?
             .ok_or("session_missing")?;
@@ -38,6 +54,30 @@ impl Runner {
         if session.parked {
             return Err("host_parked");
         }
+        // From here on the session is read as the move leaves it: on its new line, where
+        // the survivors keep their numbers and every message after them is new.
+        let moving = match rewrite {
+            Some(rewrite) => {
+                // A turn stored earlier without an owner is settled on the line it was
+                // stored on, before the move leaves that line.
+                self.settle_deferred_turns(session_ref, &session)
+                    .map_err(unreadable!())?;
+                let moving = self
+                    .plan_surviving_prefix(session_ref, session, rewrite.count)
+                    .await?;
+                session = moving.session.clone();
+                Some((moving, rewrite.earlier_ids))
+            }
+            None => None,
+        };
+        // A message the rewrite stores again, under its id or under the id it was stored
+        // under before, keeps the run its removed entry had and the time it was stored.
+        let restored = |mid: &str| -> Option<&super::lineage::RemovedEntry> {
+            let (moving, earlier) = moving.as_ref()?;
+            moving
+                .removed(mid)
+                .or_else(|| earlier.get(mid).and_then(|earlier| moving.removed(earlier)))
+        };
         if session.harness == "pi" {
             for message in &mut batch.messages {
                 pi_served(message)?;
@@ -199,7 +239,8 @@ impl Runner {
                 .store
                 .write(session_ref, |tx| {
                     let (_, mut state) = tx.transport()?;
-                    state["lineage"] = json!(session.lineage);
+                    // The line the session is on (a rewrite's move isn't written here).
+                    state["lineage"] = json!(batch.lineage);
                     state["ingest_error"] = json!("invalid_message");
                     state["refusal"] = json!({"reason":"transcript_unreadable"});
                     tx.put_transport(&state)?;
@@ -223,9 +264,11 @@ impl Runner {
             return Err("invalid_message");
         }
         // A turn stored earlier without an owner may have one by now. Settle it first, so
-        // the entries below follow its run.
-        self.settle_deferred_turns(session_ref, &session)
-            .map_err(unreadable!())?;
+        // the entries below follow its run (a rewrite settled it before planning its move).
+        if moving.is_none() {
+            self.settle_deferred_turns(session_ref, &session)
+                .map_err(unreadable!())?;
+        }
         // Whether a delivery handed to the host may yet turn out to be one of this batch's
         // user entries. Read before the receipts below: a delivery that lands after this
         // read is bound by the time they are read, so an entry is taken for a person's turn
@@ -296,7 +339,11 @@ impl Runner {
                 let state = tx.transport()?.1;
                 let current = match state.get("last_user_run") {
                     Some(value) => value.as_str().map(str::to_owned),
-                    None => tx.newest_entry_run(&session.lineage)?.flatten(),
+                    None => match &moving {
+                        // The new line isn't written yet.
+                        Some((moving, _)) => moving.newest_kept_run(),
+                        None => tx.newest_entry_run(&session.lineage)?.flatten(),
+                    },
                 };
                 let active_run = if session.head {
                     tx.live_runs::<super::RunRecord>()?
@@ -323,7 +370,14 @@ impl Runner {
                             }
                         }
                     }
-                    if user && tx.message_assignment(&message.mid)?.is_none() {
+                    let unnumbered = match tx.message_assignment(&message.mid)? {
+                        None => true,
+                        // A number the move forgets before the message is stored.
+                        Some(assigned) => moving.as_ref().is_some_and(|(moving, _)| {
+                            moving.forgets(&message.mid, assigned.ordinal)
+                        }),
+                    };
+                    if user && unnumbered {
                         fresh.insert(message.mid.clone());
                     }
                 }
@@ -374,8 +428,13 @@ impl Runner {
             // A user row nobody took a turn with (a host's own switch note) belongs to the
             // run it happened in, as other rows do.
             let owner = if entry.role == Some("user") && entry.turn {
-                let mut owner = messages.get(&m.mid).cloned();
-                if owner.is_none()
+                let earlier_run = restored(&m.mid).map(|removed| removed.run_id.clone());
+                let mut owner = match &earlier_run {
+                    Some(run) => run.clone(),
+                    None => messages.get(&m.mid).cloned(),
+                };
+                if earlier_run.is_none()
+                    && owner.is_none()
                     && session.head
                     && fresh_users.contains(&m.mid)
                     && session
@@ -399,6 +458,8 @@ impl Runner {
                     current = owner.clone();
                 }
                 owner
+            } else if let Some(removed) = restored(&m.mid) {
+                removed.run_id.clone()
             } else if let Some(parent) = entry.parent_mid {
                 messages.get(parent).cloned()
             } else {
@@ -430,9 +491,21 @@ impl Runner {
                 |(((raw, tags), message), owner)| store::window::WindowInput {
                     entry: store::transcript::NewEntry {
                         raw,
-                        written_at: super::read::written_at(&message.message["info"]["time"], now),
+                        written_at: restored(&message.mid).map_or_else(
+                            || super::read::written_at(&message.message["info"]["time"], now),
+                            |removed| removed.written_at,
+                        ),
                         run_id: owner.as_deref(),
-                        delivered_as: deliveries.get(&message.mid).map(String::as_str),
+                        // A message a rewrite removed and stores again is the same message:
+                        // it keeps how its removed entry says it was delivered, which only
+                        // its first storing could tell (a legacy send's mode, say), unless
+                        // a delivery now names it.
+                        delivered_as: deliveries.get(&message.mid).map(String::as_str).or_else(
+                            || {
+                                restored(&message.mid)
+                                    .and_then(|removed| removed.delivered_as.as_deref())
+                            },
+                        ),
                         // A session answering its structured output as final text stores
                         // every reply as never cleaned, whatever the plugin reported: that
                         // text is the output, and a tag-like string inside it is the value.
@@ -454,18 +527,37 @@ impl Runner {
         let mut reply_stored = false;
         // OpenCode 2 messages stored now get their control events in production order
         // with the live text the session's replies streamed, so a reader sees a reply's
-        // words before the message finishes (`subscribe::record_stored_opencode2`).
-        let stored_order = (session.harness == crate::opencode2::HARNESS).then(|| {
-            self.live_events
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .entry(session_ref.to_owned())
-                .or_default()
-                .next_order()
-        });
+        // words before the message finishes (`subscribe::record_stored_opencode2`). So do
+        // Claude Code's, whose answers stream through the module's gateway
+        // (`subscribe::record_message`).
+        let claude_code = session.harness == crate::claude_code::HARNESS;
+        let stored_order =
+            (session.harness == crate::opencode2::HARNESS || claude_code).then(|| {
+                self.live_events
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(session_ref.to_owned())
+                    .or_default()
+                    .next_order()
+            });
         let (assigned, commit_seq, cut_ready) = self
             .store
             .write(session_ref, |tx| {
+                if let Some((moving, earlier)) = &moving {
+                    moving.write(tx)?;
+                    super::lineage::rewrite_step(session_ref, super::lineage::RewriteStep::Moved)?;
+                    // A step counted under the id its message had before is the same
+                    // step stored again: it isn't counted twice.
+                    for (mid, earlier) in earlier {
+                        if mid != earlier && moving.removed(earlier).is_some() {
+                            tx.count_step_as(earlier, mid)?;
+                        }
+                    }
+                    super::lineage::rewrite_step(
+                        session_ref,
+                        super::lineage::RewriteStep::Rekeyed,
+                    )?;
+                }
                 if let Some(base) = &batch.base {
                     if !tx
                         .message_assignment(&base.mid)?
@@ -524,6 +616,45 @@ impl Runner {
                     }
                 }
                 let assigned = tx.ingest_decoded_window(&session, &inputs, &decoded, None)?;
+                if moving.is_some() {
+                    super::lineage::rewrite_step(session_ref, super::lineage::RewriteStep::Stored)?;
+                }
+                for (at, message) in batch.messages.iter().enumerate() {
+                    if decoded[at].run_facts.errored
+                        && session.harness == crate::claude_code::HARNESS
+                        && assigned.iter().any(|entry| entry.mid == message.mid)
+                    {
+                        if let Some(owner) = &owners[at] {
+                            if let Some(mut run) = tx.run_state::<super::RunRecord>(owner)? {
+                                if run.error.is_none() {
+                                    let text = message.message["content"]
+                                        .as_str()
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| {
+                                            message.message["content"]
+                                                .as_array()
+                                                .into_iter()
+                                                .flatten()
+                                                .filter_map(|block| block["text"].as_str())
+                                                .collect::<Vec<_>>()
+                                                .join("\n")
+                                        });
+                                    run.error = Some(
+                                        serde_json::to_value(
+                                            cortexkit_role_llm_runner::run::RunError::new(
+                                                "provider",
+                                                text,
+                                                "api_error",
+                                            ),
+                                        )
+                                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                                    );
+                                    tx.put_run_state(owner, &run)?;
+                                }
+                            }
+                        }
+                    }
+                }
                 // Until the host is captured (a head, or any session since its relaunch),
                 // its plugin sends messages only after a step has captured OpenCode's array,
                 // so its first non-empty batch reports the history the host held. From then
@@ -602,7 +733,7 @@ impl Runner {
                     }
                     tx.put_transport(&state)?;
                 }
-                for (message, fresh) in batch.messages.iter().zip(&fresh) {
+                for ((message, fresh), owner) in batch.messages.iter().zip(&fresh).zip(&owners) {
                     if *fresh {
                         super::call_records::results_stored(tx, codec, &message.message, now)?;
                         if message.message["info"]["role"] == "assistant"
@@ -638,7 +769,24 @@ impl Runner {
                                 stored_order,
                             )?;
                         } else {
-                            super::subscribe::record_message(tx, &message.message, true)?;
+                            // A Claude Code body names no id: its lifecycle is recorded
+                            // under the id it is stored as, with the facts its rows gave.
+                            let entry = claude_code.then(|| super::subscribe::AnthropicEntry {
+                                mid: &message.mid,
+                                owner: owner.as_deref(),
+                                order: stored_order,
+                                facts: batch
+                                    .steps
+                                    .iter()
+                                    .flat_map(|step| &step.step_facts)
+                                    .find(|facts| facts.mid == message.mid),
+                            });
+                            super::subscribe::record_message(
+                                tx,
+                                &message.message,
+                                true,
+                                entry.as_ref(),
+                            )?;
                         }
                     }
                 }
@@ -660,7 +808,7 @@ impl Runner {
                     if tx.message_assignment(mid)?.is_some() {
                         continue;
                     }
-                    super::subscribe::record_message(tx, live, false)?;
+                    super::subscribe::record_message(tx, live, false, None)?;
                     let owner = match live["info"]["parentID"].as_str() {
                         Some(parent) => messages
                             .get(parent)
@@ -762,6 +910,12 @@ impl Runner {
                     state["resync"] = resync;
                 }
                 let seq = tx.put_transport(&state)?;
+                if moving.is_some() {
+                    super::lineage::rewrite_step(
+                        session_ref,
+                        super::lineage::RewriteStep::Finished,
+                    )?;
+                }
                 Ok((
                     assigned
                         .into_iter()
@@ -776,6 +930,10 @@ impl Runner {
             })
             .map_err(|error| {
                 let detail = error.to_string();
+                // A test stopped the module mid-write: nothing after that point runs.
+                if super::lineage::rewrite_interrupted(&detail) {
+                    return "rewrite_interrupted";
+                }
                 self.observation_errors
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -1080,10 +1238,28 @@ impl Runner {
 /// filling only what the body didn't say: a body that names its provider or model keeps
 /// it, and one that reports any usage keeps all of its usage, so one step's counts never
 /// come from two sources.
-fn fill_step_facts(
+pub(super) fn fill_step_facts(
     entry: &mut super::usage::EntryFacts,
     facts: &crate::bridge::shim_v4::StepFacts,
 ) {
+    let bare = entry.provider.is_empty() && entry.model.is_empty();
+    if entry.finish.is_none() {
+        entry.finish.clone_from(&facts.finish_reason);
+    }
+    if bare
+        && matches!(
+            facts.row_kind,
+            Some(
+                crate::bridge::shim_v4::RowKind::Synthetic
+                    | crate::bridge::shim_v4::RowKind::ApiError
+            )
+        )
+    {
+        entry.assistant = false;
+        entry.step = false;
+        entry.completed_step = false;
+        entry.errored |= facts.row_kind == Some(crate::bridge::shim_v4::RowKind::ApiError);
+    }
     if entry.provider.is_empty() {
         entry.provider.clone_from(&facts.provider);
     }
@@ -1117,6 +1293,7 @@ mod step_facts_tests {
             cache_write_tokens: Some(3),
             output_tokens: Some(4),
             reasoning_tokens: Some(5),
+            ..Default::default()
         }
     }
 

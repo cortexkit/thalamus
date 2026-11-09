@@ -182,6 +182,7 @@ impl Runner {
                     rich_ui: false,
                     display_facts: true,
                     senders: false,
+                    marks: false,
                     display_rows: false,
                 },
             )

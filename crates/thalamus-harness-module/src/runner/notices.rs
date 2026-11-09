@@ -13,7 +13,10 @@
 //! entry of its own (role `toolResult`) after the assistant entry holding the `toolCall`
 //! block; the ride record still names the assistant entry and that block, which identify
 //! the call, and the notice is served on the result entry, at its first part (the one
-//! part its display row shows).
+//! part its display row shows). Claude Code sends a call's result as a `tool_result`
+//! block of the user message after the reply holding the call; the ride record names
+//! that reply (its provider message id) and the call's key, and the notice is served on
+//! the user message, at the result block's position.
 use super::tool_result::{landings, Landing, SEPARATOR};
 use super::*;
 use cortexkit_role_llm_runner::read::NoticeFact;
@@ -139,7 +142,8 @@ pub(super) fn delivered_event(fact: &NoticeFact, mid: &str) -> Value {
 impl Runner {
     /// The notices riding the tool results of the entry at `ordinal`, `message`, in the
     /// order they were delivered. Only a message that can hold a carrying result is
-    /// looked up: an OpenCode 2 assistant message, or a Pi `toolResult` entry.
+    /// looked up: an OpenCode 2 assistant message, a Pi `toolResult` entry, or a Claude
+    /// Code user message holding `tool_result` blocks.
     pub(super) fn notices_on(
         &self,
         session_ref: &str,
@@ -147,6 +151,9 @@ impl Runner {
         ordinal: u64,
         message: &Value,
     ) -> Result<Vec<NoticeFact>, Refusal> {
+        if session.harness == crate::claude_code::HARNESS {
+            return self.claude_code_notices(session_ref, session, ordinal, message);
+        }
         if super::call_identity::is_pi_entry(message) {
             let reply = &message["message"];
             let Some(call) = reply["toolCallId"]
@@ -194,6 +201,55 @@ impl Runner {
             }
             Ok(facts)
         })?)
+    }
+
+    /// [`Self::notices_on`] for a Claude Code entry, `message` in the Messages API form
+    /// reads serve: a user message's `tool_result` blocks answer the calls of the reply
+    /// stored right before it, and each ride on one of those calls is served at its
+    /// result block's position.
+    fn claude_code_notices(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        ordinal: u64,
+        message: &Value,
+    ) -> Result<Vec<NoticeFact>, Refusal> {
+        if message["role"] != "user" {
+            return Ok(Vec::new());
+        }
+        let results: Vec<(u32, &str)> = message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, block)| block["type"] == "tool_result")
+            .filter_map(|(at, block)| {
+                Some((u32::try_from(at).ok()?, block["tool_use_id"].as_str()?))
+            })
+            .collect();
+        if results.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = super::call_identity::CallKeys::of(session);
+        let found = self.store.snapshot(session_ref, |tx| {
+            let Some(reply) = tx.assistant_before(&session.lineage, ordinal)? else {
+                return Ok(None);
+            };
+            let sends: Vec<SendRecord> = tx.tool_result_sends_on(&[reply.as_str()])?;
+            let index = super::call_identity::index_of(tx);
+            let mut facts = Vec::new();
+            for (send, landing) in landings(&sends, &session.lineage) {
+                let at = results.iter().find(|(_, tool_use)| {
+                    landing.mid == reply && landing.call_key == format!("{reply}/{tool_use}")
+                });
+                if let Some((part, _)) = at {
+                    let served = served_call(&keys, &index, &session.harness, landing)?;
+                    facts.push(fact(send, landing, *part, &served));
+                }
+            }
+            Ok(Some(facts))
+        })?;
+        Ok(found.unwrap_or_default())
     }
 
     /// When Pi stored the answer to each tool call of the assistant entry at `ordinal`,

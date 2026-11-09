@@ -98,7 +98,7 @@ mod tests_pi_step_cost;
 mod tests_tag_read;
 #[cfg(test)]
 mod tests_turn_notes;
-mod tool_calls;
+pub(crate) mod tool_calls;
 mod tool_result;
 mod turn_notes;
 mod usage;
@@ -654,19 +654,19 @@ pub const OPS_OPENCODE2: &[&str] = &[
 /// own headless `claude` process. Plan tools run through the module's MCP server and the
 /// plan's system text replaces Claude Code's own. A prompt goes in as a stdin line
 /// (`idle_start`), a steer as a stdin line Claude Code folds into the running turn, and a
-/// run is stopped with Claude Code's interrupt. The host reports each turn's end from
+/// run is stopped with Claude Code's interrupt; a person's text that Claude Code would take
+/// for one of its own commands goes in marked and reaches the model and every reader as
+/// sent (`claude_code::stream::prompt_text`). The host reports each turn's end from
 /// Claude Code's `result` event, and reads serve the messages of Claude Code's own model
-/// requests from its session file. Compaction, notices, rides and the plan-change groups
-/// aren't served yet, so they aren't declared.
+/// requests from its session file. Compaction isn't served yet, so it isn't declared.
 ///
 /// A head starts as OpenCode 2's does: `harness.host_start` applies the plan and
 /// registers the session with no process and no turn, `session.adopt` makes its first
 /// adopter with that plan the owner, and the first send starts `claude`. The plan's named
-/// senders and ordered delivery lists (`delivery_order`, narrowed to `steer` and
-/// `idle_start`) are admitted by the shared runner, and each sender's grant is served on
-/// `session.head` (`head_sender`); its named readers are admitted to reads
-/// (`app_readers`). `message_senders` isn't declared: it requires `live_events`, and
-/// Claude Code sessions serve no `session.subscribe`.
+/// senders and ordered delivery lists (`delivery_order`, narrowed to
+/// `CLAUDE_CODE_DELIVERY_MODES`) are admitted by the shared runner, and each sender's
+/// grant is served on `session.head` (`head_sender`); its named readers are admitted to
+/// reads (`app_readers`).
 pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::PLANS,
     groups::ADOPT,
@@ -683,6 +683,120 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     groups::TRANSCRIPT_READS,
     groups::HOST_HISTORY,
     groups::HISTORY_DISPLAY,
+    // Reads carry what Claude Code's session file records beside each message: a reply's
+    // finish (from its `stop_reason`), its completion time and its calls' start and finish
+    // times on opt-in display facts, and each step's model and usage, counted once per
+    // provider message id for the run and the session.
+    groups::FINISH_REASON,
+    groups::READ_DISPLAY_FACTS,
+    groups::RUN_USAGE,
+    groups::SESSION_USAGE,
+    // Each call carries its key, `<provider message id>/<tool_use id>`, on reads and
+    // display rows, and the schema pin the module's MCP gate dispatched it under while
+    // the gate's record of the call is kept.
+    groups::CALL_IDENTITY,
+    // A run's calls are rebuilt at each read from its stored replies, joined to the
+    // gate's records and to the results Claude Code stored (`runner::tool_calls`).
+    groups::RUN_TOOL_CALLS,
+    // The send-side groups the shared runner serves for every host, each proven on Claude
+    // Code. A send still queued in the runner can be retracted until the host's `deliver`
+    // hands it over (its ledger transition, just before the stdin write); from then on it
+    // has started. A plan sender may name its predecessor, whose keyed sends it retries and
+    // reads. A send's `client_message_id` and display marks are kept with its record and
+    // served on the message it landed as. A send may ask for wake directives, parsed from
+    // its completed run's stored final reply. A run copies the plan's rich UI stamp, served
+    // on its replies' display rows, on `session.head` and on opted-in reads. A sender granted
+    // `interrupt` stops the running turn with Claude Code's interrupt and starts its own
+    // message. A run sealed by a module shutdown records why. User commands go to the
+    // provider that declares them and never to Claude Code, whose own commands never run.
+    groups::RETRACT,
+    groups::SENDER_SUCCESSION,
+    groups::CLIENT_MESSAGE_ID,
+    groups::MESSAGE_MARKS,
+    groups::TURN_DIRECTIVES,
+    groups::RICH_UI_STAMP,
+    groups::INTERRUPT,
+    groups::INTERRUPT_REASON,
+    groups::USER_COMMANDS,
+    // `session.subscribe` carries typed run, message and tool control events, and an
+    // answer's text and reasoning as display deltas while the model writes them, read
+    // from each response as it streams through the module's gateway, under the provider
+    // message id the stored answer carries (`claude_code::host`). Claude Code stores an
+    // answer only once the next request is sent, after its calls ran, so its message and
+    // call events go out together when it is stored (`runner::subscribe`), and a run's
+    // end only once its last rows are stored. A response that is never stored (cut and
+    // retried, say) has its words withdrawn by a display reset.
+    groups::STREAMING,
+    groups::LIVE_EVENTS,
+    // A user message stored from a module's send names that module on its display row:
+    // the host lands each delivery before handing its message to the runner, so the row
+    // is readable with its sender when `message_started` arrives.
+    groups::MESSAGE_SENDERS,
+    // The owner's plan changes. The module's gateway renders every model request from the
+    // plan last applied: the plan's system text in the one `system` block holding the
+    // text Claude Code was launched with, and each plan note after its run's starting
+    // message, joined to Claude Code's own control message when one stands there
+    // (`claude_code::gateway::render`). A change waits for its reconcile point, told
+    // meanwhile in plan notes; a due change applies between runs, and one that changes the
+    // tools starts Claude Code again with `--resume` before the next prompt, since it lists
+    // its tools only when it starts. A tool the waiting change removes is refused at the
+    // module's per-call gate from acceptance on.
+    groups::SESSION_CHANGE,
+    groups::PLAN_NOTES,
+    // A send that rode a tool result is served as a notice on the user message holding
+    // that result, from the ride record the runner keeps, and announced live when it
+    // lands. The gateway lands it before it forwards the request that first sends the
+    // result, and renders it into every request from that record
+    // (`claude_code::gateway::render`); Claude Code's session file never holds it.
+    groups::NOTICES,
+    // A send may name its run's model by its full id, with an effort level Claude Code
+    // names as its variant, and a plan's `model` selects the model of later runs. Before a
+    // run's prompt goes to stdin, the module writes the run's model and effort where the
+    // mod's `turn.step` hook reads them, and the hook sets them on each of the run's model
+    // requests, with no relaunch. The gateway holds a request that doesn't carry them, and
+    // its run ends `error` (`claude_code::host`). Only the standard tier is taken: no
+    // `service_tier`.
+    groups::HEAD_SELECTION,
+    // Run limits, held by the module rather than by Claude Code. Each model request's
+    // `max_tokens` is the session's output cap, with a fixed thinking budget lowered to
+    // fit under it as OpenCode 2 does (`claude_code::gateway::render`). A
+    // `tools: []` session's Claude Code starts with no tool, and the gateway serves its
+    // main requests, which then offer none. The gateway numbers a run's steps as their
+    // responses come whole: the MCP gate refuses a call of the run's last allowed step
+    // unrun, and the gateway holds the request after that step and stops the turn, so the
+    // run ends `max_steps` (`claude_code::host`). A provider's default system text is the
+    // plan's text like any other.
+    groups::MAX_STEPS,
+    groups::MAX_OUTPUT_TOKENS,
+    groups::NO_TOOLS,
+    groups::SYSTEM_TEXT_DEFAULT,
+    // `session.stop_all` ends the running turn as an immediate Stop does: Claude Code's
+    // interrupt, which also stops each of the run's calls still out in the module's tool
+    // lane by its key (`claude_code::mcp::ModuleLane::stop_calls`). Once the turn's end is
+    // stored, every tool provider of the plan is asked to stop what it runs for this
+    // session (`runner::stop_all`). Other sessions of the module, of any harness, go on.
+    groups::STOP_ALL,
+    // A send's uploads go into its stdin prompt after its text, each as an image or
+    // document block holding the upload's bytes (`claude_code::stream::media_block`); a
+    // type outside those blocks is refused by name when the send is accepted. A send may
+    // carry uploads and no prompt; the first message of the request that carries its
+    // files is where it landed (`claude_code::journal`). Reads serve a message's media as
+    // Claude Code stored it: a marker in its place on a default read, the `media_ref` of
+    // the record made when the message was stored on a `media_refs` read. Like every read
+    // of the message, `session.media_read` takes the bytes from Claude Code's session file
+    // (the image Claude Code sent, after any downscale of its own), checked against the
+    // digest taken when the message was stored; the runner keeps no copy.
+    groups::ATTACHMENTS,
+    groups::MEDIA_ONLY_SEND,
+    groups::MEDIA_REFS,
+    // A send may set how long the session is kept after its last activity. Once that
+    // has passed, the runner erases what it holds of the session at once, so every read
+    // answers `expired`, and stops its Claude Code process. The session's folder, Claude
+    // Code's session file in it, is the copy Astrocyte bills from: it is marked done in
+    // `roots.json` and deleted only once Astrocyte's acknowledgement lists it and an
+    // hour has passed since it was marked done (`claude_code::billing`), checked again on
+    // every retention sweep, after a module restart as well.
+    groups::RETENTION,
     // The gateway asks routing for each model request's account through the runner's
     // relay (`route.account_for`), and routing hears what blocks it from the runner: the
     // gateway's `account_limit_exhausted` for every 429, and `transient_backoff` when a
@@ -703,10 +817,29 @@ pub const OPS_CLAUDE_CODE: &[&str] = &[
     ops::RUN_STATUS,
     ops::RUN_CANCEL,
     ops::SESSION_ADOPT,
+    ops::RUN_TOOL_CALLS,
+    ops::SESSION_RETRACT,
+    ops::SESSION_USER_COMMAND,
+    ops::SESSION_USER_COMMAND_STATUS,
+    ops::SESSION_SUBSCRIBE,
+    ops::SESSION_REFRESH,
+    ops::SESSION_REFRESH_POLICY,
+    ops::SESSION_FLUSH_PREFIX,
+    ops::SESSION_STOP_ALL,
+    ops::SESSION_UPLOAD_BEGIN,
+    ops::SESSION_UPLOAD_APPEND,
+    ops::SESSION_UPLOAD_STATUS,
+    ops::SESSION_UPLOAD_COMMIT,
+    ops::SESSION_MEDIA_READ,
 ];
-/// The delivery modes Claude Code sessions take: a prompt that starts a turn, and a steer
-/// into the running one. Claude Code has no way to carry a send with a tool result.
-const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["steer", "idle_start"];
+/// The delivery modes Claude Code sessions take, as OpenCode 2's: a prompt that starts a
+/// turn, a steer into the running one, and a send carried by the next tool result a model
+/// request sends for the first time. The module's gateway lands that send before it
+/// forwards the request, then appends a `tool_result` send's text to the result in every
+/// later request, and places a `turn_system` send as a system message right after the
+/// message holding the result while the request's model takes such messages
+/// (`runner::plan_notes::note_form`), appending it to the result otherwise.
+const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "steer", "idle_start"];
 
 /// Each Pi slice enables its groups here only after both halves are implemented.
 pub const PI_GROUP_OMISSIONS: &[(&str, &str)] = &[(groups::INTERRUPT, "H9a/H14")];
@@ -814,6 +947,7 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
             .map(|m| (*m).to_owned())
             .collect(),
     )
+    .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
     .with_extensions(vec![HOST_START_EXTENSION.to_owned()])
 }
 
@@ -1323,6 +1457,12 @@ pub(crate) struct SendRecord {
     /// send wrote, or of the notice it rode as. Kept here, never in the stored message.
     #[serde(default, skip_serializing_if = "unmarked")]
     pub marks: cortexkit_role_llm_runner::message_marks::MessageMarks,
+    /// The send's run was stopped at its start, before any model request reached the
+    /// provider, because its host's process didn't offer the plan's tools, and the send
+    /// went to the host again as a new run (`Host::redelivers_aborted_start`). It goes
+    /// again only once: a run it starts that is stopped the same way ends there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redelivered: bool,
     /// Whether the send's `notice` mark makes the message it wrote a notice in compaction
     /// entries even when the session's owner sent it (`notice_origins`). Set for a
     /// notice-marked send when it is accepted. A record written before this field

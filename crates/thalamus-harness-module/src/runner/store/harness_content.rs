@@ -51,6 +51,13 @@ pub(crate) trait HarnessContent: Send + Sync {
     /// the calling thread until the harness answers; a caller that can wait without
     /// holding its thread uses [`Self::messages_later`].
     fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String>;
+    /// Facts that bare message bodies omit, read from the harness's own rows.
+    fn entry_facts(
+        &self,
+        _mids: &[&str],
+    ) -> Result<HashMap<String, crate::bridge::shim_v4::StepFacts>, String> {
+        Ok(HashMap::new())
+    }
     /// [`Self::messages`], awaited instead of blocking the calling thread. A harness read
     /// over HTTP (OpenCode 2's) runs on its own runtime and is awaited here. By default
     /// the read happens before the answer is returned, which suits a local file read.
@@ -547,6 +554,21 @@ pub(crate) fn claude_code_journal(file: &std::path::Path) -> Arc<dyn HarnessCont
 }
 
 impl HarnessContent for ClaudeCodeJournal {
+    fn entry_facts(
+        &self,
+        mids: &[&str],
+    ) -> Result<HashMap<String, crate::bridge::shim_v4::StepFacts>, String> {
+        let mut journal = self.journal.lock().map_err(|_| "journal mutex poisoned")?;
+        journal.refresh().map_err(|error| error.to_string())?;
+        mids.iter()
+            .map(|mid| {
+                journal
+                    .display_facts(mid)
+                    .map(|facts| ((*mid).to_owned(), facts))
+                    .map_err(|error| error.to_string())
+            })
+            .collect()
+    }
     fn profile(&self) -> &'static str {
         crate::compaction::ANTHROPIC_SERIALIZER_PROFILE
     }

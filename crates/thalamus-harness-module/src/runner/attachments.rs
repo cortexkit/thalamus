@@ -31,6 +31,16 @@ impl Runner {
     ) -> Result<Vec<(String, Vec<u8>)>, crate::Error> {
         self.store.delivery_uploads(delivery_id)
     }
+
+    /// The type of each file the send behind delivery `delivery_id` attached, in order,
+    /// without their bytes: what a host that finds a delivery by the files it carried
+    /// (Claude Code, for a send of files alone) looks for.
+    pub(crate) fn delivery_upload_types(
+        &self,
+        delivery_id: &str,
+    ) -> Result<Vec<String>, crate::Error> {
+        self.store.delivery_upload_types(delivery_id)
+    }
 }
 
 impl Runner {
@@ -453,6 +463,9 @@ pub(super) fn inline(message: &Value, harness: &str) -> Option<Value> {
     if harness == crate::opencode2::HARNESS {
         return inline_opencode2(message);
     }
+    if harness == crate::claude_code::HARNESS {
+        return inline_anthropic(message);
+    }
     let mut result = message.clone();
     let mut changed = false;
     for part in items_mut(&mut result, "parts") {
@@ -560,6 +573,51 @@ fn inline_opencode2(message: &Value) -> Option<Value> {
         item["state"]["content"] = json!([{"type":"text","text":wire::join_tool_result(&texts)}]);
         changed = true;
     }
+    changed.then_some(result)
+}
+
+/// [`inline`] for a Claude Code message, a Messages API body: each image or document block
+/// carrying its bytes, among the message's blocks or in a tool result's, becomes a text
+/// block holding its marker, in its place. A block naming its file by URL stays as stored,
+/// as does every other block.
+fn inline_anthropic(message: &Value) -> Option<Value> {
+    fn marker(block: &Value) -> Option<String> {
+        if !matches!(block["type"].as_str(), Some("image" | "document"))
+            || block["source"]["type"] != "base64"
+        {
+            return None;
+        }
+        let bytes = crate::runner::descriptor::base64_bytes(block["source"]["data"].as_str()?)?;
+        let mime = block["source"]["media_type"]
+            .as_str()
+            .unwrap_or("application/octet-stream");
+        Some(wire::marker(
+            crate::runner::descriptor::media_kind(mime),
+            mime,
+            bytes.len() as u64,
+            &cortexkit_role_llm_runner::content_digest::sha256_hex(&bytes),
+            "not_requested",
+        ))
+    }
+    fn replace(blocks: &mut [Value]) -> bool {
+        let mut changed = false;
+        for block in blocks {
+            if let Some(text) = marker(block) {
+                *block = json!({"type": "text", "text": text});
+                changed = true;
+            } else if block["type"] == "tool_result" {
+                if let Some(nested) = block.get_mut("content").and_then(Value::as_array_mut) {
+                    changed |= replace(nested);
+                }
+            }
+        }
+        changed
+    }
+    let mut result = message.clone();
+    let changed = result
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+        .is_some_and(|blocks| replace(blocks));
     changed.then_some(result)
 }
 

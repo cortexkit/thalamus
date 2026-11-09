@@ -126,6 +126,59 @@ fn an_opencode2_default_read_serves_markers_for_attached_and_tool_result_media()
     assert!(super::super::attachments::inline(&plain, crate::opencode2::HARNESS).is_none());
 }
 
+/// A default read of a Claude Code message (a Messages API body) puts a marker text block in
+/// the place of each image or document carrying its bytes, among the message's blocks and
+/// in a tool result's; Claude Code's note after an image, a block naming its file by URL,
+/// and a message with no such media are served as stored.
+#[test]
+fn a_claude_code_default_read_serves_markers_for_photos_files_and_tool_result_images() {
+    let data = STANDARD.encode(b"abc");
+    let image = |mime: &str| json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}});
+    let marker = |kind: &str, mime: &str| {
+        json!({"type":"text","text":format!(
+            "[media not shown: kind={kind} mime={mime} bytes=3 sha256=ba7816bf8f01 reason=not_requested]")})
+    };
+    let by_url =
+        json!({"type":"image","source":{"type":"url","url":"https://example.com/cat.png"}});
+    let note = json!({"type":"text","text":"[Image: source: /tmp/images/1.png]"});
+    let sent = json!({"role":"user","content":[
+        {"type":"text","text":"Look."},
+        image("image/png"),
+        {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":data}},
+        by_url,
+        note,
+    ]});
+    let rendered = super::super::attachments::inline(&sent, crate::claude_code::HARNESS).unwrap();
+    assert_eq!(
+        rendered,
+        json!({"role":"user","content":[
+            {"type":"text","text":"Look."},
+            marker("image", "image/png"),
+            marker("pdf", "application/pdf"),
+            by_url,
+            note,
+        ]})
+    );
+    let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1",
+        "content":[{"type":"text","text":"shot"}, image("image/jpeg")]}]});
+    let rendered = super::super::attachments::inline(&result, crate::claude_code::HARNESS).unwrap();
+    assert_eq!(
+        rendered["content"][0]["content"],
+        json!([{"type":"text","text":"shot"}, marker("image", "image/jpeg")])
+    );
+    assert_eq!(rendered["content"][0]["tool_use_id"], "toolu_1");
+    for plain in [
+        json!({"role":"user","content":"hello"}),
+        json!({"role":"user","content":[by_url]}),
+        json!({"role":"assistant","content":[{"type":"text","text":"Seen."}]}),
+    ] {
+        assert!(
+            super::super::attachments::inline(&plain, crate::claude_code::HARNESS).is_none(),
+            "{plain}"
+        );
+    }
+}
+
 /// An inline read of a message too large for one frame is served with markers when the
 /// message holds media references (the media its stored description names); on OpenCode 2
 /// that media sits in a user row's files and in tool result blocks.

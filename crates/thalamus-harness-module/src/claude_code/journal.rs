@@ -105,6 +105,8 @@ struct OpenRun {
     rows: Vec<Span>,
     hasher: Sha256,
     blocks: usize,
+    visible_hasher: Sha256,
+    visible_blocks: usize,
 }
 
 /// Right after a compaction boundary Claude Code re-sends a summary that no request
@@ -124,6 +126,22 @@ enum Priming {
 pub struct EntryRef {
     pub mid: String,
     pub role: String,
+    pub body_hash: String,
+    /// The id builds before provider message ids gave the entry: its content hash, with
+    /// `.<n>` for the n-th repeat of an identical earlier message. It equals `mid` for an
+    /// entry still keyed by its content hash.
+    pub hash_mid: String,
+}
+
+/// How a call ended as the `tool_result` Claude Code stored for it tells: the rows of a
+/// run's call list that a stored result gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredResult {
+    /// The call's permission was refused, so its tool never ran.
+    NotExecuted,
+    /// The result is an error.
+    Failed,
+    Succeeded,
 }
 
 /// What Claude Code recorded about a model response beside the answer it wrote: the model
@@ -133,6 +151,42 @@ pub struct EntryRef {
 pub struct Response {
     pub model: String,
     pub usage: Value,
+    pub facts: crate::bridge::shim_v4::StepFacts,
+}
+
+impl Response {
+    pub(crate) fn step_facts(&self, mid: &str) -> crate::bridge::shim_v4::StepFacts {
+        let count = |key: &str| self.usage[key].as_u64();
+        let counts = [
+            count("input_tokens"),
+            count("cache_read_input_tokens"),
+            count("cache_creation_input_tokens"),
+            count("output_tokens"),
+        ];
+        let reported = self.model != "<synthetic>"
+            && !matches!(
+                self.facts.row_kind,
+                Some(
+                    crate::bridge::shim_v4::RowKind::Synthetic
+                        | crate::bridge::shim_v4::RowKind::ApiError
+                )
+            )
+            && counts.iter().any(Option::is_some);
+        let reading = |count: Option<u64>| count.filter(|_| reported);
+        crate::bridge::shim_v4::StepFacts {
+            mid: mid.into(),
+            provider: "anthropic".into(),
+            model: self.model.clone(),
+            input_tokens: reading(counts[0]),
+            cached_input_tokens: reading(counts[1]),
+            cache_write_tokens: reading(counts[2]),
+            output_tokens: reading(counts[3]),
+            reasoning_tokens: reading(
+                self.usage["output_tokens_details"]["thinking_tokens"].as_u64(),
+            ),
+            ..self.facts.clone()
+        }
+    }
 }
 
 /// The journal of one session file, read incrementally.
@@ -143,6 +197,16 @@ pub struct Journal {
     /// How many complete lines were read.
     lines: u64,
     messages: HashMap<Hash, Indexed>,
+    /// Provider identities remain distinct even when their bodies are identical.
+    assistant_ids: HashMap<Hash, Vec<String>>,
+    assistant_bodies: HashMap<String, Hash>,
+    assistant_rows: HashMap<String, Vec<Span>>,
+    tool_messages: HashMap<String, std::collections::BTreeSet<String>>,
+    latest_tool_message: HashMap<String, String>,
+    tool_result_rows: HashMap<(String, String), Span>,
+    visible_fingerprints: HashMap<String, Hash>,
+    unlinked_blobs: std::collections::HashSet<Hash>,
+    logged_unlinked: std::sync::Mutex<std::collections::HashSet<(Hash, usize)>>,
     requests: Vec<Request>,
     by_id: HashMap<String, usize>,
     run: Option<OpenRun>,
@@ -152,12 +216,24 @@ pub struct Journal {
     deliveries: HashMap<String, u64>,
     /// The assistant run answering each request, by request id: its newest prefix.
     replies: HashMap<String, Hash>,
+    reply_ids: HashMap<String, String>,
     /// Request ids that assistant rows name (`requestRef`) but no `api-request` entry has
     /// had yet, with when the reader first met each.
     unjournalled: HashMap<String, Instant>,
     /// The newest request's messages, by hash.
     latest: Result<Vec<Hash>, JournalError>,
+    latest_mids: Vec<String>,
+    /// The system texts of the newest prompt snapshot ([`PROMPT_SNAPSHOT`]), once the file
+    /// holds one: `Some(None)` when its `systemPrompt` isn't a list of texts.
+    snapshot: Option<Option<Vec<String>>>,
 }
+
+/// The `attachment` row type Claude Code records the system prompt it sends under, as
+/// measured on 2.1.318: `{"attachment": {"type": "prompt_snapshot", "systemPrompt":
+/// [<text>, ...], "tools": [...], ...}}`. Claude Code writes it when the session first
+/// launches, and a `--resume` relaunch sends the texts the snapshot holds as its `system`
+/// blocks, whatever that relaunch's `--system-prompt-file` says.
+pub const PROMPT_SNAPSHOT: &str = "prompt_snapshot";
 
 fn hex(hash: &Hash) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -284,6 +360,16 @@ fn message_text(message: &Value) -> String {
     }
 }
 
+/// Whether `message`'s own blocks (not those inside a tool result) hold a block of each
+/// type in `media`, as many of each type as `media` names.
+fn carries_media(message: &Value, media: &[&str]) -> bool {
+    let blocks = as_blocks(&message["content"]);
+    media.iter().all(|kind| {
+        let wanted = media.iter().filter(|other| *other == kind).count();
+        blocks.iter().filter(|block| block["type"] == *kind).count() >= wanted
+    })
+}
+
 /// The form a message is served in: the message as Claude Code sends it when it isn't
 /// the request's last message. That is, without cache markers (llm-runner's
 /// `anthropic-messages` strip rule), a user or system message holding exactly one plain
@@ -326,19 +412,38 @@ impl Journal {
             read_to: 0,
             lines: 0,
             messages: HashMap::new(),
+            assistant_ids: HashMap::new(),
+            assistant_bodies: HashMap::new(),
+            assistant_rows: HashMap::new(),
+            tool_messages: HashMap::new(),
+            tool_result_rows: HashMap::new(),
+            latest_tool_message: HashMap::new(),
+            visible_fingerprints: HashMap::new(),
+            unlinked_blobs: Default::default(),
+            logged_unlinked: Default::default(),
             requests: Vec::new(),
             by_id: HashMap::new(),
             run: None,
             priming: Priming::Off,
             deliveries: HashMap::new(),
             replies: HashMap::new(),
+            reply_ids: HashMap::new(),
             unjournalled: HashMap::new(),
             latest: Ok(Vec::new()),
+            latest_mids: Vec::new(),
+            snapshot: None,
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The system texts of the newest prompt snapshot the file holds
+    /// ([`PROMPT_SNAPSHOT`]): `None` before Claude Code wrote one, `Some(None)` when its
+    /// `systemPrompt` isn't a list of texts.
+    pub fn prompt_snapshot(&self) -> Option<Option<&[String]>> {
+        self.snapshot.as_ref().map(Option::as_deref)
     }
 
     /// Read the lines appended since the last refresh. A line still being written (no
@@ -406,6 +511,37 @@ impl Journal {
                         role: role.to_owned(),
                         source: Source::Blob(span),
                     });
+                    if role == "assistant" {
+                        let blocks = as_blocks(&entry["message"]["content"]);
+                        let has_tool = blocks.iter().any(|block| block["type"] == "tool_use");
+                        let mut ids: std::collections::BTreeSet<_> = blocks
+                            .iter()
+                            .filter(|block| block["type"] == "tool_use")
+                            .filter_map(|block| block["id"].as_str())
+                            .filter_map(|id| self.tool_messages.get(id))
+                            .flatten()
+                            .cloned()
+                            .collect();
+                        if !has_tool {
+                            let fingerprint: Hash =
+                                Sha256::digest(serde_json::to_vec(&blocks).expect("JSON blocks"))
+                                    .into();
+                            ids.extend(
+                                self.visible_fingerprints
+                                    .iter()
+                                    .filter(|(_, hash)| **hash == fingerprint)
+                                    .map(|(mid, _)| mid.clone()),
+                            );
+                        }
+                        if ids.len() == 1 {
+                            self.unlinked_blobs.remove(&hash);
+                            self.name_assistant(hash, ids.into_iter().next().unwrap());
+                        } else {
+                            // Equal body hashes can already name distinct responses. An
+                            // unlinked blob must not inherit one of those identities.
+                            self.unlinked_blobs.insert(hash);
+                        }
+                    }
                 }
             }
             Some("api-request") => self.take_request(&entry, line),
@@ -415,6 +551,19 @@ impl Journal {
                     if let Some(source) = attachment["source_uuid"].as_str() {
                         self.deliveries.entry(source.to_owned()).or_insert(line);
                     }
+                }
+                if attachment["type"] == PROMPT_SNAPSHOT {
+                    self.snapshot = Some(
+                        attachment["systemPrompt"]
+                            .as_array()
+                            .map(|texts| {
+                                texts
+                                    .iter()
+                                    .map(|text| text.as_str().map(str::to_owned))
+                                    .collect::<Option<Vec<_>>>()
+                            })
+                            .unwrap_or_default(),
+                    );
                 }
             }
             Some(kind @ ("user" | "assistant")) => {
@@ -430,9 +579,11 @@ impl Journal {
     }
 
     fn take_request(&mut self, entry: &Value, line: u64) {
+        self.run = None;
         let Some(id) = entry["id"].as_str() else {
             return;
         };
+        let previous_mids = std::mem::take(&mut self.latest_mids);
         let tail: Option<Vec<Hash>> = entry["tail"]
             .as_array()
             .map(|tail| {
@@ -479,10 +630,28 @@ impl Journal {
             Some(path) => Ok(path),
             None => self.path_of(latest_index),
         };
+        if let Ok(path) = &self.latest {
+            self.latest_mids = self.mids(path, self.reply_ids.get(id).map(String::as_str));
+            // A copied prefix names the same entries, not merely equal bodies.
+            // New response rows must not rename those already identified entries.
+            if extends && keep <= previous_mids.len() && keep <= self.latest_mids.len() {
+                self.latest_mids[..keep].clone_from_slice(&previous_mids[..keep]);
+            }
+        }
     }
 
     fn take_row(&mut self, entry: &Value, span: Span) {
         let message = &entry["message"];
+        for block in as_blocks(&message["content"]) {
+            if block["type"] == "tool_result" {
+                if let Some(id) = block["tool_use_id"].as_str() {
+                    if let Some(mid) = self.latest_tool_message.get(id) {
+                        self.tool_result_rows
+                            .insert((mid.clone(), id.to_owned()), span);
+                    }
+                }
+            }
+        }
         let (Some(role), false) = (message["role"].as_str(), message["content"].is_null()) else {
             self.run = None;
             self.priming = Priming::Off;
@@ -527,10 +696,26 @@ impl Journal {
                 rows: Vec::new(),
                 hasher,
                 blocks: 0,
+                visible_hasher: {
+                    let mut hash = Sha256::new();
+                    hash.update(b"[");
+                    hash
+                },
+                visible_blocks: 0,
             });
         }
         let run = self.run.as_mut().expect("a run was opened above");
         for block in as_blocks(&message["content"]) {
+            if !matches!(
+                block["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            ) {
+                if run.visible_blocks > 0 {
+                    run.visible_hasher.update(b",");
+                }
+                run.visible_hasher.update(block.to_string().as_bytes());
+                run.visible_blocks += 1;
+            }
             if run.blocks > 0 {
                 run.hasher.update(b",");
             }
@@ -548,6 +733,30 @@ impl Journal {
             source: Source::Rows(run.rows.clone()),
         });
         if role == "assistant" {
+            if message["model"] != "<synthetic>" {
+                if let Some(mid) = message_id.filter(|id| id.starts_with("msg_")) {
+                    if let Some(request) = entry["requestRef"].as_str() {
+                        self.reply_ids.insert(request.to_owned(), mid.clone());
+                    }
+                    self.assistant_rows.insert(mid.clone(), run.rows.clone());
+                    let mut visible = run.visible_hasher.clone();
+                    visible.update(b"]");
+                    self.visible_fingerprints
+                        .insert(mid.clone(), visible.finalize().into());
+                    for block in as_blocks(&message["content"]) {
+                        if block["type"] == "tool_use" {
+                            if let Some(id) = block["id"].as_str() {
+                                self.latest_tool_message.insert(id.to_owned(), mid.clone());
+                                self.tool_messages
+                                    .entry(id.to_owned())
+                                    .or_default()
+                                    .insert(mid.clone());
+                            }
+                        }
+                    }
+                    self.name_assistant(hash, mid);
+                }
+            }
             if let Some(request) = entry["requestRef"].as_str() {
                 self.replies.insert(request.to_owned(), hash);
                 if !self.by_id.contains_key(request) {
@@ -556,6 +765,80 @@ impl Journal {
                         .or_insert_with(Instant::now);
                 }
             }
+        }
+    }
+
+    fn name_assistant(&mut self, hash: Hash, mid: String) {
+        let ids = self.assistant_ids.entry(hash).or_default();
+        if !ids.contains(&mid) {
+            ids.push(mid.clone());
+        }
+        self.assistant_bodies.insert(mid, hash);
+    }
+
+    fn mids(&self, path: &[Hash], exclude: Option<&str>) -> Vec<String> {
+        let mut totals = HashMap::<Hash, usize>::new();
+        for hash in path {
+            *totals.entry(*hash).or_default() += 1;
+        }
+        let mut seen = HashMap::<Hash, usize>::new();
+        let mut candidates = HashMap::<Hash, Vec<&String>>::new();
+        path.iter()
+            .zip(mids_of(path))
+            .map(|(hash, fallback)| {
+                let occurrence = seen.entry(*hash).or_default();
+                let mid = if self.unlinked_blobs.contains(hash) {
+                    fallback
+                } else {
+                    let ids = candidates.entry(*hash).or_insert_with(|| {
+                        self.assistant_ids
+                            .get(hash)
+                            .map(|ids| {
+                                ids.iter()
+                                    .filter(|mid| Some(mid.as_str()) != exclude)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    });
+                    if ids.len() > totals[hash] {
+                        fallback
+                    } else {
+                        ids.get(*occurrence)
+                            .map(|mid| (*mid).clone())
+                            .unwrap_or(fallback)
+                    }
+                };
+                *occurrence += 1;
+                mid
+            })
+            .collect()
+    }
+
+    fn hash_for_mid(&self, mid: &str) -> Option<Hash> {
+        self.assistant_bodies
+            .get(mid)
+            .copied()
+            .or_else(|| hash_of_mid(mid))
+    }
+
+    fn row_spans(&self, mid: &str) -> Option<&[Span]> {
+        if let Some(spans) = self.assistant_rows.get(mid) {
+            return Some(spans);
+        }
+        let hash = hash_of_mid(mid)?;
+        if self.unlinked_blobs.contains(&hash) {
+            return None;
+        }
+        if self
+            .assistant_ids
+            .get(&hash)
+            .is_some_and(|ids| ids.len() > 1)
+        {
+            return None;
+        }
+        match &self.messages.get(&hash)?.source {
+            Source::Rows(spans) => Some(spans),
+            Source::Blob(_) => None,
         }
     }
 
@@ -614,6 +897,83 @@ impl Journal {
         self.requests.last().map(|request| request.id.as_str())
     }
 
+    /// Whether the file holds the newest request's answer.
+    pub fn latest_answered(&self) -> bool {
+        self.latest_request()
+            .is_some_and(|request| self.replies.contains_key(request))
+    }
+
+    /// The provider message ids of the answers the file holds that carry a `tool_use`
+    /// block with id `tool_use`, in id order: more than one when two responses used the
+    /// same id.
+    pub fn tool_use_holders(&self, tool_use: &str) -> Vec<String> {
+        self.tool_messages
+            .get(tool_use)
+            .map(|mids| mids.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The provider message ids of the answers whose rows, as the file holds them, make
+    /// up a message equal to `message` (by Claude Code's content hash, so cache markers
+    /// aside): which answer an assistant message a request carries is, while the request
+    /// sends it as it was written.
+    pub fn answer_ids_of(&self, message: &Value) -> Vec<String> {
+        unhex(&message_hash(message))
+            .and_then(|hash| self.assistant_ids.get(&hash).cloned())
+            .unwrap_or_default()
+    }
+
+    /// How the file's `tool_result` for call `tool_use` of answer `mid` says the call
+    /// ended, or `None` while the file holds no result for it.
+    pub fn stored_result(
+        &self,
+        mid: &str,
+        tool_use: &str,
+    ) -> Result<Option<StoredResult>, JournalError> {
+        let Some(span) = self
+            .tool_result_rows
+            .get(&(mid.to_owned(), tool_use.to_owned()))
+        else {
+            return Ok(None);
+        };
+        let row = Self::read_line(&mut self.open()?, *span)?;
+        let Some(block) = as_blocks(&row["message"]["content"])
+            .into_iter()
+            .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == tool_use)
+        else {
+            return Err(JournalError::Changed(format!(
+                "the line at byte {} no longer holds the call's result",
+                span.offset
+            )));
+        };
+        // Claude Code marks the call's permission on the result's row; a decision other
+        // than `accept` means the tool never ran.
+        let refused = row
+            .get("permissionDecision")
+            .filter(|decision| !decision.is_null())
+            .is_some_and(|decision| decision["decision"] != "accept");
+        Ok(Some(if refused {
+            StoredResult::NotExecuted
+        } else if block["is_error"] == true {
+            StoredResult::Failed
+        } else {
+            StoredResult::Succeeded
+        }))
+    }
+
+    /// The calls whose results the file holds, as `(answer id, tool_use id)`, among the
+    /// `tool_use` ids `ids`.
+    pub fn results_among(&self, ids: &std::collections::BTreeSet<String>) -> Vec<(String, String)> {
+        let mut found: Vec<(String, String)> = self
+            .tool_result_rows
+            .keys()
+            .filter(|(_, id)| ids.contains(id))
+            .cloned()
+            .collect();
+        found.sort();
+        found
+    }
+
     /// The session's entries: the newest request's messages, oldest first, and with
     /// `with_reply` the answer to that request when Claude Code has written it (a caller
     /// passes it once the turn that request belonged to has ended, so a reply still being
@@ -628,16 +988,36 @@ impl Journal {
                 path.push(*reply);
             }
         }
-        let mids = mids_of(&path);
+        let mut mids = self.latest_mids.clone();
+        if mids.len() < path.len() {
+            mids.push(mid_at(&path, path.len() - 1));
+        }
+        if with_reply {
+            // The appended reply has explicit requestRef ownership, even if its
+            // body equals an older response no longer present in this request.
+            if let Some(mid) = self.latest_request().and_then(|id| self.reply_ids.get(id)) {
+                if let Some(reply) = mids.last_mut() {
+                    *reply = mid.clone();
+                }
+            }
+        }
         path.iter()
             .zip(mids)
-            .map(|(hash, mid)| {
+            .zip(mids_of(&path))
+            .enumerate()
+            .map(|(slot, ((hash, mid), hash_mid))| {
                 let indexed = self.messages.get(hash).ok_or_else(|| {
                     JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
                 })?;
+                if indexed.role == "assistant" && (self.unlinked_blobs.contains(hash) || self.assistant_ids.get(hash).is_some_and(|ids| ids.len() > 1)) && !self.assistant_rows.contains_key(&mid)
+                    && self.logged_unlinked.lock().unwrap_or_else(|poison| poison.into_inner()).insert((*hash, slot)) {
+                    tracing::warn!(target: "claude_code", session = ?self.path.file_stem(), slot = slot + 1, "assistant blob has no unique provider identity");
+                }
                 Ok(EntryRef {
                     mid,
                     role: indexed.role.clone(),
+                    body_hash: hex(hash),
+                    hash_mid,
                 })
             })
             .collect()
@@ -665,7 +1045,7 @@ impl Journal {
         }
         let mut file = self.open()?;
         for &mid in mids {
-            let Some(hash) = hash_of_mid(mid) else {
+            let Some(hash) = self.hash_for_mid(mid) else {
                 continue;
             };
             if !self.messages.contains_key(&hash) {
@@ -677,10 +1057,20 @@ impl Journal {
         Ok(out)
     }
 
-    /// The entry the prompt delivered under `uuid` with `text` landed in: the message of
-    /// the first request journalled after the prompt's row that carries the text, newest
-    /// first. `None` while no request has carried it yet.
-    pub fn landing(&self, uuid: &str, text: &str) -> Result<Option<String>, JournalError> {
+    /// The entry the prompt delivered under `uuid` landed in: the message of the first
+    /// request journalled after the prompt's row that carries it. `None` while no request
+    /// has carried it yet. A prompt with text is found by its text, newest message first.
+    /// A prompt with no text (a send of files alone) is found by its files: the first new
+    /// message of that request that is a user message whose own blocks hold one block of
+    /// each type in `media`, the block types (`image`, `document`) of the files the prompt
+    /// carried. The blocks are matched by type, not bytes: Claude Code shrinks an image
+    /// larger than it sends before the request carries it.
+    pub fn landing(
+        &self,
+        uuid: &str,
+        text: &str,
+        media: &[&str],
+    ) -> Result<Option<String>, JournalError> {
         let Some(&line) = self.deliveries.get(uuid) else {
             return Ok(None);
         };
@@ -690,9 +1080,21 @@ impl Journal {
         let path = self.path_of(index)?;
         let first_new = self.requests[index].keep.min(path.len());
         let mut file = self.open()?;
+        if text.is_empty() {
+            if media.is_empty() {
+                return Ok(None);
+            }
+            for at in first_new..path.len() {
+                let message = self.read_message(&mut file, &path[at])?;
+                if message["role"] == "user" && carries_media(&message, media) {
+                    return Ok(Some(mid_at(&path, at)));
+                }
+            }
+            return Ok(None);
+        }
         for at in (first_new..path.len()).rev() {
             let message = self.read_message(&mut file, &path[at])?;
-            if !text.is_empty() && message_text(&message).contains(text) {
+            if message_text(&message).contains(text) {
                 return Ok(Some(mid_at(&path, at)));
             }
         }
@@ -720,10 +1122,16 @@ impl Journal {
     /// last row carries the counts the response ended with. `None` for an id that names no
     /// answer written as rows (a prompt, a blob, or a message the file doesn't hold).
     pub fn response(&self, mid: &str) -> Result<Option<Response>, JournalError> {
-        let Some(indexed) = hash_of_mid(mid).and_then(|hash| self.messages.get(&hash)) else {
+        let Some(indexed) = self
+            .hash_for_mid(mid)
+            .and_then(|hash| self.messages.get(&hash))
+        else {
             return Ok(None);
         };
-        let ("assistant", Source::Rows(spans)) = (indexed.role.as_str(), &indexed.source) else {
+        if indexed.role != "assistant" {
+            return Ok(None);
+        }
+        let Some(spans) = self.row_spans(mid) else {
             return Ok(None);
         };
         let Some(last) = spans.last() else {
@@ -740,7 +1148,108 @@ impl Journal {
         Ok(Some(Response {
             model: message["model"].as_str().unwrap_or_default().to_owned(),
             usage: message["usage"].clone(),
+            facts: self.row_facts(mid, spans)?,
         }))
+    }
+
+    /// Facts stay beside the entry, never in the Messages API body sent to the model.
+    pub fn entry_facts(
+        &self,
+        mid: &str,
+    ) -> Result<crate::bridge::shim_v4::StepFacts, JournalError> {
+        if let Some(response) = self.response(mid)? {
+            return Ok(response.step_facts(mid));
+        }
+        match self.row_spans(mid) {
+            Some(spans) => self.row_facts(mid, spans),
+            None => Ok(crate::bridge::shim_v4::StepFacts {
+                mid: mid.into(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// A page also shows result-row facts beside the call that produced that result.
+    pub fn display_facts(
+        &self,
+        mid: &str,
+    ) -> Result<crate::bridge::shim_v4::StepFacts, JournalError> {
+        let mut facts = self.entry_facts(mid)?;
+        for call in &mut facts.tool_calls {
+            if call.started_at_ms.is_some() {
+                if let Some(span) = self
+                    .tool_result_rows
+                    .get(&(mid.to_owned(), call.call_id.clone()))
+                {
+                    let result = self.row_facts("", &[*span])?;
+                    if let Some(result) = result
+                        .tool_calls
+                        .iter()
+                        .find(|result| result.call_id == call.call_id)
+                    {
+                        call.finished_at_ms = result.finished_at_ms;
+                        call.permission_decision
+                            .clone_from(&result.permission_decision);
+                    }
+                }
+            }
+        }
+        Ok(facts)
+    }
+
+    fn row_facts(
+        &self,
+        mid: &str,
+        spans: &[Span],
+    ) -> Result<crate::bridge::shim_v4::StepFacts, JournalError> {
+        use crate::bridge::shim_v4::{PermissionDecisionFacts, RowKind, StepFacts, ToolCallFacts};
+        let mut facts = StepFacts {
+            mid: mid.into(),
+            ..Default::default()
+        };
+        let mut file = self.open()?;
+        for span in spans {
+            let row = Self::read_line(&mut file, *span)?;
+            let message = &row["message"];
+            let at = row["timestamp"]
+                .as_str()
+                .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
+                .and_then(|time| u64::try_from(time.unix_timestamp_nanos() / 1_000_000).ok());
+            if message["role"] == "assistant" {
+                facts.completed_at_ms = at;
+                facts.finish_reason = message["stop_reason"].as_str().map(str::to_owned);
+                facts.row_kind = Some(if row["isApiErrorMessage"] == true {
+                    RowKind::ApiError
+                } else if message["model"] == "<synthetic>" {
+                    RowKind::Synthetic
+                } else {
+                    RowKind::Normal
+                });
+            }
+            for block in as_blocks(&message["content"]) {
+                let (id, start) = match block["type"].as_str() {
+                    Some("tool_use") => (block["id"].as_str(), true),
+                    Some("tool_result") => (block["tool_use_id"].as_str(), false),
+                    _ => continue,
+                };
+                if let Some(id) = id {
+                    facts.tool_calls.push(ToolCallFacts {
+                        call_id: id.into(),
+                        started_at_ms: if start { at } else { None },
+                        finished_at_ms: if start { None } else { at },
+                        permission_decision: if start {
+                            None
+                        } else {
+                            serde_json::from_value::<PermissionDecisionFacts>(
+                                row["permissionDecision"].clone(),
+                            )
+                            .ok()
+                        },
+                    });
+                }
+            }
+        }
+        Ok(facts)
     }
 
     fn open(&self) -> Result<File, JournalError> {
@@ -759,7 +1268,10 @@ impl Journal {
     }
 
     /// The message `hash` names, read from the file, as Claude Code sends it with its
-    /// content as a block list.
+    /// content as a block list, and with a person's text as it was sent: the mark the host
+    /// put in front of a prompt Claude Code would take for a command is taken off
+    /// ([`super::stream::prompt_text::restore_message`]) once the message is known to be the
+    /// one Claude Code hashed.
     fn read_message(&self, file: &mut File, hash: &Hash) -> Result<Value, JournalError> {
         let indexed = self.messages.get(hash).ok_or_else(|| {
             JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
@@ -791,6 +1303,8 @@ impl Journal {
                 hex(hash)
             )));
         }
+        let mut message = message;
+        super::stream::prompt_text::restore_message(&mut message);
         Ok(message)
     }
 }

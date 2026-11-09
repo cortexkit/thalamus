@@ -358,6 +358,48 @@ pub struct StepFacts {
     pub output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_kind: Option<RowKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallFacts>,
+}
+
+/// Whether a stored assistant row came from the model or was written by the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowKind {
+    Normal,
+    Synthetic,
+    ApiError,
+}
+
+/// Row facts for one call: starts accompany the call, finishes accompany its result.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ToolCallFacts {
+    pub call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_decision: Option<PermissionDecisionFacts>,
+}
+
+/// The host's permission decision and the rule that supplied it, when reported.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionDecisionFacts {
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_source: Option<String>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct AppliedLanding {
@@ -922,6 +964,20 @@ pub(crate) fn watch_query(query: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn absent_entry_facts_preserve_existing_step_bytes() {
+        let previous = serde_json::json!({"mid":"msg_a", "provider":"anthropic",
+            "model":"model", "input_tokens":4, "output_tokens":2});
+        let facts: super::StepFacts = serde_json::from_value(previous.clone()).unwrap();
+        assert_eq!(serde_json::to_value(facts).unwrap(), previous);
+        let step: super::Step = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(serde_json::to_value(step)
+            .unwrap()
+            .get("step_facts")
+            .is_none());
+        assert!(serde_json::from_value::<super::RowKind>(serde_json::json!("unknown")).is_err());
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use tokio::sync::Notify;
@@ -1400,5 +1456,34 @@ mod tests {
         ] {
             assert!(watch_query(query).is_null());
         }
+    }
+}
+
+#[cfg(test)]
+mod step_facts_compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_step_facts_wire_bytes_are_unchanged() {
+        // Both existing hosts omit row-only facts; adding the optional channel members
+        // must not change either the empty step or a previously serialized usage report.
+        assert_eq!(
+            serde_json::to_string(&Step::default()).unwrap(),
+            r#"{"included_through_mid":null,"staged":[],"landings":[],"steers":[],"withdrawn":[],"live":null,"passed":[]}"#
+        );
+        let facts = StepFacts {
+            mid: "message-1".into(),
+            provider: "provider".into(),
+            model: "model".into(),
+            input_tokens: Some(12),
+            output_tokens: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&facts).unwrap(),
+            r#"{"mid":"message-1","provider":"provider","model":"model","input_tokens":12,"output_tokens":3}"#
+        );
+        let decoded: StepFacts = serde_json::from_str(r#"{"mid":"message-1","provider":"provider","model":"model","input_tokens":12,"output_tokens":3}"#).unwrap();
+        assert_eq!(decoded, facts);
     }
 }

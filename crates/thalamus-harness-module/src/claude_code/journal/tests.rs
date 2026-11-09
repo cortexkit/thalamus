@@ -49,6 +49,30 @@ fn whole(dir: &tempfile::TempDir, text: &str) -> Journal {
     journal
 }
 
+/// The captured session file records the system text it was launched with in its prompt
+/// snapshots, which the reader takes, the newest last. A file with none yet has none, and
+/// a snapshot whose system prompt isn't a list of texts is read as such.
+#[test]
+fn the_prompt_snapshot_gives_the_system_text_claude_code_sends() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(&dir, SESSION);
+    assert_eq!(
+        journal.prompt_snapshot(),
+        Some(Some(&["You are the plan runner.".to_owned()][..]))
+    );
+    let first = SESSION
+        .lines()
+        .take_while(|line| !line.contains(PROMPT_SNAPSHOT))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    assert_eq!(whole(&dir, &first).prompt_snapshot(), None);
+    let odd = format!(
+        "{first}{}\n",
+        json!({"type": "attachment", "attachment": {"type": PROMPT_SNAPSHOT, "systemPrompt": "text"}})
+    );
+    assert_eq!(whole(&dir, &odd).prompt_snapshot(), Some(None));
+}
+
 #[test]
 fn every_request_is_rebuilt_as_the_wire_carried_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -70,8 +94,27 @@ fn entries_are_the_newest_request_with_its_answer_once_asked() {
     let last = wire().pop().unwrap();
     let entries = journal.entries(false).unwrap();
     assert_eq!(
-        entries.iter().map(|e| e.mid.clone()).collect::<Vec<_>>(),
+        entries
+            .iter()
+            .map(|entry| entry.body_hash.clone())
+            .collect::<Vec<_>>(),
         last.iter().map(message_hash).collect::<Vec<_>>()
+    );
+    let mut ids: Vec<_> = last.iter().map(message_hash).collect();
+    for (at, id) in [
+        (2, "msg_standin_0001"),
+        (4, "msg_standin_0002"),
+        (6, "msg_standin_0003"),
+        (8, "msg_standin_0004"),
+    ] {
+        ids[at] = id.into();
+    }
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.mid.clone())
+            .collect::<Vec<_>>(),
+        ids
     );
     assert_eq!(
         entries.iter().map(|e| e.role.as_str()).collect::<Vec<_>>(),
@@ -186,7 +229,7 @@ fn a_prompt_lands_in_the_first_request_that_carried_it() {
     let dir = tempfile::tempdir().unwrap();
     let journal = whole(&dir, SESSION);
     let wire = wire();
-    let landing = |at: usize, text: &str| journal.landing(PROMPTS[at], text).unwrap();
+    let landing = |at: usize, text: &str| journal.landing(PROMPTS[at], text, &[]).unwrap();
     assert_eq!(
         landing(0, "[[script:tt-echo]] call echo please"),
         Some(message_hash(&wire[0][0]))
@@ -208,7 +251,59 @@ fn a_prompt_lands_in_the_first_request_that_carried_it() {
         landing(4, "[[script:plain]] after resume"),
         Some(message_hash(&wire[5][11]))
     );
-    assert_eq!(journal.landing("not-a-delivery", "x").unwrap(), None);
+    assert_eq!(journal.landing("not-a-delivery", "x", &[]).unwrap(), None);
+}
+
+/// A prompt of files alone, with no text, lands on the first new message of the first
+/// request after its row that holds a block of each of its files' types: here the user
+/// message Claude Code makes of the prompt's row and the note it adds after an image. A
+/// message holding fewer blocks of a type, or none, is not it, and a prompt with neither
+/// text nor files is never found.
+#[test]
+fn a_prompt_of_files_alone_lands_in_the_first_message_carrying_them() {
+    let image = json!({"type": "image", "source": {"type": "base64",
+        "media_type": "image/png", "data": "iVBORw0KGgo="}});
+    let note = json!({"type": "text", "text": "[Image: source: /tmp/images/1.png]"});
+    let first = json!({"role": "user", "content": "first"});
+    let answer = json!({"role": "assistant", "content": [{"type": "text", "text": "Done."}]});
+    let photo = json!({"role": "user", "content": [image, note]});
+    let row = |uuid: &str, content: Value, meta: bool| {
+        let mut row = json!({"type": "user", "uuid": uuid,
+            "message": {"role": "user", "content": content}});
+        if meta {
+            row["isMeta"] = json!(true);
+        }
+        row.to_string()
+    };
+    let text = [
+        row("p0", json!("first"), false),
+        blob(&first),
+        request("r0", None, 0, &[&first]),
+        blob(&answer),
+        row("m1", json!([image]), false),
+        row("m1-note", json!([note]), true),
+        blob(&photo),
+        request("r1", Some("r0"), 1, &[&answer, &photo]),
+    ]
+    .join("\n")
+        + "\n";
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(&dir, &text);
+    assert_eq!(
+        journal.landing("m1", "", &["image"]).unwrap(),
+        Some(message_hash(&photo))
+    );
+    assert_eq!(
+        journal.landing("m1", "", &["image", "image"]).unwrap(),
+        None
+    );
+    assert_eq!(journal.landing("m1", "", &["document"]).unwrap(), None);
+    assert_eq!(journal.landing("m1", "", &[]).unwrap(), None);
+    // A prompt with text is still found by its text.
+    assert_eq!(
+        journal.landing("p0", "first", &[]).unwrap(),
+        Some(message_hash(&first))
+    );
 }
 
 /// A journal line for a blob holding `message`.
@@ -373,5 +468,213 @@ fn an_answer_names_the_model_and_usage_its_response_ended_with() {
         journal.response(&"0".repeat(64)).unwrap(),
         None,
         "an id the file lacks"
+    );
+}
+
+#[test]
+fn assistant_identities_do_not_collapse_identical_bodies() {
+    let user = json!({"role":"user","content":"one"});
+    let answer = json!({"role":"assistant","content":[{"type":"text","text":"same"}]});
+    let hash = message_hash(&answer);
+    let rows = [
+        json!({"type":"user","message":user}),
+        json!({"type":"api-request","id":"r1","tail":[message_hash(&user)]}),
+        json!({"type":"assistant","message":{"id":"msg_one","role":"assistant","model":"model","content":answer["content"]}}),
+        json!({"type":"api-request","id":"r2","tail":[message_hash(&user),hash]}),
+        json!({"type":"assistant","message":{"id":"msg_two","role":"assistant","model":"model","content":answer["content"]},"requestRef":"r2"}),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let text = rows
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let journal = whole(&dir, &text);
+    let ids: Vec<_> = journal
+        .entries(true)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.mid)
+        .collect();
+    assert_eq!(&ids[1..], ["msg_one", "msg_two"]);
+    assert_eq!(journal.entries(false).unwrap()[1].mid, "msg_one");
+    assert_eq!(journal.bodies(&["msg_one", "msg_two"]).unwrap().len(), 2);
+}
+
+#[test]
+fn a_reply_keeps_its_identity_when_an_older_equal_body_is_omitted() {
+    let user = json!({"role":"user","content":"one"});
+    let answer = json!({"role":"assistant","content":[{"type":"text","text":"same"}]});
+    let rows = [
+        json!({"type":"user","message":user}),
+        json!({"type":"api-request","id":"r1","tail":[message_hash(&user)]}),
+        json!({"type":"assistant","requestRef":"r1","message":{"id":"msg_one","role":"assistant","model":"first","content":answer["content"]}}),
+        json!({"type":"api-request","id":"r2","tail":[message_hash(&user)]}),
+        json!({"type":"assistant","requestRef":"r2","message":{"id":"msg_two","role":"assistant","model":"second","content":answer["content"]}}),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let text = rows
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let journal = whole(&dir, &text);
+    let entries = journal.entries(true).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].mid, "msg_two");
+    assert_eq!(
+        journal.display_facts(&entries[1].mid).unwrap().model,
+        "second"
+    );
+}
+
+#[test]
+fn ambiguous_text_only_rewrites_keep_the_hash_instead_of_guessing() {
+    for thinking in [true, false] {
+        let stripped = json!({"role":"assistant","content":[{"type":"text","text":"same"}]});
+        let mut rows = [
+            json!({"type":"api-request","id":"r1"}),
+            json!({"type":"assistant","message":{"id":"msg_one","role":"assistant","model":"model","content":[{"type":"thinking","thinking":"one"},{"type":"text","text":"same"}]}}),
+            json!({"type":"api-request","id":"r2"}),
+            json!({"type":"assistant","message":{"id":"msg_two","role":"assistant","model":"model","content":[{"type":"redacted_thinking","data":"two"},{"type":"text","text":"same"}]}}),
+            json!({"type":"api-request-blob","hash":message_hash(&stripped),"message":stripped}),
+            json!({"type":"api-request","id":"r3","tail":[message_hash(&stripped)]}),
+        ];
+        if !thinking {
+            for row in &mut rows {
+                if row["type"] == "assistant" {
+                    row["message"]["content"] = stripped["content"].clone();
+                }
+            }
+        }
+        let text = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = whole(&dir, &text);
+        assert_eq!(
+            journal.entries(false).unwrap()[0].mid,
+            message_hash(&stripped)
+        );
+        assert_eq!(journal.logged_unlinked.lock().unwrap().len(), 1);
+        journal.entries(false).unwrap();
+        assert_eq!(journal.logged_unlinked.lock().unwrap().len(), 1);
+        assert!(journal
+            .response(&message_hash(&stripped))
+            .unwrap()
+            .is_none());
+        assert!(journal
+            .display_facts(&message_hash(&stripped))
+            .unwrap()
+            .model
+            .is_empty());
+
+        let reply = json!({"type":"assistant","requestRef":"r3","message":{"id":"msg_three","role":"assistant","model":"third","content":stripped["content"]}});
+        std::fs::write(&journal.path, format!("{text}{reply}\n")).unwrap();
+        journal.refresh().unwrap();
+        let entries = journal.entries(true).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.mid.clone())
+                .collect::<Vec<_>>(),
+            [message_hash(&stripped), "msg_three".into()]
+        );
+        assert!(journal
+            .response(&message_hash(&stripped))
+            .unwrap()
+            .is_none());
+        assert_eq!(journal.display_facts("msg_three").unwrap().model, "third");
+    }
+}
+
+#[test]
+fn reused_tool_ids_join_results_to_the_preceding_provider_message() {
+    let call = json!({"role":"assistant","content":[{"type":"tool_use","id":"toolu_reused","name":"echo","input":{}}]});
+    let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_reused","content":"ok"}]});
+    let mut rows = Vec::new();
+    for (mid, second) in [("msg_first", 1), ("msg_second", 3)] {
+        rows.push(json!({"type":"api-request","id":mid}));
+        rows.push(json!({"type":"assistant","timestamp":format!("2026-01-01T00:00:{second:02}.000Z"),"message":{"id":mid,"role":"assistant","model":"model","content":call["content"]}}));
+        rows.push(json!({"type":"user","timestamp":format!("2026-01-01T00:00:{:02}.000Z",second+1),"message":result}));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(
+        &dir,
+        &(rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"),
+    );
+    assert_eq!(
+        journal.display_facts("msg_first").unwrap().tool_calls[0].finished_at_ms,
+        Some(1_767_225_602_000)
+    );
+    assert_eq!(
+        journal.display_facts("msg_second").unwrap().tool_calls[0].finished_at_ms,
+        Some(1_767_225_604_000)
+    );
+}
+
+/// Which answers hold a `tool_use` id, and how each stored result says its call ended:
+/// refused by its permission, an error, or a result; a call whose result the file
+/// doesn't hold has none.
+#[test]
+fn a_calls_holders_and_its_stored_result_are_read_from_the_file() {
+    let call = |id: &str| json!({"type":"tool_use","id":id,"name":"echo","input":{}});
+    let result = |id: &str, error: bool| json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"out","is_error":error}]});
+    let rows = [
+        json!({"type":"api-request","id":"r1"}),
+        json!({"type":"assistant","message":{"id":"msg_a","role":"assistant","model":"model","content":[
+            call("toolu_ok"), call("toolu_err"), call("toolu_denied"), call("toolu_open"), call("toolu_twice")]}}),
+        json!({"type":"user","message":result("toolu_ok", false),"permissionDecision":{"decision":"accept"}}),
+        json!({"type":"user","message":result("toolu_err", true)}),
+        json!({"type":"user","message":result("toolu_denied", true),"permissionDecision":{"decision":"deny"}}),
+        json!({"type":"api-request","id":"r2"}),
+        json!({"type":"assistant","message":{"id":"msg_b","role":"assistant","model":"model","content":[call("toolu_twice")]}}),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let journal = whole(
+        &dir,
+        &(rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"),
+    );
+    assert_eq!(journal.tool_use_holders("toolu_ok"), ["msg_a"]);
+    assert_eq!(journal.tool_use_holders("toolu_twice"), ["msg_a", "msg_b"]);
+    assert!(journal.tool_use_holders("toolu_none").is_empty());
+    for (mid, id, stored) in [
+        ("msg_a", "toolu_ok", Some(StoredResult::Succeeded)),
+        ("msg_a", "toolu_err", Some(StoredResult::Failed)),
+        ("msg_a", "toolu_denied", Some(StoredResult::NotExecuted)),
+        ("msg_a", "toolu_open", None),
+        ("msg_b", "toolu_ok", None),
+    ] {
+        assert_eq!(
+            journal.stored_result(mid, id).unwrap(),
+            stored,
+            "{mid}/{id}"
+        );
+    }
+    let asked = ["toolu_ok", "toolu_open", "toolu_denied"]
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    assert_eq!(
+        journal.results_among(&asked),
+        [
+            ("msg_a".to_owned(), "toolu_denied".to_owned()),
+            ("msg_a".to_owned(), "toolu_ok".to_owned())
+        ]
     );
 }

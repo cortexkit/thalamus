@@ -47,7 +47,7 @@ impl Tx<'_> {
     ) -> rusqlite::Result<()> {
         let value: serde_json::Value = serde_json::from_str(raw)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        let facts = crate::runner::usage::facts(&value);
+        let facts = self.facts_from_body(mid, &value)?;
         self.count_step_facts(&RecordedStep {
             lineage,
             ordinal,
@@ -88,6 +88,20 @@ impl Tx<'_> {
         )?;
         self.stage_step_hint(step);
         Ok(())
+    }
+
+    /// Mark `mid` counted when `earlier` is: the same model step, stored again under a new
+    /// id (a Claude Code answer first stored under its content hash, now under its
+    /// provider message id), so storing it again counts nothing. The mark under `earlier`
+    /// stays, so a message stored later under that id doesn't count the step again
+    /// either. Whether `mid` was newly marked.
+    pub(crate) fn count_step_as(&self, earlier: &str, mid: &str) -> rusqlite::Result<bool> {
+        let marked = self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_usage_step(session_ref,mid)
+             SELECT session_ref,?3 FROM harness_runner_usage_step WHERE session_ref=?1 AND mid=?2",
+            params![self.session_ref, earlier, mid],
+        )?;
+        Ok(marked > 0)
     }
 
     /// Stage `step`'s live hint (`step.finished.v1`) for the publisher to queue once this

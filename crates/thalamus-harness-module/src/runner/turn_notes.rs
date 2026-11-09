@@ -367,9 +367,11 @@ impl Runner {
         }
     }
 
-    /// Keeps the auth plugin's latest answer for `model` on the session record. An answer
-    /// the record already holds writes nothing.
-    async fn record_turn_note_support(
+    /// Keeps the latest answer for `model` on the session record: the auth plugin's report,
+    /// or, on a host whose requests the module renders itself (Claude Code), what the
+    /// module knows of the model (`plan_notes::note_form`). An answer the record already
+    /// holds writes nothing.
+    pub(crate) async fn record_turn_note_support(
         &self,
         session_ref: &str,
         model: &str,
@@ -390,7 +392,7 @@ impl Runner {
         self.store
             .write(session_ref, |tx| tx.put_session(&session, now))?;
         tracing::info!(target: "runner", session = %session_ref, %model, supported,
-            "the auth plugin reported whether the model takes turn notes");
+            "recorded whether the model takes turn notes");
         Ok(())
     }
 

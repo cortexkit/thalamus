@@ -400,7 +400,7 @@ impl Runner {
                 tx.event(json!({"event":"lineage_changed","lineage_id":session.lineage}));
                 for (fresh, value) in &fresh {
                     if *fresh {
-                        super::subscribe::record_message(tx, value, true)?;
+                        super::subscribe::record_message(tx, value, true, None)?;
                     }
                 }
                 for value in &surviving_live {
@@ -410,7 +410,7 @@ impl Runner {
                     if value["info"]["role"] == "user" && tx.message_assignment(mid)?.is_none() {
                         tx.defer_native_input(mid, value, true)?;
                     } else {
-                        super::subscribe::record_message(tx, value, false)?;
+                        super::subscribe::record_message(tx, value, false, None)?;
                     }
                 }
                 snapshot
@@ -699,6 +699,163 @@ enum Survivors {
     Prefix(usize),
 }
 
+/// A host's rewrite of a session's history after its first `count` entries, taken in
+/// with the messages that follow ([`Runner::replace_after_prefix`]).
+pub(super) struct PrefixRewrite {
+    pub(super) count: usize,
+    /// The id each message was stored under before the host's ids changed, by its id now.
+    pub(super) earlier_ids: std::collections::BTreeMap<String, String>,
+}
+
+/// The steps of [`Runner::replace_after_prefix`]'s one write, after each of which a test
+/// can interrupt it ([`rewrite_step`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RewriteStep {
+    /// The session moved to a line holding only the survivors.
+    Moved,
+    /// Steps counted under their earlier ids were marked counted under their ids now.
+    Rekeyed,
+    /// The messages after the survivors were stored.
+    Stored,
+    /// Everything else the intake records was written; the commit comes next.
+    Finished,
+}
+
+/// For tests: rewrites to interrupt, by session and step. An interrupted write fails
+/// there, as a module stopped mid-write does, and its transaction commits nothing.
+#[cfg(test)]
+pub(crate) static INTERRUPT_REWRITE: std::sync::Mutex<
+    std::collections::BTreeSet<(String, RewriteStep)>,
+> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// For tests: how many times each session's rewrite reached each step.
+#[cfg(test)]
+pub(crate) static REWRITE_STEPS: std::sync::Mutex<
+    std::collections::BTreeMap<(String, RewriteStep), u64>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A rewrite's write reached `step`: a test may stop it there.
+pub(super) fn rewrite_step(session_ref: &str, step: RewriteStep) -> rusqlite::Result<()> {
+    let _ = (session_ref, step);
+    #[cfg(test)]
+    {
+        let key = (session_ref.to_owned(), step);
+        *REWRITE_STEPS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(key.clone())
+            .or_default() += 1;
+        if INTERRUPT_REWRITE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&key)
+        {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "{INTERRUPTED} {step:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// How [`rewrite_step`] names the interruption it makes.
+const INTERRUPTED: &str = "rewrite interrupted after";
+
+/// Whether a failed write's `detail` is a test's interruption of a rewrite
+/// ([`rewrite_step`]): the module counts as stopped there, as by a crash, so nothing
+/// records the failure. Never in a build that isn't a test.
+pub(super) fn rewrite_interrupted(detail: &str) -> bool {
+    cfg!(test) && detail.contains(INTERRUPTED)
+}
+
+/// A session's move to a new history line holding only the messages that survived a
+/// host's rewrite, read and planned with no write made: [`SurvivorMove::write`] makes it,
+/// in whatever transaction the caller runs it.
+pub(super) struct SurvivorMove {
+    /// The session as the move leaves it: on its new line, one generation on.
+    pub(super) session: SessionRecord,
+    /// The line the session leaves, its entries as they were, and the survivors' bodies.
+    snapshot: store::transcript::FullSnapshot,
+    /// The run each survivor belongs to, position for position.
+    attribution: Vec<Option<String>>,
+    /// The survivors' ids.
+    kept: std::collections::BTreeSet<String>,
+    /// The entries the move removes from the line, by id.
+    removed: std::collections::BTreeMap<String, RemovedEntry>,
+    /// The new line's first retained number: the old line's compaction cut's, else its
+    /// first survivor's.
+    window_first: u64,
+    /// The run of the newest survivor, if it belongs to one.
+    newest_kept_run: Option<String>,
+    now: u64,
+}
+
+/// What an entry a [`SurvivorMove`] removes held that the same message keeps when it is
+/// stored again after the survivors.
+pub(super) struct RemovedEntry {
+    /// The run it belonged to, if any.
+    pub(super) run_id: Option<String>,
+    /// When the runner first stored it.
+    pub(super) written_at: u64,
+    /// How it was delivered, as its entry recorded when the runner first stored it.
+    pub(super) delivered_as: Option<String>,
+}
+
+impl SurvivorMove {
+    /// Move the session to its new line: the survivors are copied there under their
+    /// numbers, every number the new line doesn't hold is forgotten, and the session
+    /// record names the new line, which raises its history version once.
+    pub(super) fn write(&self, tx: &mut store::Tx<'_>) -> rusqlite::Result<()> {
+        let (session, old) = (&self.session, &self.snapshot.lineage);
+        let mut runs = Vec::<RunRecord>::new();
+        for id in self
+            .attribution
+            .iter()
+            .flatten()
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if let Some(run) = tx.run_state(id)? {
+                runs.push(run);
+            }
+        }
+        tx.retarget_lineage(old, &session.lineage)?;
+        tx.finish_output_ref_request("")?;
+        for entry in &self.snapshot.entries {
+            if !self.kept.contains(&entry.mid) {
+                tx.remove_output_refs(&entry.mid)?;
+            }
+        }
+        tx.put_transcript(session, &self.snapshot, &self.attribution, &runs, None)?;
+        // The removed entries' numbers are unknown from here on, as after a cut in
+        // place: a host that sends one of them again gets it stored as a new entry.
+        tx.forget_numbers_off_line(&session.lineage)?;
+        tx.put_session(session, self.now)?;
+        // The new line's first stream event: a subscription `from: "start"`
+        // begins here, so no event of a removed message replays to it.
+        tx.event(json!({"event":"lineage_changed","lineage_id":session.lineage}));
+        Ok(())
+    }
+
+    /// The entry `mid` the move removes from the line, or `None` when it removes none.
+    pub(super) fn removed(&self, mid: &str) -> Option<&RemovedEntry> {
+        self.removed.get(mid)
+    }
+
+    /// The run of the newest entry the new line holds, as
+    /// [`store::Tx::newest_entry_run`] reads it once the move is written.
+    pub(super) fn newest_kept_run(&self) -> Option<String> {
+        self.newest_kept_run.clone()
+    }
+
+    /// Whether the move forgets the number `ordinal` the lifetime index holds for `mid`
+    /// ([`store::Tx::forget_numbers_off_line`]): `mid` isn't a survivor, and the number
+    /// is at or above the new line's retained window. Such a message is new again once
+    /// the move is written.
+    pub(super) fn forgets(&self, mid: &str, ordinal: u64) -> bool {
+        !self.kept.contains(mid) && ordinal >= self.window_first
+    }
+}
+
 impl Runner {
     /// The host removed messages the runner held (a person undid turns), and `rows` are
     /// the session's messages that survived, oldest first: each one a message the runner
@@ -719,8 +876,12 @@ impl Runner {
     /// [`Self::keep_surviving_history`] for a host that rewrote its history after the
     /// session's first `count` entries: those survive, the rest are gone. Claude Code
     /// does this when it merges an interrupted prompt with the record of the interruption
-    /// into one message. The survivors are the entries the runner holds, read back with
-    /// the ids they are indexed under, so a session whose bodies name no id keeps them.
+    /// into one message, and its follower takes the messages after the survivors in with
+    /// the same write ([`Self::replace_after_prefix`]); this move alone is the reference
+    /// the undo tests compare a cut in place with. The survivors are the entries the
+    /// runner holds, read back with the ids they are indexed under, so a session whose
+    /// bodies name no id keeps them.
+    #[cfg(test)]
     pub(crate) async fn keep_surviving_prefix(
         &self,
         session_ref: &str,
@@ -730,16 +891,73 @@ impl Runner {
             .await
     }
 
+    /// [`Self::keep_surviving_prefix`] and the intake of `batch`, the messages that now
+    /// follow the survivors, in one write ([`Self::batch_locked_after_prefix`]): a reader
+    /// sees either the history as it was or the whole history the host now holds, never
+    /// the survivors alone, and an interrupted attempt changes nothing.
+    ///
+    /// `earlier_ids` maps the id of each message in `batch` that the host once named
+    /// otherwise to that earlier id: Claude Code's answers were stored under their content
+    /// hash before they were stored under their provider message id. A message stored
+    /// again keeps the run its removed entry had, and a model step counted under its
+    /// earlier id isn't counted again.
+    pub(crate) async fn replace_after_prefix(
+        &self,
+        session_ref: &str,
+        count: usize,
+        batch: Batch,
+        earlier_ids: std::collections::BTreeMap<String, String>,
+    ) -> Result<BatchAck, &'static str> {
+        let mut guard = Some(self.bridge_lock(session_ref).await?);
+        self.batch_locked_after_prefix(
+            session_ref,
+            PrefixRewrite { count, earlier_ids },
+            batch,
+            &mut guard,
+        )
+        .await
+    }
+
     async fn keep_survivors(
         &self,
         session_ref: &str,
         survivors: Survivors,
     ) -> Result<(), &'static str> {
         let mut guard = Some(self.bridge_lock(session_ref).await?);
-        let mut session = self
+        let session = self
             .session(session_ref)
             .map_err(unreadable!())?
             .ok_or("session_missing")?;
+        let moving = self.plan_survivors(session_ref, session, survivors).await?;
+        self.store
+            .write(session_ref, |tx| moving.write(tx))
+            .map_err(unreadable!())?;
+        self.observe_locked(session_ref, &mut guard).await;
+        self.store.window_changed(session_ref);
+        Ok(())
+    }
+
+    /// Plan the move of `session` to a new history line holding only its first `count`
+    /// entries, for a write that also stores the messages after them
+    /// ([`Self::batch_locked_after_prefix`]). The caller holds the session's bridge lock.
+    pub(super) async fn plan_surviving_prefix(
+        &self,
+        session_ref: &str,
+        session: SessionRecord,
+        count: usize,
+    ) -> Result<SurvivorMove, &'static str> {
+        self.plan_survivors(session_ref, session, Survivors::Prefix(count))
+            .await
+    }
+
+    /// Read what moving `session` to a new line holding only `survivors` needs, with no
+    /// write made yet: [`SurvivorMove::write`] makes the move.
+    async fn plan_survivors(
+        &self,
+        session_ref: &str,
+        mut session: SessionRecord,
+        survivors: Survivors,
+    ) -> Result<SurvivorMove, &'static str> {
         let old = session.lineage.clone();
         let (entries, cut) = self
             .store
@@ -802,54 +1020,56 @@ impl Runner {
             .filter_map(|entry| Some((entry.mid.clone(), entry.run_id.clone()?)))
             .collect();
         let attribution = super::read::attribute(&parsed, &owners);
-        let kept: std::collections::BTreeSet<&str> =
-            parsed.iter().map(|row| row.id.as_str()).collect();
+        let kept: std::collections::BTreeSet<String> =
+            parsed.iter().map(|row| row.id.clone()).collect();
+        let survivors = entries.iter().filter(|entry| kept.contains(&entry.mid));
+        let window_first = match &cut {
+            Some(cut) => cut.first_ordinal,
+            None => survivors
+                .clone()
+                .map(|entry| entry.ordinal)
+                .min()
+                .unwrap_or(1),
+        };
+        let newest_kept_run = survivors
+            .max_by_key(|entry| entry.ordinal)
+            .and_then(|entry| entry.run_id.clone());
+        let removed = entries
+            .iter()
+            .filter(|entry| !kept.contains(&entry.mid))
+            .map(|entry| {
+                (
+                    entry.mid.clone(),
+                    RemovedEntry {
+                        run_id: entry.run_id.clone(),
+                        written_at: entry.written_at,
+                        delivered_as: entry.delivered_as.clone(),
+                    },
+                )
+            })
+            .collect();
         session.lineage_generation = session
             .lineage_generation
             .max(self.store.lineage_floor())
             .saturating_add(1);
         session.lineage = lineage_id(session_ref, session.lineage_generation);
-        let snapshot = store::transcript::FullSnapshot {
-            cut,
-            written_at,
-            history: raws,
-            mids,
-            entries,
-            lineage: old.clone(),
-        };
-        self.store
-            .write(session_ref, |tx| {
-                let mut runs = Vec::<RunRecord>::new();
-                for id in attribution
-                    .iter()
-                    .flatten()
-                    .collect::<std::collections::BTreeSet<_>>()
-                {
-                    if let Some(run) = tx.run_state(id)? {
-                        runs.push(run);
-                    }
-                }
-                tx.retarget_lineage(&old, &session.lineage)?;
-                tx.finish_output_ref_request("")?;
-                for entry in &snapshot.entries {
-                    if !kept.contains(entry.mid.as_str()) {
-                        tx.remove_output_refs(&entry.mid)?;
-                    }
-                }
-                tx.put_transcript(&session, &snapshot, &attribution, &runs, None)?;
-                // The removed entries' numbers are unknown from here on, as after a cut in
-                // place: a host that sends one of them again gets it stored as a new entry.
-                tx.forget_numbers_off_line(&session.lineage)?;
-                tx.put_session(&session, now)?;
-                // The new line's first stream event: a subscription `from: "start"`
-                // begins here, so no event of a removed message replays to it.
-                tx.event(json!({"event":"lineage_changed","lineage_id":session.lineage}));
-                Ok(())
-            })
-            .map_err(unreadable!())?;
-        self.observe_locked(session_ref, &mut guard).await;
-        self.store.window_changed(session_ref);
-        Ok(())
+        Ok(SurvivorMove {
+            session,
+            snapshot: store::transcript::FullSnapshot {
+                cut,
+                written_at,
+                history: raws,
+                mids,
+                entries,
+                lineage: old,
+            },
+            attribution,
+            kept,
+            removed,
+            window_first,
+            newest_kept_run,
+            now,
+        })
     }
 
     /// A restore of an older store: the session moves to a new history line, which

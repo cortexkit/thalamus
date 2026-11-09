@@ -45,7 +45,8 @@ pub struct Spec {
     /// The MCP configuration naming the module's MCP server. It carries the session's
     /// token, so it too goes in a private file ([`mcp_config_file`]).
     pub mcp_config: Value,
-    /// The names Claude Code knows the plan's tools by, which it may call unasked.
+    /// The `--allowedTools` rules: the tools Claude Code may call unasked. The host allows
+    /// every tool of the module's MCP server ([`super::tool_names::SERVER_RULE`]).
     pub allowed_tools: Vec<String>,
     /// The mod Claude Code loads (`--plugin-dir`), when there is one.
     pub plugin: Option<PathBuf>,
@@ -71,6 +72,26 @@ pub fn mcp_config_file(folder: &Path) -> PathBuf {
 /// this user alone.
 pub fn system_prompt_file(folder: &Path) -> PathBuf {
     folder.join("system-prompt.txt")
+}
+
+/// The environment variable naming the session's run selection file
+/// ([`run_selection_file`]) to the module's mod, whose `turn.step` hook reads it.
+pub const RUN_SELECTION_ENV: &str = "THALAMUS_RUN_SELECTION";
+
+/// The file holding the model and effort of the session's newest run, which the host
+/// rewrites before each run's prompt goes to stdin and the mod's `turn.step` hook reads on
+/// every model request ([`write_run_selection`]). Readable by this user alone.
+pub fn run_selection_file(folder: &Path) -> PathBuf {
+    folder.join("run-selection.json")
+}
+
+/// Replace the session's run selection file with `selection`. The file is written beside
+/// its place and then renamed into it, so the hook never reads half of one.
+pub fn write_run_selection(folder: &Path, selection: &Value) -> std::io::Result<()> {
+    let path = run_selection_file(folder);
+    let written = folder.join("run-selection.json.new");
+    write_private(&written, selection.to_string().as_bytes())?;
+    std::fs::rename(&written, &path)
 }
 
 /// Write `bytes` to `path`, readable and writable by this user alone.
@@ -197,6 +218,11 @@ pub fn environment(folder: &Path) -> BTreeMap<String, String> {
         ("XDG_CACHE_HOME".to_owned(), path(home.join(".cache"))),
         ("TMPDIR".to_owned(), path(folder.join("tmp"))),
         ("CLAUDE_CONFIG_DIR".to_owned(), path(config_dir(folder))),
+        // Where the mod reads each run's model and effort ([`run_selection_file`]).
+        (
+            RUN_SELECTION_ENV.to_owned(),
+            path(run_selection_file(folder)),
+        ),
         // Neither `/compact` nor automatic compaction may run: this host doesn't serve
         // compaction, and a compaction Claude Code ran itself would rewrite the history
         // the runner holds.
@@ -521,6 +547,10 @@ pub(crate) mod tests {
             "/data/claude-code/sessions/s/config"
         );
         assert_eq!(env["TMPDIR"], "/data/claude-code/sessions/s/tmp");
+        assert_eq!(
+            env[RUN_SELECTION_ENV],
+            "/data/claude-code/sessions/s/run-selection.json"
+        );
         assert!(env["XDG_CONFIG_HOME"].starts_with("/data/claude-code/sessions/s/home"));
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4100");
         assert_eq!(env["DISABLE_COMPACT"], "1");

@@ -531,6 +531,29 @@ impl Runner {
                 call.finished_at = answers.get(&call.tool_call_id).copied();
             }
         }
+        if profile == crate::compaction::ANTHROPIC_SERIALIZER_PROFILE && role == "assistant" {
+            let facts = self.claude_display_facts(reference, &entry.mid)?;
+            if row.model.is_none() && facts.model != "<synthetic>" && !facts.model.is_empty() {
+                row.model = Some(facts.model);
+            }
+            for call in row.tool_calls_mut() {
+                let key = format!("{}/{}", entry.mid, call.tool_call_id);
+                call.schema_pin = self.claude_call_pin(reference, &key)?;
+                call.call_key = Some(key);
+                if let Some(facts) = facts
+                    .tool_calls
+                    .iter()
+                    .find(|facts| facts.call_id == call.tool_call_id)
+                {
+                    call.started_at = call.started_at.or(facts.started_at_ms);
+                    call.finished_at = call.finished_at.or(facts.finished_at_ms);
+                    if call.unanswered.is_none() && super::read::claude_denied(facts) {
+                        call.unanswered =
+                            Some(cortexkit_role_llm_runner::live::tool_outcomes::DENIED.to_owned());
+                    }
+                }
+            }
+        }
         Ok(row)
     }
 
@@ -673,8 +696,9 @@ impl Runner {
             self.probe_history_read(reference);
             // The read serializer, so bytes, run envelopes and digests cannot drift
             // between `session.read` and `session.history`. History entries carry no
-            // run stamp or display facts, but do carry the sender and display marks of
-            // the send that wrote them; a display row takes its run's stamp separately.
+            // run stamp or display facts, but do carry the display marks of the send that
+            // wrote them, and its sender where the runner declares `message_senders`; a
+            // display row takes its run's stamp separately.
             let page = match self
                 .page(
                     reference,
@@ -685,6 +709,7 @@ impl Runner {
                     request.media.unwrap_or_default(),
                     super::read::ReadOptions {
                         senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
+                        marks: super::declares_group(&session.harness, groups::MESSAGE_MARKS),
                         display_rows: request.form() == HistoryForm::Display,
                         ..super::read::ReadOptions::default()
                     },

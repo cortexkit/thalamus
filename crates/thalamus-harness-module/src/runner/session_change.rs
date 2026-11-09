@@ -185,6 +185,25 @@ pub(crate) struct PendingPlan {
 /// Where a session's record keeps the tool definitions its host installs itself.
 pub(crate) const HOST_TOOLS: &str = "host_tools";
 
+/// The surface `pending` offers a host that installs it itself: the session's surface
+/// with the change's system text and tools, marked `install` and with its `required`
+/// marker.
+fn install_offer(session: &SessionRecord, pending: &PendingPlan) -> Value {
+    let mut offer = session.clone();
+    offer.baseline.applied_generation = pending.generation;
+    offer.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
+    if let Some(definitions) = &pending.tool_definitions {
+        offer
+            .frozen
+            .make_mut()
+            .insert(HOST_TOOLS.into(), (**definitions).clone());
+    }
+    let mut value = surface(&offer);
+    value["install"] = json!(true);
+    value["required"] = json!(pending.required);
+    value
+}
+
 /// The tools and system text a host that installs them itself uses, with the plan
 /// generation they belong to.
 ///
@@ -800,8 +819,13 @@ impl Runner {
             return Ok(false);
         };
         // A host that installs its surface itself takes a pending change at its next
-        // run's start (`run_start_surface`), never here.
-        if session.change.pending.is_some() && self.host_for(&session)?.reinstalls_in_place() {
+        // run's start (`run_start_surface`), never here, unless it takes a due change
+        // between runs (`Host::applies_between_runs`).
+        let between_runs = self.host_for(&session)?.applies_between_runs();
+        if session.change.pending.is_some()
+            && self.host_for(&session)?.reinstalls_in_place()
+            && !between_runs
+        {
             return Ok(false);
         }
         let due = match &session.change.pending {
@@ -854,7 +878,38 @@ impl Runner {
             })?;
             return Ok(true);
         };
-        if pending.tools_changed {
+        // A host that takes changes between runs is not restarted. One that changes the
+        // tools is handed to the host, which puts them on its process before the next
+        // prompt; the change goes in effect at the next run's first model request, once
+        // that request shows the process took them (`confirm_surface`). Until then it
+        // stays pending, and a required one whose tools couldn't be put on the process
+        // ends the next send's run (`required_relaunch_failure`).
+        if pending.tools_changed && between_runs {
+            let offer = install_offer(&session, &pending);
+            let installed = self
+                .host_for(&session)?
+                .install_tools(&session.key, &offer)
+                .await;
+            match installed {
+                Ok(()) if pending.failure.is_some() => {
+                    if let Some(stored) = session.change.pending.as_mut() {
+                        stored.failure = None;
+                    }
+                    let now = self.now();
+                    self.store
+                        .write(session_ref, |tx| tx.put_session(&session, now))?;
+                }
+                Ok(()) => {}
+                Err(reason) => {
+                    self.record_apply_failure(session_ref, &mut session, &pending, &reason)
+                        .await?;
+                }
+            }
+            return Ok(false);
+        }
+        // A host that takes changes between runs is not restarted: it puts the new tools
+        // on its process before the next prompt reaches it.
+        if pending.tools_changed && !between_runs {
             match self.restart_with(session_ref, &mut session, &pending).await {
                 Ok(registrations) => {
                     session.registrations = registrations;
@@ -1014,21 +1069,9 @@ impl Runner {
             .filter(|pending| ready(&session, pending, self.now()));
         Ok(match due {
             Some(pending) => {
-                let mut offer = session.clone();
-                offer.baseline.applied_generation = pending.generation;
-                offer.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
-                if let Some(definitions) = &pending.tool_definitions {
-                    offer
-                        .frozen
-                        .make_mut()
-                        .insert(HOST_TOOLS.into(), (**definitions).clone());
-                }
                 tracing::info!(target: "runner", session = %session_ref,
                     generation = pending.generation, "offered a plan change for install in place");
-                let mut value = surface(&offer);
-                value["install"] = json!(true);
-                value["required"] = json!(pending.required);
-                value
+                install_offer(&session, pending)
             }
             None => surface(&session),
         })
@@ -1074,13 +1117,25 @@ impl Runner {
     /// run's own surface, changed by other code after the run started, and stopped the
     /// run before that request: it ends `error` with `host_relaunch_failed`.
     pub(crate) async fn surface_diverged(&self, session_ref: &str) -> Result<(), Refusal> {
+        self.abort_run_start(session_ref, "surface_changed_mid_run")
+            .await
+    }
+
+    /// The host stopped the starting run before its first model request reached the
+    /// provider, as the run couldn't use the plan's surface: the run ends `error` with
+    /// `host_relaunch_failed` and `reason`. A pending change stays pending.
+    pub(crate) async fn abort_run_start(
+        &self,
+        session_ref: &str,
+        reason: &str,
+    ) -> Result<(), Refusal> {
         let _guard = self.lock(session_ref).await;
         let mut session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
-        session.change.relaunch_abort = Some("surface_changed_mid_run".into());
-        tracing::warn!(target: "runner", session = %session_ref,
-            "a run's tools changed after it started; the host stopped it");
+        session.change.relaunch_abort = Some(reason.to_owned());
+        tracing::warn!(target: "runner", session = %session_ref, reason,
+            "the host stopped a run before its model request: it couldn't use the plan's surface");
         let now = self.now();
         self.store
             .write(session_ref, |tx| tx.put_session(&session, now))?;

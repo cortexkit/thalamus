@@ -1,0 +1,199 @@
+//! A Claude Code session's run limits through the module's host, with the test playing
+//! Claude Code and the parts of the gateway that number a run's steps: the step limit
+//! (`stop_when.max_steps`) holds the request after the run's last allowed step and ends
+//! the run `max_steps`, a text answer within the limit ends it `completed`, and a send
+//! joining a running run can't name another routing decision, service tier or account
+//! route.
+use super::live::played;
+use super::*;
+use crate::claude_code::gateway::{GatewaySessions, MainRequest, RenderPlan, MAX_STEPS_REACHED};
+
+/// Wait until `run` is no longer `state`, reading the session file and observing the
+/// session meanwhile, and return its status.
+async fn until_not(rig: &Rig, run: &Value, state: &str) -> Value {
+    let reference = rig.reference();
+    let mut status = Value::Null;
+    for _ in 0..200 {
+        rig.catch_up().await;
+        rig.runner.observe(&reference).await;
+        status = rig.call("run.status", json!({"run_id": run})).await;
+        if status["state"] != state {
+            return status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("run {run} stayed {state}: {status}");
+}
+
+/// Send `prompt` as `send_id`, have the played process take it as the model request
+/// `send_id` names, and wait until its run is active; return the run's id.
+async fn started(rig: &Rig, prompt: &Value, text: &str, send_id: &str) -> Value {
+    let uuid = rig.send(text, send_id).await;
+    rig.took(&uuid, prompt, send_id);
+    let run = rig
+        .call("session.send_status", json!({"send_id": send_id}))
+        .await["run_id"]
+        .clone();
+    let status = until_not(rig, &run, "pending").await;
+    assert_eq!(status["state"], "active", "{status}");
+    run
+}
+
+/// Whether the gateway holds a main-thread request sending `messages` at the run's step
+/// limit, rather than rendering it (or refusing it for any other reason).
+async fn held_at_limit(rig: &Rig, messages: &[&Value]) -> bool {
+    let sent = json!({"model": "claude-haiku-5-5", "messages": messages});
+    let body = serde_json::to_vec(&sent).unwrap();
+    let plan = GatewaySessions::render_plan(
+        rig.host.as_ref(),
+        &rig.reference(),
+        &MainRequest {
+            model: "claude-haiku-5-5",
+            body: &body,
+            sent: &sent,
+        },
+    )
+    .await;
+    matches!(plan, RenderPlan::HeldAtStepLimit(_))
+}
+
+/// Claude Code's `result` line for a turn it stopped on the module's interrupt.
+fn stopped() -> Value {
+    json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+        "terminal_reason": "aborted_streaming", "stop_reason": null})
+}
+
+/// With a step limit of one, the run's first request goes out; once its response came
+/// whole, the request after it, which carries the gate's refusal of that response's call,
+/// is held and the turn stopped. The run ends `max_steps`, though Claude Code reports the
+/// stopped turn as interrupted. The next run counts its own steps: its first request goes
+/// out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_past_the_runs_step_limit_is_held_and_its_run_ends_max_steps() {
+    use crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT;
+    let rig = played("cc-limits-held").await;
+    let reference = rig.reference();
+    rig.runner.freeze_run_limits(&reference, None, Some(1));
+    let prompt = says("user", "one step please");
+    let run = started(&rig, &prompt, "one step please", "limit-1").await;
+    assert!(!held_at_limit(&rig, &[&prompt]).await, "the first request");
+
+    // The gateway sees the run's first response make a call, then come whole.
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.tool_use(&reference, "msg_limit_call", "toolu_limit");
+    assert!(
+        !held_at_limit(&rig, &[&prompt]).await,
+        "a response still streaming is no step taken"
+    );
+    gateway.response_complete(&reference, "msg_limit_call");
+    // Claude Code stores the step and the gate's refusal of its call, and asks again.
+    let call = json!({"type": "tool_use", "id": "toolu_limit", "name": "mcp__thalamus__echo",
+        "input": {"text": "hi"}});
+    let answer = json!({"role": "assistant", "content": [call]});
+    let result = json!({"role": "user", "content": [{"type": "tool_result",
+        "tool_use_id": "toolu_limit", "is_error": true,
+        "content": [{"type": "text", "text": NOT_EXECUTED_AT_STEP_LIMIT}]}]});
+    rig.append(&[
+        facts_row("msg_limit_call", json!([call]), 1, "tool_use", 10, 2),
+        json!({"type": "user", "timestamp": "2026-01-01T00:00:02.000Z", "message": result})
+            .to_string(),
+        request("limit-1b", Some("limit-1"), 1, &[&answer, &result]),
+    ]);
+    assert!(
+        held_at_limit(&rig, &[&prompt, &answer, &result]).await,
+        "the request after the last allowed step went out"
+    );
+    gateway.held(&reference, MAX_STEPS_REACHED).await;
+    rig.stdout(stopped());
+    let status = until_not(&rig, &run, "active").await;
+    assert_eq!(status["state"], "max_steps", "{status}");
+
+    // The next run's first request goes out.
+    let next = says("user", "and again");
+    started(&rig, &next, "and again", "limit-2").await;
+    assert!(
+        !held_at_limit(&rig, &[&prompt, &answer, &result, &next]).await,
+        "the next run's first request was held"
+    );
+}
+
+/// A text answer ends its run `completed`, at the step limit or before it: no request
+/// after it is held, and the turn isn't stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_text_answer_within_the_step_limit_ends_its_run_completed() {
+    for (name, max) in [("cc-limits-text-at", 1), ("cc-limits-text-before", 3)] {
+        let rig = played(name).await;
+        let reference = rig.reference();
+        rig.runner.freeze_run_limits(&reference, None, Some(max));
+        let prompt = says("user", "answer in words");
+        let run = started(&rig, &prompt, "answer in words", "text-1").await;
+        let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+        gateway.response_complete(&reference, "msg_words");
+        let mut last: Value = serde_json::from_str(&facts_row(
+            "msg_words",
+            json!([{"type": "text", "text": "In words."}]),
+            1,
+            "end_turn",
+            10,
+            2,
+        ))
+        .unwrap();
+        last["requestRef"] = json!("text-1");
+        rig.append(&[last.to_string()]);
+        rig.stdout(json!({"type": "result", "subtype": "success", "is_error": false}));
+        let status = until_not(&rig, &run, "active").await;
+        assert_eq!(status["state"], "completed", "max_steps {max}: {status}");
+    }
+}
+
+/// A send joining a running run may not name another routing decision than the run
+/// started under, nor a service tier or an account route, which this runner doesn't
+/// declare: each is refused naming the member, and the run goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_joining_send_naming_another_decision_tier_or_route_is_refused() {
+    let rig = played("cc-limits-joining").await;
+    let prompt = says("user", "keep going");
+    let run = started(&rig, &prompt, "keep going", "join-1").await;
+    let steer = |send_id: &str, extra: Value| {
+        let mut send = json!({"prompt": "a steer", "send_id": send_id, "delivery": "steer"});
+        send.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        send
+    };
+    for (send_id, extra, field) in [
+        (
+            "join-decision",
+            json!({"route_decision_id": "another-decision"}),
+            "route_decision_id",
+        ),
+        (
+            "join-tier",
+            json!({"model": {"provider": "anthropic", "model": "claude-haiku-5-5",
+                "service_tier": "priority"}}),
+            "model.service_tier",
+        ),
+        (
+            "join-route",
+            json!({"account_route": {"provider": "anthropic", "model": "claude-haiku-5-5"}}),
+            "account_route",
+        ),
+    ] {
+        let body = serde_json::to_vec(&json!({"method": "session.send",
+            "params": steer(send_id, extra)}))
+        .unwrap();
+        let refusal = rig
+            .runner
+            .dispatch(&rig.binding, &body)
+            .await
+            .expect_err(send_id);
+        assert_eq!(refusal.code, "invalid_params", "{send_id}: {refusal:?}");
+        assert_eq!(
+            refusal.detail.as_ref().map(|detail| &detail["field"]),
+            Some(&json!(field)),
+            "{send_id}: {refusal:?}"
+        );
+    }
+    let status = rig.call("run.status", json!({"run_id": run})).await;
+    assert_eq!(status["state"], "active", "{status}");
+}
