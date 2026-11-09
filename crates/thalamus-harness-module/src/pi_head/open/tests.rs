@@ -2719,6 +2719,41 @@ pub(crate) fn head_binding(session: &str, module: &str) -> crate::runner::Bindin
     }
 }
 
+/// Opens the Pi head `session` on `f` and has core adopt it with the plan `f`'s plan
+/// source answered at the attach ([`head_plan`], with the `pre_user` hook once
+/// [`subscribe_pre_user`] asked for it), as core does once a Pi attaches. Returns core's
+/// binding on the head, which may then send to it.
+pub(crate) async fn adopted_head(f: &Fixture, session: &str) -> crate::runner::Binding {
+    open(f, session).await;
+    let core = head_binding(session, "prefrontal-core");
+    let mut plan = head_plan(false, false, false);
+    if f.source.pre_user.load(Ordering::SeqCst) {
+        plan = with_pre_user(plan);
+    }
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    core
+}
+
+/// Makes the plan `f`'s plan source answers at attach subscribe Magic Context's `pre_user`
+/// hook, and routes Magic Context's calls to `mc`, which answers the hook by prepending
+/// `HOOKED: ` to the prompt.
+pub(crate) fn subscribe_pre_user(f: &Fixture, mc: &Arc<crate::runner::test_providers::Mc>) {
+    f.source.pre_user.store(true, Ordering::SeqCst);
+    *mc.declaration.lock().unwrap() = Some(json!({"subscriptions": [{"hook": "pre_user",
+        "ops": ["prepend", "append"], "on_unavailable": "pass", "budget_ms": 1500}]}));
+    *mc.hook_answer.lock().unwrap() = Some(json!({"answer": "ops",
+        "ops": [{"op": "prepend", "block": 0, "text": "HOOKED: "}]}));
+    crate::runner::test_providers::attach_to_runner(&f.endpoint.runner, &f.store, mc);
+}
+
 /// Calls `method` as `binding`. A `transient` refusal (the session changed while the
 /// runner waited on its host) is asked again, as a caller does; every other answer is
 /// returned.

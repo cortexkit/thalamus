@@ -1,4 +1,4 @@
-//! Retiring a session's lifetime.
+//! Retiring a session's lifetime, and which runners take a send's `retention`.
 use super::*;
 use crate::runner::stand_in::{fixture, owner};
 
@@ -30,4 +30,107 @@ async fn a_lifetime_two_callers_both_saw_live_is_retired_once() {
         serde_json::to_value(&retired).unwrap(),
         "the lifetime was retired a second time"
     );
+}
+
+/// A send to a Pi head carrying `retention`.
+fn retained() -> Value {
+    json!({"send_id": "kept", "prompt": "hello", "retention": 3600})
+}
+
+/// Asserts `answer` is the refusal llm-runner §9.1 gives a runner without the `retention`
+/// group: "A runner without the group refuses any retention as `invalid_params {field:
+/// \"retention\"}`, never ignores it. Refusals write nothing."
+fn refused_by_name(answer: Result<Value, Refusal>) {
+    let refused = answer.expect_err("Pi accepted a send carrying retention");
+    assert_eq!(refused.code, errors::INVALID_PARAMS, "{refused:?}");
+    assert_eq!(
+        refused.detail,
+        Some(json!({"field": "retention"})),
+        "{refused:?}"
+    );
+}
+
+/// What the runner stored for `binding`'s session: its record, sends and runs.
+fn stored(runner: &Runner, binding: &Binding) -> (Option<Value>, Vec<Value>, Vec<Value>) {
+    runner
+        .store
+        .read(&binding.session_ref().unwrap(), |tx| {
+            Ok((tx.session()?, tx.sends()?, tx.runs()?))
+        })
+        .unwrap()
+}
+
+/// Pi's `role.describe` declares no `retention` group, so a send to an adopted Pi head
+/// carrying `retention` is refused naming it before anything is done for the send: its
+/// prompt never reaches the plan's `pre_user` hook (Magic Context here), and no send
+/// record or run is stored. The same send without the member is then accepted under the
+/// same key, passing the hook once: the head takes sends, and the refusal left no record
+/// behind that the key would replay or clash with.
+#[tokio::test]
+async fn a_pi_head_refuses_a_sends_retention_before_anything_is_done_for_it() {
+    use crate::pi_head::open::tests as pi;
+    assert!(!GROUPS_PI.contains(&groups::RETENTION));
+    let f = pi::fixture();
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    pi::subscribe_pre_user(&f, &mc);
+    let core = pi::adopted_head(&f, "pi-retention").await;
+    let runner = pi::runner(&f);
+    let before = stored(&runner, &core);
+    refused_by_name(pi::call_as(&runner, &core, "session.send", retained()).await);
+    let hooked = mc.calls_to("transform.hook");
+    assert!(
+        hooked.is_empty(),
+        "the refused send's prompt passed the pre_user hook: {hooked:?}"
+    );
+    let after = stored(&runner, &core);
+    assert_eq!(after, before, "the refused send wrote");
+    assert!(
+        after.1.is_empty(),
+        "a send record was stored: {:?}",
+        after.1
+    );
+    assert!(after.2.is_empty(), "a run was stored: {:?}", after.2);
+    pi::call_as(
+        &runner,
+        &core,
+        "session.send",
+        json!({"send_id": "kept", "prompt": "hello"}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the send without retention was refused: {refusal:?}"));
+    assert_eq!(mc.calls_to("transform.hook").len(), 1);
+    let (_, sends, runs) = stored(&runner, &core);
+    assert_eq!((sends.len(), runs.len()), (1, 1), "{sends:?} {runs:?}");
+}
+
+/// A send from the scope's owner, with the folder a new session needs, that would create a
+/// Pi session (no Pi has attached it) is refused naming `retention` too, and stores no
+/// session, send record or run.
+#[tokio::test]
+async fn a_send_creating_a_pi_session_is_refused_for_its_retention() {
+    use crate::pi_head::open::tests as pi;
+    let f = pi::fixture();
+    let runner = pi::runner(&f);
+    let mut scope_owner = pi::head_binding("pi-unattached", "core");
+    scope_owner.set_folder("/project");
+    refused_by_name(pi::call_as(&runner, &scope_owner, "session.send", retained()).await);
+    assert_eq!(stored(&runner, &scope_owner), (None, vec![], vec![]));
+}
+
+/// OpenCode 2 declares `retention`, so a send carrying it is accepted there and its
+/// retention is frozen on the session it creates.
+#[tokio::test]
+async fn an_opencode2_session_takes_a_sends_retention() {
+    assert!(GROUPS_OPENCODE2.contains(&groups::RETENTION));
+    let f = fixture();
+    let mut sent = send("hello", "kept");
+    sent["retention"] = json!(3600);
+    f.call(&owner(), "session.send", sent)
+        .await
+        .unwrap_or_else(|refusal| panic!("OpenCode 2 refused retention: {refusal:?}"));
+    let key = owner().session_ref().unwrap();
+    let session = f.runner.session(&key).unwrap().unwrap();
+    assert_eq!(session.retention, Some(3600));
+    let sends: Vec<Value> = f.runner.store.read(&key, |tx| tx.sends()).unwrap();
+    assert_eq!(sends.len(), 1, "{sends:?}");
 }

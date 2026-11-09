@@ -775,6 +775,20 @@ impl Runner {
                     .ok_or_else(|| Refusal::invalid("retention"))?,
             ),
         };
+        // A runner that doesn't declare the `retention` group refuses any retention,
+        // naming the member, rather than ignoring it (llm-runner §9.1). Whether it is
+        // declared is read from the group list the session harness's `role.describe`
+        // serves. Nothing has been written yet: the wake of a parked session and every
+        // record come later.
+        if retention.is_some() && !super::declares_group(binding.harness(), groups::RETENTION) {
+            return Err(Refusal::new(
+                errors::INVALID_PARAMS,
+                "this session's runner doesn't declare the retention group",
+                Some(json!(
+                    cortexkit_role_llm_runner::errors::RetentionInvalidDetail::new()
+                )),
+            ));
+        }
         let fields = field_digests(&object)?;
         let mut record = self.session(&session_ref)?;
         // The caller first: a stranger repeating the owner's exact send is still refused.
