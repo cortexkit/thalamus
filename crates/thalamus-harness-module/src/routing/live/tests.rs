@@ -139,6 +139,10 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
 fn refused(code: &str) -> Failure {
     Failure::Refusal(json!({"code":code,"detail":{"until_ms":5000}}))
 }
+/// The daemon's refusal `code`, before routing's handler saw the call.
+fn daemon(code: &str) -> Failure {
+    Failure::Daemon(json!({"code":code,"detail":null}))
+}
 
 #[test]
 fn consumer_errors_preserve_refusals_and_distinguish_transport_failures() {
@@ -150,6 +154,19 @@ fn consumer_errors_preserve_refusals_and_distinguish_transport_failures() {
     assert!(
         matches!(failure(error), Failure::Refusal(body) if body == json!({"code":"account_hold","detail":{"until_ms":5000}}))
     );
+    // An error on the route carrying a code only the daemon answers with is the
+    // daemon's, even when it arrives the way the module's own errors do.
+    for code in DAEMON_ROUTE_CODES {
+        let error = CallError::Module(subc_protocol::ErrorBody {
+            code: (*code).into(),
+            message: "daemon".into(),
+            detail: None,
+        });
+        assert!(
+            matches!(failure(error), Failure::Daemon(body) if body["code"] == *code),
+            "{code}"
+        );
+    }
     let error = CallError::OutcomeUnknown(Box::new(std::io::Error::new(
         std::io::ErrorKind::ConnectionReset,
         "disconnected",
@@ -320,15 +337,37 @@ async fn unknown_module_rediscovers_without_reconnecting_or_clearing_a_newer_pro
         fake.replies
             .lock()
             .unwrap()
-            .push_back(Reply::Fail(refused("unknown_module")));
-        live.call("old-router", "route.account_for", json!({}))
-            .await
-            .unwrap_err();
+            .push_back(Reply::Fail(daemon("unknown_module")));
+        assert_eq!(
+            live.call("old-router", "route.account_for", json!({}))
+                .await,
+            Err(CallFailure::Daemon(
+                json!({"code":"unknown_module","detail":null})
+            ))
+        );
         *fake.module.lock().unwrap() = "new-router".into();
         assert_eq!(live.discover().await.as_deref(), Ok("new-router"));
     }
     assert_eq!(connections.load(Ordering::SeqCst), 1);
     assert_eq!(fake.discoveries.load(Ordering::SeqCst), 2);
+}
+
+/// A removed routing module is discovered again too: routing may be back under another
+/// id.
+#[tokio::test]
+async fn a_removed_module_is_discovered_again() {
+    let fake = Fake::new("old-router");
+    let (live, _) = live(vec![Ok(fake.clone())]);
+    assert_eq!(live.discover().await.as_deref(), Ok("old-router"));
+    fake.replies
+        .lock()
+        .unwrap()
+        .push_back(Reply::Fail(daemon("module_removed")));
+    live.call("old-router", "route.account_observe", json!({}))
+        .await
+        .unwrap_err();
+    *fake.module.lock().unwrap() = "new-router".into();
+    assert_eq!(live.discover().await.as_deref(), Ok("new-router"));
 }
 
 #[tokio::test]

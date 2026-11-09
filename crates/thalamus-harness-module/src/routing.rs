@@ -30,9 +30,68 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// held are sent.
 const QUEUE_CAPACITY: usize = 128;
 
-/// The daemon's answers while the routing module restarts: it is reloading, not running
-/// yet, or not ready. Routing is away, not refusing, so the observation waits.
-const AWAY_CODES: &[&str] = &["module_reloading", "target_unavailable", "module_warming"];
+/// What a refusal the daemon issued in front of routing means for an observation. The
+/// daemon refused before routing's handler saw the observation, so routing never said
+/// it won't take it: no daemon refusal deletes a row. Only routing's own refusal
+/// ([`CallFailure::Refused`]) does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DaemonRefusal {
+    /// Routing is away: the row waits, and routing's module is discovered again before
+    /// the row is sent again, since routing may come back reinstalled or renamed.
+    Away,
+    /// A refusal no wait changes, such as a permission the runner lacks. Every row would
+    /// be refused the same way, so each is parked and kept, and health names it.
+    Park,
+}
+
+/// Classifies every refusal code the pinned daemon (subconscious 3fca5b37, the
+/// `[workspace.metadata.subc-test-daemon]` commit) can return for this relay's call: an
+/// unscoped `route.open` to routing's management surface, then one request on it.
+///
+/// | Code | When the daemon returns it | Class |
+/// |---|---|---|
+/// | `module_reloading` | routing is draining for a reload, at the open or on the route | away |
+/// | `module_warming` | routing is configured but not ready | away |
+/// | `target_unavailable` | routing isn't connected, registered or providing the role, the supervisor isn't live, or the daemon's route capacity is full | away |
+/// | `unknown_module` | no module of that id is registered or supervised | away |
+/// | `module_removed` | that module id was removed | away |
+/// | `module_timeout` | routing's bind timed out or answered late, or its breaker is cooling down | away |
+/// | `route_limit` | the daemon's route channels are exhausted | away |
+/// | `duplicate_module_id` | a replacement of routing is taking its slot | away |
+/// | `forwarding_error` | the daemon couldn't build or relay the route | away |
+/// | `module_no_protocol` | routing is configured to speak no subc protocol | away |
+/// | `unknown_channel`, `stale_route_epoch` | the route ended or went stale | away |
+/// | `backend_error` | the daemon's own backend failed | away |
+/// | `scope_not_synced`, `scope_changed`, `session_address_unavailable`, `bind_busy` | a scoped open, or routing's bind, isn't ready yet | away |
+/// | `bad_consumer_identity` | the runner's launch identity matched no supervised launch | park |
+/// | `op_not_allowed` | routing hasn't granted the `route.bind` control op | park |
+/// | `capability_forbidden` | a capability deny edge forbids the route | park |
+/// | `admission_facts_not_permitted`, `admission_facts_target_not_allowed` | the open's admission facts aren't allowed | park |
+/// | `scope_not_carrier`, `scope_bind_proof_required`, `scope_bind_proof_mismatch` | the opener may not carry the scope | park |
+/// | `invalid_request`, `invalid_project_root` | the daemon refused the open as malformed: the same open for every row | park |
+/// | `frame_too_large` | routing's reply was too large to deliver, and would be again | park |
+/// | any other code, such as one routing's bind refuses with | | away |
+///
+/// Codes the daemon only gives other operations (scope sync, operator prompts) or
+/// other kinds of route (flow or agent-run scoped) can't reach this call, and would be
+/// away like any other unknown code.
+fn daemon_refusal(code: &str) -> DaemonRefusal {
+    match code {
+        "bad_consumer_identity"
+        | "op_not_allowed"
+        | "capability_forbidden"
+        | "admission_facts_not_permitted"
+        | "admission_facts_target_not_allowed"
+        | "scope_not_carrier"
+        | "scope_bind_proof_required"
+        | "scope_bind_proof_mismatch"
+        | "invalid_request"
+        | "invalid_project_root"
+        | "frame_too_large" => DaemonRefusal::Park,
+        // The away codes of the table above, and every code it doesn't name.
+        _ => DaemonRefusal::Away,
+    }
+}
 
 /// How long sending pauses after routing first turns out to be away, before the same
 /// observation is sent again. Each further away answer doubles the pause, up to
@@ -80,9 +139,12 @@ pub(crate) enum Undiscovered {
 /// Why a call to routing brought back no result.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CallFailure {
-    /// Routing, or the daemon answering for it, refused the call: the refusal's body,
-    /// with its `code` and `detail`.
+    /// Routing itself refused the call: the refusal's body, with its `code` and
+    /// `detail`.
     Refused(Value),
+    /// The daemon refused the call before routing's handler saw it (see
+    /// [`daemon_refusal`]): the refusal's body, with its `code` and `detail`.
+    Daemon(Value),
     /// No answer came back: the connection failed or dropped, the daemon couldn't be
     /// reached or named no module to take the call, or the runner has no launch identity
     /// to call with.
@@ -92,11 +154,12 @@ pub(crate) enum CallFailure {
 }
 
 impl CallFailure {
-    /// The refusal's body, or null when nothing refused: the shape an account request
-    /// reads, where a call that got no readable answer is simply unavailable.
+    /// The refusal's body, routing's or the daemon's, or null when nothing refused: the
+    /// shape an account request reads, where a call that got no readable answer is
+    /// simply unavailable.
     fn into_refusal(self) -> Value {
         match self {
-            Self::Refused(body) => body,
+            Self::Refused(body) | Self::Daemon(body) => body,
             Self::Unreachable | Self::Unreadable => Value::Null,
         }
     }
@@ -345,7 +408,8 @@ struct ObservationCounters {
     /// Sends answered as routing being away. Counted per answer: the observation waits
     /// and is sent again.
     away: AtomicU64,
-    /// Sends whose answer couldn't be read, so the observation was parked.
+    /// Observations parked: routing's answer couldn't be read, the daemon refused them
+    /// for a reason no wait changes, or they couldn't be read back from the outbox.
     parked: AtomicU64,
     /// Observations already waiting in the outbox under the same event id.
     repeated: AtomicU64,
@@ -1023,18 +1087,31 @@ impl Drop for Relay {
     }
 }
 
+/// Why sending moves past an observation, as its row is parked under: neither routing
+/// away nor routing's own word on it, and sending it again now would meet the same
+/// answer.
+mod parked_for {
+    /// Routing answered, but its answer couldn't be read.
+    pub(super) const UNREADABLE_ANSWER: &str = "unreadable_answer";
+    /// The row itself couldn't be read back from the outbox, so it was never sent.
+    pub(super) const UNREADABLE_ROW: &str = "unreadable_row";
+    /// Prefixes the daemon's code when the daemon refused it for a reason no wait
+    /// changes ([`super::DaemonRefusal::Park`]).
+    pub(super) const DAEMON_REFUSED: &str = "daemon_refused";
+}
+
 /// How routing took one observation.
 enum Sent {
     /// Routing has it: it answered, possibly that it already had it.
     Delivered { duplicate: bool },
-    /// Routing refused it for a reason other than being away: its code and the field it
-    /// named (`detail.field`).
+    /// Routing itself refused it: its code and the field it named (`detail.field`).
     Refused { code: String, field: Option<String> },
-    /// Routing, or the daemon in front of it, is away: one of [`AWAY_CODES`], or the call
-    /// got no answer (`unreachable`) or none in time (`timeout`).
+    /// Routing, or the daemon in front of it, is away: the daemon's code (see
+    /// [`daemon_refusal`]), or the call got no answer (`unreachable`) or none in time
+    /// (`timeout`).
     Away(String),
-    /// An answer came back that couldn't be read.
-    Unreadable,
+    /// Sending it again would meet the same answer: why, as its row is parked under.
+    Park(String),
 }
 
 impl Sent {
@@ -1044,7 +1121,6 @@ impl Sent {
                 duplicate: answer["observation"]["duplicate"] == true,
             },
             Ok(Err(CallFailure::Refused(refusal))) => match refusal["code"].as_str() {
-                Some(code) if AWAY_CODES.contains(&code) => Self::Away(code.to_owned()),
                 Some(code) => Self::Refused {
                     code: code.to_owned(),
                     field: refusal["detail"]["field"].as_str().map(str::to_owned),
@@ -1052,18 +1128,30 @@ impl Sent {
                 // A refusal that names no code isn't routing's: nothing answered.
                 None => Self::Away("unreachable".to_owned()),
             },
+            Ok(Err(CallFailure::Daemon(refusal))) => match refusal["code"].as_str() {
+                Some(code) => match daemon_refusal(code) {
+                    DaemonRefusal::Away => Self::Away(code.to_owned()),
+                    DaemonRefusal::Park => {
+                        Self::Park(format!("{}:{code}", parked_for::DAEMON_REFUSED))
+                    }
+                },
+                None => Self::Away("unreachable".to_owned()),
+            },
             Ok(Err(CallFailure::Unreachable)) => Self::Away("unreachable".to_owned()),
-            Ok(Err(CallFailure::Unreadable)) => Self::Unreadable,
+            Ok(Err(CallFailure::Unreadable)) => {
+                Self::Park(parked_for::UNREADABLE_ANSWER.to_owned())
+            }
             Err(_) => Self::Away("timeout".to_owned()),
         }
     }
 }
 
 /// Sends the outbox's observations to routing one at a time, in the order they were
-/// stored, each bounded by [`TIMEOUT`], and deletes each once routing has it or refused
-/// it. While routing is away the same observation is sent again after a pause
-/// ([`pause`]) and none behind it is tried. An answer that can't be read parks its
-/// observation and sending moves on. Once a stop has set a drain deadline, nothing is
+/// stored, each bounded by [`TIMEOUT`], and deletes each once routing has it or itself
+/// refused it. While routing is away the same observation is sent again after a pause
+/// ([`pause`]), to routing's module as discovered again, and none behind it is tried.
+/// An observation that would meet the same answer again, or that can't be read back,
+/// is parked and sending moves on. Once a stop has set a drain deadline, nothing is
 /// sent past it, and the task ends when the outbox has nothing left to send or the
 /// deadline passes: what is unsent stays in the outbox.
 async fn send_observations(
@@ -1077,6 +1165,12 @@ async fn send_observations(
     let mut backoff = None;
     // Whether the last send found routing away.
     let mut away = false;
+    // Whether routing's module is to be discovered again before the next send: routing
+    // was away, and may be back reinstalled or under another id.
+    let mut rediscover = false;
+    // The routing module found by the last such discovery, which every row goes to from
+    // then on; until one, each row goes to the module that admitted it.
+    let mut target: Option<String> = None;
     loop {
         let row = match outbox.next() {
             Ok(Next::Send(row)) => row,
@@ -1102,6 +1196,37 @@ async fn send_observations(
             return;
         }
         let observation = &row.observation;
+        if row.unreadable {
+            // Sent as it reads back it would be some other observation, or none: it is
+            // kept as stored instead.
+            counters.parked.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(target: "routing", seq = row.seq, event_id = %observation.event_id, reason = parked_for::UNREADABLE_ROW, "an account observation in the outbox could not be read back; parked until the next start, not sent");
+            if let Err(error) = outbox.park(&row, parked_for::UNREADABLE_ROW) {
+                tracing::warn!(target: "routing", seq = row.seq, %error, "could not park an unreadable account observation; the next start reads it again");
+            }
+            continue;
+        }
+        if rediscover {
+            let found = tokio::select! {
+                biased;
+                found = tokio::time::timeout(TIMEOUT, transport.discover()) => found,
+                () = drain_deadline(&mut stopping) => return,
+            };
+            match found {
+                Ok(Ok(module)) => {
+                    target = Some(module);
+                    rediscover = false;
+                }
+                // No routing module can be named yet: routing is still away.
+                Ok(Err(_)) | Err(_) => {
+                    if !pause(&mut backoff, &mut stopping).await {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
+        let module = target.as_deref().unwrap_or(&observation.module);
         let result = tokio::select! {
             // A send that finished is taken as answered even when the deadline has just
             // passed. One the deadline cut short stays in the outbox: routing may have it,
@@ -1109,29 +1234,26 @@ async fn send_observations(
             biased;
             result = tokio::time::timeout(
                 TIMEOUT,
-                transport.call(
-                    &observation.module,
-                    "route.account_observe",
-                    observation.params.clone(),
-                ),
+                transport.call(module, "route.account_observe", observation.params.clone()),
             ) => result,
             () = drain_deadline(&mut stopping) => return,
         };
         let sent = Sent::of(result);
         if !matches!(sent, Sent::Away(_)) {
             backoff = None;
-            if away {
-                away = false;
-                tracing::info!(target: "routing", held = outbox.held(), "routing answers again; sending the account observations that waited");
-            }
+        }
+        if away && matches!(sent, Sent::Delivered { .. } | Sent::Refused { .. }) {
+            away = false;
+            tracing::info!(target: "routing", %module, held = outbox.held(), "routing answers again; sending the account observations that waited");
         }
         let settled = match sent {
             Sent::Away(reason) => {
                 counters.away.fetch_add(1, Ordering::Relaxed);
                 if !away {
                     away = true;
-                    tracing::info!(target: "routing", module = %observation.module, event_id = %observation.event_id, %reason, held = outbox.held(), "routing is away; account observations wait in the outbox");
+                    tracing::info!(target: "routing", %module, event_id = %observation.event_id, %reason, held = outbox.held(), "routing is away; account observations wait in the outbox");
                 }
+                rediscover = true;
                 if !pause(&mut backoff, &mut stopping).await {
                     return;
                 }
@@ -1146,13 +1268,13 @@ async fn send_observations(
             }
             Sent::Refused { code, field } => {
                 counters.refused.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, reason = %code, field = field.as_deref().unwrap_or(""), "account observation failed; not retried");
+                tracing::warn!(target: "routing", %module, event_id = %observation.event_id, kind = %observation.kind, reason = %code, field = field.as_deref().unwrap_or(""), "account observation failed; not retried");
                 outbox.remove(&row)
             }
-            Sent::Unreadable => {
+            Sent::Park(reason) => {
                 counters.parked.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, reason = "unreadable_answer", "routing's answer to an account observation could not be read; parked until the next start");
-                outbox.park(&row, "unreadable_answer")
+                tracing::warn!(target: "routing", %module, event_id = %observation.event_id, kind = %observation.kind, %reason, "account observation would meet the same answer again; parked until the next start");
+                outbox.park(&row, &reason)
             }
         };
         if let Err(error) = settled {

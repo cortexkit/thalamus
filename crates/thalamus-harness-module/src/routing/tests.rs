@@ -1046,9 +1046,7 @@ async fn routing_away_mid_queue_keeps_every_observation_in_order_until_it_answer
         // The daemon's answers while routing restarts, spelled out here so the test
         // pins them independently of the relay's own list.
         for code in ["module_reloading", "target_unavailable", "module_warming"] {
-            replies.push_back(Err(CallFailure::Refused(
-                json!({"code":code,"detail":null}),
-            )));
+            replies.push_back(Err(CallFailure::Daemon(json!({"code":code,"detail":null}))));
         }
     }
     let store = scratch_store("routing-away");
@@ -1108,6 +1106,164 @@ async fn a_transport_failure_pauses_and_later_delivers_in_order() {
         observations(json!({"total":3,"sent":3,"away":2}))
     );
     assert_eq!(log.at(tracing::Level::WARN), vec![]);
+}
+
+/// The daemon's `unknown_module` is routing being away, not routing refusing the
+/// observation: routing may be back reinstalled or renamed. The row waits, routing's
+/// module is discovered again, and the row and every one after it go to the module
+/// discovered. No daemon refusal deletes a row.
+#[tokio::test(start_paused = true)]
+async fn unknown_module_is_routing_away_and_the_retry_goes_to_routing_as_discovered_again() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    fake.observation_replies
+        .lock()
+        .unwrap()
+        .push_back(Err(CallFailure::Daemon(
+            json!({"code":"unknown_module","detail":null}),
+        )));
+    let store = scratch_store("routing-unknown-module");
+    let (relay, id) = admitted(&fake, &store, None).await;
+    // Routing is back under another id.
+    *fake.module.lock().unwrap() = Some("router-2".into());
+    relay.report("s", 1, &exhausted());
+    relay.report("s", 2, &exhausted());
+    holding(&relay, 0).await;
+    let sent: Vec<(String, String)> = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, method, _)| method == "route.account_observe")
+        .map(|(module, _, params)| {
+            (
+                module.clone(),
+                params["event_id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            ("router".to_owned(), id(1)),
+            ("router-2".to_owned(), id(1)),
+            ("router-2".to_owned(), id(2)),
+        ]
+    );
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"total":2,"sent":2,"away":1}))
+    );
+    assert_eq!(log.at(tracing::Level::WARN), vec![]);
+}
+
+/// A daemon code nothing classifies is routing being away by default, never a refusal
+/// that deletes: the row waits and is sent again.
+#[tokio::test(start_paused = true)]
+async fn a_daemon_code_nothing_classifies_is_routing_away() {
+    let fake = Fake::new();
+    fake.observation_replies
+        .lock()
+        .unwrap()
+        .push_back(Err(CallFailure::Daemon(
+            json!({"code":"a_code_from_a_newer_daemon","detail":null}),
+        )));
+    let store = scratch_store("routing-unclassified");
+    let (relay, id) = admitted(&fake, &store, None).await;
+    relay.report("s", 1, &exhausted());
+    holding(&relay, 0).await;
+    assert_eq!(sent_event_ids(&fake), vec![id(1), id(1)]);
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"total":1,"sent":1,"away":1}))
+    );
+}
+
+/// A daemon refusal no wait changes, such as the runner's launch identity matching no
+/// supervised launch, would refuse every row the same way: each is parked and kept,
+/// never deleted, and health names the refusal.
+#[tokio::test(start_paused = true)]
+async fn a_daemon_permission_refusal_parks_every_row_and_health_names_it() {
+    let fake = Fake::new();
+    *fake.observation_answer.lock().unwrap() = Err(CallFailure::Daemon(
+        json!({"code":"bad_consumer_identity","detail":null}),
+    ));
+    let store = scratch_store("routing-permission");
+    let (sink, heard) = parked_sink();
+    let (relay, id) = admitted(&fake, &store, Some(sink)).await;
+    relay.report("s", 1, &exhausted());
+    relay.report("s", 2, &exhausted());
+    until(|| relay.snapshot()["observations"]["parked"] == 2).await;
+    assert_eq!(sent_event_ids(&fake), vec![id(1), id(2)]);
+    let reason = "daemon_refused:bad_consumer_identity";
+    assert_eq!(
+        stored(&store),
+        vec![
+            (id(1), Some(reason.to_owned())),
+            (id(2), Some(reason.to_owned()))
+        ]
+    );
+    assert_eq!(
+        heard.lock().unwrap().last(),
+        Some(&Some(format!(
+            "2 routing observations parked; first {} ({reason})",
+            id(1)
+        )))
+    );
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"total":2,"parked":2,"held":2}))
+    );
+}
+
+/// A row whose stored parameters can't be read back is parked as `unreadable_row` and
+/// never sent, rather than sent as null for routing to refuse and the relay to delete.
+/// The rows behind it are sent.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_stored_row_is_parked_and_never_sent() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let store = scratch_store("routing-unreadable-row");
+    // The migration first, then a row whose parameters aren't JSON and a good one after
+    // it, written straight into the table.
+    drop(outbox::Outbox::open(store.clone(), None).unwrap());
+    store
+        .with_conn_fenced(|tx| {
+            tx.execute_batch(
+                r#"INSERT INTO harness_runner_routing_outbox(event_id,module,kind,params,stored_at_ms)
+                     VALUES ('bad:1:run_finished','router','run_finished','{not json',0);
+                   INSERT INTO harness_runner_routing_outbox(event_id,module,kind,params,stored_at_ms)
+                     VALUES ('good:1:run_finished','router','run_finished','{"event_id":"good:1:run_finished"}',0);"#,
+            )
+        })
+        .unwrap();
+    let fake = Fake::new();
+    let (sink, heard) = parked_sink();
+    let relay = Relay::open(fake.clone(), store.clone(), Some(sink)).unwrap();
+    holding(&relay, 1).await;
+    assert_eq!(sent_event_ids(&fake), vec!["good:1:run_finished"]);
+    assert_eq!(
+        stored(&store),
+        vec![(
+            "bad:1:run_finished".to_owned(),
+            Some("unreadable_row".to_owned())
+        )]
+    );
+    assert_eq!(
+        heard.lock().unwrap().last(),
+        Some(&Some(
+            "1 routing observations parked; first bad:1:run_finished (unreadable_row)".to_owned()
+        ))
+    );
+    let warnings = log.at(tracing::Level::WARN);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["event_id"], "bad:1:run_finished");
+    assert_eq!(warnings[0]["reason"], "unreadable_row");
+    assert_eq!(
+        relay.snapshot()["observations"],
+        observations(json!({"sent":1,"parked":1,"held":1}))
+    );
 }
 
 /// A crash, a relay dropped without a stop's drain, loses nothing: the next relay opened
@@ -1223,12 +1379,15 @@ async fn an_unreadable_answer_parks_its_row_while_the_rows_behind_it_are_deliver
         stored(&store),
         vec![(id(2), Some("unreadable_answer".to_owned()))]
     );
-    let parked = format!("1 routing observations parked; first {}", id(2));
+    let parked = format!(
+        "1 routing observations parked; first {} (unreadable_answer)",
+        id(2)
+    );
     assert_eq!(heard.lock().unwrap().last(), Some(&Some(parked.clone())));
     assert_eq!(
         log.warnings("account_limit_exhausted"),
         vec![(
-            "routing's answer to an account observation could not be read; parked until the next start"
+            "account observation would meet the same answer again; parked until the next start"
                 .to_owned(),
             id(2)
         )]
@@ -1346,42 +1505,37 @@ fn outbox_write_cost_per_observation() {
             "retry-after":"3600",
         },
     });
-    let rows: Vec<outbox::Row> = (0..ROWS)
+    let observations: Vec<Queued> = (0..ROWS)
         .map(|sequence| {
             let event_id = format!("{admission}:{sequence}:account_limit_exhausted");
             let mut params = params.clone();
             params["event_id"] = json!(event_id);
-            outbox::Row {
-                seq: 0,
-                observation: Queued {
-                    module: "prefrontal-routing".into(),
-                    event_id,
-                    kind: "account_limit_exhausted".into(),
-                    params,
-                },
-                parked: None,
+            Queued {
+                module: "prefrontal-routing".into(),
+                event_id,
+                kind: "account_limit_exhausted".into(),
+                params,
             }
         })
         .collect();
-    let time = |write: &dyn Fn(&outbox::Row)| -> Vec<Duration> {
-        let mut taken: Vec<Duration> = rows
-            .iter()
-            .map(|row| {
-                let started = std::time::Instant::now();
-                write(row);
-                started.elapsed()
-            })
-            .collect();
-        taken.sort();
-        taken
-    };
-    let stored = time(&|row| {
-        assert_eq!(
-            outbox.push(&row.observation, 0).unwrap(),
-            outbox::Pushed::Stored
-        );
-    });
-    let deleted = time(&|row| outbox.remove(row).unwrap());
+    let mut stored: Vec<Duration> = observations
+        .iter()
+        .map(|observation| {
+            let started = std::time::Instant::now();
+            assert_eq!(outbox.push(observation, 0).unwrap(), outbox::Pushed::Stored);
+            started.elapsed()
+        })
+        .collect();
+    // Each row as the sending task takes it, the oldest first; only its delete is timed.
+    let mut deleted = Vec::with_capacity(ROWS);
+    while let outbox::Next::Send(row) = outbox.next().unwrap() {
+        let started = std::time::Instant::now();
+        outbox.remove(&row).unwrap();
+        deleted.push(started.elapsed());
+    }
+    assert_eq!(deleted.len(), ROWS);
+    stored.sort();
+    deleted.sort();
     for (write, taken) in [("insert", stored), ("delete", deleted)] {
         let mean = taken.iter().sum::<Duration>() / ROWS as u32;
         println!(

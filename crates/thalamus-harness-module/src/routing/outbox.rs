@@ -1,7 +1,8 @@
 //! The routing observation outbox. Every `route.account_observe` the relay sends is
 //! stored here first, keyed by its event id, in one short transaction of its own, and is
-//! deleted once routing has it (its answer, a duplicate answer included) or has refused
-//! it. Rows wait here while routing is away, across a stop that couldn't send them and
+//! deleted once routing has it (its answer, a duplicate answer included) or routing
+//! itself has refused it; a refusal by the daemon in front of routing never deletes one.
+//! Rows wait here while routing is away, across a stop that couldn't send them and
 //! across a crash; the next start sends what an earlier run left, oldest first.
 //!
 //! The table has a namespace of its own, so a build without it ignores it and a rollback
@@ -13,7 +14,7 @@
 use super::{Queued, QUEUE_CAPACITY};
 use crate::Error;
 use cortexkit_store::{Migration, SqliteStore};
-use rusqlite::params;
+use rusqlite::{params, types::ValueRef, OptionalExtension};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -59,6 +60,9 @@ pub(super) struct Row {
     pub observation: Queued,
     /// Why a send parked the row in an earlier run, when one did.
     pub parked: Option<String>,
+    /// Whether the row couldn't be read back as the relay stored it: its parameters
+    /// aren't JSON, or a text column isn't text. Such a row is never sent.
+    pub unreadable: bool,
 }
 
 /// What storing an observation did.
@@ -185,6 +189,7 @@ impl Outbox {
                 seq,
                 observation: observation.clone(),
                 parked: None,
+                unreadable: false,
             });
             pending.last_seq = seq;
         } else {
@@ -213,19 +218,30 @@ impl Outbox {
                          WHERE seq>?1 ORDER BY seq LIMIT ?2",
                     )?
                     .query_map(params![after, QUEUE_CAPACITY as i64], |row| {
-                        let params: String = row.get(4)?;
+                        let event_id = text(row, 1)?;
+                        let module = text(row, 2)?;
+                        let kind = text(row, 3)?;
+                        // Only the relay writes these columns, the parameters always as
+                        // JSON. A row that reads back otherwise is kept and parked, never
+                        // sent as something it wasn't.
+                        let params = match row.get_ref(4)? {
+                            ValueRef::Text(json) => serde_json::from_slice::<Value>(json).ok(),
+                            _ => None,
+                        };
+                        let unreadable = event_id.is_none()
+                            || module.is_none()
+                            || kind.is_none()
+                            || params.is_none();
                         Ok(Row {
                             seq: row.get(0)?,
                             observation: Queued {
-                                event_id: row.get(1)?,
-                                module: row.get(2)?,
-                                kind: row.get(3)?,
-                                // Only the relay writes this column, always as JSON. Text
-                                // that isn't would be sent as null, which routing refuses,
-                                // so the row is logged and deleted rather than stuck.
-                                params: serde_json::from_str(&params).unwrap_or(Value::Null),
+                                event_id: event_id.unwrap_or_default(),
+                                module: module.unwrap_or_default(),
+                                kind: kind.unwrap_or_default(),
+                                params: params.unwrap_or(Value::Null),
                             },
-                            parked: row.get(5)?,
+                            parked: text(row, 5)?,
+                            unreadable,
                         })
                     })?
                     .collect()
@@ -250,8 +266,8 @@ impl Outbox {
     pub(super) fn remove(&self, row: &Row) -> Result<(), Error> {
         let deleted = self.store.with_conn_fenced(|tx| {
             tx.execute(
-                "DELETE FROM harness_runner_routing_outbox WHERE event_id=?1",
-                [&row.observation.event_id],
+                "DELETE FROM harness_runner_routing_outbox WHERE seq=?1",
+                [row.seq],
             )
         });
         self.pop(row);
@@ -270,8 +286,8 @@ impl Outbox {
     pub(super) fn park(&self, row: &Row, reason: &str) -> Result<(), Error> {
         let marked = self.store.with_conn_fenced(|tx| {
             tx.execute(
-                "UPDATE harness_runner_routing_outbox SET parked=?2 WHERE event_id=?1",
-                params![row.observation.event_id, reason],
+                "UPDATE harness_runner_routing_outbox SET parked=?2 WHERE seq=?1",
+                params![row.seq, reason],
             )
         });
         self.pop(row);
@@ -315,28 +331,49 @@ impl Outbox {
         self.lock().rows.len()
     }
 
-    /// Tell the module's health how many rows are parked, naming the oldest.
+    /// Tell the module's health how many rows are parked, naming the oldest and why.
     fn report_parked(&self) {
         let Some(sink) = &self.parked_sink else {
             return;
         };
         let parked = self.store.with_read(|connection| {
-            connection.query_row(
-                "SELECT count(*), (SELECT event_id FROM harness_runner_routing_outbox WHERE parked IS NOT NULL ORDER BY seq LIMIT 1) \
-                 FROM harness_runner_routing_outbox WHERE parked IS NOT NULL",
+            let count: i64 = connection.query_row(
+                "SELECT count(*) FROM harness_runner_routing_outbox WHERE parked IS NOT NULL",
                 [],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
-            )
+                |row| row.get(0),
+            )?;
+            let oldest = connection
+                .query_row(
+                    "SELECT event_id, parked FROM harness_runner_routing_outbox \
+                     WHERE parked IS NOT NULL ORDER BY seq LIMIT 1",
+                    [],
+                    |row| Ok((text(row, 0)?, text(row, 1)?)),
+                )
+                .optional()?;
+            Ok((count, oldest))
         });
         match parked {
             Ok((0, _)) => sink(None),
-            Ok((count, first)) => sink(Some(format!(
-                "{count} routing observations parked; first {}",
-                first.unwrap_or_default()
-            ))),
+            Ok((count, oldest)) => {
+                let (event_id, reason) = oldest.unwrap_or_default();
+                sink(Some(format!(
+                    "{count} routing observations parked; first {} ({})",
+                    event_id.unwrap_or_default(),
+                    reason.unwrap_or_default()
+                )))
+            }
             Err(error) => {
                 tracing::warn!(target: "routing", %error, "could not count the parked routing observations");
             }
         }
     }
+}
+
+/// Column `index` of `row`, which the relay always writes as text: `None` when it holds
+/// anything else, so one such row can't fail the read of every row around it.
+fn text(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<String>> {
+    Ok(match row.get_ref(index)? {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        _ => None,
+    })
 }
