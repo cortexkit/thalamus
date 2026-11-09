@@ -1219,8 +1219,8 @@ fn person_run(
 /// Whether storing `message`, a Messages API body (`{role, content}`) of a harness that
 /// stores an answer before its calls' results
 /// ([`store::entry_codec::EntryCodec::answer_stored_before_its_results`]), means every
-/// plan tool call handed out since the session's newest stored reply has had its result
-/// sent: it holds results, or it is an answer, a model step (`step`), that made no call.
+/// tool call the module ran for the session since its newest stored reply has had its
+/// result sent: it holds results, or it is an answer, a model step (`step`), that made no call.
 /// An answer that made calls says nothing of the kind: its calls' results are sent in a
 /// later message.
 fn results_of_handed_out_calls_sent(message: &Value, step: bool) -> bool {

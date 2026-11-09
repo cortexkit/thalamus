@@ -533,7 +533,8 @@ impl Runner {
         }
         if profile == crate::compaction::ANTHROPIC_SERIALIZER_PROFILE && role == "assistant" {
             let facts = self.claude_display_facts(reference, &entry.mid)?;
-            // A call no tool answered says why, as its tool time on a read does.
+            // A call that never got a result carries the reason in `unanswered`, as the
+            // call's tool times on `session.read` do.
             let unanswered = self.claude_unanswered(reference, &entry.mid, &facts)?;
             if row.model.is_none() && facts.model != "<synthetic>" && !facts.model.is_empty() {
                 row.model = Some(facts.model);

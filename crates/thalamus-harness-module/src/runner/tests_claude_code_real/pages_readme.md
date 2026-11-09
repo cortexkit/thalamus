@@ -15,9 +15,10 @@ The model is a stand-in. Every case but 6 runs through the module's own gateway,
 module start wires it, with the gateway tests' stand-in Anthropic provider behind it,
 answering each model request with the answer the case scripts (message ids such as
 `msg_text_reasoned` are the script's; usage counts are the stand-in's). Answers stream one
-event every 40 ms, as a model writing them does. Case 6 runs on the spike's stand-in in
-the gateway's place, as the upgrade's own test does, so its prompts name the stand-in's
-scripts (`[[script:cc-echo]]`). The plan's one tool is `echo`, served by a stand-in tool
+event every 40 ms, as a model writing them does. Case 6 runs on the scripted stand-in
+model (`probes/claude-code-linux/standin.py`) in the gateway's place, as
+`real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write` does, so its
+prompts name the stand-in's scripts (`[[script:cc-echo]]`). The plan's one tool is `echo`, served by a stand-in tool
 provider through the module's tool lane.
 
 Each test folder's path is written as `/scratch`. The recorder refuses to write a set
@@ -46,20 +47,22 @@ as the wire carries it; a refused request's file would hold the body of its erro
 `subscribe-frames.json` is `{"subscriptions": [{"params", "frames", "ended"}]}`. Each
 frame is a STREAM_DATA body as the wire sends it: `kind` and `seq`, then either a typed
 `event` or a runner record (`runner_event`: `admitted`, `send_accepted`, `delivered`,
-...), and a `cursor` on durable frames. When the runner ends a stream (the session's
-history moved to a new line under it: a `display_gap` frame, then the end), `ended` holds
+...), and a `cursor` on durable frames. When the runner ends a stream (because the
+session's history was rewritten and `history_version` went up: a `display_gap` frame,
+then the end), `ended` holds
 the body of the error frame the wire ends it with,
 `{"error": {"code": "transient", "message"}}`, and the next entry is the subscription a
 reader opens again, live, which starts with a `display_reset` when a reply is in
 flight. `{"closed": ...}` means the module stopped and its connection closed.
 
 Claude Code runs an answer's calls as soon as the model has written them, then writes the
-answer to its session file, while the calls run. The module stores the answer as soon as
-all of its rows are written, so an answer's `message_started`, its calls' `tool_started`
+answer to its session file, while the calls run. Claude Code writes an answer as
+several lines of the session file, one per content block, and the module stores the
+answer once all of those lines are written, so an answer's `message_started`, its calls' `tool_started`
 and its `message_finished` go out together then, after the text and reasoning deltas
 streamed live and while the calls run. Each call's `tool_finished` goes out when the
-message holding its result is stored, and a run's `run_finished` once its last rows are
-stored.
+message holding its result is stored, and a run's `run_finished` once the run's last
+message is stored.
 
 ## Cases
 
@@ -88,8 +91,8 @@ made the stopped call is stored (its tool time already `unanswered: "cancelled"`
 result not yet. A further run (`tools-after-stop`) sends the result Claude Code wrote for
 the stopped call ("The user doesn't want to proceed with this tool use..."), which the
 final pages hold. Also `run-tool-calls-<run>.json` and `run-status-<run>.json` for each of
-the four runs. The session's history moved to a new line once, between the step-limit run
-and the stopped run, so the first subscription ends with a `display_gap` and the one
+the four runs. The session's history was rewritten once (`history_version` went up),
+between the step-limit run and the stopped run, so the first subscription ends with a `display_gap` and the one
 opened again starts with a `display_reset`.
 
 ### 03-photo-and-file
@@ -126,7 +129,7 @@ readers never see one.
 Three runs: `claude-haiku-5-5` at the default effort, the same model at `variant: "high"`,
 then `claude-opus-4-5` at `variant: "low"`. `run-status-<n>.json` names each run's model
 in its usage; `session-head-after-run-<n>.json` follows the head. The session's history
-moved to a new line once, when run 3 switched the model (`history_version` 0 after runs 1
+was rewritten once, when run 3 switched the model (`history_version` 0 after runs 1
 and 2, 1 after run 3); the effort switch alone didn't move it. The first subscription ends
 with a `display_gap` there, and a reader subscribes again.
 
@@ -225,7 +228,7 @@ last run, each followed by `<ending>-run-status.json` (`run.status`) and
 | `stopped` | `run.cancel` while a call runs | `cancelled` |
 | `step-limit` | the model keeps calling `echo` | `max_steps` |
 
-The session's history moved to a new line once, between the failed run and the stopped
+The session's history was rewritten once, between the failed run and the stopped
 run (`history_version` 0 after the failed run, 1 after the stopped one), so the first
 subscription ends with a `display_gap` and a reader subscribes again.
 

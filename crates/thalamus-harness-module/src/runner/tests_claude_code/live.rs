@@ -752,7 +752,7 @@ async fn an_answer_is_stored_and_its_call_started_while_the_call_runs() {
     let gateway = rig.host.as_ref() as &dyn GatewaySessions;
     gateway.tool_use(&reference, "msg_running", "toolu_running");
     gateway.response_complete(&reference, "msg_running", 2);
-    // The module's tool lane hands the call to its tool.
+    // The module hands the call to the tool provider that serves it.
     let key = "msg_running/toolu_running";
     rig.runner.plan_call_dispatched(&reference, key);
     let call = json!({"type":"tool_use","id":"toolu_running","name":"echo","input":{"text":"hi"}});

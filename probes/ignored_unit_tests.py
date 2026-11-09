@@ -431,7 +431,7 @@ LOCAL_HOST_BINARY = {
     # Claude Code process's death ended, a module sender named on its message, a response
     # cut mid-stream and followed by another request, a running call's start reaching
     # subscribers (and a mid-call attach) while it runs, and the order Claude Code runs a
-    # call and writes its answer in, which that rests on.
+    # call and writes its answer in, which publishing the running call's start rests on.
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_subscriber_follows_a_tool_turn_as_it_happens",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_process_exit_ends_its_run_once_after_its_rows",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_senders_message_names_it_when_it_starts",

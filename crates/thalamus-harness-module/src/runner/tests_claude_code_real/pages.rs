@@ -294,8 +294,8 @@ impl Live {
         current.ended = Some(json!({"closed": why}));
     }
 
-    /// Take everything the subscription sent since. A stream the runner ends (the
-    /// session's history moved to a new line under it) is opened again live.
+    /// Take everything the subscription sent since. A stream the runner ends (because the
+    /// session's history was rewritten and `history_version` went up) is opened again live.
     async fn take(&mut self, rig: &Rig) {
         loop {
             let current = self.opened.last_mut().expect("a subscription");
@@ -328,8 +328,8 @@ impl Live {
 
     /// Follow the subscription until it sent run `run`'s end, then a moment more, so
     /// anything sent after that end is taken too. A stream opened again after the run
-    /// ended (its history moved to a new line once the run was over) never sees that end,
-    /// so the wait stops there too.
+    /// ended (the session's history was rewritten once the run was over) doesn't carry
+    /// that run's end, so the wait also stops when the stream is opened again.
     async fn until_ended(&mut self, rig: &Rig, run: &Value) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
         let opened = self.opened.len();
@@ -480,8 +480,9 @@ impl Case {
     }
 
     /// Wait for run `run` to end, following the subscription meanwhile as a reader does,
-    /// then for the subscription to have sent the run's end and for the runner to hold
-    /// every row Claude Code wrote for it; answers the run's status.
+    /// then for the subscription to have sent the run's end and for the runner to have
+    /// stored every message Claude Code wrote to its session file for the run; answers the
+    /// run's status.
     async fn ended(&mut self, rig: &Rig, run: &Value) -> Value {
         let binding = self.owner();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
