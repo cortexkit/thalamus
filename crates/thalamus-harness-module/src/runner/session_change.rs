@@ -547,7 +547,19 @@ impl Runner {
         if groups.contains(&cortexkit_role_llm_runner::capabilities::PLAN_NOTES) {
             request
                 .check_plan_notes(groups, system_changed)
-                .map_err(Refusal::invalid)?;
+                .map_err(|field| {
+                    // A missing note is named as missing: the generic wording reads as if
+                    // the owner had sent a bad one. Code and field stay the contract's.
+                    if field == "system_note" && system_changed && request.system_note.is_none() {
+                        Refusal::new(
+                            errors::INVALID_PARAMS,
+                            "system_note is required: the system text changed since the applied plan",
+                            Some(json!({"field": field})),
+                        )
+                    } else {
+                        Refusal::invalid(field)
+                    }
+                })?;
         }
         let offered: std::collections::BTreeSet<&String> = admitted
             .tools

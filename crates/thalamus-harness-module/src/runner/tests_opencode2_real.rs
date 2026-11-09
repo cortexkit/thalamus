@@ -2378,6 +2378,12 @@ async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point(
         )
         .await
         .expect_err("a system-text change without a note was accepted");
+    assert_eq!(refused.code, "invalid_params");
+    // The refusal says the note is missing, not that a bad one was sent.
+    assert_eq!(
+        refused.message,
+        "system_note is required: the system text changed since the applied plan"
+    );
     assert_eq!(refused.detail.unwrap()["field"], "system_note");
     let reply = rig
         .call(
