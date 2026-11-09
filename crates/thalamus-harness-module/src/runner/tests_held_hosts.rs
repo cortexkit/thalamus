@@ -88,6 +88,40 @@ fn delivered(f: &Fixture, run_id: &Value) -> Option<String> {
         .map(|delivered| delivered.r#as)
 }
 
+/// The host stores the prompt `text` of the delivery that started run `run_id`, under the
+/// message id it was handed with, and its receipt lands with that host-history evidence,
+/// as the stand-in stores and lands a delivery it takes at once.
+fn host_lands(f: &Fixture, run_id: &Value, text: &str) {
+    use thalamus_harness::{
+        contract::LandedVia,
+        ledger::{LandedEvidence, Timestamp},
+    };
+    let receipt = receipt(f, run_id);
+    let message = receipt
+        .host_metadata
+        .as_ref()
+        .expect("the delivery's message id")
+        .message_id
+        .clone();
+    let now = f.clock.load(std::sync::atomic::Ordering::SeqCst);
+    f.host
+        .push(json!({"id": message.0, "type": "user", "time": {"created": now}, "text": text}));
+    f.ledger
+        .lock()
+        .unwrap()
+        .transition(
+            &receipt.request.delivery_id,
+            ReceiptState::Landed {
+                via: LandedVia::Native,
+                evidence: LandedEvidence::HostHistory {
+                    message_id: message,
+                },
+            },
+            Timestamp(now),
+        )
+        .unwrap();
+}
+
 /// A prompt handed to a held host before a restart, not yet landed, is left in flight by
 /// the restart's sweep: the host outlived the restart and lands it itself, and the run
 /// starts from that landing. The prompt is never handed over again.
@@ -126,6 +160,48 @@ async fn a_delivery_in_flight_to_a_held_host_survives_the_restart_sweep_and_land
                 .count()
     });
     assert_eq!(handed, 1, "the prompt was handed to the host again");
+}
+
+/// A delivery whose outcome a held host left unknown (its post got no answer) is not given
+/// up on at the reconcile deadline: the run stays pending past it, and starts once the
+/// host reports the landing.
+#[tokio::test]
+async fn an_unknown_delivery_on_a_held_host_outlives_the_reconcile_deadline() {
+    let f = held_fixture();
+    *f.host.park_next_delivery.lock().unwrap() = true;
+    let sent = f
+        .call(&owner(), "session.send", send("hello", "unknown"))
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt(&f, &sent["run_id"]).state,
+        ReceiptState::OutcomeUnknown
+    );
+    let key = owner().session_ref().unwrap();
+    f.observe(&key).await;
+    f.clock.fetch_add(
+        DELIVERY_RECONCILE_WAIT_MS + 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    f.observe(&key).await;
+    f.runner.sweep().await;
+    assert_eq!(
+        (
+            run_state(&f, &sent["run_id"]),
+            delivered(&f, &sent["run_id"])
+        ),
+        ("pending".to_owned(), None),
+        "the reconcile deadline gave up on the delivery"
+    );
+    assert_eq!(
+        receipt(&f, &sent["run_id"]).state,
+        ReceiptState::OutcomeUnknown
+    );
+
+    host_lands(&f, &sent["run_id"], "hello");
+    f.observe(&key).await;
+    assert_eq!(run_state(&f, &sent["run_id"]), "active");
+    assert_eq!(delivered(&f, &sent["run_id"]).as_deref(), Some("turn"));
 }
 
 /// A held host's end, as its holder proves it, ends its runs with the holder's reason, and

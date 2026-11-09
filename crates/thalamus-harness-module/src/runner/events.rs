@@ -1162,11 +1162,12 @@ impl Runner {
             return Ok(host::HostState::Unknown);
         };
         // A host its holder keeps outlived any restart: its runs end from its own evidence,
-        // never from a restart's inference, and it is never launched again.
-        let held = self
+        // never from a restart's inference or a module clock, and it is never launched
+        // again.
+        let holder_managed = self
             .host_for(&session)?
             .holder_managed(session.content.as_ref());
-        let recovering = recovering && !held;
+        let recovering = recovering && !holder_managed;
         // Taken before the host's state, so a message a step creates after that read
         // can't be mistaken for one left behind; see `retire_abandoned`.
         let unfinished_assistants = self.store.read(session_ref, |tx| {
@@ -1190,7 +1191,7 @@ impl Runner {
             state,
             Err(thalamus_harness::read_surface::ReadError::NotAdmitted)
         ) && session.ended_reason.is_none()
-            && !held
+            && !holder_managed
         {
             if self
                 .park_quiescent(session_ref, &mut session, guard, true)
@@ -1241,7 +1242,7 @@ impl Runner {
             _ if session.ended_reason.is_some() => host::HostState::Ended,
             Ok((state, _)) => state,
             // A held host that doesn't know the session yet may still be adopted.
-            Err(thalamus_harness::read_surface::ReadError::NotAdmitted) if !held => {
+            Err(thalamus_harness::read_surface::ReadError::NotAdmitted) if !holder_managed => {
                 host::HostState::Ended
             }
             Err(_) => host::HostState::Unknown,
@@ -1799,13 +1800,18 @@ impl Runner {
             }
             let mut not_sent = matches!(receipt.state, ReceiptState::NotSent { .. });
             if !not_sent && receipt.state == ReceiptState::OutcomeUnknown {
+                // A host its holder keeps settles the delivery itself: a landing found in
+                // its history, or its end proven by its holder (`held_ends`). No module
+                // clock gives up on it while the host may still take the prompt, so such a
+                // delivery has no reconcile deadline.
                 let deadline = match send.reconcile_deadline_ms {
-                    Some(deadline) => deadline,
+                    _ if holder_managed => None,
+                    Some(deadline) => Some(deadline),
                     None => {
                         let deadline = now.saturating_add(DELIVERY_RECONCILE_WAIT_MS);
                         send.reconcile_deadline_ms = Some(deadline);
                         changed_sends.push(index);
-                        deadline
+                        Some(deadline)
                     }
                 };
                 let mut evidence = None;
@@ -1920,7 +1926,7 @@ impl Runner {
                 }
                 not_sent = matches!(receipt.state, ReceiptState::NotSent { .. });
                 if receipt.state == ReceiptState::OutcomeUnknown {
-                    if now >= deadline {
+                    if deadline.is_some_and(|deadline| now >= deadline) {
                         if send.delivered.is_none() {
                             send.delivered = Some(Delivered::new("unknown"));
                             changed_sends.push(index);
