@@ -958,6 +958,10 @@ impl Runner {
                 .recover_held_session(session_ref, session, &mut _guard)
                 .await;
         }
+        // The record as read before the relaunch waits on the host without the session's
+        // lock: only the members the relaunch changed are written back, onto the record as
+        // the store holds it then, so a member another writer changed meanwhile stays.
+        let read = session.clone();
         if let Err(failure) = self
             .session_io(
                 session_ref,
@@ -980,8 +984,11 @@ impl Runner {
             session.relaunch_failure = None;
             session.parked = false;
         }
-        self.store
-            .write(session_ref, |tx| tx.put_session(&session, self.now()))?;
+        let patch = super::record_patch::RecordPatch::between(&read, &session);
+        session = self
+            .write_patch(session_ref, &patch, |_, _| Ok(()))?
+            .map(|(written, ())| written)
+            .ok_or("session vanished during crash reconciliation")?;
         self.seal_cut(session_ref, &mut session, &mut _guard)
             .await?;
         if session.parked_recovery {

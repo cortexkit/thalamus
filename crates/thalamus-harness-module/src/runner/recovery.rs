@@ -268,9 +268,14 @@ impl Runner {
                     }
                     _ => "history_entry_too_large",
                 };
+                // `session` was read before the waits on the host above: only the member
+                // this end sets is written, onto the record as the store holds it now.
+                let read = session.clone();
                 session.ended_reason = Some(reason.into());
-                self.store
-                    .write(session_ref, |tx| tx.put_session(session, self.now()))?;
+                let patch = super::record_patch::RecordPatch::between(&read, session);
+                if let Some((written, ())) = self.write_patch(session_ref, &patch, |_, _| Ok(()))? {
+                    *session = written;
+                }
                 // The session ended for good: no request will touch its prompt cache.
                 self.forget_cache_facts(session_ref);
                 return Ok(());
@@ -473,8 +478,12 @@ impl Runner {
             .collect();
         // CONTRACT.md 0.3.2 §14 lines 2003–2010: a never-dispatched call may be
         // dropped, including its assistant text, but rewriting history changes lineage.
+        // `session` was read before the waits on the host above, so the record is written
+        // as a patch of the two lineage members onto the record as the store holds it.
+        let read = session.clone();
         session.lineage_generation += 1;
         session.lineage = super::lineage::lineage_id(session_ref, session.lineage_generation);
+        let patch = super::record_patch::RecordPatch::between(&read, session);
         let kept = visible_with(
             &dropped,
             snapshot
@@ -494,7 +503,7 @@ impl Runner {
         );
         let kept_attribution = super::read::attribute(&kept_rows, &messages);
         let now = self.now();
-        self.store.write(session_ref, |tx| {
+        let written = self.write_patch(session_ref, &patch, |tx, session| {
             let tail_ordinal = tx.entry_catalog(&old_lineage)?.end;
             let mut runs: Vec<RunRecord> = tx.runs()?;
             for run in runs.iter_mut().filter(|run| run.lineage == old_lineage) {
@@ -520,9 +529,11 @@ impl Runner {
             }
             tx.put_transcript(session, &snapshot, &kept_attribution, &runs, None)?;
             for run in runs.iter().filter(|run|run.lineage == session.lineage) { tx.put_run(&run.run_id,run)?; }
-            tx.put_session(session, now)?;
             Ok(())
         })?;
+        if let Some((written, ())) = written {
+            *session = written;
+        }
         Ok(())
     }
 }

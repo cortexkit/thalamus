@@ -25,6 +25,9 @@ type Armed = (oneshot::Sender<()>, oneshot::Receiver<()>);
 #[derive(Default)]
 struct Pauses {
     armed: Mutex<BTreeMap<&'static str, Armed>>,
+    /// Whether the host's newest page answers that the session is gone, as a host whose
+    /// native session was deleted does. Otherwise the stand-in serves no newest page.
+    newest_gone: std::sync::atomic::AtomicBool,
 }
 
 /// An armed pause point: `entered` fires once a call stops there, and sending on
@@ -66,7 +69,7 @@ impl Paused {
     }
 }
 
-/// The OpenCode 2 stand-in, stopping at the pause points `launch`, `state` and
+/// The OpenCode 2 stand-in, stopping at the pause points `launch`, `state`, `newest` and
 /// `current_model`.
 struct PausingHost {
     inner: Arc<StandInHost>,
@@ -131,6 +134,10 @@ impl host::Host for PausingHost {
         key: &str,
         session: &SessionId,
     ) -> Result<Vec<Box<RawValue>>, ReadError> {
+        self.pauses.reach("newest").await;
+        if self.pauses.newest_gone.load(Ordering::SeqCst) {
+            return Err(ReadError::SessionGone);
+        }
         self.inner.newest(key, session).await
     }
     async fn message(
@@ -210,10 +217,32 @@ fn pausing_fixture() -> (Fixture, Arc<Pauses>) {
     let host = StandInHost::new(ledger.clone(), Some(provider.clone()));
     let pauses = Arc::new(Pauses::default());
     let clock = Arc::new(AtomicU64::new(1_000_000));
+    let runner = pausing_runner(&store, &ledger, &host, &provider, &clock, &pauses);
+    let fixture = Fixture {
+        _dir: dir,
+        runner,
+        host,
+        provider,
+        clock,
+        store,
+        ledger,
+    };
+    (fixture, pauses)
+}
+
+/// A runner on the stand-in host and tool provider, both stopping at `pauses`.
+fn pausing_runner(
+    store: &Arc<cortexkit_store::SqliteStore>,
+    ledger: &crate::management::SharedLedger,
+    host: &Arc<StandInHost>,
+    provider: &Arc<FakeProvider>,
+    clock: &Arc<AtomicU64>,
+    pauses: &Arc<Pauses>,
+) -> Arc<Runner> {
     let tick = clock.clone();
     let runner = Runner::with_hosts_and_clock(
         store.clone(),
-        crate::high_water::test_handle(&store),
+        crate::high_water::test_handle(store),
         ledger.clone(),
         BTreeMap::from([(
             crate::opencode2::HARNESS.to_owned(),
@@ -231,20 +260,49 @@ fn pausing_fixture() -> (Fixture, Arc<Pauses>) {
     .unwrap();
     crate::runner::test_providers::attach_to_runner(
         &runner,
-        &store,
+        store,
         &Arc::new(crate::runner::test_providers::Mc::default()),
     );
     host.serve(&runner);
-    let fixture = Fixture {
-        _dir: dir,
-        runner,
-        host,
-        provider,
-        clock,
-        store,
-        ledger,
-    };
-    (fixture, pauses)
+    runner
+}
+
+/// The module restarts over the same store and host, as [`Fixture::restart`] does, with
+/// the new runner's host and provider stopping at `pauses`. The host has forgotten every
+/// session, so recovery launches each again.
+fn restart_pausing(f: &mut Fixture, pauses: &Arc<Pauses>) {
+    f.host.forget();
+    f.runner = pausing_runner(&f.store, &f.ledger, &f.host, &f.provider, &f.clock, pauses);
+}
+
+/// Another writer sets the session's `readers` while the operation under test waits on
+/// the host without the session's lock, as a plan change accepted meanwhile does.
+fn write_readers_meanwhile(f: &Fixture, reference: &str) {
+    f.runner
+        .store
+        .write(reference, |tx| {
+            let mut session = tx
+                .session::<crate::runner::SessionRecord>()?
+                .expect("the session's record");
+            session.readers = Some(vec!["meanwhile".into()]);
+            tx.put_session(&session, 0)
+        })
+        .unwrap();
+}
+
+/// Admit the owner's session on the worker plan, let its first turn end, and leave a
+/// second run waiting on the host, so a restart's recovery launches the host again
+/// rather than parking the session.
+async fn busy_on_worker_plan(f: &Fixture) -> String {
+    let reference = idle_on(f, worker_plan()).await;
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt": "again", "send_id": "second"}),
+    )
+    .await
+    .expect("the second send was refused");
+    reference
 }
 
 /// Admit the owner's session on `plan` and let its first turn end.
@@ -691,4 +749,56 @@ async fn a_patch_sets_only_the_members_its_operation_changed() {
     assert_eq!(stored.baseline.accepted_generation, 7);
     assert_eq!(stored.frozen.get(&kept), Some(&json!("theirs")));
     assert!(RecordPatch::between(&read, &read.clone()).is_empty());
+}
+
+/// A restart's recovery launches the session's host again without the session's lock.
+/// A member another writer set on the record meanwhile must still be there once recovery
+/// has written what the launch changed: recovery writes only those members, never the
+/// record it read before the launch.
+#[tokio::test]
+async fn recovery_keeps_a_member_written_while_it_launched_the_host() {
+    let (mut f, pauses) = pausing_fixture();
+    let reference = busy_on_worker_plan(&f).await;
+    restart_pausing(&mut f, &pauses);
+    let mut launch = pauses.arm("launch");
+    let runner = f.runner.clone();
+    let recovering = tokio::spawn(async move { runner.recover().await.map_err(|e| e.to_string()) });
+    launch.entered().await;
+    write_readers_meanwhile(&f, &reference);
+    launch.resume();
+    recovering.await.unwrap().expect("recovery failed");
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(
+        session.readers,
+        Some(vec!["meanwhile".to_owned()]),
+        "recovery wrote back the record it read before launching the host"
+    );
+    assert!(session.host.is_some(), "recovery didn't launch the host");
+}
+
+/// Recovery that finds the host's session gone ends it (`session_gone`) after reading the
+/// host's newest page without the session's lock. A member another writer set on the
+/// record during that read must still be there: the end writes only `ended_reason`.
+#[tokio::test]
+async fn a_recovery_ending_a_gone_session_keeps_a_member_written_while_it_read_the_host() {
+    let (mut f, pauses) = pausing_fixture();
+    let reference = busy_on_worker_plan(&f).await;
+    restart_pausing(&mut f, &pauses);
+    pauses
+        .newest_gone
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut newest = pauses.arm("newest");
+    let runner = f.runner.clone();
+    let recovering = tokio::spawn(async move { runner.recover().await.map_err(|e| e.to_string()) });
+    newest.entered().await;
+    write_readers_meanwhile(&f, &reference);
+    newest.resume();
+    recovering.await.unwrap().expect("recovery failed");
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(session.ended_reason.as_deref(), Some("session_gone"));
+    assert_eq!(
+        session.readers,
+        Some(vec!["meanwhile".to_owned()]),
+        "the session's end wrote back the record read before the host was asked"
+    );
 }
