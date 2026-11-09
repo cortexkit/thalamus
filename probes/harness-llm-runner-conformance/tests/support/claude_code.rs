@@ -83,13 +83,93 @@ pub fn runner_commands(
     super::native::runner_command_names(&menu, frozen)
 }
 
-/// The tool result a notice rode, read from Claude Code's own session file: not read yet.
+/// Claude Code's session file for kit session `name`: `<config>/projects/<project slug>/
+/// <session id>.jsonl` in its private folder.
+fn session_file(root: &Path, name: &str) -> Result<PathBuf, HarnessError> {
+    let folder = session_folder(root, name)?;
+    let id = folder
+        .file_name()
+        .map(|id| format!("{}.jsonl", id.to_string_lossy()))
+        .ok_or_else(|| error("the session folder has no name"))?;
+    let projects = folder.join("config/projects");
+    for project in
+        std::fs::read_dir(&projects).map_err(|e| error(format!("{}: {e}", projects.display())))?
+    {
+        let file = project.map_err(error)?.path().join(&id);
+        if file.is_file() {
+            return Ok(file);
+        }
+    }
+    Err(error(format!(
+        "Claude Code wrote no session file {id} under {}",
+        projects.display()
+    )))
+}
+
+/// The tool result a notice rode, read from Claude Code's own session file: the message
+/// holding the result of the call made with `arguments`, the result's block index in it,
+/// the call's key (`<answer's provider message id>/<tool_use id>`), and the result's text
+/// as Claude Code stored it. The module renders a ride into the requests it forwards and
+/// never into this file, so the text is the tool's own. Message ids are the module's ids
+/// for Claude Code's messages, which its journal reader derives from this file alone.
 pub fn notices_stored_output(
-    _root: &Path,
-    _name: &str,
-    _arguments: &Value,
+    root: &Path,
+    name: &str,
+    arguments: &Value,
 ) -> Result<(String, u32, String, String), HarnessError> {
-    Err(error(
-        "reading a notice's carrying result from Claude Code's session file is not implemented",
-    ))
+    use thalamus_harness_module::claude_code::journal::Journal;
+    let mut journal = Journal::new(session_file(root, name)?);
+    journal.refresh().map_err(error)?;
+    let entries = journal.entries(true).map_err(error)?;
+    let mids: Vec<&str> = entries.iter().map(|entry| entry.mid.as_str()).collect();
+    let bodies = journal.bodies(&mids).map_err(error)?;
+    let blocks = |mid: &str| -> Vec<Value> {
+        bodies
+            .get(mid)
+            .and_then(|body| body["content"].as_array().cloned())
+            .unwrap_or_default()
+    };
+    let tool_use = mids
+        .iter()
+        .flat_map(|mid| blocks(mid))
+        .find(|block| block["type"] == "tool_use" && block["input"] == *arguments)
+        .and_then(|block| block["id"].as_str().map(str::to_owned))
+        .ok_or_else(|| error("no stored tool call was made with those arguments"))?;
+    let answer = match journal.tool_use_holders(&tool_use).as_slice() {
+        [answer] => answer.clone(),
+        holders => {
+            return Err(error(format!(
+                "call {tool_use} is held by {} answers, not one",
+                holders.len()
+            )))
+        }
+    };
+    let stored = journal
+        .result_block(&answer, &tool_use)
+        .map_err(error)?
+        .ok_or_else(|| error(format!("Claude Code stored no result for call {tool_use}")))?;
+    let text = match &stored["content"] {
+        Value::String(text) => text.clone(),
+        blocks => blocks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .collect(),
+    };
+    for mid in &mids {
+        if let Some(part) = blocks(mid).iter().position(|block| {
+            block["type"] == "tool_result" && block["tool_use_id"] == tool_use.as_str()
+        }) {
+            return Ok((
+                (*mid).to_owned(),
+                u32::try_from(part).map_err(error)?,
+                format!("{answer}/{tool_use}"),
+                text,
+            ));
+        }
+    }
+    Err(error(format!(
+        "no message of the session holds the result of call {tool_use}"
+    )))
 }

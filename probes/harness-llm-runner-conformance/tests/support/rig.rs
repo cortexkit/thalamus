@@ -473,9 +473,10 @@ const CLAUDE_CODE_SYSTEM_TEXT: &str = "Conformance system text: answer as the sc
 /// get it, with no system text: its environment sets `KIT_CLAUDE_CODE_PLAIN_PLAN` to `1`.
 /// The module holds every model request of a Claude Code session whose plan has no system
 /// text (`plan_text_missing`: the gateway finds no `system` block equal to the empty text
-/// Claude Code was launched with), so its turns end `error`. By default the adapter's
-/// plan carries [`CLAUDE_CODE_SYSTEM_TEXT`], so the cases test everything else; this
-/// switch runs them on the plain plan, where that defect shows.
+/// Claude Code was launched with), so its turns end `error`. By default every plan the
+/// adapter builds for a Claude Code session without a system text of its own carries
+/// [`CLAUDE_CODE_SYSTEM_TEXT`] ([`Subject::claude_code_system_text`]), so the cases test
+/// everything else; this switch runs them on the plain plans, where that defect shows.
 fn claude_code_plain_plan() -> bool {
     std::env::var_os("KIT_CLAUDE_CODE_PLAIN_PLAN").is_some_and(|value| value == "1")
 }
@@ -672,11 +673,20 @@ impl Subject {
     }
     fn plan(&self) -> Value {
         let mut plan = default_plan();
-        if self.host == Host::ClaudeCode && !claude_code_plain_plan() {
+        self.claude_code_system_text(&mut plan);
+        plan
+    }
+    /// Gives `plan` the Claude Code adapter's fixed system text
+    /// ([`claude_code_plain_plan`]) when the run's host is Claude Code and the plan names
+    /// no system text of its own.
+    fn claude_code_system_text(&self, plan: &mut Value) {
+        let plain = plan["system_text_items"]
+            .as_array()
+            .is_none_or(|items| items.is_empty());
+        if self.host == Host::ClaudeCode && plain && !claude_code_plain_plan() {
             plan["system_text_items"] = json!([{"provider": "conformance-tools",
                 "preset": "conformance", "params": {"plan_notes_text": CLAUDE_CODE_SYSTEM_TEXT}}]);
         }
-        plan
     }
     /// The module's configuration file for the run's host: OpenCode 2's section, whose
     /// providers reach the loopback model, or Claude Code's, whose gateway the module
@@ -982,7 +992,9 @@ impl LlmRunnerSubject for Subject {
             model::UserCommandScript::new(fixture.collision),
         );
         let mut fields = self.send_fields(session, true);
-        fields.insert("plan".into(), command_plan(session, fixture));
+        let mut plan = command_plan(session, fixture);
+        self.claude_code_system_text(&mut plan);
+        fields.insert("plan".into(), plan);
         // `root_for` fails for a session not yet routed to an instance; keep that check
         // even though the reference no longer uses the instance's folder.
         self.captures.lock().unwrap().root_for(session)?;
@@ -1692,11 +1704,6 @@ impl LlmRunnerSubject for Subject {
         call_carrier: &str,
         call_key: &str,
     ) -> Result<bool, HarnessError> {
-        if self.host == Host::ClaudeCode {
-            // The mark is written beside the call's own key, which this adapter reads only
-            // from OpenCode 2's store.
-            return Ok(false);
-        }
         let route = self.bound(handle, session, &self.owner_stamp()).await?;
         let last_run = |head: &Value| head["last_run_state"]["run_id"].as_str().map(str::to_owned);
         let before = last_run(&session_head(&route).await?);
@@ -1737,8 +1744,9 @@ impl LlmRunnerSubject for Subject {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let (_, _, own, _) =
-            native::notices_stored_output(&handle.root, session, &call.arguments).await?;
+        let (_, _, own, _) = self
+            .notices_stored_output(handle, session, &call.arguments)
+            .await?;
         native::import_call(&handle.root, session, &own, call_carrier, call_key)?;
         Ok(true)
     }
