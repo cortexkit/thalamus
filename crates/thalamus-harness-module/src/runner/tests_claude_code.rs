@@ -439,10 +439,11 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
 
 /// The host's follower takes in what the session file gained even when another reader of
 /// the session read those lines first: the gateway asking which entry each message of a
-/// request is, or a read for the session's compaction, refreshes the same journal. Its
-/// timed pass does the whole pass only when the file grew, so without the journal telling
-/// it of lines another reader took in, a run's prompt read that way would wait for
-/// something else to mark the session.
+/// request is, or a read for the session's compaction, refreshes the same journal. The
+/// follower's timed pass does the whole pass only when the file grew or the session was
+/// marked as changed (by a delivery, a stdout event or a catch-up), so without the journal
+/// telling it of lines another reader took in, a run's prompt read that way would wait
+/// for one of those.
 #[tokio::test]
 async fn the_follower_takes_in_lines_another_reader_read_first() {
     let whole = before_resume();
