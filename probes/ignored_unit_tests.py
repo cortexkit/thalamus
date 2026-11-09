@@ -614,6 +614,11 @@ LOCAL_BENCHMARKS = {
     # in release mode with --nocapture: the per-step cost a compaction runner must keep
     # flat as a session grows.
     "thalamus-harness-module pi_head::open::tests::pi_step_cost_at_1k_and_150k_entries",
+    # The same per-step cost for a Claude Code session under a compaction view, part by
+    # part (the gateway's step path, the host's pass, the notice and the provider's read),
+    # at 1,000, 150,000 and 500,000 entries taking turns step by step, in release mode with
+    # --nocapture; THALAMUS_COST_OUT names the folder its raw data goes to.
+    "thalamus-harness-module runner::tests_claude_code::step_cost::claude_code_step_cost_at_1k_150k_and_500k_entries",
     # How the module's memory and time grow as a long Pi history is handed over in batches.
     "thalamus-harness-module pi_head::open::tests::pi_history_handover_memory",
     # How long session.adopt takes on a Pi head while a 117,000-entry journal is handed
