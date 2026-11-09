@@ -835,16 +835,21 @@ impl Runner {
                     }
                 }
                 // A finished reply stored now is the session's newest: from here on its
-                // stored history says whether a tool result is still to be sent. Not so on
-                // Claude Code, whose answer is stored while its calls run, their results
-                // in a later message: there the calls handed to their tools still count as
-                // awaiting their results (`dispatched_calls`) until a message holding
-                // results, or an answer that made no call, is stored.
+                // stored history says whether a tool result is still to be sent. Not so
+                // where an answer is stored before its calls' results, which come in a later
+                // message (`EntryCodec::answer_stored_before_its_results`): there the calls
+                // handed to their tools still count as awaiting their results
+                // (`dispatched_calls`) until a message holding results, or an answer that
+                // made no call, is stored.
+                let results_later = codec.answer_stored_before_its_results();
                 reply_stored = fresh.iter().zip(&decoded).zip(&batch.messages).any(
                     |((fresh, entry), message)| {
                         *fresh
-                            && if claude_code {
-                                anthropic_settles_calls(&message.message, entry.run_facts.step)
+                            && if results_later {
+                                results_of_handed_out_calls_sent(
+                                    &message.message,
+                                    entry.run_facts.step,
+                                )
                             } else {
                                 entry.run_facts.step
                             }
@@ -1211,12 +1216,14 @@ fn person_run(
     }
 }
 
-/// Whether storing Claude Code message `message` (a Messages API body, `{role, content}`)
-/// means every plan tool call handed out since the session's newest stored reply has had
-/// its result sent: it holds results, or it is an answer, a model step (`step`), that made
-/// no call. An answer that made calls says nothing of the kind: Claude Code runs them, and
-/// the host stores the answer, before their results are sent in a later message.
-fn anthropic_settles_calls(message: &Value, step: bool) -> bool {
+/// Whether storing `message`, a Messages API body (`{role, content}`) of a harness that
+/// stores an answer before its calls' results
+/// ([`store::entry_codec::EntryCodec::answer_stored_before_its_results`]), means every
+/// plan tool call handed out since the session's newest stored reply has had its result
+/// sent: it holds results, or it is an answer, a model step (`step`), that made no call.
+/// An answer that made calls says nothing of the kind: its calls' results are sent in a
+/// later message.
+fn results_of_handed_out_calls_sent(message: &Value, step: bool) -> bool {
     let has = |kind: &str| {
         message["content"]
             .as_array()

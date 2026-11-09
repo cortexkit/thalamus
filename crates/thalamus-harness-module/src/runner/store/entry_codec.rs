@@ -51,6 +51,16 @@ pub(crate) trait EntryCodec: Sync {
     fn tool_calls(&self, _value: &Value) -> Vec<StoredCall> {
         Vec::new()
     }
+    /// Whether this harness stores an answer before the results of the calls it made,
+    /// which reach the model in a later message of their own: Claude Code's answer is
+    /// stored as soon as it is written, while its calls run, and their results come in
+    /// the next `user` message. A stored answer then doesn't tell whether its calls'
+    /// results were sent, and its calls are still running until those results are
+    /// stored. Other harnesses store an answer only once its calls have run: OpenCode 2
+    /// with their results inside it, Pi with them in the entries it writes after it.
+    fn answer_stored_before_its_results(&self) -> bool {
+        false
+    }
 }
 
 /// What became of a tool call, as the stored message holding it says.

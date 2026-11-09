@@ -62,11 +62,22 @@ fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
     }
     let (_, state) = tx.transport()?;
     let mut newest = None;
-    // A Claude Code answer is stored while its calls run, once Claude Code has written it,
-    // and each of its calls finishes only once the result Claude Code stores for it is
-    // stored: an answer with a call of an active run not finished yet is in flight.
+    // Where an answer is stored before its calls' results, which come in a later message
+    // (`EntryCodec::answer_stored_before_its_results`), each call the answer started
+    // finishes only once the message holding its result is stored (`record_anthropic`
+    // keeps those calls until then): an answer with a call of an active run not finished
+    // yet is in flight.
+    let results_later = tx
+        .session::<SessionGlance>()?
+        .and_then(|session| store::entry_codec::for_harness(&session.harness).ok())
+        .is_some_and(|codec| codec.answer_stored_before_its_results());
     let mut open: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for (call, recorded) in state[ANTHROPIC_CALLS].as_object().into_iter().flatten() {
+    let unfinished = state[ANTHROPIC_CALLS]
+        .as_object()
+        .filter(|_| results_later)
+        .into_iter()
+        .flatten();
+    for (call, recorded) in unfinished {
         let (Some(mid), Some(run)) = (recorded["mid"].as_str(), recorded["run"].as_str()) else {
             continue;
         };
