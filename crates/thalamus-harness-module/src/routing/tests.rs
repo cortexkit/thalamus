@@ -1043,7 +1043,9 @@ async fn routing_away_mid_queue_keeps_every_observation_in_order_until_it_answer
             Ok(json!({"observation":{"id":"o1","duplicate":false}})),
             Ok(json!({"observation":{"id":"o2","duplicate":false}})),
         ]);
-        for code in AWAY_CODES {
+        // The daemon's answers while routing restarts, spelled out here so the test
+        // pins them independently of the relay's own list.
+        for code in ["module_reloading", "target_unavailable", "module_warming"] {
             replies.push_back(Err(CallFailure::Refused(
                 json!({"code":code,"detail":null}),
             )));
