@@ -138,6 +138,9 @@ pub trait PlanTools: Send + Sync {
     /// asks again with [`CallStep::Wait`]), or `{"accepted": false, "reason": ..}` when it
     /// was refused.
     async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str>;
+    /// The call `key` names, which has no record yet, passed the server's checks and is
+    /// about to run.
+    fn dispatched(&self, _key: &str) {}
 }
 
 /// The `--mcp-config` JSON that connects a Claude Code session to the server at `url` (a
@@ -706,6 +709,9 @@ impl Admitted {
         let bound = reply::bound(&tool, &args);
         let mut call = json!({"call_id": call_id, "tool": name, "args": args});
         if let Some(key) = keyed.key {
+            if !keyed.recorded {
+                self.tools.dispatched(&key);
+            }
             call["call_key"] = json!(key);
         }
         let key = id.to_string();

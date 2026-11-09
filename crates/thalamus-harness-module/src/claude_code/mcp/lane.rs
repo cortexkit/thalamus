@@ -63,6 +63,8 @@ pub trait CallKeys: Send + Sync {
     fn step_of(&self, _key: &str) -> Option<u64> {
         None
     }
+    /// The call `key` names, which has no record yet, is about to run.
+    fn dispatched(&self, _key: &str) {}
 }
 
 /// The module's tool lane for the Claude Code sessions one server serves.
@@ -301,6 +303,10 @@ impl PlanTools for SessionLane {
             key: Some(key),
             recorded,
         })
+    }
+
+    fn dispatched(&self, key: &str) {
+        self.keys.dispatched(key);
     }
 
     async fn step(&self, step: CallStep, call: &Value) -> Result<Value, &'static str> {
