@@ -430,6 +430,20 @@ impl Rig {
         self,
         waits: Option<(std::time::Duration, std::time::Duration)>,
     ) -> (Self, Result<(), Value>) {
+        self.reopened_after(waits, std::time::Duration::ZERO, |_| {})
+            .await
+    }
+
+    /// [`Self::reopened`], with the module away for `gap` first: the server's holder has
+    /// no instance attached meanwhile and answers the plugin `503 recovering`. At the end of
+    /// the gap, before the new instance starts, `while_away` is given the stand-in model's
+    /// port.
+    async fn reopened_after(
+        self,
+        waits: Option<(std::time::Duration, std::time::Duration)>,
+        gap: std::time::Duration,
+        while_away: impl FnOnce(u16),
+    ) -> (Self, Result<(), Value>) {
         let Rig {
             runner,
             running,
@@ -475,6 +489,8 @@ impl Rig {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        tokio::time::sleep(gap).await;
+        while_away(port);
         let (store, ledger) = crate::tests::open(&root.join("store.db"));
         let generation = store.epoch().max(generation + 1);
         let (runner, running, watcher) = Self::open(
@@ -562,15 +578,7 @@ impl Rig {
 
     /// Every request the stand-in model received.
     pub(super) fn captures(&self) -> Vec<Value> {
-        let body = std::process::Command::new("curl")
-            .args(["-s", &format!("http://127.0.0.1:{}/", self.port)])
-            .output()
-            .unwrap()
-            .stdout;
-        serde_json::from_slice::<Value>(&body).unwrap()["captures"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
+        captures_at(self.port)
     }
 
     /// Every request the stand-in model received, each as its messages' JSON texts with
@@ -9949,6 +9957,84 @@ async fn stalled(rig: &Rig, binding: &super::Binding, send_id: &str) -> Value {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     run_id
+}
+
+/// Every request the stand-in model on `port` received.
+fn captures_at(port: u16) -> Vec<Value> {
+    let body = std::process::Command::new("curl")
+        .args(["-s", &format!("http://127.0.0.1:{port}/")])
+        .output()
+        .unwrap()
+        .stdout;
+    serde_json::from_slice::<Value>(&body).unwrap()["captures"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// While the module is away, the server's plugin waits for it on the same link: a run's
+/// next model request reaches the model only once a module instance has adopted the
+/// server again, and the run completes under its run id on the same server. The run's
+/// first request answers after 30 seconds, while the module is away, with a call to a tool
+/// the session doesn't offer, so OpenCode asks the model again at once; the plugin's step
+/// for that request waits through the holder's `503 recovering`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_model_request_waits_for_its_module_across_its_absence() {
+    let rig = Rig::start("real-opencode2-waits-for-module").await;
+    let binding = rig.binding("ses_waits");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let marker = "STALL_TURN ABSENT_TOOL_PROBE waits";
+    let asked = |captures: Vec<Value>| {
+        captures
+            .iter()
+            .filter(|capture| capture["body"].to_string().contains(marker))
+            .count()
+    };
+    let run_id = started(
+        &rig,
+        &binding,
+        json!({"prompt": marker, "send_id": "waits"}),
+    )
+    .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while asked(rig.captures()) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the model was never asked"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let pid = rig.running.server_pid().await.expect("a running server");
+    let mut away = None;
+    // Away for longer than the first request takes to answer.
+    let (rig, reached) = rig
+        .reopened_after(None, std::time::Duration::from_secs(45), |port| {
+            away = Some(asked(captures_at(port)));
+        })
+        .await;
+    reached.unwrap_or_else(|error| panic!("the held server wasn't adopted: {error}"));
+    assert_eq!(
+        away,
+        Some(1),
+        "a model request went out while the module was away"
+    );
+    let status = settle(&rig.runner, &binding, &run_id, 90).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(asked(rig.captures()), 2, "a model request went out twice");
+    assert_eq!(
+        rig.running.server_pid().await,
+        Some(pid),
+        "a second server started"
+    );
+    rig.running.shutdown().await;
 }
 
 /// The shared server's holder record now.

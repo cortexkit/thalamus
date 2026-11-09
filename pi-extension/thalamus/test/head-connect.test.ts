@@ -233,7 +233,7 @@ const fast = { retryMs: 5, sleep: (ms: number) => new Promise((resolve) => setTi
 test("through its holder a head waits out 503 recovering with the same request, then attaches", async (t) => {
   const module = await holder(t, (path, body, attempt) =>
     path === "/pi/open" && attempt <= 3 ? [503, { error: "recovering" }] : [200, opened(body)]);
-  const connector = createHeadConnector({ link: { origin: module.url, token: HOLDER_TOKEN }, ...fast,
+  const connector = createHeadConnector({ link: { origin: module.url, token: HOLDER_TOKEN }, outageMs: 2_000, ...fast,
     discover: async () => assert.fail("a held head never reads the discovery file") });
   const first = await connector.open(payload());
   assert.equal(first.lineage, "head-lineage");
@@ -264,9 +264,9 @@ test("through its holder a head waits out a refused connection and a timeout", a
       json(response, opened(JSON.parse(text)));
     });
   });
-  t.after(() => { late.closeAllConnections(); late.close(); });
-  setTimeout(() => late.listen(port, "127.0.0.1"), 200);
-  const connector = createHeadConnector({ link: { origin: `http://127.0.0.1:${port}`, token: HOLDER_TOKEN }, deadlineMs: 300, ...fast });
+  const listening = setTimeout(() => late.listen(port, "127.0.0.1"), 200);
+  t.after(() => { clearTimeout(listening); late.closeAllConnections(); late.close(); });
+  const connector = createHeadConnector({ link: { origin: `http://127.0.0.1:${port}`, token: HOLDER_TOKEN }, deadlineMs: 300, outageMs: 2_000, ...fast });
   const first = await connector.open(payload());
   assert.equal(first.lineage, "head-lineage");
   assert.ok(texts.length >= 2);

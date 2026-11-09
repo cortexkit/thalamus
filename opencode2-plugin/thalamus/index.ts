@@ -49,6 +49,20 @@ import type {
 const UNDECLARED_CALL_MS = 10 * 60_000;
 const REPLY_MARGIN_MS = 30_000;
 const ROUTE_MS = 10_000;
+// The plugin bound (design "Plugins wait"). The plugin's link is the holder's listener,
+// which stays the same while module instances come and go behind it, so waiting for the
+// module is sending again on that link. Once a request fails with a refused or lost
+// connection, a timeout or a 5xx (the holder answers `503 recovering` while no module
+// instance is attached), every request waits until this long after that first failure,
+// in place of its route's own deadline; past it a request fails `thalamus_unavailable`.
+// Nothing is rendered without the module meanwhile: a model request's step waits too.
+export const OUTAGE_MS = 5 * 60_000;
+// The pause between attempts during an outage, doubling from the first up to the last,
+// so a module that is back is found within a couple of seconds.
+const RETRY_MS = 100;
+const RETRY_MAX_MS = 2_000;
+// What a test passes in place of the outage's bound, its pauses and its clock.
+export type Waiting = { outageMs?: number; retryMs?: number; now?: () => number; sleep?: (ms: number) => Promise<unknown> };
 // One tool request's wait. The module answers each `execute` or `wait` within its own
 // slice (under a minute), `pending` while the call still runs, so no request outlives
 // the runtime's own fetch limit (Bun gives up after 360 s) however long a call is held.
@@ -165,17 +179,96 @@ export function linkFromEnv(env: NodeJS.ProcessEnv): Link {
   return link;
 }
 
-export function createClient(link: Link, fetchImpl: typeof fetch = fetch): ModuleCall {
-  return async function call(path: Route, body: unknown, ms = ROUTE_MS) {
-    const response = await fetchImpl(link.url + path, {
-      method: "POST",
-      headers: { authorization: `Bearer ${link.token}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(ms),
-    });
+export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
+  outageMs = OUTAGE_MS, retryMs = RETRY_MS, now = () => performance.now(),
+  sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
+}: Waiting = {}): ModuleCall {
+  // The outage in progress: when its first failure was seen. One for the link, whatever
+  // route met it.
+  let outage: { since: number } | null = null;
+  let pastOutages = 0;
+  // Cancels the module couldn't be told during an outage, sent once it answers again.
+  const cancels: { path: Route; text: string }[] = [];
+  const deadline = () => outage!.since + outageMs;
+  function answered() {
+    if (!outage) return;
+    pastOutages += now() - outage.since;
+    outage = null;
+    for (const queued of cancels.splice(0)) void send(queued.path, queued.text, ROUTE_MS, "queue").catch(() => {});
+  }
+  // One attempt. A refused or lost connection, a timeout and a 5xx are what an outage is
+  // made of; any other answer means the module (or the holder in front of it) answered.
+  async function attempt(path: Route, text: string, ms: number) {
+    const signal = AbortSignal.timeout(Math.max(1, Math.ceil(ms)));
+    let response: Response;
+    try {
+      response = await fetchImpl(link.url + path, {
+        method: "POST",
+        headers: { authorization: `Bearer ${link.token}`, "content-type": "application/json" },
+        body: text,
+        signal,
+      });
+    } catch (error) {
+      throw outageFailure(error);
+    }
+    if (response.status >= 500) {
+      await response.body?.cancel().catch(() => {});
+      throw outageFailure(failure(`module_http_${response.status}`));
+    }
+    answered();
     if (!response.ok) throw failure(`module_http_${response.status}`);
-    return response.json();
-  };
+    try {
+      return await response.json();
+    } catch (error) {
+      // A body cut off by a lost connection or the timeout, not one the module wrote wrong.
+      throw error instanceof SyntaxError ? error : outageFailure(error);
+    }
+  }
+  // `text` is sent as it is on every attempt: a request sent again is the same bytes.
+  async function send(path: Route, text: string, ms: number, retry: Retry): Promise<any> {
+    for (let pause = retryMs; ; pause = Math.min(pause * 2, RETRY_MAX_MS)) {
+      const left = outage ? deadline() - now() : Infinity;
+      try {
+        // During an outage an attempt waits at most what is left of it; past its deadline
+        // a request still makes one attempt, which is how the module's return is found.
+        return await attempt(path, text, left > 0 ? Math.min(ms, left) : ms);
+      } catch (error) {
+        if (!isOutage(error)) throw error;
+        outage ??= { since: now() };
+        if (retry === "queue") {
+          cancels.push({ path, text });
+          return { accepted: true, queued: true };
+        }
+        if (retry === "once") throw error;
+        if (now() >= deadline()) throw failure("thalamus_unavailable");
+        await sleep(Math.min(pause, Math.max(0, deadline() - now())));
+      }
+    }
+  }
+  const call = (async (path: Route, body: unknown, ms = ROUTE_MS) => send(path, JSON.stringify(body), ms, retryOf(path, body))) as ModuleCall;
+  call.outageMs = () => pastOutages + (outage ? now() - outage.since : 0);
+  return call;
+}
+
+// How a route's request is sent again when it meets an outage: `wait` sends it again
+// until the module answers or the outage's deadline passes; `once` never (an execute
+// without its durable key, which the module could run twice); `queue` keeps it and sends
+// it once the module answers again (a cancel).
+type Retry = "wait" | "once" | "queue";
+function retryOf(path: Route, body: unknown): Retry {
+  if (path === "/oc2/tools/execute") return typeof (body as { call_key?: unknown } | null)?.call_key === "string" ? "wait" : "once";
+  if (path === "/oc2/tools/cancel") return "queue";
+  return "wait";
+}
+
+// Marks `error` as one of the failures an outage is made of.
+const OUTAGE = Symbol("thalamus.outage");
+function outageFailure<T>(error: T): T {
+  if (error !== null && typeof error === "object") Object.defineProperty(error, OUTAGE, { value: true });
+  return error;
+}
+function isOutage(error: unknown) {
+  return error !== null && typeof error === "object" && (error as { [OUTAGE]?: boolean })[OUTAGE] === true;
 }
 
 function deadline(tool: PlanTool, args: unknown) {
@@ -301,14 +394,17 @@ export function createThalamus({
           // The reply limit is the one the call's own session's plan declares; the
           // registered definition stands in only for a session no request was seen of.
           const own = (session_id === undefined ? undefined : allowed.get(session_id)?.get(tool.name)) ?? tool;
-          const until = Date.now() + deadline(own, input);
+          // The call's own reply limit counts only time the module could answer: an outage
+          // the call waits through doesn't use it up.
+          const until = now() + deadline(own, input);
+          const away = call.outageMs?.() ?? 0;
           let reply = await call("/oc2/tools/execute",
             { session_id, call_id, call_key, tool: tool.name, args: input ?? {} }, TOOL_REQUEST_MS);
           // The call still runs in the module (a provider may hold it until a person
           // consents): ask again until it settles or its own limit passes.
           while (reply?.pending === true) {
             if (context?.signal?.aborted) throw failure("cancelled");
-            const remaining = until - Date.now();
+            const remaining = until + ((call.outageMs?.() ?? 0) - away) - now();
             if (remaining <= 0) {
               cancel();
               throw failure("deadline");

@@ -239,9 +239,9 @@ export type Routes = {
 export type Route = keyof Routes;
 
 // Posts `body` to route `path` of the module's endpoint and answers its JSON reply,
-// giving up after `ms`.
-export type ModuleCall = <Path extends Route>(
-  path: Path,
-  body: Routes[Path]["body"],
-  ms?: number,
-) => Promise<Routes[Path]["answer"]>;
+// giving up after `ms` while the module answers. `outageMs`, when given, answers how long
+// the client has spent waiting out the module's absence (index.ts `createClient`).
+export type ModuleCall = {
+  <Path extends Route>(path: Path, body: Routes[Path]["body"], ms?: number): Promise<Routes[Path]["answer"]>;
+  outageMs?: () => number;
+};
