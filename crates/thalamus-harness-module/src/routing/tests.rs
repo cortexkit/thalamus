@@ -508,19 +508,25 @@ type Line = (tracing::Level, std::collections::BTreeMap<String, String>);
 #[derive(Clone, Default)]
 struct NoChoice(Arc<Mutex<Vec<Line>>>);
 
+/// An event's fields by name, each as its text.
+fn fields_of(event: &tracing::Event<'_>) -> std::collections::BTreeMap<String, String> {
+    struct Visit<'a>(&'a mut std::collections::BTreeMap<String, String>);
+    impl tracing::field::Visit for Visit<'_> {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().into(), value.into());
+        }
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().into(), format!("{value:?}"));
+        }
+    }
+    let mut fields = std::collections::BTreeMap::new();
+    event.record(&mut Visit(&mut fields));
+    fields
+}
+
 impl crate::test_tracing::Capture for NoChoice {
     fn event(&self, event: &tracing::Event<'_>) {
-        struct Visit<'a>(&'a mut std::collections::BTreeMap<String, String>);
-        impl tracing::field::Visit for Visit<'_> {
-            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                self.0.insert(field.name().into(), value.into());
-            }
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.insert(field.name().into(), format!("{value:?}"));
-            }
-        }
-        let mut fields = std::collections::BTreeMap::new();
-        event.record(&mut Visit(&mut fields));
+        let fields = fields_of(event);
         if fields.get("message").map(String::as_str) == Some("account selection returned no choice")
         {
             self.0
@@ -700,6 +706,219 @@ async fn relay_counters_cover_every_outcome_and_keep_denominators() {
             "observations":{"total":136,"sent":133,"failed":2,"dropped_queue_full":1},
         })
     );
+}
+
+/// Every log line the relay writes under its `routing` target, in order: its level and
+/// its fields by name.
+#[derive(Clone, Default)]
+struct RoutingLog(Arc<Mutex<Vec<Line>>>);
+
+impl crate::test_tracing::Capture for RoutingLog {
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() == "routing" {
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), fields_of(event)));
+        }
+    }
+}
+
+impl RoutingLog {
+    /// The warnings logged so far, each as its message and the event id it names; every
+    /// one of them also names the observation's kind, which must be `kind`.
+    fn warnings(&self, kind: &str) -> Vec<(String, String)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(level, _)| *level == tracing::Level::WARN)
+            .map(|(_, fields)| {
+                assert_eq!(
+                    fields.get("kind").map(String::as_str),
+                    Some(kind),
+                    "{fields:?}"
+                );
+                (fields["message"].clone(), fields["event_id"].clone())
+            })
+            .collect()
+    }
+}
+
+/// The event ids of the observations routing was sent so far, in the order it was sent
+/// them.
+fn sent_event_ids(fake: &Fake) -> Vec<String> {
+    fake.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, method, _)| method == "route.account_observe")
+        .map(|(_, _, params)| params["event_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The admission id routing's one account request named.
+fn admission_id(fake: &Fake) -> String {
+    let calls = fake.calls.lock().unwrap();
+    let (_, method, params) = &calls[0];
+    assert_eq!(method, "route.account_for");
+    params["admission_id"].as_str().unwrap().to_owned()
+}
+
+/// A stop sends every observation still queued, each once and in the order they were
+/// queued, before its drain returns, and returns as soon as the queue is empty instead
+/// of waiting out its bound. The queue then takes nothing more: an observation after
+/// the stop is logged by its event id.
+#[tokio::test(start_paused = true)]
+async fn a_stop_sends_every_queued_observation_in_order_before_it_returns() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h"});
+    for sequence in 1..=100 {
+        relay.report("s", sequence, &exhausted);
+    }
+    relay.run_finished("s", "r");
+    // The sending task hasn't run yet, so the stop finds all 101 still queued.
+    assert_eq!(sent_event_ids(&fake), Vec::<String>::new());
+    let started = tokio::time::Instant::now();
+    relay.drain(started + DRAIN_BUDGET).await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    let admission = admission_id(&fake);
+    let expected: Vec<String> = (1..=100)
+        .map(|sequence| format!("{admission}:{sequence}:account_limit_exhausted"))
+        .chain([format!("{admission}:end:run_finished")])
+        .collect();
+    assert_eq!(sent_event_ids(&fake), expected);
+    assert_eq!(
+        relay.snapshot()["observations"],
+        json!({"total":101,"sent":101,"failed":0,"dropped_queue_full":0})
+    );
+    assert_eq!(log.warnings("run_finished"), vec![]);
+
+    relay.fork_release("router", "fork-admission", "fork-run");
+    assert_eq!(
+        log.warnings("run_finished"),
+        vec![(
+            "account observation queue closed; observation dropped".to_owned(),
+            "fork-admission:end:run_finished".to_owned(),
+        )]
+    );
+    assert_eq!(
+        relay.snapshot()["observations"],
+        json!({"total":102,"sent":101,"failed":1,"dropped_queue_full":0})
+    );
+    assert_eq!(sent_event_ids(&fake).len(), 101);
+}
+
+/// A router that answers nothing holds each send for its whole timeout, so a stop's
+/// drain ends at its bound and no later. The sends it started time out or, the last one,
+/// are cut short at the bound, and every observation still queued then is logged by
+/// event id and kind, in order: none is dropped silently.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_router_ends_the_drain_at_its_bound_and_logs_what_it_did_not_send() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    fake.observation_pending.store(true, Ordering::Relaxed);
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h"});
+    for sequence in 1..=10 {
+        relay.report("s", sequence, &exhausted);
+    }
+    let started = tokio::time::Instant::now();
+    relay.drain(started + DRAIN_BUDGET).await;
+    assert_eq!(started.elapsed(), DRAIN_BUDGET);
+    let admission = admission_id(&fake);
+    let id = |sequence: u64| format!("{admission}:{sequence}:account_limit_exhausted");
+    // Two sends waited out their two-second timeout; the third was still waiting at five.
+    assert_eq!(sent_event_ids(&fake), vec![id(1), id(2), id(3)]);
+    let failed = "account observation failed; not retried";
+    let in_flight =
+        "account observation still unanswered at the stop's drain deadline; routing may not have it";
+    let not_sent = "account observation not sent before the stop's drain deadline; dropped";
+    let expected: Vec<(String, String)> = [(failed, id(1)), (failed, id(2)), (in_flight, id(3))]
+        .into_iter()
+        .chain((4..=10).map(|sequence| (not_sent, id(sequence))))
+        .map(|(message, event_id)| (message.to_owned(), event_id))
+        .collect();
+    assert_eq!(log.warnings("account_limit_exhausted"), expected);
+    assert_eq!(
+        relay.snapshot()["observations"],
+        json!({"total":10,"sent":0,"failed":10,"dropped_queue_full":0})
+    );
+}
+
+/// A stop whose budget is already spent sends nothing more, but still logs every
+/// observation it leaves unsent.
+#[tokio::test(start_paused = true)]
+async fn a_drain_deadline_already_past_sends_nothing_and_logs_every_observation() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h"});
+    for sequence in 1..=3 {
+        relay.report("s", sequence, &exhausted);
+    }
+    let started = tokio::time::Instant::now();
+    relay.drain(started).await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(sent_event_ids(&fake), Vec::<String>::new());
+    let admission = admission_id(&fake);
+    let not_sent = "account observation not sent before the stop's drain deadline; dropped";
+    assert_eq!(
+        log.warnings("account_limit_exhausted"),
+        (1..=3)
+            .map(|sequence| (
+                not_sent.to_owned(),
+                format!("{admission}:{sequence}:account_limit_exhausted")
+            ))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// While routing stalls, the queue fills: one observation is in flight and
+/// [`QUEUE_CAPACITY`] more wait. Each one past that is dropped and logged by its event
+/// id, never silently.
+#[tokio::test(start_paused = true)]
+async fn a_full_queue_logs_each_dropped_observation_by_event_id() {
+    let log = RoutingLog::default();
+    let _capture = crate::test_tracing::enter(log.clone());
+    let fake = Fake::new();
+    fake.observation_pending.store(true, Ordering::Relaxed);
+    let relay = Relay::new(fake.clone());
+    relay
+        .account_for("s", "r", "anthropic", "opus", None, || 100)
+        .await;
+    let exhausted = json!({"account_id":"a","outcome":"exhausted","window":"5h"});
+    relay.report("s", 1, &exhausted);
+    fake.observations(1).await;
+    let capacity = QUEUE_CAPACITY as u64;
+    for sequence in 2..=capacity + 3 {
+        relay.report("s", sequence, &exhausted);
+    }
+    let admission = admission_id(&fake);
+    assert_eq!(
+        log.warnings("account_limit_exhausted"),
+        [capacity + 2, capacity + 3]
+            .map(|sequence| (
+                "account observation queue full; observation dropped".to_owned(),
+                format!("{admission}:{sequence}:account_limit_exhausted")
+            ))
+            .to_vec()
+    );
+    assert_eq!(relay.snapshot()["observations"]["dropped_queue_full"], 2);
 }
 
 #[tokio::test]
