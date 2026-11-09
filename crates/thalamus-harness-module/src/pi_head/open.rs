@@ -60,6 +60,26 @@ fn secret_eq(expected: &str, supplied: &str) -> bool {
     difference == 0
 }
 
+/// The routes whose effects a repeat of one request must not apply twice, so each keeps
+/// its answers by request id ([`crate::runner::Runner::answer_once`]): the step surface and
+/// its confirmations, `pre_user`, the step and routing reports, the marker and the push
+/// claims and landings. Tool calls are keyed by their own call keys instead.
+fn answered_once(path: &str) -> bool {
+    matches!(
+        path,
+        shim_v4::PI_SURFACE
+            | shim_v4::PI_SURFACE_CONFIRM
+            | shim_v4::PI_SURFACE_DIVERGED
+            | shim_v4::PI_STEP
+            | shim_v4::PI_STEP_REFUSED
+            | shim_v4::PI_ROUTING
+            | shim_v4::PI_MARKER
+            | shim_v4::PI_PUSH_CLAIM
+            | shim_v4::PI_PUSH_LANDED
+            | shim_v4::PRE_USER
+    )
+}
+
 pub struct Endpoint {
     runner: Arc<Runner>,
     host: Arc<PiHeadHost>,
@@ -221,7 +241,18 @@ impl Endpoint {
                     session,
                 },
             );
-            self.request(&reference, session, path, value.clone()).await
+            // A route with effects answers a repeat of one request id (a retry after a
+            // lost reply) with the answer it gave, rather than running again.
+            match crate::runner::answers::request_id(&value).filter(|_| answered_once(path)) {
+                Some(id) => {
+                    self.runner
+                        .answer_once(&reference, path, id, || {
+                            self.request(&reference, session, path, value.clone())
+                        })
+                        .await
+                }
+                None => self.request(&reference, session, path, value.clone()).await,
+            }
         };
         if result == Err(crate::pi_head::RECOVERING) {
             // A held Pi this module instance hasn't adopted yet: not a refusal, its

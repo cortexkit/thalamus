@@ -173,6 +173,17 @@ fn fork_idle(path: &str) -> Value {
     }
 }
 
+/// The routes whose effects a repeat of one request must not apply twice, so each keeps
+/// its answers by request id ([`Runner::answer_once`]): the step surface and its
+/// confirmations, `pre_user`, the routing and step reports and the marker. Tool calls are
+/// keyed by their own call keys instead.
+fn answered_once(path: &str) -> bool {
+    matches!(
+        path,
+        SURFACE | SURFACE_CONFIRM | PRE_USER | ROUTING | MARKER | STEP_REFUSED
+    )
+}
+
 impl Endpoint {
     pub fn new(runner: Arc<Runner>, host: Arc<Opencode2Host>) -> Arc<Self> {
         let transport = Arc::new(Transport::default());
@@ -324,7 +335,22 @@ impl Endpoint {
             // Not a session the module hosts: the plugin leaves it alone.
             return (StatusCode::OK, json!({"managed": false}));
         };
-        let result = self.request(&key, &reference, &session, path, value).await;
+        // A route with effects answers a repeat of one request id (a retry after a lost
+        // reply) with the answer it gave, rather than running again. The plugin's request
+        // id is optional here.
+        let result = match crate::runner::answers::request_id(&value)
+            .filter(|_| answered_once(path))
+            .map(str::to_owned)
+        {
+            Some(id) => {
+                self.runner
+                    .answer_once(&reference, path, &id, || {
+                        self.request(&key, &reference, &session, path, value)
+                    })
+                    .await
+            }
+            None => self.request(&key, &reference, &session, path, value).await,
+        };
         if let Err(reason) = &result {
             tracing::warn!(target: "opencode2", %session, %path, %reason, "OpenCode 2 plugin request refused");
         }

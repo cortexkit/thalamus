@@ -29,6 +29,7 @@ mod event_publish;
 mod events;
 pub mod export;
 // Fork answers (llm-runner `fork_answer`) on OpenCode 2 heads.
+pub(crate) mod answers;
 pub(crate) mod fork;
 mod head_selection;
 pub(crate) mod held_ends;

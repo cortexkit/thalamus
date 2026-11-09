@@ -47,6 +47,7 @@ pub(crate) mod records;
 /// record whose `notice_maps` says the mark counts, which no record written before that
 /// field existed does.
 pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>, bool, bool);
+pub(crate) mod request_answers;
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
 pub(crate) mod stop_all_replies;
@@ -1006,6 +1007,7 @@ impl Store {
         tool_call_records::enable(&store)?;
         handed_back_calls::enable(&store)?;
         stop_all_replies::enable(&store)?;
+        request_answers::enable(&store)?;
         forks::enable(&store)?;
         let opened = Self {
             db: store,
