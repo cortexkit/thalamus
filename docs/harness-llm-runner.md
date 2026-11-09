@@ -367,8 +367,8 @@ off, and while it is off no read, display row, `tag_read` answer or live frame c
 one. With it on, a Claude Code session marks its interrupt markers (`host_code`
 `interrupted` or `interrupted_for_tool_use`; Claude Code 2.1.318 writes them as
 `[Request interrupted by user]` and `[Request interrupted by user for tool use]`, with a
-line feed only where it merged a later message after one) and the image notes its reader
-keeps (no code), found from Claude Code's own rows, never from the text alone: a person's
+line feed only where it merged a later message after one) and the note Claude Code adds
+below an uploaded image, as far as the module keeps it in reads (no code), found from Claude Code's own rows, never from the text alone: a person's
 prompt of the same text is never marked. `session.read` with `include_display_facts`
 lists them as `host_parts` by stored part key, and the display row marks the same parts
 `host`. On OpenCode 2 a `tag_read` answer resolving into a native `synthetic` message says

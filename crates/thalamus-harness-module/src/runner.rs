@@ -426,15 +426,14 @@ pub(crate) const TURN_SYSTEM_CLEARED: bool = true;
 ///
 /// Off: no read, display row, `tag_read` answer or live frame carries a host fact, and
 /// every reply is byte for byte what it was before the facts existed. It stays off until
-/// every reader that quotes or draws a user's words (Occipital, core's verified words)
-/// applies the facts, as the contract's readers-first rule requires. The facts are
+/// every reader that quotes or draws a user's words applies the facts, as the contract's readers-first rule requires. The facts are
 /// computed at each read and never stored, so turning it on or off needs no migration and
 /// leaves nothing a rollback build can't read.
 pub(crate) const HOST_PARTS: bool = false;
 
 /// The environment variable that turns [`HOST_PARTS`] on in a test build (one compiled
-/// with the `test-support` feature), for the conformance probe, which runs the module as
-/// its own process. Set to `1` to turn it on. A shipped build never reads it.
+/// with the `test-support` feature), for tests that run the module as its own process,
+/// where no test code can set the switch. Set to `1` to turn it on. A shipped build never reads it.
 #[cfg(feature = "test-support")]
 pub(crate) const HOST_PARTS_TEST_ENV: &str = "THALAMUS_TEST_HOST_PARTS";
 

@@ -5445,8 +5445,8 @@ async fn real_opencode2_display_rows_and_reads_agree_on_each_calls_times() {
             json!({"limit": 50, "form": "display"}),
         )
         .await;
-    // Each call as `[mid, call id, started_at, finished_at]`, sorted, so the two pages'
-    // orders don't matter.
+    // Each call as `[message id, call id, started_at, finished_at]`, sorted, so the two
+    // pages' orders don't matter.
     let mut read: Vec<Value> = facts["messages"]
         .as_array()
         .unwrap()

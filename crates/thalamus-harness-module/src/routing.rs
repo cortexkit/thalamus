@@ -55,7 +55,7 @@ enum DaemonRefusal {
 /// | `target_unavailable` | routing isn't connected, registered or providing the role, the supervisor isn't live, or the daemon's route capacity is full | away |
 /// | `unknown_module` | no module of that id is registered or supervised | away |
 /// | `module_removed` | that module id was removed | away |
-/// | `module_timeout` | routing's bind timed out or answered late, or its breaker is cooling down | away |
+/// | `module_timeout` | routing's bind timed out or answered late, or the daemon has stopped opening routes to it for a short while after repeated timeouts | away |
 /// | `route_limit` | the daemon's route channels are exhausted | away |
 /// | `duplicate_module_id` | a replacement of routing is taking its slot | away |
 /// | `forwarding_error` | the daemon couldn't build or relay the route | away |
@@ -63,10 +63,10 @@ enum DaemonRefusal {
 /// | `unknown_channel`, `stale_route_epoch` | the route ended or went stale | away |
 /// | `backend_error` | the daemon's own backend failed | away |
 /// | `scope_not_synced`, `scope_changed`, `session_address_unavailable`, `bind_busy` | a scoped open, or routing's bind, isn't ready yet | away |
-/// | `route_busy` | routing's route had no request credit left, still after the subc client's retries on that route | away |
+/// | `route_busy` | routing's route already had as many requests in flight as the daemon allows on one route, and the subc client's own retries didn't get one through | away |
 /// | `bad_consumer_identity` | the runner's launch identity matched no supervised launch | park |
 /// | `op_not_allowed` | routing hasn't granted the `route.bind` control op | park |
-/// | `capability_forbidden` | a capability deny edge forbids the route | park |
+/// | `capability_forbidden` | a capability rule forbids this module from calling routing | park |
 /// | `admission_facts_not_permitted`, `admission_facts_target_not_allowed` | the open's admission facts aren't allowed | park |
 /// | `scope_not_carrier`, `scope_bind_proof_required`, `scope_bind_proof_mismatch` | the opener may not carry the scope | park |
 /// | `invalid_request`, `invalid_project_root` | the daemon refused the open as malformed: the same open for every row | park |
