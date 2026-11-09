@@ -127,9 +127,10 @@ fn an_opencode2_default_read_serves_markers_for_attached_and_tool_result_media()
 }
 
 /// A default read of a Claude Code message (a Messages API body) puts a marker text block in
-/// the place of each image or document carrying its bytes, among the message's blocks and
-/// in a tool result's; Claude Code's note after an image, a block naming its file by URL,
-/// and a message with no such media are served as stored.
+/// the place of each image or document carrying its bytes among the message's blocks, and
+/// serves a tool result holding one as the one text its parts make, markers in their
+/// places; Claude Code's note after an image, a block naming its file by URL, and a
+/// message with no such media are served as stored.
 #[test]
 fn a_claude_code_default_read_serves_markers_for_photos_files_and_tool_result_images() {
     let data = STANDARD.encode(b"abc");
@@ -160,11 +161,16 @@ fn a_claude_code_default_read_serves_markers_for_photos_files_and_tool_result_im
         ]})
     );
     let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1",
-        "content":[{"type":"text","text":"shot"}, image("image/jpeg")]}]});
+        "content":[{"type":"text","text":"shot"}, image("image/jpeg"), {"type":"text","text":"done"}]}]});
     let rendered = super::super::attachments::inline(&result, crate::claude_code::HARNESS).unwrap();
+    // A tool result's parts become the one text a text-only result is, in order.
+    let joined = format!(
+        "shot\n{}\ndone",
+        marker("image", "image/jpeg")["text"].as_str().unwrap()
+    );
     assert_eq!(
         rendered["content"][0]["content"],
-        json!([{"type":"text","text":"shot"}, marker("image", "image/jpeg")])
+        json!([{"type":"text","text":joined}])
     );
     assert_eq!(rendered["content"][0]["tool_use_id"], "toolu_1");
     for plain in [

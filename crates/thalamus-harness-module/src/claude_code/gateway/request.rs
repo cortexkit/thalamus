@@ -215,10 +215,13 @@ pub(super) fn to_model_names(body: &[u8]) -> Result<ModelRequest, String> {
 /// removed with its separator, and the cache marker Claude Code put on it (it marks a
 /// request's last block) moves to the nearest block kept before it, so the request keeps
 /// its cache breakpoint; a shrunk image's note keeps its block with only its size
-/// sentence. The session-file reader takes the same notes out of every message it reads
-/// ([`image_note::Notes::strip_message`]).
+/// sentence. On a session whose rule takes notes out of tool results, each `tool_result`
+/// block's content is changed the same way. The session-file reader takes the same notes
+/// out of every message it reads ([`image_note::Notes::strip_message`]).
 pub(super) fn strip_image_notes(body: &[u8], notes: &Notes) -> Result<Vec<u8>, String> {
-    strip_blocks(body, |blocks| notes.plan(blocks))
+    strip_blocks(body, notes.takes_tool_results(), |blocks| {
+        notes.plan(blocks)
+    })
 }
 
 /// Take the continuations a run's output cap held out of `body`, a request about to be
@@ -227,7 +230,7 @@ pub(super) fn strip_image_notes(body: &[u8], notes: &Notes) -> Result<Vec<u8>, S
 /// interrupt marker after it, merged in front of a person's prompt, is removed with its
 /// separators, and every other byte stays.
 pub(super) fn strip_held_continuations(body: &[u8]) -> Result<Vec<u8>, String> {
-    strip_blocks(body, |blocks| {
+    strip_blocks(body, false, |blocks| {
         held_continuation::plan(blocks)
             .into_iter()
             .map(|at| (at, Change::Remove))
@@ -236,9 +239,12 @@ pub(super) fn strip_held_continuations(body: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Change the blocks of each user message of `body` that `plan` names, by position, as
-/// [`strip_image_notes`] describes, changing only those blocks' bytes.
+/// [`strip_image_notes`] describes, changing only those blocks' bytes. With `nested`, the
+/// content of each `tool_result` block of a user message is planned and changed the same
+/// way.
 fn strip_blocks(
     body: &[u8],
+    nested: bool,
     plan: impl Fn(&[Block<'_>]) -> Vec<(usize, Change)>,
 ) -> Result<Vec<u8>, String> {
     let walk = |Malformed(at)| format!("the request body could not be walked at byte {at}");
@@ -262,77 +268,106 @@ fn strip_blocks(
             continue;
         };
         let items = scan::array(body, &content.value).map_err(walk)?;
-        // Each block's kind, its members, and the text of a whole text block.
-        let mut members = Vec::with_capacity(items.len());
-        let mut texts: Vec<Option<String>> = Vec::with_capacity(items.len());
-        let mut kinds = Vec::with_capacity(items.len());
+        edit_blocks(body, &items, &plan, &mut edits).map_err(walk)?;
+        if !nested {
+            continue;
+        }
         for item in &items {
-            let fields = if scan::is_object(body, item) {
-                scan::object(body, item).map_err(walk)?
-            } else {
-                Vec::new()
-            };
-            let kind =
-                scan::member(&fields, "type").and_then(|kind| scan::string(body, &kind.value));
-            let whole = fields
-                .iter()
-                .all(|member| image_note::TEXT_MEMBERS.contains(&member.key.as_str()));
-            texts.push(
-                scan::member(&fields, "text")
-                    .filter(|_| whole && kind.as_deref() == Some("text"))
-                    .and_then(|text| scan::string(body, &text.value)),
-            );
-            kinds.push(kind);
-            members.push(fields);
-        }
-        let blocks: Vec<Block<'_>> = kinds
-            .iter()
-            .zip(&texts)
-            .map(|(kind, text)| match (kind.as_deref(), text) {
-                (Some("image"), _) => Block::Image,
-                (Some("document"), _) => Block::Document,
-                (Some("text"), Some(text)) => Block::Text(text),
-                _ => Block::Other,
-            })
-            .collect();
-        let changes = plan(&blocks);
-        let removed: Vec<usize> = changes
-            .iter()
-            .filter(|(_, change)| *change == Change::Remove)
-            .map(|(at, _)| *at)
-            .collect();
-        for (at, change) in &changes {
-            if let Change::Text(text) = change {
-                if let Some(literal) = scan::member(&members[*at], "text") {
-                    edits.replace(literal.value.clone(), encoded(text));
-                }
-            }
-        }
-        let mut marked = Vec::new();
-        for &at in &removed {
-            let Some(marker) = scan::member(&members[at], "cache_control") else {
-                continue;
-            };
-            let Some(kept) = (0..at).rev().find(|before| !removed.contains(before)) else {
-                continue;
-            };
-            if marked.contains(&kept) || scan::member(&members[kept], "cache_control").is_some() {
+            if !scan::is_object(body, item) {
                 continue;
             }
-            marked.push(kept);
-            let mut added = br#","cache_control":"#.to_vec();
-            added.extend_from_slice(&body[marker.value.clone()]);
-            let close = items[kept].end - 1;
-            edits.replace(close..close, added);
-        }
-        for span in scan::removals(&items, &removed) {
-            edits.remove(span);
+            let fields = scan::object(body, item).map_err(walk)?;
+            let result = scan::member(&fields, "type")
+                .and_then(|kind| scan::string(body, &kind.value))
+                .is_some_and(|kind| kind == "tool_result");
+            let Some(content) = scan::member(&fields, "content")
+                .filter(|content| result && scan::is_array(body, &content.value))
+            else {
+                continue;
+            };
+            let blocks = scan::array(body, &content.value).map_err(walk)?;
+            edit_blocks(body, &blocks, &plan, &mut edits).map_err(walk)?;
         }
     }
     if edits.is_empty() {
         return Ok(body.to_vec());
     }
     edits.apply(body).map_err(walk)
+}
+
+/// Add to `edits` the changes `plan` names among `items`, one list of blocks of `body`.
+fn edit_blocks(
+    body: &[u8],
+    items: &[Span],
+    plan: &impl Fn(&[Block<'_>]) -> Vec<(usize, Change)>,
+    edits: &mut Edits,
+) -> Result<(), Malformed> {
+    // Each block's kind, its members, and the text of a whole text block.
+    let mut members = Vec::with_capacity(items.len());
+    let mut texts: Vec<Option<String>> = Vec::with_capacity(items.len());
+    let mut kinds = Vec::with_capacity(items.len());
+    for item in items {
+        let fields = if scan::is_object(body, item) {
+            scan::object(body, item)?
+        } else {
+            Vec::new()
+        };
+        let kind = scan::member(&fields, "type").and_then(|kind| scan::string(body, &kind.value));
+        let whole = fields
+            .iter()
+            .all(|member| image_note::TEXT_MEMBERS.contains(&member.key.as_str()));
+        texts.push(
+            scan::member(&fields, "text")
+                .filter(|_| whole && kind.as_deref() == Some("text"))
+                .and_then(|text| scan::string(body, &text.value)),
+        );
+        kinds.push(kind);
+        members.push(fields);
+    }
+    let blocks: Vec<Block<'_>> = kinds
+        .iter()
+        .zip(&texts)
+        .map(|(kind, text)| match (kind.as_deref(), text) {
+            (Some("image"), _) => Block::Image,
+            (Some("document"), _) => Block::Document,
+            (Some("text"), Some(text)) => Block::Text(text),
+            _ => Block::Other,
+        })
+        .collect();
+    let changes = plan(&blocks);
+    let removed: Vec<usize> = changes
+        .iter()
+        .filter(|(_, change)| *change == Change::Remove)
+        .map(|(at, _)| *at)
+        .collect();
+    for (at, change) in &changes {
+        if let Change::Text(text) = change {
+            if let Some(literal) = scan::member(&members[*at], "text") {
+                edits.replace(literal.value.clone(), encoded(text));
+            }
+        }
+    }
+    let mut marked = Vec::new();
+    for &at in &removed {
+        let Some(marker) = scan::member(&members[at], "cache_control") else {
+            continue;
+        };
+        let Some(kept) = (0..at).rev().find(|before| !removed.contains(before)) else {
+            continue;
+        };
+        if marked.contains(&kept) || scan::member(&members[kept], "cache_control").is_some() {
+            continue;
+        }
+        marked.push(kept);
+        let mut added = br#","cache_control":"#.to_vec();
+        added.extend_from_slice(&body[marker.value.clone()]);
+        let close = items[kept].end - 1;
+        edits.replace(close..close, added);
+    }
+    for span in scan::removals(items, &removed) {
+        edits.remove(span);
+    }
+    Ok(())
 }
 
 /// Take the host's mark off the string literal at `literal`, the first text of a message
@@ -654,5 +689,34 @@ mod tests {
             held_continuation::strip_message(message);
         }
         assert_eq!(read, serde_json::from_str::<Value>(&expected).unwrap());
+    }
+
+    /// On a session whose rule takes notes out of tool results, the note Claude Code
+    /// writes inside a tool's result after its image goes from the request, separators and
+    /// all, as the reader takes it out; a rule for user messages alone sends it as written.
+    #[test]
+    fn notes_in_tool_results_come_out_as_the_session_file_reader_takes_them_out() {
+        use super::strip_image_notes;
+        use crate::claude_code::journal::image_note::Notes;
+        let folder = "/data/claude-code/sessions/s";
+        let note = format!("[Image: source: {folder}/tmp/claude-999/-p/s/images/1.png]");
+        let image = r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}"#;
+        let body = format!(
+            r#"{{"tools":[],"messages":[{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_1","content":[{{"type":"text","text":"before-media"}},{image},{{"type":"text","text":"{note}"}},{{"type":"text","text":"after-media"}}]}},{{"type":"text","text":"go on"}}]}}]}}"#
+        );
+        let expected = format!(
+            r#"{{"tools":[],"messages":[{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_1","content":[{{"type":"text","text":"before-media"}},{image},{{"type":"text","text":"after-media"}}]}},{{"type":"text","text":"go on"}}]}}]}}"#
+        );
+        let notes = Notes::new(std::path::Path::new(folder)).in_tool_results();
+        let sent = String::from_utf8(strip_image_notes(body.as_bytes(), &notes).unwrap()).unwrap();
+        assert_eq!(sent, expected);
+        let mut read: Value = serde_json::from_str(&body).unwrap();
+        notes.strip_message(&mut read["messages"][0]);
+        assert_eq!(read, serde_json::from_str::<Value>(&expected).unwrap());
+        let user_only = Notes::new(std::path::Path::new(folder));
+        assert_eq!(
+            strip_image_notes(body.as_bytes(), &user_only).unwrap(),
+            body.as_bytes()
+        );
     }
 }

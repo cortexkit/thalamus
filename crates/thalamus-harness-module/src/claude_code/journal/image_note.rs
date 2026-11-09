@@ -21,6 +21,11 @@
 //! size sentence, which the model needs to map coordinates on the shrunk image, rebuilt
 //! from the parsed numbers in Claude Code's own wording ([`RESIZED`]) without the path.
 //!
+//! Claude Code writes the same notes inside a tool's result, after the result's images,
+//! as blocks of the `tool_result`'s content. From host-text rules
+//! [`IN_TOOL_RESULTS_SINCE`] on, those are taken out the same way, each `tool_result`'s
+//! content read as a message's blocks are.
+//!
 //! A block is taken only when all of these hold:
 //! - it is a whole text block (members `type` and `text`, and the `cache_control` Claude
 //!   Code puts on a request's last block) whose text is one of the forms, character for
@@ -54,6 +59,11 @@ pub const RESIZED: &str = "[Image: original {}x{}, displayed at {}x{}. Multiply 
 /// version, or with none, keeps them.
 pub const SINCE: u32 = 1;
 
+/// The host-text rules version from which the notes Claude Code writes inside a tool's
+/// result, after the result's images, are taken out too, by the same rule: a session
+/// recorded with an earlier version keeps them there.
+pub const IN_TOOL_RESULTS_SINCE: u32 = 2;
+
 /// The members a block may have to count as a whole text block.
 pub const TEXT_MEMBERS: [&str; 3] = ["type", "text", "cache_control"];
 
@@ -83,10 +93,14 @@ pub struct Notes {
     /// The folder as the host names it, and its canonical form when that differs, each
     /// without a trailing `/`. A note's path is taken in either form.
     folders: Vec<String>,
+    /// Whether the notes inside a `tool_result` block's content are taken out too
+    /// ([`IN_TOOL_RESULTS_SINCE`]).
+    in_tool_results: bool,
 }
 
 impl Notes {
-    /// The rule for the session whose private folder is `folder`.
+    /// The rule for the session whose private folder is `folder`, for a user message's own
+    /// blocks only.
     pub fn new(folder: &Path) -> Self {
         let mut folders = Vec::new();
         for form in [
@@ -103,7 +117,21 @@ impl Notes {
                 }
             }
         }
-        Self { folders }
+        Self {
+            folders,
+            in_tool_results: false,
+        }
+    }
+
+    /// This rule, taking the notes inside a `tool_result` block's content out too.
+    pub fn in_tool_results(mut self) -> Self {
+        self.in_tool_results = true;
+        self
+    }
+
+    /// Whether the notes inside a `tool_result` block's content are taken out too.
+    pub fn takes_tool_results(&self) -> bool {
+        self.in_tool_results
     }
 
     /// The rule for the session whose Claude Code session file is `file`, when the session
@@ -115,7 +143,12 @@ impl Notes {
         if rules < SINCE {
             return None;
         }
-        super::super::process::session_folder(file).map(|folder| Self::new(&folder))
+        let notes = Self::new(&super::super::process::session_folder(file)?);
+        Some(if rules >= IN_TOOL_RESULTS_SINCE {
+            notes.in_tool_results()
+        } else {
+            notes
+        })
     }
 
     /// What becomes of each note among `blocks`, a user message's blocks in order, by
@@ -184,8 +217,9 @@ impl Notes {
     /// Take the notes out of `message`, a Messages API message read from Claude Code's
     /// session file, by [`Self::plan`]: a note in the first or third form goes, a shrunk
     /// image's note keeps its size sentence, and a cache marker on a note that goes moves
-    /// to the nearest block kept before it, as the gateway moves it. Answers whether the
-    /// message changed.
+    /// to the nearest block kept before it, as the gateway moves it. With
+    /// [`Self::takes_tool_results`], the content of each `tool_result` block is planned and
+    /// changed the same way. Answers whether the message changed.
     pub fn strip_message(&self, message: &mut Value) -> bool {
         if message["role"] != "user" {
             return false;
@@ -193,6 +227,22 @@ impl Notes {
         let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
             return false;
         };
+        let mut changed = false;
+        if self.in_tool_results {
+            for block in blocks.iter_mut() {
+                if block["type"] != "tool_result" {
+                    continue;
+                }
+                if let Some(nested) = block.get_mut("content").and_then(Value::as_array_mut) {
+                    changed |= self.strip_blocks(nested);
+                }
+            }
+        }
+        self.strip_blocks(blocks) || changed
+    }
+
+    /// [`Self::strip_message`] on one list of blocks.
+    fn strip_blocks(&self, blocks: &mut Vec<Value>) -> bool {
         let changes = {
             let kinds: Vec<Block<'_>> = blocks.iter().map(block_of).collect();
             self.plan(&kinds)
