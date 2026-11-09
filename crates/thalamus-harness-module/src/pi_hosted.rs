@@ -415,6 +415,8 @@ pub struct Hosted;
 #[cfg(not(unix))]
 impl Hosted {
     pub async fn shutdown(self) {}
+    pub async fn release(self) {}
+    pub fn let_go(self) {}
 }
 
 #[cfg(not(unix))]

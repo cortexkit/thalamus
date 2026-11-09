@@ -157,6 +157,14 @@ impl Hosted {
         self.halt(Halt::Release).await;
     }
 
+    /// [`Self::release`] without waiting for the heads' tasks, for a stop whose time ran
+    /// out: dropped instead, the supervisor would stop every head.
+    pub fn let_go(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(Halt::Release);
+        }
+    }
+
     async fn halt(mut self, how: Halt) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(how);

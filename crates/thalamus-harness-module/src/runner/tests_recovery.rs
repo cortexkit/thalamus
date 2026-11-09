@@ -383,9 +383,10 @@ async fn a_harness_seal_ends_only_that_harness_runs() {
 }
 
 /// The stop a live module makes, by row. Keeping the hosts seals no held session's run
-/// and stops no held host; only Claude Code is stopped. A terminal stop closes the Pi
-/// heads first, while the run is still active, then seals it, and stops the held hosts
-/// and Claude Code only once it is sealed.
+/// and stops no held host: only Claude Code is stopped, and the held hosts are let go to
+/// their holders for the next instance. A terminal stop closes the Pi heads first, while
+/// the run is still active, then seals it, and stops the held hosts and Claude Code only
+/// once it is sealed; it lets nothing go.
 #[tokio::test]
 async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
     use crate::drain::Row;
@@ -411,10 +412,14 @@ async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
         Some(&f.runner),
         || step("close_pi"),
         async { step("stop_held") },
+        async { step("release_held") },
         async { step("stop_claude_code") },
     )
     .await;
-    assert_eq!(*steps.lock().unwrap(), ["stop_claude_code:active"]);
+    assert_eq!(
+        *steps.lock().unwrap(),
+        ["stop_claude_code:active", "release_held:active"]
+    );
     assert_eq!(state(), "active");
     steps.lock().unwrap().clear();
     crate::wire::stop_for(
@@ -422,6 +427,7 @@ async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
         Some(&f.runner),
         || step("close_pi"),
         async { step("stop_held") },
+        async { step("release_held") },
         async { step("stop_claude_code") },
     )
     .await;

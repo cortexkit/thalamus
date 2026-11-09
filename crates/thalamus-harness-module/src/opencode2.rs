@@ -173,6 +173,12 @@ impl Running {
         self.host.shutdown().await;
     }
 
+    /// Let the shared server go for the next module instance to adopt, as a stop that
+    /// keeps the hosts does ([`Opencode2Host::release`]).
+    pub async fn release(&self) {
+        self.host.release().await;
+    }
+
     /// Pause the shared server until the guard drops, and its process id. Its holder runs
     /// on and answers for it.
     #[cfg(test)]
@@ -1429,8 +1435,8 @@ impl Opencode2Host {
 
     /// Let the server go for the next module instance, as a stop that keeps the hosts
     /// does: this instance detaches from the holder and starts nothing more, and the holder
-    /// keeps the server running for the next instance to adopt.
-    #[cfg(test)]
+    /// keeps the server running for the next instance to adopt. Neither the watcher nor an
+    /// operation still in flight starts another server or stops this one.
     pub(crate) async fn release(&self) {
         let mut server = self.server.lock().await;
         self.shut_down

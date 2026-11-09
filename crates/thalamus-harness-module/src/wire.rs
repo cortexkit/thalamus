@@ -685,6 +685,19 @@ async fn run_inner(
     // The Pi heads' endpoint is closed before the runner seals, through its own handle,
     // since the heads themselves stop with the other held hosts after the seal.
     let pi_endpoint = pi.as_ref().map(|pi| pi.endpoint.clone());
+    // Only one of the two held-host futures below runs, by row, and each takes the Pi
+    // supervisor: dropped without either, it would stop every head. The rest of the Pi
+    // parts (the attach listener) live until this stop is over.
+    let (pi_hosted, _pi_parts) = match pi {
+        Some(Pi {
+            hosted,
+            endpoint,
+            _listener,
+        }) => (Some(hosted), Some((endpoint, _listener))),
+        None => (None, None),
+    };
+    let pi_hosted = std::sync::Mutex::new(pi_hosted);
+    let take_pi = || pi_hosted.lock().unwrap_or_else(|p| p.into_inner()).take();
     let stop = stop_for(
         row,
         runner.as_deref(),
@@ -694,11 +707,19 @@ async fn run_inner(
             }
         },
         async {
-            if let Some(pi) = pi {
-                pi.hosted.shutdown().await;
+            if let Some(hosted) = take_pi() {
+                hosted.shutdown().await;
             }
             if let Some(opencode2) = &opencode2 {
                 opencode2.shutdown().await;
+            }
+        },
+        async {
+            if let Some(hosted) = take_pi() {
+                hosted.release().await;
+            }
+            if let Some(opencode2) = &opencode2 {
+                opencode2.release().await;
             }
         },
         async {
@@ -709,6 +730,14 @@ async fn run_inner(
     );
     if tokio::time::timeout_at(stop_deadline, stop).await.is_err() {
         tracing::warn!(target: "runner", reason = "host_shutdown_budget_exhausted", "shutdown sealing or host teardown exhausted the stop budget");
+    }
+    // A Pi supervisor the stop's time ran out on: a stop that keeps the hosts still lets
+    // its heads go to their holders rather than dropping it, which would stop them.
+    if let Some(hosted) = take_pi() {
+        match row {
+            crate::drain::Row::KeepHosts => hosted.let_go(),
+            crate::drain::Row::StopHosts => drop(hosted),
+        }
     }
     health.connected(false);
     writer_task.abort();
@@ -768,20 +797,24 @@ async fn start_claude_code(
 
 /// What a live module does to its runs and hosts as it stops, for `row` (`crate::drain`).
 /// `close_pi` closes the Pi heads' routes, `stop_held` stops the hosts the daemon can
-/// carry to the next instance (the hosted Pi heads and the OpenCode 2 server), and
-/// `stop_claude_code` stops every `claude`.
+/// carry to the next instance (the hosted Pi heads and the OpenCode 2 server),
+/// `release_held` lets those hosts go to their holders for the next instance to adopt,
+/// and `stop_claude_code` stops every `claude`. Only one of `stop_held` and
+/// `release_held` runs.
 pub(crate) async fn stop_for(
     row: crate::drain::Row,
     runner: Option<&crate::runner::Runner>,
     close_pi: impl FnOnce(),
     stop_held: impl std::future::Future<Output = ()>,
+    release_held: impl std::future::Future<Output = ()>,
     stop_claude_code: impl std::future::Future<Output = ()>,
 ) {
     match row {
         // The daemon keeps this module's containment for the next instance, so the module
-        // neither seals the held hosts' runs nor stops those hosts. Claude Code never
-        // survives a restart: its sessions' active runs are sealed, and only then is each
-        // `claude` stopped.
+        // neither seals the held hosts' runs nor stops those hosts: it lets each go to its
+        // holder, which keeps it running for the next instance. Claude Code never survives
+        // a restart: its sessions' active runs are sealed, and only then is each `claude`
+        // stopped.
         crate::drain::Row::KeepHosts => {
             if let Some(runner) = runner {
                 if let Err(error) = runner.shutdown_harness(crate::claude_code::HARNESS).await {
@@ -789,6 +822,7 @@ pub(crate) async fn stop_for(
                 }
             }
             stop_claude_code.await;
+            release_held.await;
         }
         // The Pi heads are closed to new runs and dispatch first, so a head that sends
         // while the runner seals starts nothing. Then every active run is sealed, and only
