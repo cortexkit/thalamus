@@ -1,7 +1,7 @@
 # Harness llm-runner private-daemon conformance
 
 `real_runner_conformance` (`tests/live.rs`) runs the
-`cortexkit-role-llm-runner-conformance = 0.17.38` kit against the real
+`cortexkit-role-llm-runner-conformance = 0.17.39` kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
 on a stock OpenCode **2.2.3** server. It is an opt-in, Linux-only test (`#[ignore]`d,
 and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
@@ -168,7 +168,7 @@ OpenCode or daemon:
 
 ## Status
 
-No full-suite result against OpenCode 2.2.3 and kit 0.17.38 is recorded here; run the
+No full-suite result against OpenCode 2.2.3 and kit 0.17.39 is recorded here; run the
 kit before quoting a verdict.
 
 The workspace's own checks:
