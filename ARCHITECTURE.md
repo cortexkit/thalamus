@@ -256,12 +256,19 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
 ## Lifecycle
 
 - **Start.** Handshake with the daemon; open the store (replaying the removals journal,
-  checking high-water, then opening the ledger, whose restart sweep marks every
-  in-flight delivery `outcome_unknown`); pin the executable for host launches; write
-  the backup catalog; open the runner, session events, routing and compaction (sessions
-  a restore affected start a new history line, so no cursor or number handed out before
-  the restore is used again); open the vault relay when configured; start the hosts
-  (OpenCode 2, then Claude Code's MCP server and gateway); serve. If Claude Code's
+  checking high-water, then opening the ledger); pin the executable for host launches;
+  write the backup catalog; open the runner, session events, routing and compaction
+  (sessions a restore affected start a new history line, so no cursor or number handed
+  out before the restore is used again); open the vault relay when configured; start
+  the hosts: the Pi attach endpoint, after registering every hosted Pi head an earlier
+  instance left under its holder as recovering (its attach waits, `503 recovering`,
+  until its holder is adopted), then OpenCode 2, whose server is adopted from its holder
+  when one was left, then Claude Code's MCP server and gateway. Only then does the
+  restart sweep mark every in-flight delivery `outcome_unknown`, except one handed to a
+  host a holder kept, which settles from that host. Then serve; recovery runs in the
+  background, and a session on a held host resumes on it, never launched again. A
+  holder that doesn't answer within 10 s leaves its host Unknown: named degraded on
+  health, never signalled, no second host, and asked again every 30 s. If Claude Code's
   servers can't start, only Claude Code sessions are refused. A store that can't open
   leaves the module answering with `Degraded` health and no runner.
 - **Hosts.** The OpenCode 2 server starts when a session needs it, or at start when
@@ -270,17 +277,39 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   address or password, and a later module instance adopts the holder. A watcher starts
   it again once its holder reports its exit and is gone. A server that has answered no
   liveness probe for 120 s (at least 8 in a row) is kept and named degraded on health,
-  because stopping it ends every session's turn in flight. A hosted Pi that exits is
-  started again after one second; while starts keep failing or ending within a minute,
-  the wait doubles, to at most a minute.
+  because stopping it ends every session's turn in flight; the operator's remedy is to
+  disable the module and enable it again. A hosted Pi that exits is started again after
+  one second; while starts keep failing or ending within a minute, the wait doubles, to
+  at most a minute. A run on a host a holder keeps ends only from that host's evidence:
+  its turn's end, its holder's `exit` notice (`host_exited`, `keeper_lost`, or
+  `runner_shutdown` for a stop this module sent), the holder lost with the host proven
+  gone (`holder_lost`), or a start that finds every process the holder recorded gone
+  (`host_gone_at_start`). Neither the delivery reconcile deadline (an unsettled delivery
+  given up after 120 s) nor the idle backstop (a run ended after its idle host stored
+  nothing new for five minutes) ends one: a held host that goes quiet on a run keeps it
+  open and is named on health.
 - **Retention.** An idle session expires at its last activity plus its retention. The
   removal is journaled before its rows are erased. The harness's own copy of a finished
   session (its rows on the OpenCode 2 server, or its Claude Code folder) is erased only
   once Astrocyte, which reads it for billing, reports that it has read past the
   session's end. Heads are never erased.
-- **Stop.** When the daemon closes the control connection, the module stops the runner
-  and its hosts within 25 s, sweeps the ledger again and closes high-water. Every turn
-  in flight ends with it.
+- **Stop.** The daemon's drain notice says why the module stops. A `restart`, while the
+  configuration's `carry_containment` says the daemon keeps the module's containment for
+  the next instance, keeps the hosts: Claude Code's active runs end
+  `interrupted`/`runner_shutdown` and each `claude` is stopped, every other session's runs
+  stay open, and the OpenCode 2 server and the hosted Pi heads are let go to their
+  holders, for the next instance to adopt with their turns in flight. Any other reason,
+  a reason this build doesn't know, or no notice ends the hosts: the Pi heads are closed
+  to new runs and dispatch, every active run ends `interrupted`/`runner_shutdown` (the
+  seal takes at most 5 s), and only then is each host stopped, for a held host through
+  a stop its holder accepts only from the newest module instance; a run the seal didn't reach ends `runner_shutdown` at the
+  next start, from the holder's record of that stop. Either way the stop ends by the
+  notice's deadline, or 25 s after the connection closed when no notice came; then the
+  ledger is swept again (as at a start for a stop that keeps the hosts, every in-flight
+  delivery otherwise) and high-water closed. A daemon shutdown or any other terminal end
+  kills the whole containment, holders and hosts included, even when the module itself
+  is gone: a run it leaves open (a shutdown inside a declared shutdown window drains as
+  `restart`, so nothing is sealed) ends `host_gone_at_start` at the next start.
 - **Health.** `health.check` answers `Ok` or `Degraded`, never `Failing`, while the
   process can answer.
 

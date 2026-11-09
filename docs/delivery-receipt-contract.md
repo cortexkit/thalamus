@@ -63,7 +63,7 @@ state, is refused as `InvalidTransition` and changes nothing:
 | `accepted` | `not_sent` | Refused or expired before handoff. |
 | `handed_to_host` | `landed` | Landing evidence found. |
 | `handed_to_host` | `not_sent` | The host provably did not deliver it, for example withdrawn by an interrupt. |
-| `handed_to_host` | `outcome_unknown` | The outcome cannot be established, including every in-flight delivery at restart. |
+| `handed_to_host` | `outcome_unknown` | The outcome cannot be established, including an in-flight delivery at restart whose host did not outlive it, and one whose host's end its holder proved. |
 | `outcome_unknown` | `landed` | Only with `host_history` evidence. |
 | `outcome_unknown` | `not_sent` | Only with reason `host_exited_before_landing`. |
 
@@ -80,10 +80,25 @@ Two sweeps move receipts without a host event:
   `not_sent` with `recheck_unavailable`. A delivery already handed to the host is
   never relabelled by expiry:
   `ledger::tests::hold_limits_use_the_passed_clock_default_and_explicit_limit`.
-- **Restart sweep.** When the module opens its ledger, every `handed_to_host`
-  delivery becomes `outcome_unknown`. None of those deliveries is queued to be sent
-  again:
-  `ledger::tests::restart_sweep_marks_only_in_flight_unknown_without_resending`.
+- **Restart sweep.** Once a start has its hosts (the OpenCode 2 server adopted from
+  its holder, the hosted Pi heads registered as recovering), every `handed_to_host`
+  delivery becomes `outcome_unknown`, except one handed to a host that a holder kept
+  across the restart. That one stays `handed_to_host` and settles from its host: it
+  lands when the host stores it, and it becomes `outcome_unknown` when the host's
+  holder proves the host's end (its `exit` notice, the holder lost with the host
+  proven gone, or every recorded process gone at a start). A stop that keeps the hosts
+  sweeps the same way; a stop that ends them sweeps every in-flight delivery. None of
+  the swept deliveries is queued to be sent again:
+  `ledger::tests::restart_sweep_marks_only_in_flight_unknown_without_resending`,
+  `ledger::tests::restart_sweep_except_leaves_the_kept_deliveries_in_flight` and
+  `runner::tests::held_hosts::a_delivery_in_flight_to_a_held_host_survives_the_restart_sweep_and_lands_from_the_host`.
+
+An `outcome_unknown` delivery on a host no holder keeps is given up after 120 s
+(`DELIVERY_RECONCILE_WAIT_MS`): its send is delivered `unknown`, and a run it would
+have started ends. A delivery on a host a holder keeps has no such deadline; only its
+host settles it:
+`runner::tests::held_hosts::an_unknown_delivery_on_a_held_host_outlives_the_reconcile_deadline`
+and `runner::tests::held_hosts::a_held_hosts_end_settles_the_delivery_handed_to_it`.
 
 ## 5. Landing evidence
 
