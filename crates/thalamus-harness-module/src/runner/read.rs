@@ -516,8 +516,6 @@ fn tool_times(
         Ok(call)
     };
     if harness == crate::opencode2::HARNESS {
-        // OpenCode 2 stores a tool's times on its item: `ran` when it started running and
-        // `completed` when it ended.
         return message["content"]
             .as_array()
             .into_iter()
@@ -526,12 +524,12 @@ fn tool_times(
             .zip(served)
             .filter(|(_, (id, _))| !id.is_empty())
             .map(|(item, (id, served))| {
-                let time = &item["time"];
+                let (started, finished) = opencode2_tool_times(item);
                 let mut call = ToolTime::new(id);
-                if let Some(start) = time["ran"].as_u64() {
+                if let Some(start) = started {
                     call = call.with_started_at(start);
                 }
-                if let Some(end) = time["completed"].as_u64() {
+                if let Some(end) = finished {
                     call = call.with_finished_at(end);
                 }
                 if let Some(why) = opencode2_unanswered(item) {
@@ -578,6 +576,16 @@ fn tool_times(
             keyed(call, &own, id)
         })
         .collect()
+}
+
+/// When OpenCode 2 started running tool item `item` and when the call ended, in Unix
+/// milliseconds, as OpenCode stored them on the item: `time.ran` and `time.completed`.
+/// Either is absent when OpenCode recorded none, as `completed` is while the call runs.
+/// `session.read`'s tool times, display rows and the live tool events of a stored call all
+/// take a call's times from here, so they always agree.
+pub(super) fn opencode2_tool_times(item: &Value) -> (Option<u64>, Option<u64>) {
+    let time = &item["time"];
+    (time["ran"].as_u64(), time["completed"].as_u64())
 }
 
 /// Why an OpenCode 2 tool call ended without its provider answering it, when the error

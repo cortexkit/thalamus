@@ -5412,6 +5412,93 @@ async fn real_opencode2_replay_reads_tool_calls_by_page() {
     rig.running.shutdown().await;
 }
 
+/// Every tool call on an OpenCode 2 display row carries the same times as the call's tool
+/// time on a `session.read` with display facts, to the millisecond: when OpenCode started
+/// running it and when it ended, as OpenCode stored them on the call. A session with two
+/// calls, one in each turn, shows both, each with both times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_display_rows_and_reads_agree_on_each_calls_times() {
+    let rig = Rig::start("real-opencode2-call-times").await;
+    let binding = rig.binding("ses_calltimes0000001");
+    for turn in 0..2 {
+        let mut send = json!({"prompt": format!("EACH_TOOL {turn}, then answer."),
+            "send_id": format!("times-{turn}")});
+        if turn == 0 {
+            send["model"] = model();
+            send["plan"] = plan(&["aft", "prefrontal-core"]);
+        }
+        let done = rig.turn(&binding, send).await;
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+    let facts = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    // Each call as `[mid, call id, started_at, finished_at]`, sorted, so the two pages'
+    // orders don't matter.
+    let mut read: Vec<Value> = facts["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| {
+            entry["tool_times"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|time| {
+                    json!([
+                        entry["mid"],
+                        time["tool_call_id"],
+                        time["started_at"],
+                        time["finished_at"]
+                    ])
+                })
+        })
+        .collect();
+    let mut shown: Vec<Value> = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| {
+            entry["row"]["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|part| part["type"] == "tool_call")
+                .map(|part| {
+                    json!([
+                        entry["mid"],
+                        part["tool_call_id"],
+                        part["started_at"],
+                        part["finished_at"]
+                    ])
+                })
+        })
+        .collect();
+    read.sort_by_key(Value::to_string);
+    shown.sort_by_key(Value::to_string);
+    assert_eq!(read.len(), 2, "one call in each turn: {facts}");
+    for call in &read {
+        assert!(
+            call[2].is_u64() && call[3].is_u64(),
+            "OpenCode stored both times of a finished call: {call}"
+        );
+    }
+    assert_eq!(shown, read, "{display}");
+    rig.running.shutdown().await;
+}
+
 /// What a subscriber such as core follows a session's turns by (runner contract
 /// `live_events`): typed run events, and for every stored message its start and finish,
 /// with its tool calls' start and finish between them. A subscription from the start

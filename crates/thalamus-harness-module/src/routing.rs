@@ -44,7 +44,7 @@ enum DaemonRefusal {
     Park,
 }
 
-/// Classifies every refusal code the pinned daemon (subconscious 3fca5b37, the
+/// Classifies every refusal code the pinned daemon (subconscious 3c102c3d, the
 /// `[workspace.metadata.subc-test-daemon]` commit) can return for this relay's call: an
 /// unscoped `route.open` to routing's management surface, then one request on it.
 ///
@@ -63,6 +63,7 @@ enum DaemonRefusal {
 /// | `unknown_channel`, `stale_route_epoch` | the route ended or went stale | away |
 /// | `backend_error` | the daemon's own backend failed | away |
 /// | `scope_not_synced`, `scope_changed`, `session_address_unavailable`, `bind_busy` | a scoped open, or routing's bind, isn't ready yet | away |
+/// | `route_busy` | routing's route had no request credit left, still after the subc client's retries on that route | away |
 /// | `bad_consumer_identity` | the runner's launch identity matched no supervised launch | park |
 /// | `op_not_allowed` | routing hasn't granted the `route.bind` control op | park |
 /// | `capability_forbidden` | a capability deny edge forbids the route | park |

@@ -433,6 +433,9 @@ pub(super) fn display(
             if let Some(why) = super::read::opencode2_unanswered(item) {
                 call.unanswered = Some(why.to_owned());
             }
+            // The call's times are the ones its tool time on `session.read` carries: those
+            // OpenCode stored on the item, each absent when OpenCode recorded none.
+            (call.started_at, call.finished_at) = super::read::opencode2_tool_times(item);
             call.schema_pin = match &keyed {
                 Some(keyed) => dispatch_of(tx, keyed, &id, false)?.map(|(_, pin)| pin),
                 None => None,

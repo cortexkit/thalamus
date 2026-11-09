@@ -1244,6 +1244,84 @@ mod tests {
         assert_eq!(parts[0]["call_key"], "msg_a/ws_1", "{parts}");
     }
 
+    /// Each tool call on an OpenCode 2 display row carries its own times, the ones
+    /// OpenCode stored on its tool item (`time.ran`, `time.completed`) and that the call's
+    /// tool time on `session.read` carries too. A call OpenCode recorded no time for
+    /// carries none: a running call has no finish yet, and an item with no times has
+    /// neither. Nothing is taken from the message's own times.
+    #[tokio::test]
+    async fn an_opencode2_display_row_carries_each_calls_stored_times() {
+        let f = fixture();
+        f.call(
+            &owner(),
+            "session.send",
+            json!({"prompt":"hello","send_id":"a"}),
+        )
+        .await
+        .unwrap();
+        let reference = owner().session_ref().unwrap();
+        let mut session = f.runner.session(&reference).unwrap().unwrap();
+        session.harness = crate::opencode2::HARNESS.into();
+        let tool = |id: &str, status: &str, time: Value| {
+            json!({"type":"tool","id":id,"name":"read",
+                "state":{"status":status,"input":{"path":id},
+                    "content":[{"type":"text","text":"file"}]},
+                "time":time})
+        };
+        let stored = json!({"id":"msg_t","type":"assistant","finish":"tool-calls",
+            "time":{"created":1000,"completed":9000},"model":{"providerID":"openai","id":"gpt-5"},
+            "content":[
+                tool("call_1", "completed", json!({"created":1001,"ran":1002,"completed":1500})),
+                tool("call_2", "completed", json!({"created":1001,"ran":1003,"completed":4700})),
+                tool("call_3", "running", json!({"created":1001,"ran":1004})),
+                tool("call_4", "pending", json!({}))]});
+        let entry = HistoryEntry::new(2, "msg_t", 1, stored);
+        let row = f
+            .runner
+            .display_row(
+                &reference,
+                &session,
+                crate::compaction::OPENCODE2_SERIALIZER_PROFILE,
+                "assistant",
+                &entry,
+                None,
+            )
+            .unwrap();
+        let parts = serde_json::to_value(&row).unwrap()["parts"].clone();
+        let times: Vec<(Value, Value, Value)> = parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["type"] == "tool_call")
+            .map(|part| {
+                (
+                    part["tool_call_id"].clone(),
+                    part["started_at"].clone(),
+                    part["finished_at"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            times,
+            [
+                (json!("call_1"), json!(1002), json!(1500)),
+                (json!("call_2"), json!(1003), json!(4700)),
+                (json!("call_3"), json!(1004), Value::Null),
+                (json!("call_4"), Value::Null, Value::Null),
+            ],
+            "{parts}"
+        );
+        // An absent time is left out of the row, never written as null.
+        let call_4 = &parts.as_array().unwrap()[parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|part| part["tool_call_id"] == "call_4")
+            .unwrap()];
+        assert!(call_4.get("started_at").is_none(), "{call_4}");
+        assert!(call_4.get("finished_at").is_none(), "{call_4}");
+    }
+
     /// A message a module's send wrote names, beside its sender, the `send_id` that send
     /// carried (llm-runner `send_ids`): on a read with display facts and on its raw history
     /// entry, for the owner's send and a plan-named sender's alike. The key is the

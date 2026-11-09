@@ -211,12 +211,15 @@ async fn real_daemon_handshake_role_describe_and_clean_eof() {
     loop {
         let catalog = rpc(&mut consumer, 0, 0, corr, json!({"op":"catalog.list"})).await;
         corr += 1;
-        if catalog["modules"]
+        if let Some(entry) = catalog["modules"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m["module_id"] == MODULE_ID)
+            .find(|m| m["module_id"] == MODULE_ID)
         {
+            // The daemon took the manifest's display name and lists the module under
+            // it, as the CortexKit apps show it.
+            assert_eq!(entry["display_name"], "Agent Runner", "{entry}");
             break;
         }
         assert!(
