@@ -663,6 +663,16 @@ exec /bin/cat > /dev/null
         std::fs::read_dir(inventory(data)).map_or(0, |entries| entries.count())
     }
 
+    /// Start a supervisor once the holder image exists. In a unit test that image is a
+    /// cargo build of the module binary, run the first time any test asks for it
+    /// ([`crate::holder::image`]), and it can take more than a minute. Left to the
+    /// supervisor's first launch, that build would run inside the deadlines these tests
+    /// wait on and fail them for a reason they don't check.
+    fn start_held(settings: Settings) -> Hosted {
+        crate::holder::image().expect("the holder image");
+        start_with(settings)
+    }
+
     /// The supervisor starts a listed head under its holder, whose extension's question is
     /// answered cancelled, starts the head again after its Pi is killed, stops it once it
     /// is removed, and stops a running head when the supervisor shuts down. No Pi is left
@@ -682,7 +692,7 @@ exec /bin/cat > /dev/null
         std::fs::write(extension.join("index.ts"), "export default () => {};\n").unwrap();
         assert_eq!(layout.add("demo", &layout.session_file), 0);
 
-        let hosted = start_with(settings(&layout, &home, Some("012345678")));
+        let hosted = start_held(settings(&layout, &home, Some("012345678")));
         until("the head to start", || pids(&bin).len() == 1).await;
         let first = pids(&bin)[0];
         until("the question's answer", || {
@@ -753,7 +763,7 @@ exec /bin/cat > /dev/null
 
         let mut quick = settings(&layout, &home, Some("012345678"));
         quick.attach_within = Duration::from_secs(1);
-        let hosted = start_with(quick);
+        let hosted = start_held(quick);
         until("the head to start", || pids(&bin).len() == 1).await;
         let first = pids(&bin)[0];
         let started = std::time::Instant::now();
@@ -769,7 +779,7 @@ exec /bin/cat > /dev/null
         // A refused attach never stops a held Pi: it runs on until its deadline.
         let patient = settings(&layout, &home, Some("012345678"));
         let host = patient.host.clone();
-        let hosted = start_with(patient);
+        let hosted = start_held(patient);
         until("the head to start", || pids(&bin).len() == 3).await;
         let third = pids(&bin)[2];
         let token_file = bin.join(format!("token-{third}"));
@@ -840,7 +850,7 @@ exec /bin/cat > /dev/null
         let session_file = layout.session_file.to_str().unwrap().to_owned();
         let first = settings(&layout, &home, Some("012345678"));
         let host = first.host.clone();
-        let hosted = start_with(first);
+        let hosted = start_held(first);
         until("the head to start", || pids(&bin).len() == 1).await;
         let pi = pids(&bin)[0];
         let token_file = bin.join(format!("token-{pi}"));
@@ -870,7 +880,7 @@ exec /bin/cat > /dev/null
             host.check_launch(&token, &session_file),
             Err(crate::pi_head::RECOVERING)
         );
-        let hosted = start_with(second);
+        let hosted = start_held(second);
         until("the held head's adoption", || {
             host.check_launch(&token, &session_file).is_ok()
         })
@@ -892,7 +902,7 @@ exec /bin/cat > /dev/null
         third.reask = Duration::from_secs(1);
         let host = third.host.clone();
         crate::pi_hosted::recovering(&layout.data, &host);
-        let hosted = start_with(third);
+        let hosted = start_held(third);
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert_eq!(
             pids(&bin),
@@ -933,7 +943,7 @@ while :; do /bin/sleep 1; done
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_relisted_head_starts_only_once_its_old_pi_is_gone() {
         let (layout, bin, _home_dir, home) = head_with(LINGERING_PI);
-        let hosted = start_with(settings(&layout, &home, Some("012345678")));
+        let hosted = start_held(settings(&layout, &home, Some("012345678")));
         until("the head to start", || pids(&bin).len() == 1).await;
         let first = pids(&bin)[0];
         let old = holder_of(&layout.data, "demo");
