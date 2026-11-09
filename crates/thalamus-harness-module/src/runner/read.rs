@@ -1733,10 +1733,19 @@ impl Runner {
         };
         let found = self.stored_description(session_ref, session, stored, true)?;
         let base = &found.described.base;
-        let mid = base["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| unreadable("message_id_missing"))?;
+        // A profile whose bodies name no id of their own (an `anthropic-messages` body is a
+        // bare Messages API message) takes the entry's id from the index, as every other
+        // read path does; any other profile's body names its own.
+        let ids_from_index = super::store::entry_codec::for_session(session)
+            .map_err(|_| unreadable("unsupported_serializer_profile"))?
+            .ids_from_index();
+        let mid = if ids_from_index {
+            Some(stored.mid.as_str())
+        } else {
+            base["id"].as_str()
+        }
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| unreadable("message_id_missing"))?;
         let run = match &found.run_id {
             Some(run_id) => Some(RunAttribution {
                 run_id: run_id.clone(),

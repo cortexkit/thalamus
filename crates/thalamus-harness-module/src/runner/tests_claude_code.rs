@@ -342,6 +342,40 @@ async fn reads_history_and_ingest_agree_on_each_entrys_id() {
     assert_eq!(rig.runner.stored_mids(&rig.reference()).unwrap(), ids);
 }
 
+/// Every media mode reads a Claude Code session, `session.read` with display facts and raw
+/// `session.history` alike, and names each entry by the id the host gave it. A Claude Code
+/// body names no id, so a `descriptors` read takes each entry's id from the index, as
+/// every other mode does.
+#[tokio::test]
+async fn every_media_mode_reads_each_entry_under_the_id_the_host_gave_it() {
+    let rig = Rig::new(SESSION).await;
+    rig.catch_up().await;
+    let ids: Vec<String> = rig
+        .journal_entries()
+        .iter()
+        .map(|e| e.mid.clone())
+        .collect();
+    assert_eq!(ids.len(), 13);
+    for media in [
+        None,
+        Some("inline"),
+        Some("blocks"),
+        Some("descriptors"),
+        Some("media_refs"),
+    ] {
+        let mut read = json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true});
+        let mut history = json!({"limit": 50});
+        if let Some(media) = media {
+            read["media"] = json!(media);
+            history["media"] = json!(media);
+        }
+        let page = rig.call("session.read", read).await;
+        assert_eq!(mids(&page), ids, "session.read, media {media:?}");
+        let page = rig.call("session.history", history).await;
+        assert_eq!(mids(&page), ids, "session.history, media {media:?}");
+    }
+}
+
 /// While the session file only grows, each pass takes in what follows the entries the
 /// host already handed over, without reading the runner's whole entry index: that read
 /// costs time in proportion to the history's length, and a busy session makes a pass
