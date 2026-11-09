@@ -27,6 +27,10 @@ mod outbound;
 mod render;
 mod request;
 mod scan;
+// Test builds only: a gateway sending to a loopback stand-in model with a fixed test
+// account (`stand_in.rs`). A shipped build has none of it.
+#[cfg(feature = "test-support")]
+pub mod stand_in;
 mod stream;
 #[cfg(test)]
 pub(crate) mod tests;
