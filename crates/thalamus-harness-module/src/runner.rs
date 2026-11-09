@@ -53,6 +53,7 @@ mod run_params;
 mod send;
 mod session_change;
 mod session_lock;
+mod steer_rows;
 mod step_events;
 mod step_transform;
 pub(crate) mod steps;

@@ -479,10 +479,19 @@ impl Runner {
             projected.map_err(|_| Refusal::transient("host display projection unavailable"))?;
         #[cfg(test)]
         PROBE.with(|probe| probe.borrow_mut().rows += 1);
-        if role == "user" {
-            let facts = self
-                .store
-                .snapshot(reference, |tx| tx.message_send_facts(&entry.mid))?;
+        // Claude Code's mid-turn message for a steer reads as its sender's own message
+        // (`steer_rows`), its row holding the steer's words alone.
+        let steer = self.steer_row(reference, session, &row.role, &entry.mid, &entry.message)?;
+        if let Some(steer) = &steer {
+            super::steer_rows::project(&mut row, steer);
+        }
+        if role == "user" || steer.is_some() {
+            let facts = match steer {
+                Some(steer) => steer.facts,
+                None => self
+                    .store
+                    .snapshot(reference, |tx| tx.message_send_facts(&entry.mid))?,
+            };
             row.sender = facts.sender;
             row.client_message_id = facts.client_message_id;
             row.speaks_for = facts.marks.speaks_for;

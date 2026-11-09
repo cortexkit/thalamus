@@ -520,6 +520,56 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
         assert_eq!(row["row"]["sender"], "occipital", "{row}");
         assert_eq!(row["row"]["client_message_id"], client, "{row}");
     }
+    // The steer joined the turn as Claude Code's own mid-turn message, which the model got
+    // and the history keeps as it is; apps read it as the phone's message, its row holding
+    // the words alone.
+    let steered = rows
+        .iter()
+        .find(|entry| entry["row"]["text"] == join)
+        .unwrap();
+    assert_eq!(
+        steered["row"]["parts"].as_array().unwrap().len(),
+        1,
+        "{steered}"
+    );
+    assert_eq!(steered["row"]["parts"][0]["part"], "0", "{steered}");
+    let mid = steered["mid"].clone();
+    for media in ["inline", "descriptors"] {
+        let read = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true,
+                    "media": media}),
+            )
+            .await;
+        let entry = entries(&read)
+            .into_iter()
+            .find(|entry| entry["mid"] == mid)
+            .unwrap_or_else(|| panic!("no entry {mid}: {read}"));
+        assert_eq!(entry["role"], "user", "{entry}");
+        assert_eq!(entry["sender"], "occipital", "{entry}");
+        assert_eq!(entry["send_id"], "two-2", "{entry}");
+        assert_eq!(entry["client_message_id"], "client-join", "{entry}");
+        assert_eq!(
+            entry["message"]["role"], "system",
+            "stored as sent: {entry}"
+        );
+        let stored = entry["message"].to_string();
+        assert!(
+            stored.contains("The user sent a new message while you were working:"),
+            "{entry}"
+        );
+    }
+    let raw = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"from_mid": mid, "limit": 1}),
+        )
+        .await;
+    assert_eq!(entries(&raw)[0]["role"], "user", "{raw}");
+    assert_eq!(entries(&raw)[0]["sender"], "occipital", "{raw}");
 }
 
 /// A response cut mid-stream by an overload error, after some of its words streamed, is

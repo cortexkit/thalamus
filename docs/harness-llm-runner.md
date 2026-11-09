@@ -358,7 +358,17 @@ saved in the session's private folder: `[Image: source: <path>]` and `[Image sou
 WxH, displayed at wxh. Multiply coordinates by F to map to original image.]`. The
 gateway takes the notes out of every request it forwards, and the session-file reader
 out of every message it reads, by one rule, so the model and every read see the same
-messages. A note's text typed by the person stays.
+messages. A note's text typed by the person stays. Version 2 takes out two more things
+the same way, on both sides by one rule each. The same notes Claude Code writes inside a
+tool's result, after the result's images, go as they do from a prompt. And when a run's
+output cap held Claude Code's own request to go on with a cut answer (see Claude Code
+notes), Claude Code merges that continuation, `Output token limit hit. Resume directly —
+…`, and the `[Request interrupted by user]` marker the held request left in front of the
+person's next prompt; that exact adjacent pair, each with the line feed the merge adds
+and a text block after it, goes, so neither the model nor a reader sees an instruction
+the run never gave or a stop the person never made. A real stop's marker on its own, and
+a continuation Claude Code sends on its own when no cap held the run, stay. A session an
+earlier build created keeps its version, and with it these texts.
 
 A message a module's send wrote names that module as `sender`, and, beside it, the
 `send_id` that send carried (`send_ids`, both hosts): on `session.read` with
@@ -378,7 +388,11 @@ on, a Claude Code session marks its interrupt markers (`host_code`
 `[Request interrupted by user]` and `[Request interrupted by user for tool use]`, with a
 line feed only where it merged a later message after one) and the note Claude Code adds
 below an uploaded image, as far as the module keeps it in reads (no code), found from Claude Code's own rows, never from the text alone: a person's
-prompt of the same text is never marked. `session.read` with `include_display_facts`
+prompt of the same text is never marked. It also marks the words Claude Code 2.1.318
+adds when an answer held only reasoning, `[Your previous response had no visible
+output. Please continue and produce a user-visible response.]` (`host_code`
+`no_visible_output`), which it writes as a meta row of its own and merges into the user
+message before that answer. `session.read` with `include_display_facts`
 lists them as `host_parts` by stored part key, and the display row marks the same parts
 `host`. On OpenCode 2 a `tag_read` answer resolving into a native `synthetic` message says
 `host`; OpenCode 2's user messages have no per-part flag to mark. Pi marks nothing. Raw
@@ -587,6 +601,66 @@ may call it, and `session_ref` must be the route's own session.
   message that arrived meanwhile refuses it as `session_not_held`
   (`changed_during_export`). A host that can't export (Claude Code) refuses
   `unsupported`.
+
+## Claude Code notes
+
+How a Claude Code 2.1.318 session meets the parts of the runner contract where Claude
+Code does something of its own. The conformance kit runs against it with
+`KIT_HOST=claude-code` (`probes/harness-llm-runner-conformance/README.md`).
+
+- **A plan with no system text.** Claude Code is launched with an empty system prompt,
+  and its requests then carry only its own two fixed lines, the billing header and its SDK
+  line. The gateway sends such a request as it is; one carrying any other system text is
+  still held with `plan_text_missing`.
+- **The output cap.** When an answer stops at `max_tokens` under the run's
+  `generation.max_output_tokens`, Claude Code asks the model to go on with its own words
+  (`Output token limit hit. Resume directly — …`). The gateway recognises that exact
+  request, never forwards it, stops the turn, and the run ends `completed` with finish
+  `length`. On the next turn Claude Code merges those words and the interrupt marker the
+  stop left in front of the person's prompt; host-text rules 2 take that pair out (see
+  Reads).
+- **Reused `tool_use` ids.** A model may name a call with a `tool_use` id an earlier step
+  used. Claude Code 2.1.318 sends that later answer to the model as `[Tool use
+  interrupted]` in its next request (the session file's `api-request-blob` rows show it),
+  so the model could never see the call's result. The module's tool gate refuses such a
+  call unrun, `thalamus: tool_use id is ambiguous; not run`, and nothing reaches the tool
+  provider. The kit's `run_tool_calls_listed_in_dispatch_order` therefore fails on Claude
+  Code by design.
+- **`run.tool_calls`.** A finished call names the ordinal of the message holding its
+  result (`result_ordinal`).
+- **A steer that joins a running turn.** Claude Code hands it to the model as a `role:
+  system` message of its own: `The user sent a new message while you were working:`, the
+  steer's words, then a sentence about how it surfaces such messages. The history keeps
+  that message as Claude Code sent it, and the model gets it unchanged. The reads apps
+  use (`session.read`, `session.history` entries and display rows) serve it as the
+  sender's own message when the delivery of a send that joined the run landed at it with
+  exactly its words: `role: user`, with that send's `sender`, `send_id` and
+  `client_message_id`. Its display row has one part, `"0"`, holding the words alone:
+  Claude Code's wrapper is left out of the app row, because the stored message is one
+  block under the one part key `"0"`, and splitting it would need part keys no stored
+  message has. `session.entries`, digests, ids and ordinals stay as stored. A wrapper no
+  recorded steer matches stays a system message.
+- **Reasoning tokens.** Claude Code writes `thinking_tokens: 0` beside every answer, so a
+  step's reasoning count is taken from the provider's response as the gateway saw it, and
+  is absent when the response reported none.
+- **An answer of reasoning alone.** Claude Code leaves it out of its next request and asks
+  the model again (`[Your previous response had no visible output. …]`); the model's
+  answer to that is the run's final message. The module leaves Claude Code's retry alone,
+  because holding it would make Claude Code drop the answer from every later request and
+  put a stop the person never made in front of the next prompt. Those words read as host
+  text (`no_visible_output`). The kit's `run_result_completed_no_text_is_empty` fails on
+  Claude Code by design.
+- **Tool results with media.** The default read serves a tool result holding an image as
+  the one text its parts make, each image's marker in its place, as on OpenCode 2. A
+  result whose model-visible bytes pass 64 KiB is discarded as `tool_result_too_large` on
+  every host; an image counts only in a result that decodes as `tool-result/v1`.
+- **Claude Code's own context guard.** Automatic compaction is off, so when the context
+  Claude Code counts from its last response's usage is over the model's window, it
+  refuses the next request without sending it and writes a `<synthetic>` answer "Prompt is
+  too long". The run ends `error`, class `permanent`, `context_overflow` (detail
+  `blocking_limit`), and that synthetic answer never reads as the model's. The kit's
+  `media_descriptors_frame_budget` ends this way on Claude Code: its step carries 4.4 MB of
+  tool arguments, so its second turn is never asked.
 
 ## Refusals
 

@@ -611,6 +611,9 @@ pub(super) fn opencode2_unanswered(item: &Value) -> Option<&'static str> {
 /// What [`Runner::beside`] finds to serve beside an entry.
 #[derive(Default)]
 struct Beside {
+    /// The role apps read the entry under, when it isn't the one stored: `user` for
+    /// Claude Code's mid-turn message for a steer (`steer_rows`).
+    role: Option<&'static str>,
     completed_at: Option<u64>,
     client_message_id: Option<String>,
     sender: Option<String>,
@@ -1212,7 +1215,7 @@ impl Runner {
             serde_json::to_string(&Entry {
                 ordinal: index as u64,
                 mid: &row.id,
-                role: &row.role,
+                role: beside.role.unwrap_or(&row.role),
                 time: &row.time,
                 written_at: stored.written_at,
                 delivered_as,
@@ -1624,10 +1627,21 @@ impl Runner {
         options: ReadOptions,
     ) -> Result<Beside, Refusal> {
         let mut beside = Beside::default();
-        if (options.display_facts || options.senders || options.marks) && role == "user" {
-            let facts = self
-                .store
-                .snapshot(session_ref, |tx| tx.message_send_facts(mid))?;
+        // Claude Code's mid-turn message for a steer reads as its sender's own message
+        // (`steer_rows`): a user entry with that send's facts.
+        let steer = self.steer_row(session_ref, session, role, mid, message)?;
+        if steer.is_some() {
+            beside.role = Some("user");
+        }
+        if (options.display_facts || options.senders || options.marks)
+            && (role == "user" || steer.is_some())
+        {
+            let facts = match steer {
+                Some(steer) => steer.facts,
+                None => self
+                    .store
+                    .snapshot(session_ref, |tx| tx.message_send_facts(mid))?,
+            };
             if options.display_facts {
                 beside.client_message_id = facts.client_message_id;
             }
@@ -1919,7 +1933,7 @@ impl Runner {
         let mut entry = Entry {
             ordinal: found.ordinal,
             mid,
-            role,
+            role: beside.role.unwrap_or(role),
             time,
             written_at: found.written_at,
             delivered_as,
