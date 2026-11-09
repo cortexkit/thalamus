@@ -624,11 +624,14 @@ impl WindowIngest for Runner {
         Ok(state)
     }
 
+    /// Rows handed over here were read by the host before it called: in another process
+    /// (the Pi extension, the OpenCode plugin), or by a host that doesn't say when it
+    /// began. Where the hand-outs of calls stand on arrival, before the wait for the
+    /// session's lock, is the earliest point the runner itself knows
+    /// ([`Runner::batch_read_at`]).
     async fn batch(&self, session_ref: &str, batch: Batch) -> Result<BatchAck, &'static str> {
-        let guard = self.bridge_lock(session_ref).await?;
-        let mut guard = Some(guard);
-        self.batch_locked(session_ref, batch, true, &mut guard)
-            .await
+        let read_at = self.dispatch_mark();
+        self.batch_read_at(session_ref, batch, read_at).await
     }
 
     async fn refuse_message(

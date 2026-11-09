@@ -19,8 +19,15 @@
 //! Kept in memory, not in the store: a call runs in this process, and the host's process
 //! (OpenCode 2's server, Pi's) stops with the module, so after a restart no call is out
 //! and an empty record is the truth.
+//!
+//! A session's calls are dropped on what the runner reads of its host: the host is idle,
+//! or a finished reply is stored. The runner makes those reads with the session's lock
+//! released, and acts on them only once it has the lock back. Meanwhile a turn may have
+//! started and handed out a call, which the read knew nothing of. So such a read notes
+//! where the hand-outs stand before it begins ([`DispatchedCalls::mark`]), and drops only
+//! the calls handed out before that ([`DispatchedCalls::forget_before`]).
 use super::Runner;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 /// The most calls one session keeps. A step hands out a few calls at a time, and each
@@ -29,58 +36,103 @@ use std::sync::Mutex;
 /// session already counts as having calls out, which is all the record is read for.
 const MAX_PER_SESSION: usize = 256;
 
-/// Per session reference, the keys of the plan tool calls handed out since the
-/// session's newest stored reply. A session with none has no entry.
+/// Where the hand-outs stood at one moment: every call handed out before it is ordered
+/// below it, every call handed out after it at or above it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DispatchMark(u64);
+
+/// Per session reference, the plan tool calls handed out since the session's newest
+/// stored reply, each with its place in the order calls are handed out. A session with
+/// none has no entry.
 #[derive(Default)]
 pub(crate) struct DispatchedCalls {
-    sessions: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// The place the next call handed out takes. One count for every session, so it
+    /// never starts again when a session's entry is removed.
+    next: u64,
+    sessions: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 impl DispatchedCalls {
-    fn sessions(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, BTreeSet<String>>> {
-        self.sessions.lock().unwrap_or_else(|p| p.into_inner())
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// A call was handed to its tool.
     pub(crate) fn dispatched(&self, session_ref: &str, call_key: &str) {
-        let mut sessions = self.sessions();
-        let calls = sessions.entry(session_ref.to_owned()).or_default();
-        if calls.len() < MAX_PER_SESSION {
-            calls.insert(call_key.to_owned());
+        let mut state = self.state();
+        let at = state.next;
+        state.next += 1;
+        let calls = state.sessions.entry(session_ref.to_owned()).or_default();
+        if calls.len() < MAX_PER_SESSION || calls.contains_key(call_key) {
+            calls.insert(call_key.to_owned(), at);
         }
     }
 
     /// A call was cancelled: no result of it follows.
     pub(crate) fn cancelled(&self, session_ref: &str, call_key: &str) {
-        let mut sessions = self.sessions();
-        if let Some(calls) = sessions.get_mut(session_ref) {
+        let mut state = self.state();
+        if let Some(calls) = state.sessions.get_mut(session_ref) {
             calls.remove(call_key);
             if calls.is_empty() {
-                sessions.remove(session_ref);
+                state.sessions.remove(session_ref);
             }
         }
     }
 
-    /// The session stored a finished reply, which now says whether its step asked for
-    /// tool results; or the session has no step running any more (its host is idle, or
-    /// the session ended, expired or was parked).
+    /// Where the hand-outs stand now. A read of the host made with the session's lock
+    /// released notes this before it begins, and passes it to [`Self::forget_before`].
+    pub(crate) fn mark(&self) -> DispatchMark {
+        DispatchMark(self.state().next)
+    }
+
+    /// The session has no step running any more: it ended, expired or was parked. Every
+    /// call of it is dropped.
     pub(crate) fn forget(&self, session_ref: &str) {
-        self.sessions().remove(session_ref);
+        self.state().sessions.remove(session_ref);
+    }
+
+    /// A read that began at `mark` found the session's step over: its host was idle, or
+    /// it had stored a finished reply, which now says whether its step asked for tool
+    /// results. The calls handed out before `mark` are dropped. A call handed out since
+    /// belongs to a turn the read knew nothing of, and stays.
+    pub(crate) fn forget_before(&self, session_ref: &str, mark: DispatchMark) {
+        let mut state = self.state();
+        if let Some(calls) = state.sessions.get_mut(session_ref) {
+            calls.retain(|_, at| *at >= mark.0);
+            if calls.is_empty() {
+                state.sessions.remove(session_ref);
+            }
+        }
     }
 
     /// Whether a call of the session is out.
     pub(crate) fn any(&self, session_ref: &str) -> bool {
-        self.sessions().contains_key(session_ref)
+        self.state().sessions.contains_key(session_ref)
     }
 
     /// How many calls of the session are kept, for tests.
     #[cfg(test)]
     pub(crate) fn count(&self, session_ref: &str) -> usize {
-        self.sessions().get(session_ref).map_or(0, BTreeSet::len)
+        self.state()
+            .sessions
+            .get(session_ref)
+            .map_or(0, BTreeMap::len)
     }
 }
 
 impl Runner {
+    /// Where the hand-outs of plan tool calls stand now ([`DispatchedCalls::mark`]). A
+    /// host notes it before it reads rows it hands over with
+    /// [`Runner::batch_read_at`].
+    pub(crate) fn dispatch_mark(&self) -> DispatchMark {
+        self.dispatched_calls.mark()
+    }
+
     /// A plan tool call of the session was handed to its tool ([`DispatchedCalls`]).
     pub(crate) fn plan_call_dispatched(&self, session_ref: &str, call_key: &str) {
         self.dispatched_calls.dispatched(session_ref, call_key);
@@ -116,14 +168,44 @@ mod tests {
         calls.cancelled("s1", "m1/c2");
         assert!(!calls.any("s1"));
         assert!(
-            calls.sessions().get("s1").is_none(),
+            !calls.state().sessions.contains_key("s1"),
             "an empty session stays"
         );
         assert!(calls.any("s2"));
         calls.forget("s2");
         assert!(!calls.any("s2"));
         calls.cancelled("s3", "unknown");
-        assert!(calls.sessions().is_empty());
+        assert!(calls.state().sessions.is_empty());
+    }
+
+    /// A forget at a mark drops only the session's calls handed out before the mark,
+    /// whichever session handed out the calls between, and leaves no empty entry; a
+    /// whole forget drops the rest.
+    #[test]
+    fn a_forget_at_a_mark_keeps_the_calls_handed_out_since() {
+        let calls = DispatchedCalls::default();
+        calls.dispatched("s1", "m1/c1");
+        calls.dispatched("s2", "m9/c1");
+        let mark = calls.mark();
+        calls.dispatched("s2", "m9/c2");
+        calls.dispatched("s1", "m2/c1");
+        calls.forget_before("s1", mark);
+        assert_eq!(calls.count("s1"), 1);
+        assert!(calls.state().sessions["s1"].contains_key("m2/c1"));
+        assert_eq!(calls.count("s2"), 2, "another session's calls stay");
+        calls.forget_before("s1", calls.mark());
+        assert!(
+            !calls.state().sessions.contains_key("s1"),
+            "an empty session stays"
+        );
+        // A call handed out again after the mark is kept under its new place.
+        calls.dispatched("s3", "m3/c1");
+        let mark = calls.mark();
+        calls.dispatched("s3", "m3/c1");
+        calls.forget_before("s3", mark);
+        assert_eq!(calls.count("s3"), 1);
+        calls.forget("s3");
+        assert!(!calls.any("s3"));
     }
 
     /// A session keeps at most [`MAX_PER_SESSION`] calls, and still reads as having

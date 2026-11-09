@@ -363,6 +363,11 @@ struct Session {
     journal: tokio::sync::Mutex<Journal>,
     /// What this host handed the runner, when it knows.
     handed: Mutex<Option<Handed>>,
+    /// Where the runner's hand-outs of plan tool calls stood when this host began reading
+    /// the oldest rows it read but hasn't handed the runner yet ([`crate::runner::DispatchMark`]).
+    /// A pass that leaves rows it read for a later pass keeps it, so those rows are handed
+    /// over as read when they were. None once a pass has handed over every row it read.
+    unhanded_since: Mutex<Option<crate::runner::DispatchMark>>,
     /// One pass over the session file at a time.
     syncing: tokio::sync::Mutex<()>,
     wake: tokio::sync::Notify,
@@ -1602,7 +1607,22 @@ impl ClaudeCodeHost {
             (state.busy, std::mem::take(&mut state.dirty), state.turns)
         };
         let mut journal = session.journal.lock().await;
-        let grew = match journal.refresh() {
+        // Noted before the file is read: a reply this pass hands over drops only the calls
+        // handed out before its rows were read ([`crate::runner::DispatchMark`]).
+        let before_read = runner.dispatch_mark();
+        let read = journal.refresh();
+        let read_at = {
+            let mut unhanded = session
+                .unhanded_since
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            // A read that failed may have read some rows before it did.
+            if !matches!(read, Ok(false)) {
+                unhanded.get_or_insert(before_read);
+            }
+            unhanded.unwrap_or(before_read)
+        };
+        let grew = match read {
             Ok(grew) => grew,
             Err(error) => return self.hold_up(&runner, session, &error.to_string()),
         };
@@ -1794,7 +1814,9 @@ impl ClaudeCodeHost {
             // A rewrite's survivors and the messages after them are taken in by one write.
             let rewrite = rewritten.then_some(common);
             if let Err(error) = self
-                .hand_over(&runner, session, &fresh, bodies, responses, rewrite)
+                .hand_over(
+                    &runner, session, &fresh, bodies, responses, rewrite, read_at,
+                )
                 .await
             {
                 tracing::warn!(target: "claude_code", session = %session.reference, %error, "new messages weren't taken in; the next pass tries again");
@@ -1802,6 +1824,14 @@ impl ClaudeCodeHost {
                 return;
             }
             self.results_stored(&runner, session, &results).await;
+        }
+        // Every row read so far is handed over, unless the running turn's newest answer was
+        // left out until it is whole.
+        if !busy || reply_whole {
+            *session
+                .unhanded_since
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
         }
         // The runner now holds the journal's entries, unless it held more than the
         // journal names (then the next pass reads its index again).
@@ -1990,6 +2020,8 @@ impl ClaudeCodeHost {
     /// Hand `fresh`, the journal's entries the runner doesn't hold, to the runner. With
     /// `rewrite`, Claude Code rewrote the session's history after its first so many
     /// entries: the runner keeps those and stores `fresh` after them in one write.
+    /// `read_at` is where the hand-outs of calls stood when the rows were read.
+    #[allow(clippy::too_many_arguments)]
     async fn hand_over(
         &self,
         runner: &Arc<Runner>,
@@ -1998,8 +2030,9 @@ impl ClaudeCodeHost {
         mut bodies: HashMap<String, Value>,
         step_facts: Vec<crate::bridge::shim_v4::StepFacts>,
         rewrite: Option<usize>,
+        read_at: crate::runner::DispatchMark,
     ) -> Result<(), crate::Error> {
-        use crate::bridge::shim_v4::{Batch, Message, Step, WindowIngest};
+        use crate::bridge::shim_v4::{Batch, Message, Step};
         let lineage = runner
             .session(&session.reference)
             .map_err(|refusal| refusal.message)?
@@ -2046,11 +2079,13 @@ impl ClaudeCodeHost {
                     .map(|entry| (entry.mid.clone(), entry.hash_mid.clone()))
                     .collect();
                 runner
-                    .replace_after_prefix(&session.reference, count, batch, earlier_ids)
+                    .replace_after_prefix(&session.reference, count, batch, earlier_ids, read_at)
                     .await?;
             }
             None => {
-                runner.batch(&session.reference, batch).await?;
+                runner
+                    .batch_read_at(&session.reference, batch, read_at)
+                    .await?;
             }
         }
         Ok(())
@@ -3655,6 +3690,7 @@ impl Host for ClaudeCodeHost {
             starting: tokio::sync::Mutex::new(()),
             journal: tokio::sync::Mutex::new(Journal::for_session(&file, rules)),
             handed: Mutex::new(None),
+            unhanded_since: Mutex::new(None),
             syncing: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),

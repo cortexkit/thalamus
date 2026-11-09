@@ -12,6 +12,8 @@ mod body_reads;
 mod compaction_notices;
 #[path = "tests_036.rs"]
 mod contract_036;
+#[path = "tests_dispatched_reads.rs"]
+mod dispatched_reads;
 #[path = "tests_event_log.rs"]
 mod event_log;
 #[path = "../../tests/support/runner_fakes.rs"]

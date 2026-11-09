@@ -1,21 +1,42 @@
 //! Ordered native-window ingestion, shared by the bridge and pending-prefix drain.
+use super::dispatched_calls::DispatchMark;
 use super::window::unreadable;
 use super::{store, Runner};
 use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, ProofAck};
 use serde_json::{json, Value};
 
 impl Runner {
+    /// Take in `batch`, rows of the host read with the session's lock released. `read_at`
+    /// is where the hand-outs of calls stood when that read began
+    /// ([`super::dispatched_calls`]): a reply stored now drops only the calls handed out
+    /// before it.
     pub(super) async fn batch_locked(
         &self,
         session_ref: &str,
         batch: Batch,
         observe: bool,
         guard: &mut Option<super::session_lock::SessionGuard>,
+        read_at: DispatchMark,
     ) -> Result<BatchAck, &'static str> {
         // Reads can ingest newly finished host messages while installing a shorter
         // context window. Heap-allocate intake's large future so those nested async
         // calls do not overflow the executor thread's stack.
-        Box::pin(self.batch_locked_inner(session_ref, batch, observe, guard, None)).await
+        Box::pin(self.batch_locked_inner(session_ref, batch, observe, guard, None, read_at)).await
+    }
+
+    /// [`crate::bridge::shim_v4::WindowIngest::batch`] for rows the host began reading at
+    /// `read_at` ([`Runner::dispatch_mark`], noted before the read): a host that reads its
+    /// rows itself says when it began, so a call handed out while it read, or while the
+    /// batch waited for the session's lock, stays out when the batch stores a reply.
+    pub(crate) async fn batch_read_at(
+        &self,
+        session_ref: &str,
+        batch: Batch,
+        read_at: DispatchMark,
+    ) -> Result<BatchAck, &'static str> {
+        let mut guard = Some(self.bridge_lock(session_ref).await?);
+        self.batch_locked(session_ref, batch, true, &mut guard, read_at)
+            .await
     }
 
     /// [`Self::batch_locked`] for a host that rewrote the session's history after its
@@ -29,8 +50,10 @@ impl Runner {
         rewrite: super::lineage::PrefixRewrite,
         batch: Batch,
         guard: &mut Option<super::session_lock::SessionGuard>,
+        read_at: DispatchMark,
     ) -> Result<BatchAck, &'static str> {
-        Box::pin(self.batch_locked_inner(session_ref, batch, true, guard, Some(rewrite))).await
+        Box::pin(self.batch_locked_inner(session_ref, batch, true, guard, Some(rewrite), read_at))
+            .await
     }
 
     async fn batch_locked_inner(
@@ -40,6 +63,7 @@ impl Runner {
         observe: bool,
         guard: &mut Option<super::session_lock::SessionGuard>,
         rewrite: Option<super::lineage::PrefixRewrite>,
+        read_at: DispatchMark,
     ) -> Result<BatchAck, &'static str> {
         let mut session = self
             .session(session_ref)
@@ -975,8 +999,11 @@ impl Runner {
                 self.restore_live_display(session_ref, live);
             }
         }
+        // The calls handed out before the rows were read belong to the steps the stored
+        // reply ended. One handed out since belongs to a step the rows don't show yet,
+        // and stays.
         if reply_stored {
-            self.dispatched_calls.forget(session_ref);
+            self.dispatched_calls.forget_before(session_ref, read_at);
         }
         if closed_result {
             #[cfg(feature = "runner-crash-hooks")]
