@@ -820,11 +820,14 @@ fn unanswered_marks(page: &Value) -> Vec<(Value, Value)> {
 }
 
 /// Case 3: a photo and a file, each uploaded as Occipital uploads them and sent with a
-/// prompt, and the photo's bytes read back with `session.media_read`.
+/// prompt, and the photo's bytes read back with `session.media_read`. Claude Code writes
+/// its note naming its saved copy of the photo into the session file, and neither the
+/// model's requests nor any recorded page holds it.
 async fn photo_and_file(rig: &Rig, routed: &Routed) -> Case {
-    use super::media::{content, decoded, encoded, sha256, upload, PDF, PNG};
+    use super::media::{content, decoded, encoded, sha256, upload, written_notes, PDF, PNG};
     let mut case = Case::open(rig, "03-photo-and-file", "cc-pages-media").await;
     let owner = case.owner();
+    let asked = received(routed).len();
     routed.answer([says("msg_media_hello", "Hello. Send me a photo or a file.")]);
     let (_, status) = case
         .run(
@@ -873,6 +876,29 @@ async fn photo_and_file(rig: &Rig, routed: &Routed) -> Case {
         format!("the photo's bytes: {read}"),
     );
     case.pages(rig).await;
+    let file = super::media::session_file(rig, &owner.session_ref().unwrap());
+    let written = written_notes(&file);
+    case.expect(
+        written.len() == 1,
+        format!("Claude Code's notes in the session file: {written:?}"),
+    );
+    for request in &received(routed)[asked..] {
+        let text = request.to_string();
+        case.expect(
+            !text.contains("[Image") && written.iter().all(|note| !text.contains(note.as_str())),
+            format!("a model request holds Claude Code's image note: {text}"),
+        );
+    }
+    let leaked: Vec<&str> = case
+        .files
+        .iter()
+        .filter(|(_, text)| text.contains("[Image"))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    case.expect(
+        leaked.is_empty(),
+        format!("recorded pages holding Claude Code's image note: {leaked:?}"),
+    );
     case
 }
 

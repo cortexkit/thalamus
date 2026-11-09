@@ -102,8 +102,10 @@ reason=not_requested]` in each file's place; the `media_refs` and `descriptors` 
 the `image` and `document` blocks with a `media_ref` (`kind`, `mime`, `byte_size`,
 `sha256`, and the photo's `width` and `height`) in place of the base64 data. Claude Code
 adds a text block of its own after the photo, `[Image: source: <path>]`, naming where it
-saved the image; the path is under the test folder (written `/scratch`), and its project
-folder name, which Claude Code makes from the project's path, is written `-scratch-...`.
+saved the image in the session's private folder. The module takes that block out of
+every model request and every read of a session it created (host-text rules 1), so no
+page here holds it. The project folder name Claude Code makes from the project's path
+is written `-scratch-...`.
 
 ### 04-plan-and-turn-notes
 

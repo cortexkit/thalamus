@@ -463,11 +463,14 @@ LOCAL_HOST_BINARY = {
     # and document blocks with their bytes (an unsupported type refused before sending),
     # a send of files alone lands where Claude Code first sent it, media bytes are read
     # from Claude Code's session file after a restart and refused like the session's text
-    # once the file is gone, and a steered photo reaches the running turn.
+    # once the file is gone, and a steered photo reaches the running turn. Claude Code's
+    # note naming its saved copy of a photo leaves the requests and reads of a session this
+    # build created, and stays, byte for byte, on one an earlier build created.
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_sends_photos_and_a_document_as_stdin_blocks_with_their_bytes",
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_lands_a_send_of_files_alone",
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_reads_media_from_the_session_file_and_refuses_it_once_the_file_is_gone",
     "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_takes_a_steered_photo_into_the_running_turn",
+    "thalamus-harness-module runner::tests_claude_code_real::media::real_claude_code_image_notes_leave_only_new_sessions",
     # Retention on Claude Code: an expired session's reads answer expired at once, while
     # its folder and session file stay until Astrocyte's acknowledgement lists it and an
     # hour has passed since it became done, across module restarts, the acknowledgement

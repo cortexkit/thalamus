@@ -381,8 +381,10 @@ async fn real_claude_code_sends_photos_and_a_document_as_stdin_blocks_with_their
 /// First test of a send of files alone (`media_only_send`), through the module's gateway:
 /// a photo sent with no prompt reaches the model as an image block with its bytes; the
 /// journal finds it in the first message of the request that carried it, so its send is
-/// delivered as the run's turn under that entry. The stored message holds the photo and
-/// no text of the send's, only Claude Code's own note naming its copy of the image.
+/// delivered as the run's turn under that entry. The stored message holds the photo
+/// alone: no text of the send's, and not the note Claude Code adds naming its copy of the
+/// image, which a session this build creates never shows
+/// ([`real_claude_code_image_notes_leave_only_new_sessions`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_lands_a_send_of_files_alone() {
@@ -445,8 +447,8 @@ async fn real_claude_code_lands_a_send_of_files_alone() {
         .filter_map(|block| block["text"].as_str())
         .collect();
     assert!(
-        texts.iter().all(|text| text.starts_with("[Image: source:")),
-        "the message holds text of the send's own: {stored}"
+        texts.is_empty(),
+        "the message holds text besides the photo: {stored}"
     );
 }
 
@@ -603,4 +605,212 @@ async fn real_claude_code_takes_a_steered_photo_into_the_running_turn() {
             .any(|entry| media_of(&entry["message"]) == expected),
         "no stored entry holds the steer's photo: {page}"
     );
+}
+
+/// What every read of `binding`'s session serves, as text by the read's name:
+/// `session.read` (with display facts) and raw `session.history` in each media mode, and
+/// `session.history` in display form.
+async fn every_read(rig: &Rig, binding: &super::super::Binding) -> Vec<(String, String)> {
+    let mut reads = Vec::new();
+    for media in [
+        None,
+        Some("inline"),
+        Some("blocks"),
+        Some("descriptors"),
+        Some("media_refs"),
+    ] {
+        for (method, mut params) in [
+            (
+                "session.read",
+                json!({"from_ordinal": 1, "limit": 100, "include_display_facts": true}),
+            ),
+            ("session.history", json!({"limit": 100})),
+        ] {
+            if let Some(media) = media {
+                params["media"] = json!(media);
+            }
+            let page = rig.call(binding, method, params.clone()).await;
+            reads.push((format!("{method} {params}"), page.to_string()));
+        }
+    }
+    let params = json!({"limit": 100, "form": "display"});
+    let page = rig.call(binding, "session.history", params.clone()).await;
+    reads.push((format!("session.history {params}"), page.to_string()));
+    reads
+}
+
+/// The texts of the notes Claude Code wrote into session file `file` after a prompt's
+/// photos, naming its saved copy of each ([`crate::claude_code::journal::image_note`]).
+pub(super) fn written_notes(file: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["type"] == "user")
+        .flat_map(|row| {
+            row["message"]["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter_map(|block| block["text"].as_str().map(str::to_owned))
+        .filter(|text| text.starts_with(crate::claude_code::journal::image_note::SOURCE))
+        .collect()
+}
+
+/// Upload `png` on `binding`'s session and send it with a question, as send `send`, and
+/// wait for its run to complete.
+async fn send_photo(rig: &Rig, binding: &super::super::Binding, send: &str, png: &[u8]) {
+    let id = upload(rig, binding, "image/png", png).await;
+    let looked = rig
+        .turn(
+            binding,
+            json!({"prompt": "[[script:plain]] What is in this photo?",
+                "send_id": send, "content": content(&[id])}),
+        )
+        .await;
+    assert_eq!(looked["state"], "completed", "{send}: {looked}");
+}
+
+/// The host-text rules version session `reference`'s stored launch names, if any.
+fn stored_rules(rig: &Rig, reference: &str) -> Option<i64> {
+    rig.store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT json_extract(record,'$.launch.host_text_rules') FROM harness_runner_session WHERE session_ref=?1",
+                [reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+}
+
+/// The note Claude Code 2.1.318 adds after a photo, naming the copy it saved in the
+/// session's private folder, never reaches the model or a reader on a session this build
+/// creates: its stored launch names host-text rules 1, Claude Code still writes the note
+/// into its session file, and neither the model requests the provider receives nor any
+/// read (`session.read` and raw `session.history` in every media mode, display history)
+/// holds the note or the folder, before and after a module restart. A session an earlier
+/// build created (its stored launch names no rules) keeps sending and reading the note
+/// exactly as Claude Code wrote it, in the request and in every read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_image_notes_leave_only_new_sessions() {
+    let mut rig = Rig::start("real-claude-code-image-notes").await;
+    let routed_before = routed(&rig).await;
+    let new = rig.binding("cc-notes-new");
+    let old = rig.binding("cc-notes-old");
+    for (binding, send) in [(&new, "notes-new-1"), (&old, "notes-old-1")] {
+        let first = rig
+            .turn(
+                binding,
+                json!({"prompt": "[[script:plain]] first", "send_id": send,
+                    "model": model(), "plan": plan()}),
+            )
+            .await;
+        assert_eq!(first["state"], "completed", "{first}");
+    }
+    let (new_ref, old_ref) = (new.session_ref().unwrap(), old.session_ref().unwrap());
+    assert_eq!(stored_rules(&rig, &new_ref), Some(1));
+    assert_eq!(stored_rules(&rig, &old_ref), Some(1));
+    let folder = |reference: &str| {
+        crate::claude_code::process::session_folder(&session_file(&rig, reference))
+            .expect("a Claude Code session file is in its session's folder")
+            .to_string_lossy()
+            .into_owned()
+    };
+    let (new_folder, old_folder) = (folder(&new_ref), folder(&old_ref));
+    let png = decoded(PNG);
+    let expected = vec![block("image", "image/png", &png)];
+
+    // A photo on the session this build created.
+    let asked = received(&routed_before).len();
+    send_photo(&rig, &new, "notes-new-2", &png).await;
+    let sent = received(&routed_before).split_off(asked);
+    let check_new = |sent: &[Value], when: &str| {
+        assert!(
+            sent.iter()
+                .flat_map(|request| request["messages"].as_array().cloned().unwrap_or_default())
+                .any(|message| message["role"] == "user" && media_of(&message) == expected),
+            "{when}: no request carried the photo: {sent:?}"
+        );
+        for request in sent {
+            let text = request.to_string();
+            assert!(
+                !text.contains("[Image") && !text.contains(&new_folder),
+                "{when}: a request holds the note or the session's folder: {text}"
+            );
+        }
+    };
+    check_new(&sent, "before the restart");
+    let written = written_notes(&session_file(&rig, &new_ref));
+    assert_eq!(written.len(), 1, "Claude Code wrote no note: {written:?}");
+    assert!(written[0].contains(&new_folder), "{written:?}");
+
+    // The other session as an earlier build left it: its stored launch names no rules.
+    rig.store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE harness_runner_session SET record=json_remove(record,'$.launch.host_text_rules') WHERE session_ref=?1",
+                [&old_ref],
+            )
+        })
+        .unwrap();
+    assert_eq!(stored_rules(&rig, &old_ref), None);
+    rig.restart().await;
+    rig.runner.sweep().await;
+    let routed_after = routed(&rig).await;
+
+    // After the restart, each session sends a photo.
+    send_photo(&rig, &new, "notes-new-3", &png).await;
+    let sent = received(&routed_after);
+    check_new(&sent, "after the restart");
+    assert_eq!(written_notes(&session_file(&rig, &new_ref)).len(), 2);
+    for (name, read) in every_read(&rig, &new).await {
+        assert!(
+            !read.contains("[Image") && !read.contains(&new_folder),
+            "{name} of the new session holds the note or its folder: {read}"
+        );
+    }
+
+    let asked = received(&routed_after).len();
+    send_photo(&rig, &old, "notes-old-2", &png).await;
+    let sent = received(&routed_after).split_off(asked);
+    let notes = written_notes(&session_file(&rig, &old_ref));
+    let [note] = &notes[..] else {
+        panic!("Claude Code wrote one note: {notes:?}");
+    };
+    assert!(
+        note.starts_with(&format!("[Image: source: {old_folder}/")) && note.ends_with(".png]"),
+        "{note}"
+    );
+    let carried = sent
+        .iter()
+        .flat_map(|request| request["messages"].as_array().cloned().unwrap_or_default())
+        .find(|message| message["role"] == "user" && media_of(message) == expected)
+        .unwrap_or_else(|| panic!("no request carried the photo: {sent:?}"));
+    let texts: Vec<Value> = carried["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .cloned()
+        .collect();
+    // The last block carries the request's cache marker, which Claude Code adds to it.
+    let mut last = texts.last().cloned().unwrap_or_default();
+    if let Some(block) = last.as_object_mut() {
+        block.remove("cache_control");
+    }
+    assert_eq!(
+        last,
+        json!({"type": "text", "text": note}),
+        "the request carries the note as Claude Code wrote it: {carried}"
+    );
+    let literal = serde_json::to_string(note).unwrap();
+    for (name, read) in every_read(&rig, &old).await {
+        assert!(
+            read.contains(&literal),
+            "{name} of the earlier build's session lacks the note: {read}"
+        );
+    }
 }
