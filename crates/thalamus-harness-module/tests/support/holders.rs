@@ -33,6 +33,7 @@ const HOST_PASSWORD: &str = "THALAMUS_TEST_HOST_PASSWORD";
 const PLUGIN_URL: &str = "THALAMUS_TEST_PLUGIN_URL";
 const PLUGIN_TOKEN: &str = "THALAMUS_TEST_PLUGIN_TOKEN";
 const PLUGIN_TOKEN_FD: &str = "THALAMUS_TEST_PLUGIN_TOKEN_FD";
+const RPC_HOST: &str = "THALAMUS_TEST_HOLDER_RPC_HOST";
 
 /// How long a stop may take: the keeper's SIGTERM-then-SIGKILL grace, the margin until the
 /// host is proven gone, and the holder's own exit after its keeper's.
@@ -276,6 +277,7 @@ impl Rig {
                 url_variable: PLUGIN_URL.into(),
                 token_variable: PLUGIN_TOKEN.into(),
                 token_fd_variable: None,
+                withhold_token: false,
             }),
             control: Some(ControlSpec {
                 username: "opencode".into(),
@@ -284,6 +286,58 @@ impl Rig {
             }),
             ..LaunchSpec::default()
         }
+    }
+
+    /// A host that speaks line records ([`standin_rpc_host`]), as a hosted Pi head is
+    /// launched: its holder keeps its stdin and stdout, names its head in its environment,
+    /// gives its plugin the listener's address but not yet a token, writes its inventory
+    /// record once it runs, and keeps its stderr capped.
+    pub fn rpc_spec(&self) -> LaunchSpec {
+        let host = self.bin.join("host-rpc");
+        if !host.exists() {
+            link_executable(&std::env::current_exe().unwrap(), &host);
+        }
+        LaunchSpec {
+            host_id: HOST_ID.into(),
+            kind: "pi".into(),
+            program: host,
+            args: ["--exact", "holders::standin_rpc_host", "--nocapture"]
+                .map(String::from)
+                .to_vec(),
+            env: BTreeMap::from([
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                (RPC_HOST.to_owned(), self.markers.display().to_string()),
+            ]),
+            env_clear: true,
+            pi: Some(record::PiEntry {
+                head: "demo".into(),
+                session_file: self.root.join("session.jsonl"),
+                launch_token_hash: "0".repeat(64),
+            }),
+            plugin_link: Some(PluginLink {
+                url_variable: "THALAMUS_HOLDER_ENDPOINT".into(),
+                token_variable: String::new(),
+                token_fd_variable: Some("THALAMUS_HOLDER_TOKEN_FD".into()),
+                withhold_token: true,
+            }),
+            inventory: Some(thalamus_harness_module::holder::process::InventorySpec {
+                path: self.root.join("inventory.json"),
+                record: json!({"module": "test", "schema": 1}),
+            }),
+            rpc: true,
+            stderr: Some(thalamus_harness_module::holder::process::StderrLog {
+                path: self.markers.join("stderr"),
+                limit: 64,
+            }),
+            ..LaunchSpec::default()
+        }
+    }
+
+    /// The lines the stand-in line host read so far.
+    pub fn received(&self) -> Vec<String> {
+        std::fs::read_to_string(self.markers.join("received"))
+            .map(|text| text.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
     }
 
     /// The plugin listener's address and token, as the stand-in host found them in its
@@ -1238,6 +1292,66 @@ fn standin_http_host() {
     }
 }
 
+/// A stand-in for a host that speaks line records on its stdin and stdout, as Pi does in
+/// RPC mode, when this test binary runs with `RPC_HOST` naming its markers folder. It
+/// writes its environment's names and the holder's variables to `env`, writes 100 KiB to
+/// its stderr, asks one question at once (`extension_ui_request`, method `confirm`, id
+/// `q-start`), and then appends each line it reads to `received`, acting on:
+/// - `{"type":"ask","id":..}`: asks that question;
+/// - `{"type":"emit","count":n}`: writes `n` records `{"type":"event","n":k}`.
+///
+/// It ignores SIGTERM, and at the end of its stdin it appends `stdin closed` to `received`
+/// and exits 0: only a stop that closes its stdin first ends it with status 0.
+#[test]
+fn standin_rpc_host() {
+    use std::io::{BufRead, Write};
+    let Ok(markers) = std::env::var(RPC_HOST) else {
+        return;
+    };
+    let markers = PathBuf::from(markers);
+    // SAFETY: setting a signal's disposition to ignored, before any thread of ours runs.
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+    }
+    let names: Vec<String> = std::env::vars_os()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    std::fs::write(
+        markers.join("env"),
+        json!({
+            "names": names,
+            "managed_head": std::env::var("THALAMUS_MANAGED_HEAD").ok(),
+            "endpoint": std::env::var("THALAMUS_HOLDER_ENDPOINT").ok(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _ = std::io::stderr().write_all(&[b'e'; 100 << 10]);
+    let say = |record: Value| {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{record}").unwrap();
+        out.flush().unwrap();
+    };
+    say(json!({"type": "extension_ui_request", "id": "q-start", "method": "confirm"}));
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        append_line(&markers.join("received"), &line);
+        let record: Value = serde_json::from_str(&line).unwrap_or_default();
+        match record["type"].as_str() {
+            Some("ask") => say(json!({"type": "extension_ui_request", "id": record["id"],
+                "method": "input", "title": "Name?"})),
+            Some("emit") => {
+                for n in 1..=record["count"].as_u64().unwrap_or(0) {
+                    say(json!({"type": "event", "n": n}));
+                }
+            }
+            _ => {}
+        }
+    }
+    append_line(&markers.join("received"), "stdin closed");
+    std::process::exit(0);
+}
+
 type Streams = std::sync::Mutex<(u64, Vec<std::net::TcpStream>)>;
 
 /// An answer whose bytes a reader that decodes and re-encodes JSON would change.
@@ -1321,7 +1435,14 @@ fn serve_http(
             append_line(&markers.join("event-streams"), "open");
         }
         ("POST", "/emit") => {
-            let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let mut request: Value = serde_json::from_slice(&body).unwrap_or_default();
+            // Asked through the host-call listener, the count and close come in the query.
+            if let Ok(count) = param("count").parse::<u64>() {
+                request["count"] = json!(count);
+            }
+            if param("close") == "1" {
+                request["close"] = json!(true);
+            }
             let mut guard = streams.lock().unwrap();
             let (next, open) = &mut *guard;
             for _ in 0..request["count"].as_u64().unwrap_or(0) {
@@ -1436,15 +1557,19 @@ async fn stream_of(attachment: &mut Attachment, count: usize) -> Vec<String> {
     seen
 }
 
-fn emit(count: u64, op_id: &str) -> Mutation {
-    Mutation {
-        op_id: op_id.into(),
-        fingerprint: format!("emit:{count}"),
-        conflict: None,
-        method: "POST".into(),
-        path: "/emit".into(),
-        body: Some(json!({"count": count})),
-    }
+/// Have the stand-in HTTP host emit `count` events (and close its event streams, with
+/// `close`), asked through the holder's host-call listener as `attachment`'s instance.
+fn emit(attachment: &Attachment, count: u64, op_id: &str, close: bool) {
+    let grant = attachment.proxy.clone().expect("a host-call grant");
+    let path = format!("/emit?count={count}&close={}", u8::from(close));
+    let (status, _, body) = proxy_call(
+        &grant,
+        Some(attachment.generation),
+        "POST",
+        &path,
+        &[("x-thalamus-op", op_id)],
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
 }
 
 /// The plugin reaches the module only through the holder's plugin listener and token: a
@@ -1557,18 +1682,18 @@ fn a_subscription_resumes_by_position_and_catches_up_when_it_must() {
         let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
         a.subscribe(None).await.unwrap();
         assert_eq!(stream_of(&mut a, 1).await, ["catch_up fresh 1"]);
-        a.mutate(emit(3, "emit-a")).await.unwrap();
+        emit(&a, 3, "emit-a", false);
         assert_eq!(stream_of(&mut a, 3).await, ["1:1", "2:2", "3:3"]);
         step(t0, "first instance's events");
 
         let mut b = client::hello(&credentials, "instance-b", 2).await.unwrap();
-        b.mutate(emit(2, "emit-b1")).await.unwrap();
+        emit(&b, 2, "emit-b1", false);
         // Let both events reach the holder before b resumes, so they come from its buffer.
         tokio::time::sleep(Duration::from_millis(500)).await;
         b.subscribe(Some(3)).await.unwrap();
-        b.mutate(emit(1, "emit-b2")).await.unwrap();
+        emit(&b, 1, "emit-b2", false);
         assert_eq!(stream_of(&mut b, 3).await, ["4:4", "5:5", "6:6"]);
-        b.mutate(emit(6, "emit-b3")).await.unwrap();
+        emit(&b, 6, "emit-b3", false);
         assert_eq!(stream_of(&mut b, 6).await.len(), 6);
         step(t0, "second instance resumed");
 
@@ -1579,12 +1704,7 @@ fn a_subscription_resumes_by_position_and_catches_up_when_it_must() {
             ["catch_up evicted 9", "9:9", "10:10", "11:11", "12:12"]
         );
         step(t0, "third instance caught up");
-        c.mutate(Mutation {
-            body: Some(json!({"count": 0, "close": true})),
-            ..emit(0, "close")
-        })
-        .await
-        .unwrap();
+        emit(&c, 0, "close", true);
         assert_eq!(stream_of(&mut c, 1).await, ["catch_up gap 14"]);
         step(t0, "gap reported");
         wait_until(
@@ -1592,154 +1712,209 @@ fn a_subscription_resumes_by_position_and_catches_up_when_it_must() {
             "the holder's new event stream",
             || rig.event_streams() == 2,
         );
-        c.mutate(emit(1, "emit-c")).await.unwrap();
+        emit(&c, 1, "emit-c", false);
         assert_eq!(stream_of(&mut c, 1).await, ["14:13"]);
     });
 }
 
-/// A mutation whose answer is lost after it took effect is `unknown`: asked for again, in
-/// this instance or a newer one, it is answered from its record and never sent again, and
-/// work naming the same conflict key is refused until an instance resolves it. Other work
-/// runs. A mutation at a displaced instance's generation is refused and never reaches the
-/// host.
-#[test]
-fn an_unknown_op_blocks_conflicting_work_and_is_never_resent() {
-    let rig = Rig::new("holder-ops");
-    rig.launch(&rig.http_spec()).unwrap();
-    wait_for_host(&rig);
-    let credentials = rig.credentials();
-    let mutation = |op: &str, conflict: &str, name: &str, mode: &str| Mutation {
-        op_id: op.into(),
-        fingerprint: format!("{name}:{mode}"),
-        conflict: Some(conflict.into()),
-        method: "POST".into(),
-        path: format!("/mutate?name={name}&mode={mode}"),
-        body: None,
-    };
-    let refusal = |answer: Result<
-        thalamus_harness_module::holder::protocol::OpRecord,
-        client::ClientError,
-    >| match answer {
-        Err(client::ClientError::Refused { code, .. }) => code,
-        other => panic!("not refused: {other:?}"),
-    };
-    runtime().block_on(async {
-        let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
-        let lost = a
-            .mutate(mutation("prompt-1", "session-1", "p1", "lost"))
+/// The `type` of each record the stand-in line host wrote that `attachment` takes next,
+/// up to `count` of them, skipping lines that aren't records (the test harness's own).
+async fn records_of(attachment: &mut Attachment, count: usize) -> Vec<Value> {
+    let mut seen = Vec::new();
+    while seen.len() < count {
+        let message = tokio::time::timeout(Duration::from_secs(10), attachment.next())
             .await
-            .unwrap();
-        assert_eq!(lost.state, OpState::Unknown);
-        assert_eq!(rig.mutations("p1"), 1);
-        let again = a
-            .mutate(mutation("prompt-1", "session-1", "p1", "lost"))
-            .await
-            .unwrap();
-        assert_eq!(again.state, OpState::Unknown);
-        assert_eq!(
-            refusal(
-                a.mutate(mutation("prompt-1", "session-1", "p9", "ok"))
-                    .await
-            ),
-            "op_conflict"
-        );
-        assert_eq!(
-            refusal(
-                a.mutate(mutation("prompt-2", "session-1", "p2", "ok"))
-                    .await
-            ),
-            "blocked_by_unknown_op"
-        );
-        let other = a
-            .mutate(mutation("other-1", "session-2", "o1", "ok"))
-            .await
-            .unwrap();
-        assert_eq!(other.state, OpState::Done);
-        assert_eq!(other.result.as_ref().unwrap()["status"], 200);
-
-        let mut b = client::hello(&credentials, "instance-b", 2).await.unwrap();
-        assert_eq!(
-            b.ops
-                .iter()
-                .map(|op| (op.op_id.as_str(), op.state))
-                .collect::<Vec<_>>(),
-            [("prompt-1", OpState::Unknown)]
-        );
-        assert_eq!(
-            refusal(
-                client::mutate_once(
-                    &credentials,
-                    1,
-                    mutation("stale-1", "session-3", "s1", "ok")
-                )
-                .await
-            ),
-            "stale_generation"
-        );
-        let again = b
-            .mutate(mutation("prompt-1", "session-1", "p1", "lost"))
-            .await
-            .unwrap();
-        assert_eq!(again.state, OpState::Unknown);
-        assert_eq!(b.op("prompt-1").await.unwrap().state, OpState::Unknown);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(rig.mutations("p1"), 1, "the unknown op was sent again");
-        assert_eq!(
-            rig.mutations("p2"),
-            0,
-            "conflicting work ran behind an unknown op"
-        );
-        assert_eq!(
-            rig.mutations("s1"),
-            0,
-            "a displaced instance's mutation ran"
-        );
-
-        let resolved = b.resolve("prompt-1", json!({"seen": true})).await.unwrap();
-        assert_eq!(resolved.state, OpState::Done);
-        let next = b
-            .mutate(mutation("prompt-2", "session-1", "p2", "ok"))
-            .await
-            .unwrap();
-        assert_eq!(next.state, OpState::Done);
-        assert_eq!(rig.mutations("p2"), 1);
-        assert_eq!(rig.mutations("p1"), 1);
-    });
+            .unwrap_or_else(|_| panic!("no message from the holder after {seen:?}"))
+            .unwrap()
+            .expect("the holder closed the connection");
+        if let FromHolder::Event { data, .. } = message {
+            if let Ok(record) = serde_json::from_str::<Value>(&data) {
+                if record.is_object() {
+                    seen.push(record);
+                }
+            }
+        }
+    }
+    seen
 }
 
-/// A finite read is answered to the instance that asked. When a newer instance attaches,
-/// the displaced instance's read in flight is cancelled: the host sees its caller gone.
+/// A line, as op `op_id`.
+fn line(op_id: &str, record: Value) -> Mutation {
+    Mutation {
+        op_id: op_id.into(),
+        fingerprint: format!("line:{record}"),
+        conflict: Some("stdin".into()),
+        method: "LINE".into(),
+        path: String::new(),
+        body: Some(record),
+    }
+}
+
+/// A host that speaks line records, as a hosted Pi head runs under its holder:
+/// - its launch environment names its head and the holder's plugin listener, and holds no
+///   plugin token yet; its inventory record names it and the holder, with no port; its
+///   stderr is kept to its cap;
+/// - a question it asks while no instance is attached is answered cancelled by the holder;
+///   one asked while an instance is attached is left to that instance, and answered
+///   cancelled when the instance leaves without answering it;
+/// - each `mutate` is one line on its stdin, written once: the same op asked for again is
+///   answered from its record and never written again, and a displaced instance's line
+///   never reaches it; its records come back as events;
+/// - a stop closes its stdin first, and it ends by itself (status 0) though it ignores
+///   SIGTERM.
 #[test]
-fn a_displaced_instance_s_reads_are_cancelled() {
-    let rig = Rig::new("holder-reads");
-    rig.launch(&rig.http_spec()).unwrap();
-    wait_for_host(&rig);
+fn a_line_host_takes_each_line_once_and_its_questions_never_block() {
+    let rig = Rig::new("holder-rpc");
+    rig.launch(&rig.rpc_spec()).unwrap();
+    let launched = wait_for_host(&rig);
+    let env_file = rig.markers.join("env");
+    wait_until(Duration::from_secs(10), "the host's environment", || {
+        env_file.exists()
+    });
+    let env: Value = serde_json::from_slice(&std::fs::read(&env_file).unwrap()).unwrap();
+    assert_eq!(env["managed_head"], "demo");
+    assert!(
+        env["endpoint"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("http://127.0.0.1:")),
+        "{env}"
+    );
+    assert!(
+        env["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|name| !name.as_str().unwrap().contains("TOKEN")),
+        "a plugin token was handed before the plugin reads it: {env}"
+    );
+    let inventory = rig.root.join("inventory.json");
+    wait_until(Duration::from_secs(10), "the inventory record", || {
+        inventory.exists()
+    });
+    let written: Value = serde_json::from_slice(&std::fs::read(&inventory).unwrap()).unwrap();
+    assert_eq!(
+        written["process"],
+        serde_json::to_value(&launched.host.as_ref().unwrap().identity).unwrap()
+    );
+    assert_eq!(
+        written["owner"],
+        serde_json::to_value(&launched.holder.identity).unwrap()
+    );
+    assert!(written.get("port").is_none(), "{written}");
+    wait_until(
+        Duration::from_secs(10),
+        "the detached question's answer",
+        || {
+            rig.received()
+                .iter()
+                .any(|line| line.contains("q-start") && line.contains("\"cancelled\":true"))
+        },
+    );
+    let stderr = rig.markers.join("stderr");
+    wait_until(Duration::from_secs(10), "the stderr log", || {
+        std::fs::metadata(&stderr).is_ok_and(|meta| meta.len() == 64)
+    });
+
     let credentials = rig.credentials();
     runtime().block_on(async {
         let mut a = client::hello(&credentials, "instance-a", 1).await.unwrap();
-        let quick = a
-            .read("GET", "/read?delay_ms=0&tag=quick", None)
+        a.subscribe(None).await.unwrap();
+        let first = a
+            .mutate(line("emit-1", json!({"type": "emit", "count": 2})))
             .await
             .unwrap();
-        assert_eq!(quick["status"], 200);
-        assert_eq!(quick["body"]["read"], "quick");
-        let slow =
-            tokio::spawn(async move { a.read("GET", "/read?delay_ms=1500&tag=slow", None).await });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let _b = client::hello(&credentials, "instance-b", 2).await.unwrap();
-        assert!(
-            slow.await.unwrap().is_err(),
-            "the displaced instance got its answer"
+        assert_eq!(first.state, OpState::Done);
+        assert_eq!(first.result.as_ref().unwrap()["written"], true);
+        let events: Vec<Value> = records_of(&mut a, 3)
+            .await
+            .into_iter()
+            .filter(|record| record["type"] == "event")
+            .collect();
+        assert_eq!(
+            events,
+            [
+                json!({"type": "event", "n": 1}),
+                json!({"type": "event", "n": 2})
+            ]
         );
-        let marker = rig.markers.join("read-slow");
-        wait_until(Duration::from_secs(5), "the slow read's end", || {
-            marker.exists()
+        let again = a
+            .mutate(line("emit-1", json!({"type": "emit", "count": 2})))
+            .await
+            .unwrap();
+        assert_eq!(again.state, OpState::Done);
+
+        // A question while `a` is attached is left to `a`.
+        a.mutate(line("ask-1", json!({"type": "ask", "id": "q-attached"})))
+            .await
+            .unwrap();
+        let asked = records_of(&mut a, 1).await;
+        assert_eq!(asked[0]["id"], "q-attached");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !rig.received()
+                .iter()
+                .any(|line| line.contains("q-attached") && line.contains("extension_ui_response")),
+            "the holder answered a question an attached instance would"
+        );
+        // `a` leaves without answering: the holder answers it cancelled.
+        drop(a);
+        wait_until(
+            Duration::from_secs(10),
+            "the open question's answer",
+            || {
+                rig.received()
+                    .iter()
+                    .any(|line| line.contains("q-attached") && line.contains("\"cancelled\":true"))
+            },
+        );
+
+        let mut b = client::hello(&credentials, "instance-b", 2).await.unwrap();
+        match client::mutate_once(
+            &credentials,
+            1,
+            line("stale-1", json!({"type": "note", "tag": "stale"})),
+        )
+        .await
+        {
+            Err(client::ClientError::Refused { code, .. }) => assert_eq!(code, "stale_generation"),
+            other => panic!("a displaced instance's line was taken: {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let received = rig.received();
+        assert_eq!(
+            received.iter().filter(|line| line.contains("emit")).count(),
+            1,
+            "an op was written twice: {received:?}"
+        );
+        assert!(
+            !received.iter().any(|line| line.contains("stale")),
+            "a displaced instance's line reached the host: {received:?}"
+        );
+
+        let stopped = Instant::now();
+        b.stop("test").await.unwrap();
+        wait_until(stop_bound(), "the host's end", || {
+            rig.record()
+                .is_some_and(|record| record.exit_reason == Some(ExitReason::Stopped))
         });
-        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "cancelled");
+        assert!(
+            stopped.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            stopped.elapsed()
+        );
     });
+    let record = rig.record().unwrap();
+    assert_eq!(record.exit_status, Some(0), "the host didn't end by itself");
     assert_eq!(
-        std::fs::read_to_string(rig.markers.join("read-quick")).unwrap(),
-        "answered"
+        rig.received().last().map(String::as_str),
+        Some("stdin closed")
+    );
+    wait_until(stop_bound(), "holder and keeper gone", || {
+        record::absence(&record) == Absence::Gone
+    });
+    assert!(
+        !inventory.exists(),
+        "the inventory record outlived the host"
     );
 }
 

@@ -115,6 +115,10 @@ type Listener = Arc<dyn Fn() + Send + Sync>;
 pub struct PiRpc {
     /// The head's name, for the log.
     name: String,
+    /// What each command's id starts with. A held head's commands carry the generation of
+    /// the module instance that sent them, so an answer to a displaced instance's command
+    /// that reaches a newer one never settles one of its own.
+    ids: String,
     writer: tokio::sync::Mutex<Option<Box<dyn AsyncWrite + Send + Unpin>>>,
     calls: Mutex<Calls>,
     observed: Mutex<Observed>,
@@ -136,8 +140,19 @@ impl PiRpc {
         stdout: impl AsyncRead + Send + Unpin + 'static,
         stdin: impl AsyncWrite + Send + Unpin + 'static,
     ) -> Arc<Self> {
+        Self::spawn_with_ids(name, "thalamus", stdout, stdin)
+    }
+
+    /// As [`Self::spawn`], with each command's id starting with `ids`.
+    pub fn spawn_with_ids(
+        name: impl Into<String>,
+        ids: impl Into<String>,
+        stdout: impl AsyncRead + Send + Unpin + 'static,
+        stdin: impl AsyncWrite + Send + Unpin + 'static,
+    ) -> Arc<Self> {
         let rpc = Arc::new(Self {
             name: name.into(),
+            ids: ids.into(),
             writer: tokio::sync::Mutex::new(Some(Box::new(stdin))),
             calls: Mutex::new(Calls::default()),
             observed: Mutex::new(Observed::default()),
@@ -206,7 +221,7 @@ impl PiRpc {
                 return Err(RpcError::Closed);
             }
             calls.next += 1;
-            let id = format!("thalamus-{}", calls.next);
+            let id = format!("{}-{}", self.ids, calls.next);
             let (sender, answer) = oneshot::channel();
             calls.waiting.insert(id.clone(), sender);
             (id, answer)

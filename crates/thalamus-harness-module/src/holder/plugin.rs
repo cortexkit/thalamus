@@ -29,6 +29,11 @@ pub struct PluginLink {
     /// runs, while the plugin reads the pipe once at load and closes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_fd_variable: Option<String>,
+    /// The token isn't handed to the host at all: only the listener's address is set. For
+    /// a host whose plugin doesn't read the token yet, so no command the host runs can
+    /// inherit a token nothing would close.
+    #[serde(default)]
+    pub withhold_token: bool,
 }
 
 /// An answer for the plugin.

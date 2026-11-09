@@ -184,6 +184,9 @@ struct Rig {
     session: String,
     stderr: PathBuf,
     probe: PathBuf,
+    /// The generation the next supervisor attaches to each head's holder at: each start of
+    /// the rig's module takes a higher one, as each module start raises its lease's epoch.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 /// The models the stand-in model service serves, as Pi's `models.json` lists them:
@@ -316,6 +319,7 @@ export default function anthropicAuthStandIn() {
         session,
         stderr,
         probe,
+        generation: std::sync::atomic::AtomicU64::new(1),
     }
 }
 
@@ -348,6 +352,11 @@ impl Rig {
             host,
             attach_within: ATTACH_WITHIN,
             vault_relay: None,
+            generation: self.generation.load(std::sync::atomic::Ordering::SeqCst),
+            endpoint: None,
+            health: None,
+            hello_wait: Duration::from_secs(10),
+            reask: Duration::from_secs(1),
         }
     }
 

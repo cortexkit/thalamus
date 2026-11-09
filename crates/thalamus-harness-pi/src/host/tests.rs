@@ -1659,6 +1659,71 @@ async fn a_hosted_head_keeps_the_previous_runs_stderr() {
     second.shutdown().await.unwrap();
 }
 
+/// A held head's launch is the hosted head's launch, resolved without starting anything:
+/// the same arguments, working folder and environment built from nothing, and an inventory
+/// record that, once a holder names Pi and itself in it, every sweep recognises and leaves
+/// to its live owner.
+#[tokio::test]
+async fn a_held_head_launch_is_the_hosted_launch_with_its_record_left_to_the_holder() {
+    let fixture = Fixture::new(serde_json::json!({}));
+    let launch = fixture.head();
+    let held = prepare_held_head(launch.clone()).await.unwrap();
+    let file = fs::canonicalize(&launch.session_file).unwrap();
+    assert_eq!(held.session_file, file);
+    assert_eq!(
+        held.arguments,
+        [
+            "--mode".to_owned(),
+            "rpc".into(),
+            "--session".into(),
+            file.display().to_string(),
+            "--no-extensions".into(),
+            "-e".into(),
+            fixture.bridge.extension.display().to_string(),
+            "-e".into(),
+            fixture.root.join("auth-package").display().to_string(),
+        ]
+    );
+    assert_eq!(held.working_dir, fixture.config.project_dir);
+    let names: Vec<&str> = held.env.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "PATH",
+            "HOME",
+            "PI_CODING_AGENT_DIR",
+            "THALAMUS_HEAD_DISCOVERY_FILE",
+            "CLAUSTRUM_SUBC_CONNECTION"
+        ]
+    );
+    assert_eq!(held.stderr_log, launch.head_dir.join(STDERR_LOG_FILE));
+    assert_eq!(
+        fs::read_dir(&fixture.config.inventory_dir).unwrap().count(),
+        0,
+        "preparing a held head started or recorded something"
+    );
+
+    // As the holder completes it: a live process as Pi, this process as its owner.
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut record = held.inventory_record.clone();
+    record["process"] = serde_json::to_value(read_identity(child.id()).unwrap().unwrap()).unwrap();
+    record["owner"] =
+        serde_json::to_value(read_identity(std::process::id()).unwrap().unwrap()).unwrap();
+    fs::write(&held.inventory_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let parsed: HostRecord = serde_json::from_value(record).unwrap();
+    assert!(is_our_record(&held.inventory_path, &parsed), "{parsed:?}");
+    let report = sweep(fixture.config.inventory_dir.clone()).await.unwrap();
+    assert!(
+        report.refused.is_empty() && report.orphans.is_empty() && report.removed == 0,
+        "{report:?}"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// A missing session file is refused rather than letting Pi create one, a file that isn't
 /// a Pi session is refused, and a variable the launch sets itself or one that would turn
 /// the extension's launch path on is refused before anything is created.

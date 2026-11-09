@@ -164,6 +164,34 @@ impl Endpoint {
         if !authorized {
             return (StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
         }
+        self.admitted(path, value).await
+    }
+
+    /// A request from a held Pi's extension, which reached the module through the Pi's
+    /// holder (`crate::holder`): the holder checked its own token, so the request speaks for
+    /// that Pi, whose launch token hashes to `hash`. An attach is checked against the Pi's
+    /// launch as any attach is; any other request must name a session bound to that Pi. A
+    /// long poll comes as a `GET` whose question is its query, with a null body.
+    pub async fn exchange_held(&self, hash: &str, path: &str, value: Value) -> (StatusCode, Value) {
+        let (path, value) = match path.split_once('?') {
+            Some((route, query)) if value.is_null() && route == shim_v4::WATCH => {
+                (route.to_owned(), shim_v4::watch_query(query))
+            }
+            _ => (path.to_owned(), value),
+        };
+        if !shim_v4::pi_route(&path) {
+            return (StatusCode::NOT_FOUND, json!({"error":"unknown_route"}));
+        }
+        let session = value["session_id"].as_str().unwrap_or_default();
+        if path != shim_v4::PI_OPEN && !self.host.bound_to(session, hash) {
+            return (StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
+        }
+        self.admitted(&path, value).await
+    }
+
+    /// A request already admitted by its credential.
+    async fn admitted(&self, path: &str, value: Value) -> (StatusCode, Value) {
+        let session = value["session_id"].as_str().unwrap_or_default();
         // Refused before any handler runs, as "module unavailable" rather than as a route's
         // own refusal, so the request reaches nothing in the runner.
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -195,6 +223,15 @@ impl Endpoint {
             );
             self.request(&reference, session, path, value.clone()).await
         };
+        if result == Err(crate::pi_head::RECOVERING) {
+            // A held Pi this module instance hasn't adopted yet: not a refusal, its
+            // extension waits and attaches again.
+            tracing::info!(target: "pi_head", %session, %path, "a held Pi head's attach came before its adoption");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": crate::pi_head::RECOVERING}),
+            );
+        }
         if let Err(reason) = &result {
             // The extension retries some refusals silently, so the module names each one.
             tracing::warn!(target: "pi_head", %session, %path, %reason, "Pi head request refused");
@@ -554,9 +591,11 @@ impl Endpoint {
     }
 
     /// An attach is taken only from a Pi the module started and controls over RPC: it
-    /// names the launch token that Pi was given, on the session file it was started on.
-    /// Every refusal of such an attach is passed to the Pi's supervisor, which stops
-    /// that Pi, so a Pi whose attach failed never runs as an unmanaged head.
+    /// names the launch token that Pi was given, on the session file it was started on,
+    /// compared by the token's hash. Every refusal of such an attach is passed to the Pi's
+    /// supervisor, which logs it and never stops a held Pi for it: only the attach deadline
+    /// of a Pi this instance launched does. An attach of a held Pi this instance hasn't
+    /// adopted yet is answered `503 recovering`.
     async fn open(&self, value: Value) -> Result<Value, &'static str> {
         let session_file = value["session_file"]
             .as_str()
@@ -569,7 +608,9 @@ impl Endpoint {
             return Err("pi_head_not_hosted");
         };
         if let Err(reason) = self.host.check_launch(&launch, &session_file) {
-            self.host.refuse_launch(&launch, reason);
+            if reason != crate::pi_head::RECOVERING {
+                self.host.refuse_launch(&launch, reason);
+            }
             return Err(reason);
         }
         let opened = self.open_launched(&launch, value).await;

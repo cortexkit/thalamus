@@ -16,16 +16,15 @@
 //!   `stale_generation`. A module that has not said `hello` at that generation is refused
 //!   `not_attached`.
 //!
-//! On the attachment the instance reaches its host only through the holder, in three kinds
-//! of call:
+//! On the attachment the instance reaches its host only through the holder, in two kinds of
+//! call:
 //! - `subscribe`: the host's events, from a position the instance last took. The holder
 //!   keeps a bounded buffer of events keyed by position; a position no longer in it, or a
 //!   gap in the holder's own stream, is answered `catch_up`, and the instance reads the
 //!   host's state in full before it goes on.
-//! - `read`: a finite read, forwarded. When a newer instance attaches, the displaced one's
-//!   reads in flight are cancelled and their answers dropped.
-//! - `mutate`: fenced by generation, and kept as an op record (`accepted`, `pending`,
-//!   `done` or `unknown`) under the instance's op id. A later instance asking for the same
+//! - `mutate`: for a host that speaks line records on its stdin and stdout (Pi), one line
+//!   written to its stdin ([`super::rpc`]). Fenced by generation, and kept as an op record
+//!   (`accepted`, `pending`, `done` or `unknown`) under the instance's op id. A later instance asking for the same
 //!   op id gets the record's outcome, never a second send. An op whose outcome the holder
 //!   couldn't confirm is `unknown`, and later work naming the same conflict key is refused
 //!   until the instance `resolve`s it from what the host shows.
@@ -214,15 +213,9 @@ pub enum ToHolder {
         #[serde(default)]
         from: Option<u64>,
     },
-    /// A finite read of the host, answered `reply` with `{status, body}`.
-    Read {
-        id: u64,
-        method: String,
-        path: String,
-        #[serde(default)]
-        body: Option<serde_json::Value>,
-    },
-    /// A mutation of the host, kept as op `op_id`.
+    /// A mutation of the host, kept as op `op_id`: for a host that speaks line records,
+    /// one line (method `LINE`, no path, the record as `body`). A host with a control
+    /// listener is called through the host-call listener instead.
     Mutate {
         #[serde(default)]
         protocol: Option<String>,

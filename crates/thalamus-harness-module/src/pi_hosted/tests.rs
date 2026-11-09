@@ -448,6 +448,11 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
         host: std::sync::Arc::new(crate::pi_head::PiHeadHost::new(ledger).unwrap()),
         attach_within: Duration::from_secs(120),
         vault_relay: None,
+        generation: 1,
+        endpoint: None,
+        health: None,
+        hello_wait: Duration::from_secs(10),
+        reask: Duration::from_secs(1),
     }
 }
 
@@ -658,9 +663,10 @@ exec /bin/cat > /dev/null
         std::fs::read_dir(inventory(data)).map_or(0, |entries| entries.count())
     }
 
-    /// The supervisor starts a listed head, answers an extension's question as cancelled,
-    /// starts the head again after its Pi is killed, stops it once it is removed, and
-    /// stops a running head when the supervisor shuts down. No Pi is left behind.
+    /// The supervisor starts a listed head under its holder, whose extension's question is
+    /// answered cancelled, starts the head again after its Pi is killed, stops it once it
+    /// is removed, and stops a running head when the supervisor shuts down. No Pi is left
+    /// behind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_listed_head_is_kept_running_and_a_removed_one_stopped() {
         use std::os::unix::fs::PermissionsExt;
@@ -727,8 +733,9 @@ printf '%s\n' "$THALAMUS_HEAD_LAUNCH" > "$here/token-$$"
 exec /bin/cat > /dev/null
 "#;
 
-    /// A Pi whose attach hasn't come by the deadline, or is refused, is stopped by
-    /// closing its stdin (Pi's orderly shutdown), and started again with the backoff.
+    /// A Pi this instance launched whose attach hasn't come by the deadline is stopped
+    /// through its holder, which closes its stdin first (Pi's orderly shutdown), and is
+    /// started again with the backoff. A refused attach never stops a held Pi.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_pi_that_doesnt_attach_or_is_refused_is_stopped_and_started_again() {
         use std::os::unix::fs::PermissionsExt;
@@ -759,7 +766,7 @@ exec /bin/cat > /dev/null
         until("the head to start again", || pids(&bin).len() == 2).await;
         hosted.shutdown().await;
 
-        // A refused attach stops Pi at once, long before its deadline would.
+        // A refused attach never stops a held Pi: it runs on until its deadline.
         let patient = settings(&layout, &home, Some("012345678"));
         let host = patient.host.clone();
         let hosted = start_with(patient);
@@ -785,12 +792,12 @@ exec /bin/cat > /dev/null
             host.check_launch(token, session_file).is_ok()
         })
         .await;
-        let refused = std::time::Instant::now();
         host.refuse_launch(token, "fetch_unavailable");
-        until("the refused Pi to stop", || !alive(third)).await;
-        assert!(refused.elapsed() < Duration::from_secs(10));
-        until("the head to start again", || pids(&bin).len() == 4).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(alive(third), "a refused attach stopped the held Pi");
+        assert_eq!(pids(&bin).len(), 3, "a refused attach started another Pi");
         hosted.shutdown().await;
+        assert!(!alive(third), "shutdown left the head running");
         assert_eq!(process_records(&layout.data), 0);
     }
 }

@@ -440,6 +440,7 @@ async fn start_pi(
     connection_file_path: &std::path::Path,
     nonce: Option<&subc_os::LaunchNonce>,
     vault: Option<crate::vault_relay::HostVault>,
+    generation: u64,
 ) -> Result<Pi, Error> {
     let endpoint = crate::pi_head::open::Endpoint::new(
         runner.clone(),
@@ -451,6 +452,10 @@ async fn start_pi(
         Arc::new(crate::pi_head::open::HealthLiveness(health.clone())),
     );
     let discovery = crate::pi_head::open::discovery_path(root);
+    // Every head an earlier instance left running under its holder: its attach waits
+    // (`503 recovering`) until this instance's supervisor adopts it, rather than being
+    // refused as a Pi this instance never started.
+    crate::pi_hosted::recovering(root, &host);
     let listener = crate::pi_head::open::listen(endpoint.clone(), discovery.clone()).await?;
     // Heads listed with `pi-head add` start once the endpoint they attach to listens,
     // and stop before it goes away.
@@ -460,6 +465,9 @@ async fn start_pi(
         config.hosted_heads,
         host,
         vault,
+        generation,
+        Arc::downgrade(&endpoint),
+        health.clone(),
     );
     Ok(Pi {
         hosted,
@@ -591,6 +599,7 @@ async fn run_inner(
                     &connection_file_path,
                     nonce.as_ref(),
                     vault_relay.as_ref().map(|opened| opened.hosts.clone()),
+                    store.epoch(),
                 )
                 .await
                 {

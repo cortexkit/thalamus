@@ -40,6 +40,7 @@
 //! instance can adopt. A missing keeper identity means no keeper or host ran; a missing host
 //! identity means no host ran.
 
+pub(crate) mod attached;
 pub mod client;
 pub mod host_calls;
 mod overrides;
@@ -48,6 +49,7 @@ pub mod process;
 pub mod protocol;
 pub mod proxy;
 pub mod record;
+pub mod rpc;
 pub mod secret;
 
 pub use client::{launch, HolderLaunch, LaunchError, LaunchSpec};

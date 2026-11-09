@@ -1,14 +1,17 @@
 //! Pi heads that the module runs itself, headless.
 //!
 //! For each listed head, the module starts `pi --mode rpc --session <file>
-//! --no-extensions -e <extension> -e <anthropic-auth>` and keeps it running. The module
-//! controls that Pi over Pi's RPC mode ([`rpc`]): it reads from Pi's own events whether
-//! a turn runs, stops turns, and has Pi run each run's model. The Thalamus extension
-//! inside Pi attaches the session through the head discovery file and carries
-//! everything about messages: deliveries, each request's render, and the plan's tools
-//! and system text. An attach names the launch token its Pi was started with
-//! ([`LAUNCH_ENV`]), which ties the session to that Pi's RPC pipe; a Pi whose attach is
-//! refused, or doesn't come, is stopped, so no head runs without the module in control.
+//! --no-extensions -e <extension> -e <anthropic-auth>` under a holder (`crate::holder`),
+//! which keeps Pi running across a module restart, and keeps it running. The module
+//! controls that Pi over Pi's RPC mode ([`rpc`]), carried by its holder attachment: it
+//! reads from Pi's own events whether a turn runs, stops turns, and has Pi run each run's
+//! model. The Thalamus extension inside Pi attaches the session through the head discovery
+//! file and carries everything about messages: deliveries, each request's render, and the
+//! plan's tools and system text. An attach names the launch token its Pi was started with
+//! ([`LAUNCH_ENV`]), which ties the session to that Pi's RPC pipe; the holder's record
+//! keeps the token's hash, so a later module instance that adopts the Pi takes its attach
+//! too. A Pi this instance launched whose attach doesn't come in time is stopped, so no
+//! head runs long without the module in control; a refused attach never stops a Pi.
 //!
 //! The list is a folder of owner-only records in the module's data folder, one per head,
 //! managed by `ck-thalamus-harness pi-head add|remove|list --data <module data folder>`.
@@ -31,7 +34,7 @@ pub mod rpc;
 #[cfg(unix)]
 mod supervise;
 #[cfg(unix)]
-pub use supervise::{start, Hosted};
+pub use supervise::{recovering, start, Hosted};
 
 pub const SUBCOMMAND: &str = "pi-head";
 
@@ -415,12 +418,19 @@ impl Hosted {
 }
 
 #[cfg(not(unix))]
+pub fn recovering(_data: &Path, _host: &crate::pi_head::PiHeadHost) {}
+
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     data: PathBuf,
     _discovery: PathBuf,
     config: Option<crate::config::HostedHeadsConfig>,
     _host: std::sync::Arc<crate::pi_head::PiHeadHost>,
     _vault_relay: Option<crate::vault_relay::HostVault>,
+    _generation: u64,
+    _endpoint: std::sync::Weak<crate::pi_head::open::Endpoint>,
+    _health: std::sync::Arc<crate::health::Health>,
 ) -> Hosted {
     let (records, _) = read_records(&folder(&data));
     if config.is_some() || !records.is_empty() {

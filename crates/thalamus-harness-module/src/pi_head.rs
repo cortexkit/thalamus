@@ -143,10 +143,28 @@ pub enum AttachState {
 
 /// A Pi the module started, known by the launch token it was given.
 struct HostedPi {
-    rpc: Arc<PiRpc>,
+    /// The Pi's RPC pipe; none while the module hasn't adopted the Pi's holder yet (the
+    /// module just started, or the holder doesn't answer), when an attach is answered
+    /// `503 recovering`.
+    rpc: Option<Arc<PiRpc>>,
     /// The session file the module started Pi on.
     session_file: PathBuf,
     attach: tokio::sync::watch::Sender<AttachState>,
+}
+
+/// The answer to an attach of a held Pi the module hasn't adopted yet: the extension waits
+/// and tries again.
+pub(crate) const RECOVERING: &str = "recovering";
+
+/// The hash a launch token is known by: lowercase hex SHA-256 of its text. A held Pi's
+/// holder record keeps only this, so a module instance that adopts the Pi can check its
+/// attach without the token itself ever being written down.
+pub fn launch_hash(token: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 struct Attached {
@@ -413,11 +431,23 @@ impl PiHeadHost {
         session_file: PathBuf,
         rpc: Arc<PiRpc>,
     ) -> tokio::sync::watch::Receiver<AttachState> {
+        self.host_pi_hashed(&launch_hash(token), session_file, rpc)
+    }
+
+    /// As [`Self::host_pi`], for the Pi whose launch token hashes to `hash`
+    /// ([`launch_hash`]): a held Pi a module instance adopted, which knows only the hash
+    /// its holder's record keeps.
+    pub fn host_pi_hashed(
+        &self,
+        hash: &str,
+        session_file: PathBuf,
+        rpc: Arc<PiRpc>,
+    ) -> tokio::sync::watch::Receiver<AttachState> {
         let (attach, state) = tokio::sync::watch::channel(AttachState::Waiting);
         self.hosted.lock().unwrap().insert(
-            token.to_owned(),
+            hash.to_owned(),
             HostedPi {
-                rpc,
+                rpc: Some(rpc),
                 session_file,
                 attach,
             },
@@ -425,10 +455,40 @@ impl PiHeadHost {
         state
     }
 
+    /// A held Pi this module instance hasn't adopted yet, on `session_file`, whose launch
+    /// token hashes to `hash`: its attach is answered `503 recovering`, which its extension
+    /// waits through, until [`Self::host_pi_hashed`] adopts it or [`Self::release_pi_hashed`]
+    /// lets it go.
+    pub fn recovering_pi(&self, hash: &str, session_file: PathBuf) {
+        let (attach, _) = tokio::sync::watch::channel(AttachState::Waiting);
+        self.hosted.lock().unwrap().insert(
+            hash.to_owned(),
+            HostedPi {
+                rpc: None,
+                session_file,
+                attach,
+            },
+        );
+    }
+
+    /// Whether Pi session `session` is attached and bound to the Pi whose launch token
+    /// hashes to `hash`.
+    pub(crate) fn bound_to(&self, session: &str, hash: &str) -> bool {
+        self.attached.lock().unwrap().values().any(|current| {
+            current.session.0 == session
+                && current.rpc.as_ref().is_some_and(|(bound, _)| bound == hash)
+        })
+    }
+
     /// The Pi started with `token` is stopping or gone: its session's state is unknown
     /// until a Pi attaches it again, and what was handed to it and never landed has an
     /// unknown outcome ([`Self::abandon_handed`]).
     pub fn release_pi(&self, token: &str) {
+        self.release_pi_hashed(&launch_hash(token));
+    }
+
+    /// As [`Self::release_pi`], for the Pi whose launch token hashes to `hash`.
+    pub fn release_pi_hashed(&self, token: &str) {
         self.hosted.lock().unwrap().remove(token);
         let released: Vec<(String, BTreeMap<String, Handed>)> = {
             let mut attached = self.attached.lock().unwrap();
@@ -481,11 +541,17 @@ impl PiHeadHost {
         }
     }
 
-    /// Whether `token` names a Pi the module started on `session_file`. A refusal
-    /// reason otherwise.
+    /// Whether `token` names a Pi the module started on `session_file`, compared by the
+    /// token's hash. A refusal reason otherwise, or [`RECOVERING`] for a held Pi the module
+    /// hasn't adopted yet.
     pub(crate) fn check_launch(&self, token: &str, session_file: &str) -> Result<(), &'static str> {
         let hosted = self.hosted.lock().unwrap();
-        let pi = hosted.get(token).ok_or("pi_head_not_hosted")?;
+        let pi = hosted
+            .get(&launch_hash(token))
+            .ok_or("pi_head_not_hosted")?;
+        if pi.rpc.is_none() {
+            return Err(RECOVERING);
+        }
         // Tests that let Pi make a new session file can't name it before Pi starts.
         #[cfg(test)]
         if pi.session_file.as_os_str().is_empty() {
@@ -504,7 +570,7 @@ impl PiHeadHost {
     /// The module refused the attach of the Pi started with `token`: its supervisor
     /// stops it.
     pub(crate) fn refuse_launch(&self, token: &str, reason: &str) {
-        if let Some(pi) = self.hosted.lock().unwrap().get(token) {
+        if let Some(pi) = self.hosted.lock().unwrap().get(&launch_hash(token)) {
             pi.attach
                 .send_replace(AttachState::Refused(reason.to_owned()));
         }
@@ -535,10 +601,12 @@ impl PiHeadHost {
         session: &SessionId,
         cwd: &str,
     ) -> Result<(), crate::Error> {
+        let token = launch_hash(token);
+        let token = token.as_str();
         let (rpc, attach) = {
             let hosted = self.hosted.lock().unwrap();
             let pi = hosted.get(token).ok_or("pi_head_not_hosted")?;
-            (pi.rpc.clone(), pi.attach.clone())
+            (pi.rpc.clone().ok_or(RECOVERING)?, pi.attach.clone())
         };
         let (reference, abandoned) = {
             let mut attached = self.attached.lock().unwrap();

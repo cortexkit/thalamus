@@ -6,11 +6,12 @@
 //! thread lives as long as the holder), and only then starts the async runtime that serves
 //! the control listener, the plugin listener and the host's event stream.
 
-use super::host_calls::{CallError, ControlSpec, HostControl};
+use super::host_calls::{ControlSpec, HostControl};
 use super::overrides;
 use super::plugin::{PluginAnswer, PluginLink};
 use super::protocol::{self, code, ExitNotice, FromHolder, OpRecord, OpState, ToHolder};
 use super::record::{self, ExitReason, HostEntry, KeeperEntry, RecordWriter};
+use super::rpc::{Rpc, Written};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, Write};
@@ -72,10 +73,33 @@ pub struct HolderSpec {
     /// How the holder reaches the host's own control listener.
     #[serde(default)]
     pub control: Option<ControlSpec>,
-    /// The host's inventory record, written once the host announced its listener.
+    /// The host's inventory record, written once the host announced its listener, or once
+    /// it runs for a host that announces none.
     #[serde(default)]
     pub inventory: Option<InventorySpec>,
+    /// The host speaks line records on its stdin and stdout (Pi in RPC mode): the holder
+    /// keeps both ([`super::rpc`]).
+    #[serde(default)]
+    pub rpc: bool,
+    /// The hosted Pi head the host is: set in its environment as `THALAMUS_MANAGED_HEAD`,
+    /// the marker its extension never removes.
+    #[serde(default)]
+    pub managed_head: Option<String>,
+    /// Where the host's stderr goes, capped, instead of the holder's host log.
+    #[serde(default)]
+    pub stderr: Option<StderrLog>,
 }
+
+/// A host's stderr log, kept to its first `limit` bytes; the rest is read and dropped, so the
+/// host never waits on a full pipe.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StderrLog {
+    pub path: PathBuf,
+    pub limit: usize,
+}
+
+/// The variable naming a hosted Pi head in its own environment.
+pub const MANAGED_HEAD_VARIABLE: &str = "THALAMUS_MANAGED_HEAD";
 
 /// A host's record in its launcher's own inventory (OpenCode 2's `hosts/` folder), which
 /// every build, earlier ones included, reads before it starts a host on the same state. The
@@ -90,16 +114,20 @@ pub struct InventorySpec {
     pub record: serde_json::Value,
 }
 
-/// The record `spec` asks for, completed with the host, its owner and its port.
+/// The record `spec` asks for, completed with the host, its owner and, for a host that
+/// announced one, its port.
 fn inventory_record(
     spec: &InventorySpec,
     host: &ProcessIdentity,
     owner: &ProcessIdentity,
-    port: u16,
+    port: Option<u16>,
 ) -> serde_json::Value {
     let mut record = spec.record.clone();
     record["process"] = serde_json::to_value(host).unwrap_or_default();
     record["owner"] = serde_json::to_value(owner).unwrap_or_default();
+    let Some(port) = port else {
+        return record;
+    };
     record["port"] = serde_json::json!(port);
     if let Some(arguments) = record["arguments"].as_array_mut() {
         for argument in arguments {
@@ -196,14 +224,14 @@ fn run_inner() -> io::Result<i32> {
         Some(_) => Some(std::net::TcpListener::bind(("127.0.0.1", 0))?),
         None => None,
     };
-    let (watch, control) = launch_host(&spec, &writer, plugin_env)?;
+    let launched = launch_host(&spec, &writer, plugin_env)?;
     overrides::pause("holder:after_start");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
     runtime.block_on(serve(
-        spec, writer, secret, listener, watch, control, plugin, proxy,
+        spec, writer, secret, listener, launched, plugin, proxy,
     ))
 }
 
@@ -241,6 +269,14 @@ fn capture(pid: u32) -> io::Result<ProcessIdentity> {
     Ok(identity)
 }
 
+/// What [`launch_host`] started.
+struct LaunchedHost {
+    watch: OwnerWatch,
+    control: Option<HostControl>,
+    /// The host's stdin and stdout, for a host that speaks line records on them.
+    rpc: Option<(std::process::ChildStdin, std::process::ChildStdout)>,
+}
+
 /// Launch the keeper, then the host under it, recording each before the next step: the
 /// keeper before it forks the host, the host before it runs. Runs on the main thread.
 /// `plugin` is the plugin listener's address and token for the host's environment.
@@ -248,19 +284,23 @@ fn launch_host(
     spec: &HolderSpec,
     writer: &RecordWriter,
     plugin: Option<(String, String)>,
-) -> io::Result<(OwnerWatch, Option<HostControl>)> {
+) -> io::Result<LaunchedHost> {
     let mut command = std::process::Command::new(&spec.program);
     command.args(&spec.args);
     if spec.env_clear {
         command.env_clear();
     }
     command.envs(&spec.env);
+    if let Some(head) = &spec.managed_head {
+        command.env(MANAGED_HEAD_VARIABLE, head);
+    }
     let mut inherited = Vec::new();
     let mut secrets = Vec::new();
     if let (Some(link), Some((url, token))) = (&spec.plugin_link, &plugin) {
         command.env(&link.url_variable, url);
         secrets.push(token.clone());
         match &link.token_fd_variable {
+            _ if link.withhold_token => {}
             Some(variable) => {
                 use std::os::fd::AsRawFd;
                 let pipe = token_pipe(token)?;
@@ -294,16 +334,25 @@ fn launch_host(
     };
     // The host's own stdio: the holder's stdout and stderr are the module's pipe and log,
     // which the host must never hold. A host with a control listener announces it on its
-    // stdout, a pipe the holder reads and copies to the log.
+    // stdout, a pipe the holder reads and copies to the log; a host that speaks line
+    // records has both its stdin and stdout piped to the holder.
     let announced = spec.control.is_some();
     command
-        .stdin(std::process::Stdio::null())
-        .stdout(if announced {
+        .stdin(if spec.rpc {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(if announced || spec.rpc {
             std::process::Stdio::piped()
         } else {
             log.try_clone()?.into()
         })
-        .stderr(log.try_clone()?);
+        .stderr(if spec.stderr.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            log.try_clone()?.into()
+        });
     let executable = thalamus_host_supervisor::self_executable()?;
     let identity = thalamus_host_supervisor::module_build_identity()?;
     let options = WatchOptions {
@@ -331,6 +380,23 @@ fn launch_host(
     // Only the keeper, and the host after it, keep the plugin's token pipe.
     drop(inherited);
     let output = keeper.stdout.take();
+    let input = keeper.stdin.take();
+    if let (Some(stderr), Some(log)) = (keeper.stderr.take(), &spec.stderr) {
+        let file = {
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(&log.path)?
+        };
+        let limit = log.limit;
+        std::thread::Builder::new()
+            .name("holder-host-stderr".into())
+            .spawn(move || copy_capped(stderr, file, limit))?;
+    }
     let mut watch = prepared.finish_keeper(keeper)?;
     let keeper = capture(
         watch
@@ -355,6 +421,18 @@ fn launch_host(
     })?;
     overrides::pause("holder:after_host_record");
     watch.start()?;
+    if spec.rpc {
+        let (Some(input), Some(output)) = (input, output) else {
+            return Err(io::Error::other(
+                "the host's stdin and stdout were not piped",
+            ));
+        };
+        return Ok(LaunchedHost {
+            watch,
+            control: None,
+            rpc: Some((input, output)),
+        });
+    }
     let control = match (&spec.control, output, password) {
         (Some(control), Some(output), Some(password)) => Some(HostControl::follow(
             output,
@@ -365,7 +443,33 @@ fn launch_host(
         )),
         _ => None,
     };
-    Ok((watch, control))
+    Ok(LaunchedHost {
+        watch,
+        control,
+        rpc: None,
+    })
+}
+
+/// Copy the host's stderr to `log`, keeping its first `limit` bytes and reading on past
+/// them, so the host never blocks on a full pipe.
+fn copy_capped(mut stderr: std::process::ChildStderr, mut log: std::fs::File, limit: usize) {
+    use std::io::Read;
+    let mut written = 0;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match stderr.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                let count = n.min(limit - written);
+                if count > 0 && log.write_all(&buffer[..count]).is_ok() {
+                    written += count;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = log.sync_all();
 }
 
 /// The instance attached now.
@@ -414,6 +518,8 @@ pub(super) struct Holder {
     /// Signalled once the holder may exit.
     done: tokio::sync::Notify,
     control: Option<HostControl>,
+    /// The host's stdin, for a host that speaks line records.
+    rpc: Option<Arc<Rpc>>,
     /// The host-call listener's grants, for a host with a control listener.
     proxy: Option<Arc<super::proxy::Proxy>>,
     /// The host's inventory record, for a launcher that keeps one.
@@ -455,8 +561,11 @@ impl Holder {
     }
 
     /// Have the keeper stop the host, for `reason`: SIGTERM to the host's pid, SIGKILL 500 ms
-    /// later, then reap. The host's end is then reported by the watcher like any other.
-    fn stop_host(&self, reason: ExitReason) {
+    /// later, then reap. The host's end is then reported by the watcher like any other. A
+    /// host that speaks line records has its stdin closed first, its own orderly shutdown,
+    /// and the keeper's ladder follows only if it is still running [`super::rpc::STDIN_GRACE`]
+    /// later.
+    fn stop_host(self: &Arc<Self>, reason: ExitReason) {
         {
             let mut state = self.state();
             if state.stopping.is_some() || state.ended {
@@ -464,10 +573,44 @@ impl Holder {
             }
             state.stopping = Some(reason);
         }
+        if let Some(rpc) = self.rpc.clone() {
+            let holder = self.clone();
+            tokio::spawn(async move {
+                rpc.close_stdin().await;
+                let deadline = tokio::time::Instant::now() + super::rpc::STDIN_GRACE;
+                while tokio::time::Instant::now() < deadline && !holder.state().ended {
+                    tokio::time::sleep(WATCH_POLL).await;
+                }
+                if !holder.state().ended {
+                    holder.close_owner();
+                }
+            });
+            return;
+        }
+        self.close_owner();
+    }
+
+    /// Have the keeper run its ladder on the host now.
+    fn close_owner(&self) {
         self.watch
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .close_owner();
+    }
+
+    /// One of the host's lines, for a host that speaks line records: an event, and a
+    /// question the holder answers cancelled itself while no instance is attached to.
+    fn host_line(self: &Arc<Self>, line: String) {
+        let question = self.rpc.as_ref().and_then(|rpc| rpc.asked(&line));
+        self.push_event(Some(line));
+        let detached = self.state().attached.is_none();
+        if let (Some(id), Some(rpc)) = (question, self.rpc.clone()) {
+            if detached {
+                tokio::spawn(async move { rpc.cancel(id).await });
+            } else {
+                rpc.keep_open(&id);
+            }
+        }
     }
 
     /// A host event, or a break in the stream (`None`): keep it under the next position,
@@ -610,9 +753,9 @@ impl Holder {
         self.control.as_ref()
     }
 
-    /// Write the host's inventory record, now that it announced `port`, unless the host
-    /// already ended.
-    fn write_inventory(&self, port: u16) {
+    /// Write the host's inventory record, now that it announced `port` (or runs, for a host
+    /// that announces none), unless the host already ended.
+    fn write_inventory(&self, port: Option<u16>) {
         let Some(spec) = &self.inventory else {
             return;
         };
@@ -703,42 +846,49 @@ impl Holder {
         path: String,
         body: Option<serde_json::Value>,
     ) -> Result<OpRecord, (&'static str, String)> {
-        let Some(_) = &self.control else {
-            return Err((code::HOST_UNREACHABLE, "this host takes no calls".into()));
+        let Some(rpc) = self.rpc.clone() else {
+            // A host with a control listener is called through the host-call listener,
+            // which keeps the same op records ([`super::proxy`]).
+            return Err((
+                code::HOST_UNREACHABLE,
+                "this host's calls go through its host-call listener".into(),
+            ));
+        };
+        let line = match (method.as_str(), path.as_str(), body) {
+            ("LINE", "", Some(body)) => body.to_string(),
+            _ => {
+                return Err((
+                    code::BAD_REQUEST,
+                    "a mutation of this host is one line: method LINE, no path, a body".into(),
+                ))
+            }
         };
         if self.admit_op(&op_id, fingerprint, conflict)? {
             // Its own task: a handover never cancels a mutation in flight.
             let holder = self.clone();
             let op = op_id.clone();
-            tokio::spawn(async move { holder.send_op(op, method, path, body).await });
+            tokio::spawn(async move { holder.send_line(&rpc, op, line).await });
         }
         Ok(self.settled(&op_id).await)
     }
 
-    async fn send_op(
-        &self,
-        op_id: String,
-        method: String,
-        path: String,
-        body: Option<serde_json::Value>,
-    ) {
+    /// Write op `op_id`'s line to the host's stdin: `done` once written whole, `done` with
+    /// `not_sent` when none of it was, `unknown` when only part of it may have been.
+    async fn send_line(&self, rpc: &Rpc, op_id: String, line: String) {
         self.set_op(&op_id, OpState::Pending, None);
-        let Some(control) = &self.control else {
-            return;
-        };
-        match control.call(&method, &path, body.as_ref()).await {
-            Ok((status, answer)) => self.set_op(
+        match rpc.write_line(&line).await {
+            Written::Done => self.set_op(
                 &op_id,
                 OpState::Done,
-                Some(serde_json::json!({"status": status, "body": answer})),
+                Some(serde_json::json!({"written": true})),
             ),
             // It never reached the host, so it did nothing: a definite failure.
-            Err(CallError::NotSent(why)) => self.set_op(
+            Written::NotSent(why) => self.set_op(
                 &op_id,
                 OpState::Done,
-                Some(serde_json::json!({"error": "not_sent", "message": why})),
+                Some(serde_json::json!({"error": code::NOT_SENT, "message": why})),
             ),
-            Err(CallError::Lost(why)) => self.set_op(
+            Written::Lost(why) => self.set_op(
                 &op_id,
                 OpState::Unknown,
                 Some(serde_json::json!({"error": "lost", "message": why})),
@@ -867,17 +1017,24 @@ impl Holder {
 
 // Every argument is one of the holder's parts, each made on the main thread before the
 // runtime starts.
-#[allow(clippy::too_many_arguments)]
 async fn serve(
     spec: HolderSpec,
     writer: RecordWriter,
     secret: String,
     listener: std::net::TcpListener,
-    watch: OwnerWatch,
-    control: Option<HostControl>,
+    launched: LaunchedHost,
     plugin: Option<(std::net::TcpListener, String)>,
     proxy: Option<std::net::TcpListener>,
 ) -> io::Result<i32> {
+    let LaunchedHost {
+        watch,
+        control,
+        rpc,
+    } = launched;
+    let (rpc, stdout) = match rpc {
+        Some((stdin, stdout)) => (Some(Arc::new(Rpc::new(stdin)?)), Some(stdout)),
+        None => (None, None),
+    };
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let proxy = match proxy {
@@ -905,6 +1062,7 @@ async fn serve(
         }),
         done: tokio::sync::Notify::new(),
         control,
+        rpc,
         ops: Mutex::new(BTreeMap::new()),
         ops_changed: tokio::sync::Notify::new(),
     });
@@ -920,8 +1078,16 @@ async fn serve(
         let holder = holder.clone();
         tokio::spawn(async move {
             if let Some(port) = control.announced_port().await {
-                holder.write_inventory(port);
+                holder.write_inventory(Some(port));
             }
+        });
+    }
+    if let Some(stdout) = stdout {
+        // A host that speaks line records announces nothing: it runs once recorded.
+        holder.write_inventory(None);
+        let holder = holder.clone();
+        tokio::spawn(async move {
+            super::rpc::follow(stdout, |line| holder.host_line(line)).await;
         });
     }
     if let Some(path) = spec.control.as_ref().and_then(|c| c.events_path.clone()) {
@@ -1201,10 +1367,7 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
             };
             answer_and_close(&mut write, answer).await;
         }
-        ToHolder::Subscribe { .. }
-        | ToHolder::Read { .. }
-        | ToHolder::Op { .. }
-        | ToHolder::Resolve { .. } => {
+        ToHolder::Subscribe { .. } | ToHolder::Op { .. } | ToHolder::Resolve { .. } => {
             answer_and_close(
                 &mut write,
                 refused(code::BAD_REQUEST, "this request needs an attachment"),
@@ -1215,14 +1378,12 @@ async fn connection(holder: Arc<Holder>, stream: tokio::net::TcpStream) {
 }
 
 /// A request on the attachment `connection`: answered at once, or by a task that sends its
-/// answer through `replies`. Read tasks join `reads`, which the attachment cancels when it
-/// ends, so a displaced instance's reads stop and their answers are never sent.
+/// answer through `replies`.
 fn on_attachment(
     holder: &Arc<Holder>,
     connection: u64,
     request: ToHolder,
     replies: &mpsc::UnboundedSender<FromHolder>,
-    reads: &mut Vec<tokio::task::AbortHandle>,
 ) -> Option<FromHolder> {
     match request {
         ToHolder::Stop {
@@ -1239,30 +1400,6 @@ fn on_attachment(
         }
         ToHolder::Subscribe { from } => {
             holder.subscribe(connection, from);
-            None
-        }
-        ToHolder::Read {
-            id,
-            method,
-            path,
-            body,
-        } => {
-            let (holder, replies) = (holder.clone(), replies.clone());
-            let task = tokio::spawn(async move {
-                let answer = match &holder.control {
-                    None => refused_id(code::HOST_UNREACHABLE, "this host takes no calls", id),
-                    Some(control) => match control.call(&method, &path, body.as_ref()).await {
-                        Ok((status, body)) => FromHolder::Reply {
-                            id,
-                            result: serde_json::json!({"status": status, "body": body}),
-                        },
-                        Err(error) => refused_id(code::HOST_UNREACHABLE, error.to_string(), id),
-                    },
-                };
-                let _ = replies.send(answer);
-            });
-            reads.retain(|read| !read.is_finished());
-            reads.push(task.abort_handle());
             None
         }
         ToHolder::Mutate {
@@ -1331,7 +1468,7 @@ fn on_attachment(
 
 /// A fenced stop: refused below or above the attached generation, otherwise the host is
 /// stopped with the keeper's ladder.
-fn stop(holder: &Holder, id: Option<u64>, reason: &str, generation: u64) -> FromHolder {
+fn stop(holder: &Arc<Holder>, id: Option<u64>, reason: &str, generation: u64) -> FromHolder {
     if let Err((code, message)) = holder.fence(generation) {
         return refused(code, message);
     }
@@ -1424,7 +1561,6 @@ async fn attach(
             },
         )
     };
-    let mut reads: Vec<tokio::task::AbortHandle> = Vec::new();
     let delivers_exit = matches!(&welcome, FromHolder::Welcome { exit: Some(_), .. });
     if protocol::send(&mut write, &welcome).await.is_err() {
         detach(&holder, connection);
@@ -1460,16 +1596,13 @@ async fn attach(
                     Ok(Some(request)) => request,
                     Ok(None) | Err(_) => break,
                 };
-                if let Some(answer) = on_attachment(&holder, connection, request, &sender, &mut reads) {
+                if let Some(answer) = on_attachment(&holder, connection, request, &sender) {
                     if protocol::send(&mut write, &answer).await.is_err() {
                         break;
                     }
                 }
             }
         }
-    }
-    for read in reads {
-        read.abort();
     }
     detach(&holder, connection);
 }
@@ -1489,6 +1622,10 @@ fn detach(holder: &Holder, connection: u64) {
         // module is recovering, as a new request would be told.
         for (_, pending) in std::mem::take(&mut state.plugin_pending) {
             let _ = pending.reply.send(PluginAnswer::recovering());
+        }
+        // Questions the host asked that the instance didn't answer: no one will now.
+        if let Some(rpc) = holder.rpc.clone() {
+            tokio::spawn(async move { rpc.cancel_open().await });
         }
     }
 }

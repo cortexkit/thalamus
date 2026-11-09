@@ -638,6 +638,89 @@ pub async fn start_head(launch: HeadLaunch) -> Result<(PiHost, PiStdio), HostErr
     .map_err(|e| HostError::Worker(e.to_string()))?
 }
 
+/// A hosted head's launch resolved and checked as [`start_head`] resolves it, for a holder
+/// to start: nothing is spawned here. The holder runs [`Self::executable`] with exactly
+/// [`Self::arguments`] and [`Self::env`] (and nothing of its own environment) in
+/// [`Self::working_dir`], owns Pi's stdin and stdout, and writes [`Self::inventory_record`]
+/// to [`Self::inventory_path`] once Pi runs, naming Pi as `process` and itself as `owner`, so
+/// every build's sweep finds a held Pi and leaves it to its live owner.
+#[derive(Clone, Debug)]
+pub struct HeldHeadLaunch {
+    pub executable: PathBuf,
+    pub arguments: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub working_dir: PathBuf,
+    /// The session file Pi resumes, canonical.
+    pub session_file: PathBuf,
+    pub session_id: String,
+    /// Where Pi's stderr is kept, capped at `stderr_limit` bytes; the previous run's is
+    /// kept beside it.
+    pub stderr_log: PathBuf,
+    pub stderr_limit: usize,
+    pub inventory_path: PathBuf,
+    /// Pi's [`HostRecord`] without `process` and `owner`, which the holder fills in.
+    pub inventory_record: serde_json::Value,
+}
+
+/// Resolve and check a hosted head's launch for a holder to start ([`HeldHeadLaunch`]): the
+/// checks [`start_head`] makes, the sweep of records left by dead owners included, with no
+/// child started. Every variable must be UTF-8, since the holder takes its launch as JSON.
+pub async fn prepare_held_head(launch: HeadLaunch) -> Result<HeldHeadLaunch, HostError> {
+    validate_head(&launch)?;
+    let prepared = tokio::time::timeout(
+        STARTUP_BUDGET,
+        tokio::task::spawn_blocking(move || prepare_head(launch)),
+    )
+    .await
+    .map_err(|_| HostError::StartupTimeout)?
+    .map_err(|e| HostError::Worker(e.to_string()))??;
+    let env = prepared
+        .env
+        .into_iter()
+        .map(
+            |(name, value)| match (name.into_string(), value.into_string()) {
+                (Ok(name), Ok(value)) => Ok((name, value)),
+                _ => Err(HostError::InvalidLaunch(
+                    "a held head's variables must be UTF-8".into(),
+                )),
+            },
+        )
+        .collect::<Result<Vec<_>, _>>()?;
+    let session_file = prepared
+        .arguments
+        .get(3)
+        .map(PathBuf::from)
+        .ok_or_else(|| HostError::Worker("the head's arguments name no session file".into()))?;
+    let launch = random_hex(32);
+    let inventory_path = prepared
+        .inventory_dir
+        .join(format!("{RECORD_PREFIX}{launch}.json"));
+    let inventory_record = serde_json::json!({
+        "module": MODULE,
+        "schema": 1,
+        "launch": launch,
+        "executable": prepared.executable,
+        "arguments": prepared.arguments,
+        "working_dir": prepared.project_dir,
+        "session_id": prepared.session_id,
+        "launch_dir": prepared.launch_dir,
+        "agent_dir": prepared.agent_dir,
+        "session_dir": prepared.session_dir,
+    });
+    Ok(HeldHeadLaunch {
+        executable: prepared.executable,
+        arguments: prepared.arguments,
+        env,
+        working_dir: prepared.project_dir,
+        session_file,
+        session_id: prepared.session_id,
+        stderr_log: prepared.launch_dir.join(STDERR_LOG_FILE),
+        stderr_limit: STDERR_LOG_LIMIT,
+        inventory_path,
+        inventory_record,
+    })
+}
+
 fn validate_head(launch: &HeadLaunch) -> Result<(), HostError> {
     let invalid = |what: String| Err(HostError::InvalidLaunch(what));
     for path in [

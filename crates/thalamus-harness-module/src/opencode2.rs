@@ -1681,6 +1681,7 @@ impl Opencode2Host {
                 url_variable: launcher::BRIDGE_URL_VARIABLE.into(),
                 token_variable: String::new(),
                 token_fd_variable: Some(launcher::BRIDGE_TOKEN_FD_VARIABLE.into()),
+                withhold_token: false,
             }),
             control: Some(crate::holder::host_calls::ControlSpec {
                 username: launcher::SERVER_USERNAME.into(),
@@ -1691,6 +1692,8 @@ impl Opencode2Host {
                 path: prepared.inventory_path.clone(),
                 record: prepared.inventory_record.clone(),
             }),
+            rpc: false,
+            stderr: None,
         };
         let image = crate::holder::image().map_err(|error| unavailable(&error))?;
         let data = self.data_root.clone();

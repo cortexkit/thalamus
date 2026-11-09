@@ -40,6 +40,12 @@ pub struct LaunchSpec {
     /// The host's record in its launcher's own inventory, for a launcher that keeps one.
     #[serde(default)]
     pub inventory: Option<super::process::InventorySpec>,
+    /// The host speaks line records on its stdin and stdout, which the holder keeps.
+    #[serde(default)]
+    pub rpc: bool,
+    /// Where the host's stderr goes, capped, instead of the holder's host log.
+    #[serde(default)]
+    pub stderr: Option<super::process::StderrLog>,
 }
 
 #[derive(Debug)]
@@ -178,6 +184,9 @@ pub fn launch(
             plugin_link: spec.plugin_link.clone(),
             control: spec.control.clone(),
             inventory: spec.inventory.clone(),
+            rpc: spec.rpc,
+            managed_head: spec.pi.as_ref().map(|pi| pi.head.clone()),
+            stderr: spec.stderr.clone(),
         };
         let mut stdin = child
             .stdin
@@ -597,6 +606,16 @@ impl AttachmentWriter {
         Ok(protocol::send(&mut self.writer, &ToHolder::Subscribe { from }).await?)
     }
 
+    /// Send `mutation` at this attachment's generation; answers the request's id, which
+    /// its op record comes back under.
+    pub async fn mutate(&mut self, mutation: Mutation) -> Result<u64, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let message = mutation.message(id, self.generation, None);
+        protocol::send(&mut self.writer, &message).await?;
+        Ok(id)
+    }
+
     /// Answer plugin request `id` at this attachment's generation.
     pub async fn plugin_response(
         &mut self,
@@ -697,23 +716,6 @@ impl Attachment {
     /// they arrive through [`Self::next`].
     pub async fn subscribe(&mut self, from: Option<u64>) -> Result<(), ClientError> {
         Ok(protocol::send(&mut self.writer, &ToHolder::Subscribe { from }).await?)
-    }
-
-    /// A finite read of the host: its status and answer.
-    pub async fn read(
-        &mut self,
-        method: &str,
-        path: &str,
-        body: Option<serde_json::Value>,
-    ) -> Result<serde_json::Value, ClientError> {
-        let id = self.take_id();
-        let message = ToHolder::Read {
-            id,
-            method: method.into(),
-            path: path.into(),
-            body,
-        };
-        self.request(id, message).await
     }
 
     /// A mutation, kept as an op record, at this attachment's generation.
