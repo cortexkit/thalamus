@@ -1,9 +1,11 @@
 //! The relay with real hosts: an auth plugin inside a real OpenCode 2.2.3 server (and, in
 //! `pi_hosted/tests/real.rs`, inside a real Pi 1.5.0 head) takes its client from the vault
-//! accessor the host's Thalamus plugin installs, lists and reads its share through the
+//! accessor the host's Thalamus plugins install, lists and reads its share through the
 //! relay, gets the vault's receipt field for field, and is refused a credential outside
-//! its share. The relay is switched on through the module's own wiring
-//! ([`super::open_for_hosts`]); the only stand-in is the vault behind it.
+//! its share. On OpenCode 2 the accessor is there while the auth plugins load, and in the
+//! logins the module runs before the server starts. The relay is switched on through the
+//! module's own wiring ([`super::open_for_hosts`]); the only stand-in is the vault behind
+//! it.
 
 use super::stand_in::{self, StandIn};
 use super::vault::Service;
@@ -214,4 +216,249 @@ export default {
     host.shutdown().await;
     drop(relay);
     check(&seen, &vault);
+}
+
+/// A stand-in auth plugin whose OpenCode 2 login method needs no browser, as common-auth's
+/// vault method: integration `vault-probe`, method `vault-probe-vault`. The login completes
+/// once the plugin has listed anthropic-auth's share through the vault accessor; without
+/// the accessor it fails, as common-auth's `connectVaultHost` does. Either way it writes
+/// what it saw to the file `VAULT_LOGIN_TEST_REPORT` names.
+const LOGIN_STAND_IN: &str = r#"import { writeFileSync } from "node:fs";
+
+const report = process.env.VAULT_LOGIN_TEST_REPORT;
+const METHOD = "vault-probe-vault";
+
+async function connect() {
+  const accessor = globalThis[Symbol.for("cortexkit.vault")];
+  if (typeof accessor !== "function") {
+    writeFileSync(report, JSON.stringify({ failed: "the host installed no vault accessor" }));
+    throw new Error("Claustrum scoped operation unavailable: the host installed no vault accessor");
+  }
+  const client = accessor("anthropic-auth");
+  try {
+    const listed = (await client.listScoped()).rows.map((row) => row.id);
+    writeFileSync(report, JSON.stringify({ listed }));
+  } finally {
+    client.close();
+  }
+  const secret = "vault-login-stand-in.placeholder";
+  return { type: "oauth", methodID: METHOD, access: secret, refresh: secret, expires: Date.now() + 3_600_000 };
+}
+
+export default {
+  id: "vault-login-stand-in",
+  async setup(ctx) {
+    await ctx.integration.transform((editor) => {
+      editor.method.update({
+        integrationID: "vault-probe",
+        method: { id: METHOD, type: "oauth", label: "Vault" },
+        authorize: async () => ({ url: "", instructions: "No browser sign-in.", mode: "auto", callback: connect() }),
+      });
+    });
+  },
+};
+"#;
+
+/// A stand-in auth plugin that reaches the vault while it loads, as openai-auth does at
+/// start. Its first setup notes whether the accessor is installed and lists
+/// anthropic-auth's share through it. From then on it counts every later install over the
+/// accessor and checks that the accessor plugins see is still that one, writing all of it
+/// to the file `VAULT_SETUP_TEST_REPORT` names every 100 ms.
+const SETUP_STAND_IN: &str = r#"import { writeFileSync } from "node:fs";
+
+const ACCESSOR = Symbol.for("cortexkit.vault");
+const report = process.env.VAULT_SETUP_TEST_REPORT;
+let started = false;
+
+export default {
+  id: "vault-setup-stand-in",
+  async setup() {
+    if (started) return;
+    started = true;
+    const seen = { at_setup: typeof globalThis[ACCESSOR] === "function" };
+    if (seen.at_setup) {
+      const client = globalThis[ACCESSOR]("anthropic-auth");
+      try {
+        seen.listed = (await client.listScoped()).rows.map((row) => row.id);
+      } catch (error) {
+        seen.failed = String(error?.code ?? error);
+      } finally {
+        client.close();
+      }
+    }
+    const first = globalThis[ACCESSOR];
+    let current = first;
+    let installs = 0;
+    Object.defineProperty(globalThis, ACCESSOR, {
+      configurable: true,
+      get: () => current,
+      set: (value) => {
+        installs += 1;
+        current = value;
+      },
+    });
+    const write = () => writeFileSync(report, JSON.stringify({
+      ...seen,
+      installs_after_setup: installs,
+      same_accessor: typeof first === "function" && current === first,
+    }));
+    write();
+    setInterval(write, 100).unref?.();
+  },
+};
+"#;
+
+/// The module's OpenCode 2 host with the vault relay switched on, a stand-in vault behind
+/// it, and the stand-in auth plugin `source` loaded with `hosts`' variables and logins.
+fn relayed_host(
+    root: &Path,
+    source: &str,
+    mut hosts: crate::opencode2::Hosts,
+) -> (crate::opencode2::Opencode2Host, super::Relay, Arc<StandIn>) {
+    let executable = std::path::PathBuf::from(
+        std::env::var_os("THALAMUS_OPENCODE2_BIN")
+            .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.2.3"),
+    );
+    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::fs::write(
+        root.join("config.json"),
+        r#"{"vault_relay": {"enabled": true}}"#,
+    )
+    .unwrap();
+    let plugin = root.join("stand-in-auth");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("package.json"),
+        r#"{"name": "vault-relay-stand-in-auth", "private": true, "type": "module", "main": "./index.mjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(plugin.join("index.mjs"), source).unwrap();
+    hosts.plugins = vec![plugin];
+    let (_, ledger) = crate::tests::open(&root.join("store.db"));
+    let host = crate::opencode2::Opencode2Host::new(
+        ledger,
+        crate::opencode2::Config {
+            executable,
+            plugin: repo.join("opencode2-plugin/thalamus"),
+            providers: json!({}),
+            hosts,
+        },
+        root,
+    );
+    let vault = StandIn::new();
+    let shared = vault.clone();
+    let relay = super::open_for_hosts(
+        root,
+        move || -> Arc<dyn super::Vault> { shared },
+        Some(&host),
+    )
+    .unwrap()
+    .expect("the configuration turns the relay on")
+    .relay
+    .expect("the relay started");
+    // The plugin's link to the module's head endpoint: no session runs, so nothing calls it.
+    host.set_link(crate::opencode2::PluginLink {
+        url: "http://127.0.0.1:9".into(),
+        token: "plugin-link-token".into(),
+    });
+    (host, relay, vault)
+}
+
+/// The logins the module runs before the shared server starts (`opencode auth login`) load
+/// the auth plugins without the Thalamus plugin, which needs the module's link. With the
+/// relay on they load the vault accessor plugin first, so a login method that reaches the
+/// vault lists its share through the relay, succeeds, and is recorded in the server's
+/// folder as done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN"]
+async fn real_opencode2_a_login_reaches_the_vault_through_the_accessor_plugin() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_test_writer()
+        .try_init();
+    // A short label: the relay's socket path lives under it.
+    let root = crate::tests::scratch::scratch("vl");
+    let report_path = root.join("login.json");
+    let (host, relay, vault) = relayed_host(
+        &root,
+        LOGIN_STAND_IN,
+        crate::opencode2::Hosts {
+            env: [(
+                "VAULT_LOGIN_TEST_REPORT".to_owned(),
+                report_path.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            logins: vec![thalamus_harness_opencode::host::Login {
+                provider: "vault-probe".into(),
+                method: "vault-probe-vault".into(),
+            }],
+            ..Default::default()
+        },
+    );
+    host.start_server()
+        .await
+        .unwrap_or_else(|error| panic!("the OpenCode 2 server did not start: {error}"));
+    let done = std::fs::read(root.join("opencode2-server/logins-done.json"));
+    let seen = std::fs::read(&report_path);
+    host.shutdown().await;
+    drop(relay);
+    let seen: Value = serde_json::from_slice(&seen.expect("the login method never ran")).unwrap();
+    assert_eq!(
+        seen,
+        json!({"listed": ["oauth:anthropic"]}),
+        "the login saw {seen}"
+    );
+    let done: Value =
+        serde_json::from_slice(&done.unwrap_or_else(|error| {
+            panic!("no login was recorded ({error}); the login saw {seen}")
+        }))
+        .unwrap();
+    assert_eq!(done, json!([["vault-probe", "vault-probe-vault"]]));
+    assert!(!vault
+        .sent(Service::Claustrum, "credential.list_scoped")
+        .is_empty());
+}
+
+/// In the shared server the auth plugins load before the Thalamus plugin, whose hooks must
+/// run after theirs. With the relay on, the vault accessor plugin loads before them all, so
+/// an auth plugin that reaches the vault while it loads finds the accessor and lists its
+/// share. The Thalamus plugin, loading later, installs no second accessor: the one the
+/// auth plugin found is the one every plugin sees after the server is up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN"]
+async fn real_opencode2_auth_plugins_find_the_vault_accessor_while_they_load() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_test_writer()
+        .try_init();
+    // A short label: the relay's socket path lives under it.
+    let root = crate::tests::scratch::scratch("vs");
+    let report_path = root.join("setup.json");
+    let (host, relay, _vault) = relayed_host(
+        &root,
+        SETUP_STAND_IN,
+        crate::opencode2::Hosts {
+            env: [(
+                "VAULT_SETUP_TEST_REPORT".to_owned(),
+                report_path.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            ..Default::default()
+        },
+    );
+    host.start_server()
+        .await
+        .unwrap_or_else(|error| panic!("the OpenCode 2 server did not start: {error}"));
+    // The server is admitted only once the Thalamus plugin is active, so a report written
+    // after this wait was written after the Thalamus plugin loaded.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let seen = report(&report_path, 10).await;
+    host.shutdown().await;
+    drop(relay);
+    assert_eq!(
+        seen,
+        json!({"at_setup": true, "listed": ["oauth:anthropic"],
+            "installs_after_setup": 0, "same_accessor": true}),
+        "the auth plugin saw {seen}"
+    );
 }

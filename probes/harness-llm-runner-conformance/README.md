@@ -1,7 +1,7 @@
 # Harness llm-runner private-daemon conformance
 
-`real_runner_conformance` (`tests/live.rs`) runs the published
-`cortexkit-role-llm-runner-conformance = 0.17.30` kit against the real
+`real_runner_conformance` (`tests/live.rs`) runs the
+`cortexkit-role-llm-runner-conformance = 0.17.38` kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
 on a stock OpenCode **2.2.3** server. It is an opt-in, Linux-only test (`#[ignore]`d,
 and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
@@ -9,7 +9,7 @@ that the module and its private daemon start.
 
 This is a separate workspace with its own lockfile, so the kit and its fixtures never
 enter the production dependency graph. It pins the same runner contract as the
-production workspace (`cortexkit-role-llm-runner = 0.8.26`) and consumes
+production workspace (`cortexkit-role-llm-runner = 0.8.31`) and consumes
 `thalamus-harness-module` by path with its test-only `test-support` and
 `runner-crash-hooks` features. The `ck-thalamus-harness` it runs is built from the
 module's own `src/main.rs`, not a stand-in wire server.
@@ -66,10 +66,36 @@ The owner's scope also admits `conformance-sender` as a carrier to the harness, 
 can open a non-owner's route under the owner's plain scope. The output-reference plans
 name `conformance-compaction` as their compaction provider. It answers Setup `ready`,
 acknowledges notices and brings no view, so those sessions' requests show part
-numbers. A part's number is read from the captured model requests (the plugin's `§N§ `
+numbers. The kit's three compaction plan-change cases (`compaction_add_takes_effect_next_run`,
+`compaction_remove_is_refused`, `compaction_switch_accept_or_refuse`) take their plans
+from the adapter's `compaction_change_plan` and `compaction_switch_plan`: the default
+plan with the same provider under preset `conformance`, and, for the switch, under preset
+`conformance-switched`, which the provider serves alike. The runner accepts adding the
+item to an uncompacted session from its next run and refuses removing or switching it
+(`invalid_params` at `plan.compaction_item`). No other case's plan names an item. A part's number is read from the captured model requests (the plugin's `§N§ `
 prefix, `tests/support/shown.rs`). A part no request has shown yet, such as a run's
 final reply, takes its number from `session.entries`, read over a route the daemon
 attests as `conformance-compaction`, as the session's compaction provider would read it.
+
+## Cleared-ride cases
+
+The module declares `turn_system_cleared` for OpenCode 2 sessions as it ships
+(`TURN_SYSTEM_CLEARED` is on). The kit's seven `cleared_ride_*` cases also need a route
+confirmed to clear a note at the next user message. In production the Anthropic auth
+plugin confirms it; in the rig only a stand-in does, and an ordinary run doesn't load
+it, so the cases report N/A there. A run whose environment sets `KIT_CLEARED_RIDES=1`
+opts in: the rig loads a stand-in for the Anthropic auth plugin's turn-note pass
+(`tests/support/cleared-auth`) into the server. The opt-in passes nothing to the module.
+The stand-in reports each scripted model's route as the kit configured it, and places
+each note the module lists after its call's result as a system message carrying
+`clear_at: "next_user_message"`, which the loopback model observes as cleared system text.
+A route switch moves the session to its model's text-only twin through a
+`session.refresh` that names the new model and applies at once.
+
+```sh
+KIT_CLEARED_RIDES=1 KIT_CASES=cleared_ride_confirmed_route,cleared_ride_route_switch_omits \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
 
 ## Capabilities and crash cuts
 
@@ -142,7 +168,7 @@ OpenCode or daemon:
 
 ## Status
 
-No full-suite result against OpenCode 2.2.3 and kit 0.17.30 is recorded here; run the
+No full-suite result against OpenCode 2.2.3 and kit 0.17.38 is recorded here; run the
 kit before quoting a verdict.
 
 The workspace's own checks:

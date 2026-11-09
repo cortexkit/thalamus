@@ -37,8 +37,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use thalamus_harness::{
     contract::{
-        DeliverError, DeliveryId, HarnessIdentity, HostHandle, HostId, InterruptError, MessageId,
-        NativeSessionId, SessionHandle, SessionId,
+        DeliverError, DeliveryClass, DeliveryId, HarnessIdentity, HostHandle, HostId,
+        InterruptError, MessageId, NativeSessionId, SessionHandle, SessionId,
     },
     ledger::{DeliveryRequest, HostDeliveryMetadata, Receipt, ReceiptState},
     read_surface::{ReadError, Usage},
@@ -71,32 +71,9 @@ const UNREADABLE: &str = "transcript_unreadable";
 /// The provider every model request of a Claude Code session goes to.
 const PROVIDER: &str = "anthropic";
 
-/// The step facts of the answer `mid`, from the response Claude Code recorded with it. The
-/// counts are Anthropic's: input apart from cache reads and cache writes, and output with
-/// any thinking in it, which is also counted on its own. A response whose four counts are
-/// all zero reported none, as Claude Code records a response it wrote itself (an API
-/// error's text), so its counts stay unknown.
+/// The accounting facts beside an answer, read from its final response row.
 fn step_facts(mid: &str, response: &super::journal::Response) -> crate::bridge::shim_v4::StepFacts {
-    let usage = &response.usage;
-    let count = |key: &str| usage[key].as_u64();
-    let counts = [
-        count("input_tokens"),
-        count("cache_read_input_tokens"),
-        count("cache_creation_input_tokens"),
-        count("output_tokens"),
-    ];
-    let reported = counts.iter().flatten().any(|count| *count > 0);
-    let reading = |count: Option<u64>| count.filter(|_| reported);
-    crate::bridge::shim_v4::StepFacts {
-        mid: mid.to_owned(),
-        provider: PROVIDER.into(),
-        model: response.model.clone(),
-        input_tokens: reading(counts[0]),
-        cached_input_tokens: reading(counts[1]),
-        cache_write_tokens: reading(counts[2]),
-        output_tokens: reading(counts[3]),
-        reasoning_tokens: reading(usage["output_tokens_details"]["thinking_tokens"].as_u64()),
-    }
+    response.step_facts(mid)
 }
 
 /// The module's MCP server for the sessions' plan tools, and the tool lane their calls
@@ -237,6 +214,44 @@ struct State {
     /// same status takes the wait from here. A later answer replaces it, and a turn's end
     /// clears it.
     refusal: Option<(u16, Option<f64>)>,
+    /// The newest turn whose rows the runner holds: a whole pass over the file, begun once
+    /// that turn had ended, handed the runner every row the file held ([`State::stored`]).
+    /// A turn's ending is told only from then on ([`ClaudeCodeHost::turn_ending`]), so a
+    /// run never ends ahead of its last messages.
+    stored_through: u64,
+    /// The newest whole pass, while nothing changed since: the turn count it began at, and
+    /// what it said of the newest answer ([`Pass`]). A later pass that finds nothing new
+    /// stands on it.
+    last_pass: Option<(u64, Pass)>,
+    /// How the newest turn ended, which says what its rows wait for.
+    last_end: Option<TurnEnd>,
+}
+
+/// What a whole pass over a session's file took in of its newest answer.
+#[derive(Clone, Copy, Debug)]
+struct Pass {
+    /// A turn ran as the pass began, so the newest request's answer, which may still be
+    /// being written, was left out.
+    busy: bool,
+    /// The runner now holds the newest answer the file holds: with the session idle, the
+    /// newest request's answer, once written; while a turn runs, every answer, once the
+    /// running turn's own request (which carries every earlier answer) is the newest.
+    /// (One case reads wrong: a turn started at once after a turn whose answer Claude Code
+    /// had not yet written. Its answer is then stored with the next request, after the
+    /// turn's end, and its message publishes nothing.)
+    taken: bool,
+}
+
+/// How a session's newest turn ended ([`State::last_end`]).
+#[derive(Clone, Copy)]
+struct TurnEnd {
+    turn: u64,
+    at: Instant,
+    /// The turn completed: its answer is the last row it writes, and Claude Code can write
+    /// it a moment after reporting the turn's `result`.
+    completed: bool,
+    /// The process exited: its rows are taken once its settle window has passed.
+    exited: bool,
 }
 
 /// The running process: its input, and the authority to signal it. The input has a lock
@@ -273,12 +288,88 @@ fn fingerprint(mid: &str) -> u64 {
     hasher.finish()
 }
 
+/// An identity of the tool definitions `tools`, which the module's tool lane keeps a
+/// session's lane under ([`super::mcp::ModuleLane::session`]).
+fn plan_id(tools: &Value) -> String {
+    Sha256::digest(tools.to_string().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The tools a session's process starts on: those of the plan change the host puts on
+/// it (`installing`), else those of the plan in effect, which `surface` holds.
+fn start_tools(installing: Option<&Installing>, surface: &Value) -> Value {
+    installing.map_or_else(|| surface["tools"].clone(), |change| change.tools.clone())
+}
+
+/// A tool's description and schema, as a model request carries it.
+type Definition = (Value, Value);
+
+/// The plan tools a main-thread request offers, as Claude Code `sent` it: by the names the
+/// model sees, each with its description and schema. Claude Code's own placeholder is left
+/// out; a tool from elsewhere keeps its name.
+fn offered_tools(sent: &Value) -> std::collections::BTreeMap<String, Definition> {
+    sent["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| {
+            let name = tool["name"].as_str()?;
+            if name == super::gateway::PLACEHOLDER_TOOL {
+                return None;
+            }
+            let name = super::tool_names::model_name(name).unwrap_or(name);
+            Some((
+                name.to_owned(),
+                (tool["description"].clone(), tool["input_schema"].clone()),
+            ))
+        })
+        .collect()
+}
+
+/// The plan tool definitions `tools`, as the MCP server lists them and so as Claude Code
+/// offers them to the model.
+fn plan_tools(tools: &Value) -> std::collections::BTreeMap<String, Definition> {
+    tools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(super::mcp::listed)
+        .filter_map(|tool| {
+            Some((
+                tool["name"].as_str()?.to_owned(),
+                (tool["description"].clone(), tool["inputSchema"].clone()),
+            ))
+        })
+        .collect()
+}
+
+/// Whether a request offering `offered` shows its process took the change to `tools` from
+/// `previous`: it offers every one of the change's tools as the plan defines it, and
+/// nothing but those and the ones the change replaces. Claude Code 2.1.318 keeps a tool
+/// it was told is gone in later requests, and adds a new one at the end.
+fn took(
+    offered: &std::collections::BTreeMap<String, Definition>,
+    tools: &Value,
+    previous: &Value,
+) -> bool {
+    let tools = plan_tools(tools);
+    let previous = plan_tools(previous);
+    tools
+        .iter()
+        .all(|(name, definition)| offered.get(name) == Some(definition))
+        && offered
+            .keys()
+            .all(|name| tools.contains_key(name) || previous.contains_key(name))
+}
+
 impl Handed {
     fn of(entries: &[super::journal::EntryRef]) -> Self {
         Self {
             prints: entries
                 .iter()
-                .map(|entry| fingerprint(&entry.mid))
+                .map(|entry| fingerprint(&format!("{}/{}", entry.mid, entry.body_hash)))
                 .collect(),
             newest: entries.last().map(|entry| entry.mid.clone()),
         }
@@ -287,10 +378,9 @@ impl Handed {
     /// Whether the journal's `entries` begin with what was handed.
     fn begins(&self, entries: &[super::journal::EntryRef]) -> bool {
         entries.len() >= self.prints.len()
-            && entries
-                .iter()
-                .zip(&self.prints)
-                .all(|(entry, print)| fingerprint(&entry.mid) == *print)
+            && entries.iter().zip(&self.prints).all(|(entry, print)| {
+                fingerprint(&format!("{}/{}", entry.mid, entry.body_hash)) == *print
+            })
     }
 }
 
@@ -318,6 +408,176 @@ struct Session {
     /// When a delivery first found the session's earlier Claude Code not yet proven gone;
     /// cleared once it is.
     barrier_since: Mutex<Option<Instant>>,
+    /// The provider message ids of the main-thread responses the gateway saw make each
+    /// tool call, by the call's `tool_use` id: what keys a call when Claude Code asks for
+    /// its tool ([`SessionKeys`]). Kept in memory only; the session file holds the same
+    /// once Claude Code wrote the response.
+    tool_uses: Mutex<HashMap<String, std::collections::BTreeSet<String>>>,
+    /// Where the gateway's live frames of the session's responses go: the task passing
+    /// them on to the runner ([`forward_live`]), started with the first frame.
+    live: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::gateway::LiveFrame>>>,
+    /// The plan the running process was launched with, once one was.
+    launched: Mutex<Option<LaunchedPlan>>,
+    /// The plan change whose tools the host puts on the session's process, until the
+    /// next run's first model request shows whether the process took them
+    /// ([`ClaudeCodeHost::install_tools`]).
+    installing: Mutex<Option<Installing>>,
+    /// The model and effort of the session's newest run, once a prompt went out since the
+    /// host took the session ([`ClaudeCodeHost::select`]).
+    selection: Mutex<Option<RunSelection>>,
+    /// The model steps of the session's newest run, as the gateway saw its responses
+    /// ([`RunSteps`]).
+    steps: Mutex<RunSteps>,
+}
+
+/// The model steps of a session's newest run, numbered as the gateway sees the run's
+/// main-thread responses: what the per-call gate and the gateway hold the run's step limit
+/// (`stop_when.max_steps`) by. Claude Code stores a step only once its calls ran and the
+/// next request went out, so the stored count comes too late to stop a call of the run's
+/// last step. A response cut before its end, refused or retried is no step, and neither is
+/// one Claude Code writes itself (its `<synthetic>` rows never reach the gateway). Kept in
+/// memory only, from the prompt that starts the run on: a module restart ends the run.
+#[derive(Debug, Default)]
+struct RunSteps {
+    /// The provider message ids of the run's responses that came whole, in order.
+    completed: Vec<String>,
+    /// The step each of the run's responses that made a tool call is, by provider message
+    /// id: numbered when its first call was seen, before any call of it can reach the gate.
+    numbered: HashMap<String, u64>,
+    /// Whether the log already says the session's output cap lowered a thinking budget of
+    /// this run's requests: it says so once per run.
+    budget_lowered_logged: bool,
+}
+
+impl RunSteps {
+    /// Response `message` came whole: it is a step of the run.
+    fn complete(&mut self, message: &str) {
+        if !self.completed.iter().any(|done| done == message) {
+            self.completed.push(message.to_owned());
+        }
+    }
+
+    /// Response `message` made a tool call: the step it is, numbered once. A response still
+    /// streaming is the step after the run's completed ones.
+    fn number(&mut self, message: &str) -> u64 {
+        let step = match self.completed.iter().position(|done| done == message) {
+            Some(at) => at as u64 + 1,
+            None => self.completed.len() as u64 + 1,
+        };
+        *self.numbered.entry(message.to_owned()).or_insert(step)
+    }
+}
+
+/// Claude Code 2.1.318's named effort levels: its `turn.step` hook refuses any other, a
+/// number included.
+const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// The wire API every model of a Claude Code session is driven with.
+const ROUTE: &str = "anthropic.messages";
+
+/// Whether `id` names an Anthropic model by its full id (`claude-opus-4-5`), not by one
+/// of Claude Code's aliases (`sonnet`, `opus[1m]`, `best`): Claude Code resolves an alias
+/// to an id of its own choosing, which the gateway couldn't check a request against.
+fn full_model_id(id: &str) -> bool {
+    id.strip_prefix("claude-").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
+    })
+}
+
+/// The model and effort a session's newest run runs under, and the prompts that may start
+/// its turns: the prompt that started the run and the steers that joined it, by the uuid
+/// each went to stdin under. The host writes it to the session's run selection file
+/// before each of those prompts goes out ([`process::write_run_selection`]). The mod's
+/// `turn.step` hook sets that model, and that effort when the run names one, on every
+/// model request of a turn one of those prompts started, and leaves any other turn's
+/// requests alone. The gateway holds a main-thread request that doesn't carry them
+/// ([`selection_mismatch`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunSelection {
+    prompts: Vec<String>,
+    /// The full model id: the one the run asked for, else the one the session's process
+    /// was launched with (`--model`).
+    model: String,
+    /// The effort level the run named, one of [`EFFORTS`]. `None` leaves each request at
+    /// the effort Claude Code renders, which is then not checked.
+    effort: Option<String>,
+}
+
+impl RunSelection {
+    /// The run selection file's content, as the mod reads it.
+    fn file(&self) -> Value {
+        let mut file = json!({"prompts": self.prompts, "model": self.model});
+        if let Some(effort) = &self.effort {
+            file["effort"] = json!(effort);
+        }
+        file
+    }
+}
+
+/// Why a main-thread request to `model`, as Claude Code `sent` it, doesn't carry what its
+/// run selected: the reason code it is held with, and what differs. The model is compared
+/// as the full id, and the effort (`output_config.effort`) only when the run names one.
+fn selection_mismatch(
+    selection: &RunSelection,
+    model: &str,
+    sent: &Value,
+) -> Option<(&'static str, String)> {
+    if model != selection.model {
+        return Some((
+            super::gateway::MODEL_MISMATCH,
+            format!(
+                "the request goes to the model {model}, and its run to {}",
+                selection.model
+            ),
+        ));
+    }
+    let effort = selection.effort.as_deref()?;
+    let sent = sent["output_config"]["effort"].as_str();
+    (sent != Some(effort)).then(|| {
+        (
+            super::gateway::EFFORT_MISMATCH,
+            format!(
+                "the request's effort is {}, and its run's {effort}",
+                sent.unwrap_or("absent")
+            ),
+        )
+    })
+}
+
+/// A plan change's tools, put on a session's process between runs.
+#[derive(Clone, Debug)]
+struct Installing {
+    /// The change's generation, as the runner offered it.
+    generation: u64,
+    /// Whether the change is `required`: nothing may run on the tools it replaces.
+    required: bool,
+    /// The change's tool definitions, which the MCP server lists meanwhile.
+    tools: Value,
+    /// The tool definitions of the plan in effect, which the server lists again if the
+    /// change is put back.
+    previous: Value,
+    /// The session's process didn't take the tools, so the next start of a process for
+    /// the session starts on them, also when one runs ([`ClaudeCodeHost::ensure_running`]).
+    relaunch: bool,
+    /// For tests: the MCP server lists [`Self::previous`] to the running process, as if
+    /// it hadn't taken the change ([`STALE_LISTS`]).
+    #[cfg(test)]
+    stale: bool,
+}
+
+/// What one launch of a session's process was given of its plan.
+#[derive(Clone, Debug)]
+struct LaunchedPlan {
+    /// What the launch wrote to `--system-prompt-file`. Each of the process's main-thread
+    /// requests carries it as one `system` block, the block the gateway renders the plan's
+    /// system text into.
+    system: String,
+    /// The tool definitions the launch was made for: the MCP server lists them while the
+    /// plan they belong to is in effect, and Claude Code lists them only when it starts.
+    tools: Value,
 }
 
 impl Session {
@@ -396,7 +656,35 @@ impl State {
                 prompt.end(turn, TurnEnding::Interrupted);
             }
         }
+        self.last_end = Some(TurnEnd {
+            turn,
+            at: Instant::now(),
+            completed: false,
+            exited: true,
+        });
         self.settle_until = Some(Instant::now() + SETTLE);
+    }
+
+    /// A whole pass, begun after `turns` turns had ended, handed the runner every row the
+    /// file held, the newest answer among them as `pass` tells. The rows of those turns
+    /// now count as stored, unless the newest one's rows may still be coming: the answer
+    /// of a turn that completed, which Claude Code can write a moment after its `result`,
+    /// or, when the next turn already runs, any answer its request doesn't carry yet;
+    /// or the rows of a process that exited less than [`SETTLE`] ago. None waits longer
+    /// than [`SETTLE`]. True when the stored turns grew.
+    fn stored(&mut self, turns: u64, pass: Pass, now: Instant) -> bool {
+        if turns <= self.stored_through {
+            return false;
+        }
+        if let Some(end) = self.last_end.filter(|end| end.turn == turns) {
+            let settled = now.saturating_duration_since(end.at) >= SETTLE;
+            let answer_due = (end.completed || pass.busy) && !pass.taken;
+            if !settled && (answer_due || end.exited) {
+                return false;
+            }
+        }
+        self.stored_through = turns;
+        true
     }
 }
 
@@ -568,6 +856,13 @@ impl ClaudeCodeHost {
         }
     }
 
+    /// Put `now` in the clock's place for this host's billing (`None` gives the clock back),
+    /// so a test reaches the hour a done session's folder waits without waiting it out.
+    #[cfg(test)]
+    pub(crate) fn set_clock(&self, now: Option<u64>) {
+        *self.clock.lock().unwrap_or_else(|p| p.into_inner()) = now;
+    }
+
     /// Declare `session` to Astrocyte, owned by `owner`, then `start` its process. The
     /// entry is written and synced before Claude Code can write a call into the session's
     /// folder, so Astrocyte always knows whose calls it reads. A declaration that fails
@@ -676,9 +971,9 @@ impl ClaudeCodeHost {
         self.runner.get().and_then(Weak::upgrade)
     }
 
-    /// `session` is no longer hosted here: the MCP server's record of the plan its calls
-    /// ran on goes, so a later registration of the same Claude Code session starts on a
-    /// lane of its own plan.
+    /// `session` is no longer hosted here: the MCP server stops serving it and stops the
+    /// calls it still runs, and its record of the plan its calls ran on goes, so a later
+    /// registration of the same Claude Code session starts on a lane of its own plan.
     fn ended(&self, session: &Session) {
         if let Some(tools) = self
             .tools
@@ -686,7 +981,24 @@ impl ClaudeCodeHost {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
         {
-            tools.lane.ended(&session.id.to_string());
+            tools.server.release(&session.id.to_string());
+            tools
+                .lane
+                .ended(&session.reference, &session.id.to_string());
+        }
+    }
+
+    /// Stop every tool call of `session` still out, as a cancel of its run or an
+    /// interrupting send asks ([`super::mcp::ModuleLane::stop_calls`]).
+    async fn stop_calls(&self, session: &Session) {
+        let lane = self
+            .tools
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|tools| tools.lane.clone());
+        if let Some(lane) = lane {
+            lane.stop_calls(&session.reference).await;
         }
     }
 
@@ -720,8 +1032,31 @@ impl ClaudeCodeHost {
     /// [`StartError::Held`].
     async fn ensure_running(&self, session: &Arc<Session>) -> Result<u64, StartError> {
         let _start = session.starting.lock().await;
+        #[cfg(test)]
+        if PLAYED_PROCESSES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&session.reference)
+        {
+            let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !state.alive {
+                state.generation += 1;
+                state.alive = true;
+            }
+            return Ok(state.generation);
+        }
         if let Some(live) = session.running() {
-            return Ok(live.generation);
+            if !self.needs_new_tools(session) {
+                return Ok(live.generation);
+            }
+            // Claude Code takes changed tools by asking for its tools again, or when it
+            // starts: a process that doesn't offer the tools it must (a change applied
+            // between runs that it didn't ask for, or that its first request showed it
+            // hadn't taken) stops and starts again with `--resume`, on those tools, before
+            // the next prompt is written.
+            tracing::info!(target: "claude_code", session = %session.reference,
+                "the session's process doesn't offer the plan's tools; Claude Code is started again on them");
+            Self::stop_process(session).await;
         }
         if !self.earlier_launch_gone(session).await {
             return Err(StartError::Held);
@@ -748,6 +1083,23 @@ impl ClaudeCodeHost {
         let surface = runner
             .surface_on_record(&session.reference)
             .map_err(|refusal| refusal.message)?;
+        // The tools the process starts on: a plan change's being put on it, else the
+        // plan in effect's.
+        let installing = session
+            .installing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let tools_offered = start_tools(installing.as_ref(), &surface);
+        #[cfg(test)]
+        if installing.is_some()
+            && FAILED_RELAUNCHES
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&session.reference)
+        {
+            return Err("the test failed this start of Claude Code".into());
+        }
         // The session's owner as the runner records it (the module that adopted a head,
         // once one did), which the roots file declares.
         let record = runner
@@ -770,25 +1122,21 @@ impl ClaudeCodeHost {
                 // The session's token is admitted before Claude Code can ask for its tools,
                 // and its calls run in a lane of the tools this process is started with.
                 let claude_session = session.id.to_string();
-                let plan: String = Sha256::digest(surface["tools"].to_string().as_bytes())
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect();
                 let token = tools.server.admit(
                     &claude_session,
-                    tools
-                        .lane
-                        .session(&session.reference, &claude_session, host, &plan),
+                    tools.lane.session(
+                        &session.reference,
+                        &claude_session,
+                        host,
+                        &plan_id(&tools_offered),
+                        Arc::new(SessionKeys {
+                            session: Arc::downgrade(session),
+                        }),
+                    ),
                 );
                 super::mcp::config_for(&tools.url, &token)
             },
-            allowed_tools: surface["tools"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|tool| tool["name"].as_str())
-                .map(super::tool_names::claude_name)
-                .collect(),
+            allowed_tools: vec![super::tool_names::SERVER_RULE.to_owned()],
             plugin: self.config.plugin.clone(),
             gateway,
             launch_secret: String::new(),
@@ -803,16 +1151,459 @@ impl ClaudeCodeHost {
             .launch_secret
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(secret);
+        *session.launched.lock().unwrap_or_else(|p| p.into_inner()) = Some(LaunchedPlan {
+            system: spec.system.clone(),
+            tools: tools_offered.clone(),
+        });
         let started = match self.declare_then_start(session, &owner, || process::start(&spec)) {
             Ok(started) => started,
             Err(error) => {
-                tools.server.release(&session.id.to_string());
+                tools.server.revoke(&session.id.to_string());
                 return Err(error.into());
             }
         };
+        // A process started on a change's tools lists them from its start.
+        if let Some(change) = session
+            .installing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            change.relaunch = false;
+            #[cfg(test)]
+            {
+                change.stale = false;
+            }
+        }
         let generation = install(session, started, tools.server.clone());
         tracing::info!(target: "claude_code", session = %session.reference, id = %session.id, resume = spec.resume, generation, "started Claude Code");
         Ok(generation)
+    }
+
+    /// Whether `session`'s running process, with no turn running, doesn't offer the tools
+    /// it must: those of a plan change the host puts on it, when the process didn't take
+    /// them, else the plan in effect's ([`Host::applies_between_runs`]).
+    fn needs_new_tools(&self, session: &Session) -> bool {
+        if session.state.lock().unwrap_or_else(|p| p.into_inner()).busy {
+            return false;
+        }
+        let Some(launched) = session
+            .launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return false;
+        };
+        if let Some(change) = session
+            .installing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return change.relaunch || change.tools != launched.tools;
+        }
+        let Some(runner) = self.runner() else {
+            return false;
+        };
+        runner
+            .surface_on_record(&session.reference)
+            .is_ok_and(|surface| surface["tools"] != launched.tools)
+    }
+
+    /// Stop `found`'s running turn with Claude Code's interrupt, and the turn's tool
+    /// calls with it.
+    async fn interrupt_session(&self, found: &Arc<Session>) -> Result<(), InterruptError> {
+        let running = {
+            let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.alive && state.busy
+        };
+        let interrupted = if running {
+            let request = format!("interrupt-{}", uuid::Uuid::new_v4());
+            tracing::info!(target: "claude_code", session = %found.reference, %request, "interrupting the running turn");
+            match self.write(found, &stream::interrupt_line(&request)).await {
+                // A process that stopped reading its input is stopped instead, which ends
+                // its turn as interrupted all the same.
+                Ok(()) | Err(WriteError::Stuck) => Ok(()),
+                Err(_) => Err(InterruptError::TransportUnavailable),
+            }
+        } else {
+            tracing::info!(target: "claude_code", session = %found.reference, "no turn runs; nothing to interrupt");
+            Ok(())
+        };
+        // The run's tool calls stop with it. Each runs in the module apart from the MCP
+        // request that asked for it, so Claude Code dropping that request stops none.
+        self.stop_calls(found).await;
+        interrupted
+    }
+
+    /// The hosted session the runner names `session_ref`.
+    fn by_reference(&self, session_ref: &str) -> Option<Arc<Session>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|session| session.reference == session_ref)
+            .cloned()
+    }
+
+    /// A request ending with a turn's prompt, entry id `prompt`, may be its run's first:
+    /// the point where a waiting plan change meets its reconcile point, or else is told to
+    /// the model as a plan note (`runner::plan_notes`). The prompt is landed first, so the
+    /// runner knows the run and the message it starts with. Then, on the run's first
+    /// request only:
+    /// - a change whose tools the host put on the process between runs
+    ///   ([`ClaudeCodeHost::install_tools`]) goes in effect when the request offers them
+    ///   ([`Self::installed_tools`]);
+    /// - the request's route (and, on a model with no note form, a system-text change)
+    ///   or its first message, changed since the session's previous request, can make a
+    ///   waiting change due. A due change that leaves the tools alone applies here, so this
+    ///   request already carries its system text; one that changes the tools can't, since
+    ///   the process offers this request the tools it had, so the run goes ahead on the
+    ///   plan in effect and the change applies before the next run's prompt
+    ///   ([`Host::applies_between_runs`]);
+    /// - a change that keeps waiting is told in a plan note after the run's starting
+    ///   message.
+    ///
+    /// Answers why the request is held instead, when its tools say the process didn't
+    /// take a change it had to.
+    async fn run_start_plan(
+        &self,
+        runner: &Runner,
+        session: &Arc<Session>,
+        request: &super::gateway::MainRequest<'_>,
+        launched: &LaunchedPlan,
+        prompt: &str,
+    ) -> Result<Option<String>, crate::runner::Refusal> {
+        use crate::runner::plan_notes::{note_form, First, Protocol};
+        let reference = &session.reference;
+        if !self.await_run_start(runner, session, prompt).await {
+            tracing::warn!(target: "claude_code", session = %reference,
+                "a run's prompt didn't land in time; its first request waits on no plan change");
+            return Ok(None);
+        }
+        if !runner.run_first_request(reference)? {
+            return Ok(None);
+        }
+        let route = format!("{PROVIDER}/{}", request.model);
+        let form = note_form(Protocol::AnthropicMessages, request.model);
+        runner
+            .run_start_reconcile(reference, Some(&route), form)
+            .await?;
+        let first = First::Transcript {
+            mid: super::gateway::first_entry(request.sent),
+        };
+        let mut offered = runner.run_start_surface(reference).await?;
+        if offered["install"] != true && runner.reconcile_on_first_change(reference, &first).await?
+        {
+            offered = runner.run_start_surface(reference).await?;
+        }
+        let generation = offered["generation"].as_u64().unwrap_or_default();
+        let installing = session
+            .installing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match installing {
+            Some(change) if offered["install"] == true && change.generation == generation => {
+                if let Some(why) = self
+                    .installed_tools(runner, session, request, change)
+                    .await?
+                {
+                    return Ok(Some(why));
+                }
+            }
+            // The change the host put on the process is no longer the one due: the
+            // process lists the plan in effect's tools again, and the next run's start
+            // puts the change now due on it.
+            Some(change) => self.put_back(session, &change),
+            None if offered["install"] != true => {}
+            None if offered["tools"] == launched.tools => {
+                runner
+                    .confirm_surface(reference, generation, true, "")
+                    .await?;
+            }
+            None => {
+                tracing::info!(target: "claude_code", session = %reference, generation,
+                    "a due plan change changes the tools; this run goes ahead on the plan in effect, and the change applies before the next run");
+            }
+        }
+        if offered["install"] != true {
+            runner
+                .deliver_plan_note(reference, Some(&route), form)
+                .await?;
+        }
+        runner.record_request_first(reference, first).await?;
+        Ok(None)
+    }
+
+    /// The first request of a run that starts with `change`'s tools put on the process
+    /// ([`ClaudeCodeHost::install_tools`]): what its tools say of them.
+    /// - It offers them: the change goes in effect, and the request is rendered from it.
+    /// - It offers the plan in effect's tools, for an `optional` change: the process
+    ///   didn't take the change, so the run goes ahead on the plan in effect, the MCP
+    ///   server and the tool lane go back to it, and the change stays pending.
+    /// - Otherwise nothing may go out on these tools: the run ends `error` with
+    ///   `host_relaunch_failed` before any request reaches the provider, the process is
+    ///   started again (on the change's tools for a `required` change, on the plan in
+    ///   effect's for an `optional` one) and the run's send goes to it again as a new run
+    ///   (`Host::redelivers_aborted_start`). Answers why the request is held.
+    async fn installed_tools(
+        &self,
+        runner: &Runner,
+        session: &Arc<Session>,
+        request: &super::gateway::MainRequest<'_>,
+        change: Installing,
+    ) -> Result<Option<String>, crate::runner::Refusal> {
+        let reference = &session.reference;
+        let offered = offered_tools(request.sent);
+        if took(&offered, &change.tools, &change.previous) {
+            runner
+                .confirm_surface(reference, change.generation, true, "")
+                .await?;
+            *session.installing.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            // The lane is frozen again from the plan now in effect.
+            if let Some(tools) = self.mcp() {
+                tools.lane.plan_changed(&session.id.to_string());
+            }
+            tracing::info!(target: "claude_code", session = %reference, generation = change.generation,
+                "the run's first request offers the plan change's tools; the change is in effect");
+            return Ok(None);
+        }
+        let previous = offered == plan_tools(&change.previous);
+        if !change.required && previous {
+            self.put_back(session, &change);
+            runner
+                .confirm_surface(
+                    reference,
+                    change.generation,
+                    false,
+                    "the run's first model request offered the tools in effect, not the change's",
+                )
+                .await?;
+            tracing::info!(target: "claude_code", session = %reference, generation = change.generation,
+                "Claude Code didn't take an optional plan change's tools; the run goes ahead on the plan in effect");
+            return Ok(None);
+        }
+        let why = format!(
+            "the run's first model request offers tools {:?}, not those of the plan being applied",
+            offered.keys().collect::<Vec<_>>()
+        );
+        if change.required {
+            // The process starts again on the change's tools before the send goes again.
+            if let Some(installing) = session
+                .installing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                installing.relaunch = true;
+            }
+            runner
+                .confirm_surface(reference, change.generation, false, &why)
+                .await?;
+        } else {
+            // The process starts again on the plan in effect's tools.
+            self.put_back(session, &change);
+            if let Some(launched) = session
+                .launched
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                launched.tools = Value::Null;
+            }
+            runner.abort_run_start(reference, &why).await?;
+            runner
+                .confirm_surface(reference, change.generation, false, &why)
+                .await?;
+        }
+        Ok(Some(why))
+    }
+
+    /// The module's MCP server and tool lane, once set.
+    fn mcp(&self) -> Option<Tools> {
+        self.tools.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Take `change`'s tools off `session`: the MCP server lists the plan in effect's
+    /// tools again and the session's calls run in a lane of them, and Claude Code is told
+    /// its tools changed, without waiting for it to ask for them.
+    fn put_back(&self, session: &Session, change: &Installing) {
+        *session.installing.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let Some(tools) = self.mcp() else {
+            return;
+        };
+        let claude_session = session.id.to_string();
+        tools
+            .lane
+            .register_plan(&claude_session, &plan_id(&change.previous));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move {
+                tools
+                    .server
+                    .list_changed(&claude_session, super::mcp::RELIST_WAIT)
+                    .await;
+            });
+        }
+    }
+
+    /// Bring the runner up to date with `session`'s file until its newest active run is
+    /// the one whose prompt landed as entry `prompt`, for at most [`JOURNAL_WAIT`]:
+    /// Claude Code journals a request just after sending it, and the pass that reads it
+    /// lands the prompt the request carries. Answers whether that run is the newest active.
+    async fn await_run_start(&self, runner: &Runner, session: &Arc<Session>, prompt: &str) -> bool {
+        let deadline = Instant::now() + JOURNAL_WAIT;
+        loop {
+            if runner.active_run_start(&session.reference).as_deref() == Some(prompt) {
+                return true;
+            }
+            if Instant::now() >= deadline || session.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.sync(session).await;
+            if runner.active_run_start(&session.reference).as_deref() == Some(prompt) {
+                return true;
+            }
+            tokio::time::sleep(KEY_POLL).await;
+        }
+    }
+
+    /// Land the sends waiting for the tool result `request` sends for the first time, when
+    /// it sends one, and answer every send the session's history carries on a tool result,
+    /// as the request renders them ([`super::gateway::ResultSend`]). A landing is recorded
+    /// before this answers, so the request that first carries a send, and every later one,
+    /// renders it from the same record, also after a module restart.
+    ///
+    /// Whether a send may go out as a turn note (a system message after its result)
+    /// follows the request's model, as OpenCode 2 decides where a plan note may stand
+    /// (`runner::plan_notes::note_form`), and is kept on the session for the runner's
+    /// delivery choice. On a model that takes no such message, a send waiting for this
+    /// request takes its list's next mode, and a note that already went out as a system
+    /// message, before the session moved to such a model, is appended to its result.
+    async fn request_sends(
+        &self,
+        runner: &Arc<Runner>,
+        session: &Arc<Session>,
+        request: &super::gateway::MainRequest<'_>,
+    ) -> Result<Vec<super::gateway::ResultSend>, String> {
+        use crate::runner::plan_notes::{note_form, Protocol};
+        let reference = &session.reference;
+        let takes_notes = note_form(Protocol::AnthropicMessages, request.model).is_some();
+        runner
+            .record_turn_note_support(reference, request.model, takes_notes)
+            .await
+            .map_err(|error| format!("the session's model couldn't be recorded: {error}"))?;
+        let carrier = match super::gateway::fresh_result(request.sent) {
+            Some(fresh) => Self::carrier(session, request.sent, fresh).await,
+            None => None,
+        };
+        runner
+            .land_request_rides_on(reference, Some(request.model), carrier.as_ref())
+            .await
+            .map_err(|error| {
+                format!("the sends this request carries couldn't be recorded: {error}")
+            })?;
+        let landed = runner
+            .request_rides(reference)
+            .map_err(|error| format!("the sends this request carries couldn't be read: {error}"))?;
+        Ok(landed
+            .into_iter()
+            .filter_map(|ride| {
+                let tool_use = ride.call_key.strip_prefix(&format!("{}/", ride.mid))?;
+                Some(super::gateway::ResultSend {
+                    tool_use: tool_use.to_owned(),
+                    mid: ride.mid,
+                    text: ride.text,
+                    note: ride.note && takes_notes,
+                })
+            })
+            .collect())
+    }
+
+    /// [`Self::request_sends`] for the session the runner names `session_ref`, as a
+    /// main-thread request to `model` whose body Claude Code sent as `sent` runs it.
+    #[cfg(test)]
+    pub(crate) async fn request_sends_for(
+        &self,
+        session_ref: &str,
+        model: &str,
+        sent: &Value,
+    ) -> Result<Vec<super::gateway::ResultSend>, String> {
+        let session = self
+            .by_reference(session_ref)
+            .ok_or("the session isn't hosted")?;
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let body = serde_json::to_vec(sent).map_err(|error| error.to_string())?;
+        let request = super::gateway::MainRequest {
+            model,
+            body: &body,
+            sent,
+        };
+        self.request_sends(&runner, &session, &request).await
+    }
+
+    /// What carries the sends a request's fresh result can carry
+    /// ([`crate::runner::request_rides::RequestCarrier`]): the call `fresh` names, keyed by
+    /// the one answer known to hold its `tool_use` id, as the module's MCP gate keys the
+    /// call. `None`, so nothing lands on it, when no answer is known to hold it, or more
+    /// than one and the request's copy of the answer doesn't tell which.
+    async fn carrier(
+        session: &Session,
+        sent: &Value,
+        fresh: super::gateway::FreshResult,
+    ) -> Option<crate::runner::request_rides::RequestCarrier> {
+        let holders = SessionKeys::holders(session, &fresh.tool_use).await;
+        let mid = if holders.len() == 1 {
+            holders.into_iter().next()?
+        } else {
+            let journal = session.journal.lock().await;
+            let told: Vec<String> = journal
+                .answer_ids_of(&sent["messages"][fresh.answer])
+                .into_iter()
+                .filter(|id| holders.contains(id))
+                .collect();
+            match told.as_slice() {
+                [one] => one.clone(),
+                _ => {
+                    tracing::warn!(target: "claude_code", session = %session.reference,
+                        tool_use = %fresh.tool_use, answers = holders.len(),
+                        "no single answer is known to make a request's fresh tool call; no send rides its result");
+                    return None;
+                }
+            }
+        };
+        Some(crate::runner::request_rides::RequestCarrier {
+            call_key: format!("{mid}/{}", fresh.tool_use),
+            mid,
+            part: fresh.part,
+            result: (fresh.result, fresh.result_part),
+        })
+    }
+
+    /// The provider message id of each answer of `sent` that rendering `sends` needs told
+    /// ([`super::gateway::answers_to_tell`]), by position, as the session file records the
+    /// answers: one whose body isn't recorded as sent stays untold.
+    async fn answers(
+        session: &Session,
+        sent: &Value,
+        sends: &[super::gateway::ResultSend],
+    ) -> Vec<Option<String>> {
+        let positions = super::gateway::answers_to_tell(sent, sends);
+        let Some(last) = positions.last() else {
+            return Vec::new();
+        };
+        let mut answers = vec![None; last + 1];
+        let mut journal = session.journal.lock().await;
+        if journal.refresh().is_err() {
+            return answers;
+        }
+        for at in positions {
+            if let [one] = journal.answer_ids_of(&sent["messages"][at]).as_slice() {
+                answers[at] = Some(one.clone());
+            }
+        }
+        answers
     }
 
     /// Stop `session`'s process: close its input, which ends a headless Claude Code, then
@@ -903,9 +1694,9 @@ impl ClaudeCodeHost {
             return;
         };
         let _pass = session.syncing.lock().await;
-        let (busy, dirty) = {
+        let (busy, dirty, turns) = {
             let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
-            (state.busy, std::mem::take(&mut state.dirty))
+            (state.busy, std::mem::take(&mut state.dirty), state.turns)
         };
         let mut journal = session.journal.lock().await;
         let grew = match journal.refresh() {
@@ -923,8 +1714,28 @@ impl ClaudeCodeHost {
             );
         }
         if !grew && !dirty {
+            drop(journal);
+            // Nothing changed since the last whole pass. If that pass began at this same
+            // turn, it still says what the runner holds, and a turn whose rows waited (for
+            // its answer, or for its exit to settle) may count as stored now that time has
+            // passed.
+            let advanced = {
+                let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+                match state.last_pass {
+                    Some((at, pass)) if at == turns => state.stored(turns, pass, Instant::now()),
+                    _ => false,
+                }
+            };
+            if advanced {
+                runner.host_reported(&session.reference).await;
+            }
             return;
         }
+        session
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_pass = None;
         let entries = match journal.entries(!busy) {
             Ok(entries) => entries,
             Err(JournalError::Unresolved(detail)) if busy => {
@@ -935,6 +1746,23 @@ impl ClaudeCodeHost {
                 return;
             }
             Err(error) => return self.hold_up(&runner, session, &error.to_string()),
+        };
+        // For tests: a session followed as builds before provider message ids followed it.
+        #[cfg(test)]
+        let entries = if HASH_IDS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&session.reference)
+        {
+            entries
+                .into_iter()
+                .map(|entry| super::journal::EntryRef {
+                    mid: entry.hash_mid.clone(),
+                    ..entry
+                })
+                .collect()
+        } else {
+            entries
         };
         if let Err(error) = self.land(&journal, session) {
             tracing::warn!(target: "claude_code", session = %session.reference, %error, "a landing couldn't be recorded; the next pass tries again");
@@ -963,17 +1791,31 @@ impl ClaudeCodeHost {
                 {
                     *INDEX_READS.lock().unwrap().entry(session.id).or_default() += 1;
                 }
-                let stored = match runner.stored_mids(&session.reference) {
+                let stored = match runner.stored_entry_index(&session.reference) {
                     Ok(stored) => stored,
                     Err(error) => {
                         tracing::warn!(target: "claude_code", session = %session.reference, %error, "the runner's entries couldn't be read");
                         return;
                     }
                 };
+                let compared: Vec<_> = entries
+                    .iter()
+                    .take(stored.len())
+                    .map(|entry| entry.mid.as_str())
+                    .collect();
+                let compared = match journal.bodies(&compared) {
+                    Ok(bodies) => bodies,
+                    Err(error) => return self.hold_up(&runner, session, &error.to_string()),
+                };
                 let common = stored
                     .iter()
                     .zip(&entries)
-                    .take_while(|(held, entry)| **held == entry.mid)
+                    .take_while(|(held, entry)| {
+                        held.mid == entry.mid
+                            && compared.get(&entry.mid).is_some_and(|body| {
+                                held.entry_digest == crate::runner::store::transcript::digest(body)
+                            })
+                    })
                     .count();
                 (stored.len(), common)
             }
@@ -1001,38 +1843,156 @@ impl ClaudeCodeHost {
                     Err(error) => return self.hold_up(&runner, session, &error.to_string()),
                 }
             }
+            for entry in fresh.iter().filter(|entry| entry.role != "assistant") {
+                match journal.entry_facts(&entry.mid) {
+                    Ok(facts) => responses.push(facts),
+                    Err(error) => return self.hold_up(&runner, session, &error.to_string()),
+                }
+            }
             (bodies, responses)
+        };
+        // The calls whose results the new messages hold.
+        let results: std::collections::BTreeSet<String> = fresh
+            .iter()
+            .filter(|entry| entry.role != "assistant")
+            .filter_map(|entry| bodies.get(&entry.mid))
+            .flat_map(|body| body["content"].as_array().cloned().unwrap_or_default())
+            .filter(|block| block["type"] == "tool_result")
+            .filter_map(|block| block["tool_use_id"].as_str().map(str::to_owned))
+            .collect();
+        // With the session idle the newest request's answer was taken in when written;
+        // while a turn runs, it was left out, so every answer is held only once the
+        // running turn's own request, which carries them, is the newest.
+        let pass = Pass {
+            busy,
+            taken: journal.latest_answered() != busy,
         };
         drop(journal);
         if rewritten {
             tracing::info!(target: "claude_code", session = %session.reference, kept = common, held = stored, "Claude Code rewrote the newest messages; keeping the ones before");
-            if let Err(error) = runner
-                .keep_surviving_prefix(&session.reference, common)
-                .await
-            {
-                tracing::warn!(target: "claude_code", session = %session.reference, %error, "the rewritten history wasn't taken in; the next pass tries again");
-                session.retry_later();
-                return;
-            }
         }
         if !fresh.is_empty() {
+            // A rewrite's survivors and the messages after them are taken in by one write.
+            let rewrite = rewritten.then_some(common);
             if let Err(error) = self
-                .hand_over(&runner, session, &fresh, bodies, responses)
+                .hand_over(&runner, session, &fresh, bodies, responses, rewrite)
                 .await
             {
                 tracing::warn!(target: "claude_code", session = %session.reference, %error, "new messages weren't taken in; the next pass tries again");
                 session.retry_later();
                 return;
             }
+            self.results_stored(&runner, session, &results).await;
         }
         // The runner now holds the journal's entries, unless it held more than the
         // journal names (then the next pass reads its index again).
         if held <= entries.len() {
             *session.handed.lock().unwrap_or_else(|p| p.into_inner()) = Some(Handed::of(&entries));
         }
+        // The pass took in every row the file held: the ended turns' endings may now be
+        // told, once their last rows are in ([`State::stored`]).
+        {
+            let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.last_pass = Some((turns, pass));
+            state.stored(turns, pass, Instant::now());
+        }
         self.release(&runner, session);
         runner.host_reported(&session.reference).await;
         runner.settle_held_starts(&session.reference);
+    }
+
+    /// The runner now holds the messages carrying the results of `session`'s calls among
+    /// `results` (`tool_use` ids), so their records need keep only that the calls ran
+    /// ([`Runner::tombstone_tool_calls`]). A call whose record's outcome differs from what
+    /// its stored result tells keeps its outcome: say Claude Code stopped waiting for the
+    /// call and stored an error, and the call then succeeded. The record says what the
+    /// call did, and the stored result only what the model was told, so the record stays.
+    /// So does the record of a call stopped while its provider held it: it keeps the
+    /// provider's answer to the withdrawal, which may be the call's late result, while
+    /// Claude Code's stored result only says it stopped waiting.
+    async fn results_stored(
+        &self,
+        runner: &Runner,
+        session: &Session,
+        results: &std::collections::BTreeSet<String>,
+    ) {
+        if results.is_empty() {
+            return;
+        }
+        let stored: Vec<(String, super::journal::StoredResult)> = {
+            let journal = session.journal.lock().await;
+            journal
+                .results_among(results)
+                .into_iter()
+                .filter_map(|(mid, id)| {
+                    let stored = journal.stored_result(&mid, &id).ok().flatten()?;
+                    Some((format!("{mid}/{id}"), stored))
+                })
+                .collect()
+        };
+        let keys: Vec<String> = stored
+            .into_iter()
+            .filter(|(key, stored)| {
+                matches!(runner.tool_call_record(&session.reference, key),
+                    Ok(Some(record)) if record.withdrawal.is_none()
+                        && recorded_result(&record) == Some(*stored))
+            })
+            .map(|(key, _)| key)
+            .collect();
+        if let Err(error) = runner.tombstone_tool_calls(&session.reference, &keys) {
+            tracing::warn!(target: "claude_code", session = %session.reference, %error,
+                "stored calls' records were kept whole");
+        }
+    }
+
+    /// A main-thread response of `session` began streaming: bring the runner up to date
+    /// with the session file before any of the response's words go out, so a reader sees
+    /// a run's start ahead of its words, and an earlier step's message and its calls ahead
+    /// of the next step's words. Claude Code journals each request just after sending it
+    /// (within [`JOURNAL_WAIT`]), and a pass that reads the request lands the prompt it
+    /// carried, which starts its run, and stores the messages before it. So passes are
+    /// made until no prompt the running process holds (its turn not ended) is still to
+    /// land, and `previous`, the answer the session's last whole response wrote, is
+    /// stored, for at most [`JOURNAL_WAIT`]: a steer still waiting for a request to carry
+    /// it, or an answer Claude Code never stores, holds the words no longer than that.
+    async fn before_response(&self, session: &Arc<Session>, previous: Option<&str>) {
+        let deadline = Instant::now() + JOURNAL_WAIT;
+        loop {
+            self.sync(session).await;
+            let handed: Vec<String> = self
+                .ledger
+                .lock()
+                .ok()
+                .and_then(|ledger| ledger.session_receipts(&session.handle()).ok())
+                .into_iter()
+                .flatten()
+                .filter(|receipt| receipt.state == ReceiptState::HandedToHost)
+                .map(|receipt| delivery_uuid(&receipt.request.delivery_id))
+                .collect();
+            let landing = {
+                let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+                handed.iter().any(|uuid| {
+                    state
+                        .prompts
+                        .get(uuid)
+                        .is_some_and(|prompt| prompt.ending.is_none())
+                })
+            };
+            let storing = previous.is_some_and(|mid| {
+                self.runner().is_some_and(|runner| {
+                    !runner
+                        .holds_message(&session.reference, mid)
+                        .unwrap_or(true)
+                })
+            });
+            if !(landing || storing)
+                || Instant::now() >= deadline
+                || session.closed.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            tokio::time::sleep(KEY_POLL).await;
+        }
     }
 
     /// Record the landing of every delivery handed to `session` that a model request has
@@ -1048,7 +2008,21 @@ impl ClaudeCodeHost {
             .collect();
         for receipt in receipts {
             let id = &receipt.request.delivery_id;
-            let Some(mid) = journal.landing(&delivery_uuid(id), &receipt.request.text)? else {
+            // A send of files alone has no text to be found by: it is found by the block
+            // types of its files.
+            let media: Vec<&str> = if receipt.request.text.is_empty() {
+                let runner = self.runner().ok_or("the runner isn't attached")?;
+                runner
+                    .delivery_upload_types(&id.0)?
+                    .iter()
+                    .map(String::as_str)
+                    .filter_map(stream::media_kind)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let Some(mid) = journal.landing(&delivery_uuid(id), &receipt.request.text, &media)?
+            else {
                 continue;
             };
             self.ledger
@@ -1067,6 +2041,34 @@ impl ClaudeCodeHost {
         Ok(())
     }
 
+    /// The image and document blocks of the files the send behind delivery `id` attached,
+    /// in the send's order ([`stream::media_block`]), read from the runner's store. A file
+    /// of a type Claude Code isn't sent is refused when its send is accepted
+    /// ([`ClaudeCodeHost::model_input`]); one accepted before Claude Code sessions checked
+    /// file types is left out, and the log names its type.
+    fn media_blocks(&self, session: &Session, id: &DeliveryId) -> Result<Vec<Value>, DeliverError> {
+        let Some(runner) = self.runner() else {
+            return Ok(Vec::new());
+        };
+        let files = runner.delivery_uploads(&id.0).map_err(|error| {
+            tracing::warn!(target: "claude_code", session = %session.reference, delivery = %id.0, %error, "a delivery's files couldn't be read; it waits");
+            DeliverError::TransportUnavailable
+        })?;
+        Ok(files
+            .iter()
+            .filter_map(|(mime, bytes)| {
+                let block = stream::media_block(mime, bytes);
+                if block.is_none() {
+                    tracing::warn!(target: "claude_code", session = %session.reference, delivery = %id.0, %mime, "a file of a type Claude Code isn't sent is left out of its delivery");
+                }
+                block
+            })
+            .collect())
+    }
+
+    /// Hand `fresh`, the journal's entries the runner doesn't hold, to the runner. With
+    /// `rewrite`, Claude Code rewrote the session's history after its first so many
+    /// entries: the runner keeps those and stores `fresh` after them in one write.
     async fn hand_over(
         &self,
         runner: &Arc<Runner>,
@@ -1074,6 +2076,7 @@ impl ClaudeCodeHost {
         fresh: &[&super::journal::EntryRef],
         mut bodies: HashMap<String, Value>,
         step_facts: Vec<crate::bridge::shim_v4::StepFacts>,
+        rewrite: Option<usize>,
     ) -> Result<(), crate::Error> {
         use crate::bridge::shim_v4::{Batch, Message, Step, WindowIngest};
         let lineage = runner
@@ -1097,26 +2100,38 @@ impl ClaudeCodeHost {
                 message: body,
             });
         }
-        runner
-            .batch(
-                &session.reference,
-                Batch {
-                    lineage,
-                    base: None,
-                    messages,
-                    steps: if step_facts.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![Step {
-                            step_facts,
-                            ..Default::default()
-                        }]
-                    },
-                    refusal: None,
-                    resync: None,
-                },
-            )
-            .await?;
+        let batch = Batch {
+            lineage,
+            base: None,
+            messages,
+            steps: if step_facts.is_empty() {
+                Vec::new()
+            } else {
+                vec![Step {
+                    step_facts,
+                    ..Default::default()
+                }]
+            },
+            refusal: None,
+            resync: None,
+        };
+        match rewrite {
+            Some(count) => {
+                // An answer stored under its content hash before entries were keyed by
+                // provider message id is the same message stored again.
+                let earlier_ids = fresh
+                    .iter()
+                    .filter(|entry| entry.hash_mid != entry.mid)
+                    .map(|entry| (entry.mid.clone(), entry.hash_mid.clone()))
+                    .collect();
+                runner
+                    .replace_after_prefix(&session.reference, count, batch, earlier_ids)
+                    .await?;
+            }
+            None => {
+                runner.batch(&session.reference, batch).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1150,6 +2165,57 @@ impl ClaudeCodeHost {
         {
             tracing::info!(target: "claude_code", session = %session.reference, "the session file's request journal reads again");
             runner.set_step_refusal(&session.reference, None);
+        }
+    }
+
+    /// Record the model and effort of the turn the prompt `uuid`, delivered as `request`,
+    /// may start, and write them to the session's run selection file before the prompt
+    /// goes to stdin ([`RunSelection`]). A prompt that starts a run takes that run's model
+    /// (the one the runner asked for, else the launch's) and the effort it named. A steer
+    /// joins its run's selection: Claude Code folds it into the running turn, or, when
+    /// that turn has already ended, starts a turn of the run with it. A file that can't be
+    /// written leaves the hook without the run's values, so its requests go out on Claude
+    /// Code's own, and the gateway holds any that differ from the selection recorded here.
+    fn select(session: &Session, request: &DeliveryRequest, uuid: &str) {
+        // A prompt that starts a run starts its step count; a steer's turn is the same run.
+        if request.class != DeliveryClass::Steer {
+            *session.steps.lock().unwrap_or_else(|p| p.into_inner()) = RunSteps::default();
+        }
+        let selection = {
+            let mut current = session.selection.lock().unwrap_or_else(|p| p.into_inner());
+            if request.class == DeliveryClass::Steer {
+                if let Some(selection) = current.as_mut() {
+                    selection.prompts.push(uuid.to_owned());
+                }
+            } else {
+                *current = Some(RunSelection {
+                    prompts: vec![uuid.to_owned()],
+                    model: request
+                        .model
+                        .as_ref()
+                        .map_or_else(|| session.model.clone(), |model| model.model.clone()),
+                    effort: request
+                        .model
+                        .as_ref()
+                        .and_then(|model| model.variant.clone()),
+                });
+            }
+            current.clone()
+        };
+        let Some(selection) = selection else {
+            return;
+        };
+        #[cfg(test)]
+        if UNWRITTEN_SELECTIONS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&session.reference)
+        {
+            return;
+        }
+        if let Err(error) = process::write_run_selection(&session.folder, &selection.file()) {
+            tracing::warn!(target: "claude_code", session = %session.reference, %error,
+                "the run's model and effort couldn't be written for the mod; requests that don't carry them are held");
         }
     }
 
@@ -1287,6 +2353,12 @@ fn apply(state: &mut State, generation: u64, event: Event) {
             state.refusal = None;
             state.turns += 1;
             let turn = state.turns;
+            state.last_end = Some(TurnEnd {
+                turn,
+                at: Instant::now(),
+                completed: matches!(ending, TurnEnding::Completed),
+                exited: false,
+            });
             // Every prompt the turn took (folded in as a steer or not) ended with it.
             for prompt in state.prompts.values_mut() {
                 if prompt.progress != Progress::Queued && prompt.ending.is_none() {
@@ -1326,7 +2398,8 @@ async fn wait_for_exit(
         return;
     };
     // The process's MCP token and its secret go with it, unless a newer process already
-    // took their place.
+    // took their place. The calls it started run on: a process started again for the
+    // session (`--resume`) asks for them by their keys, and is answered from their records.
     let current = session
         .state
         .lock()
@@ -1334,7 +2407,7 @@ async fn wait_for_exit(
         .generation
         == generation;
     if current {
-        tools.release(&session.id.to_string());
+        tools.revoke(&session.id.to_string());
         session
             .launch_secret
             .lock()
@@ -1358,6 +2431,182 @@ static FOLLOW_PASSES: Mutex<std::collections::BTreeMap<uuid::Uuid, u64>> =
 #[cfg(test)]
 pub(crate) static INDEX_READS: Mutex<std::collections::BTreeMap<uuid::Uuid, u64>> =
     Mutex::new(std::collections::BTreeMap::new());
+
+/// For tests: sessions, by reference, whose model requests the gateway sends as Claude
+/// Code wrote them (apart from tool names), as builds before the gateway rendered each
+/// request from the plan did, so a test can hold the requests such a build sent.
+#[cfg(test)]
+pub(crate) static AS_WRITTEN: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// For tests: the text the gateway takes Claude Code to send for a session's plan, by
+/// session reference, in place of the one it reads.
+#[cfg(test)]
+pub(crate) static PLAN_TEXTS: Mutex<std::collections::BTreeMap<String, String>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// For tests: sessions whose follower keys every entry by its content hash
+/// ([`super::journal::EntryRef::hash_mid`]), by session reference, as builds before
+/// provider message ids did, so a test can hold the history such a build stored.
+#[cfg(test)]
+pub(crate) static HASH_IDS: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// For tests: a delivery held between its hand-over (the ledger's `HandedToHost`
+/// transition) and its stdin write. The delivery adds a permit to `reached` once it is
+/// there, and waits for one on `go`.
+#[cfg(test)]
+pub(crate) struct DeliverPause {
+    pub(crate) reached: tokio::sync::Semaphore,
+    pub(crate) go: tokio::sync::Semaphore,
+}
+
+/// For tests: the next delivery to each session, by session reference, that pauses as
+/// [`DeliverPause`] says.
+#[cfg(test)]
+pub(crate) static DELIVER_PAUSES: Mutex<std::collections::BTreeMap<String, Arc<DeliverPause>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// For tests: sessions, by reference, whose Claude Code process the test plays. A delivery
+/// takes the session's process to be running without starting one (its stdin line goes
+/// nowhere), and the test tells the host what that process wrote to its stdout
+/// ([`ClaudeCodeHost::played_stdout`]) and to its session file.
+#[cfg(test)]
+pub(crate) static PLAYED_PROCESSES: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// For tests: sessions, by reference, whose running process isn't told its tools changed
+/// when a plan change's tools are put on it, as if it had no event stream open, so it is
+/// started again on them instead.
+#[cfg(test)]
+pub(crate) static SUPPRESSED_RELISTS: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// For tests: sessions, by reference, whose process can't be started on a plan change's
+/// tools.
+#[cfg(test)]
+pub(crate) static FAILED_RELAUNCHES: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// For tests: sessions, by reference, whose running process is answered the plan in
+/// effect's tools when it asks for a plan change's, so its next request offers the tools
+/// it had. A process started afterwards is answered the change's.
+#[cfg(test)]
+pub(crate) static STALE_LISTS: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// For tests: sessions, by reference, whose run selection file the host leaves as it is
+/// when a prompt goes out, as if writing it failed, so the mod's hook can't read the run's
+/// selection. The host still records the selection the gateway checks requests against.
+#[cfg(test)]
+pub(crate) static UNWRITTEN_SELECTIONS: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(test)]
+impl ClaudeCodeHost {
+    /// The played process of the session hosted under `key` wrote stdout `line`
+    /// ([`PLAYED_PROCESSES`]).
+    pub(crate) fn played_stdout(&self, key: &str, line: &str) {
+        let session = self.session(key).expect("the session is hosted");
+        let generation = session
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .generation;
+        if let Some(event) = stream::event(line) {
+            session.mark(|state| apply(state, generation, event));
+        }
+    }
+
+    /// The played process of the session hosted under `key` exited.
+    pub(crate) fn played_exit(&self, key: &str) {
+        let session = self.session(key).expect("the session is hosted");
+        session.mark(|state| {
+            let generation = state.generation;
+            state.exited(generation);
+        });
+    }
+
+    /// Kill the Claude Code process of the session the runner names `session_ref`, as a
+    /// crash of Claude Code would end it.
+    pub(crate) fn kill_process(&self, session_ref: &str) {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|session| session.reference == session_ref)
+            .cloned()
+            .expect("the session is hosted");
+        let live = session.running().expect("Claude Code runs");
+        process::signal(&live.group, libc::SIGKILL);
+    }
+
+    /// How many times a Claude Code process was started for the session the runner names
+    /// `session_ref`.
+    pub(crate) fn process_starts(&self, session_ref: &str) -> u64 {
+        let session = self
+            .by_reference(session_ref)
+            .expect("the session is hosted");
+        let starts = session
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .generation;
+        starts
+    }
+
+    /// The tools the next Claude Code process of the session the runner names
+    /// `session_ref` starts on, and the generation of the plan change the host puts on
+    /// the session's process, if it puts one on it.
+    pub(crate) fn tools_to_start_on(&self, session_ref: &str) -> (Value, Option<u64>) {
+        let session = self
+            .by_reference(session_ref)
+            .expect("the session is hosted");
+        let surface = self
+            .runner()
+            .expect("the runner is attached")
+            .surface_on_record(session_ref)
+            .expect("the session's surface");
+        let installing = session
+            .installing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        (
+            start_tools(installing.as_ref(), &surface),
+            installing.map(|change| change.generation),
+        )
+    }
+
+    /// What the session the runner names `session_ref` makes of its run's first model
+    /// request, Claude Code having sent `sent`, while the host puts a plan change's tools
+    /// on the session's process ([`Self::installed_tools`]).
+    pub(crate) async fn first_request_tools(
+        &self,
+        session_ref: &str,
+        sent: &Value,
+    ) -> Result<Option<String>, crate::runner::Refusal> {
+        let session = self
+            .by_reference(session_ref)
+            .expect("the session is hosted");
+        let runner = self.runner().expect("the runner is attached");
+        let change = session
+            .installing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .expect("a plan change's tools are being put on the process");
+        let body = serde_json::to_vec(sent).expect("a request body");
+        let request = super::gateway::MainRequest {
+            model: sent["model"].as_str().unwrap_or_default(),
+            body: &body,
+            sent,
+        };
+        self.installed_tools(&runner, &session, &request, change)
+            .await
+    }
+}
 
 /// Read `session`'s file whenever something may have changed it, and at a steady pace,
 /// until the session is detached.
@@ -1388,6 +2637,115 @@ async fn follow(host: Weak<ClaudeCodeHost>, session: Arc<Session>) {
         // A timed pass needs no mark: `sync` reads what the file grew by, and does the
         // whole pass only when it grew or something marked the session.
         host.sync(&session).await;
+    }
+}
+
+/// Pass the live frames of `session`'s responses, as the gateway saw them stream
+/// ([`super::gateway::LiveFrame`]), on to the runner, in order, as the display deltas
+/// readers follow an answer by: its text and reasoning, by content block, under the
+/// provider message id its stored answer carries. Frames that arrived together go in one
+/// batch, with a block's consecutive words joined.
+///
+/// Before the first words of a response go, the runner is brought up to date with the
+/// session file ([`ClaudeCodeHost::before_response`]), so the run the response belongs
+/// to has started, and the messages before it are stored, ahead of its words. A response
+/// that ended without reaching its end (cut, failed or interrupted) may be stored as far
+/// as Claude Code got it, with the next request, or never: once any of its words went
+/// out, they wait for the session file, and a display reset withdraws them if its message
+/// isn't stored by then.
+async fn forward_live(
+    host: Weak<ClaudeCodeHost>,
+    session: Weak<Session>,
+    mut frames: tokio::sync::mpsc::UnboundedReceiver<super::gateway::LiveFrame>,
+) {
+    use super::gateway::LiveFrame;
+    // The responses whose words went out and whose end hasn't come yet.
+    let mut shown = std::collections::BTreeSet::new();
+    // The answer the last response that reached its end wrote: the next response's
+    // words wait for it to be stored.
+    let mut previous: Option<String> = None;
+    while let Some(first) = frames.recv().await {
+        let mut taken = vec![first];
+        while let Ok(more) = frames.try_recv() {
+            taken.push(more);
+        }
+        let (Some(host), Some(session)) = (host.upgrade(), session.upgrade()) else {
+            return;
+        };
+        let Some(runner) = host.runner() else {
+            continue;
+        };
+        let mut batch: Vec<Value> = Vec::new();
+        for frame in taken {
+            match frame {
+                LiveFrame::Started { .. } => {
+                    // The words of an earlier response go out first.
+                    send_live(&runner, &session, std::mem::take(&mut batch)).await;
+                    host.before_response(&session, previous.as_deref()).await;
+                }
+                LiveFrame::Delta {
+                    message,
+                    index,
+                    reasoning,
+                    text,
+                } => {
+                    shown.insert(message.clone());
+                    let kind = if reasoning {
+                        "reasoning_delta"
+                    } else {
+                        "text_delta"
+                    };
+                    let part = index.to_string();
+                    if let Some(last) = batch.last_mut().filter(|last| {
+                        last["event"]["type"] == kind
+                            && last["event"]["mid"] == message.as_str()
+                            && last["event"]["part"] == part.as_str()
+                    }) {
+                        let joined =
+                            format!("{}{text}", last["event"]["delta"].as_str().unwrap_or(""));
+                        last["event"]["delta"] = json!(joined);
+                    } else {
+                        batch.push(json!({"kind": "display", "event": {"type": kind,
+                            "mid": message, "part": part, "delta": text}}));
+                    }
+                }
+                LiveFrame::Ended { message, complete } => {
+                    if shown.remove(&message) && !complete {
+                        // Claude Code may still store what it got of the response, with the
+                        // next request; until it does, or if it never does, its words stay
+                        // or go. So the words wait for the file, and are withdrawn only if
+                        // the response's message isn't stored by then.
+                        send_live(&runner, &session, std::mem::take(&mut batch)).await;
+                        host.before_response(&session, Some(&message)).await;
+                        if !runner
+                            .holds_message(&session.reference, &message)
+                            .unwrap_or(true)
+                        {
+                            batch.push(
+                                json!({"kind": "display", "event": {"type": "display_reset"}}),
+                            );
+                        }
+                    }
+                    if complete {
+                        previous = Some(message);
+                    }
+                }
+            }
+        }
+        send_live(&runner, &session, batch).await;
+    }
+}
+
+/// Hand `batch`, a session's live frames, to the runner. Live words are best-effort: a
+/// batch the runner can't take is dropped, and the stored answer still reaches readers.
+async fn send_live(runner: &Runner, session: &Session, batch: Vec<Value>) {
+    if batch.is_empty() {
+        return;
+    }
+    let batch = crate::bridge::shim_v4::EventBatch { batch, gap: false };
+    if let Err(error) = runner.ingest_events(&session.reference, batch).await {
+        tracing::debug!(target: "claude_code", session = %session.reference, error,
+            "a response's live words weren't taken");
     }
 }
 
@@ -1455,6 +2813,209 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
+    /// Each main-thread request is rendered from the plan last applied
+    /// ([`super::gateway::Rendering`]): the plan's system text in place of the text this
+    /// launch was given, the plan notes the runner lists, and the sends the session's
+    /// history carries on tool results ([`Self::request_sends`]). A run's first request is
+    /// where a waiting plan change meets its reconcile point or is told as a plan note
+    /// ([`Self::run_start_plan`]).
+    /// A process started with no tool definitions (a session admitted with `tools: []`,
+    /// whose plan surface offers none) offers the model no tool.
+    fn offers_tools(&self, session_ref: &str) -> bool {
+        let Some(session) = self.by_reference(session_ref) else {
+            return true;
+        };
+        let launched = session
+            .launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        !launched.is_some_and(|launched| launched.tools.as_array().is_some_and(Vec::is_empty))
+    }
+
+    async fn render_plan(
+        &self,
+        session_ref: &str,
+        request: &super::gateway::MainRequest<'_>,
+    ) -> super::gateway::RenderPlan {
+        use super::gateway::{Note, RenderPlan, Rendering};
+        #[cfg(test)]
+        if AS_WRITTEN
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(session_ref)
+        {
+            return RenderPlan::AsWritten;
+        }
+        let unavailable = |why: &str| RenderPlan::Unavailable(why.to_owned());
+        let Some(session) = self.by_reference(session_ref) else {
+            return unavailable("the session is no longer hosted");
+        };
+        let Some(runner) = self.runner() else {
+            return unavailable("the runner isn't attached");
+        };
+        // The limits the session froze when it was admitted hold every run of it.
+        let limits = match runner.run_limits(session_ref) {
+            Ok(limits) => limits,
+            Err(refusal) => return unavailable(&refusal.message),
+        };
+        // A run that already took the model steps its limit allows takes no more: the
+        // request after its last step never reaches the model, and its turn is stopped.
+        if let Some(max) = limits.max_steps {
+            let taken = session
+                .steps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .completed
+                .len() as u64;
+            if taken >= max {
+                return RenderPlan::HeldAtStepLimit(format!(
+                    "its run already took {taken} model steps, and its step limit is {max}"
+                ));
+            }
+        }
+        // A request must go to the model, and at the effort, its run selected: the mod's
+        // hook sets them, and falls back to Claude Code's own when it can't read them.
+        let selection = session
+            .selection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some((reason, why)) = selection
+            .as_ref()
+            .and_then(|selection| selection_mismatch(selection, request.model, request.sent))
+        {
+            return RenderPlan::HeldForSelection { reason, why };
+        }
+        let Some(launched) = session
+            .launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return unavailable("no launch of the session's process is known");
+        };
+        if let Some(prompt) = super::gateway::turn_prompt(request.sent) {
+            match self
+                .run_start_plan(&runner, &session, request, &launched, &prompt)
+                .await
+            {
+                Ok(None) => {}
+                Ok(Some(why)) => return RenderPlan::HeldForTools(why),
+                Err(refusal) => return unavailable(&refusal.message),
+            }
+        }
+        let sends = match self.request_sends(&runner, &session, request).await {
+            Ok(sends) => sends,
+            Err(why) => return unavailable(&why),
+        };
+        let answers = Self::answers(&session, request.sent, &sends).await;
+        let surface = match runner.surface_in_effect(session_ref).await {
+            Ok(surface) => surface,
+            Err(refusal) => return unavailable(&refusal.message),
+        };
+        let notes = match runner.listed_plan_notes(session_ref) {
+            Ok(notes) => notes,
+            Err(refusal) => return unavailable(&refusal.message),
+        };
+        // The text Claude Code sends for the plan: its own record of it, the session
+        // file's prompt snapshot, once it wrote one, and before that what this launch
+        // was given.
+        let (plan_text, plan_text_from) = {
+            let mut journal = session.journal.lock().await;
+            if let Err(error) = journal.refresh() {
+                return unavailable(&error.to_string());
+            }
+            match journal.prompt_snapshot() {
+                None => (launched.system, "the launch's --system-prompt-file"),
+                Some(Some([text])) => (text.clone(), "the session file's prompt snapshot"),
+                Some(texts) => {
+                    tracing::warn!(target: "claude_code", session = %session_ref,
+                        texts = texts.map_or(0, <[String]>::len),
+                        "the session file's prompt snapshot doesn't hold one system text");
+                    return RenderPlan::Held(format!(
+                        "the session file's prompt snapshot holds {} system texts, not one",
+                        texts.map_or(0, <[String]>::len)
+                    ));
+                }
+            }
+        };
+        #[cfg(test)]
+        let plan_text = PLAN_TEXTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+            .cloned()
+            .unwrap_or(plan_text);
+        RenderPlan::Render(Rendering {
+            plan_text,
+            plan_text_from,
+            system: surface["system_text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            notes: notes
+                .into_iter()
+                .map(|note| Note {
+                    after: note.after,
+                    texts: note.texts,
+                })
+                .collect(),
+            sends,
+            answers,
+            max_tokens: limits.max_output_tokens,
+        })
+    }
+
+    /// A request that can't be rendered was held: its turn is stopped, so Claude Code
+    /// drops the request. One held for its plan text or its run's selection ends its run
+    /// with `reason`; one held for its tools ends its run as [`Self::installed_tools`]
+    /// already recorded; one held at its run's step limit ends its run `max_steps`, as the
+    /// runner tells from the run's last step, which asked for calls.
+    async fn held(&self, session_ref: &str, reason: &str) {
+        let Some(session) = self.by_reference(session_ref) else {
+            return;
+        };
+        if ![
+            super::gateway::TOOLS_MISMATCH,
+            super::gateway::MAX_STEPS_REACHED,
+        ]
+        .contains(&reason)
+        {
+            if let Some(runner) = self.runner() {
+                runner.refuse_step(session_ref, reason);
+            }
+        }
+        if let Err(error) = self.interrupt_session(&session).await {
+            tracing::warn!(target: "claude_code", session = %session_ref, ?error,
+                "the turn of a held request couldn't be stopped");
+        }
+    }
+
+    async fn notes_missing(&self, session_ref: &str, after: &[String]) {
+        if let Some(runner) = self.runner() {
+            runner.plan_notes_lost(session_ref, after).await;
+        }
+    }
+
+    fn thinking_budget_lowered(&self, session_ref: &str, written: u64, sent: u64) {
+        let Some(session) = self.by_reference(session_ref) else {
+            return;
+        };
+        let first = !std::mem::replace(
+            &mut session
+                .steps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .budget_lowered_logged,
+            true,
+        );
+        if first {
+            tracing::info!(target: "claude_code", session = %session_ref, written, sent,
+                "the session's output cap lowered its run's thinking budget, as OpenCode 2 does, so Anthropic takes its requests");
+        }
+    }
+
     fn provider_answered(&self, session_ref: &str, status: u16, retry_after_secs: Option<f64>) {
         let session = self
             .sessions
@@ -1471,10 +3032,192 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 .refusal = (!(200..300).contains(&status)).then_some((status, retry_after_secs));
         }
     }
+
+    fn tool_use(&self, session_ref: &str, message: &str, tool_use: &str) {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|session| session.reference == session_ref)
+            .cloned();
+        if let Some(session) = session {
+            session
+                .tool_uses
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(tool_use.to_owned())
+                .or_default()
+                .insert(message.to_owned());
+            session
+                .steps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .number(message);
+        }
+    }
+
+    fn response_complete(&self, session_ref: &str, message: &str) {
+        if let Some(session) = self.by_reference(session_ref) {
+            session
+                .steps
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .complete(message);
+        }
+    }
+
+    /// Pass the frame on, in order, to the session's forwarder ([`forward_live`]),
+    /// starting it with the session's first frame.
+    fn live(&self, session_ref: &str, frame: super::gateway::LiveFrame) {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|session| session.reference == session_ref)
+            .cloned();
+        let Some(session) = session else {
+            return;
+        };
+        let mut live = session.live.lock().unwrap_or_else(|p| p.into_inner());
+        let forwarder = live.get_or_insert_with(|| {
+            let (frames, taken) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(forward_live(
+                self.me.clone(),
+                Arc::downgrade(&session),
+                taken,
+            ));
+            frames
+        });
+        if forwarder.send(frame).is_err() {
+            // The forwarder is gone: the next frame starts another.
+            *live = None;
+        }
+    }
 }
 
 fn refusal(code: &str, message: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": code, "message": message.to_string()})
+}
+
+/// How a call ended as its record tells, in the terms of a stored result
+/// ([`super::journal::StoredResult`]); `None` while the record holds no outcome (the call
+/// is still out, or may have run with its result lost).
+fn recorded_result(
+    record: &crate::runner::store::tool_call_records::ToolCallRecord,
+) -> Option<super::journal::StoredResult> {
+    use super::journal::StoredResult;
+    use crate::runner::store::tool_call_records::CallState;
+    if record.state != CallState::Done {
+        return None;
+    }
+    let succeeded = record.withdrawal.is_none()
+        && record
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome["outcome"] == "completed");
+    Some(if succeeded {
+        StoredResult::Succeeded
+    } else {
+        StoredResult::Failed
+    })
+}
+
+/// How often a call's key is looked for again while no response is known to hold its
+/// `tool_use` id.
+const KEY_POLL: Duration = Duration::from_millis(50);
+
+/// A session's call keys ([`super::mcp::CallKeys`]): a call's key is the provider message
+/// id of the response that made its `tool_use` id, as the gateway saw the response
+/// stream, or, with that lost (a module restart), as the session file holds it.
+struct SessionKeys {
+    session: Weak<Session>,
+}
+
+impl SessionKeys {
+    /// The responses known to have made `tool_use`: those the gateway saw, and the
+    /// answers the session file holds.
+    async fn holders(session: &Session, tool_use: &str) -> std::collections::BTreeSet<String> {
+        let mut holders = session
+            .tool_uses
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(tool_use)
+            .cloned()
+            .unwrap_or_default();
+        let mut journal = session.journal.lock().await;
+        // A file not written yet holds nothing; the gateway's record may.
+        if journal.refresh().is_ok() {
+            holders.extend(journal.tool_use_holders(tool_use));
+        }
+        holders
+    }
+}
+
+#[async_trait]
+impl super::mcp::CallKeys for SessionKeys {
+    /// Claude Code writes a response's rows within moments of streaming it, so a
+    /// `tool_use` id no response is known to hold is looked for in the file for as long
+    /// as a model request may go without its journal entry ([`JOURNAL_WAIT`]).
+    async fn key(&self, tool_use: &str) -> Result<String, super::mcp::Unkeyed> {
+        let deadline = Instant::now() + JOURNAL_WAIT;
+        loop {
+            let Some(session) = self.session.upgrade() else {
+                return Err(super::mcp::Unkeyed::NotFound);
+            };
+            let mut holders = Self::holders(&session, tool_use).await.into_iter();
+            drop(session);
+            match (holders.next(), holders.next()) {
+                (Some(_), Some(_)) => return Err(super::mcp::Unkeyed::Ambiguous),
+                (Some(message), None) => return Ok(format!("{message}/{tool_use}")),
+                (None, _) if Instant::now() >= deadline => {
+                    return Err(super::mcp::Unkeyed::NotFound)
+                }
+                (None, _) => tokio::time::sleep(KEY_POLL).await,
+            }
+        }
+    }
+
+    async fn result_stored(&self, key: &str) -> Result<bool, ()> {
+        let (message, tool_use) = key.split_once('/').ok_or(())?;
+        let session = self.session.upgrade().ok_or(())?;
+        let mut journal = session.journal.lock().await;
+        journal.refresh().map_err(|_| ())?;
+        journal
+            .stored_result(message, tool_use)
+            .map(|stored| stored.is_some())
+            .map_err(|_| ())
+    }
+
+    /// The tools of the plan change the host puts on the session's process, while it does
+    /// ([`ClaudeCodeHost::install_tools`]).
+    fn listing(&self) -> Option<Vec<Value>> {
+        let session = self.session.upgrade()?;
+        let installing = session
+            .installing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        #[cfg(test)]
+        if installing.stale {
+            return installing.previous.as_array().cloned();
+        }
+        installing.tools.as_array().cloned()
+    }
+
+    fn step_of(&self, key: &str) -> Option<u64> {
+        let (message, _) = key.split_once('/')?;
+        let session = self.session.upgrade()?;
+        let step = session
+            .steps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .numbered
+            .get(message)
+            .copied();
+        step
+    }
 }
 
 #[async_trait]
@@ -1492,11 +3235,151 @@ impl Host for ClaudeCodeHost {
     }
 
     /// The plan's tools are served by the module's own MCP server, from the definitions
-    /// the runner freezes for the session at admission (no second fetch), and its system
-    /// text and tools reach Claude Code when the session's process starts. Mid-session
-    /// plan changes are not served yet: Claude Code sessions don't declare the runner's
-    /// plan-change capabilities.
+    /// the runner freezes for the session, and its system text reaches Claude Code when
+    /// the session's process starts. The gateway renders each model request from the plan
+    /// last applied, so a change to the system text alone needs no restart.
     fn reinstalls_in_place(&self) -> bool {
+        true
+    }
+
+    /// A due plan change applies between runs. One that changes the tools is put on the
+    /// session's process first ([`ClaudeCodeHost::install_tools`]) and goes in effect at
+    /// the next run's first request; a change to the system text alone reaches the next
+    /// request through the gateway.
+    fn applies_between_runs(&self) -> bool {
+        true
+    }
+
+    /// Put a due plan change's tools on the session's process before the next prompt:
+    /// the MCP server lists them from now on and the session's calls run in a lane of
+    /// them, and Claude Code, told on its event stream that its tools changed, is given
+    /// [`super::mcp::RELIST_WAIT`] to ask for them again. When it doesn't (no stream is
+    /// open, or it didn't ask in time), its process stops and starts again with
+    /// `--resume`, on them. A process that can't be started again leaves the plan in
+    /// effect's tools listed, and the next prompt starts a process on them.
+    async fn install_tools(&self, key: &str, offer: &Value) -> Result<(), String> {
+        let Some(session) = self.session(key) else {
+            return Ok(());
+        };
+        let generation = offer["generation"].as_u64().unwrap_or_default();
+        let tools = offer["tools"].clone();
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let previous = runner
+            .surface_on_record(&session.reference)
+            .map_err(|refusal| refusal.message)?["tools"]
+            .clone();
+        let mcp = self.mcp().ok_or("the MCP server isn't running")?;
+        let change = {
+            let mut installing = session.installing.lock().unwrap_or_else(|p| p.into_inner());
+            match installing.as_ref() {
+                Some(current) if current.generation == generation && current.tools == tools => {}
+                _ => {
+                    *installing = Some(Installing {
+                        generation,
+                        required: offer["required"] == true,
+                        tools: tools.clone(),
+                        previous,
+                        relaunch: false,
+                        #[cfg(test)]
+                        stale: STALE_LISTS
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .contains(&session.reference),
+                    })
+                }
+            }
+            installing.clone().expect("set above")
+        };
+        // A session whose process never started starts on the change's tools. One whose
+        // process stopped is started again on them now, so a process that can't take them
+        // is known before the next prompt.
+        if session.running().is_none() {
+            let launched_before = session
+                .launched
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some();
+            if !launched_before {
+                return Ok(());
+            }
+            if let Some(installing) = session
+                .installing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                installing.relaunch = true;
+            }
+        }
+        let change = session
+            .installing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or(change);
+        let lists = session
+            .launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|launched| launched.tools.clone());
+        if !change.relaunch && lists.as_ref() == Some(&tools) {
+            return Ok(());
+        }
+        let claude_session = session.id.to_string();
+        mcp.lane.register_plan(&claude_session, &plan_id(&tools));
+        if !change.relaunch {
+            #[cfg(test)]
+            let suppressed = SUPPRESSED_RELISTS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&session.reference);
+            #[cfg(not(test))]
+            let suppressed = false;
+            if !suppressed
+                && mcp
+                    .server
+                    .list_changed(&claude_session, super::mcp::RELIST_WAIT)
+                    .await
+            {
+                if let Some(launched) = session
+                    .launched
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_mut()
+                {
+                    launched.tools = tools;
+                }
+                tracing::info!(target: "claude_code", session = %session.reference, generation,
+                    "Claude Code asked for a plan change's tools; no restart");
+                return Ok(());
+            }
+            tracing::info!(target: "claude_code", session = %session.reference, generation,
+                "Claude Code didn't ask for a plan change's tools; it is started again on them");
+            if let Some(installing) = session
+                .installing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                installing.relaunch = true;
+            }
+        }
+        match self.ensure_running(&session).await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                tracing::warn!(target: "claude_code", session = %session.reference, generation, %error,
+                    "Claude Code couldn't be started again on a plan change's tools; the plan in effect's stay");
+                self.put_back(&session, &change);
+                Err(format!("relaunch_failed: {error}"))
+            }
+        }
+    }
+
+    /// A run stopped at its start because the process didn't offer the tools it had to
+    /// ([`ClaudeCodeHost::installed_tools`]) is started again: its send goes to the
+    /// process started again on the right tools.
+    fn redelivers_aborted_start(&self) -> bool {
         true
     }
 
@@ -1509,6 +3392,63 @@ impl Host for ClaudeCodeHost {
     /// Model requests go to Anthropic, through the module's gateway.
     fn serves_provider(&self, provider: &str) -> bool {
         provider == PROVIDER
+    }
+
+    /// Each limit is held at the module's gateway and gate, never left to Claude Code:
+    /// `tools: []` offers the model no plan tool (the MCP server lists none, and Claude
+    /// Code runs none of its own); the output cap is every request's `max_tokens`, with a
+    /// fixed thinking budget lowered to fit under it as OpenCode 2 does; and the
+    /// step limit stops the calls of the run's last allowed step at the gate and holds the
+    /// request after it ([`RunSteps`]).
+    fn run_limit_support(&self) -> crate::runner::host::RunLimitSupport {
+        crate::runner::host::RunLimitSupport {
+            no_tools: true,
+            max_output_tokens: true,
+            max_steps: true,
+        }
+    }
+
+    /// A run's model (`head_selection`) reaches Claude Code through the mod's `turn.step`
+    /// hook, which hands Claude Code the id the run names, so an Anthropic model is
+    /// selectable by its full id alone ([`full_model_id`]), never by an alias.
+    async fn model_route(
+        &self,
+        model: &crate::management::OpenModel,
+        _directory: &str,
+    ) -> Result<Option<String>, crate::runner::host::ModelsUnknown> {
+        Ok((model.provider == PROVIDER && full_model_id(&model.id)).then(|| ROUTE.to_owned()))
+    }
+
+    /// A selection's variant is the run's effort level, which must be one Claude Code
+    /// names ([`EFFORTS`]).
+    fn selects_variant(&self, _model: &crate::management::OpenModel, variant: &str) -> bool {
+        EFFORTS.contains(&variant)
+    }
+
+    /// What a Claude Code session's model takes beside text: the image and document types
+    /// its prompts carry ([`stream::IMAGE_TYPES`], [`stream::DOCUMENT_TYPES`]), which
+    /// every Anthropic model Claude Code runs takes. The runner refuses a send attaching
+    /// any other type by name before anything is sent. A model of another provider, which
+    /// no Claude Code session runs, is unknown.
+    async fn model_input(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        model: &crate::management::OpenModel,
+    ) -> Result<cortexkit_role_llm_runner::read::HeadInput, crate::Error> {
+        if model.provider != PROVIDER {
+            return Ok(cortexkit_role_llm_runner::read::HeadInput::new("unknown"));
+        }
+        let mime_types: Vec<&str> = stream::IMAGE_TYPES
+            .iter()
+            .chain(stream::DOCUMENT_TYPES)
+            .copied()
+            .collect();
+        Ok(serde_json::from_value(json!({
+            "attachments": "yes",
+            "modalities": ["text", "image", "pdf"],
+            "mime_types": mime_types,
+        }))?)
     }
 
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
@@ -1537,11 +3477,48 @@ impl Host for ClaudeCodeHost {
         if known.is_empty() || known.iter().any(|prompt| prompt.ending.is_none()) {
             return None;
         }
-        known
+        let (turn, ending) = known
             .into_iter()
             .filter_map(|prompt| prompt.ending.as_ref())
-            .max_by_key(|(turn, _)| *turn)
-            .map(|(_, ending)| ending.clone())
+            .max_by_key(|(turn, _)| *turn)?;
+        // The run ends once the runner holds its rows: its end is published after its
+        // last messages, never ahead of them ([`State::stored`]).
+        (*turn <= state.stored_through).then(|| ending.clone())
+    }
+
+    /// A prompt whose turn ended with no model request carrying it: Claude Code reported
+    /// the turn's `result`, and the session file holds no request after the prompt's row
+    /// that carries its text. 2.1.318 ends a turn that way when it runs the line as one of
+    /// its own commands (`/clear`, `/cost`): it writes no user row, or only the command's
+    /// own rows, and asks the model nothing. A prompt with no text can't be looked for, so
+    /// it is never answered for.
+    async fn ended_unsent(
+        &self,
+        key: &str,
+        session: &SessionId,
+        delivery: &DeliveryId,
+        text: &str,
+    ) -> Option<TurnEnding> {
+        if text.is_empty() {
+            return None;
+        }
+        let found = self.matching(key, session)?;
+        let uuid = delivery_uuid(delivery);
+        let ending = {
+            let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.busy {
+                return None;
+            }
+            state.prompts.get(&uuid)?.ending.as_ref()?.1.clone()
+        };
+        // Claude Code writes a request to the file before it sends it, so once the turn's
+        // `result` came, a request that carried the prompt is in the file.
+        let mut journal = found.journal.lock().await;
+        journal.refresh().ok()?;
+        match journal.landing(&uuid, text, &[]) {
+            Ok(None) => Some(ending),
+            Ok(Some(_)) | Err(_) => None,
+        }
     }
 
     /// Register the session; its process starts with its first delivery, so a head
@@ -1568,16 +3545,12 @@ impl Host for ClaudeCodeHost {
             .model
             .as_ref()
             .map(|model| model.id.clone())
-            .ok_or_else(|| {
-                refusal(
-                    "host_configuration_invalid",
-                    "a Claude Code session needs a model",
-                )
-            })?;
+            .ok_or_else(|| refusal("model_required", "a Claude Code session needs a model"))?;
         let project = std::fs::canonicalize(&launch.project_root)
             .map_err(|error| refusal("project_root_missing", error))?;
         let folder = self.folder.join("sessions").join(id.to_string());
-        if !folder.exists() {
+        let created = !folder.exists();
+        if created {
             self.checked_version()
                 .await
                 .map_err(|error| refusal("host_version_unsupported", error))?;
@@ -1602,6 +3575,12 @@ impl Host for ClaudeCodeHost {
             wake: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
             barrier_since: Mutex::new(None),
+            tool_uses: Mutex::default(),
+            live: Mutex::default(),
+            launched: Mutex::default(),
+            installing: Mutex::default(),
+            selection: Mutex::default(),
+            steps: Mutex::default(),
         });
         let replaced = self
             .sessions
@@ -1631,6 +3610,7 @@ impl Host for ClaudeCodeHost {
                 file,
                 session: id.to_string(),
             }),
+            created,
         })
     }
 
@@ -1678,6 +3658,10 @@ impl Host for ClaudeCodeHost {
             }
         };
         let id = request.delivery_id.clone();
+        // The files the send attached go after its text as image and document blocks,
+        // read before the delivery is handed over, so a read that fails hands nothing
+        // over and the runner offers the delivery again.
+        let media = self.media_blocks(&session, &id)?;
         let receipt = {
             let mut ledger = self
                 .ledger
@@ -1696,8 +3680,20 @@ impl Host for ClaudeCodeHost {
         };
         let uuid = delivery_uuid(&id);
         session.mark(|state| state.register(uuid.clone(), generation));
+        #[cfg(test)]
+        {
+            let pause = DELIVER_PAUSES
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&session.reference);
+            if let Some(pause) = pause {
+                pause.reached.add_permits(1);
+                let _ = pause.go.acquire().await;
+            }
+        }
+        Self::select(&session, &request, &uuid);
         if let Err(error) = self
-            .write(&session, &stream::prompt_line(&uuid, &request.text))
+            .write(&session, &stream::prompt_line(&uuid, &request.text, &media))
             .await
         {
             tracing::warn!(target: "claude_code", session = %session.reference, delivery = %id.0, %error, "a delivery's write failed; it ends with the process");
@@ -1709,22 +3705,7 @@ impl Host for ClaudeCodeHost {
         let found = self
             .matching(key, session)
             .ok_or(InterruptError::SessionGone)?;
-        let running = {
-            let state = found.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.alive && state.busy
-        };
-        if !running {
-            tracing::info!(target: "claude_code", session = %found.reference, "no turn runs; nothing to interrupt");
-            return Ok(());
-        }
-        let request = format!("interrupt-{}", uuid::Uuid::new_v4());
-        tracing::info!(target: "claude_code", session = %found.reference, %request, "interrupting the running turn");
-        match self.write(&found, &stream::interrupt_line(&request)).await {
-            // A process that stopped reading its input is stopped instead, which ends its
-            // turn as interrupted all the same.
-            Ok(()) | Err(WriteError::Stuck) => Ok(()),
-            Err(_) => Err(InterruptError::TransportUnavailable),
-        }
+        self.interrupt_session(&found).await
     }
 
     async fn message(
@@ -1819,6 +3800,44 @@ impl Host for ClaudeCodeHost {
         let deleted = self.retire_and_delete(key, id, self.now_ms());
         self.report_billing();
         deleted
+    }
+
+    /// Undo a launch the runner refused to record: the session is no longer hosted here,
+    /// and a folder the launch made is removed while Astrocyte has never been told of it.
+    /// Once the folder is declared (the refusal came after the session was declared for
+    /// billing), it stays for Astrocyte, and the next start of the same session takes it
+    /// up again under the same id.
+    async fn abandon(&self, key: &str, launched: &Launched) {
+        let session = &launched.session.id;
+        if let Some(found) = self.detach(key, session) {
+            Self::stop_process(&found).await;
+        }
+        if !launched.created {
+            return;
+        }
+        let Ok(id) = session.0.parse::<uuid::Uuid>() else {
+            return;
+        };
+        let declared = self
+            .billing
+            .roots()
+            .map(|roots| roots.iter().any(|root| root.session == session.0));
+        match declared {
+            Ok(false) => {
+                let folder = self.folder.join("sessions").join(id.to_string());
+                if let Err(error) = std::fs::remove_dir_all(&folder) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(target: "claude_code", session = %id, %error,
+                            "a refused start's folder could not be removed");
+                    }
+                }
+            }
+            Ok(true) => {}
+            Err(error) => {
+                tracing::warn!(target: "claude_code", session = %id, %error,
+                    "a refused start's folder is kept: the roots file can't be read");
+            }
+        }
     }
 }
 

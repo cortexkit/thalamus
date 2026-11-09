@@ -266,6 +266,13 @@ impl super::Store {
             .with_conn(|conn| delivery_files(conn, delivery_id))
             .map_err(|e| e.to_string())
     }
+    /// The type of each file the send behind delivery `delivery_id` attached, in order,
+    /// without reading the files' bytes. Empty for a send that attached none.
+    pub(crate) fn delivery_upload_types(&self, delivery_id: &str) -> Result<Vec<String>, Error> {
+        Ok(self
+            .db
+            .with_conn(|conn| delivery_upload_types(conn, delivery_id))?)
+    }
 }
 
 impl super::Tx<'_> {
@@ -301,6 +308,33 @@ fn delivery_uploads(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             Ok((mime, chunk_range(conn, &session, &id, 0, size)?))
+        })
+        .collect()
+}
+
+fn delivery_upload_types(
+    conn: &rusqlite::Connection,
+    delivery_id: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT session_ref,uploads FROM harness_runner_upload_send WHERE delivery_id=?1",
+            [delivery_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((session, ids)) = row else {
+        return Ok(Vec::new());
+    };
+    let ids: Vec<String> = decode(&ids)?;
+    ids.into_iter()
+        .map(|id| {
+            conn.query_row(
+                "SELECT mime FROM harness_runner_upload
+                 WHERE session_ref=?1 AND upload_id=?2 AND committed_at IS NOT NULL AND gone=0",
+                params![session, id],
+                |r| r.get(0),
+            )
         })
         .collect()
 }

@@ -99,6 +99,7 @@ fn warm(model: &ModelRef) -> Before<'_> {
         account_changed: false,
         request_tokens: 1_000,
         usable_tokens: 168_000,
+        replanned: false,
     }
 }
 
@@ -254,8 +255,9 @@ async fn each_ride_and_notice_round_trip_logs_one_line() {
         .answer("compaction.ride", vec![json!({"answer": "nothing"})])
         .answer("compaction.notice", vec![json!({"answer": "received"})]);
     let model = opus();
+    // A new surface rides, and the request still goes out when the ride brings no view.
     let mut before = warm(&model);
-    before.request_tokens = 170_000;
+    before.previous_surface = Some("older");
     compaction
         .before_step("s1", &facts(), &provider, &before, &entries(), None)
         .await
@@ -528,7 +530,7 @@ async fn a_notice_in_flight_when_the_process_stopped_goes_again_with_its_events(
         let _ = stored.outbox.next(
             &entries(),
             None,
-            super::Facts::conditions(&facts(), &entries(), None),
+            super::Facts::conditions(&facts(), &entries(), None, &Default::default()),
             None,
         );
         assert!(stored.outbox.in_flight);
@@ -571,7 +573,7 @@ async fn a_notice_left_in_flight_is_released_even_when_nothing_is_saved_first() 
         let _ = stored.outbox.next(
             &entries(),
             None,
-            super::Facts::conditions(&facts(), &entries(), None),
+            super::Facts::conditions(&facts(), &entries(), None, &Default::default()),
             None,
         );
         assert!(stored.outbox.in_flight);
@@ -829,7 +831,7 @@ async fn notices_and_rides_carry_the_newest_reported_prompt_size() {
         .answer("compaction.ride", vec![json!({"answer": "nothing"})]);
     let model = opus();
     let mut before = warm(&model);
-    before.request_tokens = 170_000;
+    before.previous_surface = Some("older");
     compaction
         .before_step("s1", &facts(), &provider, &before, &entries, None)
         .await
@@ -866,7 +868,7 @@ async fn notices_carry_the_surface_counts_and_rides_do_not() {
     );
     let model = opus();
     let mut before = warm(&model);
-    before.request_tokens = 170_000;
+    before.previous_surface = Some("older");
     compaction
         .before_step("s1", &facts, &provider, &before, &entries(), None)
         .await
@@ -910,7 +912,9 @@ fn a_moved_session_reports_no_prompt_size_from_before_its_move() {
     let mut before_move = vec![question("u0"), reply("old", 635_507)];
     let mut entries = opencode2::entries(&before_move, 1, &Known::default()).unwrap();
     number(0, &mut entries);
-    let conditions = serde_json::to_value(facts().conditions(&entries, Some(&moved))).unwrap();
+    let conditions =
+        serde_json::to_value(facts().conditions(&entries, Some(&moved), &Default::default()))
+            .unwrap();
     assert!(
         conditions.get("last_prompt_tokens").is_none(),
         "{conditions}"
@@ -918,7 +922,9 @@ fn a_moved_session_reports_no_prompt_size_from_before_its_move() {
     before_move.extend([question("u1"), reply("new", 1_000)]);
     let mut entries = opencode2::entries(&before_move, 1, &Known::default()).unwrap();
     number(0, &mut entries);
-    let conditions = serde_json::to_value(facts().conditions(&entries, Some(&moved))).unwrap();
+    let conditions =
+        serde_json::to_value(facts().conditions(&entries, Some(&moved), &Default::default()))
+            .unwrap();
     assert_eq!(conditions["last_prompt_tokens"], 1_000, "{conditions}");
 }
 
@@ -967,5 +973,687 @@ fn a_request_is_sized_from_the_providers_measure_plus_the_change_since() {
         super::measured_estimate(&entries, &fills, &kept, 2_500),
         2_500,
         "nothing measured"
+    );
+}
+
+/// A question, then `replies` replies, the `n`th measured at a prompt of `1_000 * n`
+/// tokens, as OpenCode 2 stores them: the session's transcript after each of its steps
+/// has replied.
+fn measured(replies: u64) -> Vec<Entry> {
+    let mut messages =
+        vec![json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "hello"})];
+    for n in 1..=replies {
+        messages.push(json!({"id": format!("a{n}"), "type": "assistant",
+            "time": {"created": 1 + n},
+            "tokens": {"input": 1_000 * n, "output": 5, "cache": {"read": 0, "write": 0}},
+            "content": [{"type": "text", "text": format!("reply {n}")}]}));
+    }
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    entries
+}
+
+/// A view that puts a summary first and keeps everything else.
+fn summarised(version: u64) -> View {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{InsertAt, InsertedMessage};
+    View::seal(
+        version,
+        vec![Edit::new(
+            version,
+            EditOp::Insert {
+                at: InsertAt::Start,
+                message: InsertedMessage::new("head", Role::User, vec!["summary".into()]),
+            },
+        )],
+    )
+}
+
+/// Hand `view` over to `compaction` as the session's provider does; the next step
+/// applies it.
+async fn hand_over(compaction: &Compaction, view: View, entries: &[Entry]) {
+    let answer = compaction
+        .serve(
+            "s1",
+            &facts(),
+            "magic-context",
+            "session.apply_view",
+            json!({"view": view}),
+            entries,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer["answer"], "accepted", "{answer}");
+}
+
+/// The newest call to `method` `provider` received.
+fn newest(provider: &Provider, method: &str) -> Value {
+    provider
+        .calls(method)
+        .pop()
+        .unwrap_or_else(|| panic!("no {method} call"))
+}
+
+/// A step of session `s1` over `entries`; answers the version of the view it renders
+/// with.
+async fn step_over(
+    compaction: &Compaction,
+    provider: &Provider,
+    before: &Before<'_>,
+    entries: &[Entry],
+) -> Option<u64> {
+    compaction
+        .before_step("s1", &facts(), provider, before, entries, None)
+        .await
+        .unwrap()
+        .view_version
+}
+
+/// Session `s1`'s transcript is now `entries`: the notice that sends.
+async fn notice_of(compaction: &Compaction, provider: &Provider, entries: &[Entry]) -> Value {
+    compaction
+        .wrote("s1", &facts(), provider, entries, None, 600_100)
+        .await
+        .unwrap();
+    newest(provider, "compaction.notice")
+}
+
+/// A prompt-size reading names the view its request was rendered with: 0 for a request
+/// rendered with none, and the older view for a reply whose request went out before the
+/// provider's newest view applied. That is what Magic Context saw: it applied a view, a
+/// notice then reported a reading taken on the request before it, and, taking that
+/// reading as current, it built another view for nothing. The ride before a step reads
+/// the same way.
+#[tokio::test]
+async fn a_reading_names_the_view_its_request_was_rendered_with() {
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.notice", vec![json!({"answer": "received"})])
+        .answer("compaction.ride", vec![json!({"answer": "nothing"})]);
+    let model = opus();
+    let warm = warm(&model);
+
+    // A step rendered with no view applied; its reply is measured.
+    assert_eq!(
+        step_over(&compaction, &provider, &warm, &measured(0)).await,
+        None
+    );
+    let after = notice_of(&compaction, &provider, &measured(1)).await;
+    assert_eq!(after["conditions"]["last_prompt_tokens"], 1_000, "{after}");
+    assert_eq!(after["conditions"]["last_prompt_view"], 0, "{after}");
+
+    // A step rendered with view 5; its reply is stored, then view 6 is handed over and
+    // the next step renders with it, its own reply not yet in.
+    hand_over(&compaction, summarised(5), &measured(1)).await;
+    assert_eq!(
+        step_over(&compaction, &provider, &warm, &measured(1)).await,
+        Some(5)
+    );
+    hand_over(&compaction, summarised(6), &measured(2)).await;
+    // A new surface rides, and the step renders with view 6 when the ride brings none.
+    let mut riding = warm.clone();
+    riding.previous_surface = Some("older");
+    assert_eq!(
+        step_over(&compaction, &provider, &riding, &measured(2)).await,
+        Some(6)
+    );
+    let ride = newest(&provider, "compaction.ride");
+    assert_eq!(ride["applied_view"]["version"], 6, "{ride}");
+    assert_eq!(ride["conditions"]["last_prompt_tokens"], 2_000, "{ride}");
+    assert_eq!(
+        ride["conditions"]["last_prompt_view"], 5,
+        "the ride's reading came from the request rendered with view 5: {ride}"
+    );
+    let stale = notice_of(&compaction, &provider, &measured(2)).await;
+    assert_eq!(stale["applied_view"]["version"], 6, "{stale}");
+    assert_eq!(stale["conditions"]["last_prompt_tokens"], 2_000, "{stale}");
+    assert_eq!(
+        stale["conditions"]["last_prompt_view"], 5,
+        "the notice's reading came from the request rendered with view 5: {stale}"
+    );
+
+    // The reply to the step rendered with view 6.
+    let current = notice_of(&compaction, &provider, &measured(3)).await;
+    assert_eq!(
+        current["conditions"]["last_prompt_tokens"], 3_000,
+        "{current}"
+    );
+    assert_eq!(current["conditions"]["last_prompt_view"], 6, "{current}");
+}
+
+/// A runner that started after a reply's request was rendered can't tell which view that
+/// request was rendered with: its reading names none, neither the view applied now nor
+/// the absence of one.
+#[tokio::test]
+async fn a_reading_from_before_a_restart_names_no_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.notice", vec![json!({"answer": "received"})]);
+    let model = opus();
+    let first = Compaction::new(CompactionStore::open(store.clone()).unwrap());
+    step_over(&first, &provider, &warm(&model), &measured(0)).await;
+    hand_over(&first, summarised(1), &measured(0)).await;
+    assert_eq!(
+        step_over(&first, &provider, &warm(&model), &measured(0)).await,
+        Some(1)
+    );
+    drop(first);
+
+    let restarted = Compaction::new(CompactionStore::open(store).unwrap());
+    let notice = notice_of(&restarted, &provider, &measured(1)).await;
+    assert_eq!(notice["applied_view"]["version"], 1, "{notice}");
+    assert_eq!(
+        notice["conditions"]["last_prompt_tokens"], 1_000,
+        "{notice}"
+    );
+    assert!(
+        notice["conditions"].get("last_prompt_view").is_none(),
+        "a reading whose request this runner never rendered names a view: {notice}"
+    );
+}
+
+/// The notices the runner builds from a reading and the step that rendered its request
+/// are the compaction contract's own samples: `notice-last-prompt-view-request.json` and
+/// `notice-last-prompt-no-view-request.json` from cortexkit-role-compaction 0.3.1's
+/// `test-vectors/compaction-v2/`, copied unchanged into `vectors/` (their checksums are
+/// checked below).
+#[test]
+fn prompt_view_notices_match_the_contracts_samples() {
+    use cortexkit_role_compaction::notice::NoticeRequest;
+    use cortexkit_role_compaction::view::AppliedView;
+    use cortexkit_role_compaction::{ops, wire};
+    let facts = Facts {
+        model: ModelRef::new("example-provider", "example-model").with_variant("standard"),
+        context_window: 32_768,
+        output_reserve: 4_096,
+        ..facts()
+    };
+    let messages = [
+        json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "hello"}),
+        json!({"id": "a1", "type": "assistant", "time": {"created": 2},
+               "tokens": {"input": 1_024, "output": 5, "cache": {"read": 0, "write": 0}},
+               "content": [{"type": "text", "text": "hi"}]}),
+    ];
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    let samples = [
+        (
+            include_str!("vectors/notice-last-prompt-view-request.json"),
+            "4a85e1662391811f9b378a040732b5ecf8b12256afbbbc26f2e2f59bcd33b005",
+            Some(7),
+        ),
+        (
+            include_str!("vectors/notice-last-prompt-no-view-request.json"),
+            "966ca256988f4befdac6c596b4d56192dcea903dfb2a205424a84f69582c745b",
+            None,
+        ),
+    ];
+    for (sample, checksum, view) in samples {
+        use sha2::Digest;
+        let digest: String = sha2::Sha256::digest(sample.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(digest, checksum, "the copied sample was changed");
+        let steps = super::prompt_view::RenderedSteps::default();
+        // The question was the newest message when the step answered.
+        steps.record("s1", entries[0].ordinal, view);
+        let conditions = facts.notice_conditions(&entries, None, &steps.of("s1"));
+        let notice = match view {
+            Some(version) => NoticeRequest::new(3, conditions).with_applied_view(AppliedView::new(
+                version,
+                "149314d963cdc8e13e724d10c2c98d225153d93b568003de01ba8430a6882bf7",
+            )),
+            None => NoticeRequest::new(4, conditions),
+        };
+        let encoded: Value =
+            serde_json::from_slice(&wire::encode(ops::COMPACTION_NOTICE, &notice)).unwrap();
+        let expected: Value = serde_json::from_str(sample).unwrap();
+        assert_eq!(encoded, expected);
+    }
+}
+
+/// Session `s1`'s stored views are `views`, as a step earlier than this one left them.
+fn store_views(compaction: &Compaction, views: crate::neutral::views::Views) {
+    let stored = super::Stored {
+        views,
+        ..Default::default()
+    };
+    compaction.store.put("s1", &stored).unwrap();
+}
+
+/// A view that drops message `mid`.
+fn dropping(version: u64, mid: &str) -> View {
+    View::seal(
+        version,
+        vec![Edit::new(
+            version,
+            EditOp::Drop {
+                mid: mid.into(),
+                part: None,
+            },
+        )],
+    )
+}
+
+/// A question of 40,000 bytes, its reply and a second question: the first question is
+/// most of the history a request sends.
+fn long_question() -> Vec<Entry> {
+    let messages = vec![
+        json!({"id": "u1", "type": "user", "time": {"created": 1}, "text": "q".repeat(40_000)}),
+        json!({"id": "a1", "type": "assistant", "time": {"created": 2},
+               "content": [{"type": "text", "text": "hi"}]}),
+        json!({"id": "u2", "type": "user", "time": {"created": 3}, "text": "again"}),
+    ];
+    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
+    number(0, &mut entries);
+    entries
+}
+
+/// A step whose system text and tools take 160,000 tokens of the 168,000 the model's
+/// window leaves for a request: [`long_question`]'s history, about 10,000 tokens, puts it
+/// over, and a view without its first question brings it back under.
+fn over(model: &ModelRef) -> Before<'_> {
+    let mut before = warm(model);
+    before.request_tokens = 160_000;
+    before
+}
+
+/// A session moved here from another host whose applied view stops fitting (a revert
+/// removed a message it names) has no request to send without a view: its history is the
+/// old host's whole session. The step is withheld from the model, with a warning naming
+/// the session and why, and the provider is still told the view was dropped. With Setup
+/// ready and a view applied again, the session's steps go out.
+#[tokio::test]
+async fn a_moved_sessions_step_whose_view_was_dropped_is_withheld() {
+    let (lines, _guard) = crate::logging::tests::Lines::of(&[
+        "refused a step before it reached the model; its run ends compaction_unavailable",
+    ]);
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.notice", vec![json!({"answer": "received"})]);
+    let model = opus();
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            applied: Some(dropping(2, "reverted")),
+            moved: Some(crate::neutral::views::Moved {
+                through: "a1".into(),
+                checkpoint: 100,
+            }),
+            ..Default::default()
+        },
+    );
+    let error = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+        .await
+        .expect_err("a moved session's step rendered without a view");
+    assert!(super::is_withheld(&error), "{error}");
+    assert!(compaction.load("s1").unwrap().views.applied.is_none());
+    let logged = lines.taken();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].target, "compaction");
+    assert_eq!(logged[0].fields["session"], "s1");
+    assert!(
+        logged[0].fields["reason"].contains("moved here"),
+        "{logged:?}"
+    );
+    let notice = notice_of(&compaction, &provider, &entries()).await;
+    assert!(
+        notice["events"].to_string().contains("view_refused"),
+        "the provider wasn't told the view was dropped: {notice}"
+    );
+
+    // A moved session's view cuts through its move's cut or later (MV7).
+    hand_over(&compaction, cutting(3, "a1"), &entries()).await;
+    assert_eq!(
+        step_over(&compaction, &provider, &warm(&model), &entries()).await,
+        Some(3)
+    );
+}
+
+/// A session whose host wrote its compaction marker loads only the messages after the
+/// marker: with no applied view its step is withheld too, while a session with neither a
+/// marker written nor a move renders its whole transcript, as before its first view.
+#[tokio::test]
+async fn a_step_past_a_written_marker_without_a_view_is_withheld() {
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default().answer("compaction.setup", vec![json!({"answer": "ready"})]);
+    let model = opus();
+    let marker = |written: bool| crate::neutral::views::Marker {
+        version: 1,
+        through: "a1".into(),
+        id: "marker".into(),
+        checkpoint: 2,
+        asked_at_ms: 0,
+        written,
+    };
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            marker: Some(marker(true)),
+            ..Default::default()
+        },
+    );
+    let error = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+        .await
+        .expect_err("a step past a written marker rendered without a view");
+    assert!(super::is_withheld(&error), "{error}");
+    assert!(error.contains("marker"), "{error}");
+
+    // A marker asked for and not written yet cuts nothing.
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            marker: Some(marker(false)),
+            ..Default::default()
+        },
+    );
+    let plan = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries(), None)
+        .await
+        .unwrap();
+    assert_eq!(plan.view_version, None);
+    assert_eq!(mids(&plan), ["u1", "a1", "u2"]);
+}
+
+/// A request over the model's usable window is never sent when the ride the step makes
+/// for it brings no view: the provider answers nothing, or a view the runner refuses. A
+/// view the ride brings is the provider's judgment of what fits, so the request goes out
+/// with it even when the runner's estimate still puts it over the window.
+#[tokio::test]
+async fn a_request_still_over_the_window_after_a_ride_without_a_view_is_withheld() {
+    let model = opus();
+    for answer in [
+        json!({"answer": "nothing"}),
+        json!({"answer": "view", "view": dropping(2, "unknown")}),
+    ] {
+        let (_dir, compaction) = compaction();
+        let provider = Provider::default()
+            .answer("compaction.setup", vec![json!({"answer": "ready"})])
+            .answer("compaction.ride", vec![answer.clone()]);
+        let error = compaction
+            .before_step(
+                "s1",
+                &facts(),
+                &provider,
+                &over(&model),
+                &long_question(),
+                None,
+            )
+            .await
+            .expect_err("a request over the window went out");
+        assert!(super::is_withheld(&error), "{answer}: {error}");
+        assert!(error.contains("usable window"), "{answer}: {error}");
+        let rides = provider.calls("compaction.ride");
+        assert_eq!(rides.len(), 1, "{answer}");
+        assert_eq!(rides[0]["causes"], json!(["over_limit"]), "{answer}");
+    }
+
+    // A view that brings the request under the window, and one that leaves it over.
+    for (view, under) in [(drop_first_question(2), true), (summarised(2), false)] {
+        let (_dir, compaction) = compaction();
+        let provider = Provider::default()
+            .answer("compaction.setup", vec![json!({"answer": "ready"})])
+            .answer(
+                "compaction.ride",
+                vec![json!({"answer": "view", "view": view})],
+            );
+        let plan = compaction
+            .before_step(
+                "s1",
+                &facts(),
+                &provider,
+                &over(&model),
+                &long_question(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan.view_version, Some(2));
+        assert_eq!(plan.estimate < 168_000, under, "{}", plan.estimate);
+    }
+}
+
+/// A view that cuts through message `through`.
+fn cutting(version: u64, through: &str) -> View {
+    View::seal(
+        version,
+        vec![Edit::new(
+            version,
+            EditOp::Cut {
+                through: through.into(),
+            },
+        )],
+    )
+}
+
+/// Session `s1`'s stored views after a move whose cut goes through `a1`, with the move's
+/// view applied.
+fn moved_through_a1(compaction: &Compaction) {
+    store_views(
+        compaction,
+        crate::neutral::views::Views {
+            applied: Some(cutting(1, "a1")),
+            moved: Some(crate::neutral::views::Moved {
+                through: "a1".into(),
+                checkpoint: 100,
+            }),
+            ..Default::default()
+        },
+    );
+}
+
+/// Rule MV7 through the session: on a moved session a ride's view with no cut, or with a
+/// cut before the move's, is refused, the step renders with the view in force, and the
+/// next notice tells the provider why; `session.apply_view` answers the refusal itself.
+/// The refusal is `cut_before_move`, naming the move's cut.
+#[tokio::test]
+async fn a_moved_session_refuses_a_ride_view_or_a_handed_view_that_cuts_before_its_move() {
+    let model = opus();
+    let mut riding = warm(&model);
+    riding.previous_surface = Some("older");
+    let refusal = json!({"code": "cut_before_move", "moved_through": "a1"});
+    for build in [dropping as fn(u64, &str) -> View, cutting] {
+        let view = build(2, "u1");
+        let (_dir, compaction) = compaction();
+        moved_through_a1(&compaction);
+        let provider = Provider::default()
+            .answer("compaction.setup", vec![json!({"answer": "ready"})])
+            .answer("compaction.notice", vec![json!({"answer": "received"})])
+            .answer(
+                "compaction.ride",
+                vec![json!({"answer": "view", "view": view.clone()})],
+            );
+        assert_eq!(
+            step_over(&compaction, &provider, &riding, &entries()).await,
+            Some(1),
+            "the view in force stays: {view:?}"
+        );
+        let notice = notice_of(&compaction, &provider, &entries()).await;
+        let events = notice["events"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "view_refused" && event["refusal"] == refusal),
+            "{notice}"
+        );
+
+        let next = build(3, "u1");
+        let answer = compaction
+            .serve(
+                "s1",
+                &facts(),
+                "magic-context",
+                "session.apply_view",
+                json!({"view": next}),
+                &entries(),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            answer,
+            json!({"answer": "refused", "refusal": refusal}),
+            "{view:?}"
+        );
+    }
+}
+
+/// A marker is written only at a cut a view in force still has. The host's compaction may
+/// run long after the marker was asked for; when the view that marker was asked for has
+/// been dropped since, the marker is stale, the host writes none, and once forgotten the
+/// next notice asks for a marker at the cut applied by then, under a new id.
+#[tokio::test]
+async fn a_marker_whose_view_was_dropped_is_not_written_and_is_asked_for_again() {
+    use super::MarkerWrite;
+    let (_dir, compaction) = compaction();
+    let entries = entries();
+    assert_eq!(compaction.marker_to_write("s1").unwrap(), MarkerWrite::None);
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            applied: Some(cutting(1, "a1")),
+            ..Default::default()
+        },
+    );
+    let asked = compaction
+        .marker_due("s1", &[], &entries, None, 1_000, || "first".into())
+        .await
+        .unwrap()
+        .expect("a marker is due at the applied cut");
+    assert_eq!(
+        compaction.marker_to_write("s1").unwrap(),
+        MarkerWrite::Write(asked.clone())
+    );
+
+    // The view is dropped before the host runs its compaction.
+    let mut stored = compaction.load("s1").unwrap();
+    stored.views.take_applied();
+    compaction.save("s1", &mut stored).unwrap();
+    assert_eq!(
+        compaction.marker_to_write("s1").unwrap(),
+        MarkerWrite::Stale(asked.clone())
+    );
+    compaction.forget_marker("s1", "first").await.unwrap();
+    assert_eq!(compaction.marker_to_write("s1").unwrap(), MarkerWrite::None);
+
+    // The provider's next view cuts again: a new marker is asked for at once.
+    hand_over(&compaction, cutting(2, "a1"), &entries).await;
+    let mut stored = compaction.load("s1").unwrap();
+    stored
+        .views
+        .at_step_boundary(&entries, None, &facts().rules());
+    compaction.save("s1", &mut stored).unwrap();
+    let again = compaction
+        .marker_due("s1", &[], &entries, None, 2_000, || "second".into())
+        .await
+        .unwrap()
+        .expect("a marker is asked for again");
+    assert_eq!((again.id.as_str(), again.version), ("second", 2));
+}
+
+/// No marker is asked for, or moved, to a cut before a moved session's own: such a cut
+/// has no checkpoint the numbers after the move's cut follow. A view cutting there can
+/// only be in force from a build before rule MV7.
+#[tokio::test]
+async fn no_marker_is_asked_for_at_a_cut_before_a_moved_sessions_own() {
+    let (_dir, compaction) = compaction();
+    let entries = entries();
+    let moved = crate::neutral::views::Moved {
+        through: "a1".into(),
+        checkpoint: 100,
+    };
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            applied: Some(cutting(2, "u1")),
+            moved: Some(moved.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        compaction
+            .marker_due("s1", &[], &entries, None, 1_000, || "early".into())
+            .await
+            .unwrap(),
+        None
+    );
+    // A marker awaited at the move's cut isn't moved to the earlier cut either.
+    let awaited = crate::neutral::views::Marker {
+        version: 1,
+        through: "a1".into(),
+        id: "at-move".into(),
+        checkpoint: 100,
+        asked_at_ms: 1_000,
+        written: false,
+    };
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            applied: Some(cutting(2, "u1")),
+            moved: Some(moved),
+            marker: Some(awaited.clone()),
+            ..Default::default()
+        },
+    );
+    compaction
+        .marker_due("s1", &[], &entries, None, 2_000, || "early".into())
+        .await
+        .unwrap();
+    assert_eq!(compaction.awaited_marker("s1").unwrap(), Some(awaited));
+}
+
+/// The log line of a ride names which plan its estimate came from, and the view that plan
+/// was made under: the whole transcript under the applied view, then the same transcript
+/// planned again after the window's plan failed, where the view no longer plans.
+#[tokio::test]
+async fn a_rides_log_line_names_the_plan_and_view_of_its_estimate() {
+    let (lines, _guard) = crate::logging::tests::Lines::of(&[
+        "asked the compaction provider for a view before a step",
+    ]);
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default()
+        .answer("compaction.setup", vec![json!({"answer": "ready"})])
+        .answer("compaction.ride", vec![json!({"answer": "nothing"})]);
+    let model = opus();
+    let mut riding = warm(&model);
+    riding.previous_surface = Some("older");
+    hand_over(&compaction, drop_first_question(1), &entries()).await;
+    step_over(&compaction, &provider, &riding, &entries()).await;
+    // A view naming a message the transcript no longer holds doesn't plan.
+    store_views(
+        &compaction,
+        crate::neutral::views::Views {
+            applied: Some(dropping(2, "reverted")),
+            ..Default::default()
+        },
+    );
+    riding.replanned = true;
+    step_over(&compaction, &provider, &riding, &entries()).await;
+    let logged = lines.taken();
+    let fields: Vec<(&str, &str)> = logged
+        .iter()
+        .map(|line| {
+            (
+                line.fields["pass"].as_str(),
+                line.fields["estimate_view"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("whole transcript", "Some(1)"),
+            ("whole transcript, after the window's plan failed", "None"),
+        ]
     );
 }

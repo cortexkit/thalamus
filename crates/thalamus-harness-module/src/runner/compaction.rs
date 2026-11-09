@@ -20,7 +20,7 @@ use super::*;
 use crate::neutral::session::fill::StepFills;
 use crate::neutral::session::mapped::PartSizes;
 use crate::neutral::session::timing::span;
-use crate::neutral::session::{Facts, StepPlan, SurfaceCounts};
+use crate::neutral::session::{Facts, MarkerWrite, StepPlan, SurfaceCounts};
 use crate::neutral::views::WindowBase;
 use crate::runner::store::harness_content::Row;
 
@@ -889,8 +889,12 @@ impl Runner {
     }
 
     /// The text and checkpoint of the compaction marker the session's host is writing:
-    /// the one the runner asked for. `None` when it asked for none, so the host
-    /// writes no compaction of its own.
+    /// the one the runner asked for, while the applied view still cuts where it stands.
+    /// `None` when it asked for none, so the host writes no compaction of its own, and
+    /// when the view that marker was asked for was dropped or replaced by one cutting
+    /// elsewhere since then: a marker there would number the session from a cut no view
+    /// keeps. That marker is forgotten, and the notice sent at once asks for one at the
+    /// cut applied now, if any.
     pub(crate) fn compaction_marker(&self, session_ref: &str) -> Result<Option<Value>, Refusal> {
         let Some(session) = self.session(session_ref)? else {
             return Ok(None);
@@ -898,12 +902,35 @@ impl Runner {
         let Some(compaction) = self.compaction() else {
             return Ok(None);
         };
-        let Some(marker) = compaction
+        let marker = match compaction
             .sessions
-            .awaited_marker(session_ref)
+            .marker_to_write(session_ref)
             .map_err(unavailable)?
-        else {
-            return Ok(None);
+        {
+            MarkerWrite::None => return Ok(None),
+            MarkerWrite::Write(marker) => marker,
+            MarkerWrite::Stale(marker) => {
+                tracing::warn!(target: "runner", session = %session_ref, marker = %marker.id,
+                    version = marker.version, through = %marker.through,
+                    "refused the host's compaction: the view its marker was asked for no longer cuts there");
+                if let Some(runner) = self.self_ref.upgrade() {
+                    let session_ref = session_ref.to_owned();
+                    tokio::spawn(async move {
+                        if let Some(compaction) = runner.compaction() {
+                            if let Err(error) = compaction
+                                .sessions
+                                .forget_marker(&session_ref, &marker.id)
+                                .await
+                            {
+                                tracing::warn!(target: "runner", session = %session_ref, %error,
+                                    "a refused compaction marker was not forgotten; asked again later");
+                            }
+                        }
+                        runner.compaction_wrote(&session_ref);
+                    });
+                }
+                return Ok(None);
+            }
         };
         Ok(Some(json!({
             "id": marker.id,
@@ -1054,7 +1081,10 @@ impl Runner {
     /// When the provider manages no view of the session, after a refused or unanswered
     /// Setup with none applied, the step must not reach the model (W1.3a): this records
     /// the refusal against the session's active run, which then ends `error` with
-    /// `compaction_unavailable`, and answers it.
+    /// `compaction_unavailable`, and answers it. A step the session's compaction withholds
+    /// ends the same way: one with no view applied over history a move or a written marker
+    /// already cut, and one still over the model's window after a ride that brought no
+    /// view ([`crate::neutral::session::WITHHELD`]).
     ///
     /// `rendered_at_ms` is when the host renders the request, by the host's own clock:
     /// its reply is stamped later, so the reply is attributed to this request's view.
@@ -1145,6 +1175,7 @@ impl Runner {
             account_changed: false,
             request_tokens,
             usable_tokens: facts.context_window.saturating_sub(facts.output_reserve),
+            replanned: false,
         };
         let mut step = compaction
             .sessions
@@ -1176,6 +1207,10 @@ impl Runner {
                 fills: step_fills(&session.harness, &rows),
                 ..facts.clone()
             };
+            let before = crate::neutral::rides::Before {
+                replanned: true,
+                ..before.clone()
+            };
             step = compaction
                 .sessions
                 .before_step(session_ref, &facts, route.as_ref(), &before, &entries, None)
@@ -1186,7 +1221,13 @@ impl Runner {
         // Nothing else sends what that write left owed before the session's next write,
         // which may be long in coming when this request fails or waits. The notice reads
         // the transcript afresh, so it carries the write.
-        if compaction.sessions.take_set_up(session_ref) {
+        //
+        // A step withheld from the model writes nothing either, so nothing else sends the
+        // notice that tells the provider a view it handed over was dropped
+        // (`view_refused`), and the provider's next view is what lets the session's steps
+        // go out again.
+        let withheld = matches!(&step, Err(error) if crate::neutral::session::is_withheld(error));
+        if compaction.sessions.take_set_up(session_ref) || withheld {
             if let Some(runner) = self.self_ref.upgrade() {
                 runner.compaction_wrote(session_ref);
             }
@@ -1597,20 +1638,23 @@ fn step_fills(harness: &str, rows: &[Row]) -> StepFills {
 }
 
 /// The notice origin of each delivered message, from `(message id, sender, template,
-/// keep)` of the sends that delivered them: every send but the session owner's own plain
-/// prompts, which are the session's turns. The one exception is an owner's send it
-/// marked `keep` (llm-runner `notice_keep`): a notice carrying the person's own words,
-/// which a compaction provider must never drop on its own, so it gets an origin with
-/// `keep`. Any other owner send keeps no origin, as before the mark existed, so no entry
-/// mapped before it changes its digest.
+/// keep, notice)` of the sends that delivered them: every send but the session owner's
+/// own plain prompts, which are the session's turns. An owner's send is a notice too when
+/// it marked itself one: `keep` (llm-runner `notice_keep`: a notice carrying the person's
+/// own words, which a compaction provider must never drop on its own, so its origin has
+/// `keep`), or `notice` (llm-runner `message_marks`: the owner's own automatic message,
+/// such as an inbox bundle, which is no turn of the person's). The `notice` mark counts
+/// only on a send whose record says so (`SendRecord::notice_maps`), set when this build
+/// accepted it: a message an older send wrote keeps no origin, as it was mapped before,
+/// so no entry already served changes its digest.
 fn notice_origins(
     owner: Option<&str>,
     delivered: Vec<super::store::DeliveredMessage>,
 ) -> HashMap<String, cortexkit_role_compaction::read::NoticeOrigin> {
     let mut notices = HashMap::new();
-    for (mid, sender, template, keep) in delivered {
+    for (mid, sender, template, keep, notice) in delivered {
         let Some(sender) = sender else { continue };
-        if template.is_none() && owner == Some(sender.as_str()) && !keep {
+        if template.is_none() && owner == Some(sender.as_str()) && !keep && !notice {
             continue;
         }
         let mut origin = cortexkit_role_compaction::read::NoticeOrigin::new(sender).with_keep(keep);
@@ -1648,49 +1692,76 @@ mod reserve_tests {
 
 #[cfg(test)]
 mod notice_tests {
+    use cortexkit_role_compaction::read::NoticeOrigin;
+
+    /// One delivered message's `(mid, sender, template, keep, notice)`.
+    fn delivered(
+        mid: &str,
+        sender: Option<&str>,
+        template: Option<&str>,
+        keep: bool,
+        notice: bool,
+    ) -> super::super::store::DeliveredMessage {
+        (
+            mid.to_owned(),
+            sender.map(str::to_owned),
+            template.map(str::to_owned),
+            keep,
+            notice,
+        )
+    }
+
     /// The owner's plain prompts are turns; a module's send, or any template send, is
     /// a notice naming its sender and template.
     #[test]
     fn only_sends_other_than_the_owners_prompts_are_notices() {
+        let owner = Some("prefrontal-core");
         let delivered = vec![
-            (
-                "turn".to_owned(),
-                Some("prefrontal-core".to_owned()),
-                None,
-                false,
-            ),
-            (
-                "owner_template".to_owned(),
-                Some("prefrontal-core".to_owned()),
-                Some("wake".to_owned()),
-                false,
-            ),
-            (
-                "reminder".to_owned(),
-                Some("magic-context".to_owned()),
-                None,
-                false,
-            ),
-            ("unknown".to_owned(), None, None, false),
+            delivered("turn", owner, None, false, false),
+            delivered("owner_template", owner, Some("wake"), false, false),
+            delivered("reminder", Some("magic-context"), None, false, false),
+            delivered("unknown", None, None, false, false),
             // The owner's notice it kept: the person's own words, which a provider must
-            // never drop on its own.
-            (
-                "kept".to_owned(),
-                Some("prefrontal-core".to_owned()),
-                None,
-                true,
-            ),
+            // never drop on its own. A record from before `notice_maps` reads its notice
+            // mark as absent; one accepted since reads it too, and maps the same.
+            delivered("kept", owner, None, true, false),
+            delivered("kept_since", owner, None, true, true),
         ];
-        let notices = super::notice_origins(Some("prefrontal-core"), delivered);
-        assert_eq!(notices.len(), 3, "{notices:?}");
+        let notices = super::notice_origins(owner, delivered);
+        assert_eq!(notices.len(), 4, "{notices:?}");
         assert_eq!(notices["owner_template"].template.as_deref(), Some("wake"));
         assert_eq!(notices["reminder"].sender, "magic-context");
         assert_eq!(notices["reminder"].template, None);
         assert!(!notices["reminder"].keep && !notices["owner_template"].keep);
+        let kept = NoticeOrigin::new("prefrontal-core").with_keep(true);
+        assert_eq!(notices["kept"], kept);
+        assert_eq!(notices["kept_since"], kept);
+    }
+
+    /// An owner's send marked `notice` whose mark counts, such as core's inbox bundle,
+    /// is a notice naming the owner (and its template, when it has one), not kept. The
+    /// same send with its mark not counted (its record is older than `notice_maps`)
+    /// stays the owner's turn, as does an unmarked one.
+    #[test]
+    fn an_owners_send_marked_notice_is_a_notice_naming_the_owner() {
+        let owner = Some("prefrontal-core");
+        let delivered = vec![
+            delivered("inbox", owner, None, false, true),
+            delivered("inbox_template", owner, Some("inbox"), false, true),
+            delivered("older_inbox", owner, None, false, false),
+            delivered("turn", owner, None, false, false),
+        ];
+        let notices = super::notice_origins(owner, delivered);
         assert_eq!(
-            notices["kept"],
-            cortexkit_role_compaction::read::NoticeOrigin::new("prefrontal-core").with_keep(true)
+            notices.get("inbox"),
+            Some(&NoticeOrigin::new("prefrontal-core"))
         );
+        assert_eq!(
+            notices.get("inbox_template"),
+            Some(&NoticeOrigin::new("prefrontal-core").with_template("inbox"))
+        );
+        assert_eq!(notices.get("older_inbox"), None, "{notices:?}");
+        assert_eq!(notices.get("turn"), None, "{notices:?}");
     }
 }
 

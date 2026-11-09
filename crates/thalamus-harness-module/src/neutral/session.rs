@@ -42,10 +42,13 @@ const RENDERED_KEPT: usize = 16;
 /// How long the runner waits for a marker it asked its host for before asking again.
 const MARKER_RETRY_MS: u64 = 10 * 60_000;
 
-use super::views::{checkpoint_through, cut_through, Fit, InstallRefusal, Moved, WindowBase};
+use super::views::{
+    checkpoint_through, cut_before_move, cut_through, Fit, InstallRefusal, Moved, WindowBase,
+};
 
 pub mod fill;
 pub mod mapped;
+pub mod prompt_view;
 pub mod timing;
 use fill::StepFills;
 use timing::span;
@@ -134,10 +137,21 @@ impl Facts {
     /// ([`StepFills::reading`]), not its billed usage, which can sum more than one run of
     /// its request. It is how the provider measures how full the window is.
     ///
+    /// `last_prompt_view` names the view the request behind that reading was rendered
+    /// with, as `steps`, the session's latest step answers, record it
+    /// ([`prompt_view::Recent::view_of`]), so the provider can tell a reading taken before
+    /// its newest view from one taken under it. It is left out when no recorded step
+    /// answered that request (a restart since): the view applied now may be a later one.
+    ///
     /// A session moved here (`moved`) counts only replies after its move: a reply from
     /// before it measured a request another host sent, over history the provider's
     /// first view has since cut, so until one arrives it sends no measurement.
-    fn conditions(&self, entries: &[Entry], moved: Option<&Moved>) -> Conditions {
+    fn conditions(
+        &self,
+        entries: &[Entry],
+        moved: Option<&Moved>,
+        steps: &prompt_view::Recent,
+    ) -> Conditions {
         let conditions = Conditions::new(
             self.model.clone(),
             self.context_window,
@@ -147,8 +161,16 @@ impl Facts {
         let own = moved
             .and_then(|moved| entries.iter().position(|entry| entry.mid == moved.through))
             .map_or(entries, |at| &entries[at + 1..]);
-        match own.iter().rev().find_map(|entry| self.fills.reading(entry)) {
-            Some(tokens) => conditions.with_last_prompt_tokens(tokens),
+        let reading = own
+            .iter()
+            .rev()
+            .find_map(|entry| Some((entry.ordinal, self.fills.reading(entry)?)));
+        let Some((ordinal, tokens)) = reading else {
+            return conditions;
+        };
+        let conditions = conditions.with_last_prompt_tokens(tokens);
+        match steps.view_of(ordinal) {
+            Some(view) => conditions.with_last_prompt_view(view),
             None => conditions,
         }
     }
@@ -156,8 +178,13 @@ impl Facts {
     /// A notice's conditions: [`Self::conditions`] and, when known, the newest request's
     /// system-text and tool-definition counts, marked inexact because the host renders
     /// them. Rides never carry these.
-    fn notice_conditions(&self, entries: &[Entry], moved: Option<&Moved>) -> Conditions {
-        let conditions = self.conditions(entries, moved);
+    fn notice_conditions(
+        &self,
+        entries: &[Entry],
+        moved: Option<&Moved>,
+        steps: &prompt_view::Recent,
+    ) -> Conditions {
+        let conditions = self.conditions(entries, moved, steps);
         match self.surface {
             Some(counts) => conditions
                 .with_system_tokens(SurfaceTokens::new(counts.system, false))
@@ -195,6 +222,19 @@ pub struct StepPlan {
     pub estimate: u64,
 }
 
+/// What a host's own compaction writes when it runs ([`Compaction::marker_to_write`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarkerWrite {
+    /// The runner asked for no marker: the host's compaction is refused.
+    None,
+    /// The marker the runner asked for, at the applied view's cut.
+    Write(Marker),
+    /// The marker the runner asked for, whose cut the applied view no longer has: the
+    /// host's compaction is refused, and the marker forgotten
+    /// ([`Compaction::forget_marker`]).
+    Stale(Marker),
+}
+
 pub struct Compaction {
     store: CompactionStore,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -215,6 +255,9 @@ pub struct Compaction {
     mapped: mapped::MappedWindows,
     /// The token counts pages and notices carry, kept so each entry is counted once.
     counts: super::counts::Cache,
+    /// The view each session's latest step answers rendered with, which names the view
+    /// behind the prompt size a notice or ride reports ([`prompt_view`]).
+    steps: prompt_view::RenderedSteps,
     /// Set by tests that compare requests built from kept entries with requests built
     /// afresh, on the runner that builds them afresh: the view library's plan is then
     /// also run again rather than taken from the estimate.
@@ -232,6 +275,7 @@ impl Compaction {
             set_up: Mutex::new(HashSet::new()),
             mapped: mapped::MappedWindows::default(),
             counts: super::counts::Cache::default(),
+            steps: prompt_view::RenderedSteps::default(),
             #[cfg(test)]
             fresh: std::sync::atomic::AtomicBool::new(false),
         }
@@ -314,10 +358,25 @@ impl Compaction {
         self.store.put(session_ref, &Stored::default()).unwrap();
     }
 
+    /// Stop rendering with the session's applied view, as a step does when the view stops
+    /// fitting the transcript (an undo removed what it names), for tests that need it to
+    /// happen at a moment no step can: while a turn holds a tool call, say.
+    #[cfg(test)]
+    pub async fn drop_applied_view_for_test(&self, session_ref: &str) {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref).unwrap();
+        stored
+            .views
+            .take_applied()
+            .expect("the session has an applied view");
+        self.save(session_ref, &mut stored).unwrap();
+    }
+
     /// Erase the session's provider state, raising its history-version floor past
     /// `served`, the newest version its record served.
     pub fn erase(&self, session_ref: &str, served: u64) -> Result<(), String> {
         self.mapped.forget(session_ref);
+        self.steps.forget(session_ref);
         self.store.erase(session_ref).map_err(|e| e.to_string())?;
         self.store
             .raise_history_floor(session_ref, served.saturating_add(1))
@@ -420,7 +479,13 @@ impl Compaction {
     /// it. Returns the marker to ask the host for now: when the applied view has a cut no
     /// marker stands for yet, or when one asked for more than `MARKER_RETRY_MS` ago still
     /// isn't there. A marker still awaited takes the newest cut, since the host asks for
-    /// its text only when it writes it. `new_id` mints the id of the host's marker message.
+    /// its text only when it writes it ([`Self::marker_to_write`]). `new_id` mints the id
+    /// of the host's marker message.
+    ///
+    /// No marker is asked for, or moved, to a cut before a moved session's own cut: the
+    /// numbers after the move's cut continue above the provider's checkpoint, which no
+    /// checkpoint at an earlier cut can lead to (rule MV7 refuses such views; one applied
+    /// by an earlier build may still be in force).
     pub async fn marker_due(
         &self,
         session_ref: &str,
@@ -445,6 +510,12 @@ impl Compaction {
         let moved = stored.views.moved.clone();
         let cut = stored.views.applied.as_ref().and_then(|view| {
             let through = cut_through(view)?;
+            if moved
+                .as_ref()
+                .is_some_and(|moved| cut_before_move(entries, window, through, moved))
+            {
+                return None;
+            }
             Some((
                 view.version,
                 through.clone(),
@@ -667,14 +738,49 @@ impl Compaction {
             .map_err(|error| error.to_string())
     }
 
-    /// The marker the host was asked for and hasn't written yet: what its compaction
-    /// stores when it runs.
+    /// The marker the host was asked for and hasn't written yet.
     pub fn awaited_marker(&self, session_ref: &str) -> Result<Option<Marker>, String> {
         Ok(self
             .read(session_ref)?
             .views
             .marker
             .filter(|marker| !marker.written))
+    }
+
+    /// What the host's own compaction stores when it runs, asked when it does: the marker
+    /// the host was asked for, while the applied view still cuts where that marker stands.
+    /// A marker is asked for at the applied view's cut, but the host may run its compaction
+    /// much later (OpenCode 2 waits until the session is idle); a marker whose view was
+    /// dropped or replaced by one cutting elsewhere since then is [`MarkerWrite::Stale`],
+    /// and its host writes none.
+    pub fn marker_to_write(&self, session_ref: &str) -> Result<MarkerWrite, String> {
+        let views = self.read(session_ref)?.views;
+        let Some(marker) = views.marker.filter(|marker| !marker.written) else {
+            return Ok(MarkerWrite::None);
+        };
+        if views.applied.as_ref().and_then(cut_through) == Some(&marker.through) {
+            Ok(MarkerWrite::Write(marker))
+        } else {
+            Ok(MarkerWrite::Stale(marker))
+        }
+    }
+
+    /// Forget marker `id`, which the host was asked for and was then refused
+    /// ([`MarkerWrite::Stale`]), unless it has been written or replaced since. The next
+    /// notice then asks for a marker at the cut applied by then, under a new id.
+    pub async fn forget_marker(&self, session_ref: &str, id: &str) -> Result<(), String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        if stored
+            .views
+            .marker
+            .as_ref()
+            .is_some_and(|marker| marker.id == id && !marker.written)
+        {
+            stored.views.marker = None;
+            self.save(session_ref, &mut stored)?;
+        }
+        Ok(())
     }
 
     /// The id of the last message the applied view's cut leaves out, if it has a cut.
@@ -755,7 +861,11 @@ impl Compaction {
                     return Ok(());
                 }
                 let applied = stored.views.applied_name();
-                let conditions = facts.notice_conditions(entries, stored.views.moved.as_ref());
+                let conditions = facts.notice_conditions(
+                    entries,
+                    stored.views.moved.as_ref(),
+                    &self.steps.of(session_ref),
+                );
                 let counting = self.counts.counting(&facts.model);
                 let Some(notice) =
                     stored
@@ -902,13 +1012,27 @@ impl Compaction {
         let ridden = match &ride {
             Some(ride) => {
                 let _span = span("ride");
+                // Which plan the estimate came from: the window's, the whole transcript's,
+                // or the whole transcript's again after the window's plan failed; and the
+                // view it was made under (none when the applied view didn't plan).
+                let pass = match (before.replanned, window.is_some()) {
+                    (true, _) => "whole transcript, after the window's plan failed",
+                    (false, true) => "window",
+                    (false, false) => "whole transcript",
+                };
+                let estimate_view = planned
+                    .as_ref()
+                    .ok()
+                    .and(applied_view.as_ref())
+                    .map(|view| view.version);
                 tracing::info!(target: "compaction", session = session_ref, causes = ?ride.causes,
                     request_tokens = before.request_tokens, usable_tokens = before.usable_tokens,
+                    pass, estimate_view = ?estimate_view,
                     "asked the compaction provider for a view before a step");
                 let mut request = RideRequest::new(
                     ride.causes.clone(),
                     ride.deadline_ms,
-                    facts.conditions(entries, moved.as_ref()),
+                    facts.conditions(entries, moved.as_ref(), &self.steps.of(session_ref)),
                 );
                 if let Some(applied) = applied.clone() {
                     request = request.with_applied_view(applied);
@@ -1037,9 +1161,40 @@ impl Compaction {
                 sizes,
             ))
         };
+        // Some requests never go out, whatever else the step found: one that would send
+        // history a cut already left behind with no view to render it, and one still over
+        // the model's window after its provider was asked for a view and brought none. A
+        // view the provider brought is its judgment of what fits, so its request goes out
+        // even when the runner's estimate still puts it over the window.
+        let over_limit_ride = ride
+            .as_ref()
+            .is_some_and(|ride| ride.request_tokens.is_some());
+        let brought_view = stored.views.applied.is_some() && stored.views.applied_name() != applied;
+        let withheld = withheld(&stored.views, || {
+            over_limit_ride
+                && !brought_view
+                && measured_estimate(entries, &facts.fills, &requests, estimate)
+                    > before.usable_tokens
+        });
         let saving = span("step_state");
         self.save(session_ref, &mut stored)?;
         drop(saving);
+        if let Some(reason) = withheld {
+            tracing::warn!(target: "compaction", session = session_ref, reason,
+                "refused a step before it reached the model; its run ends compaction_unavailable");
+            return Err(format!("{WITHHELD}: {reason}"));
+        }
+        // Only a managed session's request goes out. Its reply is stored after the newest
+        // message stored now, and the prompt size it reports names the view it renders
+        // with.
+        if managed {
+            let after = entries
+                .last()
+                .map(|entry| entry.ordinal)
+                .or_else(|| window.map(|base| base.ordinal))
+                .unwrap_or(0);
+            self.steps.record(session_ref, after, view_version);
+        }
         Ok(StepPlan {
             plan,
             view_version,
@@ -1230,6 +1385,12 @@ impl Compaction {
         else {
             return Ok(None);
         };
+        if let Some(refused) = &served.refused_view {
+            tracing::warn!(target: "compaction", session = session_ref, version = refused.version,
+                refusal = ?refused.refusal, built_through = refused.built_through,
+                new_signed = refused.new_signed, when = "apply_view",
+                "refused a compaction view the provider handed over; its answer says why");
+        }
         if served.changed {
             // An accepted view is saved before the answer goes out, so a restart can't
             // lose a view the provider was told was accepted.
@@ -1280,6 +1441,50 @@ fn keep_request(
 /// no longer starts at the applied view's cut: a pending first view didn't apply, or the
 /// applied view stopped fitting. The caller reads the whole transcript and calls again.
 pub const STALE_WINDOW: &str = "the window no longer starts at the applied view's cut";
+
+/// The start of what [`Compaction::before_step`] answers when the step must not reach the
+/// model at all ([`withheld`]): the caller ends the step's run `compaction_unavailable`,
+/// as for a session its provider doesn't manage.
+pub const WITHHELD: &str = "the step's request was withheld from the model";
+
+/// Whether `error`, what [`Compaction::before_step`] answered, withheld the step's
+/// request from the model ([`WITHHELD`]).
+pub fn is_withheld(error: &str) -> bool {
+    error.starts_with(WITHHELD)
+}
+
+/// Why a step whose views are `views` must not send its request, or `None` when it may.
+/// `over_after_ride` says whether the step asked its provider for a view because the
+/// request was over the model's usable window, no view applied since, and the request is
+/// still over it.
+///
+/// A session whose history a cut has already left behind has no view-less request to
+/// send: a moved session's history is the old host's whole session, often millions of
+/// tokens, and a host that wrote its compaction marker loads only the messages after it,
+/// so a plan over the whole transcript names messages the host's request doesn't hold.
+/// When such a session's applied view is dropped, or none is applied, its steps are
+/// refused until the provider's next view applies. And a request still over the window
+/// after its provider brought no view is known not to fit, so it isn't sent either.
+fn withheld(
+    views: &super::views::Views,
+    over_after_ride: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if views.applied.is_none() {
+        if views.moved.is_some() {
+            return Some(
+                "the session moved here from another host, and no compaction view of its history is applied",
+            );
+        }
+        if views.marker.as_ref().is_some_and(|marker| marker.written) {
+            return Some(
+                "the host's compaction marker cut the session's history, and no compaction view is applied",
+            );
+        }
+    }
+    over_after_ride().then_some(
+        "the request is over the model's usable window, and the compaction provider brought no view",
+    )
+}
 
 /// Log a view the runner refused after the provider handed it over, with the refusal
 /// the next notice carries (`view_refused`). A refused view throws away the provider's

@@ -26,7 +26,7 @@ pub(super) const NOT_EXECUTED: &str = "THALAMUS_TOOL_NOT_EXECUTED";
 /// The run limits a single send asks for: an output-token cap and a maximum number of
 /// model steps. Absent fields mean the send asks for no such limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct RunParams {
+pub(crate) struct RunParams {
     /// `tools: []`: the session is created with every tool denied.
     pub no_tools: bool,
     pub max_output_tokens: Option<u64>,
@@ -127,6 +127,39 @@ pub(super) fn of_session(frozen: &Map<String, Value>) -> RunParams {
 }
 
 impl Runner {
+    /// The run limits session `session_ref` froze when it was admitted, which hold every
+    /// run of it: for a host that holds them itself at each model request and tool call
+    /// (Claude Code's gateway and gate). `no_tools` is the session's launch's.
+    pub(crate) fn run_limits(&self, session_ref: &str) -> Result<RunParams, Refusal> {
+        let session = self
+            .session(session_ref)?
+            .ok_or_else(|| Refusal::transient("session record missing"))?;
+        Ok(RunParams {
+            no_tools: session.launch.no_tools,
+            ..of_session(&session.frozen)
+        })
+    }
+
+    /// Freeze an output cap and a step limit on session `session_ref`, as an admitting send
+    /// naming them records them: for tests whose session was opened another way.
+    #[cfg(test)]
+    pub(crate) fn freeze_run_limits(
+        &self,
+        session_ref: &str,
+        max_output_tokens: Option<u64>,
+        max_steps: Option<u64>,
+    ) {
+        let mut session = self.session(session_ref).unwrap().unwrap();
+        session.frozen.make_mut().extend(frozen(&RunParams {
+            no_tools: false,
+            max_output_tokens,
+            max_steps,
+        }));
+        self.store
+            .write(session_ref, |tx| tx.put_session(&session, self.now()))
+            .unwrap();
+    }
+
     /// The run limits the next model request of `session_ref` is held to, for a host
     /// that renders each request itself (OpenCode 2): the frozen output cap, and the
     /// step limit with the steps the session's current run has completed. `final_step`
@@ -219,6 +252,14 @@ fn completed_steps(rows: &[&Row]) -> u64 {
 /// Cleanup-marked interrupted error parts are orphaned, not a request to continue.
 pub(super) fn requested_tool_call(row: &Row) -> bool {
     let value: Value = serde_json::from_str(row.raw.get()).unwrap_or(Value::Null);
+    // An `anthropic-messages` body (Claude Code) is a bare `{role, content}` message whose
+    // `tool_use` blocks are calls Claude Code runs for the model, each needing a further
+    // step; the provider's own server tools use other block types.
+    if value.get("info").is_none() && value.get("type").is_none() && value["role"].is_string() {
+        return value["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
+    }
     // OpenCode 2 keeps a step's tool calls as `content` items; `executed` marks one the
     // provider ran itself (`providerExecuted`), which needs no further step.
     if let Some(content) = value["content"].as_array() {
@@ -353,5 +394,32 @@ mod tests {
             refusal.detail,
             Some(json!({"field": "generation.max_output_tokens"}))
         );
+    }
+
+    /// A Claude Code step (an `anthropic-messages` body) that holds a `tool_use` block asked
+    /// for a call, which needs another step: a run whose last allowed step it is ends
+    /// `max_steps`. A step with only text ends such a run `completed`.
+    #[test]
+    fn a_claude_code_step_asks_for_another_step_by_its_tool_use_blocks() {
+        let body =
+            |value: Value| serde_json::value::RawValue::from_string(value.to_string()).unwrap();
+        let rows = super::super::read::parse_indexed(vec![
+            (
+                "msg_call".into(),
+                body(json!({"role": "assistant", "content": [
+                    {"type": "text", "text": "calling"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "echo", "input": {}}]})),
+            ),
+            (
+                "msg_text".into(),
+                body(json!({"role": "assistant", "content": [{"type": "text", "text": "done"}]})),
+            ),
+        ]);
+        assert!(requested_tool_call(&rows[0]));
+        assert!(!requested_tool_call(&rows[1]));
+        assert!(reached(Some(1), &[&rows[0]]));
+        assert!(!answered_at_limit(Some(1), &[&rows[0]]));
+        assert!(!reached(Some(1), &[&rows[1]]));
+        assert!(answered_at_limit(Some(1), &[&rows[1]]));
     }
 }

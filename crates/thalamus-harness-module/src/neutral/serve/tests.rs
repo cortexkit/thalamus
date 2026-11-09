@@ -64,7 +64,8 @@ fn an_accepted_view_waits_for_the_next_step_and_a_refused_one_changes_nothing() 
         accepted,
         Served {
             answer: json!({"answer": "accepted"}),
-            changed: true
+            changed: true,
+            refused_view: None,
         }
     );
     assert_eq!(stored.views.pending, Some(drop_question(2)));
@@ -78,6 +79,34 @@ fn an_accepted_view_waits_for_the_next_step_and_a_refused_one_changes_nothing() 
     assert_eq!(stale.answer["answer"], "refused");
     assert_eq!(stale.answer["refusal"]["code"], "stale_version");
     assert!(!stale.changed);
+    // The refusal goes back to the provider and is also reported for the runner's log,
+    // with which checksum members the view carried.
+    let reported = stale.refused_view.expect("a refused view is reported");
+    assert_eq!(
+        (
+            reported.version,
+            reported.built_through,
+            reported.new_signed
+        ),
+        (2, false, false)
+    );
+    assert!(matches!(
+        reported.refusal,
+        cortexkit_role_compaction::view::ViewRefusal::StaleVersion { version: 2, .. }
+    ));
+    let mut forged = View::seal_with_policy(3, Vec::new(), Some("q".into()), None);
+    forged.built_through = None;
+    let bad = call(&mut stored, &forged)
+        .refused_view
+        .expect("a refused view is reported");
+    assert_eq!(
+        bad.refusal,
+        cortexkit_role_compaction::view::ViewRefusal::BadChecksum
+    );
+    assert!(
+        !bad.built_through,
+        "the member dropped after sealing is reported absent"
+    );
     let unknown = View::seal(
         3,
         vec![Edit::new(

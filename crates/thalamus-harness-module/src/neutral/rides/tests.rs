@@ -21,6 +21,7 @@ fn warm<'a>(now: &'a ModelRef, previous: &'a ModelRef) -> Before<'a> {
         account_changed: false,
         request_tokens: 100_000,
         usable_tokens: 968_000,
+        replanned: false,
     }
 }
 

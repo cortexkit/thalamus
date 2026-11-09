@@ -8,8 +8,10 @@
 //! 2. serves only the session's main-thread model requests, refusing Claude Code's side
 //!    requests with an error it doesn't retry (`request.rs`);
 //! 3. shows the model the plan's tool names instead of Claude Code's MCP names, changing
-//!    only those bytes (`request.rs`), and checks the result meets the provider's rules
-//!    (`outbound.rs`);
+//!    only those bytes (`request.rs`), renders the plan's system text, plan notes and the
+//!    sends delivered with tool results into it from the runner's records (`render.rs`),
+//!    and checks the result meets the provider's rules (`outbound.rs`). A request that
+//!    can't be rendered is held, never forwarded, and the module stops its turn;
 //! 4. sends it with a Claude subscription routing chose, read from the vault, never with
 //!    Claude Code's key or the launch secret (`credential.rs`, `forward.rs`);
 //! 5. streams the response back with tool calls renamed to Claude Code's names, reading
@@ -20,6 +22,7 @@
 mod credential;
 mod forward;
 mod outbound;
+mod render;
 mod request;
 mod scan;
 mod stream;
@@ -28,7 +31,12 @@ pub(crate) mod tests;
 
 pub use credential::Vault;
 pub use forward::Upstream;
-pub use stream::{ResponseOutcome, Usage};
+pub use render::{
+    answers_to_tell, first_entry, fresh_result, turn_prompt, FreshResult, Note, Rendering,
+    ResultSend, PLAN_TEXT_MISSING,
+};
+pub(crate) use request::PLACEHOLDER_TOOL;
+pub use stream::{LiveFrame, ResponseOutcome, Usage};
 
 use crate::routing::{Admission, RateLimited};
 use async_trait::async_trait;
@@ -55,6 +63,26 @@ pub const SESSION_HEADER: &str = "x-claude-code-session-id";
 
 /// The most connections served at once, as a guard against a runaway local client.
 const MAX_CONNECTIONS: usize = 256;
+
+/// How long a request that can't be rendered is held unanswered while the module stops
+/// its turn. Claude Code drops the request when its turn is interrupted, so the answer
+/// given after this, a refusal it doesn't retry, reaches it only if the stop failed.
+pub const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One forwarded request, for tests: its session, its body as Claude Code wrote it apart
+/// from tool names (what a gateway that renders nothing sends), and the body sent.
+#[cfg(test)]
+pub(crate) type Forwarded = (String, Vec<u8>, Vec<u8>);
+
+/// Every request a test's gateways forwarded ([`Forwarded`]).
+#[cfg(test)]
+pub(crate) static FORWARDED: std::sync::Mutex<Vec<Forwarded>> = std::sync::Mutex::new(Vec::new());
+
+/// Every request a test's gateways held, by session: its body as Claude Code wrote it
+/// apart from tool names.
+#[cfg(test)]
+pub(crate) static HELD: std::sync::Mutex<Vec<(String, Vec<u8>)>> =
+    std::sync::Mutex::new(Vec::new());
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -114,15 +142,53 @@ pub struct MainRequest<'a> {
     pub model: &'a str,
     /// The body that would be sent, plan tools already renamed.
     pub body: &'a [u8],
+    /// The request as Claude Code sent it.
+    pub sent: &'a Value,
 }
 
-/// How the session wants one request's messages rendered. Every request is sent as
-/// Claude Code wrote it for now (apart from tool names); the module's per-request
-/// render of its compaction view will be another plan here.
+/// How the session wants one request rendered.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RenderPlan {
+    /// Sent as Claude Code wrote it, apart from tool names.
     AsWritten,
+    /// Rendered from the plan last applied: its system text in the block holding the
+    /// text Claude Code was launched with, and its plan notes (`render.rs`).
+    Render(Rendering),
+    /// The session's plan can't be read now; the reason says why. The request is refused
+    /// with an error Claude Code retries after its backoff.
+    Unavailable(String),
+    /// The text Claude Code sends for the session's plan can't be told; the reason says
+    /// why. The request is held like one without its plan-text block.
+    Held(String),
+    /// The run's first request doesn't offer the tools the session's process must offer
+    /// (`why` says how): it is held like one without its plan-text block, and its run
+    /// ends with [`TOOLS_MISMATCH`]'s handling, which the module already recorded.
+    HeldForTools(String),
+    /// The request doesn't go to the model, or at the effort, its run selected
+    /// ([`MODEL_MISMATCH`], [`EFFORT_MISMATCH`]; `why` says what differs): it is held like
+    /// one without its plan-text block, and its run ends `error` with `reason`.
+    HeldForSelection { reason: &'static str, why: String },
+    /// The request would be a model step past its run's step limit (`why` says so): it is
+    /// held like one without its plan-text block, the module stops the turn, and the run
+    /// ends `max_steps` ([`MAX_STEPS_REACHED`]).
+    HeldAtStepLimit(String),
 }
+
+/// The reason code a request held for its tools is reported with
+/// ([`GatewaySessions::held`]).
+pub const TOOLS_MISMATCH: &str = "tools_mismatch";
+
+/// The reason code a request is held with, and its run ends with, when its `model` isn't
+/// the full model id its run selected.
+pub const MODEL_MISMATCH: &str = "model_mismatch";
+
+/// The reason code a request is held with, and its run ends with, when its
+/// `output_config.effort` isn't the effort level its run named.
+pub const EFFORT_MISMATCH: &str = "effort_mismatch";
+
+/// The reason code a request is held with when its run already took the steps its step
+/// limit allows (`stop_when.max_steps`): the request would be one step too many.
+pub const MAX_STEPS_REACHED: &str = "max_steps_reached";
 
 /// What the gateway asks the module about the sessions it serves.
 #[async_trait]
@@ -135,6 +201,13 @@ pub trait GatewaySessions: Send + Sync {
     /// gateway keeps for a session that is no longer hosted is dropped. Without an
     /// answer, a session counts as hosted.
     fn hosts(&self, _session_ref: &str) -> bool {
+        true
+    }
+
+    /// Whether the session's running Claude Code was started offering the model any tool.
+    /// One started with none (a session admitted with `tools: []`) sends its main-thread
+    /// requests without tools, which are otherwise taken for side requests and refused.
+    fn offers_tools(&self, _session_ref: &str) -> bool {
         true
     }
 
@@ -172,9 +245,41 @@ pub trait GatewaySessions: Send + Sync {
         RenderPlan::AsWritten
     }
 
+    /// A main-thread request of the session was held, never forwarded, because it can't
+    /// be rendered from the session's plan or doesn't carry its run's model and effort;
+    /// `reason` is a code ([`PLAN_TEXT_MISSING`], [`TOOLS_MISMATCH`], [`MODEL_MISMATCH`],
+    /// [`EFFORT_MISMATCH`], [`MAX_STEPS_REACHED`]). The module stops the session's running
+    /// turn. The request is answered only after [`HELD_FOR`], once Claude Code has dropped
+    /// it.
+    async fn held(&self, _session_ref: &str, _reason: &str) {}
+
+    /// The request left out the plan notes placed after these messages (by entry id):
+    /// it doesn't carry those messages.
+    async fn notes_missing(&self, _session_ref: &str, _after: &[String]) {}
+
+    /// The session's output cap lowered the thinking budget of one of its requests: Claude
+    /// Code wrote `written`, and the request goes to the model with `sent`.
+    fn thinking_budget_lowered(&self, _session_ref: &str, _written: u64, _sent: u64) {}
+
     /// How a forwarded request's response ended, once it has (or Claude Code stopped
     /// reading it).
     fn response_finished(&self, _session_ref: &str, _outcome: &ResponseOutcome) {}
+
+    /// A main-thread response of the session, provider message id `message`, makes the
+    /// tool call the model names `tool_use`. Told before any byte of the call reaches
+    /// Claude Code, so before Claude Code can run its tool: the call's key is
+    /// `<message>/<tool_use>`.
+    fn tool_use(&self, _session_ref: &str, _message: &str, _tool_use: &str) {}
+
+    /// A main-thread response of the session, provider message id `message`, came whole
+    /// (through its `message_stop`): one model step of its run. Told before Claude Code is
+    /// given the response's end, so before it can send the request that follows.
+    fn response_complete(&self, _session_ref: &str, _message: &str) {}
+
+    /// What a main-thread response of the session shows while it streams, in order
+    /// ([`LiveFrame`]): its start, the text and reasoning the model writes, and its end.
+    /// Called as the bytes pass, so it must not wait.
+    fn live(&self, _session_ref: &str, _frame: LiveFrame) {}
 }
 
 /// What the gateway is started with.
@@ -320,23 +425,99 @@ async fn serve(
     } else {
         Value::Null
     };
-    request::main_thread(parts, &value).map_err(Refusal::not_served)?;
+    request::main_thread(
+        parts,
+        &value,
+        state.sessions.offers_tools(&hosted.session_ref),
+    )
+    .map_err(Refusal::not_served)?;
     let model = value
         .get("model")
         .and_then(Value::as_str)
         .ok_or_else(|| Refusal::invalid("the request names no model"))?;
     let request = request::to_model_names(&body).map_err(|error| Refusal::invalid(&error))?;
-    let RenderPlan::AsWritten = state
+    let plan = state
         .sessions
         .render_plan(
             &hosted.session_ref,
             &MainRequest {
                 model,
                 body: &request.body,
+                sent: &value,
             },
         )
         .await;
-    outbound::check(&request.body).map_err(|error| Refusal::invalid(&error))?;
+    // Kept only for the tests' record of what each request would have been sent as.
+    #[cfg(test)]
+    let written = request.body.clone();
+    let sent = match plan {
+        RenderPlan::AsWritten => request.body,
+        RenderPlan::Render(rendering) => match render::render(&request.body, &value, &rendering) {
+            Ok(rendered) => {
+                if let Some((written, sent)) = rendered.thinking_budget {
+                    state
+                        .sessions
+                        .thinking_budget_lowered(&hosted.session_ref, written, sent);
+                }
+                if !rendered.missing.is_empty() {
+                    state
+                        .sessions
+                        .notes_missing(&hosted.session_ref, &rendered.missing)
+                        .await;
+                }
+                if !rendered.unplaced.is_empty() {
+                    tracing::warn!(target: "claude_code", session = %hosted.session_ref,
+                        calls = ?rendered.unplaced,
+                        "sends that rode tool results were left out of a request: it doesn't carry those calls' results, or can't tell which answer holds them");
+                }
+                rendered.body
+            }
+            Err(render::Unrendered::PlanText(why)) => {
+                #[cfg(test)]
+                HELD.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((hosted.session_ref.clone(), request.body.clone()));
+                return Err(hold(state, hosted, render::PLAN_TEXT_MISSING, &why).await);
+            }
+            Err(render::Unrendered::Malformed(why)) => return Err(Refusal::invalid(&why)),
+        },
+        RenderPlan::Unavailable(why) => return Err(Refusal::plan_unavailable(&why)),
+        RenderPlan::Held(why) => {
+            #[cfg(test)]
+            HELD.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((hosted.session_ref.clone(), request.body.clone()));
+            return Err(hold(state, hosted, render::PLAN_TEXT_MISSING, &why).await);
+        }
+        RenderPlan::HeldForTools(why) => {
+            #[cfg(test)]
+            HELD.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((hosted.session_ref.clone(), request.body.clone()));
+            return Err(hold(state, hosted, TOOLS_MISMATCH, &why).await);
+        }
+        RenderPlan::HeldForSelection { reason, why } => {
+            #[cfg(test)]
+            HELD.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((hosted.session_ref.clone(), request.body.clone()));
+            return Err(hold(state, hosted, reason, &why).await);
+        }
+        RenderPlan::HeldAtStepLimit(why) => {
+            #[cfg(test)]
+            HELD.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((hosted.session_ref.clone(), request.body.clone()));
+            return Err(hold(state, hosted, MAX_STEPS_REACHED, &why).await);
+        }
+    };
+    outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
+    #[cfg(test)]
+    FORWARDED.lock().unwrap_or_else(|p| p.into_inner()).push((
+        hosted.session_ref.clone(),
+        written,
+        sent.clone(),
+    ));
 
     let mut chosen =
         credential::choose(&*state.sessions, &state.vault, &hosted.session_ref, model).await?;
@@ -344,7 +525,7 @@ async fn serve(
         .uri
         .path_and_query()
         .map_or("/v1/messages", |path| path.as_str());
-    let outbound = Bytes::from(request.body);
+    let outbound = Bytes::from(sent);
     let mut renewed = false;
     let response = loop {
         let headers = forward::upstream_headers(&parts.headers, &chosen.lease.token)?;
@@ -414,17 +595,39 @@ async fn serve(
     let headers = forward::response_headers(response.headers());
     let sessions = state.sessions.clone();
     let session_ref = hosted.session_ref.clone();
+    let (calls_to, calls_of) = (state.sessions.clone(), hosted.session_ref.clone());
+    let (steps_to, steps_of) = (state.sessions.clone(), hosted.session_ref.clone());
+    let (live_to, live_of) = (state.sessions.clone(), hosted.session_ref.clone());
     let tee = stream::Tee::new(
         response.into_body(),
         status.as_u16(),
         &content_type,
         Arc::new(request.offered),
         Box::new(move |outcome| sessions.response_finished(&session_ref, &outcome)),
-    );
+    )
+    .with_calls(Box::new(move |message, tool_use| {
+        calls_to.tool_use(&calls_of, message, tool_use)
+    }))
+    .with_completed(Box::new(move |message| {
+        steps_to.response_complete(&steps_of, message)
+    }))
+    .with_live(Box::new(move |frame| live_to.live(&live_of, frame)));
     let mut answer = Response::new(UnsyncBoxBody::new(tee));
     *answer.status_mut() = status;
     *answer.headers_mut() = headers;
     Ok(answer)
+}
+
+/// Hold a request that can't be rendered from the session's plan, or doesn't carry its
+/// run's model and effort (`why` says how, and `reason` is its code): it is never
+/// forwarded, the module stops the session's running turn, and the request is answered
+/// with a refusal Claude Code doesn't retry only after [`HELD_FOR`].
+async fn hold(state: &State, hosted: &HostedSession, reason: &str, why: &str) -> Refusal {
+    tracing::warn!(target: "claude_code", session = %hosted.session_ref, code = reason, reason = %why,
+        "a request was held, never forwarded; its turn is stopped");
+    state.sessions.held(&hosted.session_ref, reason).await;
+    tokio::time::sleep(HELD_FOR).await;
+    Refusal::not_served(&format!("the request was held: {why}"))
 }
 
 /// The request's one log line, once the provider has answered: the session, the account
@@ -529,6 +732,17 @@ impl Refusal {
 
     /// The vault couldn't be reached; Claude Code may try again after its backoff.
     fn vault_unavailable(message: &str) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            message,
+            true,
+        )
+    }
+
+    /// The session's plan couldn't be read to render the request; Claude Code may try
+    /// again after its backoff.
+    fn plan_unavailable(message: &str) -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded_error",

@@ -1,5 +1,6 @@
 //! The `tool_result` delivery mode (llm-runner `delivery_order`) on a host whose plugin
-//! renders each model request itself and asks the module first (OpenCode 2, Pi).
+//! renders each model request itself and asks the module first (OpenCode 2, Pi), or whose
+//! requests the module renders itself (Claude Code's gateway).
 //!
 //! A send whose list puts `tool_result` first waits, queued, for a model request that
 //! sends a tool result for the first time. When the plugin asks for a request's surface,
@@ -17,6 +18,11 @@
 //! session whose plan names a compaction provider renders from its view's plan, whose
 //! tool parts carry their `delivered` lists. Any other session renders no plan, so the
 //! module answers a rides-only plan ([`RidePlan`]) for it, planned the same way.
+//!
+//! Claude Code stores a reply only once the next model request is on its way, so when
+//! its gateway asks, the reply whose results the request carries isn't stored yet. The
+//! host names the carrying call from the request itself ([`RequestCarrier`]), and renders
+//! the landed sends from [`Runner::request_rides`].
 use super::tool_result::{delivered_item, entry_mid, landings, ride_forms, Landing, SEPARATOR};
 use super::*;
 use cortexkit_compaction_view::render::PlanItem;
@@ -106,6 +112,41 @@ pub(crate) struct RidePlan {
     pub items: Vec<PlanItem>,
 }
 
+/// The tool call whose result a model request sends for the first time, as a host that
+/// renders the request in the module names it from the request: the assistant message
+/// holding the call, the call's position in that message's content and its key, and
+/// where readers are told the result stands, the message holding the result and the
+/// result's position in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RequestCarrier {
+    pub mid: String,
+    pub part: u32,
+    pub call_key: String,
+    pub result: (String, u32),
+}
+
+/// Where a model request's carrying call is found.
+#[derive(Clone, Copy)]
+enum Carried<'a> {
+    /// In the session's newest stored reply, read from the harness (OpenCode 2, Pi).
+    Stored,
+    /// As the host named it from the request; `None` when the request sends no tool
+    /// result for the first time.
+    Named(Option<&'a RequestCarrier>),
+}
+
+/// A landed send as a host that renders its requests in the module places it: the
+/// assistant message holding the call whose result carried it, that call's key, the
+/// send's text, and whether it went out as a turn note (`turn_notes`) rather than
+/// appended to the result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LandedRide {
+    pub mid: String,
+    pub call_key: String,
+    pub text: String,
+    pub note: bool,
+}
+
 /// The contract part id of a landing's carrying tool part, as the session's harness
 /// maps it (`crate::neutral::opencode2`, `crate::neutral::pi`): on Pi the call's own id,
 /// on OpenCode 2 the tool item's position in its message's content.
@@ -176,8 +217,8 @@ fn ride_plan(
 }
 
 impl Runner {
-    /// Land the `tool_result` and `turn_system` sends waiting for this model request (see
-    /// the module's doc and `turn_notes`). `model` is the model the request goes to, as
+    /// Land the `tool_result` and turn-note sends waiting for this model request (see the
+    /// module's doc and `turn_notes`). `model` is the model the request goes to, as
     /// the plugin names it. Called before the request's plan is built, so the plan lists
     /// each send on the tool part it landed on. A landing changes the carrying entry (its
     /// tool part's `delivered` list), so the session's compaction provider hears of it in a
@@ -187,14 +228,68 @@ impl Runner {
         session_ref: &str,
         model: Option<&str>,
     ) -> Result<(), Error> {
+        self.land_rides(session_ref, model, Carried::Stored).await
+    }
+
+    /// [`Self::land_request_rides`] for a host that renders its requests in the module and
+    /// names the carrying call from the request itself: `carrier`, or `None` when the
+    /// request sends no tool result for the first time, in which case nothing lands and
+    /// only the request's model is kept. Every model request of the session comes here, so
+    /// the session always knows the model of its newest one.
+    pub(crate) async fn land_request_rides_on(
+        self: &Arc<Self>,
+        session_ref: &str,
+        model: Option<&str>,
+        carrier: Option<&RequestCarrier>,
+    ) -> Result<(), Error> {
+        self.land_rides(session_ref, model, Carried::Named(carrier))
+            .await
+    }
+
+    async fn land_rides(
+        self: &Arc<Self>,
+        session_ref: &str,
+        model: Option<&str>,
+        carried: Carried<'_>,
+    ) -> Result<(), Error> {
         let landed = {
             let _guard = self.lock(session_ref).await;
-            self.land_request_tool_results(session_ref, model).await?
+            self.land_request_tool_results(session_ref, model, carried)
+                .await?
         };
         if landed {
             self.compaction_wrote(session_ref);
         }
         Ok(())
+    }
+
+    /// Every send the session's history carries on a tool result, in landing order, for a
+    /// host that renders each request from these records ([`LandedRide`]). A turn note
+    /// a report ended is no longer rendered, as on the hosts whose auth plugin places
+    /// notes (`turn_notes`).
+    pub(crate) fn request_rides(&self, session_ref: &str) -> Result<Vec<LandedRide>, Error> {
+        let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
+            return Ok(Vec::new());
+        };
+        let sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.tool_result_sends())?;
+        Ok(landings(&sends, &session.lineage)
+            .into_iter()
+            .filter(|(send, _)| {
+                send.ordered
+                    .as_ref()
+                    .is_none_or(|ordered| ordered.turn_note_skipped.is_none())
+            })
+            .map(|(send, landing)| LandedRide {
+                mid: landing.mid.clone(),
+                call_key: landing.call_key.clone(),
+                text: landing
+                    .rendered
+                    .strip_prefix(SEPARATOR)
+                    .unwrap_or(&landing.rendered)
+                    .to_owned(),
+                note: super::turn_notes::is_note(send),
+            })
+            .collect())
     }
 
     /// The rides-only plan of a model request of a session that renders no compaction
@@ -228,7 +323,7 @@ impl Runner {
         })
     }
 
-    /// Lands the waiting `tool_result` and `turn_system` sends the request's fresh tool
+    /// Lands the waiting `tool_result` and turn-note sends the request's fresh tool
     /// results can carry, and says whether any landed. Callers hold the session's lock.
     ///
     /// The session keeps the model of its newest request (`turn_notes::Support::current`),
@@ -238,6 +333,7 @@ impl Runner {
         &self,
         session_ref: &str,
         model: Option<&str>,
+        carried: Carried<'_>,
     ) -> Result<bool, Error> {
         let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
@@ -251,7 +347,7 @@ impl Runner {
             session.turn_notes.current = model.map(str::to_owned);
         }
         let landed = self
-            .land_waiting_sends(session_ref, &mut session, model)
+            .land_waiting_sends(session_ref, &mut session, model, carried)
             .await?;
         // A landing wrote the session record, the new model with it.
         if model_changed && !landed {
@@ -273,6 +369,7 @@ impl Runner {
         session_ref: &str,
         session: &mut SessionRecord,
         model: Option<&str>,
+        carried: Carried<'_>,
     ) -> Result<bool, Error> {
         let now = self.now();
         // A model request is going out, so a run is in progress: a list naming `steer`
@@ -283,7 +380,7 @@ impl Runner {
         // A turn note is possible here only for a send whose own text may take system
         // authority, and only on a model the auth plugin said takes notes.
         let notes_supported = session.turn_notes.supports(model);
-        let describe = super::delivery_describe(&session.harness);
+        let describe = self.delivery_describe(&session.harness);
         // Only sends still waiting can land.
         let mut sends: Vec<SendRecord> = self.store.read(session_ref, |tx| tx.live_sends())?;
         let waiting: Vec<(usize, Mode)> = sends
@@ -306,7 +403,7 @@ impl Runner {
                         .as_deref()
                         .is_some_and(|text| super::turn_notes::eligible(ordered, text));
                 let boundary = if note {
-                    boundary.with_turn_system()
+                    super::delivery::turn_note_boundary(boundary)
                 } else {
                     boundary
                 };
@@ -314,7 +411,9 @@ impl Runner {
                     &super::delivery::declared_modes(&ordered.modes, &describe),
                     &boundary,
                 ) {
-                    Some(mode @ (Mode::ToolResult | Mode::TurnSystem)) => Some((index, mode)),
+                    Some(
+                        mode @ (Mode::ToolResult | Mode::TurnSystem | Mode::TurnSystemCleared),
+                    ) => Some((index, mode)),
                     _ => None,
                 }
             })
@@ -322,20 +421,30 @@ impl Runner {
         if waiting.is_empty() {
             return Ok(false);
         }
-        // The reply whose results this request carries, read from the harness with no
-        // store connection held, and kept for the next read of it.
-        let newest = self
-            .store
-            .entry_later(session_ref, true, |tx| {
-                tx.newest_assistant_index(&session.lineage)
-            })
-            .await?;
-        let Some(message) = newest.and_then(|entry| serde_json::from_str::<Value>(&entry.raw).ok())
-        else {
-            return Ok(false);
-        };
-        let Some((mid, part, call_key)) = carrier(&session.harness, &message) else {
-            return Ok(false);
+        let (mid, part, call_key, message) = match carried {
+            Carried::Named(None) => return Ok(false),
+            Carried::Named(Some(named)) => {
+                (named.mid.clone(), named.part, named.call_key.clone(), None)
+            }
+            Carried::Stored => {
+                // The reply whose results this request carries, read from the harness
+                // with no store connection held, and kept for the next read of it.
+                let newest = self
+                    .store
+                    .entry_later(session_ref, true, |tx| {
+                        tx.newest_assistant_index(&session.lineage)
+                    })
+                    .await?;
+                let Some(message) =
+                    newest.and_then(|entry| serde_json::from_str::<Value>(&entry.raw).ok())
+                else {
+                    return Ok(false);
+                };
+                let Some((mid, part, call_key)) = carrier(&session.harness, &message) else {
+                    return Ok(false);
+                };
+                (mid, part, call_key, Some(message))
+            }
         };
         // The key, and the carrier when another runner minted it, that the carrying call is
         // served under: the receipt and the notice name the call by it.
@@ -425,18 +534,21 @@ impl Runner {
         // Readers hear of each landed send as a notice on the message holding the result
         // it rode (see `notices`): on OpenCode 2 the assistant message whose tool item
         // carried it, on Pi the `toolResult` entry Pi stored for that call, already
-        // recorded, since the extension asks only once the session's entries are in.
-        let carrying = if session.harness == "pi" {
-            let calls = super::call_identity::pi_calls(&message).count();
-            let found =
-                self.pi_result_entry(session_ref, &session.lineage, &mid, &call_key, calls)?;
-            if found.is_none() {
-                tracing::warn!(target: "runner", session = %session_ref, %mid,
-                    "a tool result carrying a notice is not recorded yet; no live notice event");
+        // recorded, since the extension asks only once the session's entries are in, and
+        // where a host that named the carrier says the result stands.
+        let carrying = match (carried, &message) {
+            (Carried::Named(Some(named)), _) => Some(named.result.clone()),
+            (_, Some(message)) if session.harness == "pi" => {
+                let calls = super::call_identity::pi_calls(message).count();
+                let found =
+                    self.pi_result_entry(session_ref, &session.lineage, &mid, &call_key, calls)?;
+                if found.is_none() {
+                    tracing::warn!(target: "runner", session = %session_ref, %mid,
+                        "a tool result carrying a notice is not recorded yet; no live notice event");
+                }
+                found.map(|result| (result, 0))
             }
-            found.map(|result| (result, 0))
-        } else {
-            Some((mid.clone(), part))
+            _ => Some((mid.clone(), part)),
         };
         let notices: Vec<Value> = match &carrying {
             Some((at, part)) => changed
@@ -552,7 +664,7 @@ mod tests {
         );
     }
 
-    /// A send lands with its ride forms, its delivery list restricted to the two forms
+    /// A send lands with its ride forms, its delivery list restricted to the three forms
     /// a ride can take, in list order.
     #[test]
     fn a_landing_records_the_sends_ride_forms() {
@@ -562,9 +674,14 @@ mod tests {
                 Mode::Steer,
                 Mode::TurnSystem,
                 Mode::IdleStart,
+                Mode::TurnSystemCleared,
                 Mode::ToolResult
             ]),
-            [RideForm::TurnSystem, RideForm::ToolResult]
+            [
+                RideForm::TurnSystem,
+                RideForm::TurnSystemCleared,
+                RideForm::ToolResult
+            ]
         );
     }
 

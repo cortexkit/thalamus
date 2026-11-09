@@ -32,6 +32,20 @@ pub struct Served {
     /// The session's stored state changed (a view was accepted) and must be saved
     /// before the answer goes out.
     pub changed: bool,
+    /// A view `session.apply_view` refused, for the runner's log: the refusal goes back to
+    /// the provider in the answer only, so without this the runner's side never shows it.
+    pub refused_view: Option<RefusedView>,
+}
+
+/// A view `session.apply_view` refused: its version, the refusal, and which policy members
+/// it carried. Those members count toward its checksum only when present, so a provider
+/// that drops or adds one between sealing and sending gets `bad_checksum`.
+#[derive(Debug, PartialEq)]
+pub struct RefusedView {
+    pub version: u64,
+    pub refusal: cortexkit_role_compaction::view::ViewRefusal,
+    pub built_through: bool,
+    pub new_signed: bool,
 }
 
 /// Answer `method` with `params` for a session. `caller` is the module the daemon attested
@@ -56,6 +70,7 @@ pub fn serve(
         Ok(Some(Served {
             answer: value,
             changed,
+            refused_view: None,
         }))
     };
     match method {
@@ -81,16 +96,33 @@ pub fn serve(
         }
         ops::SESSION_APPLY_VIEW => {
             let request: ApplyViewRequest = params(request)?;
+            let (version, built_through, new_signed) = (
+                request.view.version,
+                request.view.built_through.is_some(),
+                request.view.new_signed.is_some(),
+            );
             let accepted =
                 stored
                     .views
                     .accept_from(Some(caller), request.view, entries, window, rules);
-            let (reply, changed) = match accepted {
-                Ok(()) => (ApplyViewAnswer::Accepted, true),
-                Err(Fit::Refused(refusal)) => (ApplyViewAnswer::Refused { refusal }, false),
+            let (reply, changed, refused_view) = match accepted {
+                Ok(()) => (ApplyViewAnswer::Accepted, true, None),
+                Err(Fit::Refused(refusal)) => {
+                    let refused = RefusedView {
+                        version,
+                        refusal: refusal.clone(),
+                        built_through,
+                        new_signed,
+                    };
+                    (ApplyViewAnswer::Refused { refusal }, false, Some(refused))
+                }
                 Err(Fit::Outside(_)) => return Ok(None),
             };
-            answer(serde_json::to_value(reply).map_err(internal)?, changed)
+            let mut served = answer(serde_json::to_value(reply).map_err(internal)?, changed)?;
+            if let Some(served) = served.as_mut() {
+                served.refused_view = refused_view;
+            }
+            Ok(served)
         }
         ops::SESSION_APPLIED_VIEW => {
             let _: AppliedViewRequest = params(request)?;

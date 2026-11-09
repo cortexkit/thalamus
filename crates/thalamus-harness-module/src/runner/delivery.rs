@@ -38,9 +38,9 @@ pub(crate) struct OrderedSend {
     /// because that run's model loop stopped before the steer's row reached the host.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub requeued: u32,
-    /// For a send that went out as a turn note (`landed_as: turn_system`): the auth
-    /// plugin's report that it left the note out of a request, which ends the note. Kept
-    /// beside the note's landing record, which never changes.
+    /// For a send that went out as a turn note (`landed_as: turn_system_cleared`, or
+    /// `turn_system`): the auth plugin's report that it left the note out of a request,
+    /// which ends the note. Kept beside the note's landing record, which never changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_note_skipped: Option<super::turn_notes::Skip>,
 }
@@ -72,6 +72,26 @@ pub(super) fn check_declared(
         ));
     }
     Ok(())
+}
+
+/// The delivery list an admitted send keeps: its own list, without `turn_system_cleared`
+/// unless `describe` declares it. An undeclared mode is never chosen, so leaving it out
+/// changes no delivery, only the ride forms the list later gives. It is left out because
+/// a build before llm-runner 0.8.29 can't decode that name: one stored send naming it
+/// would leave the whole session unreadable there. While `TURN_SYSTEM_CLEARED` is on,
+/// OpenCode 2 and Pi declare it and keep it, so a build shipping it on may only roll back
+/// to one with 0.8.29's decoders or later.
+fn stored_modes(
+    modes: Vec<Mode>,
+    describe: &cortexkit_role_llm_runner::describe::RoleDescribe,
+) -> Vec<Mode> {
+    if Mode::TurnSystemCleared.is_declared_by(describe) {
+        return modes;
+    }
+    modes
+        .into_iter()
+        .filter(|mode| *mode != Mode::TurnSystemCleared)
+        .collect()
 }
 
 pub(super) fn sender(binding: &Binding) -> Result<String, Refusal> {
@@ -125,13 +145,15 @@ pub(crate) trait PartNumbers: Send + Sync {
 
 /// `numbering` answers the tag numbers the session's next model request shows; it is
 /// asked only when the send uses a template. The send is checked against the groups and
-/// delivery modes of its session's harness. Answers the send's text, its legacy delivery,
+/// delivery modes of its session's harness, `describe` naming those modes
+/// ([`Runner::delivery_describe`]). Answers the send's text, its legacy delivery,
 /// its ordered delivery if it has one, and whether it is the scope owner's urgent message
 /// that hands back the session's waiting calls (llm-runner `notice_yield`).
 pub(super) fn prepare(
     binding: &Binding,
     session: Option<&SessionRecord>,
     request: &SendRequest,
+    describe: &cortexkit_role_llm_runner::describe::RoleDescribe,
     numbering: impl FnOnce() -> Result<Option<Arc<dyn PartNumbers>>, Refusal>,
 ) -> Result<(String, String, Option<OrderedSend>, bool), Refusal> {
     let groups = super::groups_for_harness(binding.harness());
@@ -205,9 +227,9 @@ pub(super) fn prepare(
         ..
     }) = list
     {
-        check_declared(&modes, &super::delivery_describe(binding.harness()))?;
+        check_declared(&modes, describe)?;
         Some(OrderedSend {
-            modes,
+            modes: stored_modes(modes, describe),
             sender: caller,
             dedupe_key,
             expires_at_ms,
@@ -330,16 +352,18 @@ pub(super) fn check_yields_owner(
     .map_err(Refusal::invalid)
 }
 
-/// The first mode of the send's list possible at this boundary. `tool_due` says a tool
-/// result is about to be sent for the first time; `turn_system` says the model request
-/// sending it could carry the send as a turn note (`turn_notes`). Both of those land at
-/// the model request that sends the result, never here.
+/// The first mode of the send's list possible at this boundary, among the modes
+/// `describe` declares. `tool_due` says a tool result is about to be sent for the first
+/// time; `turn_note` says the model request sending it could carry the send as a turn
+/// note (`turn_notes`), under whichever name `describe` declares for notes
+/// (`turn_system`, or `turn_system_cleared`). Both of those land at the model request
+/// that sends the result, never here.
 pub(super) fn choose(
     ordered: &OrderedSend,
     busy: bool,
     tool_due: bool,
-    turn_system: bool,
-    harness: &str,
+    turn_note: bool,
+    describe: &cortexkit_role_llm_runner::describe::RoleDescribe,
 ) -> Option<Mode> {
     let mut boundary = if busy {
         Boundary::default().with_run_in_progress()
@@ -349,13 +373,16 @@ pub(super) fn choose(
     if tool_due {
         boundary = boundary.with_tool_result();
     }
-    if tool_due && turn_system {
-        boundary = boundary.with_turn_system();
+    if tool_due && turn_note {
+        boundary = turn_note_boundary(boundary);
     }
-    order::choose(
-        &declared_modes(&ordered.modes, &super::delivery_describe(harness)),
-        &boundary,
-    )
+    order::choose(&declared_modes(&ordered.modes, describe), &boundary)
+}
+
+/// `boundary` where a send may go out as a turn note: under either name, since a
+/// runner declares only one of them and an undeclared mode is never chosen.
+pub(super) fn turn_note_boundary(boundary: Boundary) -> Boundary {
+    boundary.with_turn_system().with_turn_system_cleared()
 }
 
 pub(super) fn plan_senders(

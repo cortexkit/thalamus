@@ -133,6 +133,28 @@ const SCOPE_CARRIER: &str = "conformance-sender";
 /// `compaction_answer`), so those sessions' model requests show part numbers.
 const COMPACTION_PROVIDER: &str = "conformance-compaction";
 
+/// The preset every plan naming [`COMPACTION_PROVIDER`] gives its compaction item.
+const COMPACTION_PRESET: &str = "conformance";
+
+/// The preset of the compaction plan-change switch case's replacement item
+/// ([`compaction_plan`]). Its provider is the same stand-in, which answers Setup `ready`
+/// for every preset, so the replacement is an item the rig can serve; it differs from the
+/// opening plan's item only in its preset, which is enough to change the session's
+/// compaction item.
+const COMPACTION_SWITCH_PRESET: &str = "conformance-switched";
+
+/// `plan` with [`COMPACTION_PROVIDER`] and `preset` as its compaction item. Only the
+/// compaction plan-change cases' plans are built here; every other session's plan keeps
+/// what [`Subject::send_fields`] gives it.
+fn compaction_plan(mut plan: Value, preset: &str) -> Option<Map<String, Value>> {
+    let object = plan.as_object_mut()?;
+    object.insert(
+        "compaction_item".into(),
+        json!({"provider": COMPACTION_PROVIDER, "preset": preset}),
+    );
+    Some(object.clone())
+}
+
 /// The sender the tag-read sessions' plans mark `person: true`: the app that carries a
 /// person's own messages, which the person-message fixture sends through.
 const PERSON_SENDER: &str = "conformance-sender-b";
@@ -368,6 +390,17 @@ pub struct Subject {
     captures: Mutex<capture::Captures>,
     instances: Arc<Mutex<Vec<Weak<InstanceState>>>>,
     shutdown_failures: Arc<Mutex<Vec<String>>>,
+    /// The folder the cleared-note auth stand-in reads its routes from
+    /// ([`model::ClearedRoutes`]), when the run opts into the cleared-ride cases.
+    cleared_routes: Option<tempfile::TempDir>,
+}
+
+/// Whether this run opts into the kit's cleared-ride cases: its environment sets
+/// `KIT_CLEARED_RIDES` to `1`. The module declares `turn_system_cleared` as it ships; the
+/// opt-in only loads the cleared-note auth stand-in into the server, so ordinary runs
+/// leave it out and report those cases N/A.
+fn cleared_rides_opted_in() -> bool {
+    std::env::var_os("KIT_CLEARED_RIDES").is_some_and(|value| value == "1")
 }
 
 /// The OpenCode provider that reaches the loopback model over the Anthropic Messages
@@ -379,6 +412,13 @@ const PLAN_NOTES_SYSTEM_TEXT: &str =
     "Conformance plan-notes system text: review every change before it lands, and report each finding.";
 const PLAN_NOTES_NOTE: &str = "Review changes before they land.";
 const PLAN_NOTES_KEPT_TOOL: &str = "conformance_kept";
+
+/// The plan a session's first send carries unless its case needs another: the scripted
+/// tool from `conformance-tools`, and no compaction item.
+fn default_plan() -> Value {
+    let composition = json!({"providers":[{"provider":"conformance-tools","tools":[{"name":"conformance_echo","capabilities":[]}]}],"step_transform_items":[]});
+    json!({"tool_items":[{"provider":"conformance-tools","preset":"conformance","params":{}}],"system_text_items":[],"step_transform_items":[],"composition_digest":cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),"composition":composition})
+}
 
 /// The plan that admits a user-command session.
 ///
@@ -512,8 +552,14 @@ impl Subject {
         ));
         let harness = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
         let provider = ckdev_binary(env!("CARGO_BIN_EXE_conformance-provider"));
+        let model = model::Model::start();
+        let cleared_routes = cleared_rides_opted_in().then(|| tempfile::tempdir().unwrap());
+        if let Some(folder) = &cleared_routes {
+            let mut state = model.shared.0.lock().unwrap();
+            state.cleared.folder = Some(folder.path().to_owned());
+        }
         Self {
-            model: model::Model::start(),
+            model,
             daemon,
             harness,
             provider,
@@ -522,6 +568,7 @@ impl Subject {
             captures: Mutex::new(capture::Captures::default()),
             instances: Default::default(),
             shutdown_failures: Default::default(),
+            cleared_routes,
         }
     }
     fn model(&self, session: &str) -> String {
@@ -558,8 +605,7 @@ impl Subject {
         }
     }
     fn plan(&self) -> Value {
-        let composition = json!({"providers":[{"provider":"conformance-tools","tools":[{"name":"conformance_echo","capabilities":[]}]}],"step_transform_items":[]});
-        json!({"tool_items":[{"provider":"conformance-tools","preset":"conformance","params":{}}],"system_text_items":[],"step_transform_items":[],"composition_digest":cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),"composition":composition})
+        default_plan()
     }
     async fn launch(&self, root: &Path) -> Result<Instance, HarnessError> {
         private_dir(root)?;
@@ -606,10 +652,16 @@ impl Subject {
         }
         start_fork_clock(root)?;
         let harness_config = root.join("harness.json");
-        json_file(
-            &harness_config,
-            &json!({"opencode2":{"executable":self.opencode,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}}}),
-        )?;
+        let mut opencode2 = json!({"executable":self.opencode,"plugin":self.repo.join("opencode2-plugin/thalamus"),"providers":{"enabled_providers":["conformance",ANTHROPIC_PROVIDER],"provider":{"conformance":{"npm":"@ai-sdk/openai-compatible","name":"Conformance loopback","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":models},ANTHROPIC_PROVIDER:{"npm":"@ai-sdk/anthropic","name":"Conformance loopback (Anthropic protocol)","options":{"baseURL":format!("http://{}/v1",self.model.address),"apiKey":"unused"},"models":anthropic_models}}}});
+        // A run opted into the cleared-ride cases loads the cleared-note auth stand-in
+        // into the server, reading its routes from the rig's folder.
+        if let Some(folder) = &self.cleared_routes {
+            opencode2["hosts"] = json!({
+                "plugins": [self.repo.join("probes/harness-llm-runner-conformance/tests/support/cleared-auth")],
+                "env": {"THALAMUS_TEST_TURN_NOTES": folder.path()},
+            });
+        }
+        json_file(&harness_config, &json!({ "opencode2": opencode2 }))?;
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
         let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
         // The daemon starts modules with only the environment its config names, so a
@@ -954,6 +1006,99 @@ impl LlmRunnerSubject for Subject {
     fn runner_id(&self) -> &str {
         thalamus_harness_module::MODULE_ID
     }
+    /// The run opted into the cleared-ride cases: the module declares
+    /// `turn_system_cleared`, and the cleared-note auth stand-in confirms the routes the
+    /// kit asks for.
+    fn turn_system_cleared_supported(&self) -> bool {
+        cleared_rides_opted_in()
+    }
+    /// With no session, every scripted model the next fixture is given gets a route that
+    /// clears a turn note at the next user message (`confirmed`) or one that doesn't. With
+    /// a session, the session moves to another scripted model with that route through
+    /// the runner's plan path: a `session.refresh` applied at once, whose plan names the
+    /// new model, so its next request goes to that model with its prompt rebuilt.
+    async fn configure_turn_system_cleared_route(
+        &self,
+        session: Option<&str>,
+        confirmed: bool,
+    ) -> Result<(), HarnessError> {
+        use cortexkit_role_llm_runner_conformance::{Reply, RunnerRoute as _};
+        if !cleared_rides_opted_in() {
+            return Err(error("the run did not opt into the cleared-ride cases"));
+        }
+        let Some(session) = session else {
+            self.model.shared.0.lock().unwrap().cleared.pending = Some(confirmed);
+            return Ok(());
+        };
+        let root = self.captures.lock().unwrap().root_for(session)?;
+        let route = self.bound_root(&root, session, &self.owner_stamp()).await?;
+        let baseline = match route.request("session.baseline", json!({})).await {
+            Ok(Reply::Response(value)) => value,
+            other => {
+                return Err(error(format!(
+                    "baseline before the route switch: {other:?}"
+                )))
+            }
+        };
+        let generation = baseline["baseline"]["accepted_generation"]
+            .as_u64()
+            .ok_or_else(|| error(format!("no accepted_generation: {baseline}")))?;
+        let (model, plan) = {
+            let mut state = self.model.shared.0.lock().unwrap();
+            let old = model::model_id(&mut state, session);
+            if old.starts_with("claude-") {
+                return Err(error("a route switch needs a scripted model with a twin"));
+            }
+            // The session's model's text-only twin, which every provider lists beside it,
+            // or back: the scripted model answers it from the same script.
+            let model = match old.strip_suffix("-text") {
+                Some(base) => base.to_owned(),
+                None => format!("{}-text", old.trim_end_matches("-media")),
+            };
+            let script = state
+                .scripts
+                .get(&old)
+                .cloned()
+                .ok_or_else(|| error("model script not installed"))?;
+            state.scripts.insert(model.clone(), script);
+            if let Some(answered) = state.answered.get(&old).copied() {
+                state.answered.insert(model.clone(), answered);
+            }
+            state.sessions.insert(session.into(), model.clone());
+            state.cleared.set(&model, confirmed);
+            let plan = state
+                .plans
+                .get(session)
+                .cloned()
+                .ok_or_else(|| error("the session's first plan was not recorded"))?;
+            (model, plan)
+        };
+        let provider = if self
+            .model
+            .shared
+            .0
+            .lock()
+            .unwrap()
+            .uses_anthropic_protocol(&model)
+        {
+            ANTHROPIC_PROVIDER
+        } else {
+            "conformance"
+        };
+        let mut plan = plan;
+        plan["model"] = json!({"provider": provider, "model": model});
+        let reply = route
+            .request(
+                "session.refresh",
+                json!({"plan": plan, "policy": "immediately", "generation": generation + 1}),
+            )
+            .await
+            .map_err(|failure| error(failure.message))?;
+        match reply {
+            Reply::Response(value) if value["accepted_generation"] == generation + 1 => Ok(()),
+            other => Err(error(format!("the route switch's refresh: {other:?}"))),
+        }
+    }
     fn owner_stamp(&self) -> RouteStamp {
         stamp("conformance-owner")
     }
@@ -1072,6 +1217,15 @@ impl LlmRunnerSubject for Subject {
         if call_yield_case(session) {
             with_provider_sender(fields.get_mut("plan")?);
         }
+        if first {
+            self.model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .plans
+                .insert(session.into(), fields.get("plan")?.clone());
+        }
         Some(if first { fields } else { Map::new() })
     }
     async fn session_route(
@@ -1115,6 +1269,16 @@ impl LlmRunnerSubject for Subject {
             plan["tool_items"][0]["params"] = json!({"plan_variant": "alternate"});
         }
         plan.as_object().cloned()
+    }
+    /// The scripted model a head starts on, as `start_host_session` names it.
+    fn host_start_model(
+        &self,
+        session: &str,
+    ) -> Option<cortexkit_role_llm_runner::host_start::HostStartModel> {
+        Some(cortexkit_role_llm_runner::host_start::HostStartModel::new(
+            "conformance",
+            self.model(session),
+        ))
     }
     /// Starts the session the way core starts a head: `harness.host_start` creates it on
     /// the shared OpenCode 2 server with `plan`, and the person's turn, if any, goes
@@ -1228,7 +1392,7 @@ impl LlmRunnerSubject for Subject {
             // compaction provider, and names the person's app among its senders.
             if tag_read_case(session) {
                 fields["plan"]["compaction_item"] =
-                    json!({"provider": COMPACTION_PROVIDER, "preset": "conformance"});
+                    json!({"provider": COMPACTION_PROVIDER, "preset": COMPACTION_PRESET});
                 fields["plan"]["senders"] =
                     json!([{"module": PERSON_SENDER, "idle_start": true, "person": true}]);
             }
@@ -1245,6 +1409,13 @@ impl LlmRunnerSubject for Subject {
             {
                 fields["stop_when"] = json!({"max_steps": 1});
             }
+            self.model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .plans
+                .insert(session.into(), fields["plan"].clone());
             fields.as_object().unwrap().clone()
         } else {
             Map::new()
@@ -1260,8 +1431,28 @@ impl LlmRunnerSubject for Subject {
         // Part numbers are shown only to a session with a compaction provider, and the
         // numbered reference cases resolve against them.
         fields["plan"]["compaction_item"] =
-            json!({"provider": COMPACTION_PROVIDER, "preset": "conformance"});
+            json!({"provider": COMPACTION_PROVIDER, "preset": COMPACTION_PRESET});
         Ok(fields)
+    }
+    /// The compaction plan-change cases' opening plan: the first send's plan, which offers
+    /// the scripted tool, with the stand-in compaction provider as its item. The stand-in
+    /// answers Setup `ready`, acknowledges notices and brings no view
+    /// (`src/provider.rs`, `compaction_answer`), so a session that gains this item keeps
+    /// its history as it is.
+    fn compaction_change_plan(&self, session: &str) -> Option<Map<String, Value>> {
+        compaction_plan(
+            self.send_fields(session, true).remove("plan")?,
+            COMPACTION_PRESET,
+        )
+    }
+    /// The switch case's replacement plan: the opening plan with another item of the same
+    /// stand-in ([`COMPACTION_SWITCH_PRESET`]). The runner refuses it, as it refuses any
+    /// change to a session's compaction item's provider, preset or params.
+    fn compaction_switch_plan(&self, session: &str) -> Option<Map<String, Value>> {
+        compaction_plan(
+            self.send_fields(session, true).remove("plan")?,
+            COMPACTION_SWITCH_PRESET,
+        )
     }
     async fn install_output_ref_held(
         &self,
@@ -2331,6 +2522,36 @@ fn user_command_fixture_plans_are_admitted_and_collision_has_two_providers() {
             );
         }
     }
+}
+
+/// The compaction plan-change cases' plans are the default plan, tools unchanged, plus a
+/// compaction item naming the stand-in provider, and the runner admits both. Their items
+/// differ in a member the runner holds fixed for a session's life, so the switch case asks
+/// about a change of item rather than a malformed plan. The default plan names no item, so
+/// no other case's session is enrolled in compaction.
+#[test]
+fn compaction_change_plans_add_two_different_items_of_the_stand_in() {
+    use thalamus_harness_module::runner::{plan::PlanSpec, GROUPS_OPENCODE2};
+    let decode = |plan: &Map<String, Value>| {
+        PlanSpec::decode(plan, true, GROUPS_OPENCODE2)
+            .unwrap()
+            .compaction
+    };
+    let default = default_plan();
+    assert!(decode(default.as_object().unwrap()).is_none());
+    let mut items = Vec::new();
+    for preset in [COMPACTION_PRESET, COMPACTION_SWITCH_PRESET] {
+        let mut plan = compaction_plan(default_plan(), preset).unwrap();
+        let item = decode(&plan).expect("the plan names a compaction item");
+        assert_eq!(
+            (item.provider.as_str(), item.preset.as_str()),
+            (COMPACTION_PROVIDER, preset)
+        );
+        plan.remove("compaction_item");
+        assert_eq!(Value::Object(plan), default, "only the item is added");
+        items.push(item);
+    }
+    assert!(items[0].fixed_members_differ(&items[1]));
 }
 
 /// The status of tool call `tool_call_id` in OpenCode 2 message `message`, and the message

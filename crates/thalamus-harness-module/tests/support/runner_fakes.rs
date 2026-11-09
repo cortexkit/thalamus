@@ -94,6 +94,11 @@ pub struct FakeProvider {
     pub stop_replies: Mutex<BTreeMap<String, Value>>,
     /// Modules that never answer `tool.stop_session`.
     pub stop_hangs: Mutex<BTreeSet<String>>,
+    /// While set, a catalog request (a plan item's tools or system text) waits for a
+    /// permit, so a test can act while admission fetches.
+    pub catalog_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// How many catalog requests have waited on `catalog_gate`.
+    pub catalog_waits: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeProvider {
@@ -306,6 +311,13 @@ impl Route for FakeRoute {
                 }
             }
             return Ok(reply);
+        }
+        let gate = self.provider.catalog_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            self.provider
+                .catalog_waits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _permit = gate.acquire().await.unwrap();
         }
         let composition = arguments.get("composition").cloned();
         if let Some(composition) = &composition {

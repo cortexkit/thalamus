@@ -41,9 +41,12 @@ pub(crate) mod projections;
 pub(crate) mod records;
 
 /// A message a send delivered: `(message id, the send's sender, its template, whether the
-/// send kept its notice)`. The keep mark is llm-runner `notice_keep`'s: the scope owner
-/// marked the notice as carrying the person's own words.
-pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>, bool);
+/// send kept its notice, whether its notice mark counts)`. The keep mark is llm-runner
+/// `notice_keep`'s: the scope owner marked the notice as carrying the person's own words.
+/// The last is the send's `notice` mark (llm-runner `message_marks`), true only on a send
+/// record whose `notice_maps` says the mark counts, which no record written before that
+/// field existed does.
+pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>, bool, bool);
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
 pub(crate) mod stop_all_replies;
@@ -674,7 +677,8 @@ impl Tx<'_> {
         )
     }
     /// The sends of the session's current history line that went out as turn notes
-    /// (llm-runner's `turn_system` delivery, `runner::turn_notes`), oldest first. A note
+    /// (llm-runner's `turn_system` or `turn_system_cleared` delivery,
+    /// `runner::turn_notes`), oldest first. A note
     /// keeps a landing record as a ride does, so this reads through the index of such
     /// sends, whose condition it repeats word for word, and decodes only the notes.
     pub fn turn_note_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
@@ -682,7 +686,7 @@ impl Tx<'_> {
             "SELECT record FROM harness_runner_send INDEXED BY harness_runner_landing_mid \
              WHERE session_ref=?1 \
              AND json_extract(record,'$.ordered.tool_result') IS NOT NULL \
-             AND json_extract(record,'$.ordered.landed_as')='turn_system' \
+             AND json_extract(record,'$.ordered.landed_as') IN ('turn_system','turn_system_cleared') \
              AND json_extract(record,'$.state')='accepted' \
              AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') \
                  FROM harness_runner_session WHERE session_ref=?1) \
@@ -698,7 +702,7 @@ impl Tx<'_> {
          FROM json_each(?2) AS j CROSS JOIN harness_runner_send AS s \
          WHERE s.session_ref=?1 AND s.send_id=j.value \
          AND json_extract(s.record,'$.ordered.tool_result') IS NOT NULL \
-         AND json_extract(s.record,'$.ordered.landed_as')='turn_system' \
+         AND json_extract(s.record,'$.ordered.landed_as') IN ('turn_system','turn_system_cleared') \
          AND json_extract(s.record,'$.state')='accepted' \
          AND json_extract(s.record,'$.lineage')=(SELECT json_extract(record,'$.lineage') \
              FROM harness_runner_session WHERE session_ref=?1) \

@@ -97,6 +97,8 @@ struct Sessions {
     limits: Mutex<Vec<(String, u64, RateLimited)>>,
     /// Every provider answer the gateway passed on: session, status and wait.
     answered: Mutex<Vec<(String, u16, Option<f64>)>>,
+    /// Whether the session's process was started offering the model no tool.
+    offers_none: std::sync::atomic::AtomicBool,
 }
 
 impl Sessions {
@@ -126,6 +128,10 @@ fn chosen(account_id: &str, credential_id: &str) -> Admission {
 impl GatewaySessions for Sessions {
     fn session(&self, claude_session_id: &str) -> Option<HostedSession> {
         self.hosted.lock().unwrap().get(claude_session_id).cloned()
+    }
+
+    fn offers_tools(&self, _session_ref: &str) -> bool {
+        !self.offers_none.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn account_for(
@@ -367,11 +373,28 @@ fn default_reply() -> Reply {
     }
 }
 
-/// A stand-in for Anthropic's API: records each request and answers from a queue.
+/// A stand-in for Anthropic's API: records each request and answers from a queue. With
+/// `pace` set, an answer streams one server-sent event at a time, that long apart, as a
+/// model writing its answer does; otherwise it is sent whole at once.
 pub(crate) struct Provider {
     pub(crate) authority: String,
     pub(crate) received: Arc<Mutex<Vec<Received>>>,
     pub(crate) replies: Arc<Mutex<VecDeque<Reply>>>,
+    pub(crate) pace: Arc<Mutex<Option<std::time::Duration>>>,
+}
+
+/// `body` cut after each server-sent event (each blank line), for a paced answer.
+fn events_of(body: Vec<u8>) -> Vec<Bytes> {
+    let mut events = Vec::new();
+    let mut rest = body.as_slice();
+    while let Some(at) = rest.windows(2).position(|pair| pair == b"\n\n") {
+        events.push(Bytes::copy_from_slice(&rest[..at + 2]));
+        rest = &rest[at + 2..];
+    }
+    if !rest.is_empty() {
+        events.push(Bytes::copy_from_slice(rest));
+    }
+    events
 }
 
 pub(crate) async fn provider() -> Provider {
@@ -379,13 +402,14 @@ pub(crate) async fn provider() -> Provider {
     let authority = listener.local_addr().unwrap().to_string();
     let received: Arc<Mutex<Vec<Received>>> = Arc::default();
     let replies: Arc<Mutex<VecDeque<Reply>>> = Arc::default();
-    let (record, queue) = (received.clone(), replies.clone());
+    let pace: Arc<Mutex<Option<std::time::Duration>>> = Arc::default();
+    let (record, queue, paced) = (received.clone(), replies.clone(), pace.clone());
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (record, queue) = (record.clone(), queue.clone());
+            let (record, queue, paced) = (record.clone(), queue.clone(), paced.clone());
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |request: Request<Incoming>| {
-                    let (record, queue) = (record.clone(), queue.clone());
+                    let (record, queue, paced) = (record.clone(), queue.clone(), paced.clone());
                     async move {
                         let (parts, body) = request.into_parts();
                         let body = body.collect().await.unwrap().to_bytes().to_vec();
@@ -399,7 +423,20 @@ pub(crate) async fn provider() -> Provider {
                             .unwrap()
                             .pop_front()
                             .unwrap_or_else(default_reply);
-                        let mut response = Response::new(Full::new(Bytes::from(reply.body)));
+                        let pause = *paced.lock().unwrap();
+                        let body = match pause {
+                            None => Full::new(Bytes::from(reply.body)).boxed_unsync(),
+                            Some(pause) => {
+                                use futures_util::StreamExt;
+                                let frames = futures_util::stream::iter(events_of(reply.body))
+                                    .then(move |event| async move {
+                                        tokio::time::sleep(pause).await;
+                                        Ok::<_, Infallible>(hyper::body::Frame::data(event))
+                                    });
+                                http_body_util::StreamBody::new(frames).boxed_unsync()
+                            }
+                        };
+                        let mut response = Response::new(body);
                         *response.status_mut() = StatusCode::from_u16(reply.status).unwrap();
                         for (name, value) in reply.headers {
                             response
@@ -419,6 +456,7 @@ pub(crate) async fn provider() -> Provider {
         authority,
         received,
         replies,
+        pace,
     }
 }
 
@@ -737,6 +775,39 @@ async fn side_requests_are_refused_without_a_retry_and_never_reach_the_provider(
     assert_eq!(rig.received(), 0);
     assert!(rig.vault.reads.lock().unwrap().is_empty());
     assert!(rig.sessions.calls.lock().unwrap().is_empty());
+}
+
+/// A session whose process was started offering the model no tool (one admitted with
+/// `tools: []`) sends its main-thread requests without tools: they reach the provider.
+/// Its side requests are still refused by what else tells them apart.
+#[tokio::test]
+async fn a_session_offering_no_tool_has_its_main_requests_without_tools_served() {
+    let rig = rig().await;
+    rig.sessions
+        .offers_none
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let all = captured();
+    let summary = all.iter().find(|c| c.kind == "compaction-summary").unwrap();
+    let main = &main_requests()[0];
+    let mut body: Value = serde_json::from_str(&main.body).unwrap();
+    body.as_object_mut().unwrap().remove("tools");
+    let bare = Captured {
+        kind: main.kind.clone(),
+        path: main.path.clone(),
+        headers: main.headers.clone(),
+        body: body.to_string(),
+    };
+    let served = rig.send_captured(&bare, |_| {}).await;
+    assert_eq!(
+        served.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&served.body)
+    );
+    assert_eq!(rig.received(), 1);
+    let refused = rig.send_captured(summary, |_| {}).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(rig.received(), 1);
 }
 
 #[tokio::test]

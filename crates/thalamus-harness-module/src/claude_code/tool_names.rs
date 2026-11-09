@@ -11,6 +11,11 @@
 /// The name of the MCP server the module serves a session's plan tools from.
 pub const SERVER: &str = "thalamus";
 
+/// The `--allowedTools` rule that allows every tool [`SERVER`] lists, also one it lists
+/// only after the session started: a rule naming each tool would leave a tool added later
+/// refused under `--permission-mode dontAsk`.
+pub const SERVER_RULE: &str = "mcp__thalamus";
+
 /// What Claude Code puts before a tool name it took from [`SERVER`].
 const PREFIX: &str = "mcp__thalamus__";
 
@@ -43,5 +48,11 @@ mod tests {
         assert_eq!(model_name("DeferredToolPlaceholder"), None);
         assert_eq!(model_name("mcp__other__bash"), None);
         assert_eq!(model_name("mcp__thalamus__"), None);
+    }
+
+    #[test]
+    fn the_server_rule_names_the_server() {
+        assert_eq!(super::SERVER_RULE, format!("mcp__{}", super::SERVER));
+        assert!(claude_name("echo").starts_with(&format!("{}__", super::SERVER_RULE)));
     }
 }

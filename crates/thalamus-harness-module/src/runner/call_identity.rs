@@ -307,6 +307,34 @@ pub(super) fn key(part: &Value) -> Option<&str> {
     .flatten()
 }
 
+pub(super) fn attribution_for_entry(
+    tx: &store::Tx<'_>,
+    keys: &CallKeys,
+    message: &Value,
+    mid: &str,
+) -> rusqlite::Result<Vec<ToolCallAttribution>> {
+    if message["role"] == "assistant"
+        && message.get("id").is_none()
+        && message["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
+    {
+        return Ok(message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "tool_use")
+            .filter_map(|block| block["id"].as_str())
+            .map(|id| {
+                let mut call = ToolCallAttribution::new(id);
+                call.call_key = Some(format!("{mid}/{id}"));
+                call
+            })
+            .collect());
+    }
+    attribution(tx, keys, message)
+}
+
 pub(super) fn attribution(
     tx: &store::Tx<'_>,
     keys: &CallKeys,

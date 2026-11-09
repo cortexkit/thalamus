@@ -32,6 +32,37 @@ fn interrupted_reason(recovering: bool, state: host::HostState, fallback: &str) 
     }
 }
 
+/// The error code of a run whose prompt the host's own turn took and ended without asking
+/// the model ([`unsent_ending`]).
+pub(super) const PROMPT_NOT_SENT: &str = "prompt_not_sent";
+
+/// The state, and the error, a run ends with when the host's turn took its prompt and
+/// ended as `ending` without a model request carrying it (`Host::ended_unsent`). No model
+/// step ran, so a turn the host says completed gave no answer: the run ends `error`, of
+/// class `permanent` since the same prompt would end the same way again, rather than
+/// `completed` with no final message. A turn that failed ends with its error, and one that
+/// was stopped ends `interrupted`, as a started run's turn would.
+fn unsent_ending(
+    ending: host::TurnEnding,
+) -> (
+    &'static str,
+    Option<cortexkit_role_llm_runner::run::RunError>,
+) {
+    use cortexkit_role_llm_runner::run::{states, RunError};
+    match ending {
+        host::TurnEnding::Completed => (
+            states::ERROR,
+            Some(RunError::new(
+                "permanent",
+                "the host ended the turn without sending the prompt to the model",
+                PROMPT_NOT_SENT,
+            )),
+        ),
+        host::TurnEnding::Failed(error) => (states::ERROR, Some(*error)),
+        host::TurnEnding::Interrupted => (states::INTERRUPTED, None),
+    }
+}
+
 /// Put the end of every run that was already running ahead of the first event about a run
 /// this pass started. One pass can see a held prompt land and the previous turn end; it
 /// handles delivery receipts first, so without this the next run's `delivered` and
@@ -1286,6 +1317,8 @@ impl Runner {
         // from the harness only once a send's delivery choice needs it, and at most once
         // a pass. `Some(None)` when the harness couldn't serve that reply.
         let mut newest_reply_due: Option<Option<bool>> = None;
+        // The delivery modes the session's harness takes, as this runner names turn notes.
+        let describe = self.delivery_describe(&session.harness);
         for (index, send) in sends.iter_mut().enumerate() {
             if send.lineage != session.lineage || send.state != SendState::Accepted {
                 continue;
@@ -1341,14 +1374,14 @@ impl Runner {
                 // and only while the session's model takes notes; such a send is held
                 // for that model request, which lands it (`land_request_rides`). A
                 // request on another model falls through there instead.
-                let turn_system = tool_due
+                let turn_note = tool_due
                     && session.turn_notes.supports_current()
                     && send
                         .prompt
                         .as_deref()
                         .is_some_and(|text| super::turn_notes::eligible(ordered, text));
                 let Some(mode) =
-                    super::delivery::choose(ordered, busy, tool_due, turn_system, &session.harness)
+                    super::delivery::choose(ordered, busy, tool_due, turn_note, &describe)
                 else {
                     continue;
                 };
@@ -1356,6 +1389,7 @@ impl Runner {
                     mode,
                     cortexkit_role_llm_runner::delivery_order::Mode::ToolResult
                         | cortexkit_role_llm_runner::delivery_order::Mode::TurnSystem
+                        | cortexkit_role_llm_runner::delivery_order::Mode::TurnSystemCleared
                 ) {
                     // Held for the model step that sends the tool result, which lands
                     // it (`tool_result_step`); a step without one leaves it here, and
@@ -2123,6 +2157,10 @@ impl Runner {
         // storing it), never starts: it ends now with the host's error instead of waiting
         // as `pending` with later sends queued behind it.
         let mut refused_runs = BTreeMap::new();
+        // A run whose prompt the idle host's own turn took and ended without asking the
+        // model (`Host::ended_unsent`: Claude Code runs a line it takes for one of its
+        // commands that way), by how that turn ended.
+        let mut unsent_runs = BTreeMap::new();
         if state == host::HostState::Idle {
             for run in runs
                 .iter()
@@ -2131,17 +2169,40 @@ impl Runner {
                 let Some(send) = sends.iter().find(|send| send.send_id == run.send_id) else {
                     continue;
                 };
-                let receipt = self
+                let delivery = DeliveryId(send.delivery_id.clone());
+                let Some(receipt) = self
                     .receipts
-                    .record(&DeliveryId(send.delivery_id.clone()))?;
-                let Some((message, since)) = receipt
+                    .record(&delivery)?
                     .filter(|receipt| receipt.state == ReceiptState::HandedToHost)
-                    .and_then(|receipt| {
-                        Some((receipt.host_metadata?.message_id.0, receipt.updated_at.0))
-                    })
                 else {
                     continue;
                 };
+                let Some(message) = receipt
+                    .host_metadata
+                    .as_ref()
+                    .map(|ids| ids.message_id.0.clone())
+                else {
+                    // A prompt the host names no message for until a model request carries
+                    // it: the host may still say its turn ended without one.
+                    let ended = self
+                        .session_io_host(
+                            session_ref,
+                            guard,
+                            self.host_for(&session)?.ended_unsent(
+                                &session.key,
+                                &host.id,
+                                &delivery,
+                                &receipt.request.text,
+                            ),
+                        )
+                        .await?;
+                    if let Some(ending) = ended {
+                        tracing::warn!(target: "runner", session = %session.session, run = %run.run_id, ?ending, "the host's turn ended without sending the run's prompt to the model; the run ends");
+                        unsent_runs.insert(run.run_id.clone(), ending);
+                    }
+                    continue;
+                };
+                let since = receipt.updated_at.0;
                 let refused = self
                     .session_io_host(
                         session_ref,
@@ -2166,6 +2227,32 @@ impl Runner {
             };
             run.state = "error".to_owned();
             run.error = Some(serde_json::to_value(error).expect("run error is JSON"));
+            run.ended_at = Some(now);
+            changed_runs.insert(run.run_id.clone());
+            session.last_activity = now;
+            events.push(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state}));
+        }
+        for run in runs.iter_mut() {
+            let Some(ending) = unsent_runs.remove(&run.run_id) else {
+                continue;
+            };
+            let (terminal, error) = unsent_ending(ending);
+            // A run its caller cancelled ends `cancelled`, as one whose turn started does.
+            run.state = if run.cancel_requested {
+                cortexkit_role_llm_runner::run::states::CANCELLED.to_owned()
+            } else {
+                terminal.to_owned()
+            };
+            run.error = error
+                .filter(|_| !run.cancel_requested)
+                .map(|error| serde_json::to_value(error).expect("run error is JSON"));
+            if run.state == cortexkit_role_llm_runner::run::states::INTERRUPTED {
+                run.reason = Some(interrupted_reason(
+                    recovering,
+                    state,
+                    session.ended_reason.as_deref().unwrap_or(HOST_EXITED),
+                ));
+            }
             run.ended_at = Some(now);
             changed_runs.insert(run.run_id.clone());
             session.last_activity = now;
@@ -2226,6 +2313,10 @@ impl Runner {
                 host_endings.insert(run.run_id.clone(), ending);
             }
         }
+        // Runs this pass ends because the host stopped them at their start for want of the
+        // plan's tools, whose sends go to the host again as new runs (`redeliver_aborted`).
+        let redelivers = self.host_for(&session)?.redelivers_aborted_start();
+        let mut redeliver = Vec::new();
         for run in runs
             .iter_mut()
             .filter(|r| r.lineage == session.lineage && r.state == "active")
@@ -2405,6 +2496,9 @@ impl Runner {
                 (Some(_), Some(reason)) => {
                     let class =
                         cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
+                    if redelivers && !run.cancel_requested {
+                        redeliver.push((run.run_id.clone(), run.send_id.clone()));
+                    }
                     Some((
                         "error".to_owned(),
                         Some(cortexkit_role_llm_runner::run::RunError::new(
@@ -2493,6 +2587,82 @@ impl Runner {
                 events.push(json!({"event":"delivered","send_id":send.send_id,"as":"unknown"}));
             }
         }
+        // A run its host stopped at the start, before any model request reached the
+        // provider, because its process didn't offer the plan's tools: its send goes to the
+        // host again as a new run, which the host starts on a process that offers them.
+        // The stopped run's rows stay as stored. A send goes again only once: a run it
+        // started that way and that is stopped the same way ends there.
+        let mut moved_uploads = Vec::new();
+        for (aborted, send_id) in redeliver {
+            let index = match sends.iter().position(|send| send.send_id == send_id) {
+                Some(index) => index,
+                None => {
+                    let Some(send) = self
+                        .store
+                        .read(session_ref, |tx| tx.send::<SendRecord>(&send_id))?
+                    else {
+                        continue;
+                    };
+                    sends.push(send);
+                    sends.len() - 1
+                }
+            };
+            let send = &mut sends[index];
+            if send.state != SendState::Accepted || send.lineage != session.lineage {
+                continue;
+            }
+            if send.redelivered {
+                tracing::warn!(target: "runner", session = session_ref, run = %aborted, send = %send.send_id,
+                    "a run delivered again was stopped at its start again for want of the plan's tools; its send is not delivered again");
+                continue;
+            }
+            let Some(prompt) = self
+                .receipts
+                .record(&DeliveryId(send.delivery_id.clone()))?
+                .map(|receipt| receipt.request.text)
+            else {
+                continue;
+            };
+            let earlier = super::send::redeliver_aborted(send, session_ref, prompt);
+            moved_uploads.push((earlier, send.delivery_id.clone()));
+            runs.push(RunRecord {
+                held_calls: Vec::new(),
+                tag_rendered: session.render_tags,
+                directives: send.directives.clone().unwrap_or_default(),
+                run_id: send.run_id.clone(),
+                lineage: session.lineage.clone(),
+                send_id: send.send_id.clone(),
+                state: "pending".into(),
+                reason: None,
+                error: None,
+                end_detail: None,
+                context_ceiling: None,
+                calls: vec![],
+                call_cursors: BTreeMap::new(),
+                calls_lineage_changed: false,
+                start_message: None,
+                steers: vec![],
+                cancel_requested: false,
+                started_at: None,
+                ended_at: None,
+                structured_output: None,
+                // Provisional, as for a send's run: landing fixes them from the plan in
+                // effect as the run starts.
+                rich_ui: super::rich_ui::of_frozen(&session.frozen),
+                route_decision_id: send.route_decision_id.clone(),
+                model: send.model.clone(),
+                cache: super::cache_policy::of_frozen(&session.frozen),
+            });
+            changed_runs.insert(send.run_id.clone());
+            if !changed_sends.contains(&index) {
+                changed_sends.push(index);
+            }
+            tracing::info!(target: "runner", session = session_ref, run = %aborted, send = %send.send_id,
+                next = %send.run_id, "a run stopped at its start is delivered again as a new run");
+            events.push(
+                json!({"event": "send_requeued", "send_id": send.send_id, "run_id": aborted}),
+            );
+        }
         ends_before_starts(&mut events);
         #[cfg(feature = "runner-crash-hooks")]
         let terminal_written = events.iter().any(|e| e["event"] == "run_ended");
@@ -2512,6 +2682,9 @@ impl Runner {
                 tx.put_session(&session, now)?;
                 for index in &changed_sends {
                     tx.put_send(&sends[*index].send_id, &sends[*index])?;
+                }
+                for (from, to) in &moved_uploads {
+                    tx.copy_send_uploads(from, to)?;
                 }
                 for run in runs.iter().filter(|r| changed_runs.contains(&r.run_id)) {
                     tx.put_run_state(&run.run_id, run)?;

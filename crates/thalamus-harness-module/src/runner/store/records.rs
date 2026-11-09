@@ -142,12 +142,16 @@ pub(crate) const DELIVERY_AWAITING_BINDING: &str = "SELECT EXISTS(SELECT 1 \
 /// [`Tx::delivered_messages`]'s query for one message. `CROSS JOIN` keeps the delivery as
 /// the outer loop: the other order walks every send of the session. `+d.id` drops the
 /// column's text affinity, without which SQLite can't match the send index's expression
-/// and reads every send of the session for each delivery.
+/// and reads every send of the session for each delivery. The last column is the send's
+/// `notice` mark, counted only on a record that says it counts (`notice_maps`): a record
+/// written before that field existed reads as unmarked, so its message maps as it did.
 pub(crate) const DELIVERED_MESSAGE: &str =
     "SELECT json_extract(d.receipt,'$.host_metadata.message_id'), \
      COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
      json_extract(s.record,'$.ordered.template'), \
-     COALESCE(json_extract(s.record,'$.marks.keep'),0) \
+     COALESCE(json_extract(s.record,'$.marks.keep'),0), \
+     COALESCE(json_extract(s.record,'$.marks.notice'),0) \
+     AND COALESCE(json_extract(s.record,'$.notice_maps'),0) \
      FROM harness_delivery d INDEXED BY harness_delivery_message \
      CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
@@ -858,10 +862,10 @@ impl Tx<'_> {
                 .unwrap_or_default(),
         })
     }
-    /// The deliveries that wrote any of `mids`, each with its send's sender, template and
-    /// keep mark. It reads only those messages' deliveries, through the index of
-    /// deliveries by the message they wrote, so its cost follows `mids`, not every send
-    /// the session had.
+    /// The deliveries that wrote any of `mids`, each with its send's sender, template,
+    /// keep mark and whether its notice mark counts for mapping. It reads only those
+    /// messages' deliveries, through the index of deliveries by the message they wrote,
+    /// so its cost follows `mids`, not every send the session had.
     pub(crate) fn delivered_messages(
         &self,
         mids: &[&str],
@@ -870,7 +874,13 @@ impl Tx<'_> {
         let mut statement = self.tx.prepare_cached(DELIVERED_MESSAGE)?;
         for mid in mids {
             let rows = statement.query_map(params![self.session_ref, mid], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })?;
             for row in rows {
                 out.push(row?);

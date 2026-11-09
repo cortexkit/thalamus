@@ -617,6 +617,30 @@ impl Runner {
             "a request no longer renders a plan note's anchor; the next run places a fresh note");
     }
 
+    /// Whether the session's next model request is its active run's first: no request of
+    /// that run has been kept for the reconcile point yet. True too while no run is
+    /// active.
+    pub(crate) fn run_first_request(&self, session_ref: &str) -> Result<bool, Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(false);
+        };
+        Ok(!self.run_requested(session_ref, &session.change))
+    }
+
+    /// The active run's starting message, by the host's id: `None` while no run is
+    /// active or its prompt hasn't landed yet.
+    pub(crate) fn active_run_start(&self, session_ref: &str) -> Option<String> {
+        self.active_run(session_ref)?.start_message
+    }
+
+    /// The plan notes the session's model requests list now, oldest first.
+    pub(crate) fn listed_plan_notes(&self, session_ref: &str) -> Result<Vec<ListedNote>, Refusal> {
+        Ok(self
+            .session(session_ref)?
+            .map(|session| listed(&session.change))
+            .unwrap_or_default())
+    }
+
     /// The run the runner holds active for the session, if any.
     fn active_run(&self, session_ref: &str) -> Option<RunRecord> {
         self.store

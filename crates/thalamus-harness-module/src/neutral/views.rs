@@ -24,6 +24,11 @@
 //! building a view and the runner applying it, and that reply's signed reasoning was
 //! signed against the history before the view's edits. The view library's view-aware
 //! planning (`plan_view`) decides which parts go; the stored view never changes.
+//!
+//! A session moved here from another host takes only views that cut through its move's
+//! own cut or later (rule MV7): one with no cut, or an earlier cut, is refused when it is
+//! handed over, when a ride brings it and at each step boundary, and the view in force
+//! stays ([`CUT_BEFORE_MOVE_REFUSAL`]).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -301,15 +306,16 @@ impl Views {
     ) -> Result<(), Fit> {
         self.admissible(&view)?;
         fits(&view, entries, window, rules)?;
+        self.reaches_the_move(&view, entries, window)?;
         self.pending = Some(view);
         self.pending_by = by.map(str::to_owned);
         Ok(())
     }
 
     /// Keep `view`, handed over by module `by`, for the next step boundary after only the
-    /// checks that don't read the transcript (checksum, version, carried edits): it is
-    /// checked over the whole transcript at that boundary, as every pending view is
-    /// checked again there.
+    /// checks that don't read the transcript (checksum, version, a moved session's cut,
+    /// carried edits): it is checked over the whole transcript at that boundary, as every
+    /// pending view is checked again there.
     pub fn accept_unchecked_from(
         &mut self,
         by: Option<&str>,
@@ -343,7 +349,42 @@ impl Views {
                 latest,
             });
         }
+        // A moved session's view always cuts (MV7); where its cut lies needs the
+        // transcript ([`Self::reaches_the_move`]).
+        if let Some(moved) = self.moved.as_ref().filter(|_| cut_through(view).is_none()) {
+            return Err(CUT_BEFORE_MOVE_REFUSAL(moved));
+        }
         check_carried(self.applied.as_ref(), view)
+    }
+
+    /// Whether `view` keeps rule MV7 on a session moved here from another host: its cut
+    /// goes through the move's own cut entry ([`Moved::through`]) or a later entry of
+    /// `entries`, read as `window` says. The moved history is numbered by position and the
+    /// parts after the move's cut from above the provider's checkpoint, so a view cutting
+    /// earlier would show the model the moved history under numbers the provider never
+    /// gave it, and a window or a host marker at such a cut would number the parts after
+    /// the move's cut a second way. A cut whose entry isn't in a window is checked over the
+    /// whole transcript ([`Fit::Outside`]). A session that didn't move keeps every view.
+    fn reaches_the_move(
+        &self,
+        view: &View,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+    ) -> Result<(), Fit> {
+        let Some(moved) = &self.moved else {
+            return Ok(());
+        };
+        let refused = || Fit::Refused(CUT_BEFORE_MOVE_REFUSAL(moved));
+        let Some(through) = cut_through(view) else {
+            return Err(refused());
+        };
+        if ordinal_of(entries, window, through).is_none() && window.is_some() {
+            return Err(Fit::Outside(through.clone()));
+        }
+        if cut_before_move(entries, window, through, moved) {
+            return Err(refused());
+        }
+        Ok(())
     }
 
     /// Whether the applied or pending view names a message before the window
@@ -453,7 +494,9 @@ impl Views {
         rules: &ProviderRules,
     ) -> Option<(u64, ViewRefusal)> {
         let pending = self.pending.take()?;
-        match fits(&pending, entries, window, rules) {
+        let fit = fits(&pending, entries, window, rules)
+            .and_then(|()| self.reaches_the_move(&pending, entries, window));
+        match fit {
             Ok(()) => {
                 self.applied = Some(pending);
                 self.applied_by = self.pending_by.take();
@@ -551,6 +594,47 @@ pub fn cut_through(view: &View) -> Option<&String> {
         cortexkit_role_compaction::view::EditOp::Cut { through } => Some(through),
         _ => None,
     })
+}
+
+/// The refusal of a view that breaks rule MV7 on a session moved here ([`Moved`]): it has
+/// no cut, or its cut lies before the move's own ([`Views::reaches_the_move`]). This is the
+/// one place it is built: `cut_before_move` (compaction contract W6.5), naming the message
+/// the move's cut goes through.
+pub const CUT_BEFORE_MOVE_REFUSAL: fn(&Moved) -> ViewRefusal = |moved| ViewRefusal::CutBeforeMove {
+    moved_through: moved.through.clone(),
+};
+
+/// The ordinal of message `mid` in `entries`, read as `window` says: the window's own
+/// base entry, which the window starts after, included. `None` when neither holds it.
+fn ordinal_of(entries: &[Entry], window: Option<&WindowBase>, mid: &str) -> Option<u64> {
+    window
+        .filter(|base| base.through == mid)
+        .map(|base| base.ordinal)
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|entry| entry.mid == mid)
+                .map(|entry| entry.ordinal)
+        })
+}
+
+/// Whether a cut through message `through` lies before the cut of `moved`, the move that
+/// brought the session here, on `entries` read as `window` says. When `entries` don't hold
+/// the move's cut, it lies before a window, or a revert removed it and every entry left
+/// is numbered above its checkpoint: no cut lies before it then.
+pub fn cut_before_move(
+    entries: &[Entry],
+    window: Option<&WindowBase>,
+    through: &str,
+    moved: &Moved,
+) -> bool {
+    match (
+        ordinal_of(entries, window, through),
+        ordinal_of(entries, window, &moved.through),
+    ) {
+        (Some(cut), Some(move_cut)) => cut < move_cut,
+        _ => false,
+    }
 }
 
 /// Whether `view`'s edits apply to `entries`, read as `window` says (their shape:

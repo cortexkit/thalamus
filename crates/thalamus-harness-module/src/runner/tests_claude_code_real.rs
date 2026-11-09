@@ -20,6 +20,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
+mod groups;
+mod limits;
+mod live;
+mod media;
+mod notices;
+mod rendering;
+mod retention;
+mod selection;
+mod stop_all;
+mod tools;
+
 struct Kill(std::process::Child);
 impl Drop for Kill {
     fn drop(&mut self) {
@@ -39,6 +50,8 @@ struct Rig {
     ledger: crate::management::SharedLedger,
     config: crate::claude_code::Config,
     _listener: mcp::Listener,
+    /// The module's MCP server, whose calls a restart ends as the module's exit would.
+    mcp: Arc<mcp::Server>,
     _standin: Kill,
     watcher: tokio::task::JoinHandle<()>,
 }
@@ -82,12 +95,31 @@ fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The stand-in Anthropic server, writing what it receives under `out`.
-fn standin(out: &Path) -> (Kill, u16) {
+/// The stand-in Anthropic server, writing what it receives under `out`, with `plans` (a
+/// JSON object of the stand-in's scripted plans, by name) added to its own.
+fn standin(out: &Path, plans: &Value) -> (Kill, u16) {
     use std::io::BufRead;
     std::fs::create_dir_all(out).unwrap();
-    let mut server = std::process::Command::new("python3")
-        .arg(repo().join("probes/claude-code-linux/standin.py"))
+    let script = repo().join("probes/claude-code-linux/standin.py");
+    let mut command = std::process::Command::new("python3");
+    if plans.as_object().is_some_and(|plans| !plans.is_empty()) {
+        // The spike's stand-in, which the Linux one builds on, takes the plans first; the
+        // Linux one then runs as its own script would, finding that module loaded.
+        let file = out.join("extra-plans.json");
+        std::fs::write(&file, plans.to_string()).unwrap();
+        command.arg("-c").arg(format!(
+            "import json, runpy, sys\n\
+             sys.path.insert(0, {spike:?})\n\
+             import standin\n\
+             standin.PLANS.update(json.load(open({file:?})))\n\
+             sys.argv = [{script:?}] + sys.argv[1:]\n\
+             runpy.run_path({script:?}, run_name='__main__')\n",
+            spike = repo().join("probes/claude-code-spike"),
+        ));
+    } else {
+        command.arg(&script);
+    }
+    let mut server = command
         .arg("--out")
         .arg(out)
         .stdout(std::process::Stdio::piped())
@@ -103,6 +135,21 @@ fn standin(out: &Path) -> (Kill, u16) {
 
 impl Rig {
     async fn start(label: &str) -> Self {
+        Self::start_with_hook(label, None).await
+    }
+
+    async fn start_with_hook(label: &str, hook: Option<&str>) -> Self {
+        Self::start_with(label, hook, &json!({})).await
+    }
+
+    /// [`Self::start_with_hook`], with the stand-in also scripting `plans`.
+    async fn start_with(label: &str, hook: Option<&str>, plans: &Value) -> Self {
+        Self::start_at(crate::tests::scratch::scratch(label), hook, plans).await
+    }
+
+    /// [`Self::start_with`], keeping the module's folders, its store and the stand-in's
+    /// record in `root`.
+    async fn start_at(root: PathBuf, hook: Option<&str>, plans: &Value) -> Self {
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
             .ok()
             .and_then(|level| level.parse().ok())
@@ -116,14 +163,38 @@ impl Rig {
             std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
                 .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.318"),
         );
-        let root = crate::tests::scratch::scratch(label);
+        std::fs::create_dir_all(&root).unwrap();
         let out = root.join("standin");
-        let (server, port) = standin(&out);
+        let (server, port) = standin(&out, plans);
         let (store, ledger) = crate::tests::open(&root.join("store.db"));
+        let plugin = if let Some(hook) = hook {
+            let plugin = root.join("test-plugin");
+            std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+            std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+            std::fs::write(
+                plugin.join(".claude-plugin/plugin.json"),
+                include_str!("../../../../claude-code-plugin/thalamus/.claude-plugin/plugin.json"),
+            )
+            .unwrap();
+            std::fs::write(
+                plugin.join("hooks/hooks.json"),
+                r#"{"modules":["./thalamus.mjs"]}"#,
+            )
+            .unwrap();
+            let source = include_str!("../../../../claude-code-plugin/thalamus/hooks/thalamus.mjs")
+                .replace(
+                    "export function register(on) {",
+                    &format!("export function register(on) {{\n{hook}\n"),
+                );
+            std::fs::write(plugin.join("hooks/thalamus.mjs"), source).unwrap();
+            plugin
+        } else {
+            repo().join("claude-code-plugin/thalamus")
+        };
         let config = crate::claude_code::Config {
             executable,
             version: crate::claude_code::process::PINNED_VERSION.into(),
-            plugin: Some(repo().join("claude-code-plugin/thalamus")),
+            plugin: Some(plugin),
         };
         let provider = FakeProvider::with_modules(&["prefrontal-core"]);
         provider
@@ -135,7 +206,7 @@ impl Rig {
             ("prefrontal-core".into(), "echo".into()),
             json!({"content": [{"type": "text", "text": "echo: hi"}]}),
         );
-        let (runner, host, listener, watcher) =
+        let (runner, host, listener, watcher, mcp) =
             Self::open(&store, &ledger, &config, &root, &provider, port).await;
         Self {
             runner,
@@ -148,6 +219,7 @@ impl Rig {
             ledger,
             config,
             _listener: listener,
+            mcp,
             _standin: server,
             watcher,
         }
@@ -167,6 +239,7 @@ impl Rig {
         Arc<ClaudeCodeHost>,
         mcp::Listener,
         tokio::task::JoinHandle<()>,
+        Arc<mcp::Server>,
     ) {
         let host = ClaudeCodeHost::new(ledger.clone(), config.clone(), root);
         let runner = Runner::with_hosts(
@@ -187,12 +260,12 @@ impl Rig {
         let server = mcp::Server::new();
         let listener = mcp::listen(server.clone()).await.unwrap();
         host.set_tools(Tools {
-            server,
+            server: server.clone(),
             url: listener.url.clone(),
             lane: mcp::ModuleLane::new(runner.clone(), ledger.clone()),
         });
         let watcher = runner.spawn_watcher();
-        (runner, host, listener, watcher)
+        (runner, host, listener, watcher, server)
     }
 
     /// Stop the module and start it again over the same store and folders, as a deploy
@@ -200,7 +273,11 @@ impl Rig {
     async fn restart(&mut self) {
         self.host.shutdown().await;
         self.watcher.abort();
-        let (runner, host, listener, watcher) = Self::open(
+        // The module process's exit ends every call its MCP server was still running; in
+        // this one test process they would run on beside the new module's, as a second
+        // module over the same store, which a deploy never leaves.
+        self.mcp.abort_calls();
+        let (runner, host, listener, watcher, mcp) = Self::open(
             &self.store,
             &self.ledger,
             &self.config,
@@ -213,6 +290,7 @@ impl Rig {
         self.runner = runner;
         self.host = host;
         self._listener = listener;
+        self.mcp = mcp;
         self.watcher = watcher;
     }
 
@@ -835,12 +913,13 @@ async fn real_claude_code_head_starts_idle_and_takes_its_first_message_from_a_pl
         .await;
     assert!(entries(&read).is_empty(), "{read}");
 
-    // The sender sees its grant, then sends the head's first message.
+    // The sender sees its grant (every delivery mode the runner takes, since the plan
+    // names it with `idle_start`), then sends the head's first message.
     let phone = as_module(&binding, "occipital");
     let grant = rig.call(&phone, "session.head", json!({})).await;
     assert_eq!(
         grant["sender"],
-        json!({"modes": ["steer", "idle_start"], "interrupt": false}),
+        json!({"modes": ["tool_result", "turn_system", "steer", "idle_start"], "interrupt": false}),
         "{grant}"
     );
     let send = json!({"prompt": "[[script:plain]] first words from the phone",
@@ -1250,7 +1329,12 @@ async fn real_claude_code_keeps_every_turn_after_one_it_dropped() {
         .into_iter()
         .enumerate()
     {
-        routed.answer([text_reply(&format!("Answered {text}."))]);
+        let mut reply = text_reply(&format!("Answered {text}."));
+        reply.body = String::from_utf8(reply.body)
+            .unwrap()
+            .replace("msg_routed", &format!("msg_routed_{}", at + 2))
+            .into_bytes();
+        routed.answer([reply]);
         let status = rig
             .turn(
                 &binding,
@@ -1384,4 +1468,1152 @@ async fn real_claude_code_reports_each_steps_model_and_usage() {
             );
         }
     }
+}
+
+/// A model switch can remove earlier thinking blocks. Identity must come from a row
+/// or a tool-use id, never from the earlier assistant's position in the request. The
+/// second run selects another model for itself (`head_selection`), which the mod's
+/// `turn.step` hook sets on its requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_model_switch_records_rewritten_rows_and_blobs() {
+    let rig = Rig::start("real-claude-code-model-rewrite").await;
+    let binding = rig.binding("cc-model-rewrite");
+    let first = rig.turn(&binding, json!({"prompt":"[[script:one-tool]] first thinking answer", "send_id":"first", "model":model(), "plan":plan()})).await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let reference = binding.session_ref().unwrap();
+    let locator = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.content_locator())
+        .unwrap()
+        .unwrap();
+    let super::store::harness_content::ContentLocator::ClaudeCode { file, .. } = locator else {
+        panic!("not Claude Code")
+    };
+    let before: Vec<Value> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt":"[[script:cc-echo]] after model switch", "send_id":"second",
+                "model": {"provider": "anthropic", "model": "claude-opus-4-5"}}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    assert!(
+        rig.requests()
+            .iter()
+            .any(|request| request["model"] == "claude-opus-4-5"),
+        "the run's model did not reach the requests"
+    );
+    let after: Vec<Value> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let old_ids: std::collections::BTreeSet<_> = before
+        .iter()
+        .filter(|row| row["type"] == "assistant")
+        .filter_map(|row| row["message"]["id"].as_str())
+        .collect();
+    let replacement_rows: Vec<_> = after
+        .iter()
+        .skip(before.len())
+        .filter(|row| {
+            row["type"] == "assistant"
+                && row["message"]["id"]
+                    .as_str()
+                    .is_some_and(|id| old_ids.contains(id))
+        })
+        .collect();
+    let blobs: Vec<_> = after
+        .iter()
+        .skip(before.len())
+        .filter(|row| row["type"] == "api-request-blob" && row["message"]["role"] == "assistant")
+        .collect();
+    eprintln!(
+        "MODEL_SWITCH original_assistant_rows={}",
+        json!(before
+            .iter()
+            .filter(|row| row["type"] == "assistant")
+            .collect::<Vec<_>>())
+    );
+    eprintln!(
+        "MODEL_SWITCH replacement_rows={} assistant_blobs={}",
+        json!(replacement_rows),
+        json!(blobs)
+    );
+    let mut journal = crate::claude_code::journal::Journal::new(&file);
+    journal.refresh().unwrap();
+    for entry in journal
+        .entries(true)
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.role == "assistant")
+    {
+        assert!(entry.mid.starts_with("msg_"), "unlinked model-switch assistant: session={reference} mid={} body_hash={}; rows and blobs are above", entry.mid, entry.body_hash);
+    }
+}
+
+fn thinking_text_reply() -> crate::claude_code::gateway::tests::Reply {
+    let events = [
+        json!({"type":"message_start","message":{"id":"msg_text_thinking","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"considering the answer"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"test-signature"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"text-only first answer"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}),
+        json!({"type":"message_stop"}),
+    ];
+    let mut reply = text_reply("");
+    reply.body = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect::<String>()
+        .into_bytes();
+    reply
+}
+
+async fn read_when_answered(rig: &Rig, binding: &super::Binding, text: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let read = rig
+            .call(
+                binding,
+                "session.read",
+                json!({"from_ordinal":1,"limit":100}),
+            )
+            .await;
+        if entries(&read)
+            .last()
+            .is_some_and(|entry| entry["message"].to_string().contains(text))
+        {
+            return read;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the answer never reached the index: {read}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// A model switch drops a text-only answer's thinking: the answer keeps its provider id,
+/// once. The second run selects another model for itself (`head_selection`), which the
+/// mod's `turn.step` hook sets on its requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_text_only_thinking_rewrite_keeps_provider_identity_once() {
+    let rig = Rig::start("real-claude-code-text-rewrite").await;
+    let routed = rig.route_through_gateway().await;
+    let mut second = text_reply("answer after switch");
+    second.body = String::from_utf8(second.body)
+        .unwrap()
+        .replace("msg_routed", "msg_after_switch")
+        .replace("claude-haiku-5-5", "claude-opus-4-5")
+        .into_bytes();
+    routed.answer([thinking_text_reply(), second]);
+    let binding = rig.binding("cc-text-rewrite");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt":"first turn","send_id":"first","model":model(),"plan":plan()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let before = read_when_answered(&rig, &binding, "text-only first answer").await;
+    let old = entries(&before)
+        .into_iter()
+        .find(|entry| entry["mid"] == "msg_text_thinking")
+        .unwrap();
+    assert!(old["message"].to_string().contains("thinking"));
+    let version = rig.call(&binding, "session.head", json!({})).await["history_version"].clone();
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt":"switch now","send_id":"second",
+                "model": {"provider": "anthropic", "model": "claude-opus-4-5"}}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    let after = read_when_answered(&rig, &binding, "answer after switch").await;
+    let new = entries(&after)
+        .into_iter()
+        .find(|entry| entry["mid"] == "msg_text_thinking")
+        .expect("the text-only answer lost its provider id");
+    assert_eq!(
+        new["message"],
+        json!({"role":"assistant","content":[{"type":"text","text":"text-only first answer"}]})
+    );
+    assert_eq!(
+        entries(&after)
+            .iter()
+            .filter(|entry| entry["mid"] == "msg_text_thinking")
+            .count(),
+        1
+    );
+    let head = rig.call(&binding, "session.head", json!({})).await;
+    assert_eq!(
+        head["history_version"].as_u64().unwrap(),
+        version.as_u64().unwrap() + 1
+    );
+    let reference = binding.session_ref().unwrap();
+    let locator = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.content_locator())
+        .unwrap()
+        .unwrap();
+    let super::store::harness_content::ContentLocator::ClaudeCode { file, .. } = locator else {
+        panic!("not Claude Code")
+    };
+    let rows: Vec<Value> = std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    eprintln!(
+        "TEXT_ONLY_SWITCH rows_and_blobs={}",
+        json!(rows
+            .iter()
+            .filter(|row| row["message"]["id"] == "msg_text_thinking"
+                || row["type"] == "api-request-blob" && row["message"]["role"] == "assistant")
+            .collect::<Vec<_>>())
+    );
+    assert_eq!(
+        rig.call(&binding, "session.head", json!({})).await["history_version"],
+        head["history_version"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_retry_usage_is_counted_once_and_survives_restart() {
+    let mut rig = Rig::start("real-claude-code-retry-usage").await;
+    let routed = rig.route_through_gateway().await;
+    let mut retry = refusal(429, "rate_limit_error", &[]);
+    retry.headers.retain(|(name, _)| *name != "x-should-retry");
+    retry.headers.push(("x-should-retry", "true".into()));
+    retry.headers.push(("retry-after", "0".into()));
+    routed.answer([retry, text_reply("successful retry")]);
+    let binding = rig.binding("cc-retry-usage");
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt":"retry once","send_id":"retry","model":model(),"plan":plan()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    read_when_answered(&rig, &binding, "successful retry").await;
+    assert_eq!(routed.upstream.received.lock().unwrap().len(), 2);
+    let usage = rig
+        .call(&binding, "run.status", json!({"run_id":run}))
+        .await["usage"]
+        .clone();
+    assert_eq!(usage["steps"], 1);
+    assert_eq!(usage["input_tokens"], 10);
+    assert_eq!(usage["output_tokens"], 5);
+    let session_usage = rig.call(&binding, "session.head", json!({})).await["usage"].clone();
+    rig.restart().await;
+    let reread = read_when_answered(&rig, &binding, "successful retry").await;
+    assert!(entries(&reread)
+        .iter()
+        .any(|entry| entry["mid"] == "msg_routed"));
+    assert_eq!(
+        rig.call(&binding, "run.status", json!({"run_id":run}))
+            .await["usage"],
+        usage
+    );
+    assert_eq!(
+        rig.call(&binding, "session.head", json!({})).await["usage"],
+        session_usage
+    );
+}
+
+/// Everything a reader of the session `binding` names sees: its history in every form,
+/// display facts included, its history version and spend, each of `runs`' spend, and the
+/// ids the runner holds.
+async fn everything_read(rig: &Rig, binding: &super::Binding, runs: &[Value]) -> Value {
+    let reference = binding.session_ref().unwrap();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let facts = rig
+        .runner
+        .page(
+            &reference,
+            &session,
+            cortexkit_role_llm_runner::read::ReadMode::Range { from_ordinal: 1 },
+            100,
+            1_000_000,
+            cortexkit_role_llm_runner::read::MediaMode::Inline,
+            super::read::ReadOptions {
+                display_facts: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut spent = Vec::new();
+    for run in runs {
+        spent.push(
+            rig.call(binding, "run.status", json!({"run_id": run}))
+                .await["usage"]
+                .clone(),
+        );
+    }
+    let head = rig.call(binding, "session.head", json!({})).await;
+    // A page names the runner instance that served it and the newest event of the
+    // session's log, which a restart's own records (its `resume` event) move on.
+    let page = |mut page: Value| {
+        if let Some(members) = page.as_object_mut() {
+            members.remove("incarnation");
+            members.remove("head");
+        }
+        page
+    };
+    json!({
+        "read": page(rig.call(binding, "session.read", json!({"from_ordinal": 1, "limit": 100})).await),
+        "history": page(rig.call(binding, "session.history", json!({"limit": 100})).await),
+        "display": page(rig
+            .call(binding, "session.history", json!({"form": "display", "limit": 100}))
+            .await),
+        "facts": page(serde_json::from_str::<Value>(&facts).unwrap()),
+        "version": head["history_version"],
+        "usage": head["usage"],
+        "runs": spent,
+        "stored": rig.runner.stored_mids(&reference).unwrap(),
+    })
+}
+
+/// `entry` without what a call's result row says beside the call (its finish time and
+/// permission refusal), and without its schema pin, on each call of a page's tool times or
+/// a display row's parts. While answers are keyed by content hash, a call can't be joined
+/// to the row holding its result, nor to the gate's record of it, which is kept under the
+/// answer's provider message id.
+fn without_result_facts(mut entry: Value) -> Value {
+    let strip = |calls: Option<&mut Vec<Value>>| {
+        for call in calls.into_iter().flatten().filter_map(Value::as_object_mut) {
+            call.remove("finished_at");
+            call.remove("unanswered");
+            call.remove("schema_pin");
+        }
+    };
+    strip(entry.get_mut("tool_times").and_then(Value::as_array_mut));
+    strip(
+        entry
+            .get_mut("row")
+            .and_then(|row| row.get_mut("parts"))
+            .and_then(Value::as_array_mut),
+    );
+    entry
+}
+
+/// `now` reads as `was` did: each read alike, each page's entries one by one.
+fn assert_reads_alike(now: &Value, was: &Value, when: &str) {
+    for (key, was) in was.as_object().unwrap() {
+        let now = &now[key];
+        match (now["messages"].as_array(), was["messages"].as_array()) {
+            (Some(now_entries), Some(was_entries)) => {
+                assert_eq!(now_entries.len(), was_entries.len(), "{when}: {key}");
+                for (now, was) in now_entries.iter().zip(was_entries) {
+                    assert_eq!(now, was, "{when}: {key}");
+                }
+                let mut now = now.clone();
+                now["messages"] = Value::Null;
+                let mut was = was.clone();
+                was["messages"] = Value::Null;
+                assert_eq!(now, was, "{when}: {key}");
+            }
+            _ => assert_eq!(now, was, "{when}: {key}"),
+        }
+    }
+}
+
+/// The module after a restart takes the session `reference` up again as a send to it
+/// would: the session leaves the park its quiet restart put it in, and the host
+/// resumes following its file.
+async fn follow_again(rig: &Rig, reference: &str) {
+    let mut session = rig.runner.session(reference).unwrap().unwrap();
+    if session.parked {
+        session.parked = false;
+        rig.runner
+            .store
+            .write(reference, |tx| tx.put_session(&session, rig.runner.now()))
+            .unwrap();
+    }
+    if let Err(failure) = rig.runner.relaunch(reference, &mut session).await {
+        panic!("the session's host didn't come back: {failure}");
+    }
+}
+
+/// The upgrade of a Claude Code head that ran before deploy (as the first test head,
+/// CCTEST, did), on real Claude Code 2.1.318. Three turns are stored as the build
+/// before provider message ids stored them, each answer under its content hash: one
+/// whose plan tool answers, one calling a tool the plan doesn't offer, and one Claude
+/// Code interrupts on `run.cancel`. Then the module is deployed (restarted) with the
+/// upgrade's one write interrupted after each of its steps in turn: every read stays as
+/// it was, history version and spend included. The next start raises the history version
+/// once and serves every message as before under its `msg_…` id, with its run, its
+/// stored time and each call's facts as its stored result gives, no entry twice and no
+/// spend counted again; a further restart changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write() {
+    use super::lineage::{RewriteStep, INTERRUPT_REWRITE, REWRITE_STEPS};
+    let mut rig = Rig::start("real-claude-code-pre-deploy").await;
+    let binding = rig.binding("cc-pre-deploy");
+    let reference = binding.session_ref().unwrap();
+    crate::claude_code::host::HASH_IDS
+        .lock()
+        .unwrap()
+        .insert(reference.clone());
+    let answered = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] call echo", "send_id": "pre-1",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &answered, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // Claude Code runs with `--tools ""`: its own Bash isn't offered.
+    let not_offered = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:one-tool]] call a tool not offered", "send_id": "pre-2",
+                "model": model()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &not_offered, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let interrupted = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:cc-hold]] start long", "send_id": "pre-3",
+                "model": model()}),
+        )
+        .await;
+    rig.wait_for_request("start long").await;
+    rig.wait_started(&binding, "pre-3").await;
+    let cancelled = rig
+        .call(&binding, "run.cancel", json!({"run_id": interrupted}))
+        .await;
+    assert_eq!(cancelled, "ack");
+    let status = settle(&rig.runner, &binding, &interrupted, 120).await;
+    rig.release("release-hold");
+    assert_eq!(status["state"], "cancelled", "{status}");
+    let runs = [answered, not_offered, interrupted];
+    let Some(super::store::harness_content::ContentLocator::ClaudeCode { file, .. }) = rig
+        .runner
+        .store
+        .snapshot(&reference, |tx| tx.content_locator())
+        .unwrap()
+    else {
+        panic!("a Claude Code session names its session file");
+    };
+    let journal = || {
+        let mut journal = crate::claude_code::journal::Journal::new(&file);
+        journal.refresh().unwrap();
+        journal.entries(true).unwrap()
+    };
+    // Each run ends on Claude Code's report of its turn's end, which can come before the
+    // host has taken the turn's last rows in: wait until the runner holds the file's.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let hashed = loop {
+        let hashed: Vec<String> = journal().into_iter().map(|entry| entry.hash_mid).collect();
+        if rig.runner.stored_mids(&reference).unwrap() == hashed {
+            break hashed;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the runner never held the file's entries"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    // What 2.1.318 wrote for each call's result, for the report.
+    let rows: Vec<Value> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut results = std::collections::BTreeMap::new();
+    for row in rows.iter().filter(|row| row["type"] == "user") {
+        for block in row["message"]["content"].as_array().into_iter().flatten() {
+            if block["type"] == "tool_result" {
+                let id = block["tool_use_id"].as_str().unwrap().to_owned();
+                eprintln!(
+                    "PRE_DEPLOY tool_result {id}: is_error={} permissionDecision={} content={}",
+                    block["is_error"], row["permissionDecision"], block["content"]
+                );
+                results.insert(id, row["permissionDecision"]["decision"].clone());
+            }
+        }
+    }
+    let before = everything_read(&rig, &binding, &runs).await;
+    assert_eq!(before["stored"], json!(hashed));
+    // The deploy: the host's file follower (`HASH_IDS` unset) keys answers by provider
+    // message id from here on.
+    crate::claude_code::host::HASH_IDS
+        .lock()
+        .unwrap()
+        .remove(&reference);
+    let steps = [
+        RewriteStep::Moved,
+        RewriteStep::Rekeyed,
+        RewriteStep::Stored,
+        RewriteStep::Finished,
+    ];
+    let reached = |step: RewriteStep| {
+        REWRITE_STEPS
+            .lock()
+            .unwrap()
+            .get(&(reference.clone(), step))
+            .copied()
+            .unwrap_or(0)
+    };
+    for (at, step) in steps.iter().enumerate() {
+        // The next interruption is set before the last is lifted, so no pass in between
+        // finishes the write.
+        {
+            let mut interrupt = INTERRUPT_REWRITE.lock().unwrap();
+            interrupt.insert((reference.clone(), *step));
+            if at > 0 {
+                interrupt.remove(&(reference.clone(), steps[at - 1]));
+            }
+        }
+        let was = reached(*step);
+        rig.restart().await;
+        follow_again(&rig, &reference).await;
+        rig.runner.catch_up(&reference).await;
+        assert!(reached(*step) > was, "the write never reached {step:?}");
+        assert_reads_alike(
+            &everything_read(&rig, &binding, &runs).await,
+            &before,
+            &format!("interrupted after {step:?}"),
+        );
+    }
+    INTERRUPT_REWRITE
+        .lock()
+        .unwrap()
+        .remove(&(reference.clone(), RewriteStep::Finished));
+    rig.restart().await;
+    follow_again(&rig, &reference).await;
+    rig.runner.catch_up(&reference).await;
+    let after = everything_read(&rig, &binding, &runs).await;
+    assert_eq!(
+        after["version"].as_u64(),
+        Some(before["version"].as_u64().unwrap() + 1),
+        "one history version raise: {after}"
+    );
+    let entries_now = journal();
+    let ids: Vec<String> = entries_now.iter().map(|entry| entry.mid.clone()).collect();
+    for entry in &entries_now {
+        eprintln!(
+            "PRE_DEPLOY entry {} {} (was {})",
+            entry.role, entry.mid, entry.hash_mid
+        );
+    }
+    assert_eq!(after["stored"], json!(ids));
+    assert!(
+        entries_now
+            .iter()
+            .filter(|entry| entry.role == "assistant" && entry.mid != entry.hash_mid)
+            .all(|entry| entry.mid.starts_with("msg_")),
+        "{ids:?}"
+    );
+    assert!(ids.iter().any(|mid| mid.starts_with("msg_")), "{ids:?}");
+    assert_eq!(
+        ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        ids.len(),
+        "no entry twice: {ids:?}"
+    );
+    // Each message reads as it did, under its new id. While answers were keyed by content
+    // hash, a call couldn't be joined to the row holding its result or to the gate's
+    // record of it, so the result's time and permission decision, and the call's schema
+    // pin, are compared apart.
+    let mut renamed = before.to_string();
+    for entry in &entries_now {
+        renamed = renamed.replace(&entry.hash_mid, &entry.mid);
+    }
+    let renamed: Value = serde_json::from_str(&renamed).unwrap();
+    for form in ["read", "history", "display", "facts"] {
+        let (now, was) = (&after[form]["messages"], &renamed[form]["messages"]);
+        assert_eq!(
+            now.as_array().map(Vec::len),
+            was.as_array().map(Vec::len),
+            "{form}"
+        );
+        for (now, was) in now.as_array().unwrap().iter().zip(was.as_array().unwrap()) {
+            assert_eq!(
+                without_result_facts(now.clone()),
+                without_result_facts(was.clone()),
+                "{form}"
+            );
+        }
+    }
+    assert_eq!(after["usage"], before["usage"], "no spend counted again");
+    assert_eq!(after["runs"], before["runs"], "each run's spend as it was");
+    // Each call reads as its stored result gives: finished when a result row holds it,
+    // and denied only when that row's permission decision refused it.
+    let mut calls = 0;
+    for entry in after["facts"]["messages"].as_array().unwrap() {
+        for call in entry["tool_times"].as_array().into_iter().flatten() {
+            calls += 1;
+            let id = call["tool_call_id"]
+                .as_str()
+                .or_else(|| call["call_key"].as_str()?.split('/').nth(1))
+                .unwrap();
+            assert_eq!(
+                call["call_key"],
+                format!("{}/{id}", entry["mid"].as_str().unwrap()),
+                "{call}"
+            );
+            match results.get(id) {
+                Some(decision) => {
+                    assert!(call["finished_at"].is_u64(), "{call}");
+                    let refused = matches!(decision.as_str(), Some("deny" | "denied" | "reject"));
+                    assert_eq!(call["unanswered"] == "denied", refused, "{call}");
+                }
+                None => assert!(call["finished_at"].is_null(), "{call}"),
+            }
+        }
+    }
+    assert!(
+        calls >= 2,
+        "the echo call and the call not offered: {after}"
+    );
+    // Keyed by provider message id, each call joins the gate's record of it: the echo
+    // call the gate dispatched carries the pin it was dispatched under, and the call
+    // Claude Code refused itself, which never reached the gate, carries none.
+    for entry in after["facts"]["messages"].as_array().unwrap() {
+        for call in entry["tool_times"].as_array().into_iter().flatten() {
+            let key = call["call_key"].as_str().unwrap();
+            let gated = rig
+                .runner
+                .tool_call_record(&reference, key)
+                .unwrap()
+                .is_some();
+            assert_eq!(call["schema_pin"].is_string(), gated, "{call}");
+        }
+    }
+    // Each run's call list reads as its calls' stored results give: the echo call
+    // `succeeded`, the call not offered `failed` (an error, with no permission refusal),
+    // and the interrupted turn, cut before its answer, called nothing.
+    let mut listed = Vec::new();
+    for run in &runs {
+        let page = rig
+            .call(&binding, "run.tool_calls", json!({"run_id": run}))
+            .await;
+        eprintln!("PRE_DEPLOY run.tool_calls {run}: {page}");
+        let outcomes: Vec<Value> = page["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|call| call["outcome"].clone())
+            .collect();
+        listed.push(outcomes);
+    }
+    assert_eq!(
+        listed,
+        [
+            vec![json!("succeeded")],
+            vec![json!("failed")],
+            Vec::<Value>::new()
+        ]
+    );
+    // A further restart compares the runner's whole entry index with the session file
+    // again, and finds nothing to change.
+    rig.restart().await;
+    follow_again(&rig, &reference).await;
+    rig.runner.catch_up(&reference).await;
+    assert_reads_alike(
+        &everything_read(&rig, &binding, &runs).await,
+        &after,
+        "a restart after the upgrade",
+    );
+}
+
+impl Rig {
+    /// The call key the provider was sent with each request to run `echo`, in order.
+    fn echo_keys(&self) -> Vec<String> {
+        self.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body["name"] == "echo")
+            .map(|(_, body)| body["call_key"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// Wait until the provider has been sent `count` requests to run `echo`; answers
+    /// their keys.
+    async fn wait_for_echoes(&self, count: usize) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+        loop {
+            let keys = self.echo_keys();
+            if keys.len() >= count {
+                return keys;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the provider was sent {keys:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Wait until call `key`'s record of session `reference` holds `state`; answers it.
+    async fn wait_for_record(
+        &self,
+        reference: &str,
+        key: &str,
+        state: crate::runner::store::tool_call_records::CallState,
+    ) -> crate::runner::store::tool_call_records::ToolCallRecord {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let record = self.runner.tool_call_record(reference, key).unwrap();
+            if let Some(record) = record.filter(|record| record.state == state) {
+                return record;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "call {key} never reached {state:?}: {:?}",
+                self.runner.tool_call_record(reference, key)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// A long plan tool call of a `mutating` tool (`echo`, whose provider declares no
+/// execution mode, so it counts as one) is recorded under its key, the response that made
+/// it and its `tool_use` id, before its provider sees it. While it runs, the owner's
+/// `run.cancel` stops it, and so does an interrupting send: the module cancels the
+/// provider's running request itself, and each time the call's record holds its stopped
+/// outcome and the provider was sent the call once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_cancel_and_an_interrupt_stop_a_long_mutating_call() {
+    use crate::runner::store::tool_call_records::CallState;
+    let rig = Rig::start("real-claude-code-stop-call").await;
+    // The provider holds every `echo` call until the test ends.
+    *rig.provider.tool_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    let binding = rig.binding("cc-stop-call");
+    let reference = binding.session_ref().unwrap();
+    for (at, stop) in ["run.cancel", "interrupt"].into_iter().enumerate() {
+        let mut send = json!({"prompt": format!("[[script:cc-echo]] call echo, then {stop}"),
+            "send_id": format!("cc-{at}"), "model": model()});
+        if at == 0 {
+            send["plan"] = plan();
+        }
+        let run = rig.start_run(&binding, send).await;
+        let keys = rig.wait_for_echoes(at + 1).await;
+        let key = keys[at].clone();
+        let (message, tool_use) = key.split_once('/').unwrap();
+        assert!(
+            message.starts_with("msg_") && tool_use.starts_with("toolu_"),
+            "{key}"
+        );
+        let record = rig
+            .runner
+            .tool_call_record(&reference, &key)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{key} has no record while its provider runs it"));
+        assert!(record.state.open(), "{record:?}");
+        assert_eq!(record.execution_mode, None);
+        if stop == "run.cancel" {
+            let cancelled = rig
+                .call(&binding, "run.cancel", json!({"run_id": run}))
+                .await;
+            assert_eq!(cancelled, "ack");
+        } else {
+            rig.call(
+                &binding,
+                "session.send",
+                json!({"prompt": "[[script:plain]] stop that", "send_id": "cc-stop",
+                    "delivery": "interrupt", "model": model()}),
+            )
+            .await;
+        }
+        let record = rig.wait_for_record(&reference, &key, CallState::Done).await;
+        assert_eq!(
+            record.outcome.as_ref().unwrap()["outcome"],
+            "cancelled",
+            "{stop}: {record:?}"
+        );
+        let status = settle(&rig.runner, &binding, &run, 120).await;
+        assert_ne!(status["state"], "completed", "{stop}: {status}");
+    }
+    let keys = rig.echo_keys();
+    assert_eq!(keys.len(), 2, "each call was sent once: {keys:?}");
+    assert_ne!(keys[0], keys[1]);
+}
+
+/// The module restarts while a plan tool call of a tool its provider declares `pure`
+/// runs. The call's answer is lost with the module run that sent it, so the next start
+/// takes the call up and sends it again exactly once, under a key of its own, and records
+/// the outcome under the call's key. A further restart sends nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_restart_sends_a_lost_pure_call_again_once() {
+    use crate::runner::store::tool_call_records::CallState;
+    let mut rig = Rig::start("real-claude-code-lost-pure").await;
+    *rig.provider.execution_modes.lock().unwrap() = vec![(
+        "prefrontal-core".into(),
+        "echo".into(),
+        subc_protocol::manifest::ExecutionMode::Pure,
+    )];
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let binding = rig.binding("cc-lost-pure");
+    let reference = binding.session_ref().unwrap();
+    rig.start_run(
+        &binding,
+        json!({"prompt": "[[script:cc-echo]] read with echo", "send_id": "cc-1",
+            "model": model(), "plan": plan()}),
+    )
+    .await;
+    let key = rig.wait_for_echoes(1).await[0].clone();
+    let record = rig
+        .runner
+        .tool_call_record(&reference, &key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.execution_mode.as_deref(), Some("pure"));
+    rig.restart().await;
+    // Sent again by the new start, with no request of Claude Code's asking.
+    let keys = rig.wait_for_echoes(2).await;
+    assert_eq!(keys, [key.clone(), format!("{key}#rerun-1")]);
+    gate.add_permits(10);
+    let record = rig.wait_for_record(&reference, &key, CallState::Done).await;
+    assert_eq!(record.dispatches, 2);
+    assert_eq!(
+        record.outcome.as_ref().unwrap()["outcome"],
+        "completed",
+        "{record:?}"
+    );
+    rig.restart().await;
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    assert_eq!(rig.echo_keys().len(), 2, "{:?}", rig.echo_keys());
+}
+
+/// A model answer, response `message`, that calls `echo` as tool call `tool_use` and
+/// stops for its result, streamed as Anthropic does.
+fn echo_call_reply(message: &str, tool_use: &str) -> crate::claude_code::gateway::tests::Reply {
+    let events = [
+        json!({"type": "message_start", "message": {"id": message, "type": "message",
+            "role": "assistant", "model": "claude-haiku-5-5", "content": [],
+            "stop_reason": null, "usage": {"input_tokens": 10, "output_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": tool_use, "name": "echo", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"text\": \"hi\"}"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use",
+            "stop_sequence": null}, "usage": {"output_tokens": 5}}),
+        json!({"type": "message_stop"}),
+    ];
+    let body: String = events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect();
+    crate::claude_code::gateway::tests::Reply {
+        status: 200,
+        headers: vec![
+            ("content-type", "text/event-stream".to_owned()),
+            ("anthropic-ratelimit-unified-status", "allowed".to_owned()),
+        ],
+        body: body.into_bytes(),
+    }
+}
+
+/// Two responses of a turn make the same `tool_use` id. The first's call runs. Claude
+/// Code 2.1.318 takes the second response's call for the first's: it never asks the
+/// module's MCP server for it, and its next request carries one call of the id with the
+/// first's result. So nothing is replayed or run twice: the provider ran `echo` once, and
+/// no record names the second response's key. (A call of such an id that does reach the
+/// server is refused unrun, which the MCP server's own tests prove.) The session's
+/// history still reads, and its next turn completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_runs_a_tool_use_id_two_responses_made_once() {
+    use crate::runner::store::tool_call_records::CallState;
+    let rig = Rig::start("real-claude-code-ambiguous-call").await;
+    let routed = rig.route_through_gateway().await;
+    routed.answer([
+        echo_call_reply("msg_first", "toolu_twice"),
+        echo_call_reply("msg_second", "toolu_twice"),
+        text_reply("Done."),
+        text_reply("Done."),
+        text_reply("Done."),
+    ]);
+    let binding = rig.binding("cc-ambiguous");
+    let reference = binding.session_ref().unwrap();
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "call echo twice", "send_id": "cc-1", "model": model(),
+                "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(rig.echo_keys(), ["msg_first/toolu_twice"]);
+    let first = rig
+        .runner
+        .tool_call_record(&reference, "msg_first/toolu_twice")
+        .unwrap()
+        .expect("the first call's record");
+    assert!(
+        matches!(first.state, CallState::Done | CallState::Tombstone),
+        "{first:?}"
+    );
+    assert_eq!(
+        rig.runner
+            .tool_call_record(&reference, "msg_second/toolu_twice")
+            .unwrap(),
+        None
+    );
+    let sent: Vec<Value> = routed
+        .upstream
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|got| serde_json::from_slice(&got.body).ok())
+        .collect();
+    let blocks = |body: &Value, kind: &str| -> Vec<Value> {
+        body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+            .filter(|block| block["type"] == kind)
+            .collect()
+    };
+    let last = sent.last().expect("the provider was asked");
+    assert_eq!(
+        (
+            blocks(last, "tool_use").len(),
+            blocks(last, "tool_result").len()
+        ),
+        (1, 1),
+        "{last}"
+    );
+    assert!(
+        !last
+            .to_string()
+            .contains(crate::claude_code::mcp::AMBIGUOUS),
+        "the second call reached the server: {last}"
+    );
+    // The session's history reads, raw and for display, and its next turn completes.
+    let history = rig
+        .call(&binding, "session.history", json!({"limit": 50}))
+        .await;
+    rig.call(
+        &binding,
+        "session.history",
+        json!({"limit": 50, "form": "display"}),
+    )
+    .await;
+    rig.call(
+        &binding,
+        "session.read",
+        json!({"from_ordinal": 1, "limit": 50}),
+    )
+    .await;
+    let next = rig
+        .turn(
+            &binding,
+            json!({"prompt": "and now say done", "send_id": "cc-2", "model": model()}),
+        )
+        .await;
+    assert_eq!(next["state"], "completed", "{next}; history: {history}");
+}
+
+/// A run that called a plan tool lists that call on `run.tool_calls`: its key (the answer's
+/// provider message id and the `tool_use` id), its arguments, `succeeded`, its result's
+/// size, the module it ran in, and where the asking message and its result are stored.
+/// Reads with display facts and display rows carry the same key and the schema pin the
+/// tool provider received the call under, and the run's finish is its answer's. All of it
+/// reads the same after a module restart, while the call's record is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_lists_a_runs_tool_calls_with_their_keys_and_pins() {
+    let mut rig = Rig::start("real-claude-code-tool-calls").await;
+    let binding = rig.binding("cc-tool-calls");
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] call echo please", "send_id": "cc-1",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    // The answer, and with it the step that called the tool, can be taken in from the
+    // session file after the run's end is reported: wait for the listed call.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let call = loop {
+        let page = rig
+            .call(&binding, "run.tool_calls", json!({"run_id": run}))
+            .await;
+        if let Some(call) = page["calls"]
+            .as_array()
+            .and_then(|calls| calls.first())
+            .filter(|call| call["outcome"] == "succeeded")
+        {
+            assert_eq!(page["calls"].as_array().unwrap().len(), 1, "{page}");
+            break call.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the call was never listed as succeeded: {page}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!(call["name"], "echo", "{call}");
+    assert_eq!(call["args"], json!({"text": "hi"}), "{call}");
+    assert_eq!(call["position"], 0, "{call}");
+    assert_eq!(call["dispatched_to"], "prefrontal-core", "{call}");
+    assert!(
+        call["result_bytes"].as_u64().is_some_and(|n| n > 0),
+        "{call}"
+    );
+    let id = call["tool_call_id"].as_str().unwrap();
+    let key = call["call_key"].as_str().unwrap().to_owned();
+    let (message, tool_use) = key.split_once('/').unwrap();
+    assert!(message.starts_with("msg_"), "{call}");
+    assert_eq!(tool_use, id, "{call}");
+    assert!(
+        call["result_ordinal"].as_u64() > call["ordinal"].as_u64(),
+        "{call}"
+    );
+    // The pin the module dispatched the call under, as its tool provider received it.
+    let provided = rig.provider.requests.lock().unwrap().clone();
+    let (_, sent) = provided
+        .iter()
+        .rev()
+        .find(|(_, body)| body["name"] == "echo")
+        .expect("the tool never ran");
+    let pin = sent["schema_pin"].clone();
+    assert!(
+        pin.as_str().is_some_and(|pin| !pin.is_empty()),
+        "the provider was sent no pin: {sent}"
+    );
+    let finish = rig
+        .call(&binding, "run.result", json!({"run_id": run}))
+        .await["finish"]
+        .clone();
+    let source = super::store::entry_codec::for_harness(crate::claude_code::HARNESS)
+        .unwrap()
+        .finish_source()
+        .unwrap();
+    assert_eq!(
+        finish,
+        serde_json::to_value(
+            cortexkit_role_llm_runner::finish::normalize(source, Some("end_turn"), false).unwrap()
+        )
+        .unwrap()
+    );
+    for when in ["before a restart", "after a restart"] {
+        let page = rig
+            .call(&binding, "run.tool_calls", json!({"run_id": run}))
+            .await;
+        assert_eq!(page["calls"], json!([call]), "{when}");
+        let read = rig
+            .call(
+                &binding,
+                "session.read",
+                json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+            )
+            .await;
+        let times: Vec<Value> = entries(&read)
+            .iter()
+            .flat_map(|entry| entry["tool_times"].as_array().cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(times.len(), 1, "{when}: {read}");
+        assert_eq!(times[0]["call_key"], key, "{when}: {read}");
+        assert_eq!(times[0]["schema_pin"], pin, "{when}: {read}");
+        let display = rig
+            .call(
+                &binding,
+                "session.history",
+                json!({"limit": 50, "form": "display"}),
+            )
+            .await;
+        let parts: Vec<Value> = entries(&display)
+            .iter()
+            .flat_map(|entry| {
+                entry["row"]["parts"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter(|part| part["type"] == "tool_call")
+            .collect();
+        assert_eq!(parts.len(), 1, "{when}: {display}");
+        assert_eq!(parts[0]["call_key"], key, "{when}: {display}");
+        assert_eq!(parts[0]["schema_pin"], pin, "{when}: {display}");
+        if when == "before a restart" {
+            rig.restart().await;
+        }
+    }
+}
+
+/// A start refused after Claude Code's host took the head's session (a refusal decided
+/// once host work began) leaves nothing of it: no runner record, no session hosted, and
+/// no folder, since Astrocyte was never told of it. The next start takes the head afresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_start_refused_after_launch_leaves_no_session() {
+    let rig = Rig::start("real-claude-code-refused-start").await;
+    let binding = rig.binding("cctest-refused-start");
+    let reference = binding.session_ref().unwrap();
+    let start = json!({"send_id": "start-1", "plan": head_plan(), "model": model()});
+    super::send::refuse_after_launch(&reference);
+    let refused = rig
+        .runner
+        .dispatch(
+            &binding,
+            json!({"method": super::HOST_START_EXTENSION, "params": start})
+                .to_string()
+                .as_bytes(),
+        )
+        .await
+        .expect_err("the start is refused after its launch");
+    assert_eq!(refused.code, "transient", "{refused:?}");
+    assert!(rig.runner.session(&reference).unwrap().is_none());
+    let id = crate::claude_code::host::session_uuid("cctest-refused-start");
+    let folder = rig.root.join("claude-code/sessions").join(id.to_string());
+    assert!(
+        !folder.exists(),
+        "the refused start's folder was left behind"
+    );
+    assert!(rig.host.hosted(&id.to_string()).is_none());
+
+    let started = rig.call(&binding, super::HOST_START_EXTENSION, start).await;
+    assert_eq!(started["started"], true, "{started}");
+    assert!(folder.is_dir(), "the next start took the head");
+    assert_eq!(
+        rig.host.hosted(&id.to_string()).as_deref(),
+        Some(reference.as_str())
+    );
 }

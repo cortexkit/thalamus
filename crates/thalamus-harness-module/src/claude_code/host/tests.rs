@@ -118,6 +118,12 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         wake: tokio::sync::Notify::new(),
         closed: AtomicBool::new(false),
         barrier_since: Mutex::new(None),
+        tool_uses: Mutex::default(),
+        live: Mutex::default(),
+        launched: Mutex::default(),
+        installing: Mutex::default(),
+        selection: Mutex::default(),
+        steps: Mutex::default(),
     });
     host.sessions
         .lock()
@@ -170,11 +176,16 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
         async move { host.turn_ending("key", &handle, &ids, None).await }
     };
     assert_eq!(ending(vec![prompt_id.clone()]).await, None);
-    apply(
-        &mut session.state.lock().unwrap(),
-        1,
-        Event::TurnEnded(TurnEnding::Completed),
-    );
+    // Each ending below is told once the runner holds the turn's rows.
+    let rows_stored = |state: &mut State| {
+        let turns = state.turns;
+        assert!(state.stored(turns, idle(true), Instant::now()));
+    };
+    {
+        let mut state = session.state.lock().unwrap();
+        apply(&mut state, 1, Event::TurnEnded(TurnEnding::Completed));
+        rows_stored(&mut state);
+    }
     // The steer was still queued when the first turn ended: it runs as the next turn,
     // and the run waits for it.
     assert_eq!(
@@ -197,6 +208,7 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
             },
         );
         apply(&mut state, 1, Event::TurnEnded(TurnEnding::Interrupted));
+        rows_stored(&mut state);
     }
     // The run ends as its last turn ended; a delivery the host never had says nothing.
     assert_eq!(
@@ -207,6 +219,187 @@ async fn a_run_ends_once_every_delivery_it_handed_over_has_ended() {
     // Another session's handle is not this one's.
     assert_eq!(
         host.turn_ending("key", &SessionId("other".into()), &[prompt_id], None)
+            .await,
+        None
+    );
+}
+
+/// A turn's ending is told only once the runner holds the turn's rows, so a run never
+/// ends ahead of its last messages. A turn that completed waits for a pass that took in
+/// its answer, which Claude Code can write after its `result`, or, when none comes, for
+/// the settle window to pass; a turn its process's exit ended waits for that exit's
+/// settle window; any other ending needs only one pass, unless the next turn already
+/// runs, when the pass must also hold every answer. A `result` told twice ends
+/// nothing twice: the prompt keeps the ending of the turn that took it.
+#[tokio::test]
+async fn a_turns_ending_is_told_once_its_rows_are_stored() {
+    let ended = |make: fn(&mut State)| async move {
+        let (dir, host) = host();
+        let session = session(&host, dir.path());
+        let id = DeliveryId("llmr:rows".into());
+        {
+            let mut state = session.state.lock().unwrap();
+            state.alive = true;
+            state
+                .prompts
+                .insert(delivery_uuid(&id), prompt(Progress::Started));
+            make(&mut state);
+        }
+        (dir, host, session, id)
+    };
+    let told = |host: Arc<ClaudeCodeHost>, session: Arc<Session>, id: DeliveryId| async move {
+        host.turn_ending("key", &session.handle(), &[id], None)
+            .await
+    };
+    // `result` came before the answer's row: a pass that finds no answer stores nothing.
+    let (_dir, host, session, id) = ended(|state| {
+        apply(state, 1, Event::TurnEnded(TurnEnding::Completed));
+    })
+    .await;
+    assert!(!session
+        .state
+        .lock()
+        .unwrap()
+        .stored(1, idle(false), Instant::now()));
+    assert_eq!(told(host.clone(), session.clone(), id.clone()).await, None);
+    {
+        // The same `result` again, then a pass that took in the answer.
+        let mut state = session.state.lock().unwrap();
+        apply(&mut state, 1, Event::TurnEnded(TurnEnding::Completed));
+        assert_eq!(state.turns, 2);
+        assert!(!state.stored(2, idle(false), Instant::now()));
+        assert!(state.stored(2, idle(true), Instant::now()));
+        assert!(!state.stored(2, idle(true), Instant::now()), "stored once");
+    }
+    assert_eq!(told(host, session, id).await, Some(TurnEnding::Completed));
+    // An answer that never comes holds the ending no longer than the settle window.
+    let (_dir, host, session, id) = ended(|state| {
+        apply(state, 1, Event::TurnEnded(TurnEnding::Completed));
+    })
+    .await;
+    assert!(session
+        .state
+        .lock()
+        .unwrap()
+        .stored(1, idle(false), Instant::now() + SETTLE));
+    assert_eq!(told(host, session, id).await, Some(TurnEnding::Completed));
+    // An exit's rows are taken once its settle window has passed.
+    let (_dir, host, session, id) = ended(|state| state.exited(1)).await;
+    assert!(!session
+        .state
+        .lock()
+        .unwrap()
+        .stored(1, idle(true), Instant::now()));
+    assert_eq!(told(host.clone(), session.clone(), id.clone()).await, None);
+    assert!(session
+        .state
+        .lock()
+        .unwrap()
+        .stored(1, idle(true), Instant::now() + SETTLE));
+    assert_eq!(told(host, session, id).await, Some(TurnEnding::Interrupted));
+    // A turn stopped by an interrupt needs no answer.
+    let (_dir, host, session, id) = ended(|state| {
+        apply(state, 1, Event::TurnEnded(TurnEnding::Interrupted));
+    })
+    .await;
+    assert_eq!(told(host.clone(), session.clone(), id.clone()).await, None);
+    assert!(session
+        .state
+        .lock()
+        .unwrap()
+        .stored(1, idle(false), Instant::now()));
+    assert_eq!(told(host, session, id).await, Some(TurnEnding::Interrupted));
+    // A turn that ran at once after it, from a prompt Claude Code queued, leaves its
+    // answer out of a pass until that turn's own request, which carries it, is the newest.
+    for ending in [TurnEnding::Completed, TurnEnding::Interrupted] {
+        let (_dir, host, session, id) = ended(|state| state.alive = true).await;
+        {
+            let mut state = session.state.lock().unwrap();
+            apply(&mut state, 1, Event::TurnEnded(ending.clone()));
+            apply(&mut state, 1, Event::TurnStarted);
+            assert!(!state.stored(1, running(false), Instant::now()));
+        }
+        assert_eq!(told(host.clone(), session.clone(), id.clone()).await, None);
+        assert!(session
+            .state
+            .lock()
+            .unwrap()
+            .stored(1, running(true), Instant::now()));
+        assert_eq!(told(host, session, id).await, Some(ending));
+    }
+}
+
+/// A pass begun with the session idle that took in the newest answer when `taken`.
+fn idle(taken: bool) -> Pass {
+    Pass { busy: false, taken }
+}
+
+/// A pass begun while a turn ran that took in every answer when `taken`.
+fn running(taken: bool) -> Pass {
+    Pass { busy: true, taken }
+}
+
+/// A prompt whose turn ended with no model request carrying it is answered for with that
+/// turn's ending: 2.1.318 ends a turn so when it runs the line as one of its own commands.
+/// Nothing is answered while the prompt's turn runs or the session is busy, for a prompt
+/// a request carried (the follower lands that one), or for a prompt with no text.
+#[tokio::test]
+async fn a_prompt_whose_turn_ended_unsent_is_answered_with_its_ending() {
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let handle = session.handle();
+    let sent = DeliveryId("llmr:sent".into());
+    let unsent = DeliveryId("llmr:unsent".into());
+    // The capture's first prompt, written under the sent delivery's uuid, and the model
+    // request that carried it.
+    let capture = include_str!("../fixtures/session-2.1.318.jsonl").replace(
+        "4e715c07-a686-4be5-9a7e-570ed31c75ff",
+        &delivery_uuid(&sent),
+    );
+    std::fs::write(dir.path().join("s.jsonl"), capture).unwrap();
+    let sent_text = "[[script:tt-echo]] call echo please";
+    let ended_unsent = |delivery: DeliveryId, text: &'static str| {
+        let host = host.clone();
+        let handle = handle.clone();
+        async move { host.ended_unsent("key", &handle, &delivery, text).await }
+    };
+    {
+        let mut state = session.state.lock().unwrap();
+        state.alive = true;
+        state.register(delivery_uuid(&sent), 1);
+        state.register(delivery_uuid(&unsent), 1);
+    }
+    for id in [&sent, &unsent] {
+        apply(
+            &mut session.state.lock().unwrap(),
+            1,
+            Event::Prompt {
+                uuid: delivery_uuid(id),
+                progress: Progress::Started,
+            },
+        );
+    }
+    session.state.lock().unwrap().busy = true;
+    assert_eq!(
+        ended_unsent(unsent.clone(), "/clear").await,
+        None,
+        "running"
+    );
+    apply(
+        &mut session.state.lock().unwrap(),
+        1,
+        Event::TurnEnded(TurnEnding::Completed),
+    );
+    assert_eq!(
+        ended_unsent(unsent.clone(), "/clear").await,
+        Some(TurnEnding::Completed)
+    );
+    assert_eq!(ended_unsent(sent.clone(), sent_text).await, None, "carried");
+    assert_eq!(ended_unsent(unsent.clone(), "").await, None, "no text");
+    session.state.lock().unwrap().busy = true;
+    assert_eq!(ended_unsent(unsent.clone(), "/clear").await, None, "busy");
+    assert_eq!(
+        host.ended_unsent("key", &SessionId("other".into()), &unsent, "/clear")
             .await,
         None
     );
@@ -458,6 +651,14 @@ async fn a_prompt_the_process_never_took_ends_when_it_exits() {
         let handle = handle.clone();
         async move { host.turn_ending("key", &handle, &ids, None).await }
     };
+    // The exit's ending is told once the host has stored the rows the process wrote,
+    // after the exit's settle window.
+    assert_eq!(ending(vec![running.clone()]).await, None);
+    {
+        let mut state = session.state.lock().unwrap();
+        let turns = state.turns;
+        assert!(state.stored(turns, idle(true), Instant::now() + SETTLE));
+    }
     assert_eq!(
         ending(vec![running.clone(), waiting.clone()]).await,
         Some(TurnEnding::Interrupted)
@@ -502,6 +703,7 @@ fn prompts_that_ended_long_ago_are_forgotten() {
 #[test]
 fn an_answers_step_facts_are_its_responses_counts() {
     let response = super::super::journal::Response {
+        facts: Default::default(),
         model: "claude-haiku-5-5".into(),
         usage: json!({"input_tokens": 12, "cache_read_input_tokens": 300,
             "cache_creation_input_tokens": 0, "output_tokens": 9,
@@ -518,9 +720,11 @@ fn an_answers_step_facts_are_its_responses_counts() {
             cache_write_tokens: Some(0),
             output_tokens: Some(9),
             reasoning_tokens: Some(4),
+            ..Default::default()
         }
     );
     let made_up = super::super::journal::Response {
+        facts: Default::default(),
         model: "<synthetic>".into(),
         usage: json!({"input_tokens": 0, "cache_read_input_tokens": 0,
             "cache_creation_input_tokens": 0, "output_tokens": 0}),
@@ -560,6 +764,12 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         wake: tokio::sync::Notify::new(),
         closed: AtomicBool::new(false),
         barrier_since: Mutex::new(None),
+        tool_uses: Mutex::default(),
+        live: Mutex::default(),
+        launched: Mutex::default(),
+        installing: Mutex::default(),
+        selection: Mutex::default(),
+        steps: Mutex::default(),
     });
     host.sessions
         .lock()
@@ -954,4 +1164,456 @@ fn a_stop_signals_only_claude_code_and_reports_what_it_started() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn a_normal_zero_usage_step_is_reported_not_synthetic() {
+    let response = super::super::journal::Response {
+        model: "model".into(),
+        usage: json!({"input_tokens":0,"output_tokens":0}),
+        facts: Default::default(),
+    };
+    let facts = super::step_facts("msg_zero", &response);
+    assert_eq!(facts.input_tokens, Some(0));
+    assert_eq!(facts.output_tokens, Some(0));
+}
+
+/// Add `rows` to the session file at `file`, as Claude Code appends to it.
+fn append_rows(file: &std::path::Path, rows: &[Value]) {
+    use std::io::Write;
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .unwrap();
+    for row in rows {
+        writeln!(out, "{row}").unwrap();
+    }
+}
+
+/// An answer row of response `mid` making the tool calls `ids`.
+fn calls_row(mid: &str, ids: &[&str]) -> Value {
+    let calls: Vec<Value> = ids
+        .iter()
+        .map(|id| json!({"type": "tool_use", "id": id, "name": "echo", "input": {}}))
+        .collect();
+    json!({"type": "assistant", "message": {"id": mid, "role": "assistant",
+        "model": "claude-haiku-5-5", "content": calls}})
+}
+
+/// A call's key is the response the gateway saw make its `tool_use` id, or, with that
+/// record gone (a module restart), the answer the session file holds it in. An id two
+/// responses made, as the gateway saw them or the file holds them, has no key. Whether
+/// the call's result is stored is read from the file.
+#[tokio::test]
+async fn a_calls_key_is_the_response_that_made_its_tool_use_id() {
+    use super::super::mcp::{CallKeys, Unkeyed};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let keys = SessionKeys {
+        session: Arc::downgrade(&session),
+    };
+    let gateway = host.as_ref() as &dyn super::super::gateway::GatewaySessions;
+    gateway.tool_use("ref", "msg_live", "toolu_live");
+    gateway.tool_use("ref", "msg_live", "toolu_split");
+    // Another session's response says nothing of this one's calls.
+    gateway.tool_use("other-ref", "msg_elsewhere", "toolu_live");
+    assert_eq!(
+        keys.key("toolu_live").await,
+        Ok("msg_live/toolu_live".to_owned())
+    );
+    append_rows(
+        &session.file,
+        &[
+            json!({"type": "api-request", "id": "r1"}),
+            calls_row("msg_file", &["toolu_file", "toolu_twice", "toolu_split"]),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_file", "content": "out"}]}}),
+            json!({"type": "api-request", "id": "r2"}),
+            calls_row("msg_again", &["toolu_twice"]),
+        ],
+    );
+    assert_eq!(
+        keys.key("toolu_file").await,
+        Ok("msg_file/toolu_file".to_owned())
+    );
+    assert_eq!(keys.key("toolu_twice").await, Err(Unkeyed::Ambiguous));
+    assert_eq!(
+        keys.key("toolu_split").await,
+        Err(Unkeyed::Ambiguous),
+        "the gateway and the file name different responses"
+    );
+    assert_eq!(keys.result_stored("msg_file/toolu_file").await, Ok(true));
+    assert_eq!(keys.result_stored("msg_again/toolu_twice").await, Ok(false));
+    assert_eq!(keys.result_stored("msg_live/toolu_live").await, Ok(false));
+}
+
+/// A `tool_use` id no response is known to hold is looked for in the session file for as
+/// long as a model request may go without its journal entry: a row Claude Code writes
+/// meanwhile keys the call, and an id still unheld then has no key.
+#[tokio::test]
+async fn an_unheld_tool_use_id_is_looked_for_until_the_journal_wait_ends() {
+    use super::super::mcp::{CallKeys, Unkeyed};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let keys = SessionKeys {
+        session: Arc::downgrade(&session),
+    };
+    let file = session.file.clone();
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        append_rows(
+            &file,
+            &[
+                json!({"type": "api-request", "id": "r1"}),
+                calls_row("msg_late", &["toolu_late"]),
+            ],
+        );
+    });
+    let started = Instant::now();
+    assert_eq!(
+        keys.key("toolu_late").await,
+        Ok("msg_late/toolu_late".to_owned())
+    );
+    assert!(started.elapsed() < JOURNAL_WAIT, "{:?}", started.elapsed());
+    writer.await.unwrap();
+    let started = Instant::now();
+    assert_eq!(keys.key("toolu_never").await, Err(Unkeyed::NotFound));
+    assert!(started.elapsed() >= JOURNAL_WAIT, "{:?}", started.elapsed());
+}
+
+/// A delivery of `id` in `class`, starting a run on `model` when it names one.
+fn delivered(
+    id: &str,
+    class: DeliveryClass,
+    model: Option<(&str, Option<&str>)>,
+) -> DeliveryRequest {
+    DeliveryRequest {
+        delivery_id: DeliveryId(id.into()),
+        session: SessionId("s".into()),
+        class,
+        origin: thalamus_harness::contract::DeliveryOrigin::Person,
+        text: "a prompt".into(),
+        template: None,
+        caller: thalamus_harness::ledger::DeliveryCaller::Core,
+        hold_limit: None,
+        model: model.map(|(model, variant)| thalamus_harness::ledger::RunModel {
+            provider: "anthropic".into(),
+            model: model.into(),
+            variant: variant.map(str::to_owned),
+        }),
+    }
+}
+
+/// The session's run selection file, as the mod reads it.
+fn selection_file(session: &Session) -> Value {
+    serde_json::from_str(
+        &std::fs::read_to_string(process::run_selection_file(&session.folder)).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Each prompt that starts a run writes the run's model (its own, else the launch's) and
+/// the effort it named, for the prompt's uuid alone; a steer joins its run's prompts, with
+/// the run's model and effort.
+#[test]
+fn a_runs_model_and_effort_are_written_for_its_prompts() {
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    std::fs::create_dir_all(&session.folder).unwrap();
+    // A steer with no run selected writes nothing.
+    ClaudeCodeHost::select(&session, &delivered("s0", DeliveryClass::Steer, None), "u0");
+    assert!(!process::run_selection_file(&session.folder).exists());
+    ClaudeCodeHost::select(
+        &session,
+        &delivered(
+            "s1",
+            DeliveryClass::Queue,
+            Some(("claude-opus-4-5", Some("high"))),
+        ),
+        "u1",
+    );
+    assert_eq!(
+        selection_file(&session),
+        json!({"prompts": ["u1"], "model": "claude-opus-4-5", "effort": "high"})
+    );
+    ClaudeCodeHost::select(&session, &delivered("s2", DeliveryClass::Steer, None), "u2");
+    assert_eq!(
+        selection_file(&session),
+        json!({"prompts": ["u1", "u2"], "model": "claude-opus-4-5", "effort": "high"})
+    );
+    // A run naming no model runs on the launch's, at the effort Claude Code renders.
+    ClaudeCodeHost::select(&session, &delivered("s3", DeliveryClass::Queue, None), "u3");
+    assert_eq!(
+        selection_file(&session),
+        json!({"prompts": ["u3"], "model": "claude-haiku-5-5"})
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(process::run_selection_file(&session.folder))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(
+        session.selection.lock().unwrap().clone(),
+        Some(RunSelection {
+            prompts: vec!["u3".into()],
+            model: "claude-haiku-5-5".into(),
+            effort: None,
+        })
+    );
+}
+
+/// A call's step is the place of the response that made it among the run's responses
+/// that came whole, as the gateway saw them: a response still streaming when its first
+/// call is seen is the step after those, and keeps that number once it comes whole. A
+/// response that never came whole is no step. A steer's turn counts on in its run; a
+/// prompt that starts a run counts from one again, and may log once more that the output
+/// cap lowered a thinking budget.
+#[test]
+fn a_calls_step_is_its_responses_place_among_the_runs_whole_responses() {
+    use super::super::mcp::CallKeys;
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    std::fs::create_dir_all(&session.folder).unwrap();
+    let keys = SessionKeys {
+        session: Arc::downgrade(&session),
+    };
+    let gateway = host.as_ref() as &dyn super::super::gateway::GatewaySessions;
+    ClaudeCodeHost::select(&session, &delivered("p1", DeliveryClass::Queue, None), "u1");
+    // The first response makes a call while it streams, then comes whole.
+    gateway.tool_use("ref", "msg_one", "toolu_one");
+    gateway.response_complete("ref", "msg_one");
+    // A response cut short is no step; the one Claude Code retries it with is.
+    gateway.tool_use("ref", "msg_cut", "toolu_cut");
+    gateway.tool_use("ref", "msg_two", "toolu_two");
+    gateway.response_complete("ref", "msg_two");
+    // A response seen whole twice is one step.
+    gateway.response_complete("ref", "msg_two");
+    assert_eq!(keys.step_of("msg_one/toolu_one"), Some(1));
+    assert_eq!(keys.step_of("msg_cut/toolu_cut"), Some(2));
+    assert_eq!(keys.step_of("msg_two/toolu_two"), Some(2));
+    // A response the gateway never numbered has no step.
+    assert_eq!(keys.step_of("msg_unseen/toolu_unseen"), None);
+    assert_eq!(
+        session.steps.lock().unwrap().completed,
+        ["msg_one", "msg_two"]
+    );
+    // A steer's turn is the same run: its response is the run's third step.
+    ClaudeCodeHost::select(&session, &delivered("s1", DeliveryClass::Steer, None), "u2");
+    gateway.tool_use("ref", "msg_three", "toolu_three");
+    assert_eq!(keys.step_of("msg_three/toolu_three"), Some(3));
+    // Another session's responses don't count.
+    gateway.response_complete("other-ref", "msg_elsewhere");
+    assert_eq!(session.steps.lock().unwrap().completed.len(), 2);
+    // The log tells once per run that the output cap lowered a thinking budget.
+    gateway.thinking_budget_lowered("ref", 31999, 1024);
+    assert!(session.steps.lock().unwrap().budget_lowered_logged);
+    // The next run counts from its own first step.
+    ClaudeCodeHost::select(&session, &delivered("p2", DeliveryClass::Queue, None), "u3");
+    assert!(session.steps.lock().unwrap().completed.is_empty());
+    assert!(!session.steps.lock().unwrap().budget_lowered_logged);
+    assert_eq!(keys.step_of("msg_one/toolu_one"), None);
+    gateway.tool_use("ref", "msg_next", "toolu_next");
+    assert_eq!(keys.step_of("msg_next/toolu_next"), Some(1));
+}
+
+/// A request goes out only on its run's full model id, and at its effort when the run
+/// names one; a run naming none takes whatever effort Claude Code renders.
+#[test]
+fn a_request_must_carry_its_runs_model_and_named_effort() {
+    let selection = |effort: Option<&str>| RunSelection {
+        prompts: vec!["u1".into()],
+        model: "claude-opus-4-5".into(),
+        effort: effort.map(str::to_owned),
+    };
+    let sent =
+        |effort: Value| json!({"model": "claude-opus-4-5", "output_config": {"effort": effort}});
+    assert_eq!(
+        selection_mismatch(
+            &selection(Some("high")),
+            "claude-opus-4-5",
+            &sent(json!("high"))
+        ),
+        None
+    );
+    assert_eq!(
+        selection_mismatch(&selection(None), "claude-opus-4-5", &sent(json!("medium"))),
+        None
+    );
+    assert_eq!(
+        selection_mismatch(&selection(None), "claude-opus-4-5", &json!({})),
+        None
+    );
+    for (model, sent, reason) in [
+        (
+            "claude-haiku-5-5",
+            sent(json!("high")),
+            super::super::gateway::MODEL_MISMATCH,
+        ),
+        (
+            "opus",
+            sent(json!("high")),
+            super::super::gateway::MODEL_MISMATCH,
+        ),
+        (
+            "claude-opus-4-5",
+            sent(json!("medium")),
+            super::super::gateway::EFFORT_MISMATCH,
+        ),
+        (
+            "claude-opus-4-5",
+            json!({"output_config": null}),
+            super::super::gateway::EFFORT_MISMATCH,
+        ),
+    ] {
+        let (code, why) = selection_mismatch(&selection(Some("high")), model, &sent).unwrap();
+        assert_eq!(code, reason, "{model} {sent}");
+        assert!(!why.is_empty());
+    }
+}
+
+/// A model is selectable by its full Anthropic id alone, never by one of Claude Code's
+/// aliases, and an effort only at a level Claude Code names.
+#[tokio::test]
+async fn a_selection_names_a_full_model_id_and_a_named_effort() {
+    let (_dir, host) = host();
+    let anthropic = |id: &str| crate::management::OpenModel {
+        provider: "anthropic".into(),
+        id: id.into(),
+    };
+    for id in [
+        "claude-haiku-5-5",
+        "claude-opus-4-5",
+        "claude-opus-4-5-20251101",
+        "claude-3.7-sonnet",
+    ] {
+        assert_eq!(
+            host.model_route(&anthropic(id), "/work").await.unwrap(),
+            Some("anthropic.messages".into()),
+            "{id}"
+        );
+    }
+    for id in [
+        "sonnet",
+        "opus",
+        "best",
+        "opusplan",
+        "sonnet[1m]",
+        "claude-",
+        "Claude-Opus-4-5",
+        "",
+    ] {
+        assert_eq!(
+            host.model_route(&anthropic(id), "/work").await.unwrap(),
+            None,
+            "{id}"
+        );
+    }
+    let openai = crate::management::OpenModel {
+        provider: "openai".into(),
+        id: "claude-opus-4-5".into(),
+    };
+    assert_eq!(host.model_route(&openai, "/work").await.unwrap(), None);
+    for effort in EFFORTS {
+        assert!(
+            host.selects_variant(&anthropic("claude-opus-4-5"), effort),
+            "{effort}"
+        );
+    }
+    for effort in ["4000", "", "HIGH", "turbo", "default"] {
+        assert!(
+            !host.selects_variant(&anthropic("claude-opus-4-5"), effort),
+            "{effort}"
+        );
+    }
+}
+
+/// A launch the runner refused to record leaves nothing of itself once abandoned: the
+/// session is no longer hosted, and a folder the launch made is removed while Astrocyte
+/// was never told of it. A folder the launch found (a session that ran before), or one
+/// already declared for billing, stays for the next start of the same session.
+#[tokio::test]
+async fn abandoning_a_refused_launch_removes_only_the_folder_it_made() {
+    use crate::claude_code::process::tests::script;
+    let dir = tempfile::tempdir().unwrap();
+    let (_store, ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let executable = script(
+        dir.path(),
+        "claude",
+        &format!("echo '{} (Claude Code)'", process::PINNED_VERSION),
+    );
+    let host = ClaudeCodeHost::new(
+        ledger,
+        crate::claude_code::Config {
+            executable,
+            version: process::PINNED_VERSION.into(),
+            plugin: Some(repo_plugin()),
+        },
+        dir.path(),
+    );
+    let folder = |id: &str| dir.path().join("claude-code/sessions").join(id);
+    let launched = |key: &'static str, native: &'static str| {
+        let host = host.clone();
+        let launch = launch(dir.path(), Some(native));
+        async move {
+            // The version check runs the script just written; another test's process
+            // started meanwhile may still hold it open for writing (`ETXTBSY`).
+            for _ in 0..50 {
+                match host.launch(key, &launch, None).await {
+                    Err(refused) if refused.to_string().contains("os error 26") => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    other => return other.unwrap(),
+                }
+            }
+            panic!("the version check never ran");
+        }
+    };
+
+    let made = launched("made", "cctest-abandon-made").await;
+    assert!(made.created);
+    assert!(folder(&made.session.id.0).exists());
+    host.abandon("made", &made).await;
+    assert!(
+        host.session("made").is_none(),
+        "the session is still hosted"
+    );
+    assert!(
+        !folder(&made.session.id.0).exists(),
+        "the folder the launch made was left behind"
+    );
+
+    let ran_before = session_uuid("cctest-abandon-found").to_string();
+    std::fs::create_dir_all(folder(&ran_before)).unwrap();
+    let found = launched("found", "cctest-abandon-found").await;
+    assert!(!found.created);
+    host.abandon("found", &found).await;
+    assert!(host.session("found").is_none());
+    assert!(
+        folder(&ran_before).exists(),
+        "a folder the launch found was removed"
+    );
+
+    let declared = launched("declared", "cctest-abandon-declared").await;
+    assert!(declared.created);
+    host.session_recorded(
+        "declared",
+        "ref",
+        &declared.session.id,
+        &subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        },
+        true,
+    )
+    .unwrap();
+    host.abandon("declared", &declared).await;
+    assert!(host.session("declared").is_none());
+    assert!(
+        folder(&declared.session.id.0).exists(),
+        "a folder declared for billing was removed"
+    );
 }

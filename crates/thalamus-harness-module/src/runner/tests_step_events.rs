@@ -150,8 +150,9 @@ fn cancel_requested(f: &Fixture, key: &str, run: &str) {
 
 /// A turn of two model steps on an OpenCode 2 session publishes one hint per step, each
 /// with the counts and times OpenCode stored for it, in step order, after the turn's
-/// start and before its end. A count OpenCode stored as zero (its "not reported") is
-/// left out, not sent as zero.
+/// start and before its end. A count OpenCode stored as zero is sent as zero: the row
+/// usage-steps records later from the same host record carries it too, and the hint's
+/// row must describe the step as that row does.
 #[tokio::test]
 async fn each_finished_step_queues_one_hint_with_its_counts_and_times() {
     let f = fixture();
@@ -254,20 +255,19 @@ async fn each_finished_step_queues_one_hint_with_its_counts_and_times() {
             hints[1].reasoning_tokens,
             hints[1].reasoning_included_in_output
         ),
-        (Some(15), Some(4600), None, Some(60), None, None)
+        (Some(15), Some(4600), Some(0), Some(60), Some(0), Some(true))
     );
     assert_eq!(
         hints[1].finish_reason.as_deref(),
         Some(finish("stop").as_str())
     );
     let body: Value = serde_json::from_str(&queued[2].body).unwrap();
-    for absent in [
-        "cache_write_tokens",
-        "reasoning_tokens",
-        "route_decision_id",
-    ] {
-        assert!(body.get(absent).is_none(), "{absent} sent: {body}");
-    }
+    assert_eq!(
+        (&body["cache_write_tokens"], &body["reasoning_tokens"]),
+        (&json!(0), &json!(0)),
+        "stored zeros are sent: {body}"
+    );
+    assert!(body.get("route_decision_id").is_none(), "{body}");
     // The hints are grouped with the session's turn events, which name the session by
     // its host's own id.
     assert!(queued
@@ -426,6 +426,136 @@ async fn a_zero_count_is_left_out_of_a_pi_steps_hint() {
     assert_eq!(
         (hint.harness.as_str(), hint.provider.as_str()),
         ("pi", "anthropic")
+    );
+}
+
+/// The key the usage feed records Pi entry `row` under, from `cortexkit_usage_steps`'s
+/// own derivation over the entry as Pi stored it, built here apart from the module's
+/// reading of it.
+fn recorded_pi_key(row: &Value) -> Option<String> {
+    let message = &row["message"];
+    let usage = &message["usage"];
+    let mut entry = cortexkit_usage_steps::PiEntry::new(message["provider"].as_str().unwrap());
+    entry.id = row["id"].as_str();
+    entry.timestamp = row["timestamp"].as_str();
+    entry.is_assistant_message = true;
+    entry.response_id = message["responseId"].as_str();
+    entry.model = message["model"].as_str();
+    entry.input = usage["input"].as_u64();
+    entry.output = usage["output"].as_u64();
+    entry.cache_read = usage["cacheRead"].as_u64();
+    entry.cache_write = usage["cacheWrite"].as_u64();
+    entry.reasoning = usage["reasoning"].as_u64();
+    cortexkit_usage_steps::pi_step_ref(&entry)
+}
+
+/// A Pi journal entry id is unique only within its session file, and the usage feed joins
+/// a hint's row to the recorded one on the host and the key alone, so a Pi step's hint
+/// names its host record by the recorded row's key (`pi_step_ref`), not the entry id: the
+/// provider's response id when Pi stored one, else the entry's id, time, model and counts.
+#[tokio::test]
+async fn a_pi_steps_hint_names_the_key_its_recorded_row_is_stored_under() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let (key, run) = active_run(&f).await;
+    let pi = crate::pi_head::HARNESS;
+    host_session_as(&f, &key, pi, HarnessIdentity::Pi);
+    let mut answered = pi_step("p_response", Some("stop"));
+    answered["message"]["responseId"] = json!("msg_01XFDUDYJgAACzvnptvVoYEL");
+    let plain = pi_step("p_plain", Some("stop"));
+    for (mid, row, expected) in [
+        (
+            "p_response",
+            &answered,
+            "pi:response:msg_01XFDUDYJgAACzvnptvVoYEL",
+        ),
+        (
+            "p_plain",
+            &plain,
+            "pi:message:p_plain:1793787341765:anthropic:claude-opus-4-5:Some(11):Some(7):Some(900):Some(0)",
+        ),
+    ] {
+        let queued = store_row(&f, &publisher, &key, pi, (&run, mid, row), None).await;
+        let hints = steps(&queued);
+        assert_eq!(hints.len(), 1, "{mid}: {queued:?}");
+        assert_eq!(hints[0].step_id, mid);
+        assert_eq!(hints[0].harness_step_ref.as_deref(), Some(expected), "{mid}");
+        assert_eq!(hints[0].harness_step_ref, recorded_pi_key(row), "{mid}");
+    }
+}
+
+/// A Pi step's key carries the time Pi wrote its entry (`timestamp`), not the time its
+/// model call started (`message.timestamp`), as the recorded row's key does.
+#[test]
+fn a_pi_steps_key_follows_its_entrys_own_time_not_its_messages() {
+    let pi = crate::pi_head::HARNESS;
+    let row = pi_step("p_time", Some("stop"));
+    let key = super::harness_step_ref(pi, &row, "p_time").unwrap();
+    assert_eq!(Some(&key), recorded_pi_key(&row).as_ref());
+    let mut started_earlier = row.clone();
+    started_earlier["message"]["timestamp"] = json!(1_793_787_300_000u64);
+    assert_eq!(
+        super::harness_step_ref(pi, &started_earlier, "p_time").unwrap(),
+        key
+    );
+    let mut written_later = row.clone();
+    written_later["timestamp"] = json!("2026-11-04T10:15:42.765Z");
+    let later = super::harness_step_ref(pi, &written_later, "p_time").unwrap();
+    assert_ne!(later, key);
+    assert_eq!(Some(later), recorded_pi_key(&written_later));
+}
+
+/// Log lines a test reads back.
+#[derive(Clone, Default)]
+struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+    type Writer = Logs;
+    fn make_writer(&'a self) -> Logs {
+        self.clone()
+    }
+}
+
+/// A Pi entry the shared derivation can't key (here, one stored without its `id`) gets no
+/// hint, and a warning names the missing member, rather than a hint keyed some other way
+/// that would never join its recorded row.
+#[tokio::test]
+async fn a_pi_step_whose_key_cant_be_derived_gets_no_hint() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let (key, run) = active_run(&f).await;
+    let pi = crate::pi_head::HARNESS;
+    host_session_as(&f, &key, pi, HarnessIdentity::Pi);
+    let mut row = pi_step("p_no_id", Some("stop"));
+    row.as_object_mut().unwrap().remove("id");
+    assert_eq!(super::harness_step_ref(pi, &row, "p_no_id"), Err("id"));
+    let logs = Logs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .finish();
+    let queued = {
+        let _logging = tracing::subscriber::set_default(subscriber);
+        store_row(&f, &publisher, &key, pi, (&run, "p_no_id", &row), None).await
+    };
+    assert!(steps(&queued).is_empty(), "{queued:?}");
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged
+            .lines()
+            .any(|line| line.contains("reason=\"step_hint_ref_unknown\"")
+                && line.contains("missing=\"id\"")),
+        "{logged}"
     );
 }
 

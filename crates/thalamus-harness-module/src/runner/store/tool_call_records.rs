@@ -173,6 +173,17 @@ impl Tx<'_> {
             .map(|found| found.map(|(_, record)| record))
     }
 
+    /// The session's recorded calls still waiting for their outcomes, by key.
+    pub(crate) fn open_tool_call_records(&self) -> rusqlite::Result<Vec<ToolCallRecord>> {
+        self.tx
+            .prepare(&format!(
+                "SELECT {COLUMNS} FROM harness_runner_tool_call WHERE session_ref=?1 AND state IN ('dispatched','held') ORDER BY call_key"
+            ))?
+            .query_map(params![self.session_ref], ToolCallRecord::from_row)?
+            .map(|found| found.map(|(_, record)| record))
+            .collect()
+    }
+
     /// When the session's record of call `key` last changed, in milliseconds since the
     /// epoch, or `None` when no record was written. A record is written when the call
     /// reaches the runner and changes as the call settles, so for a call still out (or
@@ -242,6 +253,11 @@ impl Tx<'_> {
     /// late-results feed is never lost between the two. Answers whether it was recorded
     /// here; when it wasn't, the record had already moved on and says what the call's
     /// answer is.
+    ///
+    /// A call set `unknown` while it was still out ([`Self::tool_call_unknown`]) takes its
+    /// outcome too: being told it may have run never stopped it, so a result that comes
+    /// for it afterwards is what it did. A call lost at its deadline ([`Self::lose_tool_call`])
+    /// is never waited on afterwards, so nothing settles it.
     pub(crate) fn settle_tool_call(
         &self,
         key: &str,
@@ -252,7 +268,7 @@ impl Tx<'_> {
     ) -> rusqlite::Result<bool> {
         let changed = self.tx.execute(
             "UPDATE harness_runner_tool_call SET state='done', outcome=?5, args=NULL, changed_at=?6 \
-             WHERE session_ref=?1 AND call_key=?2 AND state IN ('dispatched','held') AND incarnation=?3 AND dispatches=?4",
+             WHERE session_ref=?1 AND call_key=?2 AND state IN ('dispatched','held','unknown') AND incarnation=?3 AND dispatches=?4",
             params![self.session_ref, key, incarnation, dispatches as i64, outcome.to_string(), now as i64],
         )? == 1;
         if changed {
@@ -304,6 +320,25 @@ impl Tx<'_> {
         Ok(self.tx.execute(
             "UPDATE harness_runner_tool_call SET state='unknown', args=NULL, changed_at=?5 \
              WHERE session_ref=?1 AND call_key=?2 AND state='dispatched' AND incarnation=?3 AND dispatches=?4",
+            params![self.session_ref, key, incarnation, dispatches as i64, now as i64],
+        )? == 1)
+    }
+
+    /// Call `key`, still out as sent the `dispatches`-th time by `incarnation`, was asked
+    /// to stop where it can't be reached: an earlier run of the module sent it, so nothing
+    /// here can stop it or tell whether it ran. It is answered that it may have run from
+    /// now on, and never sent again; its late result, should one still come, settles it
+    /// ([`Self::settle_tool_call`]). A held call is set so as well as a dispatched one.
+    pub(crate) fn tool_call_unknown(
+        &self,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        Ok(self.tx.execute(
+            "UPDATE harness_runner_tool_call SET state='unknown', args=NULL, changed_at=?5 \
+             WHERE session_ref=?1 AND call_key=?2 AND state IN ('dispatched','held') AND incarnation=?3 AND dispatches=?4",
             params![self.session_ref, key, incarnation, dispatches as i64, now as i64],
         )? == 1)
     }

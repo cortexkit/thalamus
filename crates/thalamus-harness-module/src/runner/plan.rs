@@ -250,43 +250,6 @@ fn composed(composition: &Map<String, Value>) -> Result<BTreeMap<String, Tools>,
     Ok(out)
 }
 
-/// The OpenCode 1 tools checked under the `edit` permission besides `edit` itself.
-const EDIT_PERMISSION_TOOLS: [&str; 2] = ["write", "apply_patch"];
-
-/// Refuses a plan whose tools include `write` or `apply_patch` but not `edit`. OpenCode
-/// 1.18.35 checks `write` and `apply_patch` under the `edit` permission
-/// (`Permission.disabled`, packages/opencode/src/permission/index.ts:204-214), and the
-/// switch that keeps OpenCode's own `edit` built-in out of the session would also hide
-/// those plan tools. Hiding a plan's own tool would be a misconfiguration nobody sees, so
-/// such a plan is refused at admission, naming the tools and the missing `edit`.
-fn edit_family_complete(listed: &BTreeMap<String, Tools>) -> Result<(), Refusal> {
-    let names: BTreeSet<&str> = listed
-        .values()
-        .flatten()
-        .map(|(name, _)| name.as_str())
-        .collect();
-    let hidden: Vec<&str> = EDIT_PERMISSION_TOOLS
-        .into_iter()
-        .filter(|name| names.contains(name))
-        .collect();
-    if hidden.is_empty() || names.contains("edit") {
-        return Ok(());
-    }
-    Err(Refusal::new(
-        errors::INVALID_PARAMS,
-        &format!(
-            "plan tools {} need the plan's own edit tool: OpenCode checks them under the edit permission",
-            hidden.join(", ")
-        ),
-        Some(json!({
-            "field": "plan.composition",
-            "conflict": "edit_permission",
-            "tools": hidden,
-            "requires": "edit",
-        })),
-    ))
-}
-
 /// The plan's `compaction_item`: `{provider, preset, params?}`, carried verbatim. The
 /// preset names the session's role, which llm-runner requires and Setup carries
 /// unchanged.
@@ -470,7 +433,6 @@ impl PlanSpec {
         if digest != computed {
             return Err(invalid("plan.composition_digest"));
         }
-        edit_family_complete(&listed)?;
         // The plugin lets OpenCode's inert error reporter bypass execution gating.
         // No provider tool may replace that reporter and inherit its exemption.
         if listed.values().flatten().any(|(name, _)| name == "invalid") {

@@ -119,7 +119,12 @@ impl Live {
             },
         )
         .await
-        .map_err(|_| Failure::Unreachable)?;
+        .map_err(|error| {
+            // The plugin only sees `unavailable`, so the cause is logged here.
+            tracing::warn!(target: "vault_relay", %error,
+                "the vault relay could not connect to the daemon");
+            Failure::Unreachable
+        })?;
         let consumer = Arc::new(consumer);
         *slot = Some(consumer.clone());
         Ok(consumer)
@@ -176,6 +181,8 @@ impl Vault for Live {
             Err(error) => {
                 let failure = failure(&error);
                 if failure == Failure::Unreachable {
+                    tracing::warn!(target: "vault_relay", service = service.module_id(), %error,
+                        "a vault call through the relay found the vault unreachable");
                     self.evict(&consumer).await;
                 }
                 Err(failure)
@@ -200,6 +207,8 @@ impl Vault for Live {
             Err(error) => {
                 let failure = failure(&error);
                 if failure == Failure::Unreachable {
+                    tracing::warn!(target: "vault_relay", service = service.module_id(), %error,
+                        "a vault watch through the relay found the vault unreachable");
                     self.evict(&consumer).await;
                 }
                 Err(failure)

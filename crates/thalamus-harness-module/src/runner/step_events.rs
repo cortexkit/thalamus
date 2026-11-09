@@ -35,7 +35,7 @@ impl Runner {
 
 /// The publication policy a `role.describe` declaring `step_events` carries: one hint per
 /// finished step (a step the host retried inside itself is one step), matched to history
-/// by the host's own id for the step's message (`harness_step_ref`).
+/// by the key the step's host record is stored under (`harness_step_ref`).
 pub(super) fn policy() -> StepEvents {
     StepEvents::new("per_completed_step", "harness")
 }
@@ -86,6 +86,13 @@ pub(super) fn notice(
         tracing::warn!(target: "session_events", reason = "step_hint_model_unknown", "step hint unavailable");
         return None;
     }
+    let harness_step_ref = match harness_step_ref(&session.harness, step.row, step.mid) {
+        Ok(key) => key,
+        Err(missing) => {
+            tracing::warn!(target: "session_events", reason = "step_hint_ref_unknown", missing, "step hint unavailable");
+            return None;
+        }
+    };
     let runner = crate::runner_module(&session.harness);
     let session_ref =
         cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
@@ -106,8 +113,8 @@ pub(super) fn notice(
         host.started_at_ms,
         host.finished_at_ms,
     )
-    .with_harness_step_ref(step.mid)
-    .with_usage(readings(step.facts.usage));
+    .with_harness_step_ref(harness_step_ref)
+    .with_usage(host_counts(&session.harness, step.row, step.facts.usage));
     // The runner's output count includes reasoning (`runner::usage`, llm-runner §6.4).
     if hint.reasoning_tokens.is_some() {
         hint = hint.with_reasoning_included_in_output(true);
@@ -136,6 +143,55 @@ pub(super) fn notice(
             None
         }
     }
+}
+
+/// The key the usage feed records `row`'s step under, which the hint names its host record
+/// by (`harness_step_ref`), so the live row the hint makes and the recorded row join on
+/// `(harness, step_ref)`. That join names no session, so the key must be unique across
+/// every session of the host.
+///
+/// An OpenCode 2 message id (`mid`) is. A Pi journal entry id is unique only within its
+/// session file, so a Pi step is keyed by `cortexkit_usage_steps::pi_step_ref`, the
+/// derivation the recorder shares, over the entry exactly as Pi stored it. `Err` names the
+/// stored member the derivation needed and the entry lacks; such a step gets no hint
+/// rather than one keyed some other way, which would never join its recorded row.
+fn harness_step_ref(harness: &str, row: &Value, mid: &str) -> Result<String, &'static str> {
+    if harness != crate::pi_head::HARNESS {
+        return Ok(mid.to_owned());
+    }
+    let message = &row["message"];
+    let provider = message["provider"]
+        .as_str()
+        .filter(|provider| !provider.is_empty())
+        .ok_or("message.provider")?;
+    let usage = &message["usage"];
+    let mut entry = cortexkit_usage_steps::PiEntry::new(provider);
+    entry.id = row["id"].as_str();
+    // The entry's own timestamp (when Pi wrote it), never `message.timestamp`.
+    entry.timestamp = row["timestamp"].as_str();
+    // Pi's operations, as the recorder classifies them: a compaction, or a cache warm
+    // Pi records as a usage entry. Neither is a model step, so a hint never has one;
+    // classified anyway so the entry is the one the recorder keys.
+    entry.is_operation =
+        row["type"] == "compaction" || (row["type"] == "usage" && row["kind"] == "cache_warm");
+    entry.is_assistant_message = row["type"] == "message" && message["role"] == "assistant";
+    entry.response_id = message["responseId"].as_str();
+    entry.model = message["model"].as_str();
+    // Counts as stored: an absent count stays absent, distinct from a stored 0.
+    entry.input = usage["input"].as_u64();
+    entry.output = usage["output"].as_u64();
+    entry.cache_read = usage["cacheRead"].as_u64();
+    entry.cache_write = usage["cacheWrite"].as_u64();
+    entry.reasoning = usage["reasoning"].as_u64();
+    cortexkit_usage_steps::pi_step_ref(&entry).ok_or_else(|| {
+        // The derivation refuses only an entry with no usable id, or a message with no
+        // response id and no model.
+        if entry.id.is_some_and(|id| !id.trim().is_empty()) {
+            "message.model"
+        } else {
+            "id"
+        }
+    })
 }
 
 /// When a step started and finished, and how it ended, as its host's row records them.
@@ -183,21 +239,65 @@ fn host_step(harness: &str, row: &Value, facts: &EntryFacts, cancelled: bool) ->
     }
 }
 
-/// `usage` without its zero counts. Both hosts write zero for a count their provider
-/// didn't report: OpenCode stores `?? 0` (`runner::usage`), and Pi starts every reply's
-/// usage at zero and writes `|| 0` for reasoning its provider didn't count. So a zero
-/// is no reading, and the hint leaves it out rather than claim it.
-fn readings(
+/// The step's counts as its host stored them. On OpenCode 2 that includes zeros: a hint's
+/// row is later replaced by the row usage-steps records from the same host record
+/// (`harness_step_ref`), which reads every stored count, zeros too. A hint that left a
+/// zero out would describe the step differently from the row that replaces it, and a
+/// cache verdict computed on the hint (a stored `0` cache read next to a large cache
+/// write, say) would differ from the one on the recorded row. A row whose counts are all
+/// zero is OpenCode's "nothing reported" (a failed or stopped step stores all zeros), so
+/// it carries no counts. OpenCode 2's `usage` drops every zero for run totals
+/// (llm-runner §6.4), so these counts are read again from the row.
+///
+/// Pi's hint still leaves zeros out: Pi starts every reply's usage at zero and writes
+/// zero for reasoning its provider didn't count. A Pi hint now names the key its recorded
+/// row is stored under too (`harness_step_ref`), so until Pi's stored zeros are sent as
+/// OpenCode 2's are, a Pi hint's row can differ from that recorded row in those zeros.
+fn host_counts(
+    harness: &str,
+    row: &Value,
     usage: cortexkit_role_llm_runner::run::StepUsage,
 ) -> cortexkit_role_llm_runner::run::StepUsage {
-    let reading = |count: Option<u64>| count.filter(|count| *count > 0);
-    let mut kept = cortexkit_role_llm_runner::run::StepUsage::unreported();
-    kept.input_tokens = reading(usage.input_tokens);
-    kept.cached_input_tokens = reading(usage.cached_input_tokens);
-    kept.cache_write_tokens = reading(usage.cache_write_tokens);
-    kept.output_tokens = reading(usage.output_tokens);
-    kept.reasoning_tokens = reading(usage.reasoning_tokens);
-    kept
+    if harness != crate::opencode2::HARNESS {
+        let reading = |count: Option<u64>| count.filter(|count| *count > 0);
+        let mut kept = cortexkit_role_llm_runner::run::StepUsage::unreported();
+        kept.input_tokens = reading(usage.input_tokens);
+        kept.cached_input_tokens = reading(usage.cached_input_tokens);
+        kept.cache_write_tokens = reading(usage.cache_write_tokens);
+        kept.output_tokens = reading(usage.output_tokens);
+        kept.reasoning_tokens = reading(usage.reasoning_tokens);
+        return kept;
+    }
+    let tokens = &row["tokens"];
+    let count = |value: &Value| {
+        value
+            .as_f64()
+            .filter(|count| count.is_finite() && *count >= 0.0)
+            .map(|count| count as u64)
+    };
+    let input = count(&tokens["input"]);
+    let read = count(&tokens["cache"]["read"]);
+    let write = count(&tokens["cache"]["write"]);
+    let output = count(&tokens["output"]);
+    let reasoning = count(&tokens["reasoning"]);
+    let mut stored = cortexkit_role_llm_runner::run::StepUsage::unreported();
+    if [input, read, write, output, reasoning]
+        .iter()
+        .all(|count| count.unwrap_or(0) == 0)
+    {
+        return stored;
+    }
+    stored.input_tokens = input;
+    stored.cached_input_tokens = read;
+    stored.cache_write_tokens = write;
+    // The runner's output count includes reasoning, which OpenCode stores apart
+    // (`runner::usage`).
+    stored.output_tokens = match (output, reasoning) {
+        (None, None) => None,
+        (output, reasoning) => Some(output.unwrap_or(0).saturating_add(reasoning.unwrap_or(0))),
+    };
+    stored.reasoning_tokens = reasoning;
+    stored
 }
 
 /// The step's finish reason, normalized as `run.result`'s is (llm-runner §6.6), so no

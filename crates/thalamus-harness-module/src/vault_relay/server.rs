@@ -337,7 +337,13 @@ async fn answer(shared: &Arc<Shared>, plugin: Option<Plugin>, op: &str, params: 
         "credential.status" => Scoped::Status,
         "credential.report_auth_failure" => Scoped::Report,
         "usage.report_scoped" => Scoped::Usage,
-        _ => return Answer::Error("unknown_method".into()),
+        _ => {
+            // A plugin that asks for an operation the relay doesn't serve sees only
+            // `unknown_method`, often reworded in its own log, so the operation is named here.
+            tracing::warn!(target: "vault_relay", plugin = plugin.map_or("-", |plugin| plugin.id()), op,
+                "an auth plugin asked the relay for an operation it doesn't serve");
+            return Answer::Error("unknown_method".into());
+        }
     };
     let Some(serde_json::Value::String(credential_id)) = &params.credential_id else {
         return Answer::Error("invalid_params".into());

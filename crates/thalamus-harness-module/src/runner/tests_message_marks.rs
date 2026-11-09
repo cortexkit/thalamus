@@ -211,3 +211,102 @@ async fn speaks_for_is_the_scope_owners_and_needs_a_valid_agent_id() {
     .await
     .unwrap();
 }
+
+/// Rewrites send `send_id`'s record as a build from before `notice_maps` wrote it: the
+/// same record without that member. Answers whether the record had it to remove.
+pub(super) fn as_older_record(f: &Fixture, send_id: &str) -> bool {
+    let reference = owner().session_ref().unwrap();
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            let sends: Vec<Value> = tx.sends()?;
+            let mut send = sends
+                .into_iter()
+                .find(|send| {
+                    super::notices::caller_send_id(send["send_id"].as_str().unwrap()) == send_id
+                })
+                .unwrap_or_else(|| panic!("no send {send_id}"));
+            let had = send.as_object_mut().unwrap().remove("notice_maps");
+            tx.put_send(send["send_id"].as_str().unwrap(), &send)?;
+            Ok(had == Some(Value::Bool(true)))
+        })
+        .unwrap()
+}
+
+/// Compaction entries name an owner's notice, such as core's inbox bundle (an owner's
+/// plain send marked `notice: true`), by a notice origin naming the owner, when the send
+/// was accepted by a build that records `notice_maps`, so a provider's notice sweep can
+/// drop it and its context map doesn't count it as the person's words. The same send on
+/// a record written before that field existed maps exactly as it was mapped and served
+/// before: no origin, the same entry digest. The owner's unmarked sends stay turns, and
+/// a kept notice still carries `keep`.
+#[tokio::test]
+async fn an_owners_notice_maps_with_an_origin_and_an_older_record_keeps_its_digest() {
+    use cortexkit_role_compaction::read::NoticeOrigin;
+    let f = fixture();
+    for (prompt, send_id, marks) in [
+        ("inbox bundle", "inbox", json!({"notice": true})),
+        ("older bundle", "older", json!({"notice": true})),
+        ("person words", "words", json!({})),
+        ("kept words", "kept", json!({"notice": true, "keep": true})),
+    ] {
+        f.call(&owner(), "session.send", marked(prompt, send_id, marks))
+            .await
+            .unwrap();
+        f.host.answer(&f.host.only(), "done");
+    }
+    // Only a notice-marked send's record carries the field.
+    let reference = owner().session_ref().unwrap();
+    let sends: Vec<Value> = f.runner.store.read(&reference, |tx| tx.sends()).unwrap();
+    let field = |key: &str| {
+        sends
+            .iter()
+            .find(|send| send["send_id"].as_str().unwrap().contains(key))
+            .unwrap()
+            .get("notice_maps")
+            .cloned()
+    };
+    assert_eq!(field("inbox"), Some(json!(true)));
+    assert_eq!(field("words"), None, "{sends:?}");
+    assert!(as_older_record(&f, "older"));
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    let messages = f
+        .call(&owner(), "session.read", json!({"from_ordinal": 1}))
+        .await
+        .unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let row = |text: &str| {
+        messages
+            .iter()
+            .find(|entry| entry["message"]["text"] == text)
+            .unwrap_or_else(|| panic!("no message {text}"))["message"]
+            .clone()
+    };
+    let rows = ["inbox bundle", "older bundle", "person words", "kept words"].map(row);
+    let known = f
+        .runner
+        .compaction_known(&reference, &session, &rows[..])
+        .await
+        .unwrap();
+    let origin = |row: &Value| known.notices.get(row["id"].as_str().unwrap()).cloned();
+    let [inbox, older, words, kept] = &rows;
+    let owner_origin = NoticeOrigin::new("prefrontal-core");
+    assert_eq!(origin(inbox), Some(owner_origin.clone()));
+    assert_eq!(origin(older), None, "{:?}", known.notices);
+    assert_eq!(origin(words), None, "{:?}", known.notices);
+    assert_eq!(origin(kept), Some(owner_origin.clone().with_keep(true)));
+    // Each entry as this build maps it, against the entry as it was mapped before the
+    // notice mark counted: the older record's and the unmarked send's entries are the
+    // same bytes under the same digest; the bundle's names the owner as its sender.
+    let mapped = |row: &Value, known: &crate::neutral::Known| {
+        crate::neutral::opencode2::entries(std::slice::from_ref(row), 1, known).unwrap()[0].clone()
+    };
+    let before = crate::neutral::Known::default();
+    assert_eq!(mapped(older, &known), mapped(older, &before));
+    assert_eq!(mapped(words, &known), mapped(words, &before));
+    let bundle = mapped(inbox, &known);
+    assert_eq!(bundle.notice, Some(owner_origin));
+    assert_ne!(bundle.digest, mapped(inbox, &before).digest);
+}

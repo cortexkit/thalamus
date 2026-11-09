@@ -2851,6 +2851,41 @@ pub(crate) fn head_binding(session: &str, module: &str) -> crate::runner::Bindin
     }
 }
 
+/// Opens the Pi head `session` on `f` and has core adopt it with the plan `f`'s plan
+/// source answered at the attach ([`head_plan`], with the `pre_user` hook once
+/// [`subscribe_pre_user`] asked for it), as core does once a Pi attaches. Returns core's
+/// binding on the head, which may then send to it.
+pub(crate) async fn adopted_head(f: &Fixture, session: &str) -> crate::runner::Binding {
+    open(f, session).await;
+    let core = head_binding(session, "prefrontal-core");
+    let mut plan = head_plan(false, false, false);
+    if f.source.pre_user.load(Ordering::SeqCst) {
+        plan = with_pre_user(plan);
+    }
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    core
+}
+
+/// Makes the plan `f`'s plan source answers at attach subscribe Magic Context's `pre_user`
+/// hook, and routes Magic Context's calls to `mc`, which answers the hook by prepending
+/// `HOOKED: ` to the prompt.
+pub(crate) fn subscribe_pre_user(f: &Fixture, mc: &Arc<crate::runner::test_providers::Mc>) {
+    f.source.pre_user.store(true, Ordering::SeqCst);
+    *mc.declaration.lock().unwrap() = Some(json!({"subscriptions": [{"hook": "pre_user",
+        "ops": ["prepend", "append"], "on_unavailable": "pass", "budget_ms": 1500}]}));
+    *mc.hook_answer.lock().unwrap() = Some(json!({"answer": "ops",
+        "ops": [{"op": "prepend", "block": 0, "text": "HOOKED: "}]}));
+    crate::runner::test_providers::attach_to_runner(&f.endpoint.runner, &f.store, mc);
+}
+
 /// Calls `method` as `binding`. A `transient` refusal (the session changed while the
 /// runner waited on its host) is asked again, as a caller does; every other answer is
 /// returned.
@@ -3188,12 +3223,14 @@ async fn a_plan_named_sender_delivers_ordered_and_template_sends() {
 
     // Pi takes turn-scoped system text as a turn note, which the Anthropic auth plugin
     // places only once it reports that the session's model takes notes. Pi's stand-in
-    // model reported nothing, so a list naming only `turn_system` is accepted and waits,
-    // queued, never refused for the route.
+    // model reported nothing, so a list naming only `turn_system_cleared` is accepted and
+    // waits, queued, never refused for the route.
     let waiting =
-        send(json!({"send_id": "system-only", "prompt": "x", "delivery": ["turn_system"]}))
+        send(json!({"send_id": "system-only", "prompt": "x", "delivery": ["turn_system_cleared"]}))
             .await
-            .unwrap_or_else(|refusal| panic!("a turn_system send was refused: {refusal:?}"));
+            .unwrap_or_else(|refusal| {
+                panic!("a turn_system_cleared send was refused: {refusal:?}")
+            });
     assert_eq!(waiting["state"], "pending", "{waiting}");
 
     // A template send that may start a run starts one.
@@ -4050,6 +4087,218 @@ async fn real_pi_head_renders_its_compaction_view_and_writes_a_marker() {
     }
 }
 
+/// Ask the runner for a notice of session `reference` until one that `mc`, the session's
+/// compaction provider, received passes `wanted`; answers its params. A notice the
+/// session's own writes started may be in flight meanwhile.
+async fn notice_where(
+    runner: &crate::runner::Runner,
+    mc: &crate::runner::test_providers::Mc,
+    reference: &str,
+    wanted: &dyn Fn(&Value) -> bool,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        runner.compaction_notify(reference).await.unwrap();
+        if let Some(notice) = mc
+            .calls_to("compaction.notice")
+            .into_iter()
+            .rev()
+            .map(|call| call["params"].clone())
+            .find(|params| wanted(params))
+        {
+            return notice;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no such notice: {:?}",
+            mc.calls_to("compaction.notice")
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Real Pi under a compaction provider: the prompt-size reading a notice carries names the
+/// view its model request was rendered with, 0 for a request rendered with none, else the
+/// view applied at it. A newer view, applied at a request the stand-in model holds in
+/// flight, doesn't change that: a notice built meanwhile still reports the previous
+/// reply's reading and names the older view it was measured under, so the provider doesn't
+/// take it as measured under the newer one and build another view for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_a_reading_names_the_view_its_request_rendered_with() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&f.endpoint.runner, &f.store, &mc);
+    let mut pi = start_real_pi(&f).await;
+    let port = pi.port;
+    let session = pi.session.clone();
+    let core = head_binding(&session, "prefrontal-core");
+    let reference = core.session_ref().unwrap();
+    let runner = f.endpoint.runner.clone();
+    let call = |binding: crate::runner::Binding, method: &'static str, params: Value| {
+        let runner = runner.clone();
+        async move {
+            let body = serde_json::to_vec(&json!({"method": method, "params": params})).unwrap();
+            let reply = runner
+                .dispatch(&binding, &body)
+                .await
+                .unwrap_or_else(|refusal| panic!("{method} refused: {refusal:?}"));
+            serde_json::from_str::<Value>(&reply).unwrap()
+        }
+    };
+    let plan = head_plan(true, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call(
+        core.clone(),
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await;
+    // The provider's own route, which reads the session and hands views over.
+    let mut provider = core.clone();
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    provider.role_versions = Some(std::collections::BTreeMap::from([(
+        "compaction-runner".to_owned(),
+        "v1".to_owned(),
+    )]));
+    // A view that only puts a summary first, so it cuts nothing and asks for no marker.
+    let hand_over = |version: u64| {
+        let view = View::seal(
+            version,
+            vec![Edit::new(
+                version,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head",
+                        Role::User,
+                        vec![format!("SUMMARY_{version} of what came before.")],
+                    ),
+                },
+            )],
+        );
+        let accepted = call(
+            provider.clone(),
+            "session.apply_view",
+            json!({"view": view}),
+        );
+        async move {
+            let accepted = accepted.await;
+            assert_eq!(accepted["answer"], "accepted", "{accepted}");
+        }
+    };
+    // The session's newest entry as the provider reads it.
+    let newest_entry = || {
+        let page = call(
+            provider.clone(),
+            "session.entries",
+            json!({"select": {"by": "after"}, "detail": "full"}),
+        );
+        async move {
+            let page = page.await;
+            page["entries"]
+                .as_array()
+                .and_then(|entries| entries.last())
+                .cloned()
+                .unwrap_or_else(|| panic!("{page}"))
+        }
+    };
+
+    // A request rendered with no view applied.
+    core_turn(&runner, &core, &mut pi, "first", "FIRST_TURN").await;
+    let first = newest_entry().await;
+    assert_eq!(first["role"], "assistant", "{first}");
+    let notice = notice_where(&runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == first["ordinal"]
+    })
+    .await;
+    assert!(
+        notice["conditions"]["last_prompt_tokens"].as_u64() > Some(0),
+        "{notice}"
+    );
+    assert_eq!(notice["conditions"]["last_prompt_view"], 0, "{notice}");
+
+    // A request rendered with view 1.
+    hand_over(1).await;
+    core_turn(&runner, &core, &mut pi, "second", "SECOND_TURN").await;
+    let second = newest_entry().await;
+    assert_eq!(second["role"], "assistant", "{second}");
+    let measured = notice_where(&runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == second["ordinal"]
+    })
+    .await;
+    assert_eq!(measured["applied_view"]["version"], 1, "{measured}");
+    assert_eq!(measured["conditions"]["last_prompt_view"], 1, "{measured}");
+
+    // View 2 applies at the next request, whose reply the stand-in model holds until it
+    // is released: that reply isn't in while the notice below is built.
+    hand_over(2).await;
+    let mark = pi.events.len();
+    call(
+        core.clone(),
+        "session.send",
+        json!({"send_id": "third", "prompt": "THIRD_TURN HOLD_TURN"}),
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !captures(port)
+        .iter()
+        .any(|request| request["body"].to_string().contains("HOLD_TURN"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the third request never reached the model"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let applied = call(provider.clone(), "session.applied_view", json!({})).await;
+    assert_eq!(applied["view"]["version"], 2, "{applied}");
+    let stale = notice_where(&runner, &mc, &reference, &|params| {
+        params["applied_view"]["version"] == 2
+    })
+    .await;
+    let prompt = newest_entry().await;
+    assert_eq!(
+        (prompt["role"].as_str(), &stale["newest"]["ordinal"]),
+        (Some("user"), &prompt["ordinal"]),
+        "the held request's reply is in: {prompt} {stale}"
+    );
+    assert_eq!(
+        stale["conditions"]["last_prompt_tokens"], measured["conditions"]["last_prompt_tokens"],
+        "{stale}"
+    );
+    assert_eq!(
+        stale["conditions"]["last_prompt_view"], 1,
+        "the reading was taken on the request rendered with view 1: {stale}"
+    );
+
+    // Once the held reply is in, its reading names view 2.
+    release_held_reply(port);
+    {
+        let RealPi { rx, events, .. } = &mut pi;
+        wait(
+            events,
+            rx,
+            |e| e["type"] == "agent_settled",
+            "THIRD_TURN",
+            mark,
+        );
+    }
+    let third = newest_entry().await;
+    assert_eq!(third["role"], "assistant", "{third}");
+    let current = notice_where(&runner, &mc, &reference, &|params| {
+        params["newest"]["ordinal"] == third["ordinal"]
+    })
+    .await;
+    assert_eq!(current["conditions"]["last_prompt_view"], 2, "{current}");
+}
+
 /// Real Pi under a compaction provider: a step that thinks before it answers, its
 /// thinking billed only inside its output tokens as Anthropic reports it
 /// (`THINK_USAGE`), so Pi stores no reasoning count. The provider's page carries the
@@ -4345,8 +4594,9 @@ async fn core_turn(
 
 /// Real Pi 1.5.0: a turn of two model steps (a `bash` call, then the answer) publishes
 /// one step hint per step (`step.finished.v1`, `runner::step_events`), each a body a
-/// reader decodes from the live subject, naming the step's journal entry and the
-/// nonzero token counts Pi stored for it, all ahead of the turn's end.
+/// reader decodes from the live subject, naming the step's journal entry, keyed as the
+/// usage feed records it (`pi_step_ref`), and the nonzero token counts Pi stored for it,
+/// all ahead of the turn's end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
@@ -4431,6 +4681,11 @@ async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
             .unwrap()
         })
         .collect();
+    let journal: Vec<Value> = std::fs::read_to_string(session_file(pi.root.path()))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     for hint in &hints {
         assert_eq!(hint.run_id, sent["run_id"].as_str().unwrap(), "{hint:?}");
         assert_eq!(hint.session_ref, core.session_ref().unwrap(), "{hint:?}");
@@ -4439,11 +4694,34 @@ async fn real_pi_head_a_two_step_turn_publishes_a_step_hint_per_step() {
             ("pi", session.as_str())
         );
         assert_eq!(hint.terminal_status, "completed", "{hint:?}");
-        assert_eq!(
-            hint.harness_step_ref.as_ref(),
-            Some(&hint.step_id),
-            "{hint:?}"
+        // The hint names its step by the key the usage feed records the step under, the
+        // shared derivation over the journal entry Pi wrote, never the bare entry id,
+        // which is unique only within one session file.
+        let entry = journal
+            .iter()
+            .find(|entry| entry["id"] == hint.step_id.as_str())
+            .unwrap_or_else(|| panic!("no journal entry {}: {journal:?}", hint.step_id));
+        let message = &entry["message"];
+        let usage = &message["usage"];
+        let mut recorded =
+            cortexkit_usage_steps::PiEntry::new(message["provider"].as_str().unwrap());
+        recorded.id = entry["id"].as_str();
+        recorded.timestamp = entry["timestamp"].as_str();
+        recorded.is_assistant_message = true;
+        recorded.response_id = message["responseId"].as_str();
+        recorded.model = message["model"].as_str();
+        recorded.input = usage["input"].as_u64();
+        recorded.output = usage["output"].as_u64();
+        recorded.cache_read = usage["cacheRead"].as_u64();
+        recorded.cache_write = usage["cacheWrite"].as_u64();
+        recorded.reasoning = usage["reasoning"].as_u64();
+        let key = cortexkit_usage_steps::pi_step_ref(&recorded);
+        assert!(
+            key.as_ref().is_some_and(|key| key.starts_with("pi:")),
+            "{entry}"
         );
+        assert_eq!(hint.harness_step_ref, key, "{hint:?}");
+        assert_ne!(hint.harness_step_ref.as_ref(), Some(&hint.step_id));
         assert_eq!(
             (hint.provider.as_str(), hint.model.as_str()),
             ("probe", "probe")
@@ -4651,12 +4929,12 @@ async fn real_pi_head_sends_a_reminder_with_the_next_tool_result() {
 /// (`tests/fixtures/turn-notes-auth-pi.mjs`), which reports whether the request's model
 /// takes turn notes and places each note the routing accessor's `turn_notes()` lists as a
 /// system message right after its call's result. While the stand-in reports the model
-/// unsupported, a template reminder listing `turn_system` first rides its tool result.
-/// Once it reports the model supported, the next one lands as a note on the call whose
-/// result the next request sends first, anchored by Pi's `toolCallId`, and every later
-/// request lists it with the same anchor and text and carries it at the same place, never
-/// appended to the result. A plain-prompt reminder with the same list still rides, and
-/// the note shows to readers as a notice on its call's result.
+/// unsupported, a template reminder listing `turn_system_cleared` first rides its tool
+/// result. Once it reports the model supported, the next one lands as a note on the call
+/// whose result the next request sends first, anchored by Pi's `toolCallId`, and every
+/// later request lists it with the same anchor and text and carries it at the same place,
+/// never appended to the result. A plain-prompt reminder with the same list still rides,
+/// and the note shows to readers as a notice on its call's result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() {
@@ -4688,7 +4966,7 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
     .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
     let digest = cortexkit_role_llm_runner::delivery_order::template_digest(&note_template());
     let note = |n: u64| {
-        json!({"send_id": format!("note-{n}"), "delivery": ["turn_system", "tool_result"],
+        json!({"send_id": format!("note-{n}"), "delivery": ["turn_system_cleared", "tool_result"],
             "template": {"id": "note", "digest": digest, "slots": {"n": n}}})
     };
     let send = |params: Value| {
@@ -4739,7 +5017,7 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
     assert_eq!(send(note(2)).await["state"], "pending");
     // Free text never takes system authority: the same list falls through to a ride.
     let plain = json!({"send_id": "plain-1", "prompt": "PLAIN_REMINDER",
-        "delivery": ["turn_system", "tool_result"]});
+        "delivery": ["turn_system_cleared", "tool_result"]});
     assert_eq!(send(plain).await["state"], "pending");
     core_turn(&runner, &core, &mut pi, "tool-2", "TOOL_TURN two").await;
     core_turn(&runner, &core, &mut pi, "after", "AFTER_TURN").await;
@@ -4824,10 +5102,12 @@ async fn real_pi_head_turn_notes_reach_the_auth_plugin_on_every_later_request() 
         .filter(|notice| notice["send_id"] == "note-2")
         .collect();
     assert_eq!(notices.len(), 1, "{facts}");
-    assert_eq!(notices[0]["delivered_as"], "turn_system", "{facts}");
+    assert_eq!(notices[0]["delivered_as"], "turn_system_cleared", "{facts}");
     assert_eq!(notices[0]["text"], "NOTE 2", "{facts}");
     assert!(
-        !facts.to_string().contains("\"mode\":\"turn_system\""),
+        !facts
+            .to_string()
+            .contains("\"mode\":\"turn_system_cleared\""),
         "the note became a message of its own: {facts}"
     );
 }

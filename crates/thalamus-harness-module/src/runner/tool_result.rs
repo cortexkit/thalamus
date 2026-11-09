@@ -74,11 +74,11 @@ pub(crate) struct Landing {
     pub entry: String,
     /// When it was delivered, in milliseconds since the Unix epoch.
     pub at: u64,
-    /// The send's ride forms: its delivery list restricted to `tool_result` and
-    /// `turn_system`, in list order, as the compaction contract lists them on the
-    /// carrying tool part. Recorded only by the runners that render a ride with the
-    /// llm-runner contract's shared `rides` helper, so it also tells a ride landed before
-    /// them, whose bytes keep their old placement, from one landed since.
+    /// The send's ride forms: its delivery list restricted to `tool_result`,
+    /// `turn_system` and `turn_system_cleared`, in list order, as the compaction contract
+    /// lists them on the carrying tool part. Recorded only by the runners that render a
+    /// ride with the llm-runner contract's shared `rides` helper, so it also tells a ride
+    /// landed before them, whose bytes keep their old placement, from one landed since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forms: Option<Vec<cortexkit_role_compaction::part::RideForm>>,
 }
@@ -187,8 +187,9 @@ pub(super) fn delivered_item(
     Some(item)
 }
 
-/// A send's ride forms: its delivery list restricted to the two forms a ride can take,
-/// in list order (llm-runner `tool_result` delivery).
+/// A send's ride forms: its delivery list restricted to the forms a ride can take
+/// (`tool_result`, `turn_system` and `turn_system_cleared`), in list order (llm-runner
+/// `tool_result` delivery; compaction's `Delivered.forms`).
 pub(super) fn ride_forms(modes: &[Mode]) -> Vec<cortexkit_role_compaction::part::RideForm> {
     use cortexkit_role_compaction::part::RideForm;
     modes
@@ -196,6 +197,7 @@ pub(super) fn ride_forms(modes: &[Mode]) -> Vec<cortexkit_role_compaction::part:
         .filter_map(|mode| match mode {
             Mode::ToolResult => Some(RideForm::ToolResult),
             Mode::TurnSystem => Some(RideForm::TurnSystem),
+            Mode::TurnSystemCleared => Some(RideForm::TurnSystemCleared),
             _ => None,
         })
         .collect()

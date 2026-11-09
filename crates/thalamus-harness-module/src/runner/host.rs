@@ -62,6 +62,10 @@ pub struct Launched {
     pub model: Option<OpenModel>,
     /// Where the host keeps this session's messages, when it knows.
     pub content: Option<crate::runner::store::harness_content::ContentLocator>,
+    /// Whether this launch created the host's session, as opposed to finding one the host
+    /// already held (a relaunch, or a head moved in with its history). A start refused
+    /// after the launch removes the session only when the launch created it.
+    pub created: bool,
 }
 
 /// Which per-send run limits the host can enforce for a new run. A limit the host
@@ -170,6 +174,29 @@ pub trait Host: Send + Sync {
     /// Such a host asks for the surface each run must use (`run_start_surface`) and
     /// confirms an install only once it has read the result back (`confirm_surface`).
     fn reinstalls_in_place(&self) -> bool {
+        false
+    }
+    /// Whether a plan change that is due is put in effect between runs, at the idle
+    /// boundary or before the send that starts the next run, rather than offered at that
+    /// run's start (`run_start_surface`). Only for a host that `reinstalls_in_place`: the
+    /// runner does not restart such a host. A change that leaves the tools alone is
+    /// committed there; one that changes them is handed to the host first
+    /// ([`Host::install_tools`]), and goes in effect once the next run's first model
+    /// request shows the host's process took the new tools (`confirm_surface`).
+    fn applies_between_runs(&self) -> bool {
+        false
+    }
+    /// Put a due plan change's tools on the session's running process, between runs, for
+    /// a host that `applies_between_runs`. `offer` is the surface the change offers
+    /// (`run_start_surface`, with `install` and `required`). Answers why the tools
+    /// couldn't be put on it; the host then keeps the plan in effect's tools.
+    async fn install_tools(&self, _key: &str, _offer: &Value) -> Result<(), String> {
+        Ok(())
+    }
+    /// Whether a run this host stopped at its start, because its process didn't offer the
+    /// tools of the plan being applied (`relaunch_abort`), has its send delivered again as
+    /// a new run once it ends: the host then started its process again on the right tools.
+    fn redelivers_aborted_start(&self) -> bool {
         false
     }
     /// Whether an interrupting send's prompt must reach this host after the interrupt,
@@ -311,6 +338,21 @@ pub trait Host: Send + Sync {
     ) -> Option<Value> {
         None
     }
+    /// How the host's own turn ended for a prompt handed over as `delivery` (whose text is
+    /// `text`) that no model request carried: the turn took the prompt and ended without
+    /// asking the model, as Claude Code does with a line it runs as one of its own commands.
+    /// `None` while the prompt waits or its turn runs, once a model request carried it, and
+    /// from a host that can't tell. A run whose prompt this answers for never starts, so it
+    /// ends then, instead of waiting as `pending` with later sends queued behind it.
+    async fn ended_unsent(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _delivery: &DeliveryId,
+        _text: &str,
+    ) -> Option<TurnEnding> {
+        None
+    }
     /// Make sure a prompt handed over as `message` and never stored can't run later. A host
     /// that holds handed prompts until it runs them (OpenCode 2 parks them in the session's
     /// inbox) withdraws it here. `Ok` once nothing of it is left to run; an error when the
@@ -344,6 +386,12 @@ pub trait Host: Send + Sync {
         _directory: &str,
     ) -> Result<Option<String>, ModelsUnknown> {
         Ok(None)
+    }
+    /// Whether this host can run `model` in `variant`, for a model [`Host::model_route`]
+    /// can select: asked before a selection naming a variant is accepted, which is refused
+    /// otherwise. Every variant by default.
+    fn selects_variant(&self, _model: &OpenModel, _variant: &str) -> bool {
+        true
     }
     /// The model the host has in use for the session now, when it keeps one on the
     /// session and can say; `None` otherwise. Read without changing anything.
@@ -428,6 +476,16 @@ pub trait Host: Send + Sync {
     }
     /// Erase the session's private host history. True when it is gone.
     async fn delete(&self, key: &str, session: &SessionId) -> bool;
+    /// Undo `launched`, a launch whose session the runner refused before recording it, so
+    /// the refusal leaves no host session behind (llm-runner §9.5.1). A session the launch
+    /// created is deleted. One it found is left as it was, since its history isn't the
+    /// runner's to erase, and the next start of the same session finds it again.
+    async fn abandon(&self, key: &str, launched: &Launched) {
+        if launched.created && !self.delete(key, &launched.session.id).await {
+            tracing::warn!(target: "runner", session = %launched.session.id.0,
+                "a refused start's host session could not be deleted");
+        }
+    }
     /// Stop the private process and remove its inventory, retaining native history.
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error>;
     /// Store host messages verbatim in the host's own history: OpenCode's native

@@ -93,6 +93,31 @@ fn parse(raw: &str) -> rusqlite::Result<serde_json::Value> {
 }
 
 impl Tx<'_> {
+    /// Reprojections read host facts from the same source as the message body.
+    pub(super) fn facts_from_body(
+        &self,
+        mid: &str,
+        value: &serde_json::Value,
+    ) -> rusqlite::Result<EntryFacts> {
+        if matches!(
+            self.content_locator()?,
+            Some(super::harness_content::ContentLocator::ClaudeCode { .. })
+        ) {
+            let codec =
+                super::entry_codec::for_profile(crate::compaction::ANTHROPIC_SERIALIZER_PROFILE)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let mut decoded = super::entry_codec::decode_with_id(codec, value, mid);
+            let reported = self
+                .content_reader()?
+                .entry_facts(&[mid])
+                .map_err(rusqlite::Error::InvalidParameterName)?;
+            if let Some(facts) = reported.get(mid) {
+                crate::runner::window_ingest::fill_step_facts(&mut decoded.run_facts, facts);
+            }
+            return Ok(decoded.run_facts);
+        }
+        Ok(facts(value))
+    }
     /// The run's newest real host user message, not a synthetic tool-result receipt.
     /// A later run's input must not veto this run's final answer. "Newest" is by when the
     /// host wrote the message (`written_at`), not by arrival: a message the host wrote
@@ -201,7 +226,10 @@ impl Tx<'_> {
                 None => self.tx.execute("UPDATE harness_runner_entry SET run_id=?3 WHERE session_ref=?1 AND lineage=?2 AND ordinal=?4", params![self.session_ref,lineage,run,entry.ordinal])?,
             };
             self.count_step(lineage, entry.ordinal, &entry.mid, run, &entry.raw)?;
-            summary.fold(entry.ordinal, facts(&parse(&entry.raw)?));
+            summary.fold(
+                entry.ordinal,
+                self.facts_from_body(&entry.mid, &parse(&entry.raw)?)?,
+            );
         }
         if rebuild {
             self.reproject_runs(lineage, [run])?;
@@ -348,7 +376,10 @@ impl Tx<'_> {
             let entries = self.hydrate(entries)?;
             let mut facts_of_run = RunFacts::default();
             for entry in &entries {
-                facts_of_run.fold(entry.ordinal, facts(&parse(&entry.raw)?));
+                facts_of_run.fold(
+                    entry.ordinal,
+                    self.facts_from_body(&entry.mid, &parse(&entry.raw)?)?,
+                );
             }
             if !entries.is_empty() {
                 self.put_run_facts(lineage, run_id, &facts_of_run)?;
@@ -378,9 +409,10 @@ impl Tx<'_> {
                 #[cfg(test)]
                 visit(|v| v.rebuild_rows += 1);
                 if let Some(run_id) = &entry.run_id {
-                    runs.entry(run_id.clone())
-                        .or_default()
-                        .fold(entry.ordinal, facts(&parse(&entry.raw)?));
+                    runs.entry(run_id.clone()).or_default().fold(
+                        entry.ordinal,
+                        self.facts_from_body(&entry.mid, &parse(&entry.raw)?)?,
+                    );
                 }
             }
         }

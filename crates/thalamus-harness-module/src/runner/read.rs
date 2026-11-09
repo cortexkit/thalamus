@@ -421,13 +421,16 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
 /// writing run's rich UI stamp (`include_rich_ui`) and the entry's display facts
 /// (`include_display_facts`). `senders` serves the sender and display marks of the send
 /// that wrote an entry without the other display facts, as raw `session.history` entries
-/// carry them. `display_rows` says the entries feed `session.history` display rows,
-/// which describe media by refs projected from the stored message.
+/// carry them. `marks` serves those display marks alone, for a runner that declares
+/// `message_marks` but not `message_senders`. `display_rows` says the
+/// entries feed `session.history` display rows, which describe media by refs projected
+/// from the stored message.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ReadOptions {
     pub rich_ui: bool,
     pub display_facts: bool,
     pub senders: bool,
+    pub marks: bool,
     pub display_rows: bool,
 }
 
@@ -600,6 +603,7 @@ pub(super) fn opencode2_unanswered(item: &Value) -> Option<&'static str> {
 /// What [`Runner::beside`] finds to serve beside an entry.
 #[derive(Default)]
 struct Beside {
+    completed_at: Option<u64>,
     client_message_id: Option<String>,
     sender: Option<String>,
     send_id: Option<String>,
@@ -608,6 +612,12 @@ struct Beside {
     keep: bool,
     tool_times: Vec<cortexkit_role_llm_runner::read::ToolTime>,
     notices: Vec<cortexkit_role_llm_runner::read::NoticeFact>,
+}
+
+pub(super) fn claude_denied(call: &crate::bridge::shim_v4::ToolCallFacts) -> bool {
+    call.permission_decision.as_ref().is_some_and(|permission| {
+        matches!(permission.decision.as_str(), "deny" | "denied" | "reject")
+    })
 }
 
 #[derive(Serialize)]
@@ -710,7 +720,8 @@ impl RunMeta {
 /// The attested caller's grant on its next send (the `head_sender` group): every mode
 /// with interruption for the owner, the plan's grant for a sender the plan names, and
 /// none for anyone else. Only modes the session's runner takes are granted (`declared`,
-/// its `delivery_order_modes`).
+/// its `delivery_order_modes`), so the turn-note mode granted is the one it declares:
+/// `turn_system_cleared` or `turn_system` (`TURN_SYSTEM_CLEARED`).
 fn head_sender(
     binding: &Binding,
     session: &SessionRecord,
@@ -718,12 +729,18 @@ fn head_sender(
 ) -> Option<cortexkit_role_llm_runner::read::HeadSender> {
     use cortexkit_role_llm_runner::read::HeadSender;
     let modes = |idle_start: bool| {
-        ["tool_result", "turn_system", "steer", "idle_start"]
-            .into_iter()
-            .filter(|mode| idle_start || *mode != "idle_start")
-            .filter(|mode| declared.iter().any(|declared| declared == mode))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+        [
+            "tool_result",
+            "turn_system",
+            "turn_system_cleared",
+            "steer",
+            "idle_start",
+        ]
+        .into_iter()
+        .filter(|mode| idle_start || *mode != "idle_start")
+        .filter(|mode| declared.iter().any(|declared| declared == mode))
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
     };
     if session.owner.admits(binding) {
         return Some(HeadSender::for_owner(modes(true)));
@@ -990,6 +1007,7 @@ impl Runner {
                 rich_ui: request.include_rich_ui,
                 display_facts: request.include_display_facts,
                 senders: false,
+                marks: false,
                 display_rows: false,
             },
         )
@@ -1185,11 +1203,12 @@ impl Runner {
                 written_at: stored.written_at,
                 delivered_as,
                 tool_calls: self.store.snapshot(session_ref, |tx| {
-                    super::call_identity::attribution(
+                    super::call_identity::attribution_for_entry(
                         tx,
                         &super::call_identity::CallKeys::of(session),
                         &serde_json::from_str(row.raw.get())
                             .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        &row.id,
                     )
                 })?,
                 run,
@@ -1202,7 +1221,7 @@ impl Runner {
                 keep: beside.keep,
                 notices: beside.notices,
                 tool_times: beside.tool_times,
-                completed_at,
+                completed_at: completed_at.or(beside.completed_at),
                 created_at,
                 message: exposed.as_deref().unwrap_or(&row.raw),
                 digest: found.as_ref().map(|found| found.digest.as_str()),
@@ -1588,20 +1607,55 @@ impl Runner {
         options: ReadOptions,
     ) -> Result<Beside, Refusal> {
         let mut beside = Beside::default();
-        if (options.display_facts || options.senders) && role == "user" {
+        if (options.display_facts || options.senders || options.marks) && role == "user" {
             let facts = self
                 .store
                 .snapshot(session_ref, |tx| tx.message_send_facts(mid))?;
             if options.display_facts {
                 beside.client_message_id = facts.client_message_id;
             }
-            beside.sender = facts.sender;
-            beside.send_id = facts.send_id;
+            if options.display_facts || options.senders {
+                beside.sender = facts.sender;
+                beside.send_id = facts.send_id;
+            }
             beside.speaks_for = facts.marks.speaks_for;
             beside.notice = facts.marks.notice;
             beside.keep = facts.marks.keep;
         }
         if !options.display_facts {
+            return Ok(beside);
+        }
+        if session.harness == crate::claude_code::HARNESS {
+            let facts = self.claude_display_facts(session_ref, mid)?;
+            beside.completed_at = facts.completed_at_ms;
+            beside.tool_times = facts
+                .tool_calls
+                .iter()
+                .filter(|call| call.started_at_ms.is_some())
+                .map(|call| {
+                    let key = format!("{mid}/{}", call.call_id);
+                    let mut time = cortexkit_role_llm_runner::read::ToolTime::new(&call.call_id);
+                    if let Some(pin) = self.claude_call_pin(session_ref, &key)? {
+                        time = time.with_schema_pin(pin);
+                    }
+                    time = time.with_call_key(key);
+                    if let Some(at) = call.started_at_ms {
+                        time = time.with_started_at(at);
+                    }
+                    if let Some(at) = call.finished_at_ms {
+                        time = time.with_finished_at(at);
+                    }
+                    if claude_denied(call) {
+                        time = time.with_unanswered(
+                            cortexkit_role_llm_runner::live::tool_outcomes::DENIED,
+                        );
+                    }
+                    Ok(time)
+                })
+                .collect::<Result<_, Refusal>>()?;
+            if super::declares_group(&session.harness, groups::NOTICES) {
+                beside.notices = self.notices_on(session_ref, session, ordinal, message)?;
+            }
             return Ok(beside);
         }
         let answers = if session.harness == "pi" && role == "assistant" {
@@ -1637,6 +1691,22 @@ impl Runner {
             beside.notices = self.notices_on(session_ref, session, ordinal, message)?;
         }
         Ok(beside)
+    }
+
+    /// Read row-only facts through the persisted content locator, even without a host.
+    pub(super) fn claude_display_facts(
+        &self,
+        session_ref: &str,
+        mid: &str,
+    ) -> Result<crate::bridge::shim_v4::StepFacts, Refusal> {
+        self.store
+            .snapshot(session_ref, |tx| {
+                tx.content_reader()?
+                    .entry_facts(&[mid])
+                    .map(|mut facts| facts.remove(mid).unwrap_or_default())
+                    .map_err(rusqlite::Error::InvalidParameterName)
+            })
+            .map_err(Into::into)
     }
 
     /// One descriptors-mode page entry, from the entry's envelope columns and its
@@ -1729,10 +1799,11 @@ impl Runner {
             written_at: found.written_at,
             delivered_as,
             tool_calls: self.store.snapshot(session_ref, |tx| {
-                super::call_identity::attribution(
+                super::call_identity::attribution_for_entry(
                     tx,
                     &super::call_identity::CallKeys::of(session),
                     base,
+                    mid,
                 )
             })?,
             run,
@@ -1745,7 +1816,7 @@ impl Runner {
             keep: beside.keep,
             notices: beside.notices,
             tool_times: beside.tool_times,
-            completed_at,
+            completed_at: completed_at.or(beside.completed_at),
             created_at,
             message: &placeholder,
             digest: Some(&found.digest),
@@ -1912,7 +1983,8 @@ impl Runner {
         if let Some(model) = self.head_model(&session_ref, &session).await? {
             meta = meta.with_model(model);
         }
-        let declared = super::delivery_describe(&session.harness)
+        let declared = self
+            .delivery_describe(&session.harness)
             .delivery_order_modes
             .unwrap_or_default();
         if let Some(sender) = head_sender(binding, &session, &declared) {
@@ -2188,7 +2260,11 @@ impl Runner {
         }
         // The final message is the run's newest assistant entry without an error; when
         // there is none, the run's newest entry of any role.
-        let index = facts.final_assistant.or(facts.last_entry);
+        let index = facts.final_assistant.or_else(|| {
+            (session.harness != crate::claude_code::HARNESS)
+                .then_some(facts.last_entry)
+                .flatten()
+        });
         let final_row = match (run.state == "completed", index) {
             (true, Some(index)) => {
                 Some((index, self.entry_row(session_ref, session, index).await?))
