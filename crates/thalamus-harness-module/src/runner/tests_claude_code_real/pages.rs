@@ -317,13 +317,17 @@ impl Live {
     }
 
     /// Follow the subscription until it sent run `run`'s end, then a moment more, so
-    /// anything sent after that end is taken too.
+    /// anything sent after that end is taken too. A stream opened again after the run
+    /// ended (its history moved to a new line once the run was over) never sees that end,
+    /// so the wait stops there too.
     async fn until_ended(&mut self, rig: &Rig, run: &Value) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        let opened = self.opened.len();
         while !self
             .events()
             .iter()
             .any(|event| event["type"] == "run_finished" && event["run_id"] == *run)
+            && self.opened.len() == opened
         {
             self.take(rig).await;
             assert!(
@@ -430,7 +434,21 @@ impl Case {
         method: &str,
         params: Value,
     ) -> Value {
-        let reply = rig.call(binding, method, params).await;
+        let body = json!({"method": method, "params": params}).to_string();
+        let reply = match rig.runner.dispatch(binding, body.as_bytes()).await {
+            Ok(text) => serde_json::from_str(&text).unwrap(),
+            Err(refusal) => {
+                let reference = binding.session_ref().unwrap();
+                self.expect(
+                    false,
+                    format!(
+                        "{name}: {method} {params} refused: {refusal:?}; the runner holds {:?}",
+                        rig.runner.stored_mids(&reference)
+                    ),
+                );
+                json!({"refused": format!("{refusal:?}")})
+            }
+        };
         self.keep(name, &reply);
         reply
     }
@@ -443,10 +461,26 @@ impl Case {
         (run, status)
     }
 
-    /// Wait for run `run` to end, for the subscription to have sent its end, and for the
-    /// runner to hold every row Claude Code wrote for it; answers the run's status.
+    /// Wait for run `run` to end, following the subscription meanwhile as a reader does,
+    /// then for the subscription to have sent the run's end and for the runner to hold
+    /// every row Claude Code wrote for it; answers the run's status.
     async fn ended(&mut self, rig: &Rig, run: &Value) -> Value {
         let binding = self.owner();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            self.live.take(rig).await;
+            let status = rig
+                .call(&binding, "run.status", json!({"run_id": run}))
+                .await;
+            if !matches!(status["state"].as_str(), Some("pending" | "active" | "paused")) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{run} never ended: {status}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         let status = settle(&rig.runner, &binding, run, 120).await;
         self.live.until_ended(rig, run).await;
         if let Some(behind) = caught_up(rig, &binding).await {
