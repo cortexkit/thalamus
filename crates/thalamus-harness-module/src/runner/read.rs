@@ -1172,6 +1172,7 @@ impl Runner {
                 &row.id,
                 &row.role,
                 &message,
+                stored.run_id.as_deref(),
                 options,
             )?;
             let completed_at = options
@@ -1591,10 +1592,11 @@ impl Runner {
         }
     }
 
-    /// The facts a read serves beside the entry at `ordinal` (message `mid`, of `role`),
-    /// never inside it, as `options` asks. Each is read from what the runner keeps apart
-    /// from the stored message: the send that wrote it, the call dispatch records, the
-    /// ride records naming it and, for a Pi reply, the result entries Pi stored after it.
+    /// The facts a read serves beside the entry at `ordinal` (message `mid`, of `role`,
+    /// written by run `run_id`), never inside it, as `options` asks. Each is read from what
+    /// the runner keeps apart from the stored message: the send that wrote it, the call
+    /// dispatch records, the ride records naming it and, for a Pi reply, the result
+    /// entries Pi stored after it.
     #[allow(clippy::too_many_arguments)]
     fn beside(
         &self,
@@ -1604,6 +1606,7 @@ impl Runner {
         mid: &str,
         role: &str,
         message: &Value,
+        run_id: Option<&str>,
         options: ReadOptions,
     ) -> Result<Beside, Refusal> {
         let mut beside = Beside::default();
@@ -1652,6 +1655,7 @@ impl Runner {
                     Ok(time)
                 })
                 .collect::<Result<_, Refusal>>()?;
+            self.mark_stopped(session_ref, run_id, &mut beside.tool_times)?;
             if super::declares_group(&session.harness, groups::NOTICES) {
                 beside.notices = self.notices_on(session_ref, session, ordinal, message)?;
             }
@@ -1686,10 +1690,41 @@ impl Runner {
             },
             &answers,
         )?;
+        if session.harness == crate::opencode2::HARNESS {
+            self.mark_stopped(session_ref, run_id, &mut beside.tool_times)?;
+        }
         if super::declares_group(&session.harness, groups::NOTICES) {
             beside.notices = self.notices_on(session_ref, session, ordinal, message)?;
         }
         Ok(beside)
+    }
+
+    /// Mark each of `times` whose call a caller's stop of run `run` cut off before its
+    /// provider answered it `unanswered: cancelled`
+    /// ([`super::call_records::unanswered_by_stop`]). A time already naming why its call
+    /// went unanswered keeps that.
+    fn mark_stopped(
+        &self,
+        session_ref: &str,
+        run: Option<&str>,
+        times: &mut [cortexkit_role_llm_runner::read::ToolTime],
+    ) -> Result<(), Refusal> {
+        if run.is_none() || times.is_empty() {
+            return Ok(());
+        }
+        self.store.snapshot(session_ref, |tx| {
+            for time in times.iter_mut().filter(|time| time.unanswered.is_none()) {
+                if let Some(key) = time.call_key.as_deref() {
+                    if super::call_records::unanswered_by_stop(tx, key, run)? {
+                        time.unanswered = Some(
+                            cortexkit_role_llm_runner::live::tool_outcomes::CANCELLED.to_owned(),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Read row-only facts through the persisted content locator, even without a host.
@@ -1824,6 +1859,7 @@ impl Runner {
             mid,
             role,
             base,
+            found.run_id.as_deref(),
             options,
         )?;
         // OpenCode 1 keeps a message's time under `info`, OpenCode 2 at the top level; a

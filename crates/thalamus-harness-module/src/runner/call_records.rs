@@ -7,19 +7,29 @@ use store::tool_call_records::ToolCallRecord;
 /// A finished host message was stored now: the calls whose results it holds no longer
 /// need their outcomes kept ([`store::Tx::tombstone_tool_calls`]). OpenCode 2 keeps a
 /// call's result in the assistant message's tool part, under the call's key; Pi keeps it
-/// in a `toolResult` entry of its own, which names only the model's call id.
+/// in a `toolResult` entry of its own, which names only the model's call id. A call a
+/// stop cut off before its provider answered keeps its record whole
+/// ([`ToolCallRecord::stopped_unanswered`]): reads take that stop from it.
 pub(super) fn results_stored(
     tx: &store::Tx<'_>,
     codec: &dyn EntryCodec,
     message: &Value,
     now: u64,
 ) -> rusqlite::Result<()> {
-    let keys: Vec<String> = codec
+    let mut keys: Vec<String> = Vec::new();
+    for key in codec
         .tool_calls(message)
         .into_iter()
         .filter(|call| matches!(call.state, HostCallState::Completed | HostCallState::Failed))
         .filter_map(|call| call.call_key)
-        .collect();
+    {
+        if !tx
+            .tool_call_record(&key)?
+            .is_some_and(|record| record.stopped_unanswered())
+        {
+            keys.push(key);
+        }
+    }
     let pi_result = call_identity::is_pi_entry(message)
         && message["type"] == "message"
         && message["message"]["role"] == "toolResult";
@@ -30,6 +40,29 @@ pub(super) fn results_stored(
         .into_iter()
         .collect();
     tx.tombstone_tool_calls(&keys, &call_ids, now)
+}
+
+/// Whether call `key` of run `run` ended with no answer because a caller stopped the run:
+/// its owner or a sender stopped it (`run.cancel`, `session.stop_all` and an interrupting
+/// send all mark the run `cancel_requested`), and the call's record says its provider
+/// never answered it ([`ToolCallRecord::stopped_unanswered`]). Reads mark such a call
+/// `unanswered: cancelled` (llm-runner display rows); a call whose provider answered
+/// before the stop keeps no mark.
+pub(super) fn unanswered_by_stop(
+    tx: &store::Tx<'_>,
+    key: &str,
+    run: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let Some(run) = run else {
+        return Ok(false);
+    };
+    let stopped = tx
+        .run_state::<RunRecord>(run)?
+        .is_some_and(|run| run.cancel_requested || run.state == "cancelled");
+    Ok(stopped
+        && tx
+            .tool_call_record(key)?
+            .is_some_and(|record| record.stopped_unanswered()))
 }
 
 impl Runner {

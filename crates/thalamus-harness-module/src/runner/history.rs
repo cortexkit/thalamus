@@ -557,6 +557,32 @@ impl Runner {
                 }
             }
         }
+        // A call a caller's stop of its run cut off before its provider answered says so,
+        // on each host whose calls carry keys.
+        if matches!(
+            profile,
+            crate::compaction::OPENCODE2_SERIALIZER_PROFILE
+                | crate::compaction::ANTHROPIC_SERIALIZER_PROFILE
+        ) && role == "assistant"
+        {
+            let run = entry.run.as_ref().map(|run| run.run_id.as_str());
+            self.store.snapshot(reference, |tx| {
+                for call in row.tool_calls_mut() {
+                    if call.unanswered.is_some() {
+                        continue;
+                    }
+                    if let Some(key) = call.call_key.as_deref() {
+                        if super::call_records::unanswered_by_stop(tx, key, run)? {
+                            call.unanswered = Some(
+                                cortexkit_role_llm_runner::live::tool_outcomes::CANCELLED
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
         Ok(row)
     }
 

@@ -599,6 +599,80 @@ async fn a_call_no_tool_answered_says_why_on_reads_and_display_rows() {
     assert_eq!(parts, expected, "display rows: {display}");
 }
 
+/// A call whose provider never answered because a caller stopped its run (the tool lane
+/// recorded the stop as the call's outcome, `cancelled`) reads `unanswered: cancelled` on
+/// the display facts' tool times and on display rows. Claude Code's stored error for it
+/// can't tell the stop from a failure, so its record is kept whole when that error is
+/// stored. A call of the same run whose provider answered, with an error, before the stop
+/// carries no mark, and its record ends as usual.
+#[tokio::test]
+async fn a_call_a_callers_stop_cut_off_reads_unanswered_cancelled() {
+    let user = says("user", "call both, then stop");
+    let mut script = Script::default();
+    script.prompt(&user).reply(
+        "msg_stopped",
+        vec![
+            call("cut", json!({"id": "cut"})),
+            call("answered", json!({"id": "answered"})),
+        ],
+        vec![
+            (
+                result("cut", "[Request interrupted by user for tool use]", true),
+                accepted(),
+            ),
+            (result("answered", "the tool failed", true), accepted()),
+        ],
+        "tool_use",
+        SPENT,
+    );
+    let rig = Rig::new(&script.text()).await;
+    let run = ended_turn(&rig, &user, "stopped-run");
+    rig.runner
+        .store
+        .write(&rig.reference(), |tx| {
+            let mut stopped: RunRecord = tx.run_state(&run)?.expect("the run");
+            stopped.state = "cancelled".into();
+            stopped.cancel_requested = true;
+            tx.put_run_state(&run, &stopped)
+        })
+        .unwrap();
+    // Both calls ran and were settled before Claude Code stored their results.
+    rig.dispatched("msg_stopped/cut", "pin-cut");
+    rig.settled("msg_stopped/cut", r#"{"outcome":"cancelled"}"#);
+    rig.dispatched("msg_stopped/answered", "pin-answered");
+    rig.settled("msg_stopped/answered", FAILED);
+    rig.catch_up().await;
+    let state = |key: &str| {
+        rig.runner
+            .tool_call_record(&rig.reference(), key)
+            .unwrap()
+            .map(|record| record.state)
+    };
+    assert_eq!(state("msg_stopped/cut"), Some(CallState::Done));
+    assert_eq!(state("msg_stopped/answered"), Some(CallState::Tombstone));
+    let (facts, display) = rig.display().await;
+    let mut times = Vec::new();
+    for entry in facts["messages"].as_array().unwrap() {
+        for time in entry["tool_times"].as_array().into_iter().flatten() {
+            times.push((time["tool_call_id"].clone(), time["unanswered"].clone()));
+        }
+    }
+    let mut parts = Vec::new();
+    for entry in display["messages"].as_array().unwrap() {
+        for part in entry["row"]["parts"].as_array().into_iter().flatten() {
+            if part["type"] == "tool_call" {
+                parts.push((part["tool_call_id"].clone(), part["unanswered"].clone()));
+            }
+        }
+    }
+    let expected = vec![
+        (json!("cut"), json!("cancelled")),
+        (json!("answered"), Value::Null),
+    ];
+    assert_eq!(times, expected, "display facts: {facts}");
+    assert_eq!(parts, expected, "display rows: {display}");
+}
+
 /// A call whose stored result agrees with its record is tombstoned and keeps its outcome,
 /// now told by Claude Code's result, and its pin while the tombstone is kept; across a
 /// module restart too. Once the tombstone is pruned it keeps its outcome and has no pin.

@@ -114,6 +114,21 @@ pub(crate) struct ToolCallRecord {
 }
 
 impl ToolCallRecord {
+    /// Whether this record says the module stopped the call before its provider answered
+    /// it: a stop withdrew the call from a provider holding it, or cut the provider's
+    /// request off, which the tool lane records as the outcome `cancelled`. The result a
+    /// host then stores for the call can't tell the stop from the tool's own failure, so
+    /// such a record is kept whole when the host stores that result, and reads take the
+    /// stop from it.
+    pub(crate) fn stopped_unanswered(&self) -> bool {
+        self.withdrawal.is_some()
+            || (self.state == CallState::Done
+                && self
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|outcome| outcome["outcome"] == "cancelled"))
+    }
+
     /// The key the provider is sent for the `dispatch`-th sending of call `call_key`.
     pub(crate) fn provider_key_for(call_key: &str, dispatch: u64) -> String {
         match dispatch {

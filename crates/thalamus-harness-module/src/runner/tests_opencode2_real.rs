@@ -5957,7 +5957,8 @@ async fn real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs(
 /// `cancelled` on the live stream, as the contract names a call stopped because a caller
 /// asked, whichever comes first of the run's end and the reply OpenCode stores with the
 /// call aborted. `run.tool_calls` still lists it `failed`: it was dispatched, and its stored
-/// result is an error.
+/// result is an error. Its provider never answered it, so its tool time on a display-facts
+/// read and its display row say `unanswered: cancelled`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_call_a_caller_stopped_finishes_cancelled() {
@@ -6038,6 +6039,43 @@ async fn real_opencode2_a_call_a_caller_stopped_finishes_cancelled() {
         .call(&binding, "run.tool_calls", json!({"run_id": run_id}))
         .await;
     assert_eq!(calls["calls"][0]["outcome"], "failed", "{calls}");
+    let facts = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let times: Vec<Value> = facts["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| entry["tool_times"].as_array().cloned().unwrap_or_default())
+        .filter(|time| time["tool_call_id"] == call)
+        .collect();
+    assert_eq!(times.len(), 1, "{facts}");
+    assert_eq!(times[0]["unanswered"], "cancelled", "{}", times[0]);
+    let display = rig
+        .call(
+            &binding,
+            "session.history",
+            json!({"limit": 50, "form": "display"}),
+        )
+        .await;
+    let parts: Vec<Value> = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|entry| {
+            entry["row"]["parts"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|part| part["type"] == "tool_call" && part["tool_call_id"] == call)
+        .collect();
+    assert_eq!(parts.len(), 1, "{display}");
+    assert_eq!(parts[0]["unanswered"], "cancelled", "{}", parts[0]);
     rig.running.shutdown().await;
 }
 
