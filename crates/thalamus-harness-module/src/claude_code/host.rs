@@ -1001,6 +1001,24 @@ impl ClaudeCodeHost {
             .map_err(|refusal| refusal.message)?
             .ok_or("the runner holds no record of the session")?;
         let owner = super::billing::owner_principal(&record.owner.principal)?;
+        // The launch's MCP token and secret are registered before Claude Code starts, so its
+        // first tool listing and model request find them. Its calls run in a lane of the
+        // tools this process is started with. Requests carrying an earlier launch's secret
+        // are refused from now on.
+        let claude_session = session.id.to_string();
+        let registration = register_launch(
+            session,
+            &tools.server,
+            tools.lane.session(
+                &session.reference,
+                &claude_session,
+                host,
+                &plan_id(&tools_offered),
+                Arc::new(SessionKeys {
+                    session: Arc::downgrade(session),
+                }),
+            ),
+        );
         let spec = Spec {
             executable: self.config.executable.clone(),
             folder: session.folder.clone(),
@@ -1012,39 +1030,12 @@ impl ClaudeCodeHost {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
-            mcp_config: {
-                // The session's token is admitted before Claude Code can ask for its tools,
-                // and its calls run in a lane of the tools this process is started with.
-                let claude_session = session.id.to_string();
-                let token = tools.server.admit(
-                    &claude_session,
-                    tools.lane.session(
-                        &session.reference,
-                        &claude_session,
-                        host,
-                        &plan_id(&tools_offered),
-                        Arc::new(SessionKeys {
-                            session: Arc::downgrade(session),
-                        }),
-                    ),
-                );
-                super::mcp::config_for(&tools.url, &token)
-            },
+            mcp_config: super::mcp::config_for(&tools.url, &registration.token),
             allowed_tools: vec![super::tool_names::SERVER_RULE.to_owned()],
             plugin: self.config.plugin.clone(),
             gateway,
-            launch_secret: String::new(),
+            launch_secret: registration.secret.expose().to_owned(),
         };
-        // A new secret for each launch: requests carrying an earlier one are refused.
-        let secret = super::gateway::LaunchSecret::generate();
-        let spec = Spec {
-            launch_secret: secret.expose().to_owned(),
-            ..spec
-        };
-        *session
-            .launch_secret
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(secret);
         *session.launched.lock().unwrap_or_else(|p| p.into_inner()) = Some(LaunchedPlan {
             system: spec.system.clone(),
             tools: tools_offered.clone(),
@@ -1052,7 +1043,7 @@ impl ClaudeCodeHost {
         let started = match self.declare_then_start(session, &owner, || process::start(&spec)) {
             Ok(started) => started,
             Err(error) => {
-                tools.server.revoke(&session.id.to_string());
+                tools.server.revoke(&claude_session, &registration.token);
                 return Err(error);
             }
         };
@@ -1069,7 +1060,7 @@ impl ClaudeCodeHost {
                 change.stale = false;
             }
         }
-        let generation = install(session, started, tools.server.clone());
+        let generation = install(session, started, tools.server.clone(), registration);
         tracing::info!(target: "claude_code", session = %session.reference, id = %session.id, resume = spec.resume, generation, "started Claude Code");
         Ok(generation)
     }
@@ -2171,12 +2162,38 @@ async fn write_line(stdin: &mut tokio::process::ChildStdin, line: &str) -> Resul
         .map_err(|error| format!("writing to Claude Code: {error}"))
 }
 
+/// What one launch of a session's process registered before the process started: the
+/// secret its model requests carry to the gateway, and the token its MCP connection
+/// carries. Exactly these are withdrawn when that process exits ([`wait_for_exit`]).
+struct Registration {
+    secret: super::gateway::LaunchSecret,
+    token: String,
+}
+
+/// Register a launch of `session` before its process starts: admit it on the MCP `server`
+/// with its plan `tools`, and set the secret the gateway takes its requests by. Both
+/// replace what an earlier launch registered.
+fn register_launch(
+    session: &Session,
+    server: &super::mcp::Server,
+    tools: Arc<dyn super::mcp::PlanTools>,
+) -> Registration {
+    let token = server.admit(&session.id.to_string(), tools);
+    let secret = super::gateway::LaunchSecret::generate();
+    *session
+        .launch_secret
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(secret.clone());
+    Registration { secret, token }
+}
+
 /// Take a started process on as `session`'s running one: follow its stdout, reap it when
-/// it exits, and answer its start count.
+/// it exits, and answer its start count. `registration` is what its launch registered.
 fn install(
     session: &Arc<Session>,
     started: process::Started,
     tools: Arc<super::mcp::Server>,
+    registration: Registration,
 ) -> u64 {
     let generation = {
         let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2198,6 +2215,7 @@ fn install(
         generation,
         exited_tx,
         tools,
+        registration,
     ));
     *session.process.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(Live {
         stdin: tokio::sync::Mutex::new(Some(started.stdin)),
@@ -2278,6 +2296,7 @@ async fn wait_for_exit(
     generation: u64,
     exited: tokio::sync::watch::Sender<bool>,
     tools: Arc<super::mcp::Server>,
+    registration: Registration,
 ) {
     let status = child.wait().await;
     let _ = exited.send(true);
@@ -2285,22 +2304,26 @@ async fn wait_for_exit(
     let Some(session) = session.upgrade() else {
         return;
     };
-    // The process's MCP token and its secret go with it, unless a newer process already
-    // took their place. The calls it started run on: a process started again for the
-    // session (`--resume`) asks for them by their keys, and is answered from their records.
-    let current = session
-        .state
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .generation
-        == generation;
-    if current {
-        tools.revoke(&session.id.to_string());
-        session
+    #[cfg(test)]
+    held_teardown(session.id).await;
+    // The process's MCP token and its secret go with it, unless a newer launch already
+    // registered its own in their place. Only these exact ones are withdrawn: a launch
+    // registers before its process starts, which may be before this exit is seen here,
+    // while the start count still names this process. The calls it started run on: a
+    // process started again for the session (`--resume`) asks for them by their keys, and
+    // is answered from their records.
+    tools.revoke(&session.id.to_string(), &registration.token);
+    {
+        let mut secret = session
             .launch_secret
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+            .unwrap_or_else(|p| p.into_inner());
+        if secret
+            .as_ref()
+            .is_some_and(|secret| secret.is(&registration.secret))
+        {
+            *secret = None;
+        }
     }
     if status.as_ref().is_ok_and(|status| status.success()) {
         tracing::info!(target: "claude_code", session = %session.reference, ?status, generation, %stderr, "Claude Code exited");
@@ -2308,6 +2331,25 @@ async fn wait_for_exit(
         tracing::warn!(target: "claude_code", session = %session.reference, ?status, generation, %stderr, "Claude Code exited");
     }
     session.mark(|state| state.exited(generation));
+}
+
+/// For tests: the sessions whose processes' exits wait, once published, before what their
+/// launch registered is withdrawn, until the test adds a permit ([`held_teardown`]).
+#[cfg(test)]
+static HELD_TEARDOWNS: Mutex<std::collections::BTreeMap<uuid::Uuid, Arc<tokio::sync::Semaphore>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// For tests: wait while [`HELD_TEARDOWNS`] holds `session`'s exits.
+#[cfg(test)]
+async fn held_teardown(session: uuid::Uuid) {
+    let hold = HELD_TEARDOWNS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&session)
+        .cloned();
+    if let Some(hold) = hold {
+        let _ = hold.acquire().await;
+    }
 }
 
 /// For tests: how many passes each session's follower has made, by session id.

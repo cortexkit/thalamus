@@ -225,7 +225,7 @@ async fn a_repeated_call_key_runs_once_and_is_answered_its_stored_result() {
     let mut again = again.into_body();
     read_until(&mut again, |text| text.contains("notifications/progress")).await;
     // The process exits and is started again with `--resume` while the call runs.
-    served.server.revoke(&hosted.session);
+    served.server.revoke(&hosted.session, &first);
     let resumed = served
         .server
         .admit(&hosted.session, hosted.tools(&hosted.lane, &keys));

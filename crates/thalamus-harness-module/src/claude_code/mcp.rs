@@ -274,11 +274,21 @@ impl Server {
         token
     }
 
-    /// Refuse `session`'s token from now on, as its process exited, leaving the calls it
-    /// started running: a process started again for the session (`--resume`) asks for
-    /// them again by their keys.
-    pub fn revoke(&self, session: &str) {
-        let revoked = self.take(session);
+    /// Refuse `session`'s `token` from now on, as the process given it exited, leaving the
+    /// calls it started running: a process started again for the session (`--resume`)
+    /// asks for them again by their keys. A newer token the session was admitted with
+    /// stays served: that process may already run.
+    pub fn revoke(&self, session: &str, token: &str) {
+        let revoked = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let revoked: Vec<_> = sessions
+                .iter()
+                .filter(|other| other.session == session && secret_eq(&other.token, token))
+                .cloned()
+                .collect();
+            sessions.retain(|other| !(other.session == session && secret_eq(&other.token, token)));
+            revoked
+        };
         self.retire(revoked);
     }
 
@@ -372,6 +382,12 @@ impl Server {
             }
         }
         found
+    }
+
+    /// For tests: whether the server serves a session under `token`.
+    #[cfg(test)]
+    pub(crate) fn admits(&self, token: &str) -> bool {
+        self.admitted(token).is_some()
     }
 }
 

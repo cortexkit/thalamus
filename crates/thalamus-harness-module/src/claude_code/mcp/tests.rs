@@ -793,7 +793,7 @@ async fn a_session_admitted_again_leaves_its_running_calls_until_it_is_released(
     .await;
     let mut body = response.into_body();
     read_until(&mut body, |text| text.contains("notifications/progress")).await;
-    served.server.revoke("s1");
+    served.server.revoke("s1", &first);
     let second = served.server.admit("s1", fake.clone());
     for (token, refused) in [(&first, true), (&second, false)] {
         let (status, _, _) = exchange(

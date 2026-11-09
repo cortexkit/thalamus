@@ -587,7 +587,9 @@ async fn a_write_blocked_on_a_process_that_stopped_reading_never_holds_up_its_st
     let session = session(&host, dir.path());
     let executable = script(dir.path(), "claude", "exec sleep 600");
     let started = start_script(&script_spec(dir.path(), executable)).await;
-    install(&session, started, crate::claude_code::mcp::Server::new());
+    let server = crate::claude_code::mcp::Server::new();
+    let registration = registered(&session, &server);
+    install(&session, started, server, registration);
     // More than a pipe holds: the write waits for a reader that never comes.
     let line = "x".repeat(4 << 20);
     let writer = {
@@ -610,6 +612,104 @@ async fn a_write_blocked_on_a_process_that_stopped_reading_never_holds_up_its_st
     assert!(written.is_err(), "{written:?}");
 }
 
+/// A plan with no tools, for a launch whose tools a test never calls.
+struct NoTools;
+
+#[async_trait::async_trait]
+impl crate::claude_code::mcp::PlanTools for NoTools {
+    async fn list(&self) -> Result<Vec<Value>, &'static str> {
+        Ok(Vec::new())
+    }
+    async fn step(
+        &self,
+        _step: crate::claude_code::mcp::CallStep,
+        _call: &Value,
+    ) -> Result<Value, &'static str> {
+        Err("the plan has no tools")
+    }
+}
+
+/// What a launch of `session` registers on `server` before its process starts, as
+/// [`ClaudeCodeHost::ensure_running`] registers it.
+fn registered(session: &Session, server: &crate::claude_code::mcp::Server) -> Registration {
+    register_launch(session, server, Arc::new(NoTools))
+}
+
+/// A session's process started again (a relaunch on new tools, or after its process
+/// exited) registers its launch secret and MCP token before it starts, while the start
+/// count still names the process before it. That process's exit, however late it is torn
+/// down, withdraws only what its own launch registered: the gateway keeps taking the new
+/// process's requests, and the MCP server its token. Here the old process's teardown is
+/// held after its exit was published (what a relaunch waits for) and let go between the
+/// new launch's registration and its start.
+#[tokio::test]
+async fn an_exited_process_withdraws_only_its_own_launchs_registration() {
+    use crate::claude_code::gateway::GatewaySessions;
+    use crate::claude_code::process::tests::{script, script_spec, start_script};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let id = session.id.to_string();
+    let server = crate::claude_code::mcp::Server::new();
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    HELD_TEARDOWNS
+        .lock()
+        .unwrap()
+        .insert(session.id, hold.clone());
+    let executable = script(dir.path(), "claude", "cat >/dev/null");
+    let old = registered(&session, &server);
+    let old_token = old.token.clone();
+    let started = start_script(&script_spec(dir.path(), executable.clone())).await;
+    let old_generation = install(&session, started, server.clone(), old);
+
+    // The relaunch stops the old process: the stop returns once the exit is published,
+    // with the old process's teardown still to come.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        ClaudeCodeHost::stop_process(&session),
+    )
+    .await
+    .expect("the old process stopped");
+    let new = registered(&session, &server);
+    let new_secret = new.secret.clone();
+    let new_token = new.token.clone();
+    assert_eq!(
+        session.state.lock().unwrap().generation,
+        old_generation,
+        "the start count still names the old process"
+    );
+
+    // The old process's teardown runs now, before the new process starts.
+    hold.add_permits(1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while session.state.lock().unwrap().alive {
+        assert!(
+            Instant::now() < deadline,
+            "the old process's exit was never torn down"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let started = start_script(&script_spec(dir.path(), executable)).await;
+    let new_generation = install(&session, started, server.clone(), new);
+    assert_eq!(new_generation, old_generation + 1);
+    HELD_TEARDOWNS.lock().unwrap().remove(&session.id);
+
+    let hosted = GatewaySessions::session(host.as_ref(), &id)
+        .expect("the gateway takes the new process's requests: the session is hosted");
+    assert!(
+        hosted.launch_secret.is(&new_secret),
+        "the gateway takes the new launch's secret"
+    );
+    assert!(
+        server.admits(&new_token),
+        "the new process's MCP token is served"
+    );
+    assert!(
+        !server.admits(&old_token),
+        "the old process's MCP token is refused"
+    );
+    ClaudeCodeHost::stop_process(&session).await;
+}
+
 /// A prompt the process never took (one queued behind the running turn, or one written
 /// as it exited) ends when the process exits, as the turn it ran does: its run ends then,
 /// not at the runner's idle backstop minutes later.
@@ -621,7 +721,9 @@ async fn a_prompt_the_process_never_took_ends_when_it_exits() {
     let handle = session.handle();
     let executable = script(dir.path(), "claude", "read line\nexit 1");
     let started = start_script(&script_spec(dir.path(), executable)).await;
-    let generation = install(&session, started, crate::claude_code::mcp::Server::new());
+    let server = crate::claude_code::mcp::Server::new();
+    let registration = registered(&session, &server);
+    let generation = install(&session, started, server, registration);
     let running = DeliveryId("llmr:running".into());
     let waiting = DeliveryId("llmr:waiting".into());
     session.mark(|state| {

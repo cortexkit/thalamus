@@ -111,6 +111,12 @@ impl LaunchSecret {
         &self.0
     }
 
+    /// Whether `other` is this same secret: the one a launch was given, told apart from a
+    /// later launch's.
+    pub fn is(&self, other: &Self) -> bool {
+        self.matches(other.0.as_bytes())
+    }
+
     /// Whether `presented` is this secret, compared in time that doesn't depend on
     /// where the two first differ.
     fn matches(&self, presented: &[u8]) -> bool {
