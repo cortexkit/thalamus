@@ -2,7 +2,8 @@
 //! that it is the sending module's own automatic message (`notice`). The marks are
 //! checked against the identities the daemon attested on the route, refused before
 //! anything is written, kept with the send's record and served beside the sender of the
-//! message the send wrote, never inside it.
+//! message the send wrote, never inside it. Under `notice_with_speaks_for` both marks may
+//! go on one send, and `speaks_for` may name the agent.
 use super::stand_in::{binding_as, fixture, owner, Fixture};
 use super::*;
 
@@ -13,7 +14,7 @@ fn a_runner_without_the_group_refuses_each_mark_by_name() {
     let groups: Vec<&str> = GROUPS_PI
         .iter()
         .copied()
-        .filter(|group| *group != groups::MESSAGE_MARKS)
+        .filter(|group| *group != groups::MESSAGE_MARKS && *group != groups::NOTICE_WITH_SPEAKS_FOR)
         .collect();
     for (marks, field) in [
         (json!({"speaks_for": {"agent_id": "agent-a"}}), "speaks_for"),
@@ -309,4 +310,159 @@ async fn an_owners_notice_maps_with_an_origin_and_an_older_record_keeps_its_dige
     let bundle = mapped(inbox, &known);
     assert_eq!(bundle.notice, Some(owner_origin));
     assert_ne!(bundle.digest, mapped(inbox, &before).digest);
+}
+
+/// llm-runner `notice_with_speaks_for` (§9.7.3a): OpenCode 2 and Pi declare it, and on
+/// them a scope owner's send may carry both marks at once and name the agent, with the
+/// name checked as the contract's grammar says (1 to 64 printable ASCII bytes). Without
+/// the group, as on Claude Code, both marks together are refused naming `notice`, and a
+/// name naming `speaks_for.name`, as before.
+#[test]
+fn both_marks_and_an_agents_name_need_notice_with_speaks_for() {
+    for groups in [GROUPS_PI, GROUPS_OPENCODE2] {
+        assert!(groups.contains(&groups::NOTICE_WITH_SPEAKS_FOR));
+    }
+    assert!(!GROUPS_CLAUDE_CODE.contains(&groups::NOTICE_WITH_SPEAKS_FOR));
+    let both = json!({"notice": true, "speaks_for": {"agent_id": "agent-a", "name": "Ada"}});
+    for groups in [GROUPS_PI, GROUPS_OPENCODE2] {
+        let marks =
+            super::send::message_marks(&owner(), groups, both.as_object().unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(marks).unwrap(), both);
+        for name in [
+            json!(""),
+            json!("x".repeat(65)),
+            json!("tab\there"),
+            json!("é"),
+            json!(7),
+            Value::Null,
+        ] {
+            let send = json!({"speaks_for": {"agent_id": "agent-a", "name": name}});
+            let refused = super::send::message_marks(&owner(), groups, send.as_object().unwrap())
+                .unwrap_err();
+            assert_eq!(
+                refused.detail.unwrap()["field"],
+                "speaks_for.name",
+                "{send}"
+            );
+        }
+        let longest = json!({"speaks_for": {"agent_id": "agent-a", "name": "x".repeat(64)}});
+        super::send::message_marks(&owner(), groups, longest.as_object().unwrap()).unwrap();
+    }
+    let without: Vec<&str> = GROUPS_PI
+        .iter()
+        .copied()
+        .filter(|group| *group != groups::NOTICE_WITH_SPEAKS_FOR)
+        .collect();
+    for groups in [&without[..], GROUPS_CLAUDE_CODE] {
+        for (marks, field) in [
+            (
+                json!({"notice": true, "speaks_for": {"agent_id": "agent-a"}}),
+                "notice",
+            ),
+            (
+                json!({"speaks_for": {"agent_id": "agent-a", "name": "Ada"}}),
+                "speaks_for.name",
+            ),
+        ] {
+            let refused = super::send::message_marks(&owner(), groups, marks.as_object().unwrap())
+                .unwrap_err();
+            assert_eq!(refused.detail.unwrap()["field"], field, "{marks}");
+        }
+    }
+}
+
+/// On a runner declaring `notice_with_speaks_for`, an agent's words relayed as a notice,
+/// and an agent's named brief, are accepted, stored with the agent's name on the send's
+/// record, and served with it on reads with display facts, raw history and display rows,
+/// never in the stored message or a default read.
+#[tokio::test]
+async fn a_relayed_agent_notice_is_served_with_the_agents_name() {
+    for (prompt, marks) in [
+        (
+            "relayed wake",
+            json!({"notice": true, "speaks_for": {"agent_id": "agent-a", "name": "Ada"}}),
+        ),
+        (
+            "named brief",
+            json!({"speaks_for": {"agent_id": "agent-a", "name": "Ada"}}),
+        ),
+    ] {
+        let f = fixture();
+        f.call(&owner(), "session.send", marked(prompt, "a", marks.clone()))
+            .await
+            .unwrap_or_else(|refusal| panic!("{marks} refused: {refusal:?}"));
+        f.host.answer(&f.host.only(), "done");
+        let (facts, plain, history, row) = served(&f, prompt).await;
+        for surface in [&facts, &history, &row] {
+            assert_eq!(surface["speaks_for"], marks["speaks_for"], "{surface}");
+            assert_eq!(surface.get("notice"), marks.get("notice"), "{surface}");
+        }
+        assert!(plain.get("speaks_for").is_none() && plain.get("notice").is_none());
+        assert!(!plain.to_string().contains("Ada"), "{plain}");
+        let sends: Vec<Value> = f
+            .runner
+            .store
+            .read(&owner().session_ref().unwrap(), |tx| tx.sends())
+            .unwrap();
+        let stored = sends
+            .iter()
+            .find(|send| send["send_id"].as_str().unwrap().contains("\"a\""))
+            .unwrap_or_else(|| panic!("no send a: {sends:?}"));
+        assert_eq!(stored["marks"], marks, "{stored}");
+    }
+}
+
+/// The agent's name is part of a send's retry identity, as the whole `speaks_for` member
+/// is: a resend under the same `send_id` whose name was changed, added or removed is
+/// another send, refused `send_id_reuse` naming `speaks_for` before anything is written,
+/// and the identical resend replays the first answer.
+#[tokio::test]
+async fn a_resend_whose_agent_name_differs_is_another_send() {
+    let named = |name: Option<&str>| {
+        let mut marks = json!({"notice": true, "speaks_for": {"agent_id": "agent-a"}});
+        if let Some(name) = name {
+            marks["speaks_for"]["name"] = json!(name);
+        }
+        marks
+    };
+    for (first, resent) in [
+        (named(Some("Ada")), named(Some("Bea"))),
+        (named(None), named(Some("Ada"))),
+        (named(Some("Ada")), named(None)),
+    ] {
+        let f = fixture();
+        let answer = f
+            .call(
+                &owner(),
+                "session.send",
+                marked("relayed", "r", first.clone()),
+            )
+            .await
+            .unwrap();
+        // The turn ends first, so only the resend could change what is written.
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&owner().session_ref().unwrap()).await;
+        f.call(&owner(), "session.head", json!({})).await.unwrap();
+        let before = written(&f);
+        let refused = f
+            .call(
+                &owner(),
+                "session.send",
+                marked("relayed", "r", resent.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, errors::SEND_ID_REUSE, "{resent}: {refused:?}");
+        assert_eq!(refused.detail.unwrap()["field"], "speaks_for", "{resent}");
+        assert_eq!(written(&f), before, "{resent}");
+        let replayed = f
+            .call(
+                &owner(),
+                "session.send",
+                marked("relayed", "r", first.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replayed["run_id"], answer["run_id"], "{first}");
+    }
 }

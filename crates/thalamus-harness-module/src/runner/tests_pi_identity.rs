@@ -36,6 +36,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "run_tool_calls",
         "notices",
         "message_marks",
+        "notice_with_speaks_for",
         "notice_keep",
         "tag_read",
         "head_selection",

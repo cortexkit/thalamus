@@ -532,6 +532,7 @@ async fn a_notice_in_flight_when_the_process_stopped_goes_again_with_its_events(
             None,
             super::Facts::conditions(&facts(), &entries(), None, &Default::default()),
             None,
+            false,
         );
         assert!(stored.outbox.in_flight);
         store.put("s1", &stored).unwrap();
@@ -575,6 +576,7 @@ async fn a_notice_left_in_flight_is_released_even_when_nothing_is_saved_first() 
             None,
             super::Facts::conditions(&facts(), &entries(), None, &Default::default()),
             None,
+            false,
         );
         assert!(stored.outbox.in_flight);
         store.put("s1", &stored).unwrap();

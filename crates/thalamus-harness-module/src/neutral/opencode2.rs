@@ -123,6 +123,7 @@ pub fn entry(
             if let Some(notice) = known.notices.get(id) {
                 entry = entry.with_notice(notice.clone());
             }
+            entry.speaks_for = known.speaks_for.get(id).cloned();
         }
         "assistant" => {
             if let Some(usage) = usage(&row["tokens"]) {
@@ -137,12 +138,13 @@ pub fn entry(
     Ok(Some(entry))
 }
 
-/// What mapping message `mid` to `entry` read from `known`: its notice origin and the
-/// view its reply was written under, and the sends delivered with each tool call's
-/// result, by the key [`tool`] reads them under.
+/// What mapping message `mid` to `entry` read from `known`: its notice origin, the agent
+/// it speaks for and the view its reply was written under, and the sends delivered with
+/// each tool call's result, by the key [`tool`] reads them under.
 pub fn inputs<'a>(mid: &str, entry: Option<&Entry>, known: &'a Known) -> InputsRef<'a> {
     InputsRef {
         notice: known.notices.get(mid),
+        speaks_for: known.speaks_for.get(mid),
         generated_under: known.generated_under.get(mid),
         calls: tool_parts(entry)
             .map(|(_, call_id)| (known.delivered.get(&call_key(mid, call_id)), None))

@@ -298,6 +298,9 @@ LOCAL_HOST_BINARY = {
     # marked notice (core's inbox bundles), steered in, started on an idle session or
     # ridden on a tool result, reach session.entries as notices naming the owner.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_the_owners_notices_reach_compaction_as_notices",
+    # Another agent's words relayed as a notice reach a compaction provider that declares
+    # compaction-entry-speaks-for/v1 with the agent named on their entry.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_relayed_agent_notice_reaches_compaction_as_the_agents_words",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_display_rows_name_each_messages_sender",
     # Each module-sent message names its send's own key beside its sender on opted-in
     # reads and raw history, and an unkeyed send from a plan-named sender is refused.

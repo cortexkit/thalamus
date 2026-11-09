@@ -142,16 +142,19 @@ pub(crate) const DELIVERY_AWAITING_BINDING: &str = "SELECT EXISTS(SELECT 1 \
 /// [`Tx::delivered_messages`]'s query for one message. `CROSS JOIN` keeps the delivery as
 /// the outer loop: the other order walks every send of the session. `+d.id` drops the
 /// column's text affinity, without which SQLite can't match the send index's expression
-/// and reads every send of the session for each delivery. The last column is the send's
+/// and reads every send of the session for each delivery. The fifth column is the send's
 /// `notice` mark, counted only on a record that says it counts (`notice_maps`): a record
 /// written before that field existed reads as unmarked, so its message maps as it did.
+/// The last is the send's `speaks_for` mark as stored (JSON), on every record that has
+/// one, however old: the mark has been kept since sends could carry it.
 pub(crate) const DELIVERED_MESSAGE: &str =
     "SELECT json_extract(d.receipt,'$.host_metadata.message_id'), \
      COALESCE(json_extract(s.record,'$.sender'),json_extract(s.record,'$.ordered.sender')), \
      json_extract(s.record,'$.ordered.template'), \
      COALESCE(json_extract(s.record,'$.marks.keep'),0), \
      COALESCE(json_extract(s.record,'$.marks.notice'),0) \
-     AND COALESCE(json_extract(s.record,'$.notice_maps'),0) \
+     AND COALESCE(json_extract(s.record,'$.notice_maps'),0), \
+     json_extract(s.record,'$.marks.speaks_for') \
      FROM harness_delivery d INDEXED BY harness_delivery_message \
      CROSS JOIN harness_runner_send s INDEXED BY harness_runner_send_delivery \
      WHERE json_extract(d.receipt,'$.host_metadata.message_id')=?2 \
@@ -863,27 +866,38 @@ impl Tx<'_> {
         })
     }
     /// The deliveries that wrote any of `mids`, each with its send's sender, template,
-    /// keep mark and whether its notice mark counts for mapping. It reads only those
-    /// messages' deliveries, through the index of deliveries by the message they wrote,
-    /// so its cost follows `mids`, not every send the session had.
+    /// keep mark and whether its notice mark counts for mapping, and beside it the
+    /// send's `speaks_for` mark, when it has one. It reads only those messages'
+    /// deliveries, through the index of deliveries by the message they wrote, so its cost
+    /// follows `mids`, not every send the session had.
     pub(crate) fn delivered_messages(
         &self,
         mids: &[&str],
-    ) -> rusqlite::Result<Vec<super::DeliveredMessage>> {
+    ) -> rusqlite::Result<
+        Vec<(
+            super::DeliveredMessage,
+            Option<cortexkit_role_llm_runner::message_marks::SpeaksFor>,
+        )>,
+    > {
         let mut out = Vec::new();
         let mut statement = self.tx.prepare_cached(DELIVERED_MESSAGE)?;
         for mid in mids {
             let rows = statement.query_map(params![self.session_ref, mid], |row| {
                 Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
+                    (
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ),
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })?;
             for row in rows {
-                out.push(row?);
+                let (delivered, speaks_for) = row?;
+                let speaks_for = speaks_for.map(|mark| decode(&mark)).transpose()?;
+                out.push((delivered, speaks_for));
             }
         }
         Ok(out)

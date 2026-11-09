@@ -6,26 +6,24 @@ the provider's byte for byte. The plugin's tests also check, through it, that th
 the module sends list the same parts and rides the library plans (`plan_at`).
 
 - Source: `cortexkit-compaction-view-wasm` 0.1.1 from `cortexkit/commons` commit
-  `e2bf7368c6779c238d95793d81020f557e86e94b` (the commit tagged
-  `cortexkit-compaction-view-wasm-v0.1.1` and `cortexkit-compaction-view-v0.2.0`), built
-  there with that checkout's `Cargo.lock`. It builds on `cortexkit-compaction-view` 0.2.0,
-  the version the module's `Cargo.toml` pins. 0.2.0 takes compaction 0.3.0, whose ride
-  forms gain `turn_system_cleared`, and adds the `cleared_ride` function: how a ride
-  delivered in a given form renders on the session's current route (a cleared ride
-  renders cleared on a route that clears it at the next user message and is left out on
-  any other; every other form renders as before). It changes no `PLAN_VERSION` (3), no
-  earlier rendering test vector (input views with the exact request bytes each must
-  render) and no pinned rendering checksum: run through this build and the previous one
-  (sha256 `b72a462cfa1ceccd66e442f57c34a3c8609d8f268593745aff2b58465df40899`), the
-  library's 107 earlier vectors give byte-identical answers, and this build answers all
-  110 of its vectors as listed.
-- `compaction_view.wasm`: sha256 `9a986a9746bb831d467809c794fb12ffa1a7a1b6a992b24d3f6692ab3745d2e1`,
+  `f2c0ac65d33be30bd1a2cdc6440ebdc906df8d71` (the commit tagged
+  `cortexkit-compaction-view-v0.2.1` and `cortexkit-role-compaction-v0.3.3`; the wasm
+  crate itself is unchanged since its 0.1.1 tag), built there with that checkout's
+  `Cargo.lock`. It builds on `cortexkit-compaction-view` 0.2.1, the version the module's
+  `Cargo.toml` pins. 0.2.1 takes compaction 0.3.3, whose entries may carry an optional
+  `speaks_for` (whose words a relayed message carries), outside every checksum; the
+  library itself adds nothing. It changes no `PLAN_VERSION` (3), no rendering test
+  vector (input views with the exact request bytes each must render) and no pinned
+  rendering checksum: run through this build and the previous one (sha256
+  `9a986a9746bb831d467809c794fb12ffa1a7a1b6a992b24d3f6692ab3745d2e1`), all 110 of the
+  library's vectors give byte-identical answers, and this build answers all 110 as listed.
+- `compaction_view.wasm`: sha256 `06cd2093a303d43f1c8e90883e9a2bea4d27f06de0dc302338cc25b7f85369c3`,
   built on the Linux build server with rustc 1.99.0. The module embeds the source
   paths of the crates it takes from crates.io, under the build's cargo home (there
   `/motor-home/cargo`), so a build with another cargo home gives other bytes. The same
-  steps at the previous source commit (`b52b6aa37351eec9fb439884fd8e192813d4be59`)
+  steps at the previous source commit (`e2bf7368c6779c238d95793d81020f557e86e94b`)
   still give the previous build's bytes (sha256
-  `b72a462cfa1ceccd66e442f57c34a3c8609d8f268593745aff2b58465df40899`), so the build
+  `9a986a9746bb831d467809c794fb12ffa1a7a1b6a992b24d3f6692ab3745d2e1`), so the build
   environment is unchanged.
 - `index.mjs`: the crate's own loader (`js/index.mjs`), unchanged, sha256
   `8153c52bb1343df08d5e59a9723f9cee45bb9c161ef6c7087722a0d8fd495855`.

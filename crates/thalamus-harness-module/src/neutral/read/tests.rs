@@ -1,5 +1,5 @@
 use cortexkit_role_compaction::part::PartBody;
-use cortexkit_role_compaction::read::{Detail, Entry, ReadRequest, Select};
+use cortexkit_role_compaction::read::{Detail, Entry, ReadRequest, Select, SpeaksFor};
 use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_compaction::view::AppliedView;
 use serde_json::json;
@@ -9,6 +9,11 @@ use crate::neutral::counts::{carries_counts, Cache};
 use crate::neutral::{number, opencode2, Known};
 
 fn entries() -> Vec<Entry> {
+    entries_with(&Known::default())
+}
+
+/// [`entries`], mapped with what the runner knows of their messages.
+fn entries_with(known: &Known) -> Vec<Entry> {
     let messages: Vec<_> = (1..=4)
         .flat_map(|n| {
             [
@@ -22,7 +27,7 @@ fn entries() -> Vec<Entry> {
             ]
         })
         .collect();
-    let mut entries = opencode2::entries(&messages, 1, &Known::default()).unwrap();
+    let mut entries = opencode2::entries(&messages, 1, known).unwrap();
     number(0, &mut entries);
     entries
 }
@@ -51,6 +56,7 @@ fn a_page_after_an_ordinal_stops_within_its_budget_and_says_where_to_continue() 
             Some(one * 2),
         ),
         None,
+        false,
     );
     let ordinals: Vec<u64> = page.entries.iter().map(|entry| entry.ordinal).collect();
     assert_eq!(ordinals, [2, 3], "the third would go past the budget");
@@ -70,6 +76,7 @@ fn a_page_after_an_ordinal_stops_within_its_budget_and_says_where_to_continue() 
             Some(1),
         ),
         None,
+        false,
     );
     assert_eq!(
         tiny.entries.len(),
@@ -88,6 +95,7 @@ fn a_page_after_an_ordinal_stops_within_its_budget_and_says_where_to_continue() 
             None,
         ),
         None,
+        false,
     );
     assert_eq!((end.entries.len(), end.next_after), (2, None));
 }
@@ -106,6 +114,7 @@ fn compact_parts_leave_out_tool_output_and_reasoning_and_keep_their_checksums() 
             None,
         ),
         None,
+        false,
     );
     assert_eq!(page.entries.len(), 1);
     let compact = &page.entries[0];
@@ -136,6 +145,7 @@ fn a_read_by_tags_finds_the_messages_holding_them_and_the_head_names_the_view() 
             None,
         ),
         None,
+        false,
     );
     let mids: Vec<&str> = page
         .entries
@@ -164,13 +174,13 @@ fn a_page_carrying_counts_names_their_family() {
         )
     };
     for detail in [Detail::Full, Detail::Compact] {
-        let page = read(&entries, None, &all(detail), Some(&counting));
+        let page = read(&entries, None, &all(detail), Some(&counting), false);
         assert!(page.entries.iter().all(carries_counts), "{page:?}");
         let sent = serde_json::to_value(&page).unwrap();
         assert_eq!(sent["token_family"], "claude-v5/1", "{sent}");
         assert_eq!(sent["token_family_exact"], true, "{sent}");
     }
-    let uncounted = read(&entries, None, &all(Detail::Full), None);
+    let uncounted = read(&entries, None, &all(Detail::Full), None, false);
     assert_eq!(uncounted.token_family, None);
     let empty = read(
         &entries,
@@ -183,6 +193,60 @@ fn a_page_carrying_counts_names_their_family() {
             None,
         ),
         Some(&counting),
+        false,
     );
     assert_eq!((empty.token_family, empty.token_family_exact), (None, None));
+}
+
+/// A message a send marked as an agent's words is served with that agent, its name
+/// included, only to a provider that declared `compaction-entry-speaks-for/v1` at its last
+/// Setup. To any other provider the page is byte for byte the page of the same messages
+/// mapped with no mark, in full and compact form, a size-bounded page's cut included. The
+/// mark is in no checksum, so the entry's digest is the unmarked entry's either way.
+#[test]
+fn a_page_names_the_agent_a_message_speaks_for_only_to_a_provider_that_declared_it() {
+    let plain = entries();
+    let mut known = Known::default();
+    known
+        .speaks_for
+        .insert("u2".into(), SpeaksFor::new("agent-a").with_name("Ada"));
+    let marked = entries_with(&known);
+    assert_eq!(marked[2].mid, "u2");
+    let one = serde_json::to_vec(&plain[1]).unwrap().len() as u64;
+    let all = |detail, max_bytes| {
+        request(
+            Select::After {
+                after_ordinal: None,
+                limit: None,
+            },
+            detail,
+            max_bytes,
+        )
+    };
+    for detail in [Detail::Full, Detail::Compact] {
+        let declared =
+            serde_json::to_value(read(&marked, None, &all(detail, None), None, true)).unwrap();
+        let served: Vec<_> = declared["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.get("speaks_for").is_some())
+            .collect();
+        assert_eq!(served.len(), 1, "{declared}");
+        assert_eq!(served[0]["mid"], "u2", "{declared}");
+        assert_eq!(
+            served[0]["speaks_for"],
+            json!({"agent_id": "agent-a", "name": "Ada"}),
+            "{declared}"
+        );
+        assert_eq!(served[0]["digest"], json!(plain[2].digest), "{declared}");
+        for max_bytes in [None, Some(one * 2)] {
+            let request = all(detail, max_bytes);
+            assert_eq!(
+                serde_json::to_vec(&read(&marked, None, &request, None, false)).unwrap(),
+                serde_json::to_vec(&read(&plain, None, &request, None, false)).unwrap(),
+                "{detail:?} {max_bytes:?}"
+            );
+        }
+    }
 }
