@@ -965,6 +965,17 @@ fn logs(root: &Path) -> String {
     out
 }
 
+/// The scheduling state letter of process `pid` (`R`, `S`, `T` for stopped, ...).
+fn process_state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .next()?
+        .chars()
+        .next()
+}
+
 /// Every orphan the module's inventory sweeps reported, by recorded pid, from its health
 /// metrics (`host_orphans`).
 fn orphans(health: &Value) -> Vec<u64> {
@@ -974,6 +985,17 @@ fn orphans(health: &Value) -> Vec<u64> {
         .flatten()
         .filter_map(|report| report["recorded"]["pid"].as_u64())
         .collect()
+}
+
+/// Whether the module's health, as the daemon probes it, is degraded and names hosted head
+/// `name` as unknown among its degraded hosts (`host_errors`).
+fn names_unknown(health: &Value, name: &str) -> bool {
+    health["status"]
+        .as_str()
+        .is_some_and(|status| status.eq_ignore_ascii_case("degraded"))
+        && health["metrics"]["host_errors"][format!("pi-head:{name}")]
+            .as_str()
+            .is_some_and(|error| error.contains(&format!("hosted Pi head {name} is unknown")))
 }
 
 /// Case 1, the process half: a hosted Pi head started from the listing outlives a module
@@ -1033,4 +1055,102 @@ async fn a_killed_module_comes_back_to_the_same_hosted_pi_head() {
         head.record().unwrap().holder.identity,
         before.holder.identity
     );
+}
+
+/// Case 3, the process half: a start that finds a head's holder paused (SIGSTOP) waits at
+/// most its hello bound for it, on every holder at once, and leaves the head Unknown:
+/// health, read through the daemon, is degraded naming each head; no second Pi starts and
+/// the paused heads' Pis aren't signalled. Once the holders resume, the module asks them
+/// again and adopts both heads, still with one Pi each. The hello bound and the re-ask
+/// interval are shortened through the test override (`THALAMUS_TEST_HOLDER_OVERRIDE`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the pinned daemon and real OpenCode 2, Claude Code and Pi; linux-kit.sh's restart-survival step stages them"]
+async fn a_start_leaves_paused_holders_unknown_within_one_bound_and_starts_no_second_pi() {
+    const HELLO_WAIT: Duration = Duration::from_secs(8);
+    let mock = Mock::start();
+    let rig = Rig::start_with_env(
+        "restart-survival-case-3",
+        pi_config(),
+        json!({"THALAMUS_TEST_HOLDER_OVERRIDE": json!({
+            "hello_wait_ms": HELLO_WAIT.as_millis() as u64, "reask_ms": 2000,
+        }).to_string()}),
+    )
+    .await;
+    let data = rig.module_data().await;
+    let heads = [
+        rig.add_head(&data, &mock, "first"),
+        rig.add_head(&data, &mock, "second"),
+    ];
+    let mut befores = Vec::new();
+    for head in &heads {
+        befores.push(head.running().await);
+    }
+    for before in &befores {
+        assert!(signal_process(&before.holder.identity, libc::SIGSTOP).unwrap());
+    }
+    let module = rig.module().await;
+    assert!(signal_process(&module, KILL).unwrap(), "{module:?}");
+    rig.module_other_than(Some(&module)).await;
+    let started = Instant::now();
+    // Each head is named Unknown within one hello bound of the start, not one per holder.
+    rig.health_until("both paused heads named unknown", 60, |health| {
+        names_unknown(health, "first") && names_unknown(health, "second")
+    })
+    .await;
+    let named = started.elapsed();
+    assert!(
+        named < HELLO_WAIT * 2 - Duration::from_secs(2),
+        "the start waited on the paused holders one after another: {named:?}"
+    );
+    for (head, before) in heads.iter().zip(&befores) {
+        let pi = before.host.clone().unwrap().identity;
+        assert_eq!(
+            read_identity(pi.pid).unwrap(),
+            Some(pi.clone()),
+            "{}'s Pi was replaced",
+            head.name
+        );
+        assert_ne!(
+            process_state(pi.pid),
+            Some('T'),
+            "{}'s Pi was stopped",
+            head.name
+        );
+        assert_eq!(
+            head.pis(&rig.module_exe),
+            [pi.pid],
+            "a second Pi started for {}",
+            head.name
+        );
+        assert_eq!(
+            head.record().unwrap().highest_generation,
+            before.highest_generation,
+            "{}'s paused holder was attached",
+            head.name
+        );
+    }
+
+    for before in &befores {
+        assert!(signal_process(&before.holder.identity, libc::SIGCONT).unwrap());
+    }
+    for (head, before) in heads.iter().zip(&befores) {
+        let after = head
+            .until("the resumed holder to be adopted", 60, |record| {
+                record.highest_generation > before.highest_generation
+            })
+            .await;
+        assert_eq!(after.holder.identity, before.holder.identity);
+        let pi = before.host.clone().unwrap().identity;
+        assert_eq!(read_identity(pi.pid).unwrap(), Some(pi.clone()));
+        assert_eq!(
+            head.pis(&rig.module_exe),
+            [pi.pid],
+            "a second Pi started for {}",
+            head.name
+        );
+    }
+    rig.health_until("the adopted heads no longer named unknown", 60, |health| {
+        !names_unknown(health, "first") && !names_unknown(health, "second")
+    })
+    .await;
 }
