@@ -1,7 +1,7 @@
 # Harness llm-runner private-daemon conformance
 
-`real_runner_conformance` (`tests/live.rs`) runs the published
-`cortexkit-role-llm-runner-conformance = 0.17.36` kit against the real
+`real_runner_conformance` (`tests/live.rs`) runs the
+`cortexkit-role-llm-runner-conformance = 0.17.38` kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
 on a stock OpenCode **2.2.3** server. It is an opt-in, Linux-only test (`#[ignore]`d,
 and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
@@ -66,7 +66,13 @@ The owner's scope also admits `conformance-sender` as a carrier to the harness, 
 can open a non-owner's route under the owner's plain scope. The output-reference plans
 name `conformance-compaction` as their compaction provider. It answers Setup `ready`,
 acknowledges notices and brings no view, so those sessions' requests show part
-numbers. A part's number is read from the captured model requests (the plugin's `§N§ `
+numbers. The kit's three compaction plan-change cases (`compaction_add_takes_effect_next_run`,
+`compaction_remove_is_refused`, `compaction_switch_accept_or_refuse`) take their plans
+from the adapter's `compaction_change_plan` and `compaction_switch_plan`: the default
+plan with the same provider under preset `conformance`, and, for the switch, under preset
+`conformance-switched`, which the provider serves alike. The runner accepts adding the
+item to an uncompacted session from its next run and refuses removing or switching it
+(`invalid_params` at `plan.compaction_item`). No other case's plan names an item. A part's number is read from the captured model requests (the plugin's `§N§ `
 prefix, `tests/support/shown.rs`). A part no request has shown yet, such as a run's
 final reply, takes its number from `session.entries`, read over a route the daemon
 attests as `conformance-compaction`, as the session's compaction provider would read it.
@@ -162,8 +168,12 @@ OpenCode or daemon:
 
 ## Status
 
-No full-suite result against OpenCode 2.2.3 and kit 0.17.36 is recorded here; run the
+No full-suite result against OpenCode 2.2.3 and kit 0.17.38 is recorded here; run the
 kit before quoting a verdict.
+
+Kit 0.17.38 is not on crates.io yet. Until it is, `Cargo.lock` still records 0.17.36,
+so the `--locked` commands below fail; a run takes the kit from a packaged `.crate` of
+the unpublished source instead.
 
 The workspace's own checks:
 
