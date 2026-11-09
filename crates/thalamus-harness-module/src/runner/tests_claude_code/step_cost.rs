@@ -202,6 +202,8 @@ fn request_line(id: &str, base: Option<&str>, keep: usize, tail: &[String], at: 
 struct History {
     turns: usize,
     next: usize,
+    /// How many entries one request line journals ([`CHUNK`] in the measurement).
+    chunk: usize,
     /// The newest request line's id and how many messages that request carried.
     previous: Option<(String, usize)>,
     /// The hashes of the messages since that request.
@@ -210,9 +212,15 @@ struct History {
 
 impl History {
     fn new(size: usize) -> Self {
+        Self::journalled_every(size, CHUNK)
+    }
+
+    /// A history of `size` entries whose request lines journal every `chunk` entries.
+    fn journalled_every(size: usize, chunk: usize) -> Self {
         Self {
             turns: size / 4,
             next: 0,
+            chunk,
             previous: None,
             tail: Vec::new(),
         }
@@ -224,7 +232,7 @@ impl History {
         if self.next == self.turns {
             return None;
         }
-        let mut text = String::with_capacity(CHUNK * 600);
+        let mut text = String::with_capacity(self.chunk * 600);
         let mut push = |line: &str| {
             text.push_str(line);
             text.push('\n');
@@ -243,7 +251,8 @@ impl History {
             let returned = result(n, pad);
             push(&user_row(&format!("u{n}r"), &returned, &stamps.next()));
             self.tail.push(message_hash(&returned));
-            let journalled = (4 * self.next).is_multiple_of(CHUNK) || self.next == self.turns;
+            let journalled =
+                (4 * self.next).is_multiple_of(self.chunk) || self.next == self.turns;
             let mut request = None;
             if journalled {
                 let id = format!("history-{n}");
@@ -1030,4 +1039,136 @@ async fn claude_code_step_cost_at_1k_150k_and_500k_entries() {
     std::fs::write(out.join("SHA256SUMS"), sums).unwrap();
     eprintln!("{summary}");
     eprintln!("claude code step cost: raw data in {}", out.display());
+}
+
+/// The pieces of a session file laid out as the measurement writes one, without a runner:
+/// a history of `size` entries journalled every `chunk` entries ([`History`]), the
+/// compaction marker's lines as [`Measured::open`] writes them, then `steps` model steps
+/// after it as [`Measured::step`] writes them, each step's request and its answer a piece
+/// of their own.
+fn measured_file(size: usize, chunk: usize, steps: usize) -> Vec<String> {
+    let pad = "x".repeat(PAD);
+    let mut stamps = Stamps::default();
+    let mut history = History::journalled_every(size, chunk);
+    let mut pieces = Vec::new();
+    while let Some(piece) = history.piece(&pad, &mut stamps) {
+        pieces.push(piece);
+    }
+    let lines = |lines: Vec<String>| {
+        lines
+            .into_iter()
+            .map(|line| line + "\n")
+            .collect::<String>()
+    };
+    let text = marker::text("step-cost-marker", 1);
+    let boundary = format!("boundary-{size}");
+    let says = |text: &str| json!({"role": "user", "content": text});
+    pieces.push(lines(vec![
+        json!({"parentUuid": null, "type": "system", "subtype": "compact_boundary",
+            "uuid": boundary, "timestamp": stamps.next(), "content": "Conversation compacted"})
+        .to_string(),
+        json!({"parentUuid": boundary, "type": "user", "uuid": format!("{boundary}-marker"),
+            "timestamp": stamps.next(), "message": says(&text)})
+        .to_string(),
+        user_row(
+            &format!("{boundary}-caveat"),
+            &says(marker::CAVEAT),
+            &stamps.next(),
+        ),
+        user_row(
+            &format!("{boundary}-command"),
+            &says(&marker::command_record(&text)),
+            &stamps.next(),
+        ),
+        user_row(
+            &format!("{boundary}-stdout"),
+            &says(marker::COMPACTED),
+            &stamps.next(),
+        ),
+    ]));
+    let mut after: Vec<Value> = Vec::new();
+    let mut request: Option<(String, usize)> = None;
+    let mut n = size / 4;
+    for step in 0..steps {
+        let id = format!("step-{size}-{step}");
+        let after_call = after.last().is_some_and(|last| {
+            last["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
+        });
+        let (message, uuid) = if after_call {
+            (result(n, &pad), format!("u{n}r"))
+        } else {
+            (prompt(n, &pad), format!("u{n}p"))
+        };
+        let mut asked = vec![user_row(&uuid, &message, &stamps.next())];
+        match request.take() {
+            None => {
+                let first = merged(&text, &message);
+                asked.push(blob(&first));
+                asked.push(request_line(
+                    &id,
+                    None,
+                    0,
+                    &[message_hash(&first)],
+                    &stamps.next(),
+                ));
+                after.push(first);
+            }
+            Some((base, keep)) => {
+                let answered = message_hash(after.last().unwrap());
+                asked.push(request_line(
+                    &id,
+                    Some(&base),
+                    keep,
+                    &[answered, message_hash(&message)],
+                    &stamps.next(),
+                ));
+                after.push(message);
+            }
+        }
+        request = Some((id.clone(), after.len()));
+        pieces.push(lines(asked));
+        let (answer, mid) = if after_call {
+            (reply(n, &pad), answer_id(n, 'b'))
+        } else {
+            (calling(n), answer_id(n, 'a'))
+        };
+        pieces.push(lines(answer_rows(&mid, Some(&id), &answer, &stamps.next())));
+        after.push(answer);
+        if after_call {
+            n += 1;
+        }
+    }
+    pieces
+}
+
+/// The session files this measurement writes read alike through the journal's settled
+/// indexes and by the whole-history computation they replaced
+/// (`claude_code::journal::lockstep_tests`): every read the measured parts make (the
+/// entries, the transcript after an entry, which entries a request's messages are, what
+/// the marker cut off) compared after each piece of the file is written. The history is
+/// journalled every 300 entries rather than 10,000 so that it has more than one request
+/// line.
+#[test]
+fn the_measured_session_files_read_alike_through_the_journals_indexes() {
+    use crate::claude_code::journal::lockstep_tests::Lockstep;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let mut readers = Lockstep::new(&path, 7);
+    let pieces = measured_file(1_200, 300, 8);
+    for (number, piece) in pieces.iter().enumerate() {
+        append_text(&path, piece);
+        readers.refresh();
+        readers.check(&format!("the measured session, piece {}", number + 1), 3);
+    }
+    assert_eq!(readers.repeated_ids, 0);
+    let entries = readers.indexed.entries(true).unwrap();
+    assert_eq!(
+        entries.len(),
+        1_200 + 2 * 8,
+        "the history, and each step's message and answer"
+    );
+    eprintln!("{} reads compared", readers.compared);
 }

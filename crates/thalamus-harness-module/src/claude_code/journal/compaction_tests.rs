@@ -22,7 +22,7 @@ pub(crate) fn hash(message: &Value) -> String {
 
 /// Claude Code's empty `system` message, as every request after a launch's first prompt
 /// carries it.
-fn system() -> Value {
+pub(super) fn system() -> Value {
     json!({"role": "system", "content": [], "output_config": {"effort": "medium"}})
 }
 
@@ -37,7 +37,7 @@ impl SessionFile {
     }
 
     /// A user row under `uuid`, child of `parent`.
-    fn user(&mut self, uuid: &str, parent: Option<&str>, content: Value) {
+    pub(super) fn user(&mut self, uuid: &str, parent: Option<&str>, content: Value) {
         let at = self.tick();
         self.push(
             json!({"parentUuid": parent, "type": "user", "uuid": uuid, "timestamp": at,
@@ -46,7 +46,7 @@ impl SessionFile {
     }
 
     /// An answer's row (one per block, as Claude Code writes them), for request `request`.
-    fn answer(&mut self, id: &str, request: &str, blocks: &[Value]) {
+    pub(super) fn answer(&mut self, id: &str, request: &str, blocks: &[Value]) {
         for block in blocks {
             let at = self.tick();
             // Members in Claude Code's order, not sorted: what the wire bytes keep.
@@ -60,7 +60,7 @@ impl SessionFile {
 
     /// A request blob, its message's members in Claude Code's order: role, content, then
     /// any other.
-    fn blob(&mut self, message: &Value) {
+    pub(super) fn blob(&mut self, message: &Value) {
         let mut members = vec![
             format!("\"role\":{}", message["role"]),
             format!("\"content\":{}", message["content"]),
@@ -77,7 +77,7 @@ impl SessionFile {
         ));
     }
 
-    fn request(&mut self, id: &str, base: Option<&str>, keep: usize, tail: &[&Value]) {
+    pub(super) fn request(&mut self, id: &str, base: Option<&str>, keep: usize, tail: &[&Value]) {
         let at = self.tick();
         let tail: Vec<String> = tail.iter().map(|message| hash(message)).collect();
         self.push(
@@ -89,7 +89,7 @@ impl SessionFile {
     /// `/compact <marker>` as Claude Code 2.1.318 stores it once the module's Claude Code
     /// plugin answered the command's hook with the marker: the boundary, the marker's row,
     /// and the command's three records.
-    fn compact(&mut self, boundary: &str, marker: &str) {
+    pub(super) fn compact(&mut self, boundary: &str, marker: &str) {
         let at = self.tick();
         self.push(
             json!({"parentUuid": null, "type": "system", "subtype": "compact_boundary",
@@ -133,21 +133,21 @@ fn ordered(block: &Value) -> String {
     }
 }
 
-fn text(text: &str) -> Value {
+pub(super) fn text(text: &str) -> Value {
     json!({"type": "text", "text": text})
 }
 
-fn assistant(blocks: &[Value]) -> Value {
+pub(super) fn assistant(blocks: &[Value]) -> Value {
     json!({"role": "assistant", "content": blocks})
 }
 
-fn user(content: Value) -> Value {
+pub(super) fn user(content: Value) -> Value {
     json!({"role": "user", "content": content})
 }
 
 /// The first message Claude Code sends after `marker`, merged with the command's records
 /// and the next prompt.
-fn merged(marker: &str, prompt: &str) -> Value {
+pub(super) fn merged(marker: &str, prompt: &str) -> Value {
     user(json!([
         text(&format!("{marker}\n")),
         text(&format!("{}\n", marker::CAVEAT)),

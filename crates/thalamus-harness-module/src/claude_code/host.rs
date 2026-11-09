@@ -248,10 +248,16 @@ impl Live {
 }
 
 /// What this host handed the runner of a session's history, as the journal named it:
-/// each entry's id fingerprint, and the newest id. A pass whose journal still begins
-/// with these, while the runner's newest entry is still the last of them, takes in only
-/// what follows, without reading the runner's whole entry index.
+/// how many entries, how many of those were settled history then (which the journal
+/// never renames nor moves), each later entry's id fingerprint, and the newest id. A pass
+/// whose journal still begins with these, while the runner's newest entry is still the
+/// last of them, takes in only what follows, without reading the runner's whole entry
+/// index. Only the entries since the settled ones are fingerprinted and compared, so a
+/// pass costs time in proportion to the history since the newest compaction boundary,
+/// never the whole history.
 struct Handed {
+    len: usize,
+    settled: usize,
     prints: Vec<u64>,
     newest: Option<String>,
 }
@@ -340,23 +346,69 @@ fn took(
 }
 
 impl Handed {
-    fn of(entries: &[super::journal::EntryRef]) -> Self {
+    /// What handing the runner every entry of `history` hands it, each entry named as
+    /// `named` says.
+    fn of(history: &super::journal::HistoryView, named: Named) -> Self {
+        let len = history.len();
+        let settled = history.settled_len().min(len);
         Self {
-            prints: entries
-                .iter()
-                .map(|entry| fingerprint(&format!("{}/{}", entry.mid, entry.body_hash)))
+            len,
+            settled,
+            prints: (settled..len)
+                .map(|at| entry_print(history, named, at))
                 .collect(),
-            newest: entries.last().map(|entry| entry.mid.clone()),
+            newest: len
+                .checked_sub(1)
+                .map(|last| named.mid(history, last).to_owned()),
         }
     }
 
-    /// Whether the journal's `entries` begin with what was handed.
-    fn begins(&self, entries: &[super::journal::EntryRef]) -> bool {
-        entries.len() >= self.prints.len()
-            && entries.iter().zip(&self.prints).all(|(entry, print)| {
-                fingerprint(&format!("{}/{}", entry.mid, entry.body_hash)) == *print
-            })
+    /// Whether the journal's `history` begins with what was handed. The entries that were
+    /// settled when handed still are, unchanged; only the later ones are compared.
+    fn begins(&self, history: &super::journal::HistoryView, named: Named) -> bool {
+        history.len() >= self.len
+            && (self.settled..self.len)
+                .zip(&self.prints)
+                .all(|(at, print)| entry_print(history, named, at) == *print)
     }
+}
+
+/// Which id a pass hands an entry under: its id, or, for tests following a session as
+/// builds before provider message ids did, its hash id ([`HASH_IDS`]).
+#[derive(Clone, Copy)]
+struct Named {
+    hash_ids: bool,
+}
+
+impl Named {
+    fn mid<'a>(self, history: &'a super::journal::HistoryView, at: usize) -> &'a str {
+        if self.hash_ids {
+            history.hash_mid(at)
+        } else {
+            history.mid(at)
+        }
+    }
+
+    fn entry(self, history: &super::journal::HistoryView, at: usize) -> super::journal::EntryRef {
+        let entry = history.entry(at);
+        if self.hash_ids {
+            super::journal::EntryRef {
+                mid: entry.hash_mid.clone(),
+                ..entry
+            }
+        } else {
+            entry
+        }
+    }
+}
+
+/// The fingerprint of the entry at `at` of `history`, by its id and its message's hash.
+fn entry_print(history: &super::journal::HistoryView, named: Named, at: usize) -> u64 {
+    fingerprint(&format!(
+        "{}/{}",
+        named.mid(history, at),
+        history.body_hash(at)
+    ))
 }
 
 struct Session {
@@ -1889,8 +1941,10 @@ impl ClaudeCodeHost {
                     .unwrap_or_else(|p| p.into_inner())
                     .whole(mid, rows)
             });
-        let entries = match journal.entries(!busy || reply_whole) {
-            Ok(entries) => entries,
+        // The pass reads only the entries the runner doesn't hold yet, through a view of the
+        // history that makes an entry only when it is read.
+        let history = match journal.history(!busy || reply_whole) {
+            Ok(history) => history,
             Err(JournalError::Unresolved(detail)) if busy => {
                 // A request whose messages aren't all in the file yet: Claude Code writes
                 // them around the request, so the next pass reads it.
@@ -1902,21 +1956,15 @@ impl ClaudeCodeHost {
         };
         // For tests: a session followed as builds before provider message ids followed it.
         #[cfg(test)]
-        let entries = if HASH_IDS
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(&session.reference)
-        {
-            entries
-                .into_iter()
-                .map(|entry| super::journal::EntryRef {
-                    mid: entry.hash_mid.clone(),
-                    ..entry
-                })
-                .collect()
-        } else {
-            entries
+        let named = Named {
+            hash_ids: HASH_IDS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&session.reference),
         };
+        #[cfg(not(test))]
+        let named = Named { hash_ids: false };
+        let len = history.len();
         if let Err(error) = self.land(&journal, session) {
             tracing::warn!(target: "claude_code", session = %session.reference, %error, "a landing couldn't be recorded; the next pass tries again");
             session.retry_later();
@@ -1931,14 +1979,14 @@ impl ClaudeCodeHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
-            .filter(|handed| handed.begins(&entries))
+            .filter(|handed| handed.begins(&history, named))
             .filter(|handed| {
                 runner
                     .newest_stored_mid(&session.reference)
                     .is_ok_and(|newest| newest == handed.newest)
             });
         let (stored, common) = match handed {
-            Some(handed) => (handed.prints.len(), handed.prints.len()),
+            Some(handed) => (handed.len, handed.len),
             None => {
                 #[cfg(test)]
                 {
@@ -1951,10 +1999,8 @@ impl ClaudeCodeHost {
                         return;
                     }
                 };
-                let compared: Vec<_> = entries
-                    .iter()
-                    .take(stored.len())
-                    .map(|entry| entry.mid.as_str())
+                let compared: Vec<_> = (0..stored.len().min(len))
+                    .map(|at| named.mid(&history, at))
                     .collect();
                 let compared = match journal.bodies(&compared) {
                     Ok(bodies) => bodies,
@@ -1962,10 +2008,11 @@ impl ClaudeCodeHost {
                 };
                 let common = stored
                     .iter()
-                    .zip(&entries)
-                    .take_while(|(held, entry)| {
-                        held.mid == entry.mid
-                            && compared.get(&entry.mid).is_some_and(|body| {
+                    .zip(0..len)
+                    .take_while(|(held, at)| {
+                        let mid = named.mid(&history, *at);
+                        held.mid == mid
+                            && compared.get(mid).is_some_and(|body| {
                                 held.entry_digest == crate::runner::store::transcript::digest(body)
                             })
                     })
@@ -1975,9 +2022,15 @@ impl ClaudeCodeHost {
         };
         // Claude Code rewrote a message the runner holds: after an interrupt it merges the
         // stopped prompt with the record of the interruption into one message.
-        let rewritten = common < stored && common < entries.len();
+        let rewritten = common < stored && common < len;
         let held = if rewritten { common } else { stored };
-        let fresh: Vec<&super::journal::EntryRef> = entries.iter().skip(held).collect();
+        let fresh: Vec<super::journal::EntryRef> =
+            (held..len).map(|at| named.entry(&history, at)).collect();
+        let fresh: Vec<&super::journal::EntryRef> = fresh.iter().collect();
+        // The runner then holds the journal's entries, unless it held more than the journal
+        // names (then the next pass reads its index again).
+        let handing = (held <= len).then(|| Handed::of(&history, named));
+        drop(history);
         let (bodies, responses) = if fresh.is_empty() {
             (HashMap::new(), Vec::new())
         } else {
@@ -2045,10 +2098,9 @@ impl ClaudeCodeHost {
         if !busy || reply_whole {
             session.journal.lock().await.handed_through(read_through);
         }
-        // The runner now holds the journal's entries, unless it held more than the
-        // journal names (then the next pass reads its index again).
-        if held <= entries.len() {
-            *session.handed.lock().unwrap_or_else(|p| p.into_inner()) = Some(Handed::of(&entries));
+        // What the runner holds now, which the next pass starts from.
+        if let Some(handing) = handing {
+            *session.handed.lock().unwrap_or_else(|p| p.into_inner()) = Some(handing);
         }
         // The pass took in every row the file held: the ended turns' endings may now be
         // told, once their last rows are in ([`State::stored`]).
@@ -4333,5 +4385,7 @@ impl Host for ClaudeCodeHost {
     }
 }
 
+#[cfg(test)]
+mod handed_tests;
 #[cfg(test)]
 mod tests;
