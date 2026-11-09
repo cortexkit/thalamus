@@ -471,6 +471,17 @@ impl PiHeadHost {
         );
     }
 
+    /// Where each hosted Pi's attach stands, for a test.
+    #[cfg(test)]
+    pub(crate) fn attach_states(&self) -> Vec<AttachState> {
+        self.hosted
+            .lock()
+            .unwrap()
+            .values()
+            .map(|pi| pi.attach.borrow().clone())
+            .collect()
+    }
+
     /// Whether Pi session `session` is attached and bound to the Pi whose launch token
     /// hashes to `hash`.
     pub(crate) fn bound_to(&self, session: &str, hash: &str) -> bool {

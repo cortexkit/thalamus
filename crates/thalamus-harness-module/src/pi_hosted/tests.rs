@@ -800,6 +800,173 @@ exec /bin/cat > /dev/null
         assert!(!alive(third), "shutdown left the head running");
         assert_eq!(process_records(&layout.data), 0);
     }
+
+    /// Lay out a head whose Pi is `script`, listed on the layout's session file.
+    fn head_with(script: &str) -> (Layout, PathBuf, tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let layout = Layout::new("demo");
+        let bin = layout.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("pi"), script).unwrap();
+        std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(layout.root.join("node")).unwrap();
+        let (home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
+        let extension = layout.data.join("pi-extension-012345678");
+        std::fs::create_dir_all(&extension).unwrap();
+        std::fs::write(extension.join("index.ts"), "export default () => {};\n").unwrap();
+        assert_eq!(layout.add("demo", &layout.session_file), 0);
+        (layout, bin, home_dir, home)
+    }
+
+    /// The holder record of head `name`.
+    fn holder_of(data: &Path, name: &str) -> crate::holder::record::HolderRecord {
+        crate::holder::record::read_record(&crate::holder::record::record_path(
+            &crate::holder::holders_dir(data),
+            &super::super::supervise::host_id(name),
+        ))
+        .unwrap()
+        .unwrap()
+    }
+
+    /// A module start that finds a head's Pi running under its holder adopts it: no second
+    /// Pi starts, the Pi keeps running as the same process, and its attach is taken by its
+    /// launch token's hash once adopted; before that it is answered `recovering`. A holder
+    /// that doesn't answer leaves the head unknown: no second Pi starts and nothing is
+    /// signalled, and once the holder answers again a later pass adopts it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_supervisor_adopts_the_held_head_and_starts_no_second_pi() {
+        use thalamus_harness::process_identity::signal_process;
+        let (layout, bin, _home_dir, home) = head_with(SILENT_PI);
+        let session_file = layout.session_file.to_str().unwrap().to_owned();
+        let first = settings(&layout, &home, Some("012345678"));
+        let host = first.host.clone();
+        let hosted = start_with(first);
+        until("the head to start", || pids(&bin).len() == 1).await;
+        let pi = pids(&bin)[0];
+        let token_file = bin.join(format!("token-{pi}"));
+        until("the Pi's launch token", || token_file.exists()).await;
+        let token = std::fs::read_to_string(&token_file)
+            .unwrap()
+            .trim()
+            .to_owned();
+        until("the Pi's launch to be registered", || {
+            host.check_launch(&token, &session_file).is_ok()
+        })
+        .await;
+        // The module goes, leaving its heads to their holders.
+        hosted.release().await;
+        assert!(alive(pi), "letting the holder go stopped the Pi");
+        // The next start opens the store again once this one has let it go.
+        drop(host);
+
+        let mut second = settings(&layout, &home, Some("012345678"));
+        second.generation = 2;
+        let host = second.host.clone();
+        crate::pi_hosted::recovering(&layout.data, &host);
+        assert_eq!(
+            host.check_launch(&token, &session_file),
+            Err(crate::pi_head::RECOVERING)
+        );
+        let hosted = start_with(second);
+        until("the held head's adoption", || {
+            host.check_launch(&token, &session_file).is_ok()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(pids(&bin), [pi], "a second Pi started");
+        assert!(alive(pi));
+        let adopted = holder_of(&layout.data, "demo");
+        assert_eq!(adopted.highest_generation, 2);
+        hosted.release().await;
+        drop(host);
+
+        // A holder that doesn't answer.
+        let holder = adopted.holder.identity.clone();
+        assert!(matches!(signal_process(&holder, libc::SIGSTOP), Ok(true)));
+        let mut third = settings(&layout, &home, Some("012345678"));
+        third.generation = 3;
+        third.hello_wait = Duration::from_secs(1);
+        third.reask = Duration::from_secs(1);
+        let host = third.host.clone();
+        crate::pi_hosted::recovering(&layout.data, &host);
+        let hosted = start_with(third);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(
+            pids(&bin),
+            [pi],
+            "a second Pi started beside an unknown one"
+        );
+        assert!(alive(pi));
+        assert_eq!(
+            host.check_launch(&token, &session_file),
+            Err(crate::pi_head::RECOVERING)
+        );
+        assert!(matches!(signal_process(&holder, libc::SIGCONT), Ok(true)));
+        until("the head's adoption once its holder answers", || {
+            host.check_launch(&token, &session_file).is_ok()
+        })
+        .await;
+        assert_eq!(pids(&bin), [pi]);
+        hosted.shutdown().await;
+        assert!(!alive(pi), "shutdown left the head running");
+        assert_eq!(process_records(&layout.data), 0);
+    }
+
+    /// A stand-in for Pi that lingers: once its stdin ends it notes that and keeps
+    /// running, ignoring SIGTERM, so only the keeper's SIGKILL ends it.
+    const LINGERING_PI: &str = r#"#!/bin/sh
+here=$(/usr/bin/dirname "$0")
+echo $$ >> "$here/pids"
+trap '' TERM
+/bin/cat > /dev/null
+echo $$ >> "$here/eof"
+while :; do /bin/sleep 1; done
+"#;
+
+    /// A head listed again on another session file starts its new Pi only once its old
+    /// one is proven gone, and the old one is ended through its holder by its own pid
+    /// alone: its stdin closed first, then the keeper's ladder, which never reaches this
+    /// process or any other of its group.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relisted_head_starts_only_once_its_old_pi_is_gone() {
+        let (layout, bin, _home_dir, home) = head_with(LINGERING_PI);
+        let hosted = start_with(settings(&layout, &home, Some("012345678")));
+        until("the head to start", || pids(&bin).len() == 1).await;
+        let first = pids(&bin)[0];
+        let old = holder_of(&layout.data, "demo");
+        let moved = layout
+            .root
+            .join("sessions/2026-05-02T10-00-00-000Z_moved.jsonl");
+        Layout::write_session(&moved, &layout.root.join("work"));
+        assert_eq!(layout.remove("demo"), 0);
+        assert_eq!(layout.add("demo", &moved), 0);
+        until("the relisted head to start", || pids(&bin).len() == 2).await;
+        assert!(
+            !alive(first),
+            "the relisted head started while its old Pi still ran"
+        );
+        assert_eq!(
+            crate::holder::record::absence(&old),
+            crate::holder::record::Absence::Gone
+        );
+        let eof = std::fs::read_to_string(bin.join("eof")).unwrap_or_default();
+        assert!(
+            eof.lines().any(|line| line == first.to_string()),
+            "the old Pi's stdin wasn't closed first"
+        );
+        let ended = crate::holder::record::read_record(&crate::holder::record::record_path(
+            &crate::holder::holders_dir(&layout.data),
+            "pi-demo",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_ne!(
+            ended.holder, old.holder,
+            "the new Pi runs under the old holder"
+        );
+        hosted.shutdown().await;
+        assert_eq!(process_records(&layout.data), 0);
+    }
 }
 
 #[cfg(target_os = "linux")]

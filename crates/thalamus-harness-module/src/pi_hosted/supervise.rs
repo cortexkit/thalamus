@@ -82,9 +82,20 @@ pub(crate) struct Settings {
     pub reask: Duration,
 }
 
+/// What a head's task, or the supervisor, is told to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Halt {
+    Run,
+    /// Stop the head's Pi through its holder.
+    Stop,
+    /// Let the head's holder go and leave its Pi running, for the next module instance
+    /// to adopt.
+    Release,
+}
+
 /// The running supervisor; [`Hosted::shutdown`] stops every head it started.
 pub struct Hosted {
-    stop: Option<watch::Sender<bool>>,
+    stop: Option<watch::Sender<Halt>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -96,10 +107,20 @@ impl Hosted {
         }
     }
 
-    /// Stop every head with the launcher's stop ladder and wait until each is gone.
-    pub async fn shutdown(mut self) {
+    /// Stop every head through its holder and wait until each is gone.
+    pub async fn shutdown(self) {
+        self.halt(Halt::Stop).await;
+    }
+
+    /// Let every head's holder go, leaving each Pi running under it for the next module
+    /// instance to adopt.
+    pub async fn release(self) {
+        self.halt(Halt::Release).await;
+    }
+
+    async fn halt(mut self, how: Halt) {
         if let Some(stop) = self.stop.take() {
-            let _ = stop.send(true);
+            let _ = stop.send(how);
         }
         if let Some(task) = self.task.take() {
             let _ = task.await;
@@ -112,7 +133,7 @@ impl Drop for Hosted {
         // Without a shutdown, each head's task still sees the stop and runs the ladder;
         // a Pi whose task is gone loses its stdin and stops by itself.
         if let Some(stop) = self.stop.take() {
-            let _ = stop.send(true);
+            let _ = stop.send(Halt::Stop);
         }
     }
 }
@@ -179,7 +200,7 @@ pub fn start(
 }
 
 pub(crate) fn start_with(settings: Settings) -> Hosted {
-    let (stop, stopped) = watch::channel(false);
+    let (stop, stopped) = watch::channel(Halt::Run);
     let task = tokio::spawn(supervise(Arc::new(settings), stopped));
     Hosted {
         stop: Some(stop),
@@ -366,13 +387,13 @@ fn held_records(dir: &Path) -> Vec<HolderRecord> {
 
 struct Running {
     record: HeadRecord,
-    stop: watch::Sender<bool>,
+    stop: watch::Sender<Halt>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Running {
     fn spawn(record: HeadRecord, settings: Arc<Settings>) -> Self {
-        let (stop, stopped) = watch::channel(false);
+        let (stop, stopped) = watch::channel(Halt::Run);
         let task = tokio::spawn(run_head(record.clone(), settings, stopped));
         Self { record, stop, task }
     }
@@ -381,12 +402,16 @@ impl Running {
     /// stop's bound passed with it still not proven gone, which keeps any later start of
     /// the head (or of another on its session file) waiting.
     async fn stop(self) {
-        let _ = self.stop.send(true);
+        self.halt(Halt::Stop).await;
+    }
+
+    async fn halt(self, how: Halt) {
+        let _ = self.stop.send(how);
         let _ = self.task.await;
     }
 }
 
-async fn supervise(settings: Arc<Settings>, mut stopped: watch::Receiver<bool>) {
+async fn supervise(settings: Arc<Settings>, mut stopped: watch::Receiver<Halt>) {
     let records = folder(&settings.data);
     let mut running: BTreeMap<String, Running> = BTreeMap::new();
     let mut reported = BTreeSet::new();
@@ -441,7 +466,11 @@ async fn supervise(settings: Arc<Settings>, mut stopped: watch::Receiver<bool>) 
             _ = stopped.changed() => break,
         }
     }
-    futures_util::future::join_all(running.into_values().map(Running::stop)).await;
+    let how = match *stopped.borrow() {
+        Halt::Release => Halt::Release,
+        _ => Halt::Stop,
+    };
+    futures_util::future::join_all(running.into_values().map(|head| head.halt(how))).await;
     for task in retiring {
         let _ = task.await;
     }
@@ -455,6 +484,8 @@ enum RunEnd {
     Lost(String),
     /// The head was removed or the module is stopping.
     Stop,
+    /// The module lets the head's holder go, its Pi running on.
+    Release,
     /// A Pi this instance launched hasn't attached within the attach deadline.
     Unmanaged(String),
 }
@@ -465,7 +496,7 @@ enum RunEnd {
 /// for one.
 async fn watch_run(
     attached: &Attached,
-    stop: &mut watch::Receiver<bool>,
+    stop: &mut watch::Receiver<Halt>,
     attach: &mut watch::Receiver<AttachState>,
     attach_within: Option<Duration>,
     name: &str,
@@ -481,7 +512,12 @@ async fn watch_run(
                     End::Lost(why) => RunEnd::Lost(why),
                 };
             }
-            _ = stop.changed() => return RunEnd::Stop,
+            _ = stop.changed() => {
+                return match *stop.borrow() {
+                    Halt::Release => RunEnd::Release,
+                    _ => RunEnd::Stop,
+                };
+            }
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
                 if deadline.is_some() && !attached_once => {
                 return RunEnd::Unmanaged(format!(
@@ -757,7 +793,7 @@ fn unknown(settings: &Settings, name: &str, reason: Option<String>) {
 }
 
 /// Wait `delay`, or until a stop: whether to go on.
-async fn pause(delay: Duration, stop: &mut watch::Receiver<bool>) -> bool {
+async fn pause(delay: Duration, stop: &mut watch::Receiver<Halt>) -> bool {
     tokio::select! {
         _ = tokio::time::sleep(delay) => true,
         _ = stop.changed() => false,
@@ -769,13 +805,13 @@ async fn pause(delay: Duration, stop: &mut watch::Receiver<bool>) -> bool {
 /// a Pi this instance launched doesn't attach in time; then go again. Pi is never started
 /// beside a holder of this head, or of another head on its session file, that isn't proven
 /// gone: an unreachable holder leaves the head Unknown, named on health, and asked again.
-async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::Receiver<bool>) {
+async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::Receiver<Halt>) {
     let name = record.name.clone();
     let dir = crate::holder::holders_dir(&settings.data);
     let path = record::record_path(&dir, &host_id(&name));
     let mut failures = 0u32;
     loop {
-        if *stop.borrow() {
+        if *stop.borrow() != Halt::Run {
             return;
         }
         let found = match record::read_record(&path) {
@@ -906,6 +942,10 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                     return;
                 }
                 continue;
+            }
+            RunEnd::Release => {
+                tracing::info!(target: "pi_hosted", head = %name, pid, "hosted Pi head released to its holder; it runs on");
+                return;
             }
             RunEnd::Stop => {
                 if stop_held(&attached, "stopped").await {

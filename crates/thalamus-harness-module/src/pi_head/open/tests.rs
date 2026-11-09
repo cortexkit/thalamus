@@ -277,6 +277,94 @@ fn reference(session: &str) -> String {
     })
 }
 
+/// After a module restart, a held Pi's attach is answered `503 recovering` until the new
+/// instance has adopted the Pi's holder, which knows only its launch token's hash; once
+/// adopted, the attach is taken on that hash and the Pi's session file. A token whose hash
+/// names no held Pi, or a session file other than the Pi's, is still refused.
+#[tokio::test]
+async fn a_held_pi_s_attach_waits_for_adoption_and_is_taken_by_its_launch_hash() {
+    let f = fixture();
+    open(&f, "pi-one").await;
+    let endpoint = restarted(&f);
+    let (_, host) = parts(&endpoint);
+    let hash = crate::pi_head::launch_hash(TEST_LAUNCH);
+    assert_ne!(hash, TEST_LAUNCH);
+    // At its start the new instance knows the held Pi from its holder's record alone.
+    host.recovering_pi(&hash, TEST_SESSION_FILE.into());
+    let (status, reply) = endpoint
+        .exchange(&endpoint.boot, shim_v4::PI_OPEN, payload("pi-one"))
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"], "recovering");
+    let mut stranger = payload("pi-one");
+    stranger["launch"] = json!("another-launch-token");
+    let (status, reply) = endpoint
+        .exchange(&endpoint.boot, shim_v4::PI_OPEN, stranger)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["reason"], "pi_head_not_hosted", "{reply}");
+
+    // Adopted: the Pi's pipe is registered under the hash its holder's record keeps.
+    let _attach = host.host_pi_hashed(&hash, TEST_SESSION_FILE.into(), f.pi.rpc.clone());
+    let mut elsewhere = payload("pi-one");
+    elsewhere["session_file"] = json!("/must-not-be-opened/other.jsonl");
+    let (status, reply) = endpoint
+        .exchange(&endpoint.boot, shim_v4::PI_OPEN, elsewhere)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["reason"], "pi_head_session_mismatch", "{reply}");
+    let (status, reply) = endpoint
+        .exchange(&endpoint.boot, shim_v4::PI_OPEN, payload("pi-one"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(reply["accepted"], false, "{reply}");
+    assert!(attached_to(&endpoint, "pi-one"));
+}
+
+/// A request that reaches the module through a held Pi's holder speaks for that Pi only:
+/// an attach is checked against the Pi's launch, as any attach is, and any other request
+/// must name a session bound to that Pi. A long poll comes as its query.
+#[tokio::test]
+async fn a_request_through_a_holder_speaks_only_for_its_own_pi() {
+    let f = fixture();
+    let opened = open(&f, "pi-one").await;
+    let hash = crate::pi_head::launch_hash(TEST_LAUNCH);
+    let other = crate::pi_head::launch_hash("another-launch-token");
+    let watch = |session: &str| {
+        format!(
+            "{}?protocol_version=4&request_id={}&session_id={session}&after=0",
+            shim_v4::WATCH,
+            uuid::Uuid::new_v4()
+        )
+    };
+    let (status, reply) = f
+        .endpoint
+        .exchange_held(&other, &watch("pi-one"), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{reply}");
+    let rendered = |session: &str| {
+        json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
+            "session_id": session, "phases": {}})
+    };
+    let (status, reply) = f
+        .endpoint
+        .exchange_held(&other, shim_v4::PI_STEP_RENDERED, rendered("pi-one"))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{reply}");
+    let (status, reply) = f
+        .endpoint
+        .exchange_held(&hash, shim_v4::PI_STEP_RENDERED, rendered("pi-one"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, reply) = f
+        .endpoint
+        .exchange_held(&other, shim_v4::PI_OPEN, payload("pi-one"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(reply["accepted"], false, "{reply}");
+    assert_eq!(reply["session_token"], opened["session_token"]);
+}
+
 #[tokio::test]
 async fn second_open_is_idempotent_and_refetches_nothing() {
     let f = fixture();

@@ -519,7 +519,14 @@ async fn real_hosted_pi_head_runs_restarts_and_stops() {
         read_identity(second).unwrap().is_none() && running_pid(&rig.data).is_none()
     })
     .await;
-    assert_eq!(processes_naming(&rig.session_file), Vec::<String>::new());
+    // The holder and its keeper leave right after the Pi they held.
+    until(
+        "no process left on the head's session file",
+        10,
+        &rig.stderr,
+        || processes_naming(&rig.session_file).is_empty(),
+    )
+    .await;
     hosted.shutdown().await;
 }
 
@@ -963,29 +970,50 @@ async fn real_hosted_pi_head_switches_to_a_sends_model_before_its_prompt() {
     hosted.shutdown().await;
 }
 
-/// A hosted Pi whose attach the module refuses is stopped within seconds, long before
-/// its attach deadline, and started again with the backoff; it never calls the model.
+/// A refused attach never stops a held Pi: a hosted Pi whose attach the module refuses
+/// runs on, never calling the model, until the attach deadline of a Pi this instance
+/// launched (shortened here) stops it through its holder; it is then started again with
+/// the backoff.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
-async fn real_hosted_pi_head_whose_attach_is_refused_is_stopped() {
+async fn real_hosted_pi_head_whose_attach_is_refused_runs_until_its_deadline() {
     let rig = rig().await;
     // Only the turn that made the session file has called the model so far.
     let calls = open_tests::captures(rig.mock.1).len();
     open_tests::refuse_plans(&rig.f);
-    let hosted = start_with(rig.settings(open_tests::host(&rig.f)));
+    let host = open_tests::host(&rig.f);
+    let mut settings = rig.settings(host.clone());
+    settings.attach_within = Duration::from_secs(20);
+    let hosted = start_with(settings);
     until("the head's Pi to start", 30, &rig.stderr, || {
         running_pid(&rig.data).is_some()
     })
     .await;
     let first = running_pid(&rig.data).unwrap();
     let started = Instant::now();
-    until("the refused Pi to stop", 15, &rig.stderr, || {
-        read_identity(first).unwrap().is_none()
+    // Pi loads its extension and attaches within seconds, and is refused.
+    until("the Pi's attach to be refused", 15, &rig.stderr, || {
+        host.attach_states()
+            .iter()
+            .any(|state| matches!(state, crate::pi_head::AttachState::Refused(_)))
     })
     .await;
+    tokio::time::sleep(Duration::from_secs(12).saturating_sub(started.elapsed())).await;
     assert!(
-        started.elapsed() < Duration::from_secs(15),
-        "the refused Pi ran on until its attach deadline"
+        read_identity(first).unwrap().is_some(),
+        "a refused attach stopped the held Pi before its deadline"
+    );
+    until(
+        "the Pi to stop at its attach deadline",
+        30,
+        &rig.stderr,
+        || read_identity(first).unwrap().is_none(),
+    )
+    .await;
+    assert!(
+        started.elapsed() >= Duration::from_secs(15),
+        "the refused Pi stopped {:?} after it started, before its deadline",
+        started.elapsed()
     );
     assert!(!open_tests::attached(&rig.f, &rig.session));
     until("the head's Pi to start again", 30, &rig.stderr, || {
