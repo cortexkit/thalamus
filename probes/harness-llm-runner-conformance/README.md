@@ -120,16 +120,20 @@ the module's Claude Code host, which starts one headless `claude` per session. T
 module's configuration gets a `claude_code` section naming the binary in
 `THALAMUS_CLAUDE_CODE_BIN`, whose `--version` must be `2.1.318 (Claude Code)`
 (`probes/claude-code-linux/fetch.sh` stages it), and the repository's
-`claude-code-plugin/thalamus` mod. Routes and store reads bind harness `claude-code`.
+`claude-code-plugin/thalamus` plugin. The rig's runner routes and its reads of the
+module's store name the session's harness as `claude-code`, where the OpenCode 2 runs
+name `opencode2`.
 
 Every model request Claude Code makes goes through the module's gateway. The rig names
 the loopback model in the module's environment as `THALAMUS_TEST_CLAUDE_CODE_UPSTREAM`.
 A module built with `test-support` (the probe builds it so) then sends the gateway's
 requests there over plain HTTP, signed with one fixed test account, in place of
-Anthropic and the vault (`claude_code::gateway::stand_in`). The loopback model answers
+Anthropic and the vault, the daemon's account store the module reads subscription
+logins from (`claude_code::gateway::stand_in`). The loopback model answers
 them over the Anthropic Messages protocol, each answer under a message id of its own
 and the model the request named, as Anthropic answers. Plan tools reach Claude Code
-through the module's MCP server and run in its tool lane, so `conformance-tools`
+through the module's MCP server, which hands each call to the tool provider that serves
+it, as for the other hosts, so `conformance-tools`
 serves them as it does for OpenCode 2. Every session runs on a full Claude model id
 (`claude-opus-5-script-<n>`) under provider `anthropic`, the only ids the host takes.
 

@@ -325,8 +325,8 @@ async fn restored(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let known = known(sessions, session, &hashes).await?;
-    // The tools and messages as the model sees them, and on a session whose host-text
-    // rules say so, without Claude Code's image notes, as the history reads the messages.
+    // The tools and messages as the model sees them, without Claude Code's image notes
+    // when the session takes them out (`hosted.image_notes`), as the history reads them.
     let body = spliced(body, &span, &sent)?;
     let mut body = request::to_model_names(&body)?.body;
     if let Some(notes) = &hosted.image_notes {

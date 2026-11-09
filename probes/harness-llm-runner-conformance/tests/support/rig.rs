@@ -772,7 +772,8 @@ impl Subject {
         let owner_env = |id: &str| json!({"CONFORMANCE_IDENTITY":root.join(format!("{id}.json")),"CONFORMANCE_WORKDIR":root.join("project")});
         let mut harness_env = json!({"THALAMUS_HARNESS_CONFIG":harness_config,"THALAMUS_RUNNER_CRASH_DIR":root.join("crash"),"THALAMUS_TEST_FORK_CLOCK_FILE":root.join(FORK_CLOCK_FILE)});
         // Claude Code's gateway sends every model request to the loopback model, signed
-        // with the module's fixed test account, in place of Anthropic and the vault; only
+        // with the module's fixed test account, in place of Anthropic and the daemon's
+        // account store the module reads subscription logins from; only
         // a module built with `test-support` reads this.
         if self.host == Host::ClaudeCode {
             harness_env["THALAMUS_TEST_CLAUDE_CODE_UPSTREAM"] = json!(self.model.address);

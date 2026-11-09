@@ -1,8 +1,7 @@
 //! What a session's compaction provider reads from the runner about the session and its
 //! own views: the harness Setup names for the sessions the provider creates for the
-//! session's work (`child_harness`, W5.1) with the rules it names beside it, and the module
-//! `session.applied_view` names as having handed over the view it answers (`applied_by`,
-//! W5.6).
+//! session's work (`child_harness`) with the rules it names beside it, and the module
+//! `session.applied_view` names as having handed over the view it answers (`applied_by`).
 
 use serde_json::{json, Value};
 

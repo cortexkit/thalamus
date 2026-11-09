@@ -1878,8 +1878,8 @@ impl Journal {
 
     /// Message `hash` in the bytes Claude Code 2.1.318 sends it in when it isn't a
     /// request's last message: its members in Claude Code's order with the blocks as the
-    /// file holds them, Claude Code's tool names and the host's mark in front of a
-    /// person's text kept, and no cache marker. A user or system message holding one plain
+    /// file holds them, Claude Code's tool names and the escape character the host puts in
+    /// front of a person's text starting with `/` kept, and no cache marker. A user or system message holding one plain
     /// text block goes as that text, as Claude Code sends it ([`served_form`]).
     fn wire_bytes(&self, file: &mut File, hash: &Hash) -> Result<Vec<u8>, JournalError> {
         let indexed = self.messages.get(hash).ok_or_else(|| {

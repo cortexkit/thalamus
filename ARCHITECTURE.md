@@ -171,12 +171,14 @@ A Pi head runs the same runner with a different host:
   message is found as its entry by Claude Code's content hash (the newest ones waited
   for up to 2 s), the plan is rendered over them, and the gateway places its own cache
   markers on the messages. At a view's cut the host writes `/compact <marker>` on stdin;
-  the module's mod answers the command's hook with the marker alone, so Claude Code
+  the module's Claude Code plugin (`claude-code-plugin/thalamus`) answers the command's
+  compaction hook with the marker alone, so Claude Code
   stores a boundary and the marker with no model call, and its next request starts from
   them. The gateway takes the marker and the three records Claude Code merges after it
   out of that request and puts back, from the session file, the messages the view still
   keeps, so a request after a marker is byte for byte the one without it, apart from
-  the billing header's suffix. A message it can't place, or a marker in any other shape,
+  the short hash at the end of the billing line Claude Code writes in its first system
+  block, which Claude Code changes on its own. A message it can't place, or a marker in any other shape,
   refuses the step with HTTP 400, which Claude Code doesn't retry, and the run ends
   `compaction_unavailable`. A session whose plan names no provider is forwarded as
   before.
@@ -195,9 +197,10 @@ each such session the runner:
   gives a session already under way its provider: the model and its limits, the
   route's rules, the newest entry and the applied view, with no content. A Pi or Claude
   Code session's Setup also names `child_harness: "opencode2"`: Pi's host can't create
-  sessions, and a Claude Code session runs with the plan's tools inside Claude Code's
-  own launch, no clean one-shot session, so the provider's child sessions (its
-  summarizers) run on OpenCode 2, which the module hosts beside them;
+  sessions, and a Claude Code session always runs as a full Claude Code launch with
+  the plan's tools, never as the one-off, tool-free request a summarizer needs, so the
+  provider's child sessions (its summarizers) run on OpenCode 2, which the module hosts
+  beside them;
 - sends a **notice** after each durable change to the transcript, one at a time;
 - asks the provider for a new view before a model request that would rewrite the
   prompt cache anyway or would not fit the model's window (a **ride**), and waits up to
@@ -222,8 +225,8 @@ each such session the runner:
 - has the host write its own compaction **marker** where an applied view cuts history:
   OpenCode 2 through its compact operation, with the plugin's `compaction` hook taking
   the summary from the module, Pi through a `compaction` entry the extension appends,
-  and Claude Code through a `/compact <marker>` line on stdin, which the module's mod
-  stores as the whole compaction without a model call. The hosts' own compaction is
+  and Claude Code through a `/compact <marker>` line on stdin, which the module's Claude
+  Code plugin answers with the marker as the whole compaction, without a model call. The hosts' own compaction is
   switched off. A host may write the marker long
   after it was asked for (OpenCode 2 waits until the session's turn is over), so the
   module hands it over only while the applied view still cuts where it was asked for;

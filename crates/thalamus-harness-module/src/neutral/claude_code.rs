@@ -367,7 +367,8 @@ fn media(block: &Value) -> FileMedia {
 }
 
 /// The counts Claude Code recorded for an answer's response, as the provider reported
-/// them. A count of 0 is unknown (contract W3.7), and so is a response reporting none.
+/// them. A count of 0 is unknown, as is a response reporting none: the contract treats a
+/// count no step reported as absent, never as zero.
 fn usage(usage: &Value) -> Option<StepUsage> {
     let read = |key: &str| usage[key].as_u64().unwrap_or(0);
     let (input, cache_read, cache_write, output) = (

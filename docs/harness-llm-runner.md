@@ -439,9 +439,10 @@ ends `error` with `compaction_unavailable` before any model call.
 
 A Pi or Claude Code session's Setup names `child_harness: "opencode2"`, so the provider
 creates the sessions it runs for the session's work (its summarizers) on OpenCode 2:
-Pi's host can't create sessions, and a Claude Code session is no clean one-shot session
-without tools. OpenCode 2 sessions name none. Every Setup sends `view_anchor: true`:
-the runner checks a view's checksum over its `built_through` and `new_signed` and plans
+Pi's host can't create sessions, and a Claude Code session always runs as a full Claude
+Code launch with the plan's tools, never as the one-off, tool-free request a summarizer
+needs. OpenCode 2 sessions name none. Every Setup sends `view_anchor: true`, which tells
+the provider it may send views with `built_through` and `new_signed`: the runner checks a view's checksum over its `built_through` and `new_signed` and plans
 a `new_signed: "strip"` view through the view library's `plan_view`, so the provider may
 send both members; on Claude Code the gateway leaves the signed parts such a plan drops
 out of the request. `session.applied_view` answers

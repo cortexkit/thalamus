@@ -159,7 +159,8 @@ pub struct HostedSession {
     /// The secret the session's running Claude Code was launched with.
     pub launch_secret: LaunchSecret,
     /// The rule taking Claude Code's image notes out of each request the session sends,
-    /// when the session's host-text rules say so; the session-file reader takes them out
+    /// set for sessions created since that change (their stored launch records it); the
+    /// session-file reader takes them out
     /// of its history by the same rule ([`crate::claude_code::journal::image_note`]).
     pub image_notes: Option<crate::claude_code::journal::image_note::Notes>,
 }
