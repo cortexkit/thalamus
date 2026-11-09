@@ -797,6 +797,8 @@ pub(super) struct RemovedEntry {
     pub(super) run_id: Option<String>,
     /// When the runner first stored it.
     pub(super) written_at: u64,
+    /// How it was delivered, as its entry recorded when the runner first stored it.
+    pub(super) delivered_as: Option<String>,
 }
 
 impl SurvivorMove {
@@ -1041,6 +1043,7 @@ impl Runner {
                     RemovedEntry {
                         run_id: entry.run_id.clone(),
                         written_at: entry.written_at,
+                        delivered_as: entry.delivered_as.clone(),
                     },
                 )
             })

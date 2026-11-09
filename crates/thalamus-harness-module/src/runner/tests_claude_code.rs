@@ -2390,6 +2390,66 @@ async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
     assert_eq!(everything_read(&rig, &runs).await, after);
 }
 
+/// The upgrade to provider ids stores every message after the first answer it rekeys
+/// again, each the same message as before, so each keeps what its entry recorded when it
+/// was first stored. A prompt whose entry says how it was delivered keeps saying so,
+/// even when nothing else holds that (a legacy queued send's `idle_start`, which only
+/// its first storing records, and not the record of the message's owner).
+#[tokio::test]
+async fn a_prompt_the_upgrade_stores_again_keeps_how_it_was_delivered() {
+    let (text, first, second) = pre_deploy_fixture();
+    let rig = Rig::named(&text, Some("pre-deploy-delivered")).await;
+    let reference = rig.reference();
+    own_turn(&rig, &first, "pre-deploy-1");
+    own_turn(&rig, &second, "pre-deploy-2");
+    crate::claude_code::host::HASH_IDS
+        .lock()
+        .unwrap()
+        .insert(reference.clone());
+    rig.catch_up().await;
+    let prompt = crate::claude_code::journal::message_hash(&second);
+    let delivered = json!({"mode": "idle_start"});
+    rig._f
+        .store
+        .with_conn(|c| {
+            c.execute(
+                "UPDATE harness_runner_entry SET delivered_as=?3 WHERE session_ref=?1 AND mid=?2",
+                rusqlite::params![reference, prompt, delivered.to_string()],
+            )
+        })
+        .unwrap();
+    let delivered_as = |page: &Value| {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["mid"] == prompt.as_str())
+            .map(|entry| entry["delivered_as"].clone())
+    };
+    let read = json!({"from_ordinal": 1, "limit": 50});
+    let before = rig.call("session.read", read.clone()).await;
+    assert_eq!(delivered_as(&before), Some(delivered.clone()), "{before}");
+    let version = rig.history_version().await;
+    crate::claude_code::host::HASH_IDS
+        .lock()
+        .unwrap()
+        .remove(&reference);
+    rig.catch_up().await;
+    // The upgrade's one write happened, and stored the second prompt again after the
+    // first answer it rekeyed.
+    assert_eq!(rig.history_version().await, version + 1);
+    let after = rig.call("session.read", read).await;
+    assert!(
+        after["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["mid"] == "msg_ok"),
+        "{after}"
+    );
+    assert_eq!(delivered_as(&after), Some(delivered), "{after}");
+}
+
 /// Once the runner holds the message carrying a call's result, the call's record keeps
 /// only that it ran, when it ended as that stored result says. A record whose outcome
 /// differs from its stored result keeps its outcome: Claude Code stopped waiting for the

@@ -496,7 +496,16 @@ impl Runner {
                             |removed| removed.written_at,
                         ),
                         run_id: owner.as_deref(),
-                        delivered_as: deliveries.get(&message.mid).map(String::as_str),
+                        // A message a rewrite removed and stores again is the same message:
+                        // it keeps how its removed entry says it was delivered, which only
+                        // its first storing could tell (a legacy send's mode, say), unless
+                        // a delivery now names it.
+                        delivered_as: deliveries.get(&message.mid).map(String::as_str).or_else(
+                            || {
+                                restored(&message.mid)
+                                    .and_then(|removed| removed.delivered_as.as_deref())
+                            },
+                        ),
                         // A session answering its structured output as final text stores
                         // every reply as never cleaned, whatever the plugin reported: that
                         // text is the output, and a tag-like string inside it is the value.
