@@ -108,6 +108,58 @@ fn empty_object() -> Value {
     json!({})
 }
 
+/// What the shared server's launch digest covers ([`crate::holder::digest`]), from its
+/// configuration and whether the vault relay is switched on: everything that decides how
+/// the server runs, apart from the plugin folder (its own digest), the server's password,
+/// its port and its plugin's link (the holder's), and the relay's address and token.
+pub(crate) fn launch_facts(config: &Config, relay: bool) -> std::io::Result<Value> {
+    use crate::holder::digest::{content_digest, file_digest};
+    let env = crate::vault_relay::host_environment(
+        &config.hosts.env,
+        relay.then_some(&crate::vault_relay::HostVault::Unavailable),
+    );
+    let auth_plugins = config
+        .hosts
+        .plugins
+        .iter()
+        .map(|plugin| Ok(json!({"path": plugin, "content": content_digest(plugin)?})))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    Ok(json!({
+        "kind": HARNESS,
+        "executable": file_digest(&config.executable)?,
+        "arguments": thalamus_harness_opencode::host::served_arguments(0),
+        "env": env,
+        "providers": if config.providers.is_object() { config.providers.clone() } else { json!({}) },
+        "disabled_builtins": BUILTINS
+            .iter()
+            .map(|name| format!("opencode.tool.{name}"))
+            .collect::<Vec<_>>(),
+        "native_tools": false,
+        "own_compaction": true,
+        "auth_plugins": auth_plugins,
+        "vault_accessor": relay,
+        "auth": config.hosts.auth,
+        "logins": config
+            .hosts
+            .logins
+            .iter()
+            .map(|login| json!([login.provider, login.method]))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+/// The digests a launch of the shared server records, and a start expects of a held one.
+pub(crate) fn launch_digests(
+    config: &Config,
+    relay: bool,
+) -> std::io::Result<crate::holder::compat::Digests> {
+    Ok(crate::holder::compat::Digests {
+        algorithm: crate::holder::digest::ALGORITHM.into(),
+        launch: crate::holder::digest::launch_digest(&launch_facts(config, relay)?),
+        plugin: crate::holder::digest::content_digest(&config.plugin)?,
+    })
+}
+
 /// The `opencode2` section of the module's configuration file, when there is one: the
 /// file `THALAMUS_HARNESS_CONFIG` names, or `config.json` in the module's data folder.
 /// Other sections are not read here.
@@ -1879,6 +1931,9 @@ impl Opencode2Host {
         let prepared = launcher::prepare_held(host, bridge, resume)
             .await
             .map_err(failed)?;
+        // What a later build compares before it keeps this server across a restart.
+        let digests = launch_digests(&self.config, self.vault_relay.get().is_some())
+            .map_err(|error| unavailable(&format!("the server's digests: {error}")))?;
         let spec = crate::holder::LaunchSpec {
             host_id: held::HOST_ID.into(),
             kind: HARNESS.into(),
@@ -1887,10 +1942,11 @@ impl Opencode2Host {
             env: prepared.env.clone(),
             env_clear: true,
             cwd: Some(prepared.cwd.clone()),
-            launch_digest: String::new(),
-            digest_algorithm: None,
+            launch_digest: digests.launch,
+            digest_algorithm: Some(digests.algorithm),
             plugin: crate::holder::record::PluginEntry {
                 path: Some(prepared.plugin_dir.clone()),
+                digest: digests.plugin,
                 ..Default::default()
             },
             pi: None,

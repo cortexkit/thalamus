@@ -235,10 +235,7 @@ pub fn start(
         discovery,
         hosted,
         home: home.into(),
-        commit: commit_of(
-            env!("CK_THALAMUS_HARNESS_BUILD_GIT_SHA"),
-            env!("CK_THALAMUS_HARNESS_BUILD_TREE_STATE"),
-        ),
+        commit: build_commit(),
         poll: POLL,
         host,
         attach_within: ATTACH_WITHIN,
@@ -406,6 +403,109 @@ pub(crate) fn launch_for(
 pub(crate) const STOP_BOUND: Duration = Duration::from_secs(20);
 
 /// The holder host id of head `name`.
+/// What a hosted head's launch digest covers ([`crate::holder::digest`]): everything that
+/// decides how its Pi runs, apart from the per-commit extension folder (the plugin, with its
+/// own digest), the launch token, the holder's endpoint and the relay's address and token.
+/// Pi's executable is covered by its content and the `package.json` of the package it
+/// belongs to, so a Pi release whose entry point didn't change still counts as a change.
+pub(crate) fn launch_facts(
+    record: &HeadRecord,
+    hosted: &HostedHeadsConfig,
+    home: &Path,
+    relay: bool,
+) -> Result<Value, String> {
+    use crate::holder::digest::{content_digest, file_digest};
+    let pi = std::fs::canonicalize(&hosted.pi)
+        .map_err(|error| format!("Pi's executable {}: {error}", hosted.pi.display()))?;
+    let package = pi
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("package.json"))
+        .find(|file| file.is_file())
+        .map(|file| file_digest(&file).map_err(|error| error.to_string()))
+        .transpose()?;
+    let auth = anthropic_auth_package(home)?;
+    Ok(serde_json::json!({
+        "kind": "pi",
+        "executable": file_digest(&pi).map_err(|error| format!("Pi's executable: {error}"))?,
+        "package": package,
+        // A head whose Pi runs without Node (a test's stand-in) has none to cover.
+        "node": file_digest(&hosted.node.join("node")).ok(),
+        "session_file": record.session_file,
+        "agent_dir": record.agent_dir,
+        "env": crate::vault_relay::host_environment(
+            &hosted.env,
+            relay.then_some(&crate::vault_relay::HostVault::Unavailable),
+        ),
+        "home": home,
+        "auth_file": home.join(".pi/agent/anthropic-auth.json"),
+        "auth_package": {
+            "path": auth,
+            "content": content_digest(&auth).map_err(|error| format!("anthropic-auth: {error}"))?,
+        },
+    }))
+}
+
+/// The digests a launch of `record`'s head records, and a start expects of it held: its
+/// launch facts' digest, and the content of the extension folder `data` holds for this
+/// build's `commit`.
+pub(crate) fn head_digests(
+    record: &HeadRecord,
+    hosted: &HostedHeadsConfig,
+    home: &Path,
+    relay: bool,
+    data: &Path,
+    commit: Option<&str>,
+) -> Result<crate::holder::compat::Digests, String> {
+    let commit =
+        commit.ok_or("this build names no commit, so no extension folder belongs to it")?;
+    let extension = data.join(format!("pi-extension-{commit}"));
+    Ok(crate::holder::compat::Digests {
+        algorithm: crate::holder::digest::ALGORITHM.into(),
+        launch: crate::holder::digest::launch_digest(&launch_facts(record, hosted, home, relay)?),
+        plugin: crate::holder::digest::content_digest(&extension)
+            .map_err(|error| format!("the extension folder {}: {error}", extension.display()))?,
+    })
+}
+
+/// This build's commit as the extension folder names it ([`commit_of`]).
+pub(crate) fn build_commit() -> Option<String> {
+    commit_of(
+        env!("CK_THALAMUS_HARNESS_BUILD_GIT_SHA"),
+        env!("CK_THALAMUS_HARNESS_BUILD_TREE_STATE"),
+    )
+}
+
+/// The digests a build of `commit` gives each head listed in the module data folder `root`,
+/// by host id, with `home` the person's home folder the heads run in. A head whose launch
+/// can't be resolved now is left out.
+pub(crate) fn launch_digests(
+    root: &Path,
+    relay: bool,
+    home: Option<&Path>,
+    commit: Option<&str>,
+) -> BTreeMap<String, crate::holder::compat::Digests> {
+    let mut digests = BTreeMap::new();
+    let Ok(Some(config)) = crate::config::PiConfig::configured(root) else {
+        return digests;
+    };
+    let (Some(hosted), Some(home)) = (config.hosted_heads, home) else {
+        return digests;
+    };
+    let (records, _) = read_records(&folder(root));
+    for (name, record) in records {
+        match head_digests(&record, &hosted, home, relay, root, commit) {
+            Ok(found) => {
+                digests.insert(host_id(&name), found);
+            }
+            Err(error) => {
+                tracing::warn!(target: "pi_hosted", head = %name, %error, "a head's digests can't be computed");
+            }
+        }
+    }
+    digests
+}
+
 pub(crate) fn host_id(name: &str) -> String {
     format!("pi-{name}")
 }
@@ -744,6 +844,15 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         .await
         .map_err(|error| error.to_string())?;
     let hash = crate::pi_head::launch_hash(&token);
+    // What a later build compares before it keeps this head across a restart.
+    let digests = head_digests(
+        record,
+        &settings.hosted,
+        &settings.home,
+        settings.vault_relay.is_some(),
+        &settings.data,
+        settings.commit.as_deref(),
+    )?;
     let spec = crate::holder::LaunchSpec {
         host_id: host_id(&record.name),
         kind: "pi".into(),
@@ -752,9 +861,12 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         env: held.env.into_iter().collect(),
         env_clear: true,
         cwd: Some(held.working_dir),
-        launch_digest: String::new(),
-        digest_algorithm: None,
-        plugin: Default::default(),
+        launch_digest: digests.launch,
+        digest_algorithm: Some(digests.algorithm),
+        plugin: crate::holder::record::PluginEntry {
+            digest: digests.plugin,
+            ..Default::default()
+        },
         pi: Some(PiEntry {
             head: record.name.clone(),
             session_file: held.session_file.clone(),

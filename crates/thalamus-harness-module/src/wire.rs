@@ -506,9 +506,13 @@ async fn start_pi(
 }
 
 /// What this build serves of the hosts earlier instances left under holders in the module
-/// data folder `root`, and the digests it gives each of them.
-pub(crate) fn start_compat(_root: &std::path::Path) -> crate::holder::compat::Compat {
-    crate::holder::compat::Compat::this_build()
+/// data folder `root`, and the digests its configuration there gives each of them: a held
+/// host launched with other settings or another plugin isn't adopted
+/// ([`crate::holder::digest`]).
+pub(crate) fn start_compat(root: &std::path::Path) -> crate::holder::compat::Compat {
+    let mut compat = crate::holder::compat::Compat::this_build();
+    compat.digests = crate::holder::digest::expected(root);
+    compat
 }
 
 /// Run the start's compatibility preflight ([`crate::preflight`]) until it passes, then open
@@ -867,9 +871,18 @@ async fn run_inner(
     // decide whether this stop keeps the held hosts; either way it ends by the notice's
     // deadline, or `STOP_BOUND` from here when no notice came.
     let notice = drain.notice();
-    let row = crate::drain::row(
+    // A restart keeps the held hosts only while the configuration on disk still launches
+    // them as their holders recorded: the incoming instance can't adopt one it launches
+    // differently.
+    let row = crate::drain::row_checked(
         notice.as_ref().map(|notice| &notice.reason),
         carry_containment,
+        || {
+            storage_descriptor(&ack)
+                .and_then(|descriptor| module_data_root(&descriptor))
+                .map(|root| crate::holder::digest::differs_from_held(&root))
+                .unwrap_or_default()
+        },
     );
     let stop_deadline = crate::drain::stop_deadline(
         notice.as_ref(),

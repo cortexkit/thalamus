@@ -149,7 +149,20 @@ fn a_store_this_build_serves_passes_and_a_missing_one_is_left_missing() {
 /// A holder whose host sleeps, launched into `data`'s holders folder, recording the plugin
 /// protocols in `protocols`. Waits until it has recorded its host.
 fn held(data: &Path, host_id: &str, protocols: &[&str]) -> crate::holder::HolderLaunch {
+    held_with(data, host_id, protocols, None)
+}
+
+/// [`held`], recording `digests` as the host's.
+fn held_with(
+    data: &Path,
+    host_id: &str,
+    protocols: &[&str],
+    digests: Option<crate::holder::compat::Digests>,
+) -> crate::holder::HolderLaunch {
+    let digests = digests.unwrap_or_default();
     let spec = crate::holder::LaunchSpec {
+        launch_digest: digests.launch,
+        digest_algorithm: Some(digests.algorithm).filter(|algorithm| !algorithm.is_empty()),
         host_id: host_id.into(),
         kind: "test".into(),
         program: "/bin/sleep".into(),
@@ -158,6 +171,7 @@ fn held(data: &Path, host_id: &str, protocols: &[&str]) -> crate::holder::Holder
         env_clear: true,
         plugin: crate::holder::record::PluginEntry {
             protocols_in_use: protocols.iter().map(|p| (*p).to_owned()).collect(),
+            digest: digests.plugin,
             ..Default::default()
         },
         ..Default::default()
@@ -477,6 +491,66 @@ async fn of_two_instances_started_at_once_the_one_losing_the_lease_changes_nothi
     assert_eq!(record.highest_generation, store.epoch());
     drop(winner);
     tokio::task::spawn_blocking(move || end(&mut launched))
+        .await
+        .unwrap();
+}
+
+/// A held host launched with other settings than this build's configuration gives it now
+/// refuses the start, and a drain `restart`'s check names it; neither stops it. A host
+/// launched as the configuration says passes both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_held_with_other_digests_refuses_the_start_and_ends_a_restart() {
+    let data = tempfile::tempdir().unwrap();
+    for (path, content) in [("bin/opencode", "opencode"), ("plugin/index.ts", "bridge")] {
+        let path = data.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    std::fs::write(
+        data.path().join("config.json"),
+        serde_json::json!({"opencode2": {
+            "executable": data.path().join("bin/opencode"),
+            "plugin": data.path().join("plugin"),
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let expected = crate::holder::digest::expected(data.path())
+        .remove("opencode2")
+        .expect("the server's digests");
+    let other = crate::holder::compat::Digests {
+        launch: "sha256:launched-with-other-settings".into(),
+        ..expected.clone()
+    };
+    let mut launched = held_with(data.path(), "opencode2", &[], Some(other));
+    let dir = launched.dir.clone();
+    let compat = crate::wire::start_compat(data.path());
+    let problems = check_holders(&dir, &compat, Duration::from_secs(5)).await;
+    assert!(
+        problems.len() == 1 && problems[0].contains("launch digest"),
+        "{problems:?}"
+    );
+    let differs = crate::holder::digest::differs_from_held(data.path());
+    assert_eq!(differs.len(), 1, "{differs:?}");
+    let record =
+        crate::holder::record::read_record(&crate::holder::record::record_path(&dir, "opencode2"))
+            .unwrap()
+            .unwrap();
+    assert!(!record.stopped, "the check stopped the host");
+    assert!(matches!(record::absence(&record), Absence::NotProven(_)));
+    tokio::task::spawn_blocking(move || end(&mut launched))
+        .await
+        .unwrap();
+    let mut same = held_with(data.path(), "opencode2", &[], Some(expected));
+    assert_eq!(
+        check_holders(&dir, &compat, Duration::from_secs(5)).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        crate::holder::digest::differs_from_held(data.path()),
+        Vec::<String>::new()
+    );
+    tokio::task::spawn_blocking(move || end(&mut same))
         .await
         .unwrap();
 }

@@ -21,6 +21,9 @@ pub enum Command {
     PiHead(Vec<OsString>),
     /// `move-sessions` and the arguments after it, which its own parser reads.
     MoveSessions(Vec<OsString>),
+    /// `launch-digests` and the arguments after it: the launch and plugin digests this
+    /// build gives each held host of a module data folder, printed without launching.
+    LaunchDigests(Vec<OsString>),
 }
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error> {
@@ -45,6 +48,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
     {
         args.next();
         return Ok(Command::InstallMovedView(args.collect()));
+    }
+    if args
+        .peek()
+        .is_some_and(|arg| arg == crate::holder::digest::SUBCOMMAND)
+    {
+        args.next();
+        return Ok(Command::LaunchDigests(args.collect()));
     }
     if args
         .peek()
@@ -327,6 +337,10 @@ mod tests {
         assert_eq!(
             parse(["pi-head", "list", "--data", "/d"].map(OsString::from)).unwrap(),
             Command::PiHead(vec!["list".into(), "--data".into(), "/d".into()])
+        );
+        assert_eq!(
+            parse(["launch-digests", "--data", "/d"].map(OsString::from)).unwrap(),
+            Command::LaunchDigests(vec!["--data".into(), "/d".into()])
         );
         assert!(parse(["--version", "pi-head"].map(OsString::from)).is_err());
         assert_eq!(
