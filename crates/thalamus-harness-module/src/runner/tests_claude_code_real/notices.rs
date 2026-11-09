@@ -15,7 +15,7 @@ const RIDE: &str = "RIDE_TEXT for the model.";
 /// [`plan`] naming `magic-context` as a sender with the template `note`, and that
 /// template's use for `NOTE <n>` as a send listing `turn_system`, then `tool_result`.
 /// Only text a plan template renders may go out as a turn note.
-fn with_sender() -> (Value, impl Fn(u64) -> Value) {
+pub(super) fn with_sender() -> (Value, impl Fn(u64) -> Value) {
     let template: cortexkit_role_llm_runner::delivery_order::Template =
         serde_json::from_value(json!({"id": "note", "text": "NOTE {n}",
             "slots": {"n": {"type": "integer", "min": 1, "max": 9}}}))

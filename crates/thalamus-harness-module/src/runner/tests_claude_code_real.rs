@@ -25,6 +25,7 @@ mod limits;
 mod live;
 mod media;
 mod notices;
+mod pages;
 mod rendering;
 mod retention;
 mod selection;
