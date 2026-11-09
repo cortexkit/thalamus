@@ -44,17 +44,21 @@ as the wire carries it; a refused request's file would hold the body of its erro
 | `subscribe-frames.json` | every frame of the `session.subscribe {}` (live) opened before the case's first send |
 
 `subscribe-frames.json` is `{"subscriptions": [{"params", "frames", "ended"}]}`. Each
-frame is a STREAM_DATA body as the wire sends it (`kind`, `seq`, `event`, and a
-`cursor` on durable events). When the runner ends a stream (the session's history moved
-to a new line under it: a `display_gap` frame, then the end), `ended` holds the body of
-the error frame the wire ends it with, `{"error": {"code": "transient", "message"}}`,
-and the next entry is the subscription a reader opens again, live. `{"closed": ...}`
-means the module stopped and its connection closed.
+frame is a STREAM_DATA body as the wire sends it: `kind` and `seq`, then either a typed
+`event` or a runner record (`runner_event`: `admitted`, `send_accepted`, `delivered`,
+...), and a `cursor` on durable frames. When the runner ends a stream (the session's
+history moved to a new line under it: a `display_gap` frame, then the end), `ended` holds
+the body of the error frame the wire ends it with,
+`{"error": {"code": "transient", "message"}}`, and the next entry is the subscription a
+reader opens again, live, which starts with a `display_reset` when a reply is in
+flight. `{"closed": ...}` means the module stopped and its connection closed.
 
-Claude Code stores an answer only once the request after it is sent, after its calls
-ran, so an answer's `message_started`, its calls' `tool_started` and its
-`message_finished` go out together when it is stored, after the text and reasoning
-deltas streamed live; a run's `run_finished` goes out once its last rows are stored.
+The module stores a Claude Code answer only once Claude Code has journalled the model
+request after it, which carries the answer and its calls' results (ARCHITECTURE.md,
+Claude Code). So an answer's `message_started`, its calls' `tool_started` and its
+`message_finished` go out together when it is stored, after its calls ran and after
+the text and reasoning deltas streamed live; a run's `run_finished` goes out once its
+last rows are stored.
 
 ## Cases
 
@@ -78,22 +82,28 @@ One session with a step limit of two (`stop_when.max_steps: 2`), one run per out
 | `tools-stopped` | `echo`, held by its provider, then `run.cancel` (`run-cancel.json`) | `failed` | `unanswered: "cancelled"` | `cancelled` |
 
 `run.tool_calls` has no `cancelled` outcome: a dispatched call whose result is an error is
-`failed`. `session-read-after-stop.json` is the read right after the stop: the stopped
-call is stored, Claude Code hasn't stored its result yet. A further run
-(`tools-after-stop`) sends what Claude Code stored for the stopped call, which the final
-pages hold. Also `run-tool-calls-<run>.json` and `run-status-<run>.json` for each of the
-four runs. The step-limit run's next request carries the refused call's result; Claude Code
-rewrites the history there, so the frames show a `display_gap` and a subscription opened
-again.
+`failed`. `session-read-after-stop.json` is the read right after the stop: the answer that
+made the stopped call is stored (its tool time already `unanswered: "cancelled"`), its
+result not yet. A further run (`tools-after-stop`) sends the result Claude Code wrote for
+the stopped call ("The user doesn't want to proceed with this tool use..."), which the
+final pages hold. Also `run-tool-calls-<run>.json` and `run-status-<run>.json` for each of
+the four runs. The session's history moved to a new line once, between the step-limit run
+and the stopped run, so the first subscription ends with a `display_gap` and the one
+opened again starts with a `display_reset`.
 
 ### 03-photo-and-file
 
 A PNG photo and a PDF file, each uploaded as Occipital uploads (`session.upload_begin`,
 `_append`, `_commit`) and sent with a prompt (`content: [{type: "upload"}]`).
 `session-media-read-photo.json` is `session.media_read {sha256, offset: 0, length}` of the
-photo: its bytes, read back from Claude Code's session file. The inline reads put a
-`[media not shown: ...]` marker in each file's place, `media_refs` reads a `media_ref`,
-`descriptors` reads a descriptor, and display rows describe each file.
+photo: its bytes, base64, read back from Claude Code's session file. The inline reads and
+the display rows put a text marker `[media not shown: kind=... mime=... bytes=... sha256=...
+reason=not_requested]` in each file's place; the `media_refs` and `descriptors` reads keep
+the `image` and `document` blocks with a `media_ref` (`kind`, `mime`, `byte_size`,
+`sha256`, and the photo's `width` and `height`) in place of the base64 data. Claude Code
+adds a text block of its own after the photo, `[Image: source: <path>]`, naming where it
+saved the image; the path is under the test folder (written `/scratch`), and its project
+folder name, which Claude Code makes from the project's path, is written `-scratch-...`.
 
 ### 04-plan-and-turn-notes
 
@@ -112,9 +122,10 @@ readers never see one.
 
 Three runs: `claude-haiku-5-5` at the default effort, the same model at `variant: "high"`,
 then `claude-opus-4-5` at `variant: "low"`. `run-status-<n>.json` names each run's model
-in its usage; `session-head-after-run-<n>.json` follows the head. Switching the model makes
-Claude Code drop earlier thinking from its requests, a history rewrite: the history
-version moves and the frames show a `display_gap` and a subscription opened again.
+in its usage; `session-head-after-run-<n>.json` follows the head. The session's history
+moved to a new line once, when run 3 switched the model (`history_version` 0 after runs 1
+and 2, 1 after run 3); the effort switch alone didn't move it. The first subscription ends
+with a `display_gap` there, and a reader subscribes again.
 
 ### 06-legacy-id-upgrade
 
@@ -132,16 +143,19 @@ moves its history to provider ids in one write; a second restart changes nothing
 `history_version` moves exactly once, from 0 to 1, and stays at 1 across the second
 restart. `incarnation` doesn't move: the upgrade is a history rewrite on the same log, not
 a new one. The head's `head` cursor moves on with each event, as always. The entries keep
-their bodies and numbers and change their ids, from content hashes to `msg_...`. The
-frames: the first subscription ends when the module stops; one opened on the restarted
-module before the upgrade gets a `display_gap` and its end; a reader then opens another.
+their bodies and numbers; the answers' ids change from content hashes to the provider's
+`msg_...` ids, and the user and tool-result messages, which have no provider id, keep
+their content-hash ids. The frames, in four subscriptions: the first ends when the module
+stops; the one opened on the restarted module is sent the upgrade's `display_gap` and
+ends; the one opened again ends when the module stops a second time; the last, opened on
+the module started again, is sent nothing.
 
 ### 07-describe-and-head
 
 `role-describe.json` is `role.describe`. The plan names `occipital` as a sender
 (`idle_start`) and `occipital` and `hippocampus` as readers: `session-head.json` is the
-owner's head, `session-head-as-occipital.json` the sender's (with its send grant), and
-`session-head-as-hippocampus.json` a reader's.
+owner's head, `session-head-as-occipital.json` the sender's (with `sender`: the delivery
+modes it may use), and `session-head-as-hippocampus.json` a reader's.
 
 ### 08-notices-and-marks
 
@@ -157,9 +171,10 @@ are two.
 
 The plan names `occipital` as a sender. A module's send (the owner's, `send_id:
 "core-send-1"`) and an Occipital-style send (as `occipital`, `send_id: "phone-send-1"`,
-`client_message_id: "phone-message-1"`, `delivery: ["steer", "idle_start"]`): the display
-facts and display rows show each message's `sender` and `send_id`, and the phone's
-`client_message_id`. `session-send-status-core.json` and
+`client_message_id: "phone-message-1"`, `delivery: ["steer", "idle_start"]`). The read's
+display facts show each user message's `sender` and `send_id`, and the phone's
+`client_message_id`; the display rows show `sender` and `client_message_id` (a display
+row has no `send_id`). `session-send-status-core.json` and
 `session-send-status-occipital.json` are each sender's `session.send_status`, and
 `session-read-inline-as-occipital.json` the read as Occipital.
 
@@ -169,25 +184,26 @@ An `echo` call its provider holds while the session is read:
 `session-read-mid-call.json`, `session-history-display-mid-call.json`,
 `session-head-mid-call.json` and `run-status-mid-call.json` (the run `active`) are taken
 mid-call, and `subscribe-frames-opened-mid-call.json` is a `session.subscribe {from:
-"live"}` opened then. Claude Code stores the answer that made the call, and the call's
-start with it, only once the call has run and the next request is sent, so mid-call
-neither the reads nor the attach replay show the call: the mid-call subscription is sent
-its `tool_started` together with the answer once the call returns. A replayed
-`tool_started` (as OpenCode 2 sends on a mid-call attach) can't be produced on Claude
-Code.
+"live"}` opened then; its `frames_while_call_ran` counts the frames it was sent before
+the call was let finish. The module stores the answer that made the call, and the call's
+start with it, only once the call has run (see above), so mid-call the reads hold only
+the prompt, and the attach is sent a `display_reset` and the answer's streamed words but
+no `tool_started`: it is sent the call's `tool_started` together with the answer once the
+call returns. A `tool_started` replayed to a subscription opened while the call runs (as
+OpenCode 2 sends one) can't be produced on Claude Code.
 
 ### 11-long-payloads
 
 Two runs. The first calls `echo` with arguments over 2,048 bytes, and the tool answers
 about 100 KB. The module's tool lane takes back at most 64 KiB of a result from a tool that
 doesn't answer in `tool-result/v1`, on every host, so that call's result is the lane's
-error `tool_result_too_large` (`session-read-exact-refused-result.json`); the tool's 100 KB
-never reach Claude Code. The second run's tool answers about 60 KB, stored whole
-(`session-read-exact-result.json`). `session-history-display-app-limits.json` is the display
-history with the app limits (`limits: {arguments_bytes: 2048, result_bytes: 16384,
-error_result_bytes: 65536}`): the long arguments come back `arguments_truncated` and the
-long result `truncated`. `session-read-exact-call.json` reads the long call's message
-alone, whole.
+error `tool_result_too_large` (`session-read-exact-refused-result.json`, with the output's
+`bytes` and the `limit`, 65536); the tool's 100 KB never reach Claude Code. The second
+run's tool answers about 60 KB, stored whole (`session-read-exact-result.json`).
+`session-history-display-app-limits.json` is the display history with the app limits
+(`limits: {arguments_bytes: 2048, result_bytes: 16384, error_result_bytes: 65536}`): the
+long arguments come back `arguments_truncated` and the 60 KB result `truncated`.
+`session-read-exact-call.json` reads the long call's message alone, whole.
 
 ### 12-run-endings
 
@@ -202,9 +218,9 @@ last run, each followed by `<ending>-run-status.json` (`run.status`) and
 | `stopped` | `run.cancel` while a call runs | `cancelled` |
 | `step-limit` | the model keeps calling `echo` | `max_steps` |
 
-Claude Code drops a turn the provider refused: the next run's request starts over from the
-first message, so the history version moves after the failed run, and the frames show a
-`display_gap` and a subscription opened again.
+The session's history moved to a new line once, between the failed run and the stopped
+run (`history_version` 0 after the failed run, 1 after the stopped one), so the first
+subscription ends with a `display_gap` and a reader subscribes again.
 
 ### 13-stop-all
 

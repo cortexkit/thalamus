@@ -365,8 +365,10 @@ struct Case {
     folder: &'static str,
     binding: Binding,
     live: Live,
-    /// The test folders whose paths every file writes as `/scratch`.
-    roots: Vec<String>,
+    /// The test folders' paths, each with what every file writes in its place: `/scratch`
+    /// for the path, and `-scratch` for the path as Claude Code names a project's folder
+    /// after it (each character but a letter or digit made `-`).
+    roots: Vec<(String, &'static str)>,
     files: Vec<(String, String)>,
     failed: Vec<String>,
 }
@@ -377,11 +379,20 @@ impl Case {
     async fn open(rig: &Rig, folder: &'static str, session: &str) -> Self {
         let binding = rig.binding(session);
         let live = Live::open(rig, &binding, json!({})).await;
-        let mut roots = Vec::new();
+        let mut paths = Vec::new();
         if let Ok(canonical) = rig.root.canonicalize() {
-            roots.push(canonical.to_string_lossy().into_owned());
+            paths.push(canonical.to_string_lossy().into_owned());
         }
-        roots.push(rig.root.to_string_lossy().into_owned());
+        paths.push(rig.root.to_string_lossy().into_owned());
+        let mut roots = Vec::new();
+        for path in paths {
+            let named: String = path
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            roots.push((path, "/scratch"));
+            roots.push((named, "-scratch"));
+        }
         Self {
             folder,
             binding,
@@ -406,8 +417,8 @@ impl Case {
     /// Record `value` as file `name`.
     fn keep(&mut self, name: &str, value: &Value) {
         let mut text = serde_json::to_string_pretty(value).unwrap();
-        for root in &self.roots {
-            text = text.replace(root.as_str(), "/scratch");
+        for (root, written) in &self.roots {
+            text = text.replace(root.as_str(), written);
         }
         assert!(
             !self.files.iter().any(|(kept, _)| kept == name),
@@ -1399,7 +1410,20 @@ async fn long_call(rig: &Rig, routed: &Routed) -> Case {
         format!("mid-call run: {status}"),
     );
     let mut mid = Live::open(rig, &owner, json!({"from": "live"})).await;
+    // Give the attach time to be sent all it gets while the call still runs.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     mid.take(rig).await;
+    let while_running = mid.events().len();
+    let started_while_running = mid
+        .events()
+        .iter()
+        .any(|event| event["type"] == "tool_started");
+    // Claude Code's answer, and its call's start with it, is stored only once the call has
+    // run and the next request is sent: the attach can replay no start while the call runs.
+    case.expect(
+        !started_while_running,
+        "the mid-call subscription was sent a tool_started while the call ran; the README says it can't be",
+    );
     gate.add_permits(1);
     let status = case.ended(rig, &run).await;
     release_echo(rig);
@@ -1408,12 +1432,16 @@ async fn long_call(rig: &Rig, routed: &Routed) -> Case {
         format!("long call: {status}"),
     );
     mid.until_ended(rig, &run).await;
-    let replayed = mid
+    let started = mid
         .events()
         .iter()
         .any(|event| event["type"] == "tool_started");
-    eprintln!("long call: the mid-call subscription was sent a tool_started: {replayed}");
-    let frames = mid.json();
+    case.expect(
+        started,
+        "the mid-call subscription was never sent the call's start",
+    );
+    let mut frames = mid.json();
+    frames["frames_while_call_ran"] = json!(while_running);
     case.keep("subscribe-frames-opened-mid-call.json", &frames);
     case.pages(rig).await;
     case
@@ -1794,11 +1822,15 @@ fn write_set(cases: Vec<Case>) {
 }
 
 /// What in `text` a published sample must never hold, if anything: a home or temporary
-/// folder of the machine that recorded it, or an email address.
+/// folder of the machine that recorded it, as a path or as Claude Code names a project's
+/// folder after its path (each `/` made `-`), or an email address.
 fn private(text: &str) -> Option<String> {
     for folder in ["/Users/", "/home/", "/var/folders"] {
-        if text.contains(folder) {
-            return Some(folder.to_owned());
+        let named = folder.replace('/', "-");
+        for found in [folder, named.as_str()] {
+            if text.contains(found) {
+                return Some(found.to_owned());
+            }
         }
     }
     email(text)
@@ -1845,11 +1877,20 @@ fn the_sample_set_check_refuses_addresses_and_machine_folders() {
         private("/var/folders/ab/T/x").as_deref(),
         Some("/var/folders")
     );
+    assert_eq!(
+        private("projects/-motor-home-tmp-tests-0/images/1.png").as_deref(),
+        Some("-home-")
+    );
+    assert_eq!(
+        private("projects/-Users-me-x/1.png").as_deref(),
+        Some("-Users-")
+    );
     for fine in [
         "@anthropic-ai/claude-code",
         "a@b",
         "x@localhost",
         "/scratch/project-cc-pages-text",
+        "projects/-scratch-project-cc-pages-media/images/1.png",
         "user@1.2",
     ] {
         assert_eq!(private(fine), None, "{fine}");
