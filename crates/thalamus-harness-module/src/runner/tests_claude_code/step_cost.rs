@@ -172,56 +172,89 @@ fn request_line(id: &str, base: Option<&str>, keep: usize, tail: &[String], at: 
     .to_string()
 }
 
-/// A session file holding `size` entries of history, in turns of four: a prompt, an answer
-/// calling a tool, the call's result and a final answer. A request line journals every
-/// [`CHUNK`] entries, ending on a call's result whose final answer names it, and the last
-/// one ends on the last turn's result. Answers the file's text.
-fn history(size: usize, pad: &str, stamps: &mut Stamps) -> String {
-    let turns = size / 4;
-    let mut text = String::with_capacity(size * 600);
-    let mut push = |line: &str| {
-        text.push_str(line);
-        text.push('\n');
-    };
-    let mut previous: Option<(String, usize)> = None;
-    let mut tail: Vec<String> = Vec::new();
-    for n in 0..turns {
-        let asked = prompt(n, pad);
-        push(&user_row(&format!("u{n}p"), &asked, &stamps.next()));
-        tail.push(message_hash(&asked));
-        let call = calling(n);
-        for row in answer_rows(&answer_id(n, 'a'), None, &call, &stamps.next()) {
-            push(&row);
+/// A session file's history of `size` entries, written a piece at a time, in turns of four:
+/// a prompt, an answer calling a tool, the call's result and a final answer. A request line
+/// journals every [`CHUNK`] entries, ending on a call's result whose final answer names it,
+/// and the last one ends on the last turn's result.
+struct History {
+    turns: usize,
+    next: usize,
+    /// The newest request line's id and how many messages that request carried.
+    previous: Option<(String, usize)>,
+    /// The hashes of the messages since that request.
+    tail: Vec<String>,
+}
+
+impl History {
+    fn new(size: usize) -> Self {
+        Self {
+            turns: size / 4,
+            next: 0,
+            previous: None,
+            tail: Vec::new(),
         }
-        tail.push(message_hash(&call));
-        let returned = result(n, pad);
-        push(&user_row(&format!("u{n}r"), &returned, &stamps.next()));
-        tail.push(message_hash(&returned));
-        let answered = reply(n, pad);
-        let journalled = (4 * (n + 1)).is_multiple_of(CHUNK) || n + 1 == turns;
-        let mut request = None;
-        if journalled {
-            let id = format!("history-{n}");
-            let (base, keep) = match &previous {
-                Some((base, keep)) => (Some(base.as_str()), *keep),
-                None => (None, 0),
-            };
-            push(&request_line(&id, base, keep, &tail, &stamps.next()));
-            previous = Some((id.clone(), keep + tail.len()));
-            tail.clear();
-            request = Some(id);
-        }
-        for row in answer_rows(
-            &answer_id(n, 'b'),
-            request.as_deref(),
-            &answered,
-            &stamps.next(),
-        ) {
-            push(&row);
-        }
-        tail.push(message_hash(&answered));
     }
-    text
+
+    /// The file's next lines: the turns through the next request line and the final
+    /// answer that names it. `None` once every turn is written.
+    fn piece(&mut self, pad: &str, stamps: &mut Stamps) -> Option<String> {
+        if self.next == self.turns {
+            return None;
+        }
+        let mut text = String::with_capacity(CHUNK * 600);
+        let mut push = |line: &str| {
+            text.push_str(line);
+            text.push('\n');
+        };
+        loop {
+            let n = self.next;
+            self.next += 1;
+            let asked = prompt(n, pad);
+            push(&user_row(&format!("u{n}p"), &asked, &stamps.next()));
+            self.tail.push(message_hash(&asked));
+            let call = calling(n);
+            for row in answer_rows(&answer_id(n, 'a'), None, &call, &stamps.next()) {
+                push(&row);
+            }
+            self.tail.push(message_hash(&call));
+            let returned = result(n, pad);
+            push(&user_row(&format!("u{n}r"), &returned, &stamps.next()));
+            self.tail.push(message_hash(&returned));
+            let journalled = (4 * self.next).is_multiple_of(CHUNK) || self.next == self.turns;
+            let mut request = None;
+            if journalled {
+                let id = format!("history-{n}");
+                let (base, keep) = match &self.previous {
+                    Some((base, keep)) => (Some(base.as_str()), *keep),
+                    None => (None, 0),
+                };
+                push(&request_line(&id, base, keep, &self.tail, &stamps.next()));
+                self.previous = Some((id.clone(), keep + self.tail.len()));
+                self.tail.clear();
+                request = Some(id);
+            }
+            let answered = reply(n, pad);
+            for row in answer_rows(
+                &answer_id(n, 'b'),
+                request.as_deref(),
+                &answered,
+                &stamps.next(),
+            ) {
+                push(&row);
+            }
+            self.tail.push(message_hash(&answered));
+            if journalled {
+                return Some(text);
+            }
+        }
+    }
+}
+
+/// Add `text`, whole lines, to the session file at `path`, as Claude Code appends to it.
+fn append_text(path: &std::path::Path, text: &str) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(text.as_bytes()).unwrap();
 }
 
 /// The first message Claude Code sends after compaction marker `marker`: the marker and
@@ -347,6 +380,16 @@ fn ms_since(from: Instant) -> String {
     from.elapsed().as_millis().to_string()
 }
 
+/// Note one fact of a session's setup, for the summary, and log it as it comes: setting up
+/// the largest session takes minutes.
+fn noted(setup: &mut Vec<(&'static str, String)>, size: usize, name: &'static str, value: String) {
+    eprintln!(
+        "claude code step cost: entries={size} {name}={value} rss_kib={}",
+        resident_kib()
+    );
+    setup.push((name, value));
+}
+
 impl Measured {
     /// A session of `size` entries of history under a view keeping the newest [`KEPT`], set
     /// up as Magic Context sets one up: the history taken in, Setup at the first step (with
@@ -360,13 +403,29 @@ impl Measured {
         let cut = answer_id((size - KEPT - 1) / 4, 'b');
         let mut setup = Vec::new();
         let mut stamps = Stamps::default();
+        // The history is written and taken in a piece at a time, as a session grows: the
+        // host hands the runner one batch per pass, and one batch of the whole history
+        // takes in 500,000 entries far more slowly than many small ones.
         let from = Instant::now();
-        let text = history(size, pad, &mut stamps);
-        setup.push(("file_bytes", text.len().to_string()));
-        setup.push(("history_written_ms", ms_since(from)));
-        let rig = Rig::named(&text, Some(&format!("step-cost-{size}"))).await;
-        drop(text);
+        let mut history = History::new(size);
+        let first = history.piece(pad, &mut stamps).unwrap();
+        let mut bytes = first.len();
+        let rig = Rig::named(&first, Some(&format!("step-cost-{size}"))).await;
+        drop(first);
+        rig.catch_up().await;
+        while let Some(piece) = history.piece(pad, &mut stamps) {
+            bytes += piece.len();
+            append_text(&rig.file, &piece);
+            rig.catch_up().await;
+        }
         let reference = rig.reference();
+        assert_eq!(
+            rig.runner.stored_mids(&reference).unwrap().len(),
+            size,
+            "the runner holds the whole history"
+        );
+        noted(&mut setup, size, "file_bytes", bytes.to_string());
+        noted(&mut setup, size, "history_taken_in_ms", ms_since(from));
         // The session's plan names Magic Context as its compaction provider, and it runs
         // under its owner's scope, which the provider's route is bound under.
         let mut session = rig.runner.session(&reference).unwrap().unwrap();
@@ -393,19 +452,9 @@ impl Measured {
             .unwrap();
         let mc = Arc::new(Mc::default());
         attach_to_runner(&rig.runner, &rig._f.store, &mc);
-        let from = Instant::now();
-        rig.catch_up().await;
         // From here on the host's own passes over the file wait, so none made at the
         // follower's own pace lands inside another part: each step's pass is its `ingest`.
         PAUSED_PASSES.lock().unwrap().insert(reference.clone());
-        wait_for_notices(&rig.runner, &reference).await;
-        assert_eq!(
-            rig.runner.stored_mids(&reference).unwrap().len(),
-            size,
-            "the runner holds the whole history"
-        );
-        setup.push(("history_taken_in_ms", ms_since(from)));
-
         let mut provider = rig.binding.clone();
         provider.role_versions = Some(BTreeMap::from([(
             "compaction-runner".to_owned(),
@@ -452,8 +501,8 @@ impl Measured {
         assert!(first.is_some(), "{size} entries: the step has a plan");
         mc.ride_view.lock().unwrap().take();
         let rode = !mc.calls_to("compaction.ride").is_empty();
-        setup.push(("setup_step_ms", ms_since(from)));
-        setup.push(("setup_step_rode", rode.to_string()));
+        noted(&mut setup, size, "setup_step_ms", ms_since(from));
+        noted(&mut setup, size, "setup_step_rode", rode.to_string());
         let from = Instant::now();
         let version = if rode { 2 } else { 1 };
         let accepted = call_as(
@@ -475,7 +524,7 @@ impl Measured {
             Some(cut.clone()),
             "{size} entries: the view applies"
         );
-        setup.push(("view_applied_ms", ms_since(from)));
+        noted(&mut setup, size, "view_applied_ms", ms_since(from));
 
         // The notice after the view applies asks the host for a marker at its cut. No Claude
         // Code runs to take the `/compact` line, so the marker is written here, as Claude
@@ -527,7 +576,7 @@ impl Measured {
                 .is_none(),
             "{size} entries: the runner counts the marker written"
         );
-        setup.push(("marker_written_ms", ms_since(from)));
+        noted(&mut setup, size, "marker_written_ms", ms_since(from));
         // A long measurement keeps no log of the provider's calls.
         mc.unrecorded
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -846,6 +895,15 @@ async fn claude_code_step_cost_at_1k_150k_and_500k_entries() {
             };
             let mut all = step.parts;
             all.push(("step_total", total));
+            if round < WARM_UP {
+                eprintln!(
+                    "claude code step cost: entries={} warm-up round {round}: {:?}",
+                    session.size,
+                    all.iter()
+                        .map(|(part, spent)| (*part, spent.cpu_us))
+                        .collect::<Vec<_>>()
+                );
+            }
             let fields: serde_json::Map<String, Value> = all
                 .iter()
                 .map(|(part, spent)| {
