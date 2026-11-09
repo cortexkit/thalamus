@@ -53,6 +53,7 @@ async function attached({ loadSchema = piSchema }: { loadSchema?: () => Promise<
     },
     surface: async () => ({ generation: 0, tools: [NOTE] }),
     cancelTool: async () => ({ accepted: true }),
+    outageMs: () => 0,
   });
   const initial = fake<HeadSession["initial"]>({ surface_generation: 0, tools: [NOTE] });
   registerPlanTools(pi, { session: (id) => (id === "s" ? { connection, initial } : undefined), loadSchema });

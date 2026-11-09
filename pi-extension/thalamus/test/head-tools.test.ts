@@ -47,6 +47,7 @@ function rig({ surface, confirm, override, model }: {
     surfaceDiverged: async (request: DivergedBody) => { diverged.push(request); return { accepted: true }; },
     confirmSurface: async (request: ConfirmBody) => { confirmed.push(request); return confirm!(request); },
     stepRefused: async (request: StepRefusedBody) => { refused.push(request); return {}; },
+    outageMs: () => 0,
   };
   const initial = { surface_generation: 0, system_text: "OLD SYSTEM", tools: [tool("read"), tool("knowhow")] };
   registerPlanTools(pi, { session: (id) => (id === "s" ? fake<HeadSession>({ connection, initial }) : undefined), confirmRetryMs: 0 });

@@ -455,6 +455,18 @@ impl PiHeadHost {
         state
     }
 
+    /// The RPC pipe of every Pi this host drives, attached or not: a test reaches a Pi
+    /// whose attach was refused through it.
+    #[cfg(test)]
+    pub(crate) fn hosted_pipes_for_test(&self) -> Vec<Arc<PiRpc>> {
+        self.hosted
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|pi| pi.rpc.clone())
+            .collect()
+    }
+
     /// A held Pi this module instance hasn't adopted yet, on `session_file`, whose launch
     /// token hashes to `hash`: its attach is answered `503 recovering`, which its extension
     /// waits through, until [`Self::host_pi_hashed`] adopts it or [`Self::release_pi_hashed`]

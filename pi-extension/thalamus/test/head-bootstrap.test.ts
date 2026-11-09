@@ -47,7 +47,7 @@ test("version_is_read_from_the_executing_pi_package_not_an_extension_dependency"
   await assert.rejects(readPiVersion({ entry: join(root, "missing") }));
 });
 function fixture({ version = "1.5.0", settings = safe(), tools = [], commands = [], connectError, readError, register = registerHead,
-  launch = LAUNCH, runControl = "rpc" }: {
+  launch = LAUNCH, runControl = "rpc", holder }: {
   version?: string;
   // Pi's settings as a test writes them, including ones that aren't settings at all.
   settings?: unknown;
@@ -58,10 +58,12 @@ function fixture({ version = "1.5.0", settings = safe(), tools = [], commands = 
   register?: typeof registerHead;
   launch?: string | null;
   runControl?: string | null;
+  holder?: HeadOptions["holder"];
 } = {}) {
   const hooks = new Map<string, Hook>();
   const notices: Notice[] = [];
   const opens: Observed[] = [];
+  const connected: Observed[] = [];
   let connections = 0;
   let closes = 0;
   let aborts = 0;
@@ -83,14 +85,15 @@ function fixture({ version = "1.5.0", settings = safe(), tools = [], commands = 
   const initial = { lineage: "head-lineage", first_ordinal: 0, system_text: "core's project plan", tools: [],
     ...(runControl ? { run_control: runControl } : {}) };
   // `launch` may be null, which a launch without a token passes.
-  const options = fake<HeadOptions>({ launch, readVersion: async () => { if (readError) throw readError; return version; }, connect: () => {
+  const options = fake<HeadOptions>({ launch, holder, readVersion: async () => { if (readError) throw readError; return version; }, connect: (given: Observed) => {
     connections++;
+    connected.push(given);
     return fake<HeadConnection>({ open: async (payload: OpenBody) => { opens.push(payload); if (connectError) throw connectError; return initial; },
       close: () => { closes++; } });
   } });
   const head = register(pi, options);
   return { pi, ctx, head, tools, commands, notices, opens, initial, start: () => hooks.get("session_start")!({}, ctx),
-    hooks, connections: () => connections, closes: () => closes, aborts: () => aborts, shutdowns: () => shutdowns };
+    hooks, connections: () => connections, connected, closes: () => closes, aborts: () => aborts, shutdowns: () => shutdowns };
 }
 
 async function refused(f: ReturnType<typeof fixture>, reason: RegExp) {
@@ -150,6 +153,21 @@ test("a_module_that_does_not_control_turns_over_rpc_is_refused_and_pi_shuts_down
     assert.equal(f.notices.length, 1);
     assert.equal(f.notices[0].level, "error");
   }
+});
+
+// A Pi under a holder reaches the module only through it: the connector gets the holder's
+// link, and a link that couldn't be read leaves the Pi unattached by name, never looking
+// for the module through the discovery file.
+test("a_held_head_attaches_through_its_holder_and_a_link_it_couldnt_read_is_named", async () => {
+  const link = { origin: "http://127.0.0.1:4555", token: "b".repeat(64) };
+  const held = fixture({ holder: { link } });
+  await held.start();
+  assert.ok(held.head.session("head-session"));
+  assert.deepEqual(held.connected, [{ link }]);
+  const direct = fixture({ holder: undefined });
+  await direct.start();
+  assert.deepEqual(direct.connected, [{}], "a Pi with no holder finds the module through the discovery file");
+  await refused(fixture({ holder: { failure: "holder_token_unavailable" } }), /holder's link could not be read \(holder_token_unavailable\)/);
 });
 
 test("unsupported_versions_do_not_attach", async () => {

@@ -31,7 +31,7 @@ const clean = async () => (text: string) => text.replace(/^\s*\d+\s*/, "");
 // needs, and plans and events written by hand.
 type TestStepOptions = Omit<StepOptions, "connection"> & { connection: object };
 // The renderer as these tests call it, reading back what it rendered field by field.
-type TestStep = { render(event: unknown, manager: EntryReader, timing?: unknown, model?: string): Observed; runStarted(): void };
+type TestStep = { render(event: unknown, manager: EntryReader, timing?: unknown, model?: string): Observed };
 const makeStep = (options: TestStepOptions) => createStep(fake<StepOptions>(options)) as unknown as TestStep;
 // A stored entry served under an edit, read back field by field.
 const served = (entry: TestEntry, edit: object): Observed => servedEntry(fake<SessionEntry>(entry), fake<EntryOf<"context_edit">>(edit));
@@ -61,13 +61,15 @@ test("a removed entry keeps no content, as the module serves it", () => {
 });
 
 // A stand-in module answering each step with `answer` (or what calling it gives), and
-// recording each step and refusal it receives.
+// recording each step and refusal it receives. It is always reachable.
 function connection({ answer, refusals = [] }: { answer?: unknown; refusals?: Observed[] } = {}) {
   const calls: Observed[] = [];
   return {
     calls, refusals,
     step: async (payload: unknown) => { calls.push(payload); return typeof answer === "function" ? answer() : answer; },
     stepRefused: async (payload: unknown) => { refusals.push(payload); return {}; },
+    available: async () => {},
+    inOutage: () => false,
   };
 }
 const queue: Idle = { idle: async () => {} };
@@ -187,18 +189,23 @@ test("a plan cut at an entry off the active path is refused without walking the 
   assert.ok(deepest >= 100, `the walk looked as far back as e${deepest}`);
 });
 
-test("a run the module says needn't ask stops asking after its first answer", async () => {
+// Every request asks, even after the module answered that the run needn't: the answer
+// renders the request as Pi built it, so asking changes none of its bytes, and a request
+// never reaches the model without the module.
+test("every request asks the module, per_request false included, and goes out as Pi built it", async () => {
   const module = connection({ answer: { per_request: false } });
   const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
   assert.equal(await step.render({}, manager([message("a", null, "user", "hi")])), undefined);
-  assert.equal(step.render({}, manager([])), undefined, "later requests don't wait on the module");
-  assert.equal(module.calls.length, 1);
+  const later = step.render({}, manager([]));
+  assert.ok(later instanceof Promise, "a later request waits on the module too");
+  assert.equal(await later, undefined);
+  assert.equal(module.calls.length, 2, "each request asked");
 });
 
 // A plan change applies only at a run's start, and may give a session that never
-// compacted a compaction provider: the next run's first request asks again and renders
-// from the plan the module now answers.
-test("each run asks again before its first request, so a provider added between runs renders its plan", async () => {
+// compacted a compaction provider: the next request asks and renders from the plan the
+// module now answers.
+test("a provider added between runs renders its plan on the next request", async () => {
   const entries = [message("a", null, "user", "first"), message("b", "a", "assistant", "reply"), message("c", "b", "user", "second")];
   const plan = { items: [{ item: "insert", id: "summary", role: "user", texts: ["summary of a"] }, { item: "keep", mid: "b", parts: [] }],
     through: "b", last_tag: 1 };
@@ -206,20 +213,11 @@ test("each run asks again before its first request, so a provider added between 
   const module = connection({ answer: () => answer });
   const step = makeStep({ queue, connection: module, helpers: { toMessages }, clean });
   assert.equal(await step.render({}, manager(entries)), undefined);
-  assert.equal(step.render({}, manager(entries)), undefined, "the rest of the run doesn't ask");
-  // The next run starts on a plan that names a compaction provider.
   answer = { per_request: true, plan, view_version: 1 };
-  step.runStarted();
   const messages = await step.render({}, manager(entries));
-  assert.equal(module.calls.length, 2, "the new run's first request asked");
+  assert.equal(module.calls.length, 2);
   assert.notEqual(JSON.stringify(messages).indexOf("summary of a"), -1, "it renders from the module's plan");
   assert.equal(JSON.stringify(messages).indexOf("first"), -1, "the summarised message is left out");
-  // A session that still needn't ask asks once per run and goes out as Pi built it.
-  answer = { per_request: false };
-  step.runStarted();
-  assert.equal(await step.render({}, manager(entries)), undefined);
-  assert.equal(step.render({}, manager(entries)), undefined);
-  assert.equal(module.calls.length, 3, "one question per run");
 });
 
 test("a request names its model, and each answer's turn notes are handed on", async () => {
@@ -433,4 +431,87 @@ test("pi_helpers_load_on_every_version_a_head_attaches_from", async (t) => {
     assert.equal(typeof helpers.toMessages, "function", version);
   }
   await assert.rejects(loadPiHelpers({ entry: await fakePiPackage(t, "1.5.1") }));
+});
+
+// A module that has gone away and comes back when the test says: while it is away the
+// connection is in an outage, a step waits, and the window's queue can't send.
+function away(answer: unknown) {
+  const order: string[] = [];
+  let back!: () => void;
+  const returned = new Promise<void>((resolve) => { back = resolve; });
+  let gone = true;
+  const module = {
+    ...connection({ answer }),
+    available: async () => { order.push("available"); await returned; },
+    inOutage: () => gone,
+  };
+  const step = module.step;
+  module.step = async (payload: unknown) => { order.push("step"); await returned; return step(payload); };
+  const blocked: Idle = { idle: async () => { order.push("idle"); await returned; } };
+  return { module, blocked, order, returned: () => { gone = false; back(); } };
+}
+
+// The module is checked before the request waits on the window's queue: the queue can't
+// send while the module is away, and a wait on it alone would refuse the request on the
+// step's own bound.
+test("a request checks the module before it waits on the window's queue", async () => {
+  const outage = away({ per_request: false });
+  const step = makeStep({ queue: outage.blocked, connection: outage.module, helpers: { toMessages }, clean, deadlineMs: 20 });
+  const rendered = step.render({}, manager([message("a", null, "user", "hi")]));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(outage.order, ["available"], "the request waits on the module, not yet on the queue");
+  outage.returned();
+  assert.equal(await rendered, undefined);
+  assert.deepEqual(outage.order, ["available", "idle", "step"]);
+  assert.deepEqual(outage.module.refusals, [], "nothing was refused while the module was away");
+});
+
+// The queue's wait keeps the step's own bound while the module answers, but an outage
+// that starts during it gets the outage's deadline instead.
+test("the queue's wait is bounded by the step's deadline only while the module answers", async () => {
+  const stuck: Idle = { idle: () => new Promise<void>(() => {}) };
+  const step = makeStep({ queue: stuck, connection: connection({ answer: {} }), helpers: { toMessages }, clean, deadlineMs: 20 });
+  await assert.rejects(step.render({}, manager([])), { code: "deadline" });
+  let gone = true;
+  let back!: () => void;
+  const returned = new Promise<void>((resolve) => { back = resolve; });
+  let idle = false;
+  const waits = makeStep({
+    queue: { idle: async () => { await returned; idle = true; } },
+    connection: { ...connection({ answer: {} }), available: async () => { if (gone) await returned; }, inOutage: () => gone },
+    helpers: { toMessages }, clean, deadlineMs: 20,
+  });
+  gone = false;
+  const rendered = waits.render({}, manager([]));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  gone = true;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  gone = false;
+  back();
+  assert.equal(await rendered, undefined);
+  assert.ok(idle);
+});
+
+// A request rendered after waiting out the module's absence is the very request it would
+// have been without the wait: the wait changes when it goes out, never its bytes.
+test("a request rendered after a wait for the module is byte-identical to one rendered without it", async () => {
+  const entries = [message("a", null, "user", "first"), message("b", "a", "assistant", " 3 reply"),
+    call("c", "b", "toolu_1"), result("d", "c", "toolu_1", "a result"), message("e", "d", "user", "second")];
+  const plan = {
+    items: [{ item: "insert", id: "summary", role: "user", texts: ["summary of a"] },
+      { item: "keep", mid: "b", parts: [] }, { item: "keep", mid: "c", parts: [] }],
+    through: "c", last_tag: 3,
+  };
+  const pi = [{ role: "user", content: "as Pi built it" }];
+  for (const answer of [{ plan, view_version: 1 }, { per_request: false }, { per_request: true }]) {
+    const direct = makeStep({ queue, connection: connection({ answer }), helpers: { toMessages }, clean, now: () => 7 });
+    const without = await direct.render({ messages: pi }, manager(entries), {}, "probe");
+    const outage = away(answer);
+    const waited = makeStep({ queue: outage.blocked, connection: outage.module, helpers: { toMessages }, clean, now: () => 7 });
+    const rendering = waited.render({ messages: pi }, manager(entries), {}, "probe");
+    setTimeout(outage.returned, 50);
+    const after = await rendering;
+    assert.equal(JSON.stringify(after), JSON.stringify(without), `the wait changed the request (${JSON.stringify(answer)})`);
+    assert.deepEqual(outage.module.calls, [{ at_ms: 7, model: "probe" }]);
+  }
 });

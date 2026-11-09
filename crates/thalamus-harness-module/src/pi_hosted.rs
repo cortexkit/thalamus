@@ -426,7 +426,6 @@ pub fn recovering(_data: &Path, _host: &crate::pi_head::PiHeadHost) {}
 #[allow(clippy::too_many_arguments)]
 pub fn start(
     data: PathBuf,
-    _discovery: PathBuf,
     config: Option<crate::config::HostedHeadsConfig>,
     _host: std::sync::Arc<crate::pi_head::PiHeadHost>,
     _vault_relay: Option<crate::vault_relay::HostVault>,

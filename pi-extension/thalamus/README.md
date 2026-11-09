@@ -82,8 +82,27 @@ emits `session_start`
 
 ### Attaching
 
-`head/connect.ts` reads the discovery file `$THALAMUS_HEAD_DISCOVERY_FILE`, which the
-module sets for every head it starts, falling back to
+A head the module starts runs under a holder (`crates/thalamus-harness-module/src/holder`),
+which gives Pi the address of its plugin listener in `$THALAMUS_HOLDER_ENDPOINT` and its
+bearer token on an inherited descriptor named by `$THALAMUS_HOLDER_TOKEN_FD`. The
+extension reads the token once at load, before Pi can run a tool, and closes the
+descriptor, so no process Pi starts can read it. Every request, the open included, goes
+to that listener with that token, and the holder passes it to whichever module instance
+is attached. The address and token stay the same for Pi's whole life, so a module
+restart changes nothing here. A descriptor that is missing or holds no token leaves the
+head unattached, by name (`holder_token_unavailable`); it never looks for the module
+anywhere else.
+
+While the module is away (a refused connection, a timeout, a 5xx, or the holder's
+`503 recovering`), each request is sent again, the same bytes with the same request id,
+until the module answers or five minutes have passed since the first failure; past that
+it fails `thalamus_unavailable`. A tool call is sent again only when it carries its
+durable key, and a cancel is kept and sent once the module answers again. A head marked
+`$THALAMUS_MANAGED_HEAD` (its holder sets it) runs no agent and no tool while it isn't
+attached.
+
+A Pi with no holder reads the discovery file `$THALAMUS_HEAD_DISCOVERY_FILE` instead,
+falling back to
 `<data home>/cortexkit/thalamus-harness/pi-heads.json` (`$XDG_DATA_HOME`, or
 `~/.local/share`). The module publishes it atomically as
 a regular file, mode **0600** owned by the current user on Unix, or with an owner-only
@@ -124,10 +143,9 @@ admits the session, and answers `run_control` and its initial state:
   request's plan (`POST /pi/step`), which runs the session's compaction and answers the
   render plan. The request is rendered from Pi's own journal under that plan, and a
   failure aborts it. An answer with no plan and nothing to add leaves Pi's request as Pi
-  built it, and once the module answers that it need not be asked on every request
-  (`per_request: false`), the extension stops asking for the rest of that run. Each
-  run's first request asks again, since a plan change applied at a run's start may give
-  the session a compaction provider.
+  built it. Every request asks, even after the module answered that it need not be asked
+  on every request (`per_request: false`), so a request never goes to the model while
+  the module is away; the answer doesn't change the request's bytes.
 - **Tools.** The plan's tools are registered with `pi.registerTool` and made the active
   set, so Pi's built-in tools are off. A call runs in the module (`/pi/tools/execute`).
   Pi validates a call against a coerced copy of its arguments and gives the tool that

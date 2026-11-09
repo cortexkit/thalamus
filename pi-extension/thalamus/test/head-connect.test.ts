@@ -1,10 +1,15 @@
 import test from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { chmodSync, closeSync, fstatSync, mkdtempSync, openSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHeadConnector, discoveryPath, readDiscovery } from "../head/connect.ts";
+import type { Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { createHeadConnector, discoveryPath, HOLDER_ENDPOINT_ENV, HOLDER_TOKEN_FD_ENV, readDiscovery, takeHolderLink } from "../head/connect.ts";
 import type { Credentials } from "../head/connect.ts";
 import type { OpenBody } from "../wire.ts";
 import { fake } from "./fakes.ts";
@@ -137,4 +142,196 @@ test("head_open_refuses_bad_responses_redirects_and_unbounded_waits", async (t) 
       } finally { await module.close(); }
     });
   }
+});
+
+// A holder's bearer token: 64 lowercase hex characters, as the holder makes it.
+const HOLDER_TOKEN = "b".repeat(64);
+
+// A descriptor holding `content`, as the holder hands its token over: read to its end.
+function tokenFd(t: TestContext, content: string) {
+  const dir = mkdtempSync(join(tmpdir(), "pi-holder-token-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "token"), content);
+  return openSync(join(dir, "token"), "r");
+}
+
+test("a held head takes its holder's link once at load and closes the token's descriptor", (t) => {
+  const fd = tokenFd(t, HOLDER_TOKEN);
+  const env: NodeJS.ProcessEnv = { [HOLDER_ENDPOINT_ENV]: "http://127.0.0.1:4555", [HOLDER_TOKEN_FD_ENV]: String(fd) };
+  const shared = {};
+  assert.deepEqual(takeHolderLink(env, { shared }), { link: { origin: "http://127.0.0.1:4555", token: HOLDER_TOKEN } });
+  assert.throws(() => fstatSync(fd), { code: "EBADF" }, "the token's descriptor is closed once read");
+  assert.equal(env[HOLDER_TOKEN_FD_ENV], undefined, "the descriptor's variable is removed");
+  assert.equal(env[HOLDER_ENDPOINT_ENV], "http://127.0.0.1:4555");
+  // An extension loaded again in the same process finds the link it read, without the
+  // descriptor it closed.
+  assert.deepEqual(takeHolderLink({ [HOLDER_ENDPOINT_ENV]: "http://127.0.0.1:4555" }, { shared, readFd: () => assert.fail("read twice") }),
+    { link: { origin: "http://127.0.0.1:4555", token: HOLDER_TOKEN } });
+});
+
+test("a holder link that can't be read is a named failure", (t) => {
+  const endpoint = { [HOLDER_ENDPOINT_ENV]: "http://127.0.0.1:4555" };
+  assert.equal(takeHolderLink({}, { shared: {} }), undefined, "a Pi with no holder has no holder link");
+  assert.deepEqual(takeHolderLink({ ...endpoint }, { shared: {} }), { failure: "holder_token_unavailable" }, "no descriptor");
+  for (const fd of ["0", "2", "x"]) {
+    assert.deepEqual(takeHolderLink({ ...endpoint, [HOLDER_TOKEN_FD_ENV]: fd }, { shared: {} }), { failure: "holder_token_unavailable" }, fd);
+  }
+  const closed = tokenFd(t, HOLDER_TOKEN);
+  closeSync(closed);
+  assert.deepEqual(takeHolderLink({ ...endpoint, [HOLDER_TOKEN_FD_ENV]: String(closed) }, { shared: {} }),
+    { failure: "holder_token_unavailable" }, "a closed descriptor");
+  const empty = tokenFd(t, "");
+  assert.deepEqual(takeHolderLink({ ...endpoint, [HOLDER_TOKEN_FD_ENV]: String(empty) }, { shared: {} }),
+    { failure: "holder_token_unavailable" }, "a pipe closed before any token was written");
+  const short = tokenFd(t, "abc");
+  assert.deepEqual(takeHolderLink({ ...endpoint, [HOLDER_TOKEN_FD_ENV]: String(short) }, { shared: {} }),
+    { failure: "holder_token_unavailable" }, "not a holder's token");
+  const fd = tokenFd(t, HOLDER_TOKEN);
+  assert.deepEqual(takeHolderLink({ [HOLDER_ENDPOINT_ENV]: "http://localhost:4555", [HOLDER_TOKEN_FD_ENV]: String(fd) }, { shared: {} }),
+    { failure: "invalid_holder_endpoint" });
+});
+
+test("a process the extension starts after load can't read the holder's token", async () => {
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./holder-token-child.ts", import.meta.url))], {
+    env: { PATH: process.env.PATH, [HOLDER_ENDPOINT_ENV]: "http://127.0.0.1:4555", [HOLDER_TOKEN_FD_ENV]: "5" },
+    stdio: ["ignore", "pipe", "inherit", "ignore", "ignore", "pipe"],
+  });
+  // The token pipe is the sixth stdio entry. The holder writes the token and closes its
+  // end, with no newline.
+  ((child.stdio as unknown[])[5] as Writable).end(HOLDER_TOKEN);
+  const chunks: Buffer[] = [];
+  for await (const chunk of child.stdout!) chunks.push(chunk);
+  const [code] = await new Promise<unknown[]>((resolve) => child.on("close", (...args) => resolve(args)));
+  assert.equal(code, 0);
+  const result = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  assert.deepEqual(result.link, { origin: "http://127.0.0.1:4555", token: HOLDER_TOKEN }, "the extension holds the token");
+  assert(result.shell.includes("SHELL_RAN"), result.shell);
+  assert(!result.shell.includes(HOLDER_TOKEN), "the token reached a process the extension started");
+  assert(result.shell.includes("NO_TOKEN_FD"), "the token's descriptor reached a process the extension started");
+  assert(!result.shell.includes(HOLDER_TOKEN_FD_ENV), "the descriptor's variable reached a process the extension started");
+});
+
+// A stand-in holder in front of a module: `answer(path, body, attempt)` gives each
+// request's status and body; every request is recorded with its token.
+async function holder(t: TestContext, answer: (path: string, body: Observed, attempt: number) => [number, unknown]) {
+  const received: { path: string; auth: string | undefined; body: Observed; text: string }[] = [];
+  const module = await httpServer((request, response, body) => {
+    received.push({ path: request.url!, auth: request.headers.authorization, body, text: JSON.stringify(body) });
+    const attempt = received.filter((seen) => seen.path === request.url && seen.body?.request_id === body?.request_id).length;
+    const [status, reply] = answer(request.url!, body, attempt);
+    json(response, reply, status);
+  });
+  t.after(() => module.close());
+  return { url: module.url, received };
+}
+const answered = (body: Observed, extra: object = {}) => ({ protocol_version: 4, request_id: body.request_id, ...extra });
+const opened = (body: Observed) => state(body);
+const fast = { retryMs: 5, sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 20))) };
+
+test("through its holder a head waits out 503 recovering with the same request, then attaches", async (t) => {
+  const module = await holder(t, (path, body, attempt) =>
+    path === "/pi/open" && attempt <= 3 ? [503, { error: "recovering" }] : [200, opened(body)]);
+  const connector = createHeadConnector({ link: { origin: module.url, token: HOLDER_TOKEN }, ...fast,
+    discover: async () => assert.fail("a held head never reads the discovery file") });
+  const first = await connector.open(payload());
+  assert.equal(first.lineage, "head-lineage");
+  assert.equal(module.received.length, 4);
+  assert.deepEqual(new Set(module.received.map((seen) => seen.text)).size, 1, "every attempt sent the same bytes");
+  assert(module.received.every((seen) => seen.auth === `Bearer ${HOLDER_TOKEN}`), "every request carries the holder's token");
+  assert.equal(connector.inOutage(), false);
+  await connector.available();
+});
+
+test("through its holder a head waits out a refused connection and a timeout", async (t) => {
+  // A port nothing listens on yet.
+  const probe = createServer();
+  probe.listen(0, "127.0.0.1");
+  await new Promise((resolve) => probe.once("listening", resolve));
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise((resolve) => probe.close(resolve));
+  const texts: string[] = [];
+  let slow = true;
+  const late = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      texts.push(text);
+      // The first request reaching it gets no answer within its deadline.
+      if (slow) { slow = false; return; }
+      json(response, opened(JSON.parse(text)));
+    });
+  });
+  t.after(() => { late.closeAllConnections(); late.close(); });
+  setTimeout(() => late.listen(port, "127.0.0.1"), 200);
+  const connector = createHeadConnector({ link: { origin: `http://127.0.0.1:${port}`, token: HOLDER_TOKEN }, deadlineMs: 300, ...fast });
+  const first = await connector.open(payload());
+  assert.equal(first.lineage, "head-lineage");
+  assert.ok(texts.length >= 2);
+  assert.equal(new Set(texts).size, 1, "the request sent again is the same bytes");
+  assert(connector.outageMs() > 0);
+});
+
+test("past the outage's deadline a request is refused thalamus_unavailable", async (t) => {
+  let up = true;
+  const module = await holder(t, (path, body) => (up || path === "/pi/open" ? [200, path === "/pi/open" ? opened(body) : answered(body)]
+    : [503, { error: "recovering" }]));
+  const connector = createHeadConnector({ link: { origin: module.url, token: HOLDER_TOKEN }, outageMs: 200, ...fast });
+  await connector.open(payload());
+  up = false;
+  const started = performance.now();
+  await assert.rejects(connector.step({ at_ms: 1 }, 30_000), { code: "thalamus_unavailable" });
+  assert.ok(performance.now() - started >= 150, "the request waited out the outage");
+  await assert.rejects(connector.available(), { code: "thalamus_unavailable" });
+  // Past the deadline a request still tries once, which finds the module back.
+  up = true;
+  assert.deepEqual(await connector.marker({}), answered(module.received.at(-1)!.body));
+  await connector.available();
+});
+
+test("an execute is sent again only with its durable key, and a cancel waits for the module", async (t) => {
+  let up = false;
+  const module = await holder(t, (path, body) => {
+    if (path === "/pi/open") return [200, opened(body)];
+    return up ? [200, answered(body, { pending: false })] : [503, { error: "recovering" }];
+  });
+  const connector = createHeadConnector({ link: { origin: module.url, token: HOLDER_TOKEN }, ...fast });
+  await connector.open(payload());
+  await assert.rejects(connector.tool({ call_id: "c1", tool: "read", args: {} }), { code: "head_open_refused" });
+  assert.equal(module.received.filter((seen) => seen.path === "/pi/tools/execute").length, 1, "a keyless execute is never sent again");
+  assert.deepEqual(await connector.cancelTool({ call_id: "c1", call_key: "s/e/c1" }), { accepted: true, queued: true });
+  setTimeout(() => { up = true; }, 100);
+  const keyed = await connector.tool({ call_id: "c2", call_key: "s/e/c2", tool: "read", args: {} });
+  assert.equal(keyed.pending, false);
+  const executes = module.received.filter((seen) => seen.body?.call_id === "c2");
+  assert.ok(executes.length >= 2);
+  assert.equal(new Set(executes.map((seen) => seen.text)).size, 1, "the keyed execute was sent again unchanged");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const cancels = module.received.filter((seen) => seen.path === "/pi/tools/cancel");
+  assert.equal(cancels.length, 2, "the cancel was tried once, then sent once after the module answered");
+  assert.equal(cancels[0]!.text, cancels[1]!.text, "the queued cancel is the same request");
+});
+
+test("a module behind the holder that doesn't know the session gets it opened again, then the same request", async (t) => {
+  let known = false;
+  const module = await holder(t, (path, body) => {
+    if (path === "/pi/open") { known = true; return [200, opened(body)]; }
+    return known ? [200, answered(body, { claim: "won" })] : [401, { error: "not_admitted" }];
+  });
+  const connector = createHeadConnector({ link: { origin: module.url, token: HOLDER_TOKEN }, ...fast });
+  await connector.open(payload());
+  known = false;
+  assert.equal((await connector.claim({ id: "d1" })).claim, "won");
+  const claims = module.received.filter((seen) => seen.path === "/pi/push/claim");
+  assert.deepEqual(module.received.map((seen) => seen.path), ["/pi/open", "/pi/push/claim", "/pi/open", "/pi/push/claim"]);
+  assert.equal(claims[0]!.text, claims[1]!.text, "the request after the open is the same bytes");
+  assert(module.received.every((seen) => seen.auth === `Bearer ${HOLDER_TOKEN}`));
+});
+
+test("a head that reads the discovery file doesn't wait out a 503", async (t) => {
+  const module = await holder(t, (path, body) => (path === "/pi/open" ? [200, opened(body)] : [503, { error: "recovering" }]));
+  const connector = createHeadConnector({ discover: async () => ({ origin: module.url, token: TOKEN }), ...fast });
+  await connector.open(payload());
+  await assert.rejects(connector.marker({}), { code: "head_open_refused" });
+  assert.equal(module.received.filter((seen) => seen.path === "/pi/marker").length, 1);
 });

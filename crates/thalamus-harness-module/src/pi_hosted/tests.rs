@@ -432,7 +432,6 @@ fn settings(layout: &Layout, home: &Path, commit: Option<&str>) -> Settings {
     let (_, ledger) = crate::tests::open(&store);
     Settings {
         data: layout.data.clone(),
-        discovery: layout.root.join("run/pi-heads.json"),
         hosted: HostedHeadsConfig {
             pi: layout.root.join("bin/pi"),
             node: layout.root.join("node"),
@@ -504,11 +503,8 @@ fn a_start_resolves_this_builds_extension_and_anthropic_auth() {
     );
     assert_eq!(
         launch.env,
+        // No discovery file: a held head reaches the module only through its holder.
         vec![
-            (
-                "THALAMUS_HEAD_DISCOVERY_FILE".to_owned(),
-                OsString::from(layout.root.join("run/pi-heads.json"))
-            ),
             (
                 "THALAMUS_HEAD_LAUNCH".to_owned(),
                 OsString::from("the-launch-token")
@@ -568,7 +564,6 @@ fn a_head_launch_carries_the_vault_relay_instead_of_vault_settings() {
             "CORTEXKIT_VAULT_HOST",
             "PI_ANTHROPIC_AUTH_FILE",
             "PI_OFFLINE",
-            "THALAMUS_HEAD_DISCOVERY_FILE",
             "THALAMUS_HEAD_LAUNCH",
             "THALAMUS_VAULT_RELAY",
             "THALAMUS_VAULT_RELAY_TOKEN",

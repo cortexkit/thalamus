@@ -481,7 +481,6 @@ async fn start_pi(
     // and stop before it goes away.
     let hosted = crate::pi_hosted::start(
         root.to_path_buf(),
-        discovery,
         config.hosted_heads,
         host,
         vault,

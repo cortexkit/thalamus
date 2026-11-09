@@ -220,14 +220,18 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
           if (signal?.aborted) throw new Error("cancelled");
           signal?.addEventListener("abort", cancel, { once: true });
           try {
+            // The tool's own reply limit counts only time the module could answer: an
+            // outage the call waits through doesn't use it up.
             const until = performance.now() + deadline(tool, params);
+            const away = current.connection.outageMs();
+            const remainingMs = () => until + (current.connection.outageMs() - away) - performance.now();
             let reply = await current.connection.tool({ ...ids, tool: tool.name, args: params ?? {} },
               TOOL_REQUEST_MS);
             // The call still runs in the module (a provider may hold it until a person
             // consents): ask again until it settles or its own limit passes.
             while (reply?.pending === true) {
               if (signal?.aborted) throw new Error("cancelled");
-              const remaining = until - performance.now();
+              const remaining = remainingMs();
               if (remaining <= 0) {
                 cancel();
                 throw new Error("deadline");

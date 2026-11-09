@@ -324,11 +324,20 @@ export default function anthropicAuthStandIn() {
 }
 
 impl Rig {
-    /// The supervisor's settings, with its heads attaching to `host`.
+    /// The supervisor's settings, with its heads attaching to `host` through the rig's
+    /// endpoint.
     fn settings(&self, host: std::sync::Arc<crate::pi_head::PiHeadHost>) -> Settings {
+        self.settings_for(host, &self.f.endpoint)
+    }
+
+    /// The supervisor's settings, with its heads attaching to `host` through `endpoint`.
+    fn settings_for(
+        &self,
+        host: std::sync::Arc<crate::pi_head::PiHeadHost>,
+        endpoint: &std::sync::Arc<crate::pi_head::open::Endpoint>,
+    ) -> Settings {
         Settings {
             data: self.data.clone(),
-            discovery: self.discovery.clone(),
             hosted: HostedHeadsConfig {
                 pi: self.pi.clone(),
                 node: self.node.clone(),
@@ -353,7 +362,9 @@ impl Rig {
             attach_within: ATTACH_WITHIN,
             vault_relay: None,
             generation: self.generation.load(std::sync::atomic::Ordering::SeqCst),
-            endpoint: None,
+            // The head's extension reaches the module through its holder, which hands
+            // each request to this endpoint.
+            endpoint: Some(std::sync::Arc::downgrade(endpoint)),
             health: None,
             hello_wait: Duration::from_secs(10),
             reask: Duration::from_secs(1),
@@ -370,11 +381,23 @@ impl Rig {
     /// listens on the same discovery file, runs its recovery, and starts a supervisor at the
     /// next generation, which adopts the held Pi.
     async fn reopen(&mut self, hosted: Hosted) -> Hosted {
+        self.go_away(hosted).await;
+        self.come_back().await
+    }
+
+    /// The first half of [`Self::reopen`]: the module goes, leaving its heads running under
+    /// their holders, which answer the extension `503 recovering` until it comes back.
+    async fn go_away(&mut self, hosted: Hosted) {
         hosted.release().await;
         drop(self.listener.take());
         let placeholder = open_tests::fixture();
         let old = std::mem::replace(&mut self.f, placeholder);
         self.f = open_tests::reopened(old).await;
+    }
+
+    /// The second half of [`Self::reopen`]: the module comes back over the store
+    /// [`Self::go_away`] opened again, and adopts its heads.
+    async fn come_back(&mut self) -> Hosted {
         let host = open_tests::host(&self.f);
         crate::pi_hosted::recovering(&self.data, &host);
         self.listener = Some(
@@ -498,7 +521,7 @@ async fn real_hosted_pi_head_runs_restarts_and_stops() {
     assert_eq!(
         seen,
         json!({"auth_file": rig.home.join(".pi/agent/anthropic-auth.json"),
-            "vault": "/vault/claustrum.json", "discovery": rig.discovery, "launch": []}),
+            "vault": "/vault/claustrum.json", "discovery": null, "launch": []}),
         "anthropic-auth saw another environment"
     );
 
@@ -722,7 +745,7 @@ async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
         .await
         .unwrap();
     tokio::spawn(runner.background_recovery());
-    let hosted = start_with(rig.settings(host.clone()));
+    let hosted = start_with(rig.settings_for(host.clone(), &restarted));
     until(
         "the head to attach to the restarted module",
         60,
@@ -867,6 +890,117 @@ async fn real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evid
     hosted.shutdown().await;
 }
 
+/// A head whose module goes away mid-run waits for it before its next model request, even
+/// in a run the module said needn't ask (`per_request: false`): that request reaches the
+/// model only once a module instance has adopted the head again, and the run completes on
+/// the same Pi. The run's first request is held at the model while the module goes; its
+/// reply ends in a call to a tool the plan doesn't offer, so Pi makes the run's next
+/// request at once, with the module away. While it is away the head's holder answers
+/// `503 recovering`, which the extension waits through on the same link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_waits_for_its_module_before_its_next_model_request() {
+    let mut rig = rig().await;
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "gated", "prompt": "GATED_RUN HOLD_TURN HEAD_FIXTURE"}),
+    )
+    .await;
+    rig.requested("GATED_RUN").await;
+    let pi = running_pid(&rig.data).unwrap();
+    let identity = read_identity(pi).unwrap().unwrap();
+    drop(runner);
+
+    rig.go_away(hosted).await;
+    let asked = |rig: &Rig| {
+        open_tests::captures(rig.mock.1)
+            .iter()
+            .filter(|capture| {
+                capture["body"]["messages"]
+                    .to_string()
+                    .contains("GATED_RUN")
+            })
+            .count()
+    };
+    // The first reply finishes; its tool call fails without the module, and Pi wants the
+    // run's next request at once.
+    open_tests::release_held_reply(rig.mock.1);
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(
+        asked(&rig),
+        1,
+        "a model request went out while the module was away"
+    );
+    assert_eq!(
+        read_identity(pi).unwrap(),
+        Some(identity.clone()),
+        "Pi was replaced"
+    );
+
+    let hosted = rig.come_back().await;
+    let runner = open_tests::runner(&rig.f);
+    until(
+        "the run's next model request, once the module is back",
+        60,
+        &rig.stderr,
+        || asked(&rig) >= 2,
+    )
+    .await;
+    open_tests::release_held_reply(rig.mock.1);
+    let status = ended(&runner, &core, &turn["run_id"], 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(asked(&rig), 2, "the run's requests went out more than once");
+    assert_eq!(
+        read_identity(pi).unwrap(),
+        Some(identity),
+        "Pi was replaced"
+    );
+    hosted.shutdown().await;
+}
+
+/// A Pi its holder marks as a managed head (`THALAMUS_MANAGED_HEAD`) runs nothing while
+/// it isn't attached: here its attach is refused, and a prompt sent to it over its RPC
+/// pipe starts no run that reaches the model. Pi itself keeps running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_unattached_runs_no_agent() {
+    let rig = rig().await;
+    let calls = open_tests::captures(rig.mock.1).len();
+    open_tests::refuse_plans(&rig.f);
+    let host = open_tests::host(&rig.f);
+    let hosted = start_with(rig.settings(host.clone()));
+    until("the Pi's attach to be refused", 30, &rig.stderr, || {
+        host.attach_states()
+            .iter()
+            .any(|state| matches!(state, crate::pi_head::AttachState::Refused(_)))
+    })
+    .await;
+    let pi = running_pid(&rig.data).unwrap();
+    let pipe = host
+        .hosted_pipes_for_test()
+        .pop()
+        .expect("the module holds the refused Pi's RPC pipe");
+    let answer = pipe
+        .call(
+            json!({"type": "prompt", "message": "UNATTACHED_PROMPT"}),
+            Duration::from_secs(10),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        open_tests::captures(rig.mock.1).len(),
+        calls,
+        "an unattached managed head called the model (prompt answered {answer:?})"
+    );
+    assert!(read_identity(pi).unwrap().is_some(), "Pi stopped");
+    hosted.shutdown().await;
+}
+
 /// A call the provider holds survives a module crash and restart on real Pi. The
 /// extension's `execute` records the held call under the key it derives from Pi's
 /// session entry (`<assistant entry id>/<call id>`); the module stops serving the head,
@@ -960,7 +1094,7 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
         .await
         .unwrap();
     tokio::spawn(runner.background_recovery());
-    let hosted = start_with(rig.settings(host.clone()));
+    let hosted = start_with(rig.settings_for(host.clone(), &restarted));
     until(
         "the head to attach to the restarted module",
         60,

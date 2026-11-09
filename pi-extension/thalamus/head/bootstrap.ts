@@ -1,7 +1,7 @@
 import { readFile, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { createHeadConnector } from "./connect.ts";
-import type { HeadConnection } from "./connect.ts";
+import { createHeadConnector, takeHolderLink } from "./connect.ts";
+import type { ConnectorOptions, HeadConnection, HolderLink } from "./connect.ts";
 import type { ExtensionAPI, ExtensionContext, PiModel, PiSettings } from "../host.ts";
 import type { OpenState, ReportedModel } from "../wire.ts";
 
@@ -103,16 +103,19 @@ export function takeLaunchToken(env: NodeJS.ProcessEnv = process.env) {
 // An attached session: its connection to the module and the module's open answer.
 export type HeadSession = { connection: HeadConnection; initial: OpenState };
 // What a test passes in place of the running Pi's version, the module connection, the
-// environment and the launch token.
+// environment, the launch token and the holder link.
 export type HeadOptions = {
   readVersion?: () => Promise<unknown>;
-  connect?: () => HeadConnection;
+  connect?: (options: ConnectorOptions) => HeadConnection;
   env?: NodeJS.ProcessEnv;
   launch?: string;
+  holder?: HolderLink;
 };
 
+// The holder link and the launch token are both taken when the extension loads, before
+// Pi can run any tool, so neither can reach a process Pi starts.
 export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, connect = createHeadConnector, env = process.env,
-  launch = takeLaunchToken(env) }: HeadOptions = {}) {
+  launch = takeLaunchToken(env), holder = takeHolderLink(env) }: HeadOptions = {}) {
   const sessions = new Map<string | undefined, {
     connection: HeadConnection | null; initial: OpenState | null; opening: Promise<void> | null;
   }>();
@@ -139,6 +142,12 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
           warn(ctx, "Only a Pi head that thalamus-harness starts attaches; this Pi has no launch token from it.");
           return;
         }
+        // A Pi under a holder reaches the module only through it. A link it can't read is
+        // named, and the Pi stays unattached rather than looking for the module elsewhere.
+        if (holder?.failure) {
+          warn(ctx, `Its holder's link could not be read (${holder.failure}).`);
+          return;
+        }
         const version = await readVersion() as string;
         if (!SUPPORTED_VERSIONS.has(version)) {
           warn(ctx, `Unsupported Pi version ${typeof version === "string" ? version : "unknown"}; use Pi 1.5.0.`);
@@ -159,7 +168,7 @@ export function registerHead(pi: ExtensionAPI, { readVersion = readPiVersion, co
           warn(ctx, "A persisted Pi session and project directory are required.");
           return;
         }
-        connection = connect();
+        connection = connect(holder?.link ? { link: holder.link } : {});
         const initial = await connection.open({
           session_id: id, session_file: file, cwd: ctx.cwd, pi_version: version,
           model: reportedModel(ctx.model), launch,

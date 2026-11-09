@@ -5,6 +5,7 @@ import { lstat, open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { readTokenFd } from "../launch.ts";
 import { encode, failure, MAX_BYTES, within } from "../transport.ts";
 import type { CodedError } from "../transport.ts";
 import type { QueueReply } from "../shim/queue.ts";
@@ -18,10 +19,73 @@ const exec = promisify(execFile);
 const DISCOVERY_BYTES = 16_384;
 const OPEN_DEADLINE_MS = 5_000;
 const WATCH_DEADLINE_MS = 27_000;
+// The plugin bound (design "Plugins wait"): once a request on the holder's link fails
+// with a refused connection, a timeout or a 5xx (the holder answers `503 recovering`
+// while no module instance is attached, and an instance that hasn't adopted this head
+// answers the same), every request waits on that same link until this long after the
+// first failure. Within it the outage replaces each route's own deadline; past it a
+// request is refused `thalamus_unavailable`. Nothing is rendered without the module in
+// the meantime: the step waits like any other route.
+export const OUTAGE_MS = 5 * 60_000;
+// The pause between attempts during an outage: doubling from the first, and never more
+// than the last, so a module that is back is found within a couple of seconds.
+const RETRY_MS = 100;
+const RETRY_MAX_MS = 2_000;
+
+// The variables the holder of a hosted head sets for its Pi (the module's
+// `pi_hosted::HOLDER_ENDPOINT_ENV` and `HOLDER_TOKEN_FD_ENV`, and the holder's
+// `MANAGED_HEAD_VARIABLE`): the address of the holder's plugin listener, stable for the
+// Pi's whole life; the inherited descriptor its bearer token is read from; and the
+// head's name, the marker that this Pi is a managed head.
+export const HOLDER_ENDPOINT_ENV = "THALAMUS_HOLDER_ENDPOINT";
+export const HOLDER_TOKEN_FD_ENV = "THALAMUS_HOLDER_TOKEN_FD";
+export const MANAGED_HEAD_ENV = "THALAMUS_MANAGED_HEAD";
+// Where the holder link read at load is kept for the life of the process. The token's
+// descriptor can be read only once, and an extension loaded again in the same process (a
+// reload) must still find it.
+const HOLDER_LINK = Symbol.for("thalamus.pi.holder-link.v1");
 
 // Where the module listens and the credential a request carries: the boot's discovery
-// token for an open, the session's own token after it.
+// token for an open, the session's own token after it. Through a holder, both are the
+// holder's: its plugin listener and its bearer token.
 export type Credentials = { origin: string; token: string };
+
+// The holder link a Pi under a holder was given: `{link}`, or `{failure}` naming why it
+// can't be used. Undefined for a Pi with no holder, which finds the module through the
+// discovery file instead.
+export type HolderLink = { link: Credentials; failure?: undefined } | { link?: undefined; failure: string } | undefined;
+
+// Takes the holder link once, at extension load, before any tool can run: the address
+// from its variable, and the token from the inherited descriptor, which is then closed so
+// no process Pi starts later can read it. The descriptor's variable is removed too: a Pi
+// started from one of this Pi's tools finds no token and fails closed, rather than
+// reading whatever descriptor has that number in it. A link that can't be read is a named
+// failure, never a reason to look for the module somewhere else.
+export function takeHolderLink(env: NodeJS.ProcessEnv = process.env, {
+  readFd = readTokenFd, shared = globalThis as { [HOLDER_LINK]?: Credentials },
+}: { readFd?: (fd: number) => unknown; shared?: { [HOLDER_LINK]?: Credentials } } = {}): HolderLink {
+  if (shared[HOLDER_LINK]) return { link: shared[HOLDER_LINK]! };
+  const endpoint = env[HOLDER_ENDPOINT_ENV];
+  const fdText = env[HOLDER_TOKEN_FD_ENV];
+  delete env[HOLDER_TOKEN_FD_ENV];
+  if (endpoint === undefined) return undefined;
+  const match = /^http:\/\/127\.0\.0\.1:([0-9]{1,5})$/.exec(endpoint);
+  if (!match || Number(match[1]) < 1 || Number(match[1]) > 65535) return { failure: "invalid_holder_endpoint" };
+  // Descriptors 0-2 are Pi's RPC stdio; reading or closing them would take Pi down.
+  if (typeof fdText !== "string" || !/^[0-9]{1,9}$/.test(fdText) || Number(fdText) < 3) {
+    return { failure: "holder_token_unavailable" };
+  }
+  let token: unknown;
+  try {
+    token = readFd(Number(fdText));
+  } catch {
+    return { failure: "holder_token_unavailable" };
+  }
+  if (typeof token !== "string" || !/^[0-9a-f]{64}$/.test(token)) return { failure: "holder_token_unavailable" };
+  const link = Object.freeze({ origin: new URL(endpoint).origin, token });
+  shared[HOLDER_LINK] = link;
+  return { link };
+}
 
 // The module tells every head it starts where its discovery file is. Without that, the
 // file is where the module keeps it in its default data folder,
@@ -87,34 +151,69 @@ export async function readDiscovery(path: string, {
   }
 }
 
+// A request as it is sent, made once for each logical request: every attempt of it (after
+// an outage, after a reopen) sends these very bytes, its request id included.
+type Prepared = { text: string; requestId: string };
+
+function prepare(payload: Record<string, unknown>): Prepared {
+  const requestId = randomUUID();
+  return { text: encode({ ...payload, protocol_version: 4, request_id: requestId }), requestId };
+}
+
+// Marks `error` as one of the failures an outage is made of (design "Plugins wait"): the
+// connection refused or lost, the request timed out, or a 5xx answer. Only a connection
+// to a holder waits them out; anywhere else they fail the request as before.
+const OUTAGE = Symbol("thalamus.outage");
+function outageFailure<T>(error: T): T {
+  if (error !== null && typeof error === "object") Object.defineProperty(error, OUTAGE, { value: true });
+  return error;
+}
+export function isOutage(error: unknown) {
+  return error !== null && typeof error === "object" && (error as { [OUTAGE]?: boolean })[OUTAGE] === true;
+}
+
 // One request to a head route. The answer is the module's JSON, checked here only for its
 // envelope and, for an open, for the fields the connector needs: it is untyped at this
 // boundary, and `HeadConnection` gives each route's answer its declared type, whose
-// fields each caller checks before use.
-async function postOpen(credentials: Credentials, payload: Record<string, unknown>,
-  { fetchImpl, deadlineMs }: { fetchImpl: typeof fetch; deadlineMs: number }, path = "/pi/open"): Promise<any> {
-  const request = { ...payload, protocol_version: 4, request_id: randomUUID() };
-  const body = encode(request);
+// fields each caller checks before use. `answered` is told when an answer came at all,
+// whatever it says.
+async function post(credentials: Credentials, request: Prepared,
+  { fetchImpl, deadlineMs, answered = () => {} }: { fetchImpl: typeof fetch; deadlineMs: number; answered?: () => void },
+  path = "/pi/open"): Promise<any> {
   const controller = new AbortController();
   const deadline = performance.now() + deadlineMs;
   const timer = setTimeout(() => controller.abort(), deadlineMs);
   try {
     return await within((async () => {
-      const response = await fetchImpl(credentials.origin + path, {
-        method: "POST", redirect: "error", signal: controller.signal,
-        headers: { Authorization: `Bearer ${credentials.token}`, "Content-Type": "application/json", Accept: "application/json" }, body,
-      });
+      let response: Response;
+      try {
+        response = await fetchImpl(credentials.origin + path, {
+          method: "POST", redirect: "error", signal: controller.signal,
+          headers: { Authorization: `Bearer ${credentials.token}`, "Content-Type": "application/json", Accept: "application/json" },
+          body: request.text,
+        });
+      } catch (error) {
+        throw outageFailure(error);
+      }
       if (response.status !== 200) {
         await response.body?.cancel();
-        throw failure(response.status === 401 ? "head_reopen_required" : "head_open_refused");
+        const refused = failure(response.status === 401 ? "head_reopen_required" : "head_open_refused");
+        throw response.status >= 500 ? outageFailure(refused) : refused;
       }
+      answered();
       const reader = response.body?.getReader();
       if (!reader) throw failure("invalid_head_reply");
       const chunks: Uint8Array[] = [];
       let size = 0;
       try {
         while (true) {
-          const { done, value } = await reader.read();
+          let read: Awaited<ReturnType<typeof reader.read>>;
+          try {
+            read = await reader.read();
+          } catch (error) {
+            throw outageFailure(error);
+          }
+          const { done, value } = read;
           if (done) break;
           size += value.byteLength;
           if (size > MAX_BYTES) throw failure("invalid_head_reply");
@@ -124,7 +223,7 @@ async function postOpen(credentials: Credentials, payload: Record<string, unknow
         await reader.cancel();
       }
       const reply = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      if (reply?.protocol_version !== 4 || reply.request_id !== request.request_id) throw failure("invalid_head_reply");
+      if (reply?.protocol_version !== 4 || reply.request_id !== request.requestId) throw failure("invalid_head_reply");
       if (reply.accepted === false) {
         const error: CodedError & { field?: string } = failure(/^[a-z][a-z0-9_]{0,63}$/.test(reply.reason ?? "") ? reply.reason : "invalid_head_reply");
         if (reply.detail?.field === "plan.compaction_item") error.field = "plan.compaction_item";
@@ -135,6 +234,11 @@ async function postOpen(credentials: Credentials, payload: Record<string, unknow
           || !/^[a-f0-9]{64}$/.test(reply.session_token ?? ""))) throw failure("invalid_head_reply");
       return reply;
     })(), deadline);
+  } catch (error) {
+    // The request's own deadline passed: a timeout, which an outage is made of too.
+    const timedOut = (error as { code?: unknown } | null | undefined)?.code === "deadline"
+      || performance.now() >= deadline || controller.signal.aborted;
+    throw timedOut ? outageFailure(error) : error;
   } finally {
     clearTimeout(timer);
     controller.abort();
@@ -144,8 +248,15 @@ async function postOpen(credentials: Credentials, payload: Record<string, unknow
 export type ConnectorOptions = {
   path?: string;
   discover?: (path: string) => Promise<Credentials>;
+  // The holder's link, for a Pi under a holder: every request, the open included, goes
+  // there with the holder's token, and an outage is waited out on it.
+  link?: Credentials;
   fetchImpl?: typeof fetch;
   deadlineMs?: number;
+  outageMs?: number;
+  retryMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<unknown>;
 };
 
 // One session's connection to the module, as the connector answers it.
@@ -172,53 +283,133 @@ export type HeadConnection = {
   stepRendered(payload: StepRenderedBody): Promise<unknown>;
   marker(payload: Record<string, never>): Promise<MarkerAnswer>;
   reopen(): Promise<OpenState>;
+  // Settles at once while the module answers; during an outage, once it answers again,
+  // or rejects `thalamus_unavailable` at the outage's deadline. A model request checks
+  // it before it waits on anything else (head/step.ts).
+  available(): Promise<void>;
+  // Whether an outage is in progress: a request has failed and none has been answered
+  // since.
+  inOutage(): boolean;
+  // How long this connection has spent in outages, the current one included: a tool
+  // call's own reply limit doesn't count that time (head/tools.ts).
+  outageMs(): number;
   close(): void;
 };
+
+// How a route's request is retried when it meets an outage on a holder's link: `wait`
+// sends the same bytes again until the module answers or the outage's deadline passes;
+// `once` never sends it again (an execute with no durable key, which the module could
+// run twice); `queue` keeps it and sends it once the module answers again (a cancel).
+type Retry = "wait" | "once" | "queue";
 
 // Connector interface: open(payload) -> the initial runner state; close() withdraws
 // the connection. Credentials never leave this implementation. A connector is for
 // one session only, with no arbitrary-route or caller-supplied-token escape hatch.
 export function createHeadConnector({
-  path = discoveryPath(), discover = readDiscovery, fetchImpl = fetch, deadlineMs = OPEN_DEADLINE_MS,
+  path = discoveryPath(), discover = readDiscovery, link, fetchImpl = fetch, deadlineMs = OPEN_DEADLINE_MS,
+  outageMs = OUTAGE_MS, retryMs = RETRY_MS, now = () => performance.now(),
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }: ConnectorOptions = {}): HeadConnection {
   let session: string | undefined;
   let opening: Promise<OpenState> | undefined;
   let metadata: Record<string, unknown> | undefined;
   let credentials: Credentials | undefined;
+  // How many times the session was opened again after a refused credential.
+  let attaches = 0;
   let closed = false;
+  // Only a holder's link waits out an outage: it stays the same while module instances
+  // come and go behind it.
+  const waits = link !== undefined;
+  // The outage in progress: when its first failure was seen.
+  let outage: { since: number } | null = null;
+  let pastOutages = 0;
+  const waiting: { resolve: () => void; reject: (error: unknown) => void }[] = [];
+  // Cancels sent during an outage, to send once the module answers again.
+  const cancels: { path: string; request: Prepared }[] = [];
+  const outageDeadline = () => outage!.since + outageMs;
+  function answered() {
+    if (!outage) return;
+    pastOutages += now() - outage.since;
+    outage = null;
+    for (const waiter of waiting.splice(0)) waiter.resolve();
+    for (const queued of cancels.splice(0)) {
+      void send(queued.path, queued.request, deadlineMs, "queue").catch(() => {});
+    }
+  }
+  function failed() {
+    if (!outage) outage = { since: now() };
+  }
+  // One request, attempted as `retry` says on an outage. During an outage an attempt
+  // waits at most what is left of it; past its deadline every request still makes one
+  // attempt, which is how the module's return is found.
+  async function send(path: string, request: Prepared, deadline: number, retry: Retry = "wait"): Promise<any> {
+    for (let pause = retryMs; ; pause = Math.min(pause * 2, RETRY_MAX_MS)) {
+      if (closed) throw failure("closed");
+      const left = outage ? outageDeadline() - now() : Infinity;
+      try {
+        return await post(credentials!, request, { fetchImpl, deadlineMs: left > 0 ? Math.min(deadline, left) : deadline, answered }, path);
+      } catch (error) {
+        if (!waits || !isOutage(error)) throw error;
+        failed();
+        if (retry === "queue") {
+          cancels.push({ path, request });
+          return { accepted: true, queued: true };
+        }
+        if (retry === "once") throw error;
+        if (now() >= outageDeadline()) throw failure("thalamus_unavailable");
+        await sleep(Math.min(pause, Math.max(0, outageDeadline() - now())));
+      }
+    }
+  }
   async function attach(): Promise<OpenState> {
-    const discovered = await discover(path);
+    const discovered = link ?? await discover(path);
     if (closed) throw failure("closed");
-    const reply: OpenAnswer = await postOpen(discovered, metadata!, { fetchImpl, deadlineMs });
+    const previous = credentials;
+    credentials = discovered;
+    let reply: OpenAnswer;
+    try {
+      reply = await send("/pi/open", prepare(metadata!), deadlineMs);
+    } catch (error) {
+      credentials = previous;
+      throw error;
+    }
     if (closed) throw failure("closed");
     const { session_token, ...state } = reply;
-    credentials = { origin: discovered.origin, token: session_token };
+    // Through a holder every request carries the holder's token, which the holder checks
+    // and the module never sees; the session's own token is for a direct connection.
+    credentials = link ?? { origin: discovered.origin, token: session_token };
     return state;
   }
-  async function route(name: string, payload: object, deadline = deadlineMs) {
-    return routePath(`/bridge/v4/shim/${name}`, payload, deadline);
+  async function route(name: string, payload: object, deadline = deadlineMs, retry: Retry = "wait") {
+    return routePath(`/bridge/v4/shim/${name}`, payload, deadline, retry);
   }
-  async function routePath(path: string, payload: object, deadline = deadlineMs) {
+  async function routePath(path: string, payload: object, deadline = deadlineMs, retry: Retry = "wait") {
     if (closed) throw failure("closed");
     if (!opening) throw failure("head_not_open");
     const snapshot = JSON.parse(encode(payload));
     if (snapshot.session_id !== undefined && snapshot.session_id !== session) throw failure("head_session_mismatch");
     snapshot.session_id = session;
-    await opening;
-    const previous = credentials!;
+    const request = prepare(snapshot);
+    // Through a holder the credential never changes, so a failed reopen doesn't stop a
+    // route: it is sent, and a module that doesn't know the session asks for an open.
+    if (link) await opening.catch(() => {});
+    else await opening;
+    const seen = attaches;
     try {
-      return await postOpen(previous, snapshot, { fetchImpl, deadlineMs: deadline }, path);
+      return await send(path, request, deadline, retry);
     } catch (error) {
       if ((error as { code?: string } | null | undefined)?.code !== "head_reopen_required") throw error;
-      // A boot invalidates every in-memory session credential. Concurrent route
+      // A boot invalidates every in-memory session credential, and a new module instance
+      // behind a holder knows the session only once it is opened again. Concurrent route
       // failures share one discovery/open instead of fetching the plan repeatedly.
-      if (credentials === previous) {
-        credentials = undefined;
+      if (attaches === seen) {
+        attaches += 1;
+        if (!link) credentials = undefined;
         opening = attach();
       }
       await opening;
       if (closed) throw failure("closed");
-      return postOpen(credentials!, snapshot, { fetchImpl, deadlineMs: deadline }, path);
+      return send(path, request, deadline, retry);
     }
   }
   return {
@@ -252,11 +443,15 @@ export function createHeadConnector({
     confirmSurface: (payload) => routePath("/pi/surface/confirm", payload),
     surfaceDiverged: (payload) => routePath("/pi/surface/diverged", payload),
     // Runs one plan tool call in the module. A call may take as long as its tool's own
-    // reply limit, so the caller passes the deadline.
-    tool: (payload, deadline) => routePath("/pi/tools/execute", payload, deadline),
+    // reply limit, so the caller passes the deadline. Only a call with its durable key is
+    // sent again after an outage: the module answers it from its record of that key. One
+    // without a key could run twice, so it fails instead.
+    tool: (payload, deadline) => routePath("/pi/tools/execute", payload, deadline,
+      typeof payload?.call_key === "string" ? "wait" : "once"),
     // Asks again for a call the module still runs (`pending`).
     waitTool: (payload, deadline) => routePath("/pi/tools/wait", payload, deadline),
-    cancelTool: (payload) => routePath("/pi/tools/cancel", payload),
+    // A cancel the module can't be told now is kept and sent once it answers again.
+    cancelTool: (payload) => routePath("/pi/tools/cancel", payload, deadlineMs, "queue"),
     // An auth plugin's account request or outcome report, relayed to routing under the
     // head's session scope. The caller passes its own deadline.
     routing: (payload, deadline) => routePath("/pi/routing", payload, deadline),
@@ -276,9 +471,31 @@ export function createHeadConnector({
       if (closed) throw failure("closed");
       if (!opening) throw failure("head_not_open");
       await opening.catch(() => {});
+      attaches += 1;
       opening = attach();
       return opening;
     },
-    close() { closed = true; },
+    available() {
+      if (closed) return Promise.reject(failure("closed"));
+      if (!outage) return Promise.resolve();
+      const left = outageDeadline() - now();
+      if (left <= 0) return Promise.reject(failure("thalamus_unavailable"));
+      return new Promise<void>((resolve, reject) => {
+        const waiter = { resolve, reject };
+        waiting.push(waiter);
+        void sleep(left).then(() => {
+          const at = waiting.indexOf(waiter);
+          if (at === -1) return;
+          waiting.splice(at, 1);
+          reject(failure("thalamus_unavailable"));
+        });
+      });
+    },
+    outageMs: () => pastOutages + (outage ? now() - outage.since : 0),
+    inOutage: () => outage !== null,
+    close() {
+      closed = true;
+      for (const waiter of waiting.splice(0)) waiter.reject(failure("closed"));
+    },
   };
 }

@@ -12,7 +12,8 @@ import type { OrdinalRange } from "./shim/persist.ts";
 import type { Cursor, QueueReply } from "./shim/queue.ts";
 
 // Every head request and answer carries the head protocol's version and the request's
-// id, which the answer echoes (head/connect.ts `postOpen`).
+// id, which the answer echoes (head/connect.ts `post`). A request sent again after an
+// outage keeps its id.
 export type Envelope = { protocol_version: number; request_id: string };
 // A route the module refuses answers `{accepted: false, reason}`; an open's refusal may
 // name the plan field it couldn't accept in `detail.field`.

@@ -40,6 +40,12 @@ use crate::pi_head::{AttachState, PiHeadHost};
 
 /// The variable a held head's extension finds its holder's plugin listener in.
 pub const HOLDER_ENDPOINT_ENV: &str = "THALAMUS_HOLDER_ENDPOINT";
+/// The variable naming the inherited descriptor a held head's extension reads its holder's
+/// bearer token from, once at load, before closing it
+/// (`pi-extension/thalamus/head/connect.ts` `takeHolderLink`). A pipe rather than a
+/// variable: a variable stays readable in the Pi's start-up environment for its whole
+/// life, to any command its model runs as the same user.
+pub const HOLDER_TOKEN_FD_ENV: &str = "THALAMUS_HOLDER_TOKEN_FD";
 
 /// How often a running module reads the list for heads added or removed.
 pub(crate) const POLL: Duration = Duration::from_secs(2);
@@ -56,8 +62,6 @@ const AUTH_PACKAGE_SUFFIX: &str = "@cortexkit/pi-anthropic-auth";
 /// Everything a head's start resolves against.
 pub(crate) struct Settings {
     pub data: PathBuf,
-    /// The head discovery file the module's endpoint published.
-    pub discovery: PathBuf,
     pub hosted: HostedHeadsConfig,
     /// The person's home folder: `HOME` for each head, and where the shared Pi settings
     /// naming anthropic-auth live.
@@ -204,7 +208,6 @@ pub(crate) fn commit_of(revision: &str, state: &str) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 pub fn start(
     data: PathBuf,
-    discovery: PathBuf,
     config: Option<HostedHeadsConfig>,
     host: Arc<PiHeadHost>,
     vault_relay: Option<crate::vault_relay::HostVault>,
@@ -228,7 +231,6 @@ pub fn start(
     };
     start_with(Settings {
         data,
-        discovery,
         hosted,
         home: home.into(),
         commit: commit_of(
@@ -368,11 +370,8 @@ pub(crate) fn launch_for(
         .parent()
         .ok_or("the head's agent folder has no parent")?
         .to_path_buf();
+    // No discovery file: a held head reaches the module only through its holder.
     let mut env: Vec<(String, OsString)> = vec![
-        (
-            "THALAMUS_HEAD_DISCOVERY_FILE".into(),
-            settings.discovery.clone().into(),
-        ),
         (LAUNCH_ENV.into(), token.into()),
         (
             "PI_ANTHROPIC_AUTH_FILE".into(),
@@ -753,13 +752,13 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
             session_file: held.session_file.clone(),
             launch_token_hash: hash.clone(),
         }),
-        // The extension finds the holder's plugin listener here; its token is handed once
-        // the extension reads and closes it.
+        // The extension reaches the module only through the holder's plugin listener, with
+        // the token the holder hands it on an inherited pipe, which it reads once and closes.
         plugin_link: Some(crate::holder::plugin::PluginLink {
             url_variable: HOLDER_ENDPOINT_ENV.into(),
             token_variable: String::new(),
-            token_fd_variable: None,
-            withhold_token: true,
+            token_fd_variable: Some(HOLDER_TOKEN_FD_ENV.into()),
+            withhold_token: false,
         }),
         control: None,
         inventory: Some(crate::holder::process::InventorySpec {

@@ -1,5 +1,6 @@
 import { registerHead } from "./bootstrap.ts";
 import type { HeadOptions, HeadSession } from "./bootstrap.ts";
+import { MANAGED_HEAD_ENV } from "./connect.ts";
 import { createDeliveryWindow, registerDeliveries } from "./deliver.ts";
 import type { DeliveryWindow } from "./deliver.ts";
 import { createEvents, registerEvents } from "./events.ts";
@@ -68,6 +69,8 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // Each session's live turn notes, from the module's answer to its newest model
   // request, for the routing accessor.
   const turnNotes = new Map<string, TurnNote[]>();
+  // Each session's attach as this composition finishes it, helpers included.
+  const starts = new Map<string | undefined, Promise<void>>();
   const managed = {
     session(id: string | undefined) {
       return helpers.has(id) ? head.session(id) : undefined;
@@ -78,17 +81,42 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // the attach it started has settled.
   pi.on("session_start", async (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
-    await head.opened(id);
-    if (!head.session(id) || helpers.has(id)) return;
-    try {
-      helpers.set(id, await loadHelpers());
-    } catch (error) {
-      onError(error);
-      // The module has attached the session and controls its Pi, but this Pi couldn't
-      // render a request, so it is asked to shut down and the module starts it again.
-      ctx.ui.notify("Thalamus could not finish attaching this Pi: Pi's own helpers could not be loaded; Pi shuts down.", "error");
-      ctx.shutdown();
-    }
+    const start = (async () => {
+      await head.opened(id);
+      if (!head.session(id) || helpers.has(id)) return;
+      try {
+        helpers.set(id, await loadHelpers());
+      } catch (error) {
+        onError(error);
+        // The module has attached the session and controls its Pi, but this Pi couldn't
+        // render a request, so it is asked to shut down and the module starts it again.
+        ctx.ui.notify("Thalamus could not finish attaching this Pi: Pi's own helpers could not be loaded; Pi shuts down.", "error");
+        ctx.shutdown();
+      }
+    })();
+    starts.set(id, start);
+    await start;
+  });
+
+  // A Pi its holder marks as a managed head (`THALAMUS_MANAGED_HEAD`, which its holder
+  // sets and nothing removes) runs only attached: its turns and tools are the module's.
+  // Unattached (the attach was declined, failed, or outlasted the module's absence) it
+  // runs no agent and no tool, rather than acting as a Pi of its own. The marker is read
+  // from the environment at each hook, so it holds through an extension reload too. A Pi
+  // without the marker is left as it was.
+  const marked = () => typeof (headOptions?.env ?? process.env)[MANAGED_HEAD_ENV] === "string";
+  pi.on("before_agent_start", async (_event, ctx) => {
+    if (!marked()) return undefined;
+    const id = ctx.sessionManager.getSessionId();
+    await starts.get(id);
+    if (managed.session(id)) return undefined;
+    ctx.abort();
+    ctx.ui?.notify?.("Thalamus stopped this run: this managed Pi head isn't attached to its module; nothing was sent to the model.", "error");
+    return undefined;
+  });
+  pi.on("tool_call", (_event, ctx) => {
+    if (!marked() || managed.session(ctx?.sessionManager?.getSessionId?.())) return undefined;
+    return { block: true, reason: "thalamus_head_unattached" };
   });
 
   function create({ pi: host, sessionID, connection, initial }: HeadSession & { pi: ExtensionAPI; sessionID: string }) {

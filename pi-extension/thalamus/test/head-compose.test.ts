@@ -46,6 +46,10 @@ function connector({ claim = "handed", opened = {}, toolReply, eventsDelayMs = 0
       // A session whose plan names no compaction provider: no plan to render.
       step: async () => ({}),
       stepRefused: async () => ({}),
+      // The module always answers here.
+      available: async () => {},
+      inOutage: () => false,
+      outageMs: () => 0,
       marker: async () => ({}),
       reopen: async () => ({ lineage: "line", first_ordinal: 0, seq: 0 }),
       watch: () => replies.length ? Promise.resolve(replies.shift()) : new Promise((resolve) => waiters.push(resolve)),
@@ -77,9 +81,10 @@ async function until(check: () => unknown, what: string) {
   assert.fail(`timed out waiting for ${what}`);
 }
 
-async function managedPi(t: TestContext, { module = connector(), loadHelpers = async () => helpers() }: {
+async function managedPi(t: TestContext, { module = connector(), loadHelpers = async () => helpers(), env = {} }: {
   module?: ReturnType<typeof connector>;
   loadHelpers?: () => Promise<PiHelpers>;
+  env?: NodeJS.ProcessEnv;
 } = {}) {
   const host = await agentPi({ responses: async () => ({}) });
   const notices: { message: string; level: unknown }[] = [];
@@ -96,7 +101,7 @@ async function managedPi(t: TestContext, { module = connector(), loadHelpers = a
   host.manager.sessionID = SESSION;
   const errors: unknown[] = [];
   registerManagedHead(host.pi, { loadHelpers, onError: (error) => errors.push(error), retryMs: 5,
-    headOptions: { launch: "ab".repeat(32), readVersion: async () => "1.5.0", connect: () => module.connection } });
+    headOptions: { env, launch: "ab".repeat(32), readVersion: async () => "1.5.0", connect: () => module.connection } });
   await host.pi.emit("session_start", {}, host.ctx);
   t.after(() => host.pi.emit("session_shutdown", {}, host.ctx));
   return { ...host, module, notices, errors, registered, get active() { return active; }, get shutdowns() { return shutdowns; } };
@@ -224,4 +229,33 @@ test("a session whose Pi helpers can't load hands nothing over, and Pi is asked 
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.deepEqual(pi.module.calls.batch, []);
   assert.deepEqual(pi.module.calls.state, []);
+});
+
+// A Pi its holder marks as a managed head runs nothing of its own while it isn't attached:
+// its agent start is aborted and every tool call blocked. A Pi without the mark is left
+// as it was.
+test("an unattached managed head runs no agent and no tool; an unmarked Pi is left alone", async (t) => {
+  for (const marked of [true, false]) {
+    const module = connector();
+    Object.assign(module.connection, { open: async () => { throw Object.assign(new Error("refused"), { code: "plan_refused" }); } });
+    const pi = await managedPi(t, { module, env: marked ? { THALAMUS_MANAGED_HEAD: "demo" } : {} });
+    let aborts = 0;
+    Object.assign(pi.ctx, { abort: () => { aborts++; } });
+    await pi.pi.emit("before_agent_start", {}, pi.ctx);
+    const answers: Observed[] = await pi.pi.emit("tool_call", { toolName: "read", toolCallId: "c1", input: {} }, pi.ctx);
+    const blocked = answers.some((answer) => answer?.block === true);
+    assert.equal(aborts, marked ? 1 : 0, `agent start aborted (marked: ${marked})`);
+    assert.equal(blocked, marked, `tool call blocked (marked: ${marked})`);
+  }
+});
+
+test("an attached managed head runs its agent and tools as usual", async (t) => {
+  const pi = await managedPi(t, { env: { THALAMUS_MANAGED_HEAD: "demo" } });
+  let aborts = 0;
+  Object.assign(pi.ctx, { abort: () => { aborts++; } });
+  await pi.pi.emit("before_agent_start", {}, pi.ctx);
+  assert.equal(aborts, 0);
+  pi.start("hello");
+  await pi.idle();
+  await until(() => pi.module.calls.batch.flatMap((batch) => batch.messages).length >= 2, "both entries batched");
 });
