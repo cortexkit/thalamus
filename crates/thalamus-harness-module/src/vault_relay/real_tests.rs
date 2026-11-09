@@ -356,11 +356,6 @@ fn relayed_host(
     .expect("the configuration turns the relay on")
     .relay
     .expect("the relay started");
-    // The plugin's link to the module's head endpoint: no session runs, so nothing calls it.
-    host.set_link(crate::opencode2::PluginLink {
-        url: "http://127.0.0.1:9".into(),
-        token: "plugin-link-token".into(),
-    });
     (host, relay, vault)
 }
 

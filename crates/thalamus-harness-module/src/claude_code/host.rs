@@ -193,6 +193,15 @@ impl From<&str> for StartError {
     }
 }
 
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Held => f.write_str("the session's earlier Claude Code isn't proven gone yet"),
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     busy: bool,
@@ -2539,7 +2548,7 @@ impl ClaudeCodeHost {
             .cloned()
             .expect("the session is hosted");
         let live = session.running().expect("Claude Code runs");
-        process::signal(&live.group, libc::SIGKILL);
+        process::signal(&live.owned, libc::SIGKILL);
     }
 
     /// How many times a Claude Code process was started for the session the runner names

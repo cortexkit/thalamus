@@ -409,6 +409,7 @@ impl Rig {
             self.mc.as_ref(),
             self.generation,
             waits,
+            self.vault.as_ref(),
         )
         .await;
         let reached = running.host().start_server().await;
