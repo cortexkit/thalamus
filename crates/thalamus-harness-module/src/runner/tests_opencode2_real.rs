@@ -10131,6 +10131,84 @@ async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
     rig.running.shutdown().await;
 }
 
+/// The killed holder's processes, once proven gone, by `record`'s pid and start times.
+async fn gone(record: &crate::holder::record::HolderRecord) {
+    use crate::holder::record::{absence, Absence};
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while absence(record) != Absence::Gone {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the holder's processes linger: {record:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// A stop that ends the hosts, whose seal runs out of time before it reaches a run (an
+/// operation holds that session's lock), still stops the server through its holder, which
+/// records the stop (`stopped`) and exits with its keeper and server. The next start finds
+/// that record with every process gone and ends the run `interrupted`/`runner_shutdown`,
+/// as the seal would have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_run_the_stops_seal_missed_ends_runner_shutdown_at_the_next_start() {
+    use std::time::Duration;
+    let rig = Rig::start("real-opencode2-seal-overrun").await;
+    rig.running
+        .host()
+        .set_waits(Duration::from_secs(2), Duration::from_secs(1));
+    let binding = rig.binding("ses_seal_overrun");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let run = stalled(&rig, &binding, "missed").await;
+    let record = held_record(&rig);
+
+    let stuck = rig.runner.lock(&binding.session_ref().unwrap()).await;
+    tokio::time::timeout(
+        crate::drain::STOP_BOUND,
+        crate::wire::stop_for(
+            crate::drain::Row::StopHosts,
+            Some(&rig.runner),
+            || {},
+            rig.running.shutdown(),
+            async {},
+            async {},
+        ),
+    )
+    .await
+    .expect("the stop didn't end within its bound");
+    drop(stuck);
+    gone(&record).await;
+    assert_eq!(
+        held_record(&rig).exit_reason,
+        Some(crate::holder::record::ExitReason::Stopped),
+        "{:?}",
+        held_record(&rig)
+    );
+    let status = rig
+        .call(&binding, "run.status", json!({"run_id": run}))
+        .await;
+    assert_eq!(
+        status["state"], "active",
+        "the seal reached the run: {status}"
+    );
+
+    let (rig, reached) = rig
+        .reopened(Some((Duration::from_secs(2), Duration::from_secs(1))))
+        .await;
+    reached.unwrap_or_else(|error| panic!("no new server started: {error}"));
+    let status = settle(&rig.runner, &binding, &run, 60).await;
+    assert_eq!(status["state"], "interrupted", "{status}");
+    assert_eq!(status["reason"], "runner_shutdown", "{status}");
+    rig.running.shutdown().await;
+}
+
 /// A stop that ends the hosts ends the shared server through its holder: the holder takes
 /// the stop fenced at this instance's generation, its keeper stops the server by its own
 /// pid with its ladder, writing a report of the server's direct children first, and the

@@ -440,3 +440,52 @@ async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
         ]
     );
 }
+
+/// A terminal stop whose seal runs past `SHUTDOWN_SEAL_BUDGET` (an operation holds a
+/// session's lock and never lets go) still stops the hosts, after the seal gave up and
+/// within the stop's bound. The run the seal didn't reach stays open: the next start ends
+/// it from the holder's record of the stop (`stopped`, which maps to `runner_shutdown`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seal_past_its_budget_still_stops_the_hosts_within_the_stop_bound() {
+    use crate::drain::{Row, STOP_BOUND};
+    let f = fixture();
+    let sent = f
+        .call(&owner(), "session.send", send("hello", "a"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    f.observe(&key).await;
+    let state = || {
+        let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
+        runs.into_iter()
+            .find(|run| run.run_id == sent["run_id"])
+            .unwrap()
+            .state
+    };
+    assert_eq!(state(), "active");
+    let _stuck = f.runner.lock(&key).await;
+    let steps = std::sync::Mutex::new(Vec::<&str>::new());
+    let step = |name| steps.lock().unwrap().push(name);
+    let stopped = tokio::time::timeout(
+        STOP_BOUND,
+        crate::wire::stop_for(
+            Row::StopHosts,
+            Some(&f.runner),
+            || step("close_pi"),
+            async { step("stop_held") },
+            async { step("release_held") },
+            async { step("stop_claude_code") },
+        ),
+    )
+    .await;
+    assert!(stopped.is_ok(), "the stop didn't end within its bound");
+    assert_eq!(
+        *steps.lock().unwrap(),
+        ["close_pi", "stop_held", "stop_claude_code"]
+    );
+    assert_eq!(
+        state(),
+        "active",
+        "the seal reached a session it couldn't lock"
+    );
+}
