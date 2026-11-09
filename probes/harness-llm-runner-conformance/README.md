@@ -3,8 +3,9 @@
 `real_runner_conformance` (`tests/live.rs`) runs the
 `cortexkit-role-llm-runner-conformance = 0.17.42` kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
-on a stock OpenCode **2.2.3** server. It is an opt-in, Linux-only test (`#[ignore]`d,
-and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
+on a stock OpenCode **2.2.3** server, or, with `KIT_HOST=claude-code`, on real Claude
+Code **2.1.318** (see [Claude Code](#claude-code)). It is an opt-in, Linux-only test
+(`#[ignore]`d, and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
 that the module and its private daemon start.
 
 This is a separate workspace with its own lockfile, so the kit and its fixtures never
@@ -112,11 +113,50 @@ KIT_HOST_PARTS=1 KIT_CASES=host_parts_agree_with_display_rows,read_display_facts
   probes/harness-llm-runner-conformance/filtered-kit.sh
 ```
 
+## Claude Code
+
+`KIT_HOST=claude-code` (unset or `opencode2` keeps OpenCode 2) runs the same cases on
+the module's Claude Code host, which starts one headless `claude` per session. The
+module's configuration gets a `claude_code` section naming the binary in
+`THALAMUS_CLAUDE_CODE_BIN`, whose `--version` must be `2.1.318 (Claude Code)`
+(`probes/claude-code-linux/fetch.sh` stages it), and the repository's
+`claude-code-plugin/thalamus` mod. Routes and store reads bind harness `claude-code`.
+
+Every model request Claude Code makes goes through the module's gateway. The rig names
+the loopback model in the module's environment as `THALAMUS_TEST_CLAUDE_CODE_UPSTREAM`.
+A module built with `test-support` (the probe builds it so) then sends the gateway's
+requests there over plain HTTP, signed with one fixed test account, in place of
+Anthropic and the vault (`claude_code::gateway::stand_in`). The loopback model answers
+them over the Anthropic Messages protocol, each answer under a message id of its own
+and the model the request named, as Anthropic answers. Plan tools reach Claude Code
+through the module's MCP server and run in its tool lane, so `conformance-tools`
+serves them as it does for OpenCode 2. Every session runs on a full Claude model id
+(`claude-opus-5-script-<n>`) under provider `anthropic`, the only ids the host takes.
+
+The module holds every model request of a Claude Code session whose plan has no system
+text (`plan_text_missing`), so its turns end `error`. Every plan the adapter builds
+without a system text of its own therefore carries one fixed system text
+(`conformance-tools` answers it verbatim), so the cases test everything else.
+`KIT_CLAUDE_CODE_PLAIN_PLAN=1` leaves it out, so the cases run on the plans OpenCode 2
+sessions get and the defect shows.
+
+What OpenCode 2 sessions get from the shared server, Claude Code sessions get from
+their own files (`tests/support/claude_code.rs`): a notice's carrying tool result is
+read from Claude Code's session file, by the module's journal reader, and the command
+menu from the Markdown command files Claude Code reads. A headless Claude Code session
+takes no turn a person types and has no undo, so the cases that need either report
+N/A.
+
+```sh
+KIT_HOST=claude-code KIT_CASES=run_result_completed_final_text,notices_stored_output_unchanged \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
+
 ## Capabilities and crash cuts
 
-The kit's capabilities are derived from `GROUPS_OPENCODE2`, the groups the module's
-OpenCode 2 `role.describe` declares, so the rig never declares a group the runner does
-not serve. The rig adds the fixture capabilities it implements (`HoldToolCalls`,
+The kit's capabilities are derived from `GROUPS_OPENCODE2` (or, for Claude Code,
+`GROUPS_CLAUDE_CODE`), the groups the module's `role.describe` declares for the host,
+so the rig never declares a group the runner does not serve. The rig adds the fixture capabilities it implements (`HoldToolCalls`,
 `RenderedModelInput`) and the run-limit groups, which each case also checks in the
 live `role.describe` before it sends a limit.
 
@@ -140,13 +180,23 @@ probes/harness-llm-runner-conformance/linux-kit.sh \
   "$CARGO_TARGET_DIR/opencode-linux-2.2.3/opencode"
 ```
 
+For Claude Code, stage Claude Code 2.1.318 and name it instead:
+
+```sh
+probes/claude-code-linux/fetch.sh "$CARGO_TARGET_DIR/claude-code-linux-2.1.318"
+KIT_HOST=claude-code probes/harness-llm-runner-conformance/linux-kit.sh \
+  <subconscious repository> \
+  "$CARGO_TARGET_DIR/claude-code-linux-2.1.318/claude"
+```
+
 `probes/opencode-linux/fetch.sh` downloads OpenCode 2.2.3's Linux x64 package and
 checks the archive's and the binary's SHA-256 before staging it. `linux-kit.sh` takes
 the subconscious repository, the OpenCode binary and, optionally, the daemon commit it
 expects. It extracts the pinned daemon commit into job storage without touching the
 repository, builds `ck-subc` and `ck-bus`, runs the whole kit, prints its PASS, FAIL,
-SKIP and N/A counts, and then runs the module's real OpenCode 2 tests
-(`runner::tests_opencode2_real`) serially. Any failed case, missing report or failed
+SKIP and N/A counts, and then runs the module's real tests for the same host
+(`runner::tests_opencode2_real`, or `runner::tests_claude_code_real` with
+`KIT_HOST=claude-code`) serially. Any failed case, missing report or failed
 Cargo command makes it exit nonzero. Reports and logs go under
 `.cortexkit/internal-docs/investigations/linux-kit-<timestamp>-<pid>/`, or
 `LINUX_KIT_EVIDENCE`; copy them out before an ephemeral job is removed.
@@ -160,8 +210,10 @@ KIT_CASES=attachments_restart_gone,crash_at_Terminal \
 
 The kit has no case-selection API, so the script extracts the kit crate the lockfile
 pins, checks its checksum and filters only the loop over its cases; case bodies and
-assertions are unchanged. It fetches OpenCode 2.2.3 itself; set
-`KIT_SUBCONSCIOUS_SOURCE` to the subconscious repository it extracts the daemon from.
+assertions are unchanged. It fetches OpenCode 2.2.3 itself, or Claude Code 2.1.318 with
+`KIT_HOST=claude-code`; set `KIT_SUBCONSCIOUS_SOURCE` to the subconscious repository it
+extracts the daemon from. `KIT_KEEP_LOGS=1` keeps the cases' logs, and each Claude Code
+session folder's launch prompt and session files, under the evidence folder.
 
 ## Resource watchdog
 
@@ -177,7 +229,9 @@ boundaries to `resource.log`, and stops the run when a cap is crossed:
 | `MIN_AVAILABLE_MEMORY_BYTES = 16 * 1024**3` | Stop below 16 GiB of available machine memory. |
 
 On a breach it prints `KIT_RESOURCE_CAP`, signals only its own direct child, and exits
-86. It never signals discovered server PIDs or process groups. Its own tests need no
+86. It never signals discovered server PIDs or process groups. It counts OpenCode
+processes only: on Claude Code (`KIT_HOST=claude-code`) the server count stays 0, and the
+memory caps still apply. Its own tests need no
 OpenCode or daemon:
 `python3 -m unittest discover -s probes -p test_linux_resource_watchdog.py -v`.
 

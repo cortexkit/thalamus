@@ -727,10 +727,11 @@ async fn start_claude_code(
         url: tools.url.clone(),
         lane: mcp::ModuleLane::new(runner.clone(), ledger.clone()),
     });
+    let (upstream, vault) = claude_code_gateway_ends(connection_file_path)?;
     let gateway = gateway::Gateway::start(gateway::GatewayConfig {
-        upstream: gateway::Upstream::anthropic(),
+        upstream,
         sessions: host.clone(),
-        vault: gateway::Vault::claustrum(connection_file_path.to_path_buf(), MODULE_ID),
+        vault,
     })
     .await?;
     host.set_gateway(gateway.base_url());
@@ -741,6 +742,32 @@ async fn start_claude_code(
         _tools: tools,
         _gateway: gateway,
     })
+}
+
+/// Where Claude Code's gateway sends model requests, and the vault their accounts are read
+/// from: Anthropic, with the module's own vault. A build with the `test-support` feature
+/// sends them instead to the loopback stand-in model its environment names, with one fixed
+/// test account (`claude_code::gateway::stand_in`); a shipped build has no such code.
+fn claude_code_gateway_ends(
+    connection_file_path: &std::path::Path,
+) -> Result<
+    (
+        crate::claude_code::gateway::Upstream,
+        crate::claude_code::gateway::Vault,
+    ),
+    Error,
+> {
+    use crate::claude_code::gateway;
+    #[cfg(feature = "test-support")]
+    if let Some(stand_in) = gateway::stand_in::from_environment()? {
+        tracing::warn!(target: "lifecycle",
+            "Claude Code's gateway sends to a test stand-in model with a test account");
+        return Ok(stand_in);
+    }
+    Ok((
+        gateway::Upstream::anthropic(),
+        gateway::Vault::claustrum(connection_file_path.to_path_buf(), MODULE_ID),
+    ))
 }
 
 pub(crate) async fn shutdown_with_hosts(
@@ -1476,6 +1503,53 @@ mod runner_wire_tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap(),
             event
+        );
+    }
+
+    /// A build without the `test-support` feature ignores the stand-in variable: with it
+    /// set to a loopback address, Claude Code's gateway still sends to Anthropic. The
+    /// vault comes from the same branch, `Vault::claustrum`, since this build compiles no
+    /// other vault: `claude_code::gateway::stand_in` exists only with the feature.
+    #[cfg(not(feature = "test-support"))]
+    #[test]
+    fn a_build_without_test_support_never_redirects_the_claude_code_gateway() {
+        std::env::set_var("THALAMUS_TEST_CLAUDE_CODE_UPSTREAM", "127.0.0.1:9");
+        let ends = claude_code_gateway_ends(std::path::Path::new("/nonexistent/subc.json"));
+        std::env::remove_var("THALAMUS_TEST_CLAUDE_CODE_UPSTREAM");
+        let (upstream, _vault) = ends.expect("a shipped build's gateway ends never fail");
+        let upstream = format!("{upstream:?}");
+        assert!(upstream.contains("https://api.anthropic.com"), "{upstream}");
+        assert!(!upstream.contains("127.0.0.1"), "{upstream}");
+    }
+
+    /// A test build takes the stand-in its environment names. One that isn't on loopback is
+    /// refused, so the gateway doesn't start and no Claude Code session runs. Without the
+    /// variable the gateway sends to Anthropic.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_test_build_sends_to_the_named_loopback_stand_in_only() {
+        use crate::claude_code::gateway::stand_in::UPSTREAM_ENV;
+        let connection = std::path::Path::new("/nonexistent/subc.json");
+        std::env::set_var(UPSTREAM_ENV, "127.0.0.1:9");
+        let taken = claude_code_gateway_ends(connection);
+        std::env::set_var(UPSTREAM_ENV, "10.0.0.7:443");
+        let remote = claude_code_gateway_ends(connection);
+        std::env::remove_var(UPSTREAM_ENV);
+        let unset = claude_code_gateway_ends(connection);
+        let (upstream, _vault) = taken.expect("a loopback stand-in is taken");
+        assert!(
+            format!("{upstream:?}").contains("http://127.0.0.1:9"),
+            "{upstream:?}"
+        );
+        let refusal = remote
+            .err()
+            .expect("a remote stand-in is refused")
+            .to_string();
+        assert!(refusal.contains("loopback"), "{refusal}");
+        let (upstream, _vault) = unset.expect("without the variable the gateway is Anthropic's");
+        assert!(
+            format!("{upstream:?}").contains("https://api.anthropic.com"),
+            "{upstream:?}"
         );
     }
 }
