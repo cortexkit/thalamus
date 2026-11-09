@@ -377,7 +377,12 @@ impl Endpoint {
                 // surface below.
                 if step && first {
                     self.runner
-                        .run_start_reconcile(reference, route.as_deref(), form)
+                        .run_start_reconcile(
+                            reference,
+                            route.as_deref(),
+                            form,
+                            crate::runner::plan_notes::RunStart::Runner,
+                        )
                         .await
                         .map_err(|_| "shim_unavailable")?;
                 }
@@ -420,7 +425,11 @@ impl Endpoint {
                         let rendered = self.first_of(reference, plan.as_ref())?;
                         if self
                             .runner
-                            .reconcile_on_first_change(reference, &rendered)
+                            .reconcile_on_first_change(
+                                reference,
+                                &rendered,
+                                crate::runner::plan_notes::RunStart::Runner,
+                            )
                             .await
                             .map_err(|_| "shim_unavailable")?
                         {

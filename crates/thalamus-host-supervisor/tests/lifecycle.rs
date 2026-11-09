@@ -617,7 +617,16 @@ fn reply_socket_bytes_cannot_command_a_running_host() {
     use std::os::unix::net::UnixStream;
     let scratch = Scratch::new();
     let trace = scratch.0.join("socket-command-trace");
-    let mut command = host_command();
+    // The host is `sleep` itself, not the shell `host_command` starts: that shell execs
+    // `sleep` after the supervisor has acknowledged the host's exec, and macOS can drop
+    // a SIGSTOP that lands while its target is still inside execve, leaving the host
+    // running though the STOP below was delivered.
+    let mut command = Command::new("/bin/sleep");
+    command
+        .arg("8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     command.env(thalamus_host_supervisor::test_support::OWNER_TRACE, &trace);
     let (mut watch, pid) = launch(&mut command);
     let fd = watch.exit_notice().registration_fd().unwrap();

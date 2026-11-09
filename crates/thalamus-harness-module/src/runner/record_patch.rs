@@ -43,8 +43,8 @@ macro_rules! session_members {
                 native_id, open_id, no_tools, submit, agent],
             head_selection: [plan, current, asked],
             change: [pending, refreshes, policy_sends, flush_sends, flush_requested, ride_due,
-                tools_digest, relaunch_abort, pending_since_ms, reconcile, last_request,
-                notes],
+                tools_digest, relaunch_abort, relaunch_abort_run, pending_since_ms, reconcile,
+                last_request, notes],
         }
     };
 }

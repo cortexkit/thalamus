@@ -1,7 +1,7 @@
 //! Pi-only attachment endpoint and session-scoped transport credentials.
 use super::*;
 use crate::bridge::shim_v4::{self, Transport};
-use crate::runner::{plan::HeadPlanSource, Runner};
+use crate::runner::{plan::HeadPlanSource, plan_notes::RunStart, Runner};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, Request, Response, StatusCode};
@@ -223,19 +223,22 @@ impl Endpoint {
                 // before its first history message. Pi settles a run's surface here, before
                 // its first request is planned, so that request is predicted from the
                 // view it renders unless a ride answers a new one (`runner::plan_notes`).
+                // The extension asks from Pi's `before_agent_start`, which Pi emits once per
+                // run, before the run's first request, so this is a run's start whatever run
+                // the runner still holds active ([`RunStart::Host`]).
                 let route = value["provider"]
                     .as_str()
                     .zip(value["model"].as_str())
                     .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
                     .map(|(provider, model)| format!("{provider}/{model}"));
                 self.runner
-                    .run_start_reconcile(reference, route.as_deref(), None)
+                    .run_start_reconcile(reference, route.as_deref(), None, RunStart::Host)
                     .await
                     .map_err(|_| "shim_unavailable")?;
                 match self.runner.predicted_first(reference).await {
                     Ok(first) => {
                         self.runner
-                            .reconcile_on_first_change(reference, &first)
+                            .reconcile_on_first_change(reference, &first, RunStart::Host)
                             .await
                             .map_err(|_| "shim_unavailable")?;
                         // Kept for the next run even when no model request asks the module

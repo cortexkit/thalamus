@@ -45,6 +45,21 @@ use super::{Error, Refusal, RunRecord, Runner};
 /// How long a deferred change may wait for a reconcile point before it applies anyway.
 pub(crate) const PENDING_CEILING_MS: u64 = 6 * 60 * 60 * 1000;
 
+/// Who says that a model request is its run's first, where the reconcile point is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunStart {
+    /// The runner's own run state: the request is its run's first unless the run the
+    /// runner holds active already made one.
+    Runner,
+    /// The host, which asks only at a run's start. Pi asks from `before_agent_start`,
+    /// which Pi 1.5.0 emits once per run, before the run's first request, and never for a
+    /// message joining a running one. The runner may still hold Pi's previous run active
+    /// then: it ends that run only once the extension's report of the run's final reply
+    /// lands, which Pi doesn't wait for before starting the next run. So the runner's run
+    /// state can't tell this start from a later request of that previous run.
+    Host,
+}
+
 /// Why a pending change applied when it did, as the log and the `plan_applied` event
 /// name it.
 pub(crate) mod reasons {
@@ -341,11 +356,13 @@ impl Runner {
     /// system text and the route has no note form. Either is recorded, and the change is
     /// then offered with the surface. `route` is `provider/model`; `form` the note form
     /// the route takes ([`note_form`]). The route is kept for the next run's comparison.
+    /// `start` says who knows that this is a run's start ([`RunStart`]).
     pub(crate) async fn run_start_reconcile(
         &self,
         session_ref: &str,
         route: Option<&str>,
         form: Option<&str>,
+        start: RunStart,
     ) -> Result<(), Refusal> {
         let _guard = self.lock(session_ref).await;
         let Some(mut session) = self.session(session_ref)? else {
@@ -357,7 +374,8 @@ impl Runner {
             .last_request
             .as_ref()
             .and_then(|mark| mark.route.clone());
-        let requested = self.run_requested(session_ref, &session.change);
+        let requested =
+            start == RunStart::Runner && self.run_requested(session_ref, &session.change);
         let reason = match &session.change.pending {
             Some(pending)
                 if !requested
@@ -404,10 +422,12 @@ impl Runner {
     /// change that hasn't reached its reconcile point does now when the request differs
     /// from the session's previous one at or before its first history message. Answers
     /// whether it did, so the caller offers the change with this request's surface.
+    /// `start` says who knows that this is a run's start ([`RunStart`]).
     pub(crate) async fn reconcile_on_first_change(
         &self,
         session_ref: &str,
         first: &First,
+        start: RunStart,
     ) -> Result<bool, Refusal> {
         let _guard = self.lock(session_ref).await;
         let Some(mut session) = self.session(session_ref)? else {
@@ -423,7 +443,7 @@ impl Runner {
             .and_then(|mark| mark.first.as_ref());
         if pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
             || session.change.reconcile.is_some()
-            || self.run_requested(session_ref, &session.change)
+            || (start == RunStart::Runner && self.run_requested(session_ref, &session.change))
             || !previous.is_some_and(|previous| first.rewrites_from(previous))
         {
             return Ok(false);
