@@ -6,9 +6,12 @@
 //! default security grants write access only to its creator, administrators and the
 //! system, and read access alone can't say the token. Never loopback TCP.
 //!
-//! Each start makes a new token, which a connection must name first, compared in
-//! constant time; a connection naming another is closed without an answer. The token
-//! and the socket's address reach a host only through its launch environment.
+//! A connection must name the start's token first, compared in constant time; a
+//! connection naming another is closed without an answer. A start makes a new token,
+//! kept owner-only as `vault-relay/token`, unless some holder record is not proven Gone:
+//! that holder's host carries the token in its launch environment, so the start takes
+//! the kept one again (on Windows, every start makes a new one). The token and the
+//! socket's address reach a host only through its launch environment.
 //!
 //! The protocol is one JSON object per line. A connection opens with
 //! `{"token", "plugin"}`, the plugin's id ([`super::share::Plugin`]), and is answered
@@ -883,15 +886,95 @@ fn new_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The file in the relay's folder that keeps its token across a restart, owner-only.
+#[cfg(unix)]
+const TOKEN_FILE: &str = "token";
+
+/// Whether some holder record in the data folder `data` is not proven Gone, judged by pid
+/// and start time alone ([`crate::holder::record::absence`]), before any holder is asked
+/// anything. Such a holder's host may still run and carries the relay's token in its
+/// environment. A record or folder that can't be read counts as not proven Gone.
+#[cfg(unix)]
+fn a_holder_may_live(data: &Path) -> bool {
+    use crate::holder::record::{absence, read_record, Absence};
+    let dir = crate::holder::holders_dir(data);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let path = entry.path();
+        let hidden = path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with('.'));
+        if hidden || path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        match read_record(&path) {
+            Err(_) => return true,
+            Ok(None) => {}
+            Ok(Some(found)) => {
+                if matches!(absence(&found), Absence::NotProven(_)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// This start's token. While some holder record in `data` is not proven Gone, the token
+/// kept in the relay's `folder` is used again: that holder's host carries it, whether this
+/// module instance adopts the holder now, on a later re-ask, or never. Otherwise, or when
+/// no usable token is kept, a new one is made and kept, owner-only, for the next start. A
+/// token that can't be kept still serves this start.
+#[cfg(unix)]
+fn start_token(data: &Path, folder: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = folder.join(TOKEN_FILE);
+    if a_holder_may_live(data) {
+        match std::fs::read_to_string(&path) {
+            Ok(kept)
+                if kept.len() == 64
+                    && kept
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                tracing::info!(target: "vault_relay",
+                    "a held host may still run; the vault relay keeps its token");
+                return kept;
+            }
+            Ok(_) => tracing::warn!(target: "vault_relay",
+                "the vault relay's kept token is malformed; a new one is made, and held hosts can't reach the relay with theirs"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(target: "vault_relay", %error,
+                "the vault relay's kept token can't be read; a new one is made, and held hosts can't reach the relay with theirs"),
+        }
+    }
+    let token = new_token();
+    if let Err(error) = crate::holder::record::write_private_atomically(&path, token.as_bytes()) {
+        tracing::warn!(target: "vault_relay", %error,
+            "the vault relay's new token could not be kept; hosts that outlive this start can't reach the next one's relay");
+    }
+    token
+}
+
 impl Relay {
     /// Open the relay's channel for this start, in the data folder `data`, answering
-    /// from `vault`.
+    /// from `vault`. The socket's path is the same on every start, and so is the token
+    /// while some held host may still run ([`start_token`]).
     pub fn start(data: &Path, vault: Arc<dyn Vault>) -> Result<Self, crate::Error> {
         let shared = Shared::new(vault);
-        let token: Arc<str> = new_token().into();
         #[cfg(unix)]
         {
             let (listener, socket) = bind(data)?;
+            let folder = socket.parent().unwrap_or(data);
+            let token: Arc<str> = start_token(data, folder).into();
             let accept = tokio::spawn(accept_unix(listener, shared.clone(), token.clone()));
             Ok(Self {
                 launch: Launch {
@@ -906,6 +989,7 @@ impl Relay {
         #[cfg(windows)]
         {
             let _ = data;
+            let token: Arc<str> = new_token().into();
             let name = format!(
                 r"\\.\pipe\thalamus-harness-vault-relay-{}",
                 &new_token()[..32]

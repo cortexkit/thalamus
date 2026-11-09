@@ -6,14 +6,17 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { VaultAccessor } from "../head/vault.ts";
+import { createVaultClient } from "../head/vault.ts";
 import thalamus from "../index.ts";
+import { outageCases } from "../../../opencode2-plugin/thalamus/test/vault-outage.ts";
 import { fakePi } from "./helpers.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ACCESSOR = Symbol.for("cortexkit.vault");
 
 // The OpenCode 2 plugin's test suite (opencode2-plugin/thalamus/test/vault.test.ts) covers
-// the accessor; it covers this one because the two files are the same.
+// the accessor; it covers this one because the two files are the same. Its cases across a
+// relay outage run against this copy too, at the end of this file.
 test("the Pi extension's vault accessor is the OpenCode 2 plugin's, byte for byte", () => {
   assert.equal(
     readFileSync(join(here, "../head/vault.ts"), "utf8"),
@@ -74,3 +77,6 @@ test("the extension installs the vault accessor and removes the relay's address 
     client.close();
   }
 });
+
+// This copy of the accessor across a relay outage.
+outageCases(createVaultClient);

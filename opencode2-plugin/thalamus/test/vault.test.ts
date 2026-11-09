@@ -1,123 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
-import type { Server, Socket } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import type { VaultAccessor, VaultError } from "../vault.ts";
 import { createVaultClient, installVault, RELAY_ENV, RELAY_TOKEN_ENV } from "../vault.ts";
+import { failure, FakeRelay, NOT_FOUND, NOTICE, outageCases, replying, TOKEN, watches } from "./vault-outage.ts";
 
 const ACCESSOR = Symbol.for("cortexkit.vault");
-const TOKEN = "a".repeat(64);
-
-// Claustrum's own published examples (claustrum
-// crates/credentials-module/tests/fixtures/enrollment_wire_contract.json): the
-// `credential.get` reply with every optional field present, a listing row, and the uniform
-// refusal.
-const RECEIPT = '{"result":{"account_id":"00000000-0000-4000-8000-000000000000","credential_id":"oauth:anthropic","email":"consumer@example.invalid","expires_at_ms":1900000000000,"org_name":"Example Org","payload":[102,105,120,116,117,114,101,45,110,111,116,45,97,45,115,101,99,114,101,116],"project_id":"example-project-000000","record_version":42}}';
-const LISTING = '{"result":{"credentials":[{"account_id":"00000000-0000-4000-8000-000000000000","auth_method":"oauth","categories":["anthropic-native","llm-provider"],"email":"consumer@example.invalid","id":"oauth:anthropic","operations":["read"],"org_name":"Example Org","plan_tier":"max_20x","plan_tier_source":"operator","provider_ids":["anthropic","claude-code"],"record_version":232,"refresh_adapter":"anthropic","serves":["anthropic"],"state":"active","type":"oauth"}],"grant_tuples":[{"operation":"read","selector":"llm-provider","selector_kind":"category"}],"grants":1,"view":"0GMjpr28i6Slz1xMqyevm73ZGL6qMU/yR0DehAT6OsA="}}';
-const NOT_FOUND = '{"result":{"error":{"class":"permanent","code":"not_found"}}}';
-const NOTICE = '{"epoch":"00000000000000000000000000000000","keys":"gWYprQh+NPmmtg2ZrKBrOv9X/F9BYAiK+6rtaHR2xxA=","kind":"changed","seq":1,"view":"WJ4kwtxL+iITIKBjbo2xVnNBe5EIH6Xu+QGOrGBoIKs="}';
-
-type Line = Record<string, unknown>;
-
-// A stand-in relay on a Unix socket: it checks the token, records every line, and answers
-// each request with what `answer` returns (a raw line body, or nothing to stay silent).
-class FakeRelay {
-  readonly dir = mkdtempSync(join(tmpdir(), "vault-relay-"));
-  readonly address = join(this.dir, "relay.sock");
-  readonly hellos: Line[] = [];
-  readonly requests: Line[] = [];
-  readonly sockets = new Set<Socket>();
-  server!: Server;
-  readonly answer: (request: Line, socket: Socket) => string | undefined;
-
-  constructor(answer: (request: Line, socket: Socket) => string | undefined) {
-    this.answer = answer;
-  }
-
-  async start() {
-    rmSync(this.address, { force: true });
-    this.server = createServer((socket) => {
-      this.sockets.add(socket);
-      socket.on("close", () => this.sockets.delete(socket));
-      let buffered = "";
-      let greeted = false;
-      socket.setEncoding("utf8");
-      socket.on("data", (chunk: string) => {
-        buffered += chunk;
-        let end: number;
-        while ((end = buffered.indexOf("\n")) >= 0) {
-          const line = JSON.parse(buffered.slice(0, end)) as Line;
-          buffered = buffered.slice(end + 1);
-          if (!greeted) {
-            this.hellos.push(line);
-            if (line.token !== TOKEN) {
-              socket.destroy();
-              return;
-            }
-            greeted = true;
-            socket.write('{"ready":true}\n');
-            continue;
-          }
-          this.requests.push(line);
-          const answer = this.answer(line, socket);
-          if (answer !== undefined) socket.write(`{"id":${line.id},${answer}}\n`);
-        }
-      });
-    });
-    await new Promise<void>((resolve) => this.server.listen(this.address, resolve));
-    return this;
-  }
-
-  // Close the socket and every connection, as a module restart does.
-  async stop() {
-    for (const socket of this.sockets) socket.destroy();
-    await new Promise<void>((resolve) => this.server.close(() => resolve()));
-  }
-
-  async end() {
-    await this.stop();
-    rmSync(this.dir, { recursive: true, force: true });
-  }
-}
-
-function replying(request: Line) {
-  switch (request.op) {
-    case "credential.get_scoped": return `"reply":${RECEIPT}`;
-    case "credential.list_scoped": return `"reply":${LISTING}`;
-    case "credential.report_auth_failure":
-    case "usage.report_scoped": return '"reply":{"result":{"accepted":true}}';
-    case "usage.get": return '"reply":{"result":[],"completeProviders":["claude"]}';
-    default: return undefined;
-  }
-}
-
-// A relay answer that records each watch the client opens with `op`, for `next()` to hand
-// out in order, and answers nothing else.
-function watches(op: string) {
-  const opened: { socket: Socket; id: unknown }[] = [];
-  return {
-    answer(request: Line, socket: Socket) {
-      if (request.op === op) opened.push({ socket, id: request.id });
-      return undefined;
-    },
-    async next() {
-      while (opened.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
-      return opened.shift()!;
-    },
-  };
-}
-
-async function failure(promise: Promise<unknown>): Promise<VaultError> {
-  try {
-    await promise;
-  } catch (error) {
-    return error as VaultError;
-  }
-  assert.fail("the call didn't fail");
-}
 
 test("installVault reads the relay's address and token once, removes both, and installs the accessor", () => {
   const shared = globalThis as { [ACCESSOR]?: VaultAccessor };
@@ -207,52 +94,7 @@ test("a relayed refusal carries the vault's code, class and action, with a fixed
   }
 });
 
-test("a closed relay is connection_closed, and a restarted one is reached again", async () => {
-  const relay = await new FakeRelay(replying).start();
-  const client = createVaultClient({ address: relay.address, token: TOKEN, plugin: "anthropic-auth" });
-  try {
-    assert.equal((await client.getScoped({ credentialId: "oauth:anthropic" })).recordVersion, 42);
-    // The module stops: calls while it is gone fail as an unreachable vault.
-    await relay.stop();
-    const closed = await failure(client.getScoped({ credentialId: "oauth:anthropic" }));
-    assert.deepEqual({ code: closed.code, class: closed.class }, { code: "connection_closed", class: undefined });
-    // The module is back, with the same address: the next call reaches it.
-    await relay.start();
-    assert.equal((await client.getScoped({ credentialId: "oauth:anthropic" })).recordVersion, 42);
-  } finally {
-    client.close();
-    await relay.end();
-  }
-});
-
-test("a call the relay leaves unanswered fails with timeout, and one cut off by a restart with connection_closed", async () => {
-  const relay = await new FakeRelay(() => undefined).start();
-  const client = createVaultClient({ address: relay.address, token: TOKEN, plugin: "openai-auth", deadlineMs: 150 });
-  try {
-    const timeout = await failure(client.getScoped({ credentialId: "chatgpt:openai" }));
-    assert.deepEqual({ code: timeout.code, class: timeout.class }, { code: "timeout", class: undefined });
-    const cut = client.listScoped();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    await relay.stop();
-    assert.equal((await failure(cut)).code, "connection_closed");
-  } finally {
-    client.close();
-    await relay.end();
-  }
-});
-
-test("a wrong token is refused as connection_closed", async () => {
-  const relay = await new FakeRelay(replying).start();
-  const client = createVaultClient({ address: relay.address, token: "b".repeat(64), plugin: "anthropic-auth" });
-  try {
-    assert.equal((await failure(client.listScoped())).code, "connection_closed");
-  } finally {
-    client.close();
-    await relay.end();
-  }
-});
-
-test("watchScoped passes the vault's notices, stops its own watch, and reports a lost relay as transport_lost", async () => {
+test("watchScoped passes the vault's notices, ends as the vault refuses it, and stops its own watch", async () => {
   const opened = watches("auth.watch_scoped");
   const relay = await new FakeRelay(opened.answer).start();
   const client = createVaultClient({ address: relay.address, token: TOKEN, plugin: "anthropic-auth" });
@@ -264,14 +106,10 @@ test("watchScoped passes the vault's notices, stops its own watch, and reports a
     watching.socket.write(`{"id":${watching.id},"notice":${NOTICE}}\n`);
     while (notices.length === 0) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.deepEqual(notices, [JSON.parse(NOTICE)]);
-    await relay.stop();
-    const outcome = await watch.closed;
-    assert.equal(outcome.kind, "transport_lost");
-    assert.equal((outcome as { error: VaultError }).error.code, "connection_closed");
+    watch.stop();
 
     // A refusal ends it with the vault's refusal; stop() ends it as stopped and tells
     // the relay.
-    await relay.start();
     const refused = client.watchScoped(() => {});
     watching = await opened.next();
     watching.socket.write(`{"id":${watching.id},"end":{"kind":"refused","reply":${NOT_FOUND}}}\n`);
@@ -313,3 +151,6 @@ test("watchUsage passes insula's notices and settles as insula ended or refused 
     await relay.end();
   }
 });
+
+// Across a relay outage; the Pi extension's copy of the accessor runs the same cases.
+outageCases(createVaultClient);

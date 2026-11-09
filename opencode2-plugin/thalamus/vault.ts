@@ -21,9 +21,12 @@
 // - a vault refusal carries the vault's own `code`, `class` (`transient`, `permanent`,
 //   `auth_required`, `context_overflow`) and `action` (`gone`, `reauth`, `retry`,
 //   `reduce_and_retry`), as claustrum-client's `ClaustrumCredentialError` does;
-// - a relay that closed (a module restart, a lost socket) carries `code: "connection_closed"`,
-//   and one that didn't answer in time `code: "timeout"`, which common-auth reads as an
-//   unreachable vault, so plugins serve their last receipt as in a vault outage;
+// - while the relay is away (a module restart, a lost socket, no answer in time), a read
+//   or a watch reconnects to the same socket with the same token and tries again, until
+//   the outage deadline from the first failure (`OUTAGE_DEADLINE_MS`), past which it fails
+//   `code: "vault_unavailable"`. A report (`reportAuthFailureScoped`, `reportUsageScoped`)
+//   is sent again only when it was never written: one lost after it was written may have
+//   been applied, and fails `connection_closed`, or `timeout` when it went unanswered;
 // - a code the relay passed from the vault's error lane, or `unavailable` when the module
 //   couldn't reach the vault, carries only that `code`.
 //
@@ -42,6 +45,15 @@ const ACCESSOR = Symbol.for("cortexkit.vault");
 export const CALL_DEADLINE_MS = 25_000;
 // How long opening the connection may take, including the relay's answer to the token.
 export const CONNECT_DEADLINE_MS = 5_000;
+// How long a read or a watch keeps trying to reach the relay, from the first failure of an
+// outage: a module restarting comes back well within it.
+export const OUTAGE_DEADLINE_MS = 300_000;
+// The wait before the first try again, doubled after each failure up to `RETRY_MAX_MS`.
+export const RETRY_FIRST_MS = 100;
+const RETRY_MAX_MS = 2_000;
+// A watch opened again that runs this long, or passes a notice, has ended its outage: a
+// later loss starts a new one.
+const STEADY_MS = 10_000;
 
 export type ReporterSource = "direct" | "relay_status_field" | "relay_message_parse";
 
@@ -159,6 +171,22 @@ function connectionClosed() {
 
 function timedOut() {
   return coded("the vault relay did not answer in time", { code: "timeout" });
+}
+
+// The relay stayed away past the outage deadline.
+function vaultUnavailable() {
+  return coded("the vault relay stayed unreachable", { code: "vault_unavailable" });
+}
+
+// Whether `error` is the relay's absence (a lost or refused connection, or no answer in
+// time), not an answer the relay or the vault gave.
+function relayAway(error: unknown) {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return code === "connection_closed" || code === "timeout";
+}
+
+function clientClosed() {
+  return coded("the vault client is closed", { code: "client_closed" });
 }
 
 // A code the relay passed on without a reply body.
@@ -337,9 +365,30 @@ type Link = {
   streams: Map<number, Streaming>;
 };
 
-export type RelayOptions = { address: string; token: string; plugin: string; deadlineMs?: number };
+export type RelayOptions = {
+  address: string;
+  token: string;
+  plugin: string;
+  deadlineMs?: number;
+  // The outage deadline and the first wait before trying again; tests shorten them.
+  outageMs?: number;
+  retryMs?: number;
+};
 
-export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DEADLINE_MS }: RelayOptions): VaultClient {
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// `promise`, or a `timeout` failure once `ms` have passed.
+function within<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(timedOut()), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DEADLINE_MS,
+  outageMs = OUTAGE_DEADLINE_MS, retryMs = RETRY_FIRST_MS }: RelayOptions): VaultClient {
   let link: Link | undefined;
   let nextId = 1;
   let closed = false;
@@ -421,40 +470,121 @@ export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DE
   }
 
   async function connected(): Promise<Link> {
-    if (closed) throw coded("the vault client is closed", { code: "client_closed" });
+    if (closed) throw clientClosed();
     link ??= open();
     const current = link;
     await current.ready;
     return current;
   }
 
-  async function call(op: string, params: Record<string, unknown>): Promise<unknown> {
-    const current = await connected();
+  // One try of `op`, taking at most `limitMs` from connecting to the answer. `sent.written`
+  // turns true once the request is on the wire: past that, a loss can't tell whether the
+  // relay acted on it.
+  async function attempt(op: string, params: Record<string, unknown>, sent: { written: boolean }, limitMs: number): Promise<unknown> {
+    const started = Date.now();
+    const current = await within(connected(), limitMs);
     if (current.socket.destroyed) throw connectionClosed();
     const id = nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         current.pending.delete(id);
         reject(timedOut());
-      }, deadlineMs);
+      }, Math.max(1, limitMs - (Date.now() - started)));
       timer.unref?.();
       current.pending.set(id, { resolve, reject, timer });
+      sent.written = true;
       current.socket.write(JSON.stringify({ id, op, params }) + "\n");
     });
   }
 
-  // Start a watch on the relay; `stream` hears its notices and its end.
-  function watch(op: string, stream: Streaming, stopped: () => boolean) {
+  // `op`, tried again on the same socket and token while the relay is away, until the
+  // outage deadline from its first failure, then `vault_unavailable`. With `once`, a
+  // request already written is never sent again, and its loss is the caller's error.
+  async function call(op: string, params: Record<string, unknown>, once = false): Promise<unknown> {
+    let since: number | undefined;
+    let wait = retryMs;
+    for (;;) {
+      const sent = { written: false };
+      const left = since === undefined ? deadlineMs : Math.min(deadlineMs, since + outageMs - Date.now());
+      try {
+        return await attempt(op, params, sent, Math.max(1, left));
+      } catch (error) {
+        if (closed || !relayAway(error) || (once && sent.written)) throw error;
+        since ??= Date.now();
+        const remaining = since + outageMs - Date.now();
+        if (remaining <= 0) throw vaultUnavailable();
+        await sleep(Math.min(wait, remaining));
+        wait = Math.min(wait * 2, RETRY_MAX_MS);
+        if (closed) throw clientClosed();
+      }
+    }
+  }
+
+  // Run watch `op` on the relay. `stream` hears its notices and each end `final` accepts;
+  // any other end, or the connection's loss, opens it again on the same socket and token,
+  // until the outage deadline from the first failure, when `stream` hears it lost with
+  // `vault_unavailable`. Answers how to stop it.
+  function watch(op: string, stream: Streaming, final: (end: Record<string, unknown>) => boolean, stopped: () => boolean) {
     let id: number | undefined;
     let current: Link | undefined;
-    void connected().then((opened) => {
+    let since: number | undefined;
+    let wait = retryMs;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let steady: ReturnType<typeof setTimeout> | undefined;
+    const settled = () => {
+      clearTimeout(steady);
+      since = undefined;
+      wait = retryMs;
+    };
+    const again = (error: Error) => {
+      clearTimeout(steady);
+      current = undefined;
+      id = undefined;
       if (stopped()) return;
-      current = opened;
-      id = nextId++;
-      opened.streams.set(id, stream);
-      opened.socket.write(JSON.stringify({ id, op, params: {} }) + "\n");
-    }, (error: Error) => stream.lost(error));
+      if (closed) {
+        stream.lost(error);
+        return;
+      }
+      since ??= Date.now();
+      const remaining = since + outageMs - Date.now();
+      if (remaining <= 0) {
+        stream.lost(vaultUnavailable());
+        return;
+      }
+      retry = setTimeout(start, Math.min(wait, remaining));
+      wait = Math.min(wait * 2, RETRY_MAX_MS);
+    };
+    const start = () => {
+      connected().then((opened) => {
+        if (stopped()) return;
+        if (opened.socket.destroyed) {
+          again(connectionClosed());
+          return;
+        }
+        current = opened;
+        id = nextId++;
+        opened.streams.set(id, {
+          notice(value) {
+            settled();
+            stream.notice(value);
+          },
+          end(end) {
+            if (final(end)) stream.end(end);
+            else again(connectionClosed());
+          },
+          lost: again,
+        });
+        opened.socket.write(JSON.stringify({ id, op, params: {} }) + "\n");
+        if (since !== undefined) {
+          steady = setTimeout(settled, STEADY_MS);
+          steady.unref?.();
+        }
+      }, again);
+    };
+    start();
     return () => {
+      clearTimeout(retry);
+      clearTimeout(steady);
       if (current && id !== undefined && current.streams.delete(id) && !current.socket.destroyed) {
         current.socket.write(JSON.stringify({ id, stop: true }) + "\n");
       }
@@ -493,14 +623,13 @@ export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DE
           case "refused": finish({ kind: "refused", error: refusal(end.reply) }); break;
           case "not_accepting": finish({ kind: "not_accepting" }); break;
           case "unsupported": finish({ kind: "unsupported" }); break;
-          case "ended": finish({ kind: "ended" }); break;
-          default: finish({ kind: "transport_lost", error: connectionClosed() });
+          default: finish({ kind: "ended" });
         }
       },
       lost(error) {
         finish({ kind: "transport_lost", error });
       },
-    }, () => settled);
+    }, (end) => ["refused", "not_accepting", "unsupported", "ended"].includes(end.kind as string), () => settled);
     return { stop: () => finish({ kind: "stopped" }), closed: closedPromise };
   }
 
@@ -524,13 +653,12 @@ export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DE
       },
       end(end) {
         if (end.kind === "ended") finish();
-        else if (end.kind === "refused") finish(passedOn(end.code));
-        else finish(connectionClosed());
+        else finish(passedOn(end.code));
       },
       lost(error) {
         finish(error);
       },
-    }, () => settled);
+    }, (end) => end.kind === "ended" || end.kind === "refused", () => settled);
     return { stop: () => finish(), closed: closedPromise };
   }
 
@@ -549,11 +677,11 @@ export function createVaultClient({ address, token, plugin, deadlineMs = CALL_DE
         provider_status: input.providerStatus,
         record_version: input.recordVersion,
         reporter_source: input.reporterSource,
-      }));
+      }, true));
     },
     watchScoped,
     async reportUsageScoped(input) {
-      decodeAccepted(await call("usage.report_scoped", { credential_id: input.credentialId, reading: input.reading }));
+      decodeAccepted(await call("usage.report_scoped", { credential_id: input.credentialId, reading: input.reading }, true));
     },
     insula: {
       connectionFile: address,

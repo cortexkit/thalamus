@@ -1099,6 +1099,121 @@ mod relay {
             .is_ok());
     }
 
+    /// This process's identity: a holder recorded with it is alive.
+    fn alive() -> thalamus_harness::process_identity::ProcessIdentity {
+        thalamus_harness::process_identity::read_identity(std::process::id())
+            .unwrap()
+            .unwrap()
+    }
+
+    /// An identity proven gone: this process's pid with another start time, as a process
+    /// that reused the pid of one that ended reads.
+    fn gone() -> thalamus_harness::process_identity::ProcessIdentity {
+        let mut identity = alive();
+        identity.start = format!("{}-earlier", identity.start);
+        identity
+    }
+
+    /// Record a holder for host `host_id` in the data folder `data`, its holder `holder`.
+    fn held(
+        data: &std::path::Path,
+        host_id: &str,
+        holder: thalamus_harness::process_identity::ProcessIdentity,
+    ) {
+        use crate::holder::record::*;
+        let dir = crate::holder::holders_dir(data);
+        private_dir(&dir).unwrap();
+        let record = HolderRecord {
+            version: RECORD_VERSION,
+            host_id: host_id.into(),
+            holder: HolderEntry {
+                identity: holder,
+                exe_digest: "sha256:aa".into(),
+                protocol: crate::holder::protocol::HOLDER_PROTOCOL.into(),
+            },
+            keeper: None,
+            host: None,
+            control_endpoint: "127.0.0.1:1".into(),
+            launch_digest: String::new(),
+            digest_algorithm: None,
+            plugin: PluginEntry::default(),
+            highest_generation: 1,
+            instance: None,
+            pi: None,
+            pin: "/proc/self/exe".into(),
+            stopped: false,
+            exit_reason: None,
+            exit_status: None,
+        };
+        write_record(&record_path(&dir, host_id), &record).unwrap();
+    }
+
+    /// A module restart while a holder record isn't proven Gone (alive, or unreadable)
+    /// keeps the relay's token, kept owner-only in its folder: a plugin of that holder's
+    /// host reaches the next start's relay at the same address with the token its launch
+    /// gave it, and reads. The holder is judged by pid and start time alone and is never
+    /// asked anything, so the token stays valid even when the module instance adopts that
+    /// holder late, or never.
+    #[tokio::test]
+    async fn a_restart_keeps_the_token_while_a_holder_record_is_not_proven_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, _) = start(dir.path());
+        let old = relay.launch();
+        let kept = dir.path().join("vault-relay/token");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), old.token);
+        assert_eq!(
+            std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        held(dir.path(), "opencode2", alive());
+        held(dir.path(), "pi-gone", gone());
+        relay.shutdown();
+        let (relay, _) = start(dir.path());
+        assert_eq!(relay.launch(), old);
+        let mut client = Client::connect(&old, "anthropic-auth").await;
+        assert!(client
+            .call("credential.list_scoped", json!({}))
+            .await
+            .is_ok());
+        drop(client);
+        relay.shutdown();
+        // A record that can't be read may name a live holder: the token is kept too.
+        held(dir.path(), "opencode2", gone());
+        std::fs::write(
+            crate::holder::holders_dir(dir.path()).join("pi-torn.json"),
+            "{",
+        )
+        .unwrap();
+        let (relay, _) = start(dir.path());
+        assert_eq!(relay.launch(), old);
+    }
+
+    /// A start whose holder records are all proven Gone makes a new token and keeps it in
+    /// place of the old one, which the relay no longer takes.
+    #[tokio::test]
+    async fn a_start_whose_holder_records_are_all_gone_makes_a_new_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (relay, _) = start(dir.path());
+        let old = relay.launch();
+        held(dir.path(), "opencode2", gone());
+        held(dir.path(), "pi-demo", gone());
+        relay.shutdown();
+        let (relay, _) = start(dir.path());
+        let new = relay.launch();
+        assert_eq!(new.address, old.address);
+        assert_ne!(new.token, old.token);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("vault-relay/token")).unwrap(),
+            new.token
+        );
+        let mut stale = Client::open(&new.address).await;
+        stale
+            .send(json!({"token": old.token, "plugin": "anthropic-auth"}))
+            .await;
+        assert_eq!(stale.line().await, None);
+    }
+
     /// The canary for turning the relay on: one read through a running module's relay,
     /// with the live vault behind it. Give it the relay's address and token
     /// (`THALAMUS_VAULT_RELAY`, `THALAMUS_VAULT_RELAY_TOKEN`, as the OpenCode 2 server's

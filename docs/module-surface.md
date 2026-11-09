@@ -86,6 +86,7 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `opencode2-server/`, `hosts/` | The shared server's private state and its process record, which names the server's holder as its owner. |
 | `holders/` | Owner-only, one set per held host (`<host id>` is `opencode2` for the shared server and `pi-<name>` for a hosted Pi head): `<host id>.json`, the holder record (the holder, keeper and host identities, the holder's control endpoint, the generation it was last attached at, and how the host ended); `<host id>.secret`, which a module instance proves itself with; `<host id>.stop-report`, the host's direct children before each signal of a stop; `<host id>.holder.log` and `<host id>.host.log`. |
 | `opencode-sessions/roots.json` | The sessions Astrocyte reads for billing. |
+| `vault-relay/` | Owner-only, while the vault relay is on: `relay.sock`, the relay's socket, at the same path on every start; `token`, the token a host's plugins name to it. A start keeps the token while any holder record is not proven Gone (by pid and start time), since that holder's host carries it, and makes a new one when every record is Gone or there are none. |
 | `moved-views/` | First views placed by `install-moved-view`. |
 | `pi-heads.json` | The Pi attach endpoint's discovery file (§3.1). |
 | `hosted-heads/<name>.json` | One owner-only record per listed Pi head. |
