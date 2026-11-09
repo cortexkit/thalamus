@@ -204,9 +204,40 @@ impl Endpoint {
         }
         let session = value["session_id"].as_str().unwrap_or_default();
         if path != shim_v4::PI_OPEN && !self.host.bound_to(session, hash) {
+            // Between a holder's `hello` and the end of its Pi's adoption, or of the
+            // session's recovery here, the request waits: `503 recovering`, which the
+            // extension waits through on the same link, rather than a refusal it would
+            // answer by opening again too early. Its step reports aren't held back, so its
+            // report traffic keeps going. Once both are done, an unbound session is refused
+            // `not_admitted`, and the extension opens it again.
+            if !matches!(
+                path.as_str(),
+                shim_v4::PI_STEP_REFUSED | shim_v4::PI_STEP_RENDERED
+            ) && self.recovering(session, hash)
+            {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": crate::pi_head::RECOVERING}),
+                );
+            }
             return (StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
         }
         self.admitted(&path, value).await
+    }
+
+    /// Whether a request from the held Pi whose launch token hashes to `hash`, for Pi
+    /// session `session`, comes before this instance is ready for it: the Pi isn't adopted
+    /// yet, or the stored live session still waits for this instance's recovery.
+    fn recovering(&self, session: &str, hash: &str) -> bool {
+        self.host.held_unadopted(hash)
+            || self
+                .runner
+                .recovering_native(crate::pi_head::HARNESS, session)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(target: "pi_head", %session, %error,
+                        "could not tell whether a session is still recovering; it waits");
+                    true
+                })
     }
 
     /// A request already admitted by its credential.

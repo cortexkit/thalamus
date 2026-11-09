@@ -503,6 +503,16 @@ impl PiHeadHost {
         })
     }
 
+    /// Whether the Pi whose launch token hashes to `hash` is a held Pi this module instance
+    /// knows from its holder's record but hasn't adopted yet ([`Self::recovering_pi`]).
+    pub(crate) fn held_unadopted(&self, hash: &str) -> bool {
+        self.hosted
+            .lock()
+            .unwrap()
+            .get(hash)
+            .is_some_and(|pi| pi.rpc.is_none())
+    }
+
     /// The Pi started with `token` is stopping or gone: its session's state is unknown
     /// until a Pi attaches it again, and what was handed to it and never landed has an
     /// unknown outcome ([`Self::abandon_handed`]).

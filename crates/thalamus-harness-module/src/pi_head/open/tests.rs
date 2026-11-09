@@ -397,6 +397,64 @@ async fn a_request_through_a_holder_speaks_only_for_its_own_pi() {
     assert_eq!(reply["session_token"], opened["session_token"]);
 }
 
+/// Between a held Pi's `hello` and the end of its adoption, or of its session's recovery
+/// here, a request for its stored live session is answered `503 recovering`, which its
+/// extension waits through, rather than refused. Its step reports aren't held back. Once
+/// the Pi is adopted and the session recovered, a request for the session the Pi hasn't
+/// opened here yet is refused `not_admitted`, and the extension opens it again.
+#[tokio::test]
+async fn a_held_pi_s_requests_wait_for_its_adoption_and_its_session_s_recovery() {
+    let f = fixture();
+    open(&f, "pi-one").await;
+    let endpoint = restarted(&f);
+    let (runner, host) = parts(&endpoint);
+    let hash = crate::pi_head::launch_hash(TEST_LAUNCH);
+    host.recovering_pi(&hash, TEST_SESSION_FILE.into());
+    let surface = || {
+        json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
+        "session_id": "pi-one"})
+    };
+    let watch = format!(
+        "{}?protocol_version=4&request_id={}&session_id=pi-one&after=0",
+        shim_v4::WATCH,
+        uuid::Uuid::new_v4()
+    );
+    for (path, value) in [
+        (shim_v4::PI_SURFACE.to_owned(), surface()),
+        (watch.clone(), Value::Null),
+    ] {
+        let (status, reply) = endpoint.exchange_held(&hash, &path, value).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {reply}");
+        assert_eq!(reply["error"], "recovering", "{path}");
+    }
+    let rendered = json!({"protocol_version": 4, "request_id": uuid::Uuid::new_v4(),
+        "session_id": "pi-one", "phases": {}});
+    let (status, reply) = endpoint
+        .exchange_held(&hash, shim_v4::PI_STEP_RENDERED, rendered)
+        .await;
+    assert_ne!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a step report was held back: {reply}"
+    );
+
+    // Adopted, but the session's recovery here hasn't run: still waiting.
+    let _attach = host.host_pi_hashed(&hash, TEST_SESSION_FILE.into(), f.pi.rpc.clone());
+    runner.expect_recovery();
+    let (status, reply) = endpoint
+        .exchange_held(&hash, shim_v4::PI_SURFACE, surface())
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+
+    // Recovered: the extension is told to open the session again.
+    runner.recover().await.unwrap();
+    let (status, reply) = endpoint
+        .exchange_held(&hash, shim_v4::PI_SURFACE, surface())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{reply}");
+    assert_eq!(reply["error"], "not_admitted");
+}
+
 #[tokio::test]
 async fn second_open_is_idempotent_and_refetches_nothing() {
     let f = fixture();
