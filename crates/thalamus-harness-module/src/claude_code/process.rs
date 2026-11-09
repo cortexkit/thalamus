@@ -127,6 +127,17 @@ pub fn session_file(folder: &Path, project: &Path, session: uuid::Uuid) -> PathB
         .join(format!("{session}.jsonl"))
 }
 
+/// The private folder of the session whose Claude Code session file is `file`, when `file`
+/// is where [`session_file`] puts one: `<folder>/config/projects/<project>/<id>.jsonl`.
+pub fn session_folder(file: &Path) -> Option<PathBuf> {
+    let projects = file.parent()?.parent()?;
+    let config = projects.parent()?;
+    let laid_out = file.extension()? == "jsonl"
+        && projects.file_name()? == "projects"
+        && config_dir(config.parent()?) == config;
+    laid_out.then(|| config.parent().map(Path::to_path_buf))?
+}
+
 impl Spec {
     /// Claude Code's arguments for this start.
     pub fn arguments(&self) -> Vec<String> {
@@ -582,6 +593,23 @@ pub(crate) mod tests {
             ),
             Path::new("/f/config/projects/-tmp-ccx-cwd/7301f099-9c3b-4b76-80af-c0cd2eab8105.jsonl")
         );
+        assert_eq!(
+            session_folder(&session_file(
+                Path::new("/f/s"),
+                Path::new("/tmp/ccx/cwd"),
+                uuid::Uuid::nil()
+            )),
+            Some(PathBuf::from("/f/s"))
+        );
+        for other in [
+            "/f/s/config/projects/p/x.json",
+            "/f/s/config/other/p/x.jsonl",
+            "/f/s/home/projects/p/x.jsonl",
+            "projects/p/x.jsonl",
+            "x.jsonl",
+        ] {
+            assert_eq!(session_folder(Path::new(other)), None, "{other}");
+        }
         assert_eq!(parse_version("2.1.318 (Claude Code)\n"), Some("2.1.318"));
         assert_eq!(parse_version("2.1.319"), None);
     }

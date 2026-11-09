@@ -291,11 +291,14 @@ impl ContentSources {
             .cloned()
     }
 
-    /// The reader for `session_ref`, opened from `locator` the first time.
+    /// The reader for `session_ref`, opened from `locator` the first time, for a session
+    /// recorded with host-text rules `host_text_rules` (0 when it was recorded with none;
+    /// `runner::host::Launch::host_text_rules`).
     pub(crate) fn reader(
         &self,
         session_ref: &str,
         locator: &ContentLocator,
+        host_text_rules: u32,
     ) -> Result<Arc<dyn HarnessContent>, String> {
         let mut open = self.open.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(reader) = open.get(session_ref) {
@@ -312,7 +315,7 @@ impl ContentSources {
                 session: session.clone(),
                 server: server.clone(),
             }),
-            ContentLocator::ClaudeCode { file, .. } => claude_code_journal(file),
+            ContentLocator::ClaudeCode { file, .. } => claude_code_journal(file, host_text_rules),
         };
         open.insert(session_ref.to_owned(), reader.clone());
         Ok(reader)
@@ -553,10 +556,15 @@ struct ClaudeCodeJournal {
     journal: Mutex<crate::claude_code::journal::Journal>,
 }
 
-/// A reader of the Claude Code session file `file`.
-pub(crate) fn claude_code_journal(file: &std::path::Path) -> Arc<dyn HarnessContent> {
+/// A reader of the Claude Code session file `file`, for a session recorded with host-text
+/// rules `rules`: from version 1 on it takes Claude Code's image notes out of every message
+/// it reads, as the gateway takes them out of the session's model requests
+/// ([`crate::claude_code::journal::image_note`]).
+pub(crate) fn claude_code_journal(file: &std::path::Path, rules: u32) -> Arc<dyn HarnessContent> {
     Arc::new(ClaudeCodeJournal {
-        journal: Mutex::new(crate::claude_code::journal::Journal::new(file)),
+        journal: Mutex::new(crate::claude_code::journal::Journal::for_session(
+            file, rules,
+        )),
     })
 }
 
@@ -1023,7 +1031,9 @@ mod tests {
             file,
             session: "pi-1".into(),
         };
-        let reader = ContentSources::default().reader("ref", &locator).unwrap();
+        let reader = ContentSources::default()
+            .reader("ref", &locator, 0)
+            .unwrap();
         assert_eq!(reader.profile(), "pi");
         let found = reader.messages(&["u", "a", "absent"]).unwrap();
         assert_eq!(found["a"], reply, "an unedited entry is served as stored");

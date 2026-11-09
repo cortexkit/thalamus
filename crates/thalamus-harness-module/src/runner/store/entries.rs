@@ -712,8 +712,26 @@ impl Tx<'_> {
             ))
         })?;
         sources
-            .reader(self.session_ref, &locator)
+            .reader(self.session_ref, &locator, self.host_text_rules()?)
             .map_err(|error| refusal(EntryError::ContentUnreadable(error)))
+    }
+
+    /// The host-text rules version the session was recorded with when it was created
+    /// (`host::Launch::host_text_rules`), which says what its reader takes out of the
+    /// messages it reads: 0 for a session recorded with none.
+    pub(crate) fn host_text_rules(&self) -> rusqlite::Result<u32> {
+        let rules: Option<i64> = self
+            .tx
+            .query_row(
+                "SELECT json_extract(record,'$.launch.host_text_rules') FROM harness_runner_session WHERE session_ref=?1",
+                params![self.session_ref],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(rules
+            .and_then(|rules| u32::try_from(rules).ok())
+            .unwrap_or(0))
     }
 
     /// Where this session's messages live in its harness's store, once recorded.

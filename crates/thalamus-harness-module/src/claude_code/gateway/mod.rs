@@ -10,6 +10,8 @@
 //! 3. shows the model the plan's tool names instead of Claude Code's MCP names, changing
 //!    only those bytes (`request.rs`), renders the plan's system text, plan notes and the
 //!    sends delivered with tool results into it from the runner's records (`render.rs`),
+//!    takes out Claude Code's notes naming its saved copy of each image on a session whose
+//!    host-text rules say so (`request.rs`),
 //!    and checks the result meets the provider's rules (`outbound.rs`). A request that
 //!    can't be rendered is held, never forwarded, and the module stops its turn;
 //! 4. sends it with a Claude subscription routing chose, read from the vault, never with
@@ -135,6 +137,10 @@ pub struct HostedSession {
     pub session_ref: String,
     /// The secret the session's running Claude Code was launched with.
     pub launch_secret: LaunchSecret,
+    /// The rule taking Claude Code's image notes out of each request the session sends,
+    /// when the session's host-text rules say so; the session-file reader takes them out
+    /// of its history by the same rule ([`crate::claude_code::journal::image_note`]).
+    pub image_notes: Option<crate::claude_code::journal::image_note::Notes>,
 }
 
 /// A main-thread request as the model will see it, for the session's render plan.
@@ -510,6 +516,14 @@ async fn serve(
                 .push((hosted.session_ref.clone(), request.body.clone()));
             return Err(hold(state, hosted, MAX_STEPS_REACHED, &why).await);
         }
+    };
+    // Taken out last, from the request as rendered: the rendering finds blocks by their
+    // position in the request Claude Code sent.
+    let sent = match &hosted.image_notes {
+        Some(notes) => {
+            request::strip_image_notes(&sent, notes).map_err(|error| Refusal::invalid(&error))?
+        }
+        None => sent,
     };
     outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
     #[cfg(test)]

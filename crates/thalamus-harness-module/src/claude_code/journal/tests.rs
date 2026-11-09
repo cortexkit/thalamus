@@ -306,6 +306,86 @@ fn a_prompt_of_files_alone_lands_in_the_first_message_carrying_them() {
     );
 }
 
+/// On a session recorded with host-text rules from version 1 on, every read serves the
+/// photo's message without the note Claude Code added naming its saved copy, while the
+/// entry keeps the id Claude Code's hash gives it and the prompt still lands there. A
+/// session recorded with none serves the note as Claude Code wrote it.
+#[test]
+fn a_session_recorded_with_host_text_rules_reads_without_image_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("sessions").join("s");
+    let file = super::super::process::session_file(
+        &folder,
+        std::path::Path::new("/work/project"),
+        uuid::Uuid::nil(),
+    );
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let image = json!({"type": "image", "source": {"type": "base64",
+        "media_type": "image/png", "data": "iVBORw0KGgo="}});
+    let saved = folder.join("tmp/claude-999/-work-project/s/images/1.png");
+    let note = json!({"type": "text", "text": format!("[Image: source: {}]", saved.display())});
+    let said = json!({"type": "text", "text": "What is in this photo?"});
+    let first = json!({"role": "user", "content": "first"});
+    let answer = json!({"role": "assistant", "content": [{"type": "text", "text": "Done."}]});
+    let photo = json!({"role": "user", "content": [said, image, note]});
+    let row = |uuid: &str, content: Value, meta: bool| {
+        let mut row = json!({"type": "user", "uuid": uuid,
+            "message": {"role": "user", "content": content}});
+        if meta {
+            row["isMeta"] = json!(true);
+        }
+        row.to_string()
+    };
+    let text = [
+        row("p0", json!("first"), false),
+        blob(&first),
+        request("r0", None, 0, &[&first]),
+        blob(&answer),
+        row("m1", json!([said, image]), false),
+        row("m1-note", json!([note]), true),
+        blob(&photo),
+        request("r1", Some("r0"), 1, &[&answer, &photo]),
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(&file, text).unwrap();
+    let read = |rules: u32| {
+        let mut journal = Journal::for_session(&file, rules);
+        journal.refresh().unwrap();
+        let mids: Vec<String> = journal
+            .entries(false)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.mid)
+            .collect();
+        let landed = journal
+            .landing("m1", "What is in this photo?", &["image"])
+            .unwrap();
+        let bodies = journal
+            .bodies(&mids.iter().map(String::as_str).collect::<Vec<_>>())
+            .unwrap();
+        (mids, landed, bodies)
+    };
+    let (mids, landed, bodies) = read(1);
+    assert_eq!(mids[2], message_hash(&photo));
+    assert_eq!(landed.as_deref(), Some(mids[2].as_str()));
+    assert_eq!(
+        bodies[&mids[2]],
+        json!({"role": "user", "content": [said, image]})
+    );
+    let (old_mids, old_landed, old_bodies) = read(0);
+    assert_eq!((old_mids.clone(), old_landed), (mids.clone(), landed));
+    assert_eq!(old_bodies[&mids[2]], photo);
+    assert_eq!(
+        Journal::new(&file).image_notes,
+        None,
+        "a reader with no rules takes nothing out"
+    );
+    for mid in &mids[..2] {
+        assert_eq!(bodies[mid], old_bodies[mid]);
+    }
+}
+
 /// A journal line for a blob holding `message`.
 fn blob(message: &Value) -> String {
     json!({"type": "api-request-blob", "hash": message_hash(message), "message": message})

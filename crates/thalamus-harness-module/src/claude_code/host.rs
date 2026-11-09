@@ -386,6 +386,10 @@ struct Session {
     /// The model steps of the session's newest run, as the gateway saw its responses
     /// ([`RunSteps`]).
     steps: Mutex<RunSteps>,
+    /// The rule taking Claude Code's image notes out of the session's model requests, when
+    /// the session was recorded with host-text rules that say so. The session's journal
+    /// takes them out of every message it reads by the same rule.
+    image_notes: Option<super::journal::image_note::Notes>,
 }
 
 /// The model steps of a session's newest run, numbered as the gateway sees the run's
@@ -2650,6 +2654,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         Some(super::gateway::HostedSession {
             session_ref: session.reference.clone(),
             launch_secret: secret,
+            image_notes: session.image_notes.clone(),
         })
     }
 
@@ -3273,6 +3278,13 @@ impl Host for ClaudeCodeHost {
         true
     }
 
+    /// Version 1: the note Claude Code adds after a prompt's files, naming the copy of each
+    /// image it saved in the session's private folder, is taken out of what the model and
+    /// readers see ([`super::journal::image_note`]).
+    fn host_text_rules(&self) -> Option<u32> {
+        Some(super::journal::image_note::SINCE)
+    }
+
     /// Model requests go to Anthropic, through the module's gateway.
     fn serves_provider(&self, provider: &str) -> bool {
         provider == PROVIDER
@@ -3442,6 +3454,9 @@ impl Host for ClaudeCodeHost {
         process::prepare_folder(&folder)
             .map_err(|error| refusal("host_configuration_invalid", error))?;
         let file = process::session_file(&folder, &project, id);
+        // The host-text rules the runner recorded the session with when it was created,
+        // so a deploy never changes what an existing session's requests and reads hold.
+        let rules = launch.host_text_rules.unwrap_or(0);
         let session = Arc::new(Session {
             reference: launch.session_ref.clone(),
             id,
@@ -3453,7 +3468,7 @@ impl Host for ClaudeCodeHost {
             state: Mutex::new(State::default()),
             process: Mutex::new(None),
             starting: tokio::sync::Mutex::new(()),
-            journal: tokio::sync::Mutex::new(Journal::new(&file)),
+            journal: tokio::sync::Mutex::new(Journal::for_session(&file, rules)),
             handed: Mutex::new(None),
             syncing: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
@@ -3464,6 +3479,7 @@ impl Host for ClaudeCodeHost {
             installing: Mutex::default(),
             selection: Mutex::default(),
             steps: Mutex::default(),
+            image_notes: super::journal::image_note::Notes::for_session(&file, rules),
         });
         let replaced = self
             .sessions

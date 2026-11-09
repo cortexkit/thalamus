@@ -30,6 +30,8 @@
 //! entry's id is its content hash, with `.<n>` added for the n-th repeat of an identical
 //! earlier message in that request, so the id depends only on what the file says, never
 //! on when or how often it was read.
+pub mod image_note;
+
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -226,6 +228,9 @@ pub struct Journal {
     /// The system texts of the newest prompt snapshot ([`PROMPT_SNAPSHOT`]), once the file
     /// holds one: `Some(None)` when its `systemPrompt` isn't a list of texts.
     snapshot: Option<Option<Vec<String>>>,
+    /// The rule taking Claude Code's image notes out of every message read, on a session
+    /// whose host-text rules say so ([`image_note`]).
+    image_notes: Option<image_note::Notes>,
 }
 
 /// The `attachment` row type Claude Code records the system prompt it sends under, as
@@ -405,10 +410,23 @@ pub fn served_form(message: &Value) -> Value {
 }
 
 impl Journal {
-    /// A reader of the session file at `path`, which need not exist yet.
+    /// A reader of the session file at `path`, which need not exist yet, serving every
+    /// message as Claude Code wrote it: the reader of a session recorded with no host-text
+    /// rules.
     pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self::for_session(path, 0)
+    }
+
+    /// A reader of the session file at `path` for a session recorded with host-text rules
+    /// `rules` (0 when it was recorded with none): from [`image_note::SINCE`] on, every
+    /// message it reads has Claude Code's image notes taken out, as the gateway takes them
+    /// out of the session's model requests ([`image_note::Notes::for_session`]).
+    pub fn for_session(path: impl Into<PathBuf>, rules: u32) -> Self {
+        let path = path.into();
+        let image_notes = image_note::Notes::for_session(&path, rules);
         Self {
-            path: path.into(),
+            image_notes,
+            path,
             read_to: 0,
             lines: 0,
             messages: HashMap::new(),
@@ -1290,7 +1308,9 @@ impl Journal {
     /// content as a block list, and with a person's text as it was sent: the mark the host
     /// put in front of a prompt Claude Code would take for a command is taken off
     /// ([`super::stream::prompt_text::restore_message`]) once the message is known to be the
-    /// one Claude Code hashed.
+    /// one Claude Code hashed. On a session that takes out Claude Code's image notes, they
+    /// are taken out then too ([`image_note`]), as the gateway takes them out of the model's
+    /// requests.
     fn read_message(&self, file: &mut File, hash: &Hash) -> Result<Value, JournalError> {
         let indexed = self.messages.get(hash).ok_or_else(|| {
             JournalError::Unresolved(format!("message {} isn't in the file", hex(hash)))
@@ -1324,6 +1344,9 @@ impl Journal {
         }
         let mut message = message;
         super::stream::prompt_text::restore_message(&mut message);
+        if let Some(notes) = &self.image_notes {
+            notes.strip_message(&mut message);
+        }
         Ok(message)
     }
 }

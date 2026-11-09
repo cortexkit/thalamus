@@ -176,6 +176,7 @@ impl Runner {
                         no_tools: false,
                         submit: None,
                         agent: None,
+                        host_text_rules: None,
                     },
                     host: Some(thalamus_harness::contract::SessionHandle {
                         id: thalamus_harness::contract::SessionId(request.session_id.clone()),

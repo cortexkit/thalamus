@@ -123,6 +123,7 @@ impl Rig {
             no_tools: false,
             submit: None,
             agent: None,
+            host_text_rules: None,
         };
         let key = "claude-code-key".to_owned();
         let launched = host::Host::launch(host.as_ref(), &key, &launch, None)

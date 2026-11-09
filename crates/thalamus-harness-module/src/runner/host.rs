@@ -50,6 +50,17 @@ pub struct Launch {
     /// events take their `agent` header from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The version of the host's rules for text it writes into the session's messages on
+    /// its own, which the module takes out of what the model and readers see
+    /// ([`Host::host_text_rules`]). Set from the host when the session is created and never
+    /// changed, so a deploy never changes bytes an existing session already sent (which
+    /// would throw away its prompt cache) or the messages its readers were served. Absent is
+    /// version 0, the rules from before there were any, which change nothing. A host reads
+    /// only the versions it has rules for: for Claude Code, version 1 takes out the note
+    /// naming its saved copy of each image. Builds before this field ignore it when they
+    /// read a stored launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_text_rules: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -218,6 +229,13 @@ pub trait Host: Send + Sync {
     /// run's end is never asked at all.
     fn reports_turn_endings(&self) -> bool {
         false
+    }
+    /// The newest version of this host's rules for text it writes into a session's
+    /// messages on its own and the module keeps from the model and readers. A session this
+    /// host creates is recorded with it ([`Launch::host_text_rules`]), and keeps that
+    /// version for good. `None` for a host with no such rules.
+    fn host_text_rules(&self) -> Option<u32> {
+        None
     }
     /// How the host's turn ended for a run whose deliveries are `deliveries` and whose
     /// newest prompt the runner holds is `latest_user`, for a host whose stored messages
@@ -523,5 +541,32 @@ pub trait Host: Send + Sync {
         _model: &OpenModel,
     ) -> Result<Option<(u64, Option<u64>)>, crate::Error> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Launch;
+    use serde_json::json;
+
+    /// A stored launch from before host-text rules has version 0 (none), and one is stored
+    /// only when set, so a launch without it is stored exactly as before. Builds before the
+    /// field ignore it when they read a launch that has it (checked against `ae9ab3d00`'s
+    /// own `Launch` when it was added).
+    #[test]
+    fn host_text_rules_are_stored_only_when_set() {
+        let stored = json!({"session_ref": "s", "project_root": "/p",
+            "open_id": "00000000-0000-0000-0000-000000000000"});
+        let launch: Launch = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(launch.host_text_rules, None);
+        let written = serde_json::to_value(&launch).unwrap();
+        assert!(written.get("host_text_rules").is_none(), "{written}");
+        let ruled = Launch {
+            host_text_rules: Some(1),
+            ..launch
+        };
+        let written = serde_json::to_value(&ruled).unwrap();
+        assert_eq!(written["host_text_rules"], 1, "{written}");
+        assert_eq!(serde_json::from_value::<Launch>(written).unwrap(), ruled);
     }
 }

@@ -1373,6 +1373,7 @@ impl Runner {
             no_tools: limits.no_tools,
             submit: structured.as_ref().and_then(super::structured::submit_tool),
             agent,
+            host_text_rules: selected_host.host_text_rules(),
         };
         let offered = admitted
             .as_ref()

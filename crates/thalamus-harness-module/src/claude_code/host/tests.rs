@@ -123,6 +123,7 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         installing: Mutex::default(),
         selection: Mutex::default(),
         steps: Mutex::default(),
+        image_notes: None,
     });
     host.sessions
         .lock()
@@ -484,6 +485,7 @@ fn launch(dir: &std::path::Path, native: Option<&str>) -> Launch {
         no_tools: false,
         submit: None,
         agent: None,
+        host_text_rules: None,
     }
 }
 
@@ -764,6 +766,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         installing: Mutex::default(),
         selection: Mutex::default(),
         steps: Mutex::default(),
+        image_notes: None,
     });
     host.sessions
         .lock()
