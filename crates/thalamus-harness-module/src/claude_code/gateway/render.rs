@@ -287,7 +287,7 @@ pub(super) fn render(
 }
 
 /// Add `texts` to the system message placed after the message at position `at`.
-fn follow<'a>(
+pub(super) fn follow<'a>(
     placed: &mut Vec<(usize, Vec<&'a str>)>,
     at: usize,
     texts: impl IntoIterator<Item = &'a str>,
@@ -371,6 +371,21 @@ fn append_to_result(
     texts: &[&str],
     edits: &mut Edits,
 ) -> Result<(), Malformed> {
+    let fields = scan::object(body, message)?;
+    let content = scan::member(&fields, "content").ok_or(Malformed(message.start))?;
+    let items = scan::array(body, &content.value)?;
+    let result = items.get(block).ok_or(Malformed(content.value.start))?;
+    append_to_block(body, result, texts, edits)
+}
+
+/// Append `texts` to the `tool_result` block at `result`, by the rule
+/// [`append_to_result`] follows.
+pub(super) fn append_to_block(
+    body: &[u8],
+    result: &Span,
+    texts: &[&str],
+    edits: &mut Edits,
+) -> Result<(), Malformed> {
     use cortexkit_role_llm_runner::rides::{append, Ride};
     let rides: Vec<Ride> = texts
         .iter()
@@ -385,10 +400,6 @@ fn append_to_result(
         item.extend_from_slice(b"\"}");
         item
     };
-    let fields = scan::object(body, message)?;
-    let content = scan::member(&fields, "content").ok_or(Malformed(message.start))?;
-    let items = scan::array(body, &content.value)?;
-    let result = items.get(block).ok_or(Malformed(content.value.start))?;
     let result_fields = scan::object(body, result)?;
     let Some(output) = scan::member(&result_fields, "content") else {
         let mut added = br#","content":["#.to_vec();
@@ -630,7 +641,7 @@ fn role_of(body: &[u8], message: &Span) -> Option<String> {
 }
 
 /// A text block holding `text`.
-fn text_block(text: &str) -> Vec<u8> {
+pub(super) fn text_block(text: &str) -> Vec<u8> {
     let mut block = br#"{"type":"text","text":"#.to_vec();
     block.extend(encoded(text));
     block.push(b'}');
@@ -640,7 +651,7 @@ fn text_block(text: &str) -> Vec<u8> {
 /// Add `blocks` to the content of the system message at `message`, keeping its other
 /// members and its own content first. A string content becomes the one text block it
 /// stands for, followed by the blocks.
-fn join(
+pub(super) fn join(
     body: &[u8],
     message: &Span,
     blocks: &[Vec<u8>],
