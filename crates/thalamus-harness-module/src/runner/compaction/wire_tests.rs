@@ -1,7 +1,8 @@
 //! What a session's compaction provider reads from the runner about the session and its
 //! own views: the harness Setup names for the sessions the provider creates for the
-//! session's work (`child_harness`, W5.1), and the module `session.applied_view` names
-//! as having handed over the view it answers (`applied_by`, W5.6).
+//! session's work (`child_harness`, W5.1) with the rules it names beside it, and the module
+//! `session.applied_view` names as having handed over the view it answers (`applied_by`,
+//! W5.6).
 
 use serde_json::{json, Value};
 
@@ -36,6 +37,24 @@ async fn a_pi_sessions_setup_names_opencode2_for_its_providers_children() {
 async fn an_opencode2_sessions_setup_names_no_child_harness() {
     let setup = first_setup(Shape::Opencode2).await;
     assert!(setup.get("child_harness").is_none(), "{setup}");
+}
+
+/// A Claude Code session's Setup names OpenCode 2 for its provider's child sessions: a
+/// Claude Code session runs with the plan's tools inside Claude Code's own launch, no
+/// clean one-shot session without tools such as a summarizer needs. On a Claude 5 model
+/// its rules bind signed parts to their history and price an edit by the suffix it
+/// rewrites, as on OpenCode 2, and it takes anchored views: the gateway renders the parts
+/// a `new_signed: "strip"` view leaves out of the plan as dropped.
+#[tokio::test]
+async fn a_claude_code_sessions_setup_names_opencode2_for_its_providers_children() {
+    let setup = first_setup(Shape::ClaudeCode).await;
+    assert_eq!(setup["child_harness"], "opencode2", "{setup}");
+    assert_eq!(
+        setup["rules"],
+        json!({"signed_parts": "bound", "history_edit_cost": "suffix"}),
+        "{setup}"
+    );
+    assert_eq!(setup["view_anchor"], true, "{setup}");
 }
 
 /// `session.applied_view` names the module the daemon attested for the route whose

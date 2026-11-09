@@ -1,5 +1,9 @@
 //! The runner's compaction on real Claude Code 2.1.318: the model limits the host sizes a
-//! session's compaction by, and the compaction marker the host has Claude Code write.
+//! session's compaction by, the compaction marker the host has Claude Code write, and the
+//! module's gateway rendering every model request from the session's compaction view
+//! (`.cortexkit/internal-docs/designs/claude-code-compaction.md`, build step C): across a
+//! marker, a module restart and a `--resume`, refusing what it can't render, and leaving a
+//! session whose plan names no compaction provider as it was.
 use super::*;
 use crate::runner::test_providers::{attach_to_runner, Mc};
 use std::collections::BTreeMap;
@@ -270,7 +274,6 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
     let mut rig = Rig::start("real-claude-code-compaction").await;
     let mc = Arc::new(Mc::default());
     attach_to_runner(&rig.runner, &rig.store, &mc);
-    rig.host.set_renders_compaction(true);
     let binding = rig.binding("cc-compaction");
     let reference = binding.session_ref().unwrap();
     let provider = provider(&binding);
@@ -471,7 +474,7 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
         .host
         .marker_messages(
             &reference,
-            &crate::claude_code::host::WrittenMarker {
+            &crate::claude_code::gateway::WrittenMarker {
                 id: asked.id.clone(),
                 checkpoint: asked.checkpoint,
             },
@@ -533,7 +536,6 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
     // A module restart, and a turn on the resumed process: the entries keep their numbers.
     rig.restart().await;
     attach_to_runner(&rig.runner, &rig.store, &mc);
-    rig.host.set_renders_compaction(true);
     let status = rig
         .turn(
             &binding,
@@ -562,4 +564,706 @@ async fn real_claude_code_writes_the_runners_marker_and_numbers_on_across_it() {
             .map(|entry| entry.0.clone())
             .collect::<Vec<_>>()
     );
+}
+
+/// The stand-in's plans for the tests below: `cc-turn-<n>` answers `Turn <n> answered.`, so
+/// no two answers of a session are alike.
+fn turn_plans() -> Value {
+    let plans: serde_json::Map<String, Value> = (1..=9)
+        .map(|n| {
+            (
+                format!("cc-turn-{n}"),
+                json!([{"text": format!("Turn {n} answered.")}]),
+            )
+        })
+        .collect();
+    Value::Object(plans)
+}
+
+/// The raw bodies of the main requests the stand-in received, from the `from`th on.
+fn bodies_from(rig: &Rig, from: usize) -> Vec<String> {
+    raw_bodies(rig).split_off(from)
+}
+
+/// `body` without its messages and with the billing header's suffix (the three hex
+/// characters after `cc_version=2.1.318.`, which Claude Code derives from its first
+/// message) written as `xxx`: what two requests of one session share apart from their
+/// messages.
+fn outside_messages(body: &str) -> String {
+    #[derive(serde::Deserialize)]
+    struct Body<'a> {
+        #[serde(borrow)]
+        messages: &'a serde_json::value::RawValue,
+    }
+    let messages = serde_json::from_str::<Body>(body).unwrap().messages.get();
+    let mut out = body.replacen(messages, "[]", 1);
+    const VERSION: &str = "cc_version=2.1.318.";
+    let mut from = 0;
+    while let Some(at) = out[from..].find(VERSION) {
+        let start = from + at + VERSION.len();
+        out.replace_range(start..start + 3, "xxx");
+        from = start + 3;
+    }
+    out
+}
+
+/// The request's bytes up to and with the first cache marker on its messages: the prefix
+/// the provider's cache holds at the end of the view's settled part.
+fn settled_prefix(body: &str) -> &str {
+    let messages = body.find(r#""messages":["#).unwrap();
+    let marker = messages + body[messages..].find(r#""cache_control""#).unwrap();
+    let end = marker + body[marker..].find('}').unwrap() + 1;
+    &body[..end]
+}
+
+/// The first message at which `later` doesn't start with `earlier`'s messages but its
+/// newest, each without cache markers ([`raw_messages`]); `None` when it does.
+fn prefix_break(earlier: &str, later: &str) -> Option<(usize, String, String)> {
+    let (earlier, later) = (raw_messages(earlier), raw_messages(later));
+    let kept = earlier.len() - 1;
+    (0..kept).find_map(|at| {
+        let was = earlier[at].clone();
+        let now = later.get(at).cloned().unwrap_or_default();
+        (was != now).then_some((at, was, now))
+    })
+}
+
+/// Panic naming the first message `later` changed of `earlier`'s, but its newest.
+fn assert_prefix_holds(earlier: &str, later: &str, when: &str) {
+    if let Some((at, was, now)) = prefix_break(earlier, later) {
+        panic!("{when}: message {at} changed\n was: {was}\n now: {now}");
+    }
+    assert_eq!(
+        outside_messages(earlier),
+        outside_messages(later),
+        "{when}: the request changed outside its messages"
+    );
+}
+
+/// The texts of a request's message, as the model reads them: string content, or each
+/// text block's text and each tool result's text.
+fn texts_of(message: &Value) -> Vec<String> {
+    match &message["content"] {
+        Value::String(text) => vec![text.clone()],
+        Value::Array(blocks) => blocks
+            .iter()
+            .flat_map(|block| match block["type"].as_str() {
+                Some("text") => vec![block["text"].as_str().unwrap_or_default().to_owned()],
+                Some("tool_result") => texts_of(block),
+                _ => Vec::new(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The session's entries page in full, as the provider reads it.
+async fn full_page(rig: &Rig, provider: &super::super::Binding) -> Value {
+    rig.call(
+        provider,
+        "session.entries",
+        json!({"select": {"by": "after"}, "detail": "full"}),
+    )
+    .await
+}
+
+/// Write `page` as `<name>.json` into the folder `THALAMUS_CC_ENTRIES_OUT` names, when it
+/// names one: sample pages of a real session for a provider to decode.
+fn keep_sample(name: &str, page: &Value) {
+    let Some(folder) = std::env::var_os("THALAMUS_CC_ENTRIES_OUT") else {
+        return;
+    };
+    let folder = PathBuf::from(folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join(format!("{name}.json")),
+        serde_json::to_string_pretty(page).unwrap() + "\n",
+    )
+    .unwrap();
+}
+
+/// Wait until the provider has received a notice whose conditions `wanted` takes, and
+/// answer its params.
+async fn notice_where(mc: &Mc, wanted: impl Fn(&Value) -> bool) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(notice) = mc
+            .calls_to("compaction.notice")
+            .into_iter()
+            .rev()
+            .find(|call| wanted(&call["params"]["conditions"]))
+        {
+            return notice["params"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no such notice: {:?}",
+            mc.calls_to("compaction.notice")
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The body of the newest request of session `reference` that the gateway forwarded, as
+/// Claude Code wrote it apart from tool names, with Claude Code's own name for the plan's
+/// tool put back: the request byte for byte as Claude Code sent it.
+fn as_claude_code_sent(reference: &str) -> String {
+    let forwarded = crate::claude_code::gateway::FORWARDED
+        .lock()
+        .unwrap()
+        .iter()
+        .rfind(|(session, _, _)| session == reference)
+        .map(|(_, written, _)| String::from_utf8(written.clone()).unwrap())
+        .expect("the gateway forwarded a request of the session");
+    forwarded.replace(r#""name":"echo""#, r#""name":"mcp__thalamus__echo""#)
+}
+
+/// What the gateway answered a request.
+struct Answered {
+    status: u16,
+    headers: hyper::HeaderMap,
+    body: String,
+}
+
+/// Send `body` to the gateway at `base` as a main-thread request of the Claude Code
+/// session `claude_session`, under its launch's key, with the headers the stand-in last
+/// received from the gateway for it (those that aren't the gateway's own).
+async fn send_as_claude_code(
+    rig: &Rig,
+    base: &str,
+    claude_session: &str,
+    body: &str,
+) -> Answered {
+    use http_body_util::BodyExt;
+    let hosted = crate::claude_code::gateway::GatewaySessions::session(&*rig.host, claude_session)
+        .expect("the session is hosted");
+    let received: Value = std::fs::read_to_string(rig.out.join("requests.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .rfind(|entry| entry["kind"] == "main")
+        .expect("the stand-in received a main request");
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<http_body_util::Full<bytes::Bytes>>();
+    let mut request = hyper::Request::builder()
+        .method(hyper::Method::POST)
+        .uri(format!("{base}/v1/messages"));
+    for (name, value) in received["headers"].as_object().unwrap() {
+        if matches!(
+            name.as_str(),
+            "host"
+                | "content-length"
+                | "connection"
+                | "x-api-key"
+                | "authorization"
+                | crate::claude_code::gateway::SESSION_HEADER
+        ) {
+            continue;
+        }
+        request = request.header(name, value.as_str().unwrap());
+    }
+    let request = request
+        .header("x-api-key", hosted.launch_secret.expose())
+        .header(crate::claude_code::gateway::SESSION_HEADER, claude_session)
+        .body(http_body_util::Full::new(bytes::Bytes::from(
+            body.to_owned(),
+        )))
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    let (parts, answer) = response.into_parts();
+    Answered {
+        status: parts.status.as_u16(),
+        headers: parts.headers,
+        body: String::from_utf8(answer.collect().await.unwrap().to_bytes().to_vec()).unwrap(),
+    }
+}
+
+/// Build step C of the design, on real Claude Code 2.1.318 behind the module's gateway,
+/// with the stand-in compaction provider:
+///
+/// - Setup goes out at the session's first request, naming the model's limits, the rules
+///   of a Claude 5 model, anchored views and OpenCode 2 for the provider's children; every
+///   request under no view starts with the request before it, part numbers and all.
+/// - A view with two summary inserts, a cut, a dropped text and a replaced tool output
+///   applies at the next run's first request, and each request of that run renders from
+///   it: the summary first, nothing up to the cut, the drop and the replacement in place,
+///   the bytes up to the settled part's cache marker unchanged within the run.
+/// - The marker is written through `/compact` and recognised. The request after it is,
+///   byte for byte, the request before it with its newest message and what came after,
+///   apart from the billing header's suffix: the gateway puts back what the marker cut.
+/// - A module restart and `--resume`: the resumed Claude Code starts from the marker, and
+///   the gateway's request holds the one before the restart the same way. Entries keep
+///   their ids, ordinals and part numbers throughout; every answer and notice names the
+///   view its request was rendered under, and pages carry Claude 5 token counts.
+/// - Fail-closed: the last request Claude Code sent, sent again with a message the session
+///   never held, or with the marker's records in another shape, is refused with an error
+///   Claude Code doesn't retry, and the stand-in model receives nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_renders_each_request_from_its_view_across_a_marker_and_a_resume() {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+    let mut rig = Rig::start_with("real-claude-code-compaction-view", None, &turn_plans()).await;
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(&rig.runner, &rig.store, &mc);
+    let gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-view");
+    let reference = binding.session_ref().unwrap();
+    let provider = provider(&binding);
+    let mut managed = plan();
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+
+    // Three turns under no view: a plain one, a tool turn, a plain one.
+    let first_request = raw_bodies(&rig).len();
+    for (n, prompt) in [
+        "[[script:cc-turn-1]] the first turn",
+        "[[script:cc-echo]] call echo",
+        "[[script:cc-turn-3]] the third turn",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut send = json!({"prompt": prompt, "send_id": format!("view-{n}")});
+        if n == 0 {
+            send["model"] = model();
+            send["plan"] = managed.clone();
+        }
+        let status = rig.turn(&binding, send).await;
+        assert_eq!(status["state"], "completed", "{prompt}: {status}");
+    }
+
+    // Setup went out with the session's first request.
+    let setups = mc.calls_to("compaction.setup");
+    assert!(!setups.is_empty(), "no Setup");
+    let setup = &setups[0]["params"];
+    eprintln!("Setup: {setup}");
+    assert_eq!(
+        setup["model"],
+        json!({"provider": "anthropic", "model": "claude-haiku-5-5"}),
+        "{setup}"
+    );
+    assert_eq!(setup["context_window"], 1_000_000, "{setup}");
+    assert_eq!(setup["output_reserve"], 128_000, "{setup}");
+    assert_eq!(
+        setup["rules"],
+        json!({"signed_parts": "bound", "history_edit_cost": "suffix"}),
+        "{setup}"
+    );
+    assert_eq!(setup["view_anchor"], true, "{setup}");
+    assert_eq!(setup["child_harness"], "opencode2", "{setup}");
+
+    // Every request was rendered from a step: numbered, and each holds the one before it.
+    let unviewed = bodies_from(&rig, first_request);
+    assert_eq!(unviewed.len(), 4, "a request per step");
+    let first: Value = serde_json::from_str(&unviewed[0]).unwrap();
+    assert_eq!(
+        texts_of(&first["messages"][0]),
+        ["\u{a7}1\u{a7} [[script:cc-turn-1]] the first turn"],
+        "{first}"
+    );
+    for pair in unviewed.windows(2) {
+        assert_prefix_holds(&pair[0], &pair[1], "under no view");
+    }
+
+    // The entries as the provider reads them: a tool part, Claude 5 counts, and no view.
+    let page = full_page(&rig, &provider).await;
+    assert_eq!(page["token_family"], "claude-v5/1", "{page}");
+    let entries = page["entries"].as_array().unwrap().clone();
+    assert_eq!(entries.len(), 9, "{page}");
+    let call = entries
+        .iter()
+        .find(|entry| {
+            entry["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|part| part["kind"] == "tool")
+        })
+        .unwrap_or_else(|| panic!("no tool part: {page}"))
+        .clone();
+    let tool = call["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["kind"] == "tool")
+        .unwrap()
+        .clone();
+    let text = call["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["kind"] == "text")
+        .unwrap()
+        .clone();
+    assert!(
+        text["tokens"]["count"].as_u64() > Some(0),
+        "an uncounted text part: {call}"
+    );
+    let before = entries_read(&rig, &provider).await;
+    let notice = notice_where(&mc, |conditions| {
+        conditions["last_prompt_tokens"].as_u64() > Some(0)
+    })
+    .await;
+    assert_eq!(notice["conditions"]["last_prompt_view"], 0, "{notice}");
+
+    // The provider's view: two summary messages at the start, a cut through the first
+    // turn's answer, the call's own text dropped and its output replaced.
+    let through = entries[2]["mid"].as_str().unwrap().to_owned();
+    assert_eq!(entries[2]["role"], "assistant", "{page}");
+    let call_mid = call["mid"].as_str().unwrap().to_owned();
+    let view = View::seal(
+        1,
+        vec![
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head-1",
+                        Role::User,
+                        vec!["HEAD_ONE: what the first turn did.".into()],
+                    ),
+                },
+            ),
+            Edit::new(
+                1,
+                EditOp::Insert {
+                    at: InsertAt::Start,
+                    message: InsertedMessage::new(
+                        "head-2",
+                        Role::User,
+                        vec!["HEAD_TWO: what it left to do.".into()],
+                    ),
+                },
+            ),
+            Edit::new(
+                1,
+                EditOp::Cut {
+                    through: through.clone(),
+                },
+            ),
+            Edit::new(
+                1,
+                EditOp::Drop {
+                    mid: call_mid.clone(),
+                    part: Some(text["id"].as_str().unwrap().into()),
+                },
+            ),
+            Edit::new(
+                1,
+                EditOp::Replace {
+                    mid: call_mid.clone(),
+                    part: tool["id"].as_str().unwrap().into(),
+                    field: "output".into(),
+                    value: json!("ECHO_TRIMMED"),
+                    expect: tool["digest"].as_str().unwrap().into(),
+                },
+            ),
+        ],
+    );
+    let accepted = rig
+        .call(&provider, "session.apply_view", json!({"view": view}))
+        .await;
+    assert_eq!(accepted["answer"], "accepted", "{accepted}");
+
+    // A tool turn under the view: both its requests render from it.
+    let viewed_from = raw_bodies(&rig).len();
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] the fourth turn", "send_id": "view-3"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let viewed = bodies_from(&rig, viewed_from);
+    assert_eq!(viewed.len(), 2, "the call and the answer after its result");
+    let request: Value = serde_json::from_str(&viewed[0]).unwrap();
+    let messages = request["messages"].as_array().unwrap();
+    eprintln!(
+        "the first request under the view: {:?}",
+        messages
+            .iter()
+            .map(|message| (message["role"].clone(), texts_of(message)))
+            .collect::<Vec<_>>()
+    );
+    // The summary first, as two user messages, then the window's first message, the tool
+    // turn's prompt: user, user, user.
+    let heads: Vec<Vec<String>> = messages[..2].iter().map(texts_of).collect();
+    assert!(
+        heads.iter().any(|texts| texts.concat().contains("HEAD_ONE"))
+            && heads.iter().any(|texts| texts.concat().contains("HEAD_TWO")),
+        "{heads:?}"
+    );
+    for message in &messages[..3] {
+        assert_eq!(message["role"], "user", "{request}");
+    }
+    assert!(
+        texts_of(&messages[2])
+            .concat()
+            .contains("[[script:cc-echo]] call echo"),
+        "{request}"
+    );
+    let all = request["messages"].to_string();
+    assert!(!all.contains("the first turn"), "the cut reached the model");
+    assert!(!all.contains("Turn 1 answered."), "the cut reached the model");
+    assert!(all.contains("ECHO_TRIMMED"), "the replacement isn't in place");
+    assert!(!all.contains("echo: hi"), "the replaced output reached the model");
+    let call_message = &messages[3];
+    assert_eq!(call_message["role"], "assistant", "{request}");
+    assert!(
+        call_message["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|block| block["type"] == "tool_use"),
+        "the dropped text reached the model: {call_message}"
+    );
+    // Within the run, the bytes up to the settled part's cache marker don't change; the
+    // second request holds the first.
+    assert_eq!(settled_prefix(&viewed[0]), settled_prefix(&viewed[1]));
+    assert_prefix_holds(&viewed[0], &viewed[1], "within the run");
+    let notice = notice_where(&mc, |conditions| conditions["last_prompt_view"] == 1).await;
+    assert!(
+        notice["conditions"]["last_prompt_tokens"].as_u64() > Some(0),
+        "{notice}"
+    );
+    let with_view = full_page(&rig, &provider).await;
+    keep_sample("1-view-applied-with-tool-parts", &with_view);
+    let replies: Vec<&Value> = with_view["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["role"] == "assistant")
+        .collect();
+    assert_eq!(
+        replies.last().unwrap()["generated_under"]["version"],
+        1,
+        "{with_view}"
+    );
+
+    // The marker: the runner finds it due and has the host write it at once.
+    rig.runner.compaction_notify(&reference).await.unwrap();
+    let compaction = rig.runner.compaction().unwrap();
+    let asked = compaction
+        .sessions
+        .awaited_marker(&reference)
+        .unwrap()
+        .expect("the runner asked for a marker");
+    let rows = marker_rows(&rig, &reference).await;
+    let marker = crate::claude_code::journal::marker::text(&asked.id, asked.checkpoint);
+    assert!(
+        rows.iter()
+            .any(|row| row["type"] == "compaction" && row["marker"] == marker),
+        "{rows:?}"
+    );
+    rig.runner.compaction_notify(&reference).await.unwrap();
+    assert_eq!(
+        compaction.sessions.awaited_marker(&reference).unwrap(),
+        None,
+        "the marker counts as written"
+    );
+    assert_eq!(
+        raw_bodies(&rig).len(),
+        viewed_from + 2,
+        "the marker asked the model nothing"
+    );
+
+    // The turn after the marker: Claude Code sends the marker's merged message first, and
+    // the gateway sends what it would have sent without the marker.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-turn-5]] after the marker", "send_id": "view-4"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let written = as_claude_code_sent(&reference);
+    let written: Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(
+        written["messages"][0]["content"][0]["text"],
+        format!("{marker}\n"),
+        "Claude Code's request starts from the marker: {written}"
+    );
+    let after_marker = bodies_from(&rig, viewed_from + 2);
+    assert_eq!(after_marker.len(), 1, "{after_marker:?}");
+    assert_prefix_holds(&viewed[1], &after_marker[0], "across the marker");
+    assert!(
+        !after_marker[0].contains("thalamus-marker") && !after_marker[0].contains("Compacted"),
+        "the marker reached the model: {}",
+        after_marker[0]
+    );
+    let after_page = full_page(&rig, &provider).await;
+    keep_sample("2-after-the-marker", &after_page);
+    let now = entries_read(&rig, &provider).await;
+    assert_eq!(now[..before.len()], before[..], "the entries kept their numbers");
+
+    // A module restart: the next send resumes Claude Code with `--resume`, from the marker.
+    rig.restart().await;
+    attach_to_runner(&rig.runner, &rig.store, &mc);
+    let resumed_gateway = rig.through_gateway().await;
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "[[script:cc-turn-6]] after the restart", "send_id": "view-5"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let written: Value = serde_json::from_str(&as_claude_code_sent(&reference)).unwrap();
+    assert_eq!(
+        written["messages"][0]["content"][0]["text"],
+        format!("{marker}\n"),
+        "the resumed Claude Code starts from the marker: {written}"
+    );
+    let resumed = bodies_from(&rig, viewed_from + 3);
+    assert_eq!(resumed.len(), 1, "{resumed:?}");
+    assert_prefix_holds(&after_marker[0], &resumed[0], "across the restart");
+    let resumed_entries = entries_read(&rig, &provider).await;
+    assert_eq!(
+        resumed_entries[..now.len()],
+        now[..],
+        "the entries kept their numbers"
+    );
+    let resumed_page = full_page(&rig, &provider).await;
+    keep_sample("3-after-a-restart-and-resume", &resumed_page);
+    let ordinals: Vec<u64> = resumed_entries.iter().map(|entry| entry.1).collect();
+    assert_eq!(
+        ordinals,
+        (1..=resumed_entries.len() as u64).collect::<Vec<_>>()
+    );
+
+    // Fail-closed: the request Claude Code last sent, sent again changed, is refused before
+    // any of it reaches the model.
+    let claude_session = match rig
+        .runner
+        .session(&reference)
+        .unwrap()
+        .unwrap()
+        .content
+    {
+        Some(crate::runner::store::harness_content::ContentLocator::ClaudeCode {
+            file, ..
+        }) => file.file_stem().unwrap().to_string_lossy().into_owned(),
+        other => panic!("no session file: {other:?}"),
+    };
+    let sent = as_claude_code_sent(&reference);
+    let received = raw_bodies(&rig).len();
+    let refused = |answered: &Answered, why: &str| {
+        assert_eq!(answered.status, 400, "{}", answered.body);
+        let body: Value = serde_json::from_str(&answered.body).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("the model step was refused (compaction_unavailable)")
+                && message.contains(why),
+            "{body}"
+        );
+        assert_eq!(
+            answered.headers.get("x-should-retry").map(|v| v.as_bytes()),
+            Some(&b"false"[..])
+        );
+    };
+    // A message the session never held, before the newest one.
+    let mut unknown: Value = serde_json::from_str(&sent).unwrap();
+    let messages = unknown["messages"].as_array_mut().unwrap();
+    let newest = messages.len() - 1;
+    messages.insert(
+        newest,
+        json!({"role": "assistant", "content": [{"type": "text", "text": "NEVER_HELD"}]}),
+    );
+    let answered = send_as_claude_code(
+        &rig,
+        &resumed_gateway.base_url(),
+        &claude_session,
+        &unknown.to_string(),
+    )
+    .await;
+    refused(&answered, "isn't in the session file");
+    // The marker's output record without the space Claude Code writes after `Compacted`.
+    assert!(sent.contains("Compacted </local-command-stdout>"));
+    let malformed = sent.replacen(
+        "Compacted </local-command-stdout>",
+        "Compacted</local-command-stdout>",
+        1,
+    );
+    let answered =
+        send_as_claude_code(&rig, &resumed_gateway.base_url(), &claude_session, &malformed)
+            .await;
+    refused(&answered, "starts with a compaction marker");
+    assert_eq!(
+        raw_bodies(&rig).len(),
+        received,
+        "a refused step reached the model"
+    );
+    drop(gateway);
+}
+
+/// What the stand-in received from the gateway for a session of real Claude Code 2.1.318
+/// whose plan names no compaction provider, over three turns (a plain one, a tool turn, a
+/// plain one): each main request's body, with what differs from one run of the test to the
+/// next written as a placeholder: the Claude Code session's id and the test's own folder.
+async fn uncompacted_requests(label: &str) -> Vec<String> {
+    let rig = Rig::start_with(label, None, &turn_plans()).await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding("cc-uncompacted");
+    let reference = binding.session_ref().unwrap();
+    for (n, prompt) in [
+        "[[script:cc-turn-1]] the first turn",
+        "[[script:cc-echo]] call echo",
+        "[[script:cc-turn-3]] the third turn",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut send = json!({"prompt": prompt, "send_id": format!("plain-{n}")});
+        if n == 0 {
+            send["model"] = model();
+            send["plan"] = plan();
+        }
+        let status = rig.turn(&binding, send).await;
+        assert_eq!(status["state"], "completed", "{prompt}: {status}");
+    }
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let claude_session = match &session.content {
+        Some(crate::runner::store::harness_content::ContentLocator::ClaudeCode {
+            file, ..
+        }) => file.file_stem().unwrap().to_string_lossy().into_owned(),
+        other => panic!("no session file: {other:?}"),
+    };
+    let root = rig.root.to_string_lossy().into_owned();
+    raw_bodies(&rig)
+        .into_iter()
+        .map(|body| {
+            body.replace(&claude_session, "<claude-session>")
+                .replace(&root, "<root>")
+        })
+        .collect()
+}
+
+/// The capture [`real_claude_code_without_a_compaction_provider_forwards_as_before`]
+/// compares with, taken on the build before the gateway rendered compaction views.
+const UNCOMPACTED_CAPTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/runner/tests_claude_code_real/uncompacted-requests-2.1.318.json"
+);
+
+/// A Claude Code session whose plan names no compaction provider is forwarded exactly as
+/// before the gateway rendered compaction views: every request the stand-in model receives
+/// equals, byte for byte, what it received on that build ([`UNCOMPACTED_CAPTURE`]), so no
+/// existing session's requests change. With `THALAMUS_CC_CAPTURE_TO` naming a file, the
+/// test writes what it received there instead, which is how the capture was taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.318 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_without_a_compaction_provider_forwards_as_before() {
+    let received = uncompacted_requests("real-claude-code-uncompacted").await;
+    assert_eq!(received.len(), 4, "a request per step");
+    if let Some(file) = std::env::var_os("THALAMUS_CC_CAPTURE_TO") {
+        std::fs::write(file, serde_json::to_string_pretty(&received).unwrap() + "\n").unwrap();
+        return;
+    }
+    let captured: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(UNCOMPACTED_CAPTURE).unwrap()).unwrap();
+    assert_eq!(received.len(), captured.len());
+    for (at, (now, was)) in received.iter().zip(&captured).enumerate() {
+        assert_eq!(now, was, "request {at} differs from the capture");
+    }
 }

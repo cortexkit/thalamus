@@ -16,9 +16,10 @@
 //! - the runner's own facts about it (whether a module's send delivered it, the view a
 //!   reply was written under, the sends delivered with a tool's result) are read for
 //!   the messages read, as the whole-transcript read reads them for every message;
-//! - a tool call whose result the host stores in a message of its own after the call
-//!   (Pi does) takes its result from that later message: one of the window's messages,
-//!   already read, when the call is the cut's, otherwise read too;
+//! - a tool call whose result the host stores in a later message (Pi stores each result in
+//!   a message of its own, Claude Code all of an answer's in the message after it) takes
+//!   its result from that later message: one of the window's messages, already read, when
+//!   the call is the cut's, otherwise read too;
 //! - its part numbers are the ones the whole-transcript read gives it, which numbers
 //!   every part of the session in order ([`Numbering`]). The window's base records the
 //!   highest number up to the cut, so the messages that end at the cut take the numbers
@@ -31,6 +32,11 @@
 //!
 //! The window itself doesn't change: model requests still render from the messages
 //! after the cut. Only the read's answer holds the entries before it.
+//!
+//! A message is read as the row the whole-transcript read maps: the host's own message
+//! (OpenCode 2), the harness's stored message (Pi), or, on Claude Code, whose host serves a
+//! message as the body a model request carried, its row from the session file's journal
+//! ([`super::super::host::Host::transcript_rows`]).
 //!
 //! Whenever any of that can't be established, the caller reads the whole transcript.
 
@@ -608,10 +614,11 @@ impl Runner {
         let mut rows = self.host_messages(session_ref, session, &mids).await?;
         *messages += mids.len();
         let mut order: BTreeMap<u64, String> = at.iter().cloned().collect();
-        // A tool call whose result the host stores in a later message of its own takes
-        // its result from there. The results of one model step follow it, one message
-        // each, so a step with `n` calls unanswered among the messages read finds them in
-        // the `n` messages after it: the window's own, already read, past the cut.
+        // A tool call whose result the host stores in a later message takes its result
+        // from there ([`unanswered`]). Pi's results of one model step follow it, one
+        // message each, so a step with `n` calls unanswered among the messages read finds
+        // them in the `n` messages after it; Claude Code's are all in the one message after
+        // it. Those past the cut are the window's own, already read.
         let waiting = unanswered(&session.harness, at, &order, &rows);
         if !waiting.is_empty() {
             let wanted: BTreeSet<u64> = waiting
@@ -660,7 +667,7 @@ impl Runner {
             .compaction_known(session_ref, session, &read)
             .await
             .map_err(|_| "the runner's facts about the messages are unreadable")?;
-        let results = crate::neutral::pi::results(&read);
+        let results = Results::of(&session.harness, &read);
         let compaction = self
             .compaction()
             .ok_or("this module holds no compaction state")?;
@@ -699,6 +706,20 @@ impl Runner {
             .as_ref()
             .ok_or("the session's host isn't running")?;
         let _span = span("host_messages");
+        // Claude Code serves a message as the body a model request carried it in, not as
+        // the row its compaction maps: those rows come from the session file's journal,
+        // read for these messages alone.
+        if session.harness == crate::claude_code::HARNESS {
+            let wanted: Vec<&str> = mids.iter().map(String::as_str).collect();
+            let rows = host
+                .transcript_rows(&session.key, &handle.id, &wanted)
+                .await
+                .map_err(|_| "the host's messages are unreadable")?;
+            if !mids.iter().all(|mid| rows.contains_key(mid)) {
+                return Err("the host doesn't hold a message the index names");
+            }
+            return Ok(rows);
+        }
         // A few reads at a time, each read in full before the next few start.
         let mut pending = mids
             .iter()
@@ -757,53 +778,91 @@ impl Runner {
     }
 }
 
-/// Whether `harness` stores a tool call's result in a message of its own after the
-/// call, which the call's entry takes its result from.
-fn results_apart(harness: &str) -> bool {
-    harness == "pi"
-}
-
-/// The messages of `at` with tool calls whose results are stored apart and aren't among
-/// `rows` (the messages read, ordered by `order`): each one's ordinal and how many.
+/// The messages of `at` with tool calls whose results are stored in later messages and
+/// aren't among `rows` (the messages read, ordered by `order`): each one's ordinal and how
+/// many messages after it hold them. Pi stores each result in a message of its own, one
+/// after another; Claude Code stores every result of an answer's calls in the one message
+/// right after the answer.
 fn unanswered(
     harness: &str,
     at: &[(u64, String)],
     order: &BTreeMap<u64, String>,
     rows: &HashMap<String, Value>,
 ) -> Vec<(u64, usize)> {
-    if !results_apart(harness) {
+    if harness != "pi" && harness != crate::claude_code::HARNESS {
         return Vec::new();
     }
     let read: Vec<Value> = order.values().map(|mid| rows[mid].clone()).collect();
-    let results = crate::neutral::pi::results(&read);
+    let results = Results::of(harness, &read);
     at.iter()
         .filter_map(|(ordinal, mid)| {
             let known = crate::neutral::Known::default();
-            let entry = crate::neutral::pi::entry(0, &rows[mid], *ordinal, &known, &results)
+            let entry = map_one(harness, &rows[mid], *ordinal, &known, &results)
                 .ok()
                 .flatten()?;
             let calls = crate::neutral::session::mapped::tool_parts(Some(&entry))
-                .filter(|(id, _)| !results.contains_key(id))
+                .filter(|(id, call)| !results.answers(mid, id, call))
                 .count();
-            (calls > 0).then_some((*ordinal, calls))
+            match harness {
+                "pi" => (calls > 0).then_some((*ordinal, calls)),
+                _ => (calls > 0).then_some((*ordinal, 1)),
+            }
         })
         .collect()
 }
 
+/// The tool results among the messages read, by the call each answers, as the harness's
+/// whole-transcript mapping takes them from beside a call's message.
+enum Results<'a> {
+    /// Pi's, by the call's id.
+    Pi(HashMap<&'a str, &'a Value>),
+    /// Claude Code's, by the call's key ([`crate::neutral::claude_code::call_key`]).
+    ClaudeCode(HashMap<String, &'a Value>),
+    /// None: the harness keeps a call's result in the call's own message.
+    Within,
+}
+
+impl<'a> Results<'a> {
+    /// The results among `read`, the messages read, oldest first.
+    fn of(harness: &str, read: &'a [Value]) -> Self {
+        match harness {
+            "pi" => Self::Pi(crate::neutral::pi::results(read)),
+            crate::claude_code::HARNESS => {
+                Self::ClaudeCode(crate::neutral::claude_code::results(read))
+            }
+            _ => Self::Within,
+        }
+    }
+
+    /// Whether the result of the call a tool part of message `mid` makes is among them:
+    /// `id` is the part's id and `call` its call's id.
+    fn answers(&self, mid: &str, id: &str, call: &str) -> bool {
+        match self {
+            Self::Pi(results) => results.contains_key(id),
+            Self::ClaudeCode(results) => {
+                results.contains_key(&crate::neutral::claude_code::call_key(mid, call))
+            }
+            Self::Within => true,
+        }
+    }
+}
+
 /// `row` as the entry that takes ordinal `ordinal`, mapped by its harness's mapping with
-/// the runner's facts `known` and, where results are stored apart, `results`, the
-/// results among the messages read by the call each answers. `None` for a row that is
-/// no entry.
+/// the runner's facts `known` and `results`, the results among the messages read. `None`
+/// for a row that is no entry.
 fn map_one(
     harness: &str,
     row: &Value,
     ordinal: u64,
     known: &crate::neutral::Known,
-    results: &HashMap<&str, &Value>,
+    results: &Results<'_>,
 ) -> Result<Option<Entry>, Why> {
-    let mapped = match harness {
-        crate::opencode2::HARNESS => crate::neutral::opencode2::entry(0, row, ordinal, known),
-        "pi" => crate::neutral::pi::entry(0, row, ordinal, known, results),
+    let mapped = match (harness, results) {
+        (crate::opencode2::HARNESS, _) => crate::neutral::opencode2::entry(0, row, ordinal, known),
+        ("pi", Results::Pi(results)) => crate::neutral::pi::entry(0, row, ordinal, known, results),
+        (crate::claude_code::HARNESS, Results::ClaudeCode(results)) => {
+            crate::neutral::claude_code::entry(0, row, ordinal, known, results)
+        }
         _ => return Err("no entry mapping for the session's harness"),
     };
     mapped.map_err(|_| "a message before the window can't be read as an entry")

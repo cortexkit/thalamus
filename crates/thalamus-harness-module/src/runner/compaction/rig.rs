@@ -1,6 +1,7 @@
 //! A session under the scripted compaction provider on an in-memory host, for the tests
 //! of a request's compaction step: the host lists rows in the shape OpenCode 2 or Pi
-//! stores a coding session in, and the provider's views keep the newest of them.
+//! stores a coding session in, or Claude Code's host lists its session file's history in,
+//! and the provider's views keep the newest of them.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,6 +23,7 @@ const LIMITS: (u64, u64) = (1_000_000, 32_000);
 pub(in crate::runner) enum Shape {
     Opencode2,
     Pi,
+    ClaudeCode,
 }
 
 impl Shape {
@@ -29,6 +31,7 @@ impl Shape {
         match self {
             Shape::Opencode2 => crate::opencode2::HARNESS,
             Shape::Pi => "pi",
+            Shape::ClaudeCode => crate::claude_code::HARNESS,
         }
     }
 
@@ -44,12 +47,15 @@ impl Shape {
                 json!({"role": "user", "content": [{"type": "text", "text": text}],
                     "timestamp": at}),
             )],
+            Shape::ClaudeCode => vec![json!({"id": mid(n), "type": "message", "role": "user",
+                "message": {"role": "user", "content": text}, "time": {"created": at}})],
         }
     }
 
     /// One model step from row `n` on, written at `at`: reasoning, a short text and one
     /// finished `bash` call with its output. OpenCode 2 stores it as one row with its
-    /// parts joined in; Pi as the assistant row and a row for the call's result.
+    /// parts joined in; Pi as the assistant row and a row for the call's result; Claude
+    /// Code's history as the answer and the next request's message carrying the result.
     pub fn step(self, n: usize, at: u64) -> Vec<Value> {
         let (reasoning, text, output) =
             (prose(n + 1, 1_500), prose(n + 2, 400), prose(n + 3, 4_000));
@@ -88,6 +94,25 @@ impl Shape {
                         "toolName": "bash", "content": [{"type": "text", "text": output}],
                         "isError": false, "timestamp": at + 1}),
                 ),
+            ],
+            Shape::ClaudeCode => vec![
+                json!({"id": mid(n), "type": "message", "role": "assistant",
+                    "message": {"role": "assistant", "content": [
+                        {"type": "thinking", "thinking": reasoning},
+                        {"type": "text", "text": text},
+                        {"type": "tool_use", "id": format!("toolu_{n}"), "name": "bash",
+                            "input": {"command": command, "description": "Search"}},
+                    ]},
+                    "time": {"created": at}, "model": "claude-opus-5",
+                    "usage": {"input_tokens": 2_000, "output_tokens": 300,
+                        "cache_read_input_tokens": 120_000,
+                        "cache_creation_input_tokens": 1_000}}),
+                json!({"id": mid(n + 1), "type": "message", "role": "user",
+                    "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": format!("toolu_{n}"),
+                            "content": [{"type": "text", "text": output}]},
+                    ]},
+                    "time": {"created": at + 1}}),
             ],
         }
     }
@@ -215,6 +240,8 @@ impl Rig {
             .unwrap();
         let host = Arc::new(WindowHost::default());
         *host.rows.lock().unwrap() = rows;
+        host.serves_bodies
+            .store(shape == Shape::ClaudeCode, Ordering::Relaxed);
         let tick = f.clock.clone();
         let runner = Runner::with_hosts_and_clock(
             f.store.clone(),
@@ -422,6 +449,7 @@ impl Rig {
         let call_key = match self.shape {
             Shape::Opencode2 => format!("{}/call_{n}", mid(n)),
             Shape::Pi => format!("call_{n}"),
+            Shape::ClaudeCode => crate::neutral::claude_code::call_key(&mid(n), &format!("toolu_{n}")),
         };
         let send = json!({
             "send_id": send_id, "lineage": session.lineage, "fields": {},
@@ -477,6 +505,7 @@ impl Rig {
         let entries = match self.shape {
             Shape::Opencode2 => crate::neutral::opencode2::entries(&rows, 1, &known),
             Shape::Pi => crate::neutral::pi::entries(&rows, 1, &known),
+            Shape::ClaudeCode => crate::neutral::claude_code::entries(&rows, 1, &known),
         }
         .unwrap();
         let lineage = self.runner.session(&self.key).unwrap().unwrap().lineage;
@@ -570,6 +599,10 @@ pub(in crate::runner) struct WindowHost {
     pub listed: AtomicUsize,
     /// Messages read one at a time.
     pub messages: AtomicUsize,
+    /// Whether [`crate::runner::host::Host::message`] serves a message's body rather than
+    /// its row, as Claude Code's host serves the body a model request carried: its rows
+    /// are then read only with [`crate::runner::host::Host::transcript_rows`].
+    pub serves_bodies: std::sync::atomic::AtomicBool,
 }
 
 impl WindowHost {
@@ -667,13 +700,33 @@ impl crate::runner::host::Host for WindowHost {
     ) -> Result<Option<Box<serde_json::value::RawValue>>, thalamus_harness::read_surface::ReadError>
     {
         self.messages.fetch_add(1, Ordering::Relaxed);
+        let bodies = self.serves_bodies.load(Ordering::Relaxed);
         Ok(self
             .rows
             .lock()
             .unwrap()
             .iter()
             .find(|row| row["id"] == mid)
+            .map(|row| if bodies { &row["message"] } else { row })
             .map(|row| serde_json::value::to_raw_value(row).unwrap()))
+    }
+    async fn transcript_rows(
+        &self,
+        _key: &str,
+        _session: &thalamus_harness::contract::SessionId,
+        mids: &[&str],
+    ) -> Result<std::collections::HashMap<String, Value>, thalamus_harness::read_surface::ReadError>
+    {
+        let found: std::collections::HashMap<String, Value> = self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|row| mids.iter().any(|mid| row["id"] == *mid))
+            .map(|row| (row["id"].as_str().unwrap_or_default().to_owned(), row.clone()))
+            .collect();
+        self.messages.fetch_add(found.len(), Ordering::Relaxed);
+        Ok(found)
     }
     async fn newest(
         &self,

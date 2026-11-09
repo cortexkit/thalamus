@@ -65,6 +65,7 @@ fn summed(shape: Shape, n: usize, at: u64, started: bool, measured: bool) -> Val
                 "usage": {"input": 2_010, "output": 700, "cacheRead": 1_894_990,
                     "cacheWrite": 3_000}}),
         ),
+        Shape::ClaudeCode => unreachable!("the fallback's summed usage is OpenCode 2's and Pi's"),
     }
 }
 

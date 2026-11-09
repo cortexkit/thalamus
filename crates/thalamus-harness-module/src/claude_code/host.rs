@@ -20,6 +20,7 @@
 //! module's MCP server; both are wired in by the module ([`ClaudeCodeHost::set_gateway`],
 //! [`ClaudeCodeHost::set_tools`]), and the host answers the gateway which launch each
 //! session's requests come from ([`super::gateway::GatewaySessions`]).
+use super::gateway::{KnownMessage, WrittenMarker};
 use super::journal::{Journal, JournalError};
 use super::process::{self, Spec};
 use super::stream::{self, Event, Progress};
@@ -85,24 +86,6 @@ pub struct Tools {
     /// The server's address (its [`super::mcp::Listener`]'s).
     pub url: String,
     pub lane: Arc<super::mcp::ModuleLane>,
-}
-
-/// The entry a message of a model request is ([`ClaudeCodeHost::known_messages`]): its id,
-/// its ordinal in the session's history, and the part id of each of its blocks as served
-/// (`None` for a block that is no part of its own, such as a `tool_result`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KnownMessage {
-    pub mid: String,
-    pub ordinal: u64,
-    pub parts: Vec<Option<String>>,
-}
-
-/// A compaction marker a request's first message starts with, as its text names it
-/// ([`super::journal::marker::text`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WrittenMarker {
-    pub id: String,
-    pub checkpoint: u64,
 }
 
 /// The stdin `uuid` of a delivery: derived from the delivery's id, so the conversation row
@@ -762,10 +745,6 @@ pub struct ClaudeCodeHost {
     /// The time a test sets in the clock's place.
     #[cfg(test)]
     clock: Mutex<Option<u64>>,
-    /// A test's switch for [`Host::renders_compaction`], which stays off in a build until
-    /// the gateway renders each request from the session's compaction view.
-    #[cfg(test)]
-    renders_compaction: AtomicBool,
     ledger: SharedLedger,
     gateway: RwLock<Option<String>>,
     tools: RwLock<Option<Tools>>,
@@ -785,8 +764,6 @@ impl ClaudeCodeHost {
             health: OnceLock::new(),
             #[cfg(test)]
             clock: Mutex::new(None),
-            #[cfg(test)]
-            renders_compaction: AtomicBool::new(false),
             ledger,
             gateway: RwLock::new(None),
             tools: RwLock::new(None),
@@ -853,14 +830,6 @@ impl ClaudeCodeHost {
     #[cfg(test)]
     pub(crate) fn set_clock(&self, now: Option<u64>) {
         *self.clock.lock().unwrap_or_else(|p| p.into_inner()) = now;
-    }
-
-    /// Have this host say it renders each request from its session's compaction view
-    /// ([`Host::renders_compaction`]), so a test runs the session's compaction before the
-    /// gateway does.
-    #[cfg(test)]
-    pub(crate) fn set_renders_compaction(&self, on: bool) {
-        self.renders_compaction.store(on, Ordering::SeqCst);
     }
 
     /// Declare `session` to Astrocyte, owned by `owner`, then `start` its process. The
@@ -1049,13 +1018,6 @@ impl ClaudeCodeHost {
 
     /// Whether `session_ref`'s model requests render from its compaction view: its plan
     /// names a compaction provider, and this host renders views ([`Host::renders_compaction`]).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the gateway calls it once it renders requests from the session's compaction view"
-        )
-    )]
     pub(crate) fn compacts(&self, session_ref: &str) -> bool {
         let Some(runner) = self.runner() else {
             return false;
@@ -1076,13 +1038,6 @@ impl ClaudeCodeHost {
     /// newest messages, comes a moment after the request. Answered at once from what the
     /// session file holds now, never waiting: while the session's history is being read
     /// for another caller, every message is `None` this time, and the gateway asks again.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the gateway calls it once it renders requests from the session's compaction view"
-        )
-    )]
     pub(crate) async fn known_messages(
         &self,
         session_ref: &str,
@@ -1123,13 +1078,6 @@ impl ClaudeCodeHost {
     /// when it isn't a request's last message: what a request after the marker no longer
     /// carries. Refused for a marker the session file holds no compaction of: only the
     /// runner has Claude Code write one ([`Host::place_marker`]).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the gateway calls it once it renders requests from the session's compaction view"
-        )
-    )]
     pub(crate) async fn marker_messages(
         &self,
         session_ref: &str,
@@ -1156,13 +1104,6 @@ impl ClaudeCodeHost {
     /// ([`Runner::compaction_step`]). `None` for a session whose plan names no compaction
     /// provider; `Err` with the refusal's code when the step is refused, which the runner
     /// has then recorded against the session's run.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the gateway calls it once it renders requests from the session's compaction view"
-        )
-    )]
     pub(crate) async fn compaction_step(
         &self,
         session_ref: &str,
@@ -1204,13 +1145,6 @@ impl ClaudeCodeHost {
 
     /// A model request of `session_ref` was refused for its compaction (`code`, `why`):
     /// never sent, so its run ends `error`, `compaction_unavailable`, once its turn ends.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the gateway calls it once it renders requests from the session's compaction view"
-        )
-    )]
     pub(crate) fn compaction_refused(&self, session_ref: &str, code: &str, why: &str) {
         tracing::warn!(target: "claude_code", session = %session_ref, code, why,
             "a model request was refused for its session's compaction; its run ends compaction_unavailable");
@@ -3438,6 +3372,40 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             *live = None;
         }
     }
+
+    /// Only while the session's plan names a compaction provider and this host renders
+    /// compaction views ([`ClaudeCodeHost::compacts`]).
+    async fn compacts(&self, session_ref: &str) -> bool {
+        ClaudeCodeHost::compacts(self, session_ref)
+    }
+
+    async fn known_messages(
+        &self,
+        session_ref: &str,
+        hashes: &[String],
+    ) -> Result<Vec<Option<KnownMessage>>, String> {
+        ClaudeCodeHost::known_messages(self, session_ref, hashes).await
+    }
+
+    async fn marker_messages(
+        &self,
+        session_ref: &str,
+        marker: &WrittenMarker,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        ClaudeCodeHost::marker_messages(self, session_ref, marker).await
+    }
+
+    async fn compaction_step(
+        &self,
+        session_ref: &str,
+        at_ms: u64,
+    ) -> Result<Option<crate::neutral::plan::HostPlan>, String> {
+        ClaudeCodeHost::compaction_step(self, session_ref, at_ms).await
+    }
+
+    async fn compaction_refused(&self, session_ref: &str, code: &str, why: &str) {
+        ClaudeCodeHost::compaction_refused(self, session_ref, code, why);
+    }
 }
 
 fn refusal(code: &str, message: impl std::fmt::Display) -> Value {
@@ -3750,16 +3718,13 @@ impl Host for ClaudeCodeHost {
         Some(super::journal::image_note::SINCE)
     }
 
-    /// Not yet: the gateway renders each request from the session's plan but not from a
-    /// compaction view, so a plan naming a compaction provider is refused at admission
-    /// until it does. A test turns it on (`ClaudeCodeHost::set_renders_compaction`) to
-    /// run a session's compaction on this host ahead of the gateway.
+    /// The module's gateway renders each main-thread request of a session whose plan names
+    /// a compaction provider from the session's compaction view
+    /// ([`super::gateway::GatewaySessions::compacts`]), and the runner has Claude Code write
+    /// a marker at each view's cut ([`Host::place_marker`]). A session whose plan names
+    /// none is forwarded as before.
     fn renders_compaction(&self) -> bool {
-        #[cfg(test)]
-        if self.renders_compaction.load(Ordering::SeqCst) {
-            return true;
-        }
-        false
+        true
     }
 
     /// The markers Claude Code wrote at the runner's request: each compaction row of the
@@ -3835,6 +3800,36 @@ impl Host for ClaudeCodeHost {
             .history_rows(key, session, after)
             .await?
             .map(|rows| rows.into_iter().map(Arc::new).collect()))
+    }
+
+    /// Read from the session file's journal for those messages alone, as
+    /// [`Self::transcript`] reads every row ([`Journal::transcript_rows`]).
+    async fn transcript_rows(
+        &self,
+        key: &str,
+        session: &SessionId,
+        mids: &[&str],
+    ) -> Result<HashMap<String, Value>, ReadError> {
+        let found = self.matching(key, session).ok_or(ReadError::SessionGone)?;
+        let busy = found.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+        let mut journal = found.journal.lock().await;
+        let unreadable = |error: JournalError| {
+            tracing::warn!(target: "claude_code", session = %found.reference, %error,
+                "the session's messages couldn't be read for its compaction");
+            ReadError::TransportUnavailable
+        };
+        journal.refresh().map_err(unreadable)?;
+        let reply_whole = busy
+            && journal.latest_reply().is_some_and(|(mid, rows)| {
+                found
+                    .steps
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .whole(mid, rows)
+            });
+        journal
+            .transcript_rows(!busy || reply_whole, mids)
+            .map_err(unreadable)
     }
 
     /// The model's window and output limit as Claude Code 2.1.318 gives them

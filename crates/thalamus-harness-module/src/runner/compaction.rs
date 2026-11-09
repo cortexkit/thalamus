@@ -974,13 +974,6 @@ impl Runner {
     /// The id of the last message the session's applied view cuts, `None` when it has no
     /// view applied or its view cuts nothing: where the messages a host's compaction
     /// marker cut off start being kept again.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the gateway calls it once it renders requests from the session's compaction view"
-        )
-    )]
     pub(crate) fn compaction_cut(&self, session_ref: &str) -> Result<Option<String>, Refusal> {
         let compaction = self
             .compaction()
@@ -1669,9 +1662,12 @@ fn transcript_unreadable(unreadable: crate::neutral::Unreadable) -> Refusal {
 /// host can't create sessions, and the provider never guesses it from host names. Pi's
 /// host here runs only the sessions a Pi process attaches, so it can't start one for a
 /// provider; this module also hosts OpenCode 2, whose host can, so a Pi session's children
-/// run there. OpenCode 2 sessions create their own.
+/// run there. A Claude Code session's run there too: a Claude Code session is started with
+/// the plan's tools and Claude Code's own launch around it, so it is no clean one-shot
+/// session without tools, which a summarizer needs. OpenCode 2 sessions create their own.
 fn child_harness(harness: &str) -> Option<&'static str> {
-    (harness == crate::pi_head::HARNESS).then_some(crate::opencode2::HARNESS)
+    (harness == crate::pi_head::HARNESS || harness == crate::claude_code::HARNESS)
+        .then_some(crate::opencode2::HARNESS)
 }
 
 /// The fill of each step among `rows`, a session's host rows on `harness`, whose usage

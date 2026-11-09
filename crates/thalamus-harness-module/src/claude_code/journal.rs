@@ -1615,6 +1615,30 @@ impl Journal {
             .map(Some)
     }
 
+    /// The rows of entries `mids` as [`Self::transcript`] (with `with_reply`) gives them, by
+    /// id, reading only those messages from the file: for a compaction read that needs a
+    /// few entries before the session's window and would otherwise read every row. An id
+    /// that names no entry is left out.
+    pub fn transcript_rows(
+        &self,
+        with_reply: bool,
+        mids: &[&str],
+    ) -> Result<HashMap<String, Value>, JournalError> {
+        let mut out = HashMap::with_capacity(mids.len());
+        if mids.is_empty() {
+            return Ok(out);
+        }
+        let wanted: std::collections::HashSet<&str> = mids.iter().copied().collect();
+        let mut file = self.open()?;
+        for entry in self.entries(with_reply)? {
+            if wanted.contains(entry.mid.as_str()) && !out.contains_key(&entry.mid) {
+                let row = self.transcript_row(&mut file, &entry)?;
+                out.insert(entry.mid.clone(), row);
+            }
+        }
+        Ok(out)
+    }
+
     /// [`Self::transcript`]'s row for `entry`.
     fn transcript_row(&self, file: &mut File, entry: &EntryRef) -> Result<Value, JournalError> {
         let hash = unhex(&entry.body_hash).ok_or_else(|| {

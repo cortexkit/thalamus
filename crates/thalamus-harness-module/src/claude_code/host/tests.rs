@@ -1635,13 +1635,13 @@ async fn model_limits_come_from_the_pinned_claude_codes_table_alone() {
     }
 }
 
-/// The host renders no compaction view until the gateway does: a plan naming a
-/// compaction provider stays refused at admission. A test can turn it on.
+/// The host renders compaction views: on a runner that holds compaction state, a plan
+/// naming a compaction provider is admitted for a Claude Code session, and refused as
+/// `plan.compaction_item` only where the runner holds none. A session the runner doesn't
+/// know doesn't compact.
 #[tokio::test]
-async fn compaction_rendering_stays_off_until_turned_on() {
+async fn a_plan_naming_a_compaction_provider_is_admitted_on_claude_code() {
     let (dir, host) = host();
-    assert!(!host.renders_compaction());
-    host.set_renders_compaction(true);
     assert!(host.renders_compaction());
     // Without a runner the session's compaction can't be asked for anything.
     let (file, _) = crate::claude_code::journal::compaction_tests::compacted();
@@ -1658,6 +1658,53 @@ async fn compaction_rendering_stays_off_until_turned_on() {
         .place_marker("key", &session.handle(), "m1")
         .await
         .is_err());
+
+    // Admission: the plan's compaction item is decoded as the runner's send decodes it.
+    let f = crate::runner::stand_in::fixture();
+    let runner = crate::runner::Runner::with_hosts(
+        f.store.clone(),
+        crate::high_water::test_handle(&f.store),
+        f.ledger.clone(),
+        std::collections::BTreeMap::from([(
+            crate::claude_code::HARNESS.to_owned(),
+            host.clone() as Arc<dyn Host>,
+        )]),
+        None,
+    )
+    .unwrap();
+    host.attach_runner(&runner);
+    let mut plan: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/fetch-plan-v1/broca-worker.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    let decode = |runner: &crate::runner::Runner| {
+        crate::runner::plan::PlanSpec::decode_with(
+            plan.as_object().unwrap(),
+            runner.implements_compaction_for(crate::claude_code::HARNESS),
+            crate::runner::groups_for_harness(crate::claude_code::HARNESS),
+            false,
+        )
+    };
+    let refused = decode(&runner).unwrap_err();
+    assert_eq!(
+        refused.detail,
+        Some(json!({"field": "plan.compaction_item"})),
+        "{refused:?}"
+    );
+    let mc = Arc::new(crate::runner::test_providers::Mc::default());
+    crate::runner::test_providers::attach_to_runner(&runner, &f.store, &mc);
+    let admitted = decode(&runner).unwrap_or_else(|refusal| panic!("{refusal:?}"));
+    assert_eq!(
+        admitted.compaction.map(|item| item.provider),
+        Some("magic-context".to_owned())
+    );
+    // The session the host serves isn't in this runner's store: it doesn't compact.
+    assert!(!host.compacts("ref"));
 }
 
 /// The `/compact` line the host writes for a marker: Claude Code's command, unescaped, so

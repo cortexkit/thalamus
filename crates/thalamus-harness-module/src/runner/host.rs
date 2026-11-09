@@ -451,6 +451,20 @@ pub trait Host: Send + Sync {
         session: &SessionId,
         mid: &str,
     ) -> Result<Option<Box<RawValue>>, ReadError>;
+    /// The rows of messages `mids` as [`Self::transcript`] lists them, by id, read for
+    /// those messages alone; an id the transcript doesn't hold is left out. For a host whose
+    /// [`Self::message`] serves a message in another form than the row its compaction maps
+    /// (Claude Code serves the body a model request carried), so a compaction read that
+    /// needs a few messages from before the session's window reads just their rows.
+    /// `Unsupported` where [`Self::message`] serves the row itself.
+    async fn transcript_rows(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _mids: &[&str],
+    ) -> Result<std::collections::HashMap<String, Value>, ReadError> {
+        Err(ReadError::Unsupported)
+    }
     /// The newest native messages, used only to recover an unfinished crash tail.
     async fn newest(&self, key: &str, session: &SessionId)
         -> Result<Vec<Box<RawValue>>, ReadError>;
