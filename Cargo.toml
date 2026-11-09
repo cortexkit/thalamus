@@ -121,7 +121,11 @@ cortexkit-compaction-view = "=0.2.0"
 # before its removal reaches the journal, and the erase runs in the same fenced
 # transaction. The harness module's journaled removals rely on that and add no fence
 # check of their own, so this must not go back to 0.4.0.
-cortexkit-store = "=0.4.1"
+# From 0.4.2 `read_schema_versions` reads each namespace's recorded version through a
+# read-only open, with no lease, epoch, migration or journal replay. A start's
+# compatibility preflight uses it before it takes the store lease, so a refused start
+# changes nothing in the store.
+cortexkit-store = "=0.4.2"
 cortexkit-store-types = "0.2.2"
 cortexkit-lease = "0.1.2"
 
