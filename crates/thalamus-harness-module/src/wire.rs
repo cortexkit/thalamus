@@ -89,8 +89,16 @@ pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
         ))
         .flow_operations(Some(vec!["events_get".into()]))
         .provenance(Some(cli::provenance(nonce)))
+        // The name the CortexKit apps show for this module, on their Permissions pages
+        // among others. It is a fixed literal the protocol's display-name rules accept,
+        // which `manifest_names_the_module_agent_runner` checks.
+        .display_name(Some(DISPLAY_NAME.to_owned()))
+        .expect("the module's display name is valid plain text")
         .build()
 }
+
+/// The module's name as people see it in the CortexKit apps.
+pub(crate) const DISPLAY_NAME: &str = "Agent Runner";
 
 /// The `(wire_api, auth_method)` pairs the shared OpenCode 2 server can drive: one per
 /// auth plugin it loads whose requests have been seen to work there. anthropic-auth
