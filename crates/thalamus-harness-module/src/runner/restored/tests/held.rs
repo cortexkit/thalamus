@@ -337,7 +337,8 @@ fn bash_runs(f: &Fixture) -> usize {
 #[tokio::test]
 async fn a_call_in_a_message_the_restored_store_lacked_is_never_sent_after_another_restart() {
     let mut f = held_fixture();
-    // A plan that offers `aft`'s `bash`, so nothing but the guard stops the call.
+    // A plan that offers `bash` from the `aft` tool provider, so nothing but the guard
+    // stops the call.
     f.call(
         &owner(),
         "session.send",
