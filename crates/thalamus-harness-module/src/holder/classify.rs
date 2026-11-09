@@ -158,12 +158,21 @@ pub(crate) const HOLDER_LOSS_BOUND: Duration = Duration::from_millis(
 /// pid and start time are proven gone, and, within `within`, the host's are too (its keeper
 /// stops the host when the holder dies). `None` while the holder isn't proven gone: its
 /// link broke, but it may answer again.
+///
+/// A holder that dies closes its link while its process is still being torn down, a moment
+/// before it reads as gone. So a link that broke is given the reap margin (at most
+/// `within`) for its holder to be proven gone before the holder counts as still there.
 pub(crate) async fn holder_lost(found: &HolderRecord, within: Duration) -> Option<bool> {
     use thalamus_harness::process_identity::proven_gone;
-    if !proven_gone(&found.holder.identity) {
-        return None;
+    let start = tokio::time::Instant::now();
+    let holder_by = start + within.min(thalamus_host_supervisor::REAP_MARGIN);
+    while !proven_gone(&found.holder.identity) {
+        if tokio::time::Instant::now() >= holder_by {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let deadline = tokio::time::Instant::now() + within;
+    let deadline = start + within;
     loop {
         let host_gone = found
             .host
@@ -176,5 +185,73 @@ pub(crate) async fn holder_lost(found: &HolderRecord, within: Duration) -> Optio
             return Some(false);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::holder::record::{HolderEntry, PluginEntry, RECORD_VERSION};
+
+    /// A record of a holder whose process is `holder`, with no host recorded.
+    fn record_of(holder: ProcessIdentity) -> HolderRecord {
+        HolderRecord {
+            version: RECORD_VERSION,
+            host_id: "pi-head-demo".into(),
+            holder: HolderEntry {
+                identity: holder,
+                exe_digest: "sha256:aa".into(),
+                protocol: crate::holder::protocol::HOLDER_PROTOCOL.into(),
+            },
+            keeper: None,
+            host: None,
+            control_endpoint: "127.0.0.1:1".into(),
+            launch_digest: String::new(),
+            digest_algorithm: None,
+            plugin: PluginEntry::default(),
+            highest_generation: 0,
+            instance: None,
+            pi: None,
+            pin: "/proc/self/exe".into(),
+            stopped: false,
+            exit_reason: None,
+            exit_status: None,
+        }
+    }
+
+    fn sleeper() -> (std::process::Child, ProcessIdentity) {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let identity = read_identity(child.id()).unwrap().unwrap();
+        (child, identity)
+    }
+
+    /// A holder's link breaks as it dies, a moment before its process reads as gone: a
+    /// loss noticed in that moment is still the holder's loss. A holder that stays alive
+    /// past the reap margin isn't lost.
+    #[tokio::test]
+    async fn a_holder_proven_gone_just_after_its_link_broke_is_lost() {
+        let (mut dying, identity) = sleeper();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            dying.kill().unwrap();
+            dying.wait().unwrap();
+        });
+        assert_eq!(
+            holder_lost(&record_of(identity), HOLDER_LOSS_BOUND).await,
+            Some(true),
+            "a holder proven gone just after its link broke wasn't counted lost"
+        );
+        killer.join().unwrap();
+
+        let (mut alive, identity) = sleeper();
+        assert_eq!(
+            holder_lost(&record_of(identity), HOLDER_LOSS_BOUND).await,
+            None
+        );
+        alive.kill().unwrap();
+        alive.wait().unwrap();
     }
 }
