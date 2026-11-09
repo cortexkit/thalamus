@@ -422,9 +422,9 @@ pub(super) async fn run() {
     } else {
         stand_in_login(&root.join("login-home"))
     };
-    let user = target
-        .live()
-        .then(|| std::env::var("USER").expect("USER names the account Claude Code's sign-in is under"));
+    let user = target.live().then(|| {
+        std::env::var("USER").expect("USER names the account Claude Code's sign-in is under")
+    });
     let wrapper = write_wrapper(&root, &claude, &home, user.as_deref());
     let rig = Rig::start_running(root.clone(), None, &stand_in_plans(), wrapper).await;
     let mc = Arc::new(Mc::default());
