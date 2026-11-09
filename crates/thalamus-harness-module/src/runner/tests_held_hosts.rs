@@ -1,7 +1,8 @@
 //! Sessions on a host its holder keeps (`Host::holder_managed`): the host outlives a module
 //! restart, so what the module would otherwise settle by itself (a restart's sweep of
-//! deliveries in flight, the delivery reconcile deadline, the idle backstop) waits for the
-//! host's own evidence instead: a landing it reports, its turn's end, or its end as its
+//! deliveries in flight, the delivery reconcile deadline, and the idle backstop, which ends
+//! a run whose idle host has stored nothing new for five minutes) waits for the host's own
+//! evidence instead: a landing it reports, its turn's end, or its end as its
 //! holder proves it (`runner::held_ends`).
 use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};

@@ -239,8 +239,8 @@ impl Runner {
             &decided,
         )?;
         drop(claim);
-        // A principal dropped while its question was in flight: the answer is stored, but
-        // this call is told the fork is gone.
+        // The fork was revoked (its caller dropped from the head's plan) while its question
+        // was in flight: the answer is stored, but this call is told the fork is gone.
         if revoked {
             return Err(unknown_fork());
         }

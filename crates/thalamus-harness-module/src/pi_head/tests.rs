@@ -942,9 +942,10 @@ async fn a_delivery_handed_to_a_pi_that_goes_away_has_an_unknown_outcome() {
     assert_eq!(receipt(&f, "replaced").state, ReceiptState::OutcomeUnknown);
 }
 
-/// A Pi this module instance lets go at a stop that keeps the hosts runs on under its
-/// holder for the next instance: a delivery handed to it stays handed, since that Pi may
-/// still store it and its extension report the landing to the next instance.
+/// At a stop that keeps the hosts, this module instance lets its Pi go: the Pi keeps
+/// running under its holder, and the next module instance adopts it. A delivery already
+/// handed to that Pi stays handed, since the Pi may still store it and its extension may
+/// report the landing to the next instance.
 #[tokio::test]
 async fn a_delivery_handed_to_a_pi_let_go_for_the_next_instance_stays_handed() {
     let f = fixture().await;

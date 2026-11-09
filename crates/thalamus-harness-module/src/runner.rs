@@ -1568,8 +1568,9 @@ pub struct Runner {
     send_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     observation_errors: Mutex<BTreeMap<String, String>>,
     /// Per session on a host its holder keeps, the open runs that host has gone quiet on
-    /// past the idle backstop's wait, and for how long. The backstop ends no such run
-    /// (`held_ends`); health names them instead ([`Runner::held_stall_reason`]).
+    /// (idle, nothing new stored) for at least the idle backstop's wait, and for how long.
+    /// On such a host the backstop doesn't end the run, since only the host's own evidence
+    /// may; health names it instead ([`Runner::held_stall_reason`]).
     held_stalls: Mutex<BTreeMap<String, (Vec<String>, u64)>>,
     resync_windows: Mutex<BTreeMap<String, lineage::ResyncWindow>>,
     wake: Arc<tokio::sync::Notify>,
