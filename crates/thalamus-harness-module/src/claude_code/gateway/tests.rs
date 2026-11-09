@@ -1631,3 +1631,29 @@ async fn a_refused_compaction_step_is_answered_with_an_error_claude_code_doesnt_
     assert_eq!(rig.received(), 0);
     assert!(rig.vault.reads.lock().unwrap().is_empty());
 }
+
+/// The pass-through mode, which sends Claude Code's own credential upstream instead of
+/// one from the vault, is compiled only into a build with the `test-support` feature: the
+/// one declaration of its module carries that feature's `cfg`. Nothing else can name the
+/// module's items in a build without the feature, since a default build (which the gate
+/// compiles) would fail to.
+#[test]
+fn the_pass_through_mode_is_built_only_with_test_support() {
+    let lines: Vec<&str> = include_str!("mod.rs").lines().map(str::trim).collect();
+    let declared: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.ends_with("mod pass_through;"))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(declared.len(), 1, "one declaration of the module");
+    assert_eq!(lines[declared[0]], "mod pass_through;", "a private module");
+    assert_eq!(
+        lines[declared[0] - 1],
+        "#[cfg(feature = \"test-support\")]",
+        "the module is built only with test-support"
+    );
+}
+
+#[cfg(feature = "test-support")]
+mod pass_through;

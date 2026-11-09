@@ -1883,7 +1883,7 @@ fn private(text: &str) -> Option<String> {
 
 /// The first email address in `text`: address characters, `@`, then a domain of at least
 /// two labels whose last is letters only.
-fn email(text: &str) -> Option<String> {
+pub(super) fn email(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let local = |b: u8| b.is_ascii_alphanumeric() || b"._%+-".contains(&b);
     let domain = |b: u8| b.is_ascii_alphanumeric() || b".-".contains(&b);

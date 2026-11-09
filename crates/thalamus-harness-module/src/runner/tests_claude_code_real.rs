@@ -21,6 +21,7 @@ use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
 mod compaction;
+mod compaction_live;
 mod groups;
 mod host_parts;
 mod limits;
@@ -153,6 +154,20 @@ impl Rig {
     /// [`Self::start_with`], keeping the module's folders, its store and the stand-in's
     /// record in `root`.
     async fn start_at(root: PathBuf, hook: Option<&str>, plans: &Value) -> Self {
+        let executable = PathBuf::from(
+            std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
+                .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.318"),
+        );
+        Self::start_running(root, hook, plans, executable).await
+    }
+
+    /// [`Self::start_at`], with the host starting `executable` as Claude Code.
+    async fn start_running(
+        root: PathBuf,
+        hook: Option<&str>,
+        plans: &Value,
+        executable: PathBuf,
+    ) -> Self {
         let level = std::env::var("THALAMUS_TEST_LOG_LEVEL")
             .ok()
             .and_then(|level| level.parse().ok())
@@ -162,10 +177,6 @@ impl Rig {
             .with_ansi(false)
             .with_test_writer()
             .try_init();
-        let executable = PathBuf::from(
-            std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
-                .expect("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.318"),
-        );
         std::fs::create_dir_all(&root).unwrap();
         let out = root.join("standin");
         let (server, port) = standin(&out, plans);
