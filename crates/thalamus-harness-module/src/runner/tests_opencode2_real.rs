@@ -10144,6 +10144,71 @@ async fn gone(record: &crate::holder::record::HolderRecord) {
     }
 }
 
+/// A daemon shutdown inside a declared shutdown window drains the module as `restart`,
+/// so a module whose setting says the daemon carries its containment takes the stop that
+/// keeps the hosts: it seals nothing and lets the server go to its holder. The daemon then
+/// kills the whole containment, holder, keeper and server, with no stop. The next start
+/// finds every process the holder recorded gone with no reason recorded, and the run ends
+/// `interrupted`/`host_gone_at_start`, never `runner_shutdown`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.2.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_restart_drain_then_a_containment_kill_ends_the_run_host_gone_at_start() {
+    use std::time::Duration;
+    use thalamus_harness::process_identity::signal_process;
+    let rig = Rig::start("real-opencode2-shutdown-intent").await;
+    rig.running
+        .host()
+        .set_waits(Duration::from_secs(2), Duration::from_secs(1));
+    let binding = rig.binding("ses_shutdown_intent");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "First turn.", "send_id": "first",
+                "model": model(), "plan": plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let run = stalled(&rig, &binding, "drained").await;
+    let record = held_record(&rig);
+
+    let row = crate::drain::row(Some(&subc_client_rs::RouteCloseReason::Restart), true);
+    assert_eq!(row, crate::drain::Row::KeepHosts);
+    crate::wire::stop_for(
+        row,
+        Some(&rig.runner),
+        || {},
+        rig.running.shutdown(),
+        rig.running.release(),
+        async {},
+    )
+    .await;
+    let status = rig
+        .call(&binding, "run.status", json!({"run_id": run}))
+        .await;
+    assert_eq!(
+        status["state"], "active",
+        "the drain sealed the run: {status}"
+    );
+    // The daemon's kill of the module's containment.
+    for identity in [
+        &record.holder.identity,
+        &record.keeper.clone().unwrap().identity,
+        &record.host.clone().unwrap().identity,
+    ] {
+        let _ = signal_process(identity, libc::SIGKILL);
+    }
+    gone(&record).await;
+
+    let (rig, reached) = rig
+        .reopened(Some((Duration::from_secs(2), Duration::from_secs(1))))
+        .await;
+    reached.unwrap_or_else(|error| panic!("no new server started: {error}"));
+    let status = settle(&rig.runner, &binding, &run, 60).await;
+    assert_eq!(status["state"], "interrupted", "{status}");
+    assert_eq!(status["reason"], "host_gone_at_start", "{status}");
+    rig.running.shutdown().await;
+}
+
 /// A stop that ends the hosts, whose seal runs out of time before it reaches a run (an
 /// operation holds that session's lock), still stops the server through its holder, which
 /// records the stop (`stopped`) and exits with its keeper and server. The next start finds

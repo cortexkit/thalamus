@@ -339,6 +339,9 @@ LOCAL_HOST_BINARY = {
     # A terminal stop whose seal ran out of time still stops the server, and the next
     # start ends the run it missed `runner_shutdown` from the holder's `stopped` record.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_run_the_stops_seal_missed_ends_runner_shutdown_at_the_next_start",
+    # A drain `restart` that keeps the hosts, then the daemon's kill of the containment:
+    # the next start ends the run `host_gone_at_start`.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_restart_drain_then_a_containment_kill_ends_the_run_host_gone_at_start",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_model_switch_starts_no_run",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_head_selection",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_foreign_agent_is_refused_then_replaced",
