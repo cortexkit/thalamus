@@ -801,7 +801,8 @@ fn holds(costs: &[u64]) -> bool {
 }
 
 /// A table of each part's median and 95th percentile at every size, with each size's
-/// ratio to the first and, with `rule`, whether the cost rule holds. Answers each part's
+/// ratio to the first and, with `rule`, whether the cost rule holds ([`holds`]: at most
+/// [`RATIO_LIMIT`] times the first size's cost, or under [`FLAT_US`]). Answers each part's
 /// verdict: whether the rule holds at both percentiles.
 fn table(
     out: &mut String,
