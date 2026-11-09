@@ -437,6 +437,36 @@ async fn a_growing_history_is_taken_in_without_rereading_the_whole_index() {
     );
 }
 
+/// The host's follower takes in what the session file gained even when another reader of
+/// the session read those lines first: the gateway asking which entry each message of a
+/// request is, or a read for the session's compaction, refreshes the same journal. Its
+/// timed pass does the whole pass only when the file grew, so without the journal telling
+/// it of lines another reader took in, a run's prompt read that way would wait for
+/// something else to mark the session.
+#[tokio::test]
+async fn the_follower_takes_in_lines_another_reader_read_first() {
+    let whole = before_resume();
+    let lines: Vec<&str> = whole.lines().collect();
+    let rig = Rig::new(&(lines[..lines.len() / 2].join("\n") + "\n")).await;
+    rig.catch_up().await;
+    let reference = rig.reference();
+    let before = rig.runner.stored_mids(&reference).unwrap();
+    std::fs::write(&rig.file, &whole).unwrap();
+    let expected: Vec<String> = rig.journal_entries().into_iter().map(|e| e.mid).collect();
+    assert!(expected.len() > before.len(), "the file gained no entry");
+    // Another reader refreshes the session's journal before the follower's next pass.
+    rig.host.known_messages(&reference, &[]).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rig.runner.stored_mids(&reference).unwrap() != expected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the follower never took in what another reader read first: {:?}",
+            rig.runner.stored_mids(&reference).unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// The describe a Claude Code session's caller gets passes the contract crate's
 /// `check_describe` (each declared group has its operations and dependencies), names
 /// `harness.host_start` for starting a head, and declares what a head needs: adoption,
