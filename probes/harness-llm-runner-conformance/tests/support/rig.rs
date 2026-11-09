@@ -1583,6 +1583,11 @@ impl LlmRunnerSubject for Subject {
     /// (`src/provider.rs`, `compaction_answer`), so a session that gains this item keeps
     /// its history as it is.
     fn compaction_change_plan(&self, session: &str) -> Option<Map<String, Value>> {
+        // The module's Claude Code host serves no compaction (its `role.describe` declares
+        // none), so a Claude Code session has no compaction item to add or change.
+        if self.host == Host::ClaudeCode {
+            return None;
+        }
         compaction_plan(
             self.send_fields(session, true).remove("plan")?,
             COMPACTION_PRESET,
@@ -1592,6 +1597,9 @@ impl LlmRunnerSubject for Subject {
     /// stand-in ([`COMPACTION_SWITCH_PRESET`]). The runner refuses it, as it refuses any
     /// change to a session's compaction item's provider, preset or params.
     fn compaction_switch_plan(&self, session: &str) -> Option<Map<String, Value>> {
+        if self.host == Host::ClaudeCode {
+            return None;
+        }
         compaction_plan(
             self.send_fields(session, true).remove("plan")?,
             COMPACTION_SWITCH_PRESET,
@@ -2566,6 +2574,38 @@ fn opencode2_parts_are_the_units_the_contract_counts_for_every_row_kind() {
     );
 }
 
+/// The adapter names one part for every unit the runner counts in a message a Claude Code
+/// session's reads serve, keyed by position as the runner keys it, never by a block's id.
+#[test]
+fn anthropic_parts_are_keyed_by_position_as_the_runner_counts_them() {
+    let rows = [
+        (
+            json!({"role": "assistant", "content": [{"type": "text", "text": "a"},
+                {"type": "tool_use", "id": "toolu_1", "name": "x", "input": {}}]}),
+            vec!["0", "1"],
+        ),
+        (json!({"role": "user", "content": "plain"}), vec!["0"]),
+        (
+            json!({"role": "user", "content": [{"type": "tool_result",
+                "tool_use_id": "toolu_1", "content": "r"}]}),
+            vec!["0"],
+        ),
+    ];
+    for (row, keys) in rows {
+        let parts = anthropic_parts(&row);
+        let named: Vec<&str> = parts.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(named, keys, "{row}");
+        assert_eq!(
+            cortexkit_role_llm_runner::serializer_profile::top_level_part_count(
+                "anthropic-messages",
+                &row
+            ),
+            Ok(parts.len()),
+            "{row}"
+        );
+    }
+}
+
 #[test]
 fn declared_groups_are_exactly_the_runner_advertised_ones() {
     let groups = thalamus_harness_module::runner::GROUPS;
@@ -2754,26 +2794,20 @@ fn tool_error<'a>(message: &'a Value, tool_call_id: &str) -> Option<(&'a str, Op
     ))
 }
 
-/// The parts of a message read from a Claude Code session, keyed as the kit keys a body
-/// with no host-specific layout: each `content` block (or `parts` item) by its `id`, else
-/// by its decimal index; a message with neither, whole, as part `0`.
+/// The top-level parts of an Anthropic Messages message, which a Claude Code session's
+/// reads serve, keyed as the runner keys them (the contract's `anthropic-messages`
+/// profile): each `content` block by its position, or string content as the one part
+/// `0`. A block's own `id` (a `tool_use` id, say) is not its key.
 fn anthropic_parts(message: &Value) -> Vec<(String, Value)> {
-    let Some(parts) = message["parts"]
-        .as_array()
-        .or_else(|| message["content"].as_array())
-    else {
-        return vec![("0".to_owned(), message.clone())];
-    };
-    parts
-        .iter()
-        .enumerate()
-        .map(|(index, part)| {
-            let key = part["id"]
-                .as_str()
-                .map_or_else(|| index.to_string(), str::to_owned);
-            (key, part.clone())
-        })
-        .collect()
+    match &message["content"] {
+        Value::Array(blocks) => blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| (index.to_string(), block.clone()))
+            .collect(),
+        text @ Value::String(_) => vec![("0".to_owned(), text.clone())],
+        _ => Vec::new(),
+    }
 }
 
 /// Whether the `tool_result` block answering call `tool_call_id` in Anthropic Messages
