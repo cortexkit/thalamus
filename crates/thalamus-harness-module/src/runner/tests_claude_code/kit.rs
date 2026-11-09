@@ -216,12 +216,15 @@ async fn a_runs_finish_is_its_last_model_steps() {
 
 /// Kit case `run_usage_counts_reported_steps`: a run's usage adds up each of its steps'
 /// reported counts once (input, cache reads, cache writes, output), counts two steps and
-/// none unreported, names the model, and carries reasoning tokens only when a step
-/// reported them; `run.status` of the ended run says the same as `run.result`.
+/// none unreported, names the model, and carries reasoning tokens only when a step's
+/// response reported them, as the gateway saw it; `run.status` of the ended run says the
+/// same as `run.result`. Claude Code writes `output_tokens_details.thinking_tokens` beside
+/// every answer, 0 when the response reported none, so that member never counts.
 #[tokio::test]
 async fn a_runs_usage_adds_each_reported_step_once() {
-    for reasoning in [None, Some(7)] {
-        let user = says("user", &format!("spend {reasoning:?}"));
+    use crate::claude_code::gateway::{GatewaySessions, Usage};
+    for (written, reported) in [(Some(0), None), (Some(7), Some(7)), (Some(7), None)] {
+        let user = says("user", &format!("spend {written:?} {reported:?}"));
         let mut script = Script::default();
         script
             .prompt(&user)
@@ -230,16 +233,25 @@ async fn a_runs_usage_adds_each_reported_step_once() {
                 vec![call("toolu_spend", json!({}))],
                 vec![ok("toolu_spend", "spent")],
                 "tool_use",
-                Spent(11, 101, 7, 13, None),
+                Spent(11, 101, 7, 13, Some(0)),
             )
             .reply(
                 "msg_spend_answer",
                 vec![json!({"type":"text","text":"spent"})],
                 vec![],
                 "end_turn",
-                Spent(17, 211, 3, 19, reasoning),
+                Spent(17, 211, 3, 19, written),
             );
         let rig = Rig::new(&script.text()).await;
+        // What the gateway saw each response report.
+        let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+        for (message, reasoning) in [("msg_spend_call", None), ("msg_spend_answer", reported)] {
+            let usage = Usage {
+                reasoning_tokens: reasoning,
+                ..Usage::default()
+            };
+            gateway.response_usage(&rig.reference(), message, &usage);
+        }
         own_turn(&rig, &user, "spend-run");
         rig.catch_up().await;
         let result = rig.call("run.result", json!({"run_id": "spend-run"})).await;
@@ -254,7 +266,7 @@ async fn a_runs_usage_adds_each_reported_step_once() {
         ] {
             assert_eq!(usage[member], count, "{member}: {usage}");
         }
-        match reasoning {
+        match reported {
             None => assert!(usage.get("reasoning_tokens").is_none(), "{usage}"),
             Some(reasoning) => assert_eq!(usage["reasoning_tokens"], reasoning, "{usage}"),
         }

@@ -226,9 +226,11 @@ impl Response {
             cached_input_tokens: reading(counts[1]),
             cache_write_tokens: reading(counts[2]),
             output_tokens: reading(counts[3]),
-            reasoning_tokens: reading(
-                self.usage["output_tokens_details"]["thinking_tokens"].as_u64(),
-            ),
+            // Claude Code writes `output_tokens_details.thinking_tokens` beside every
+            // answer, 0 when the response reported none, so its member says nothing of
+            // what was reported; the host takes the count from the response the gateway
+            // saw (`claude_code::host`'s `step_facts`).
+            reasoning_tokens: None,
             ..self.facts.clone()
         }
     }

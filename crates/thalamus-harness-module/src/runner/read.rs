@@ -1647,17 +1647,38 @@ impl Runner {
             let facts = self.claude_display_facts(session_ref, mid)?;
             let unanswered = self.claude_unanswered(session_ref, mid, &facts)?;
             beside.completed_at = facts.completed_at_ms;
+            let keys = super::call_identity::CallKeys::of(session);
             beside.tool_times = facts
                 .tool_calls
                 .iter()
                 .filter(|call| call.started_at_ms.is_some())
                 .map(|call| {
-                    let key = format!("{mid}/{}", call.call_id);
+                    let own = format!("{mid}/{}", call.call_id);
+                    // A call a moved session imported is served under the key its previous
+                    // runner gave it, naming that runner as its carrier.
+                    let keyed = if session.imported_calls.is_empty() {
+                        super::call_identity::Keyed::own(own.clone())
+                    } else {
+                        self.store.snapshot(session_ref, |tx| {
+                            keys.claude_code(
+                                &super::call_identity::index_of(tx),
+                                mid,
+                                &call.call_id,
+                            )
+                        })?
+                    };
                     let mut time = cortexkit_role_llm_runner::read::ToolTime::new(&call.call_id);
-                    if let Some(pin) = self.claude_call_pin(session_ref, &key)? {
+                    let pin = match self.claude_call_pin(session_ref, &keyed.key)? {
+                        None if keyed.key != own => self.claude_call_pin(session_ref, &own)?,
+                        pin => pin,
+                    };
+                    if let Some(pin) = pin {
                         time = time.with_schema_pin(pin);
                     }
-                    time = time.with_call_key(key);
+                    if let Some(carrier) = &keyed.carrier {
+                        time = time.with_call_carrier(carrier);
+                    }
+                    time = time.with_call_key(keyed.key);
                     if let Some(at) = call.started_at_ms {
                         time = time.with_started_at(at);
                     }

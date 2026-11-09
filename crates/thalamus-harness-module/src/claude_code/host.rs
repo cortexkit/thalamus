@@ -72,9 +72,32 @@ const UNREADABLE: &str = "transcript_unreadable";
 /// The provider every model request of a Claude Code session goes to.
 const PROVIDER: &str = "anthropic";
 
-/// The accounting facts beside an answer, read from its final response row.
-fn step_facts(mid: &str, response: &super::journal::Response) -> crate::bridge::shim_v4::StepFacts {
-    response.step_facts(mid)
+/// How many of a session's newest responses keep the reasoning count the gateway saw them
+/// report ([`Session::reasoning`]): far more than a session's file can hold unread.
+const REASONING_KEPT: usize = 1024;
+
+/// The accounting facts beside an answer: the counts Claude Code recorded from its final
+/// response row, and the reasoning tokens the response itself reported, as the gateway saw
+/// it (`reasoning`, by provider message id). Claude Code writes
+/// `output_tokens_details.thinking_tokens` beside every answer, 0 when the response
+/// reported none, so its own member can't tell a reported count from none: an answer whose
+/// response the gateway didn't see whole, or that reported none, has no reasoning count.
+fn step_facts(
+    mid: &str,
+    response: &super::journal::Response,
+    reasoning: &Mutex<std::collections::VecDeque<(String, Option<u64>)>>,
+) -> crate::bridge::shim_v4::StepFacts {
+    let mut facts = response.step_facts(mid);
+    let reported = reasoning
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .rev()
+        .find(|(message, _)| message == mid)
+        .and_then(|(_, count)| *count);
+    let counted = facts.input_tokens.is_some() || facts.output_tokens.is_some();
+    facts.reasoning_tokens = reported.filter(|_| counted);
+    facts
 }
 
 /// The module's MCP server for the sessions' plan tools, and the tool lane their calls
@@ -385,6 +408,10 @@ struct Session {
     /// its tool ([`SessionKeys`]). Kept in memory only; the session file holds the same
     /// once Claude Code wrote the response.
     tool_uses: Mutex<HashMap<String, std::collections::BTreeSet<String>>>,
+    /// The reasoning tokens each of the newest main-thread responses reported, by provider
+    /// message id, as the gateway saw the response come whole: `None` for one that reported
+    /// none. The newest [`REASONING_KEPT`] are kept, in memory only.
+    reasoning: Mutex<std::collections::VecDeque<(String, Option<u64>)>>,
     /// Where the gateway's live frames of the session's responses go: the task passing
     /// them on to the runner ([`forward_live`]), started with the first frame.
     live: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::gateway::LiveFrame>>>,
@@ -1690,7 +1717,11 @@ impl ClaudeCodeHost {
         sent: &Value,
         fresh: super::gateway::FreshResult,
     ) -> Option<crate::runner::request_rides::RequestCarrier> {
-        let holders = SessionKeys::holders(session, &fresh.tool_use).await;
+        let holders: Vec<String> = SessionKeys::holders(session, &fresh.tool_use)
+            .await
+            .into_iter()
+            .map(|(message, _)| message)
+            .collect();
         let mid = if holders.len() == 1 {
             holders.into_iter().next()?
         } else {
@@ -1991,7 +2022,9 @@ impl ClaudeCodeHost {
             let mut responses = Vec::new();
             for entry in fresh.iter().filter(|entry| entry.role == "assistant") {
                 match journal.response(&entry.mid) {
-                    Ok(Some(response)) => responses.push(step_facts(&entry.mid, &response)),
+                    Ok(Some(response)) => {
+                        responses.push(step_facts(&entry.mid, &response, &session.reasoning))
+                    }
                     Ok(None) => {}
                     Err(error) => return self.hold_up(&runner, session, &error.to_string()),
                 }
@@ -3178,6 +3211,15 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 ));
             }
         }
+        // An answer the output cap cut ends its run at the cap: Claude Code asking the
+        // model to go on with it never reaches the model, and its turn is stopped.
+        if let Some(cap) = limits.max_output_tokens {
+            if super::gateway::continues_cut_answer(request.sent) {
+                return RenderPlan::HeldAtOutputCap(format!(
+                    "it goes on with an answer the run's output cap of {cap} tokens cut"
+                ));
+            }
+        }
         // A request must go to the model, and at the effort, its run selected: the mod's
         // hook sets them, and falls back to Claude Code's own when it can't read them.
         let selection = session
@@ -3275,7 +3317,9 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
     /// drops the request. One held for its plan text or its run's selection ends its run
     /// with `reason`; one held for its tools ends its run as [`Self::installed_tools`]
     /// already recorded; one held at its run's step limit ends its run `max_steps`, as the
-    /// runner tells from the run's last step, which asked for calls.
+    /// runner tells from the run's last step, which asked for calls; one going on with an
+    /// answer the output cap cut ends its run `completed`, as the runner tells from that
+    /// answer's finish.
     async fn held(&self, session_ref: &str, reason: &str) {
         let Some(session) = self.by_reference(session_ref) else {
             return;
@@ -3283,6 +3327,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         if ![
             super::gateway::TOOLS_MISMATCH,
             super::gateway::MAX_STEPS_REACHED,
+            super::gateway::OUTPUT_LIMIT_REACHED,
         ]
         .contains(&reason)
         {
@@ -3374,6 +3419,19 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         // rows, while its calls run, so its calls' starts reach readers then.
         if calls {
             await_answer(&self.me, &session, message);
+        }
+    }
+
+    /// Kept until the session's file has the answer, whose step facts take the count.
+    fn response_usage(&self, session_ref: &str, message: &str, usage: &super::gateway::Usage) {
+        let Some(session) = self.by_reference(session_ref) else {
+            return;
+        };
+        let mut kept = session.reasoning.lock().unwrap_or_else(|p| p.into_inner());
+        kept.retain(|(seen, _)| seen != message);
+        kept.push_back((message.to_owned(), usage.reasoning_tokens));
+        while kept.len() > REASONING_KEPT {
+            kept.pop_front();
         }
     }
 
@@ -3485,16 +3543,18 @@ const KEY_POLL: Duration = Duration::from_millis(50);
 
 /// A session's call keys ([`super::mcp::CallKeys`]): a call's key is the provider message
 /// id of the response that made its `tool_use` id, as the gateway saw the response
-/// stream, or, with that lost (a module restart), as the session file holds it.
+/// stream, or, with that lost (a module restart), as the session file holds it. A model
+/// may use an id again in a later step, after the earlier call was answered: the call is
+/// then the one whose result the file doesn't hold yet.
 struct SessionKeys {
     session: Weak<Session>,
     host: Weak<ClaudeCodeHost>,
 }
 
 impl SessionKeys {
-    /// The responses known to have made `tool_use`: those the gateway saw, and the
-    /// answers the session file holds.
-    async fn holders(session: &Session, tool_use: &str) -> std::collections::BTreeSet<String> {
+    /// The responses known to have made `tool_use`, those the gateway saw and the answers
+    /// the session file holds, each with whether the file holds its call's result.
+    async fn holders(session: &Session, tool_use: &str) -> Vec<(String, bool)> {
         let mut holders = session
             .tool_uses
             .lock()
@@ -3504,10 +3564,20 @@ impl SessionKeys {
             .unwrap_or_default();
         let mut journal = session.journal.lock().await;
         // A file not written yet holds nothing; the gateway's record may.
-        if journal.refresh().is_ok() {
+        let read = journal.refresh().is_ok();
+        if read {
             holders.extend(journal.tool_use_holders(tool_use));
         }
         holders
+            .into_iter()
+            .map(|message| {
+                let answered = read
+                    && journal
+                        .stored_result(&message, tool_use)
+                        .is_ok_and(|stored| stored.is_some());
+                (message, answered)
+            })
+            .collect()
     }
 }
 
@@ -3515,22 +3585,27 @@ impl SessionKeys {
 impl super::mcp::CallKeys for SessionKeys {
     /// Claude Code writes a response's rows within moments of streaming it, so a
     /// `tool_use` id no response is known to hold is looked for in the file for as long
-    /// as a model request may go without its journal entry ([`JOURNAL_WAIT`]).
+    /// as a model request may go without its journal entry ([`JOURNAL_WAIT`]). Of two or
+    /// more responses holding the id, the call is the one whose result isn't stored yet;
+    /// with more than one of those, which it is can't be told.
     async fn key(&self, tool_use: &str) -> Result<String, super::mcp::Unkeyed> {
         let deadline = Instant::now() + JOURNAL_WAIT;
         loop {
             let Some(session) = self.session.upgrade() else {
                 return Err(super::mcp::Unkeyed::NotFound);
             };
-            let mut holders = Self::holders(&session, tool_use).await.into_iter();
+            let holders = Self::holders(&session, tool_use).await;
             drop(session);
-            match (holders.next(), holders.next()) {
-                (Some(_), Some(_)) => return Err(super::mcp::Unkeyed::Ambiguous),
-                (Some(message), None) => return Ok(format!("{message}/{tool_use}")),
-                (None, _) if Instant::now() >= deadline => {
+            let mut open = holders.iter().filter(|(_, answered)| !answered);
+            match (holders.as_slice(), open.next(), open.next()) {
+                ([(message, _)], _, _) | (_, Some((message, _)), None) => {
+                    return Ok(format!("{message}/{tool_use}"))
+                }
+                ([], _, _) if Instant::now() >= deadline => {
                     return Err(super::mcp::Unkeyed::NotFound)
                 }
-                (None, _) => tokio::time::sleep(KEY_POLL).await,
+                ([], _, _) => tokio::time::sleep(KEY_POLL).await,
+                _ => return Err(super::mcp::Unkeyed::Ambiguous),
             }
         }
     }
@@ -4080,6 +4155,7 @@ impl Host for ClaudeCodeHost {
             wake: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
             tool_uses: Mutex::default(),
+            reasoning: Mutex::default(),
             live: Mutex::default(),
             launched: Mutex::default(),
             installing: Mutex::default(),

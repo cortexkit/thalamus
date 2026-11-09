@@ -6,7 +6,10 @@
 //! route.
 use super::live::played;
 use super::*;
-use crate::claude_code::gateway::{GatewaySessions, MainRequest, RenderPlan, MAX_STEPS_REACHED};
+use crate::claude_code::gateway::{
+    GatewaySessions, MainRequest, RenderPlan, MAX_STEPS_REACHED, OUTPUT_CAP_CONTINUATION,
+    OUTPUT_LIMIT_REACHED,
+};
 
 /// Wait until `run` is no longer `state`, reading the session file and observing the
 /// session meanwhile, and return its status.
@@ -115,6 +118,88 @@ async fn a_request_past_the_runs_step_limit_is_held_and_its_run_ends_max_steps()
         !held_at_limit(&rig, &[&prompt, &answer, &result, &next]).await,
         "the next run's first request was held"
     );
+}
+
+/// Whether the gateway holds a main-thread request sending `messages` at the run's output
+/// cap, rather than rendering it (or refusing it for any other reason).
+async fn held_at_cap(rig: &Rig, messages: &[&Value]) -> bool {
+    let sent = json!({"model": "claude-haiku-5-5", "messages": messages});
+    let body = serde_json::to_vec(&sent).unwrap();
+    let plan = GatewaySessions::render_plan(
+        rig.host.as_ref(),
+        &rig.reference(),
+        &MainRequest {
+            model: "claude-haiku-5-5",
+            body: &body,
+            sent: &sent,
+        },
+    )
+    .await;
+    matches!(plan, RenderPlan::HeldAtOutputCap(_))
+}
+
+/// Under an output cap, the run's answer stops at `max_tokens`, and Claude Code asks the
+/// model to go on with a user message of its own holding only
+/// [`OUTPUT_CAP_CONTINUATION`]. That request is held and the turn stopped; the run ends
+/// `completed` at the cap, its finish `length`, though Claude Code reports the stopped turn
+/// as interrupted. A request ending otherwise goes out: a person's prompt of the same
+/// words (Claude Code's per-turn system message follows a prompt), or the continuation
+/// text with more beside it. With no cap, the continuation goes out too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn going_on_with_an_answer_the_output_cap_cut_is_held_and_its_run_completes() {
+    let continuation = json!({"role": "user", "content": [{"type": "text",
+        "text": OUTPUT_CAP_CONTINUATION, "cache_control": {"type": "ephemeral"}}]});
+    let uncapped = played("cc-limits-uncapped").await;
+    let prompt = says("user", "no cap here");
+    started(&uncapped, &prompt, "no cap here", "uncapped-1").await;
+    assert!(
+        !held_at_cap(&uncapped, &[&prompt, &continuation]).await,
+        "a session with no cap"
+    );
+
+    let rig = played("cc-limits-capped").await;
+    let reference = rig.reference();
+    rig.runner.freeze_run_limits(&reference, Some(3), None);
+    let prompt = says("user", "bounded response");
+    let run = started(&rig, &prompt, "bounded response", "cap-1").await;
+    assert!(!held_at_cap(&rig, &[&prompt]).await, "the first request");
+    let answer = json!({"role": "assistant", "content": [{"type": "text", "text": "one two three"}]});
+    let control = json!({"role": "system", "content": [], "output_config": {"effort": "medium"}});
+    let typed = says("user", OUTPUT_CAP_CONTINUATION);
+    let more = json!({"role": "user", "content": [
+        {"type": "text", "text": OUTPUT_CAP_CONTINUATION}, {"type": "text", "text": "and more"}]});
+    for (messages, why) in [
+        (vec![&prompt, &answer, &typed, &control], "a person's prompt of the same words"),
+        (vec![&prompt, &answer, &more], "the continuation's words with more"),
+    ] {
+        assert!(!held_at_cap(&rig, &messages).await, "{why}");
+    }
+
+    // The answer stops at the cap and Claude Code stores it; then it asks to go on.
+    let gateway = rig.host.as_ref() as &dyn GatewaySessions;
+    gateway.response_complete(&reference, "msg_cut", 1);
+    let mut cut: Value = serde_json::from_str(&facts_row(
+        "msg_cut",
+        json!([{"type": "text", "text": "one two three"}]),
+        1,
+        "max_tokens",
+        10,
+        3,
+    ))
+    .unwrap();
+    cut["requestRef"] = json!("cap-1");
+    rig.append(&[cut.to_string()]);
+    assert!(
+        held_at_cap(&rig, &[&prompt, &answer, &continuation]).await,
+        "the continuation went out"
+    );
+    gateway.held(&reference, OUTPUT_LIMIT_REACHED).await;
+    rig.stdout(stopped());
+    let status = until_not(&rig, &run, "active").await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let result = rig.call("run.result", json!({"run_id": run})).await;
+    assert_eq!(result["finish"], "length", "{result}");
+    assert_eq!(result["final_message"]["text"], "one two three", "{result}");
 }
 
 /// A text answer ends its run `completed`, at the step limit or before it: no request

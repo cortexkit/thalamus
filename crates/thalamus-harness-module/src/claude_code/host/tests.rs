@@ -118,6 +118,7 @@ fn session(host: &ClaudeCodeHost, dir: &std::path::Path) -> Arc<Session> {
         wake: tokio::sync::Notify::new(),
         closed: AtomicBool::new(false),
         tool_uses: Mutex::default(),
+        reasoning: Mutex::default(),
         live: Mutex::default(),
         launched: Mutex::default(),
         installing: Mutex::default(),
@@ -798,7 +799,9 @@ fn prompts_that_ended_long_ago_are_forgotten() {
 /// An answer's step facts are its response's, in the runner contract's fields: Anthropic's
 /// uncached input, cache reads and writes, and output with its thinking, from Anthropic.
 /// A response that reported no count at all (Claude Code records the text of an API error
-/// it met as a response of its own, every count zero) leaves its counts unknown.
+/// it met as a response of its own, every count zero) leaves its counts unknown. Its
+/// reasoning count is the one the gateway saw the response report, never the one Claude
+/// Code wrote beside the answer, which it writes whether or not one was reported.
 #[test]
 fn an_answers_step_facts_are_its_responses_counts() {
     let response = super::super::journal::Response {
@@ -808,8 +811,16 @@ fn an_answers_step_facts_are_its_responses_counts() {
             "cache_creation_input_tokens": 0, "output_tokens": 9,
             "output_tokens_details": {"thinking_tokens": 4}}),
     };
+    let seen = |reported: &[(&str, Option<u64>)]| {
+        Mutex::new(
+            reported
+                .iter()
+                .map(|(mid, count)| ((*mid).to_owned(), *count))
+                .collect(),
+        )
+    };
     assert_eq!(
-        step_facts("m", &response),
+        step_facts("m", &response, &seen(&[("other", Some(1)), ("m", Some(4))])),
         crate::bridge::shim_v4::StepFacts {
             mid: "m".into(),
             provider: "anthropic".into(),
@@ -822,21 +833,25 @@ fn an_answers_step_facts_are_its_responses_counts() {
             ..Default::default()
         }
     );
+    for unseen in [seen(&[("m", None)]), seen(&[("other", Some(4))])] {
+        assert_eq!(step_facts("m", &response, &unseen).reasoning_tokens, None);
+    }
     let made_up = super::super::journal::Response {
         facts: Default::default(),
         model: "<synthetic>".into(),
         usage: json!({"input_tokens": 0, "cache_read_input_tokens": 0,
             "cache_creation_input_tokens": 0, "output_tokens": 0}),
     };
-    let facts = step_facts("m", &made_up);
+    let facts = step_facts("m", &made_up, &seen(&[("m", Some(3))]));
     assert_eq!(
         (
             facts.input_tokens,
             facts.cached_input_tokens,
             facts.cache_write_tokens,
-            facts.output_tokens
+            facts.output_tokens,
+            facts.reasoning_tokens
         ),
-        (None, None, None, None)
+        (None, None, None, None, None)
     );
 }
 
@@ -863,6 +878,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         wake: tokio::sync::Notify::new(),
         closed: AtomicBool::new(false),
         tool_uses: Mutex::default(),
+        reasoning: Mutex::default(),
         live: Mutex::default(),
         launched: Mutex::default(),
         installing: Mutex::default(),
@@ -1089,7 +1105,7 @@ fn a_normal_zero_usage_step_is_reported_not_synthetic() {
         usage: json!({"input_tokens":0,"output_tokens":0}),
         facts: Default::default(),
     };
-    let facts = super::step_facts("msg_zero", &response);
+    let facts = super::step_facts("msg_zero", &response, &Mutex::default());
     assert_eq!(facts.input_tokens, Some(0));
     assert_eq!(facts.output_tokens, Some(0));
 }
@@ -1163,6 +1179,51 @@ async fn a_calls_key_is_the_response_that_made_its_tool_use_id() {
     assert_eq!(keys.result_stored("msg_file/toolu_file").await, Ok(true));
     assert_eq!(keys.result_stored("msg_again/toolu_twice").await, Ok(false));
     assert_eq!(keys.result_stored("msg_live/toolu_live").await, Ok(false));
+}
+
+/// A model may use a `tool_use` id again in a later step. The call is then the one whose
+/// result the session file doesn't hold yet: the later response's, whether the gateway
+/// saw both responses or only the file holds them (a module restart). Once both calls'
+/// results are stored, which one a call of the id is can't be told.
+#[tokio::test]
+async fn a_tool_use_id_a_later_step_uses_again_keys_the_unanswered_call() {
+    use super::super::mcp::{CallKeys, Unkeyed};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let keys = SessionKeys {
+        session: Arc::downgrade(&session),
+        host: Arc::downgrade(&host),
+    };
+    let result = |id: &str| {
+        json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": id, "content": "out"}]}})
+    };
+    append_rows(
+        &session.file,
+        &[
+            json!({"type": "api-request", "id": "r1"}),
+            calls_row("msg_one", &["toolu_again", "toolu_file"]),
+            result("toolu_again"),
+            result("toolu_file"),
+            json!({"type": "api-request", "id": "r2"}),
+            calls_row("msg_two", &["toolu_file"]),
+        ],
+    );
+    // Only the file holds the responses.
+    assert_eq!(
+        keys.key("toolu_file").await,
+        Ok("msg_two/toolu_file".to_owned())
+    );
+    // The gateway saw the later response make the id; the file holds the earlier one's
+    // answered call only.
+    let gateway = host.as_ref() as &dyn super::super::gateway::GatewaySessions;
+    gateway.tool_use("ref", "msg_three", "toolu_again");
+    assert_eq!(
+        keys.key("toolu_again").await,
+        Ok("msg_three/toolu_again".to_owned())
+    );
+    append_rows(&session.file, &[result("toolu_file")]);
+    assert_eq!(keys.key("toolu_file").await, Err(Unkeyed::Ambiguous));
 }
 
 /// A `tool_use` id no response is known to hold is looked for in the session file for as

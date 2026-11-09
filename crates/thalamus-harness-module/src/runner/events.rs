@@ -2053,18 +2053,33 @@ impl Runner {
         // from the harness below, once the store's connection is released. Each body is
         // checked against the digest its index row took at intake, so it is the reply
         // this snapshot named.
-        let (replies, entries, read, completed_steps, starts, latest_users) =
+        // On Claude Code, a run held to an output cap whose newest answer the cap cut ends
+        // `completed` at the cap: Claude Code asks the model to go on with that answer,
+        // which the gateway holds (`gateway::OUTPUT_LIMIT_REACHED`), and stops the turn.
+        let cut_checked = session.harness == crate::claude_code::HARNESS
+            && super::run_params::of_session(&session.frozen)
+                .max_output_tokens
+                .is_some();
+        let (replies, entries, read, completed_steps, starts, latest_users, cut_runs) =
             self.store.snapshot(session_ref, |tx| {
                 let mut replies = Vec::new();
                 let mut entries = Vec::new();
                 let mut steps = BTreeMap::new();
                 let mut starts = Vec::new();
                 let mut latest_users = BTreeMap::new();
+                let mut cut_runs = BTreeSet::new();
                 for run in runs.iter().filter(|r| r.lineage == session.lineage) {
                     let Some(facts) = tx.run_facts(&session.lineage, &run.run_id)? else {
                         continue;
                     };
                     steps.insert(run.run_id.clone(), facts.completed_steps);
+                    if cut_checked
+                        && run.state == "active"
+                        && super::read::normalized_finish(&session, &facts)
+                            == Some(cortexkit_role_llm_runner::finish::Finish::Length)
+                    {
+                        cut_runs.insert(run.run_id.clone());
+                    }
                     if let Some(start) = facts.start {
                         starts.push((run.run_id.clone(), start));
                     }
@@ -2087,7 +2102,15 @@ impl Runner {
                     }
                 }
                 let read = tx.body_read(&mut entries)?;
-                Ok((replies, entries, read, steps, starts, latest_users))
+                Ok((
+                    replies,
+                    entries,
+                    read,
+                    steps,
+                    starts,
+                    latest_users,
+                    cut_runs,
+                ))
             })?;
         let mut rows = Vec::new();
         let mut attribution = Vec::new();
@@ -2376,6 +2399,8 @@ impl Runner {
                         cortexkit_role_llm_runner::run::states::MAX_STEPS.to_owned(),
                         None,
                     ))
+                } else if cut_runs.contains(&run.run_id) {
+                    Some(("completed".to_owned(), None))
                 } else {
                     match outcome(
                         &mine,

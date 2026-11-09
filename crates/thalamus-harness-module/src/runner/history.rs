@@ -544,9 +544,26 @@ impl Runner {
                 row.model = Some(facts.model);
             }
             for call in row.tool_calls_mut() {
-                let key = format!("{}/{}", entry.mid, call.tool_call_id);
-                call.schema_pin = self.claude_call_pin(reference, &key)?;
-                call.call_key = Some(key);
+                let own = format!("{}/{}", entry.mid, call.tool_call_id);
+                // A call a moved session imported is served under the key its previous
+                // runner gave it, naming that runner as its carrier, as on OpenCode 2 and Pi.
+                let keyed = if session.imported_calls.is_empty() {
+                    super::call_identity::Keyed::own(own.clone())
+                } else {
+                    self.store.snapshot(reference, |tx| {
+                        keys.claude_code(
+                            &super::call_identity::index_of(tx),
+                            &entry.mid,
+                            &call.tool_call_id,
+                        )
+                    })?
+                };
+                call.schema_pin = match self.claude_call_pin(reference, &keyed.key)? {
+                    None if keyed.key != own => self.claude_call_pin(reference, &own)?,
+                    pin => pin,
+                };
+                call.call_carrier = keyed.carrier;
+                call.call_key = Some(keyed.key);
                 if let Some(facts) = facts
                     .tool_calls
                     .iter()
