@@ -339,6 +339,7 @@ pub(crate) struct OpenedRunner {
     pub pi: Option<(Arc<crate::pi_head::PiHeadHost>, crate::config::PiConfig)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_runner(
     store: &Arc<SqliteStore>,
     ledger: &SharedLedger,
@@ -347,6 +348,7 @@ pub(crate) fn open_runner(
     health: &Arc<Health>,
     connection_file_path: &std::path::Path,
     nonce: Option<&subc_os::LaunchNonce>,
+    silent: &crate::holder::compat::SilentHolders,
 ) -> Result<OpenedRunner, Error> {
     // Session events and step hints share one renewable bus credential.
     let bus = Arc::new(crate::session_events::live::LiveBus::new(
@@ -367,7 +369,7 @@ pub(crate) fn open_runner(
         // start raises, so a later instance always displaces this one and never the reverse.
         host.set_generation(store.epoch());
         // A held server's record must pass what this build serves before it attaches.
-        host.set_compat(start_compat(root));
+        host.set_compat(held_compat(root, silent));
         host.set_health(health.clone());
         host
     });
@@ -467,8 +469,9 @@ async fn start_pi(
     nonce: Option<&subc_os::LaunchNonce>,
     vault: Option<crate::vault_relay::HostVault>,
     generation: u64,
+    silent: &crate::holder::compat::SilentHolders,
 ) -> Result<Pi, Error> {
-    let compat = start_compat(root);
+    let compat = held_compat(root, silent);
     let endpoint = crate::pi_head::open::Endpoint::new(
         runner.clone(),
         host.clone(),
@@ -515,6 +518,17 @@ pub(crate) fn start_compat(root: &std::path::Path) -> crate::holder::compat::Com
     compat
 }
 
+/// [`start_compat`] for the start's adoption, carrying the holders its preflight found
+/// silent (`silent`), so adoption doesn't wait the hello bound on them a second time.
+fn held_compat(
+    root: &std::path::Path,
+    silent: &crate::holder::compat::SilentHolders,
+) -> crate::holder::compat::Compat {
+    let mut compat = start_compat(root);
+    compat.silent = silent.clone();
+    compat
+}
+
 /// Run the start's compatibility preflight ([`crate::preflight`]) until it passes, then open
 /// the store. While it refuses, the instance stays up and serves nothing: health names the
 /// refusal, a runner request is refused transient, and the preflight runs again every
@@ -526,6 +540,7 @@ async fn open_once_compatible(
     health: &Health,
     drain: &crate::drain::Drain,
     serving: &tokio::sync::watch::Sender<Serving>,
+    silent: &crate::holder::compat::SilentHolders,
 ) -> Option<Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error>> {
     open_compatible_within(
         ack,
@@ -534,12 +549,14 @@ async fn open_once_compatible(
         serving,
         crate::holder::hello_wait(),
         crate::holder::reask_every(),
+        silent,
     )
     .await
 }
 
 /// [`open_once_compatible`], waiting at most `wait` for each holder's `describe` and
-/// running the preflight again every `reask` while it refuses.
+/// running the preflight again every `reask` while it refuses. The holders that didn't
+/// answer the passing run are left in `silent` for the start's adoption.
 pub(crate) async fn open_compatible_within(
     ack: &ModuleHelloAckBody,
     health: &Health,
@@ -547,6 +564,7 @@ pub(crate) async fn open_compatible_within(
     serving: &tokio::sync::watch::Sender<Serving>,
     wait: Duration,
     reask: Duration,
+    silent: &crate::holder::compat::SilentHolders,
 ) -> Option<Result<(Arc<SqliteStore>, SharedLedger, PathBuf), Error>> {
     loop {
         if drain.notice().is_some() {
@@ -558,7 +576,8 @@ pub(crate) async fn open_compatible_within(
             .and_then(|descriptor| Ok((module_data_root(&descriptor)?, descriptor)));
         let checked = match &target {
             Ok((root, descriptor)) => {
-                crate::preflight::check(root, descriptor, &start_compat(root), wait).await
+                silent.clear();
+                crate::preflight::check(root, descriptor, &held_compat(root, silent), wait).await
             }
             Err(_) => Ok(crate::preflight::StoreVersions::Missing),
         };
@@ -646,6 +665,8 @@ async fn run_inner(
     });
     let drain = crate::drain::Drain::default();
     let (serving, watched) = tokio::sync::watch::channel(Serving::Starting);
+    // The holders the start's preflight found silent, which its adoption doesn't wait on again.
+    let silent = crate::holder::compat::SilentHolders::default();
     let serve = serve_from(&mut reader, &tx, health.clone(), watched, &drain);
     tokio::pin!(serve);
     let opened = tokio::select! {
@@ -656,7 +677,7 @@ async fn run_inner(
             health.connected(false);
             return result;
         }
-        opened = open_once_compatible(&ack, &health, &drain, &serving) => opened,
+        opened = open_once_compatible(&ack, &health, &drain, &serving, &silent) => opened,
     };
     let Some(opened) = opened else {
         // A drain came before the preflight passed: the store stays unopened and every
@@ -722,6 +743,7 @@ async fn run_inner(
                     &health,
                     &connection_file_path,
                     nonce.as_ref(),
+                    &silent,
                 )?;
                 observe(events.clone());
                 // The vault relay, when the configuration turns it on: the hosts' auth plugins
@@ -752,6 +774,7 @@ async fn run_inner(
                         nonce.as_ref(),
                         vault_relay.as_ref().map(|opened| opened.hosts.clone()),
                         store.epoch(),
+                        &silent,
                     )
                     .await
                     {

@@ -51,6 +51,7 @@ async fn a_full_start_records_exactly_the_reported_chains() {
         &Arc::new(Health::default()),
         &root.join("subc.json"),
         None,
+        &Default::default(),
     )
     .unwrap();
     let recorded: std::collections::BTreeMap<String, u32> = store
@@ -82,6 +83,7 @@ pub(crate) fn started_schema(path: &Path) -> Vec<(String, String, String)> {
         &Arc::new(Health::default()),
         &path.with_file_name("subc.json"),
         None,
+        &Default::default(),
     )
     .unwrap();
     let schema = store

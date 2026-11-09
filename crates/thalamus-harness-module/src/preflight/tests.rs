@@ -296,6 +296,48 @@ async fn the_preflight_waits_on_every_holder_at_once() {
     end(&mut second);
 }
 
+/// A holder the preflight found silent isn't waited on again by the start's adoption: its
+/// first attach answers at once, so the start names it Unknown within one hello bound, not
+/// two. The next attach, the re-ask, sends a real `hello` again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_holder_silent_at_the_preflight_isnt_waited_on_again_at_adoption() {
+    let data = tempfile::tempdir().unwrap();
+    let mut first = held(data.path(), "first", &[]);
+    let holder = first.record.holder.identity.clone();
+    assert!(matches!(signal_process(&holder, libc::SIGSTOP), Ok(true)));
+    let compat = Compat::this_build();
+    let wait = Duration::from_secs(2);
+    assert_eq!(
+        check_holders(&first.dir, &compat, wait).await,
+        Vec::<String>::new()
+    );
+    let attach = || {
+        crate::holder::attached::Attached::attach(
+            &first.dir,
+            &first.record,
+            1,
+            wait,
+            tokio::sync::mpsc::unbounded_channel().0,
+            None,
+            &compat,
+        )
+    };
+    let started = Instant::now();
+    let adopted = attach().await.err();
+    let took = started.elapsed();
+    assert!(adopted.is_some(), "a paused holder was attached");
+    assert!(
+        took < Duration::from_millis(500),
+        "the adoption waited on a holder the preflight found silent: {took:?}"
+    );
+    let started = Instant::now();
+    assert!(attach().await.is_err(), "a paused holder was attached");
+    let took = started.elapsed();
+    assert!(matches!(signal_process(&holder, libc::SIGCONT), Ok(true)));
+    assert!(took >= wait, "the re-ask didn't send a hello: {took:?}");
+    end(&mut first);
+}
+
 /// The start's preflight phase: refused, the instance serves nothing and names the refusal
 /// on health, and leaves the store as it was, its lease included; once the record it can't
 /// serve is Gone, the next re-ask passes and the store opens.
@@ -325,6 +367,7 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
                 &serving,
                 Duration::from_secs(2),
                 Duration::from_millis(300),
+                &Default::default(),
             )
             .await
             .map(|opened| opened.map(|_| ()).map_err(|error| error.to_string()))
@@ -394,6 +437,7 @@ async fn a_drain_while_refused_ends_the_start_without_opening_the_store() {
                 &serving,
                 Duration::from_secs(2),
                 Duration::from_secs(60),
+                &Default::default(),
             )
             .await
             .is_none()

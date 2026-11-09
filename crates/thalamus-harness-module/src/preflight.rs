@@ -152,8 +152,12 @@ async fn judge(dir: &Path, found: &HolderRecord, compat: &Compat, wait: Duration
             problems.extend(compat.problems(found));
             problems
         }
-        // Silent, paused or unreachable: judged from what it recorded.
-        _ => compat.problems(found),
+        // Silent, paused or unreachable: judged from what it recorded. The start's adoption
+        // doesn't wait on it a second time.
+        _ => {
+            compat.silent.note(found);
+            compat.problems(found)
+        }
     }
 }
 
