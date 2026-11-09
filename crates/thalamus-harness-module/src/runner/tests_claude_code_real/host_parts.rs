@@ -3,8 +3,8 @@
 //! request sends merged with the prompt, and a person's prompt of the same text follows.
 use super::*;
 
-/// `(mid, part, host_code)` for each opted-in read entry's `host_parts` fact, or each
-/// display row part marked `host`.
+/// `(message id, part, host_code)` for each opted-in read entry's `host_parts` fact, or
+/// each display row part marked `host`.
 fn facts(page: &Value, display: bool) -> Vec<(String, String, Option<String>)> {
     let mut found = Vec::new();
     for entry in entries(page) {
