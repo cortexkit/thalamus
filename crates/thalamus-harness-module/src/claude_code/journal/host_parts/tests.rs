@@ -327,6 +327,67 @@ fn a_blob_its_rows_do_not_reproduce_marks_nothing() {
     assert_eq!(journal.host_blocks(&mids[0]).unwrap(), []);
 }
 
+/// A stop as a real Claude Code 2.1.318 writes it: the request carrying the prompt is
+/// journalled before the interrupt row, and the next prompt is merged after the marker,
+/// which then ends in the merge's line feed. That marker is marked. The person's later
+/// prompt of the marker's own text has the content of the interrupt row standing alone,
+/// so the file can't tell the two apart by hash: it is never marked.
+#[test]
+fn a_persons_prompt_sharing_an_interrupt_rows_content_is_never_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker_line = format!("{INTERRUPTED_MARKER}\n");
+    let merged = user(json!([
+        text("start long\n"),
+        text(&marker_line),
+        text("after the stop")
+    ]));
+    let reply = json!({"role": "assistant", "content": [text("Plain answer.")]});
+    let typed = user(json!(INTERRUPTED_MARKER));
+    let lines = [
+        prompt("p1", "start long"),
+        request("r0", &[&user(json!("start long"))]),
+        interrupt("i1", INTERRUPTED_MARKER),
+        prompt("p2", "after the stop"),
+        blob(&merged),
+        request("r1", &[&merged]),
+        answer("msg_1", "Plain answer."),
+        prompt("p3", INTERRUPTED_MARKER),
+        request("r2", &[&merged, &reply, &typed]),
+    ];
+    let (journal, mids) = journal(&dir, &lines, 0);
+    assert_eq!(
+        journal.host_blocks(&mids[0]).unwrap(),
+        [coded(1, host_codes::INTERRUPTED)]
+    );
+    assert_eq!(
+        journal.host_blocks(&mids[2]).unwrap(),
+        [],
+        "the person's words"
+    );
+}
+
+/// A blob two stretches of rows both reproduce, one through Claude Code's interrupt row
+/// and one through the person's prompt of the same text, can't be traced: nothing in it
+/// is marked.
+#[test]
+fn a_blob_two_stretches_reproduce_differently_marks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let alike = user(json!([text("same\n"), text(INTERRUPTED_MARKER)]));
+    let reply = json!({"role": "assistant", "content": [text("ok")]});
+    let lines = [
+        prompt("p1", "same"),
+        request("r0", &[&user(json!("same"))]),
+        interrupt("i1", INTERRUPTED_MARKER),
+        blob(&alike),
+        answer("msg_1", "ok"),
+        prompt("p2", "same"),
+        prompt("p3", INTERRUPTED_MARKER),
+        request("r1", &[&alike, &reply]),
+    ];
+    let (journal, mids) = journal(&dir, &lines, 0);
+    assert_eq!(journal.host_blocks(&mids[0]).unwrap(), []);
+}
+
 /// A stop during a tool call: Claude Code's result row for the call, then its interrupt
 /// row for tool use, sent as rows; the marker is marked with its code, the result is not.
 #[test]

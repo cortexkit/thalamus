@@ -21,6 +21,7 @@ use std::sync::Arc;
 use subc_protocol::BindIdentity;
 
 mod groups;
+mod host_parts;
 mod limits;
 mod live;
 mod media;

@@ -304,6 +304,7 @@ LOCAL_HOST_BINARY = {
     # that number, with the app's client_message_id, also after a cut took the message
     # out of later requests; a call made after the cut gets unknown_tag.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tag_read_answers_a_person_message_through_a_cut",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tag_read_of_a_native_synthetic_message_says_host_with_the_switch_on",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back",
     # A stored photo reads back with media: "media_refs" as the descriptors media_ref, on
     # session.read and raw session.history, and its bytes by that ref's digest.
@@ -463,6 +464,7 @@ LOCAL_HOST_BINARY = {
     # run's end settles its record, publishes nothing, and is what reads list.
     "thalamus-harness-module runner::tests_claude_code_real::stop_all::real_claude_code_stop_all_stops_a_long_mutating_call_and_ends_the_turn_once",
     "thalamus-harness-module runner::tests_claude_code_real::stop_all::real_claude_code_a_result_after_stop_alls_run_end_settles_the_record_and_publishes_nothing",
+    "thalamus-harness-module runner::tests_claude_code_real::host_parts::real_claude_code_marks_the_interrupt_marker_only_with_the_switch_on",
     # Photos and files on Claude Code: a send's uploads reach the model as stdin image
     # and document blocks with their bytes (an unsupported type refused before sending),
     # a send of files alone lands where Claude Code first sent it, media bytes are read

@@ -97,6 +97,21 @@ KIT_CLEARED_RIDES=1 KIT_CASES=cleared_ride_confirmed_route,cleared_ride_route_sw
   probes/harness-llm-runner-conformance/filtered-kit.sh
 ```
 
+## Host-part cases
+
+The module ships with its host-parts switch off (`runner::HOST_PARTS`), so it serves no
+host facts and the kit's `host_parts_agree_with_display_rows` case reports N/A. A run
+whose environment sets `KIT_HOST_PARTS=1` turns the switch on in this test build: the rig
+passes `THALAMUS_TEST_HOST_PARTS=1` to the module, which only a build with the
+`test-support` feature reads. On OpenCode 2 the switch adds no part facts (its user
+messages carry no per-part host flag, and a native `synthetic` message's role already
+says it is host text), so the case stays N/A there too.
+
+```sh
+KIT_HOST_PARTS=1 KIT_CASES=host_parts_agree_with_display_rows,read_display_facts_opt_in_envelope \
+  probes/harness-llm-runner-conformance/filtered-kit.sh
+```
+
 ## Capabilities and crash cuts
 
 The kit's capabilities are derived from `GROUPS_OPENCODE2`, the groups the module's

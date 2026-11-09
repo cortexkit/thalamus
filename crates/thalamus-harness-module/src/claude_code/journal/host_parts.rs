@@ -24,8 +24,15 @@
 //! `[Request interrupted by user]\n`, and is the marker in either form when it comes from
 //! the marker's row. A merged message is stored as a blob (`api-request-blob`), which
 //! names no row, so a blob's blocks are traced to rows by merging the rows around each
-//! interrupt the same way and comparing the result's hash with the blob's. A blob that no
-//! such merge reproduces marks no interrupt marker.
+//! row holding a marker's text the same way and comparing the result's hash with the
+//! blob's. A blob is traced only when every merge that reproduces it traces its blocks
+//! alike.
+//!
+//! The session file keys messages by their content's hash, so two messages of the same
+//! content are one to its reader. When a user message's content is also another one's (a
+//! person's prompt of the marker's text and Claude Code's interrupt row standing alone,
+//! say), the reader can't tell which of them an entry is, and its interrupt markers are
+//! not marked.
 use super::image_note::{self, Block};
 use cortexkit_role_llm_runner::display::host_codes;
 use serde_json::Value;
@@ -69,6 +76,17 @@ pub(super) fn marker_block(block: &Value) -> Option<&'static str> {
     match image_note::block_of(block) {
         Block::Text(text) => marker_code(text, true),
         _ => None,
+    }
+}
+
+/// Whether `content`, a row's message content, holds a marker's text as a whole block
+/// (or as its whole string), whoever wrote it: the rows a merged message's marker-like
+/// block can have come from.
+pub(super) fn holds_marker(content: &Value) -> bool {
+    match content {
+        Value::String(text) => marker_code(text, true).is_some(),
+        Value::Array(blocks) => blocks.iter().any(|block| marker_block(block).is_some()),
+        _ => false,
     }
 }
 
