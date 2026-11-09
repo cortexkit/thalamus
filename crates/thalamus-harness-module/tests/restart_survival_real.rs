@@ -40,6 +40,10 @@ use subc_transport::{authenticate_client, connection_file, read_frame, write_fra
 use thalamus_harness::process_identity::{
     read_identity, signal_child, signal_process, ProcessIdentity, KILL, TERM,
 };
+use thalamus_harness_module::holder::{
+    holders_dir,
+    record::{read_record, record_path, HolderRecord},
+};
 use thalamus_harness_module::MODULE_ID;
 use tokio::{
     net::TcpStream,
@@ -150,6 +154,13 @@ impl Rig {
     /// `module_config` as its configuration plus `carry_containment: true`, and wait until
     /// the module has completed its handshake with the daemon.
     async fn start(label: &str, module_config: Value) -> Self {
+        Self::start_with_env(label, module_config, json!({})).await
+    }
+
+    /// [`Self::start`], with `module_env` added to the variables the daemon starts the
+    /// module with. The module's `HOME` is the rig's `home` folder in any case: a hosted Pi
+    /// head reads the person's Pi settings there.
+    async fn start_with_env(label: &str, module_config: Value, module_env: Value) -> Self {
         let root = std::fs::canonicalize(scratch::scratch(label)).unwrap();
         let hosts = Hosts::staged(&root.join("versions")).await;
         let daemon_exe = pinned_daemon_exe();
@@ -183,6 +194,12 @@ impl Rig {
         config.insert("carry_containment".into(), Value::Bool(true));
         let harness_config = root.join("harness.json");
         std::fs::write(&harness_config, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let mut env = match module_env {
+            Value::Object(env) => env,
+            other => panic!("the module's added variables are an object, not {other}"),
+        };
+        env.insert("THALAMUS_HARNESS_CONFIG".into(), json!(harness_config));
+        env.insert("HOME".into(), json!(root.join("home")));
         std::fs::write(
             root.join("config/cortexkit/subc.jsonc"),
             serde_json::to_vec_pretty(&json!({
@@ -193,7 +210,7 @@ impl Rig {
                     "reserved": true,
                     "args": [],
                     "carry_containment": true,
-                    "env": {"THALAMUS_HARNESS_CONFIG": harness_config},
+                    "env": env,
                 }},
             }))
             .unwrap(),
@@ -309,6 +326,73 @@ impl Rig {
             sleep(Duration::from_millis(50)).await;
         }
     }
+
+    /// A control connection to the daemon, authenticated with its connection file.
+    async fn control(&self) -> TcpStream {
+        let connection =
+            connection_file::read(self.root.join("runtime/subc-connection.json")).unwrap();
+        let endpoint = &connection.endpoints[0];
+        let mut stream = timeout(
+            Duration::from_secs(10),
+            TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        authenticate_client(&mut stream, &connection, Duration::from_secs(2))
+            .await
+            .unwrap();
+        stream
+    }
+
+    /// The module's health as the daemon probes it now (`{status, detail, metrics}`), or
+    /// the daemon's refusal while no module answers.
+    async fn health(&self) -> Result<Value, String> {
+        let mut control = self.control().await;
+        request(
+            &mut control,
+            1,
+            json!({"op": "supervisor.health_probe", "module_id": MODULE_ID}),
+        )
+        .await
+    }
+
+    /// Wait up to `seconds` until the module's health, as the daemon probes it, satisfies
+    /// `done`, and answer it.
+    async fn health_until(&self, what: &str, seconds: u64, done: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let mut last = Err(String::new());
+        loop {
+            if let Ok(health) = &last {
+                if done(health) {
+                    return health.clone();
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; the module's health: {last:?}"
+            );
+            sleep(Duration::from_millis(500)).await;
+            last = self.health().await;
+        }
+    }
+
+    /// The module's data folder, once its Pi attach endpoint has published its discovery
+    /// file (`pi-heads.json`) there: the parent of the store the daemon gave it.
+    async fn module_data(&self) -> PathBuf {
+        let deadline = Instant::now() + MODULE_START;
+        loop {
+            if let Some(discovery) = find_file(&self.root.join("data"), "pi-heads.json", 5) {
+                return discovery.parent().unwrap().to_path_buf();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the module published no Pi discovery file under {}",
+                self.root.join("data").display()
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 impl Drop for Rig {
@@ -390,6 +474,23 @@ fn parent_pid(pid: u32) -> Option<u32> {
 
 /// One request on the daemon's control channel and its correlated reply.
 async fn rpc(stream: &mut TcpStream, corr: u64, body: Value) -> Value {
+    request(stream, corr, body)
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// [`rpc`], answering the daemon's error reply as `Err` with its text.
+async fn request(stream: &mut TcpStream, corr: u64, body: Value) -> Result<Value, String> {
+    request_within(stream, corr, body, Duration::from_secs(30)).await
+}
+
+/// [`request`], waiting up to `wait` for the reply.
+async fn request_within(
+    stream: &mut TcpStream,
+    corr: u64,
+    body: Value,
+    wait: Duration,
+) -> Result<Value, String> {
     let request = Frame::build(
         FrameType::Request,
         Flags::new(false, Priority::Interactive, false),
@@ -400,7 +501,7 @@ async fn rpc(stream: &mut TcpStream, corr: u64, body: Value) -> Value {
     )
     .unwrap();
     write_frame(stream, &request).await.unwrap();
-    let (frame_type, body) = timeout(Duration::from_secs(30), async {
+    let (frame_type, body) = timeout(wait, async {
         loop {
             let frame = read_frame(stream)
                 .await
@@ -415,13 +516,10 @@ async fn rpc(stream: &mut TcpStream, corr: u64, body: Value) -> Value {
     })
     .await
     .expect("a reply from the daemon");
-    assert_eq!(
-        frame_type,
-        FrameType::Response,
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
-    serde_json::from_slice(&body).unwrap()
+    if frame_type != FrameType::Response {
+        return Err(String::from_utf8_lossy(&body).into_owned());
+    }
+    Ok(serde_json::from_slice(&body).unwrap())
 }
 
 /// The rig itself. The module runs as the pinned daemon's child, from the copy in the
@@ -467,5 +565,472 @@ async fn the_module_runs_under_the_pinned_daemon_which_carries_its_containment()
     assert_eq!(
         next.group, module.group,
         "the module came back in a new process group, so the daemon did not carry its containment: {next:?} after {module:?}"
+    );
+}
+
+/// The first file named `name` under `dir`, at most `depth` folders down.
+fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut folders = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name().is_some_and(|file| file == name) && path.is_file() {
+            return Some(path);
+        }
+        if path.is_dir() && !path.is_symlink() {
+            folders.push(path);
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    folders
+        .iter()
+        .find_map(|folder| find_file(folder, name, depth - 1))
+}
+
+/// The repository this test builds from.
+fn repo() -> PathBuf {
+    std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
+}
+
+/// The folder on `PATH` holding `node`, which a hosted head's Pi runs on.
+fn node_dir() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .find(|dir| dir.join("node").is_file())
+        .map(|dir| std::fs::canonicalize(dir).unwrap())
+        .expect("node on PATH")
+}
+
+/// The module configuration for hosted Pi heads: Pi 1.5.0 from `PI_BIN` on the Node found
+/// on `PATH`, kept offline.
+fn pi_config() -> Value {
+    json!({"pi": {"hosted_heads": {
+        "pi": staged("PI_BIN", "Pi 1.5.0"),
+        "node": node_dir(),
+        "env": {"PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1", "PI_TELEMETRY": "0"},
+    }}})
+}
+
+/// The stand-in model service (`probes/pi/mock_provider.py`) a head's first Pi turn runs
+/// against when its session file is made; stopped on drop.
+struct Mock(Child, u16);
+
+impl Mock {
+    fn start() -> Self {
+        use std::io::BufRead;
+        let mut child = Command::new("python3")
+            .arg(repo().join("probes/pi/mock_provider.py"))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut port = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut port)
+            .unwrap();
+        Self(child, port.trim().parse().unwrap())
+    }
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The nine-hex commit prefix this build's Pi extension folder is named by, as the
+/// staging script names it: only a clean build with a full revision has one.
+fn extension_commit() -> String {
+    let (revision, state) = (
+        env!("CK_THALAMUS_HARNESS_BUILD_GIT_SHA"),
+        env!("CK_THALAMUS_HARNESS_BUILD_TREE_STATE"),
+    );
+    assert!(
+        state == "clean"
+            && revision.len() == 40
+            && revision.bytes().all(|b| b.is_ascii_hexdigit()),
+        "the hosted Pi cases need a clean build: its extension folder is named by the commit ({revision}, {state})"
+    );
+    revision[..9].to_owned()
+}
+
+/// Makes a session file the way a person does: Pi runs one turn on a new session with the
+/// head's agent folder against the stand-in model service, and stops at the end of its
+/// stdin.
+fn first_session(pi: &Path, home: &Path, agent: &Path, work: &Path) -> PathBuf {
+    use std::io::{BufRead, Write};
+    let sessions = work.join("sessions");
+    scratch::create_private_dir_all(&sessions).unwrap();
+    let mut child = Command::new(pi)
+        .args(["--mode", "rpc", "--session-dir"])
+        .arg(&sessions)
+        .args([
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--offline",
+            "--provider",
+            "probe",
+            "--model",
+            "probe",
+        ])
+        .current_dir(work)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", node_dir().display()))
+        .env("HOME", home)
+        .env("PI_CODING_AGENT_DIR", agent)
+        .env("PI_OFFLINE", "1")
+        .env("PI_SKIP_VERSION_CHECK", "1")
+        .env("PI_TELEMETRY", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if tx.send(value).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    writeln!(
+        stdin,
+        "{}",
+        json!({"id": "first", "type": "prompt", "message": "FIRST_CONTACT"})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let event = rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .expect("Pi's first turn never settled");
+        assert!(
+            event["success"] != false,
+            "Pi refused the first prompt: {event}"
+        );
+        if event["type"] == "agent_settled" {
+            break;
+        }
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&sessions)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .collect();
+    assert_eq!(files.len(), 1, "Pi wrote {files:?}");
+    files.pop().unwrap()
+}
+
+/// One hosted Pi head the rig listed for the module, as an operator lists it.
+struct Head {
+    name: String,
+    /// The rig's data folder, whose logs a failure prints.
+    root: PathBuf,
+    /// The module's data folder.
+    data: PathBuf,
+}
+
+impl Rig {
+    /// Lay out a hosted head named `name` in the module's data folder `data` and list it
+    /// with `pi-head add`, as an operator does: the head's agent folder naming the
+    /// stand-in model service `mock`, the person's Pi settings naming a stand-in
+    /// anthropic-auth package, this build's extension placed as the staging script places
+    /// it, and a session file Pi made. The running module starts the head on its next read
+    /// of the list.
+    fn add_head(&self, data: &Path, mock: &Mock, name: &str) -> Head {
+        let home = self.root.join("home");
+        let agent = thalamus_harness_module::pi_hosted::agent_folder(data, name);
+        scratch::create_private_dir_all(&agent).unwrap();
+        std::fs::write(
+            agent.join("settings.json"),
+            json!({"defaultProvider": "probe", "defaultModel": "probe",
+                "compaction": {"enabled": false}, "cacheWarming": "off",
+                "retry": {"enabled": false}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            agent.join("auth.json"),
+            // anthropic-auth's vault placeholder, which `pi-head add` requires.
+            json!({"anthropic": {"type": "api_key", "key": "common-auth-placeholder-anthropic"}})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            agent.join("models.json"),
+            json!({"providers": {"probe": {
+                "baseUrl": format!("http://127.0.0.1:{}/v1", mock.1),
+                "api": "openai-completions", "apiKey": "probe-key",
+                "models": [{"id": "probe", "name": "probe", "contextWindow": 32768,
+                    "maxTokens": 1024, "input": ["text"], "reasoning": false}],
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let package = home.join("auth/node_modules/@cortexkit/pi-anthropic-auth");
+        if !package.exists() {
+            scratch::create_private_dir_all(&package).unwrap();
+            scratch::create_private_dir_all(&home.join(".pi/agent")).unwrap();
+            std::fs::write(
+                package.join("package.json"),
+                json!({"name": "@cortexkit/pi-anthropic-auth", "type": "module",
+                    "pi": {"extensions": ["./index.js"]}})
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                package.join("index.js"),
+                "export default function anthropicAuthStandIn() {}\n",
+            )
+            .unwrap();
+            std::fs::write(
+                home.join(".pi/agent/settings.json"),
+                json!({"packages": ["../../auth/node_modules/@cortexkit/pi-anthropic-auth"]})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        let extension = data.join(format!("pi-extension-{}", extension_commit()));
+        if !extension.exists() {
+            std::os::unix::fs::symlink(repo().join("pi-extension/thalamus"), &extension).unwrap();
+        }
+        let work = self.root.join(format!("work-{name}"));
+        scratch::create_private_dir_all(&work).unwrap();
+        let session_file = first_session(&self.hosts.pi, &home, &agent, &work);
+        let listed = Command::new(&self.module_exe)
+            .args(["pi-head", "add", "--data"])
+            .arg(data)
+            .args(["--name", name, "--session-file"])
+            .arg(&session_file)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            listed.status.success(),
+            "pi-head add: {}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        Head {
+            name: name.to_owned(),
+            root: self.root.clone(),
+            data: data.to_path_buf(),
+        }
+    }
+}
+
+impl Head {
+    /// The head's holder record, when its holder has written one.
+    fn record(&self) -> Option<HolderRecord> {
+        read_record(&record_path(
+            &holders_dir(&self.data),
+            &format!("pi-{}", self.name),
+        ))
+        .ok()
+        .flatten()
+    }
+
+    /// What the head's Pi wrote to its stderr, for a failure's message.
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(
+            self.data
+                .join("pi-heads")
+                .join(&self.name)
+                .join("pi.stderr"),
+        )
+        .unwrap_or_default()
+    }
+
+    /// Wait up to `seconds` until the head's holder record satisfies `done`, and answer it.
+    async fn until(
+        &self,
+        what: &str,
+        seconds: u64,
+        done: impl Fn(&HolderRecord) -> bool,
+    ) -> HolderRecord {
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            if let Some(record) = self.record().filter(|record| done(record)) {
+                return record;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; the head's holder record: {:?}; its Pi's stderr:\n{}\n{}",
+                self.record(),
+                self.stderr(),
+                logs(&self.root)
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The head's record once its Pi runs under its holder, attached to a module.
+    async fn running(&self) -> HolderRecord {
+        self.until("the head's Pi to run under its holder", 90, |record| {
+            record.highest_generation > 0
+                && record.host.as_ref().is_some_and(|host| {
+                    read_identity(host.identity.pid).ok().flatten().as_ref() == Some(&host.identity)
+                })
+        })
+        .await
+    }
+
+    /// The Pi processes running the head: every live process whose environment carries the
+    /// head's marker (`THALAMUS_MANAGED_HEAD=<name>`, which its holder sets for its Pi) and
+    /// whose executable isn't the module's image (which holders and keepers run). Pi
+    /// renames its process, so its command line names neither its session nor its head.
+    fn pis(&self, module_exe: &Path) -> Vec<u32> {
+        let needle = format!("THALAMUS_MANAGED_HEAD={}\0", self.name);
+        let mut pids = Vec::new();
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
+                continue;
+            };
+            if !String::from_utf8_lossy(&environ).contains(&needle) {
+                continue;
+            }
+            match std::fs::read_link(entry.path().join("exe")) {
+                Ok(exe) if exe != module_exe => pids.push(pid),
+                _ => {}
+            }
+        }
+        pids
+    }
+}
+
+/// The last lines of every log the rig's processes wrote under `root` (the daemon's, the
+/// module's, each holder's and Pi's), for a failure's message.
+fn logs(root: &Path) -> String {
+    fn walk(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_symlink() {
+                continue;
+            }
+            if path.is_dir() {
+                if depth > 0 {
+                    walk(&path, depth - 1, found);
+                }
+            } else if path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name.ends_with(".log") || name.contains("stderr") || name.ends_with(".err")
+            }) {
+                found.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, 7, &mut found);
+    let mut out = String::new();
+    for path in found {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        // The rig runs no session-event bus, so the module's retries to reach it repeat
+        // every second; they say nothing about the case.
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                !line.contains("session event unavailable")
+                    && !line.contains("module_id=\"\\\"ckbus\\\"\"")
+            })
+            .collect();
+        out.push_str(&format!("==> {} <==\n", path.display()));
+        for line in &lines[lines.len().saturating_sub(40)..] {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Every orphan the module's inventory sweeps reported, by recorded pid, from its health
+/// metrics (`host_orphans`).
+fn orphans(health: &Value) -> Vec<u64> {
+    health["metrics"]["host_orphans"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|report| report["recorded"]["pid"].as_u64())
+        .collect()
+}
+
+/// Case 1, the process half: a hosted Pi head started from the listing outlives a module
+/// killed by SIGKILL. The daemon starts the module again in the same containment; the new
+/// instance adopts the head through the same holder, which takes it at a higher
+/// generation. Pi keeps its pid and start time, and exactly one Pi runs on the head's
+/// session file. A head listed afterwards starts beside it and leaves its pid alone, and
+/// the inventory sweep its launch runs reports no orphan: the kept Pi's record names its
+/// holder, alive, as its owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the pinned daemon and real OpenCode 2, Claude Code and Pi; linux-kit.sh's restart-survival step stages them"]
+async fn a_killed_module_comes_back_to_the_same_hosted_pi_head() {
+    let mock = Mock::start();
+    let rig = Rig::start_with_env("restart-survival-case-1", pi_config(), json!({})).await;
+    let data = rig.module_data().await;
+    let head = rig.add_head(&data, &mock, "demo");
+    let before = head.running().await;
+    let pi = before.host.clone().unwrap().identity;
+    // Killed before the attach deadline of a Pi it launched (the extension's attach is
+    // refused with no core to plan for it), so only the restart can stop this Pi.
+    let module = rig.module().await;
+    assert!(signal_process(&module, KILL).unwrap(), "{module:?}");
+    rig.module_other_than(Some(&module)).await;
+    let after = head
+        .until("the next module to adopt the head", 60, |record| {
+            record.highest_generation > before.highest_generation
+        })
+        .await;
+    assert_eq!(
+        after.holder.identity, before.holder.identity,
+        "a second holder started"
+    );
+    assert_eq!(
+        after.host.map(|host| host.identity),
+        Some(pi.clone()),
+        "the holder records another Pi"
+    );
+    assert_eq!(
+        read_identity(pi.pid).unwrap(),
+        Some(pi.clone()),
+        "the head's Pi didn't survive the module's death"
+    );
+    assert_eq!(head.pis(&rig.module_exe), [pi.pid], "not exactly one Pi");
+
+    // A head listed afterwards starts beside it: its launch sweeps the inventory, which
+    // reports the kept Pi only if its recorded owner were gone.
+    let late = rig.add_head(&data, &mock, "late");
+    late.running().await;
+    let health = rig.health_until("the module's health", 30, |_| true).await;
+    assert!(
+        !orphans(&health).contains(&u64::from(pi.pid)),
+        "the kept Pi was reported orphaned: {health}"
+    );
+    assert_eq!(read_identity(pi.pid).unwrap(), Some(pi.clone()));
+    assert_eq!(head.pis(&rig.module_exe), [pi.pid], "not exactly one Pi");
+    assert_eq!(
+        head.record().unwrap().holder.identity,
+        before.holder.identity
     );
 }
