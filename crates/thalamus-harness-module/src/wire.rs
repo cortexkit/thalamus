@@ -313,6 +313,8 @@ pub(crate) struct OpenedRunner {
     pub claude_code: Option<Arc<crate::claude_code::host::ClaudeCodeHost>>,
     /// The Pi host and the configuration's `pi` section, when it has one.
     pub pi: Option<(Arc<crate::pi_head::PiHeadHost>, crate::config::PiConfig)>,
+    /// The runner's routing relay, whose observation queue the stop drains.
+    pub routing: Arc<crate::routing::Relay>,
 }
 
 pub(crate) fn open_runner(
@@ -380,11 +382,9 @@ pub(crate) fn open_runner(
         )),
     )?;
     runner.set_step_publisher(events.clone());
-    runner.set_routing(crate::routing::Relay::live(
-        connection_file_path.to_path_buf(),
-        nonce,
-        crate::MODULE_ID,
-    ));
+    let routing =
+        crate::routing::Relay::live(connection_file_path.to_path_buf(), nonce, crate::MODULE_ID);
+    runner.set_routing(routing.clone());
     let routes = crate::compaction::client::SubcRoutes::new(
         connection_file_path.to_path_buf(),
         crate::MODULE_ID,
@@ -410,6 +410,7 @@ pub(crate) fn open_runner(
         opencode2,
         claude_code,
         pi,
+        routing,
     })
 }
 
@@ -500,7 +501,7 @@ async fn run_inner(
     let health = Arc::new(Health::default());
     health.connected(true);
     let boot = tokio::task::spawn_blocking(move || open_ledger(&ack)).await?;
-    let (ledger, runner, events, opencode2, claude_code, pi, _vault_relay) = match boot {
+    let (ledger, runner, events, opencode2, claude_code, pi, _vault_relay, routing) = match boot {
         Ok((store, ledger, root)) => {
             let high_water = ledger
                 .lock()
@@ -537,6 +538,7 @@ async fn run_inner(
                 opencode2,
                 claude_code,
                 pi,
+                routing,
             } = open_runner(
                 &store,
                 &ledger,
@@ -594,11 +596,12 @@ async fn run_inner(
                 claude_code,
                 pi,
                 vault_relay,
+                Some(routing),
             )
         }
         Err(e) => {
             health.storage(Some(e.to_string()));
-            (None, None, None, None, None, None, None)
+            (None, None, None, None, None, None, None, None)
         }
     };
     let opencode2 = match (&runner, opencode2) {
@@ -658,6 +661,15 @@ async fn run_inner(
     };
     if tokio::time::timeout_at(stop_deadline, stop).await.is_err() {
         tracing::warn!(target: "runner", reason = "host_shutdown_budget_exhausted", "shutdown sealing or host teardown exhausted the stop budget");
+    }
+    // The observations still queued for routing, the run endings sealing queued among
+    // them, go out before the module exits. The wait comes out of the stop budget: a stop
+    // that left less than the drain's own bound waits only until the budget ends, and
+    // the drain logs whatever it couldn't send.
+    if let Some(routing) = &routing {
+        let drain_deadline =
+            stop_deadline.min(tokio::time::Instant::now() + crate::routing::DRAIN_BUDGET);
+        routing.drain(drain_deadline).await;
     }
     health.connected(false);
     writer_task.abort();

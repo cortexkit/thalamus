@@ -20,6 +20,18 @@ pub(crate) mod tests;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How many observations can wait to be sent to routing. One worker sends them one at a
+/// time, each bounded by [`TIMEOUT`], so while routing answers no call the queue drains
+/// at one observation every two seconds and a full queue holds about four minutes of
+/// that backlog. An observation that finds the queue full is dropped and logged by its
+/// event id: the queue is never allowed to grow without bound.
+const QUEUE_CAPACITY: usize = 128;
+
+/// The longest a module's stop waits for the observations still queued for routing
+/// ([`Relay::drain`]). The stop takes it from its own budget and never adds to that
+/// budget.
+pub(crate) const DRAIN_BUDGET: Duration = Duration::from_secs(5);
+
 /// How long after a transient provider failure that named no retry time routing is asked
 /// to keep the account off new admissions: routing's own default for such a failure, so
 /// the runner asks for neither more nor less than routing would assume.
@@ -310,11 +322,30 @@ pub(crate) struct Selection {
     pub refused: Option<String>,
 }
 
+/// One `route.account_observe` waiting to be sent: the routing module it goes to, its
+/// event id and kind for logs, and its parameters.
+struct Queued {
+    module: String,
+    event_id: String,
+    kind: String,
+    params: Value,
+}
+
+/// When a stop's wait for the observation queue ends ([`Relay::drain`]); none while the
+/// module runs.
+type DrainDeadline = Option<tokio::time::Instant>;
+
 pub(crate) struct Relay {
     provider: Arc<dyn Provider>,
     latest: Mutex<BTreeMap<String, Admitted>>,
     admissions: Mutex<BTreeMap<(String, String), Vec<Admitted>>>,
-    reports: tokio::sync::mpsc::Sender<(String, Value)>,
+    /// The observations waiting to be sent to routing, in the order they happened. None
+    /// once the module's stop has closed the queue ([`Relay::drain`]).
+    reports: Mutex<Option<tokio::sync::mpsc::Sender<Queued>>>,
+    /// The task that sends the queue ([`send_observations`]), until a stop waits for it.
+    worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The stop's drain deadline, which the sending task reads.
+    stopping: tokio::sync::watch::Sender<DrainDeadline>,
     counters: Arc<Counters>,
     // Retain keys after run end so late replies cannot log the same run again.
     no_choice_logged: Mutex<BTreeSet<(String, String)>>,
@@ -338,50 +369,22 @@ impl Relay {
     }
 
     pub(crate) fn new(provider: Arc<dyn Provider>) -> Arc<Self> {
-        let (reports, mut rx) = tokio::sync::mpsc::channel::<(String, Value)>(128);
-        let transport = provider.clone();
+        let (reports, queue) = tokio::sync::mpsc::channel::<Queued>(QUEUE_CAPACITY);
+        let (stopping, deadline) = tokio::sync::watch::channel(None);
         let counters = Arc::new(Counters::default());
-        let worker_counters = counters.clone();
-        tokio::spawn(async move {
-            while let Some((module, params)) = rx.recv().await {
-                let kind = params["kind"].as_str().unwrap_or("unknown").to_owned();
-                let failure = match tokio::time::timeout(
-                    TIMEOUT,
-                    transport.call(&module, "route.account_observe", params),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => None,
-                    // Routing's refusal code and the field it named (`detail.field`), or
-                    // `unavailable` when the call never reached routing.
-                    Ok(Err(refusal)) => Some((
-                        refusal["code"].as_str().unwrap_or("unavailable").to_owned(),
-                        refusal["detail"]["field"].as_str().map(str::to_owned),
-                    )),
-                    Err(_) => Some(("timeout".to_owned(), None)),
-                };
-                match failure {
-                    None => {
-                        worker_counters
-                            .observations
-                            .sent
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    Some((reason, field)) => {
-                        worker_counters
-                            .observations
-                            .failed
-                            .fetch_add(1, Ordering::Relaxed);
-                        tracing::warn!(target: "routing", %module, %kind, %reason, field = field.as_deref().unwrap_or(""), "account observation failed; not retried");
-                    }
-                }
-            }
-        });
+        let worker = tokio::spawn(send_observations(
+            provider.clone(),
+            counters.clone(),
+            queue,
+            deadline,
+        ));
         Arc::new(Self {
             provider,
             latest: Mutex::new(BTreeMap::new()),
             admissions: Mutex::new(BTreeMap::new()),
-            reports,
+            reports: Mutex::new(Some(reports)),
+            worker: Mutex::new(Some(worker)),
+            stopping,
             counters,
             no_choice_logged: Mutex::new(BTreeSet::new()),
             limited: Mutex::new(BTreeSet::new()),
@@ -618,10 +621,26 @@ impl Relay {
     fn observe(&self, admission: &Admitted, sequence: &str, kind: &str, mut fields: Value) {
         let counters = &self.counters.observations;
         counters.total.fetch_add(1, Ordering::Relaxed);
+        let event_id = format!("{}:{sequence}:{kind}", admission.id);
         fields["kind"] = json!(kind);
         fields["admission_id"] = json!(admission.id);
-        fields["event_id"] = json!(format!("{}:{sequence}:{kind}", admission.id));
-        match self.reports.try_send((admission.module.clone(), fields)) {
+        fields["event_id"] = json!(event_id);
+        let observation = Queued {
+            module: admission.module.clone(),
+            event_id,
+            kind: kind.to_owned(),
+            params: fields,
+        };
+        let queued = match self
+            .reports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            Some(queue) => queue.try_send(observation),
+            None => Err(tokio::sync::mpsc::error::TrySendError::Closed(observation)),
+        };
+        match queued {
             Ok(()) => {
                 if kind == "account_limit_exhausted" {
                     self.limited
@@ -630,15 +649,56 @@ impl Relay {
                         .insert(admission.id.clone());
                 }
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            Err(tokio::sync::mpsc::error::TrySendError::Full(observation)) => {
                 counters.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "routing", "account observation queue full; observation dropped");
+                tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, "account observation queue full; observation dropped");
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            // The module is stopping and has closed the queue, or the sending task is gone.
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(observation)) => {
                 counters.failed.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: "routing", "account observation worker closed; observation dropped");
+                tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, "account observation queue closed; observation dropped");
             }
         }
+    }
+
+    /// Sends what is still queued for routing before the module exits. The module's stop
+    /// calls this once its runs are sealed and its hosts stopped, so the run endings that
+    /// sealing queued are among what it sends. The queue takes nothing more from then on.
+    /// Sending goes on in order, each observation once, until the queue is empty or
+    /// `deadline` passes; this returns when it has. An observation still queued at the
+    /// deadline, and one whose send the deadline cut short, is logged by event id and
+    /// kind, never dropped silently. A deadline already past sends nothing more.
+    pub(crate) async fn drain(&self, deadline: tokio::time::Instant) {
+        let Some(queue) = self
+            .reports
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let queued = queue.max_capacity() - queue.capacity();
+        let counters = &self.counters.observations;
+        let (sent, failed) = (
+            counters.sent.load(Ordering::Relaxed),
+            counters.failed.load(Ordering::Relaxed),
+        );
+        self.stopping.send_replace(Some(deadline));
+        // With its last sender gone, the queue ends once the task has taken what it holds.
+        drop(queue);
+        let worker = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(worker) = worker {
+            if let Err(error) = worker.await {
+                tracing::warn!(target: "routing", %error, "the account observation task failed while draining; observations still queued are lost");
+            }
+        }
+        tracing::info!(
+            target: "routing",
+            queued,
+            sent = counters.sent.load(Ordering::Relaxed) - sent,
+            failed = counters.failed.load(Ordering::Relaxed) - failed,
+            "account observation queue drained for the stop"
+        );
     }
 
     pub(crate) fn report(&self, session: &str, sequence: u64, report: &Value) {
@@ -877,6 +937,94 @@ impl Relay {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&admission.id);
         }
+    }
+}
+
+/// Sends each queued observation to routing once, in order, each bounded by [`TIMEOUT`],
+/// until the queue closes and is empty. Once a stop has set a drain deadline, nothing
+/// is sent past it: the observation in flight and every one still queued are logged by
+/// event id and kind ([`unsent`]), and the task ends.
+async fn send_observations(
+    transport: Arc<dyn Provider>,
+    counters: Arc<Counters>,
+    mut queue: tokio::sync::mpsc::Receiver<Queued>,
+    mut stopping: tokio::sync::watch::Receiver<DrainDeadline>,
+) {
+    while let Some(observation) = queue.recv().await {
+        let past = stopping
+            .borrow()
+            .is_some_and(|deadline| deadline <= tokio::time::Instant::now());
+        let outcome = if past {
+            Err(false)
+        } else {
+            tokio::select! {
+                // A send that finished is counted as sent even when the deadline has
+                // just passed.
+                biased;
+                outcome = tokio::time::timeout(
+                    TIMEOUT,
+                    transport.call(
+                        &observation.module,
+                        "route.account_observe",
+                        observation.params.clone(),
+                    ),
+                ) => Ok(outcome),
+                () = drain_deadline(&mut stopping) => Err(true),
+            }
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(in_flight) => {
+                unsent(&counters, &observation, in_flight);
+                while let Ok(observation) = queue.try_recv() {
+                    unsent(&counters, &observation, false);
+                }
+                return;
+            }
+        };
+        let failure = match outcome {
+            Ok(Ok(_)) => None,
+            // Routing's refusal code and the field it named (`detail.field`), or
+            // `unavailable` when the call never reached routing.
+            Ok(Err(refusal)) => Some((
+                refusal["code"].as_str().unwrap_or("unavailable").to_owned(),
+                refusal["detail"]["field"].as_str().map(str::to_owned),
+            )),
+            Err(_) => Some(("timeout".to_owned(), None)),
+        };
+        match failure {
+            None => {
+                counters.observations.sent.fetch_add(1, Ordering::Relaxed);
+            }
+            Some((reason, field)) => {
+                counters.observations.failed.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, %reason, field = field.as_deref().unwrap_or(""), "account observation failed; not retried");
+            }
+        }
+    }
+}
+
+/// Resolves once a stop's drain deadline has passed, and never while the module runs.
+async fn drain_deadline(stopping: &mut tokio::sync::watch::Receiver<DrainDeadline>) {
+    let deadline = match stopping.wait_for(Option::is_some).await {
+        Ok(deadline) => *deadline,
+        // The relay is gone without a stop: nothing will ever set a deadline.
+        Err(_) => None,
+    };
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Logs an observation the stop's drain deadline left unsent, by event id and kind, and
+/// counts it as failed. One that was `in_flight` may still have reached routing.
+fn unsent(counters: &Counters, observation: &Queued, in_flight: bool) {
+    counters.observations.failed.fetch_add(1, Ordering::Relaxed);
+    if in_flight {
+        tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, reason = "drain_deadline", "account observation still unanswered at the stop's drain deadline; routing may not have it");
+    } else {
+        tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, kind = %observation.kind, reason = "drain_deadline", "account observation not sent before the stop's drain deadline; dropped");
     }
 }
 
